@@ -11,7 +11,13 @@ import re
 import unittest
 from pathlib import Path
 
-SKILLS = Path(__file__).resolve().parent.parent / "skills"
+ROOT = Path(__file__).resolve().parent.parent
+# Plugin skills, plus the backlog-helpers template skills that users copy into
+# their own project's .claude/skills/ (same loader, same hazards).
+SKILL_DIRS = [
+    ROOT / "skills",
+    ROOT / "templates" / "backlog-helpers" / ".claude" / "skills",
+]
 KEY_RE = re.compile(r"^([A-Za-z0-9_-]+):(?: (.*))?$")
 # Leading indicator characters that change a plain scalar's meaning.
 BAD_FIRST = set("-?:,[]{}#&*!|>'\"%@`")
@@ -38,8 +44,11 @@ def _scalars(path):
 
 class SkillFrontmatterTest(unittest.TestCase):
     def skill_files(self):
-        files = sorted(SKILLS.glob("*/SKILL.md"))
-        self.assertTrue(files, "no SKILL.md files found")
+        files = []
+        for d in SKILL_DIRS:
+            found = sorted(d.glob("*/SKILL.md"))
+            self.assertTrue(found, f"no SKILL.md files found under {d}")
+            files += found
         return files
 
     def test_no_colon_space_in_plain_scalars(self):

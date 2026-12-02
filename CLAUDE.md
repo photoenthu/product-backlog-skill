@@ -58,6 +58,23 @@ Pure stdlib both sides — no npm install, no pip install, no test runner config
 - All DOM is built via `createElement`/`textContent` (the `h()` helper). Never `innerHTML`
   with item text. Style is ES5-flavoured: `function () {}` not arrows, 2-space indent.
 
+## `templates/backlog-helpers/`: copy-in skills, not plugin skills
+
+Six execution skills (formerly the separate `photoenthu/backlog-helpers` repo, merged
+here with history via `git subtree`) that users copy into **their** project's
+`.claude/skills/`. Keep them there, under the `.claude/` layout:
+
+- They resolve their bundled scripts at `<git-root>/.claude/skills/<skill>/scripts/`, so
+  moving them into the plugin's `skills/` would break `apply_groom.py` / `preflight.py`.
+- They find the CLI at `~/.claude/plugins/cache/product-backlog-skill/product-backlog/*/…`.
+  Renaming the marketplace or plugin breaks every installed copy.
+- `tests/backlog_helpers_templates_test.py` runs both scripts against the real CLI. A CLI
+  flag or JSON-shape change that fails it is a breaking change for these templates.
+- `tests/skill_frontmatter_test.py` checks their frontmatter too.
+- The editor's Groom prompt (`groomPrompt()` in `editor.html`) invokes `/backlog-analyzer`
+  by name. Rename one, update the other.
+- Changing them is a release (bump the three version fields): users copy from the plugin cache.
+
 ## `backlog.py` CLI signature
 
 Every subcommand takes the backlog **path as a positional argument**, first:

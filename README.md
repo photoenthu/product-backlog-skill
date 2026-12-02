@@ -237,6 +237,16 @@ Artifact links: full `http(s)://` URLs open externally; in-repo paths (e.g. `doc
 | Browsing UI | Read-only HTML dashboard (file picker) | Live localhost HTML **editor** (add/edit/delete/filter/search) |
 | Discard semantics | No discard state; rows just don't move | Explicit `discarded` status, kept for history |
 
+---
+
+# backlog-helpers (template skills for executing the backlog)
+
+`templates/backlog-helpers/` holds six project-level skills that take items from the `new-product-backlog` store **all the way to shipped**: `add-to-backlog`, `backlog-analyzer` (what the editor's **Groom** option runs), `semiauto-backlog-execution`, `no-research-backlog-execution`, `pr-from-backlog`, and `master-backlog-executor`.
+
+They are **templates, not plugin skills**. Installing the plugin does not turn them on. You copy them into a project's `.claude/skills/` and describe that project once in `.claude/backlog-helpers.yml` (test commands, push policy, deploy steps, and so on). They read and write the backlog only through this plugin's CLI.
+
+See [templates/backlog-helpers/README.md](templates/backlog-helpers/README.md) for install, the profile, and a paste-in prompt that fills the profile in for you.
+
 ## Repo layout
 
 ```
@@ -261,6 +271,13 @@ product-backlog-skill/
 │       │   └── server.py                 # localhost HTTP API backing the editor
 │       └── templates/
 │           └── editor.html               # the live editor
+├── templates/
+│   └── backlog-helpers/                  # copy-into-your-project execution skills
+│       ├── README.md
+│       └── .claude/
+│           ├── backlog-helpers.yml       # per-project profile template
+│           └── skills/                   # add-to-backlog, backlog-analyzer, *-backlog-execution, …
+├── tests/
 ├── LICENSE
 └── README.md
 ```

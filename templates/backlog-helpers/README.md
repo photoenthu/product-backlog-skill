@@ -4,6 +4,8 @@ A reusable set of **Claude Code skills that take a product-backlog item all the 
 
 These started life inside one specific project and were generalized. Everything project-specific now lives in **one file** — `.claude/backlog-helpers.yml` — so the skills themselves are drop-in and stay upgradable.
 
+They ship as **templates** inside the [`product-backlog-skill`](https://github.com/photoenthu/product-backlog-skill) repo, next to the `new-product-backlog` store they read and write. (They used to live in a separate `backlog-helpers` repo; this directory replaces it.) Unlike the plugin's own skills, they are not loaded automatically: you copy them into each project that wants them, because they find their bundled scripts at `<project>/.claude/skills/<skill>/scripts/`.
+
 ---
 
 ## The six skills
@@ -27,7 +29,7 @@ Two ideas run through all of them:
 ## Prerequisites
 
 1. **Claude Code.**
-2. **The `product-backlog` plugin** — the skills read and write the backlog only through its `new-product-backlog` Python CLI, which owns id allocation, schema validation, referential integrity, and atomic writes. The skills auto-discover it at:
+2. **The `product-backlog` plugin** (from this repo: `/plugin marketplace add photoenthu/product-backlog-skill`, then `/plugin install product-backlog@product-backlog-skill`). The skills read and write the backlog only through its `new-product-backlog` Python CLI, which owns id allocation, schema validation, referential integrity, and atomic writes. The skills auto-discover it at:
    `~/.claude/plugins/cache/product-backlog-skill/product-backlog/*/skills/new-product-backlog/scripts/backlog.py`
    If yours lives elsewhere, set `backlog.cli_path` in the profile.
 3. **The `superpowers` plugin** — the execution skills call `brainstorming`, `writing-plans`, `subagent-driven-development`, `test-driven-development`, `verification-before-completion`, and `finishing-a-development-branch`.
@@ -37,14 +39,26 @@ Two ideas run through all of them:
 
 ## Install into a project
 
+If the `product-backlog` plugin is installed, the templates are already on your machine in its plugin cache. From your project root:
+
 ```bash
-# from your project root
-git clone https://github.com/<you>/backlog-helpers /tmp/backlog-helpers
-cp -R /tmp/backlog-helpers/.claude/skills/* .claude/skills/
-cp -n /tmp/backlog-helpers/.claude/backlog-helpers.yml .claude/
+SRC="$(ls -d ~/.claude/plugins/cache/product-backlog-skill/product-backlog/*/templates/backlog-helpers 2>/dev/null | sort -V | tail -1)"
+mkdir -p .claude/skills
+cp -R "$SRC/.claude/skills/"* .claude/skills/
+cp -n "$SRC/.claude/backlog-helpers.yml" .claude/
 ```
 
-Or clone this repo as the starting point for a brand-new project and build on top of it.
+Without the plugin cache, copy from a clone instead:
+
+```bash
+git clone --depth 1 https://github.com/photoenthu/product-backlog-skill /tmp/product-backlog-skill
+SRC=/tmp/product-backlog-skill/templates/backlog-helpers
+mkdir -p .claude/skills
+cp -R "$SRC/.claude/skills/"* .claude/skills/
+cp -n "$SRC/.claude/backlog-helpers.yml" .claude/
+```
+
+**Upgrading** is the same commands. `cp -R` overwrites the skill files with the new version; `cp -n` never overwrites the profile you already filled in. Commit the copied skills with your project so everyone working on it gets the same version.
 
 Then **fill in `.claude/backlog-helpers.yml`** — see the next section, which does it for you.
 
@@ -191,21 +205,22 @@ A batch of unrelated items, hands-off?   → master-backlog-executor
 
 ---
 
-## Repo layout
+## Layout
 
 ```
-README.md
-.claude/
-  backlog-helpers.yml                    # the project profile TEMPLATE
-  skills/
-    add-to-backlog/SKILL.md
-    backlog-analyzer/
-      SKILL.md
-      scripts/apply_groom.py             # applies an approved groom without losing notes or artifacts
-    semiauto-backlog-execution/SKILL.md
-    no-research-backlog-execution/SKILL.md
-    pr-from-backlog/SKILL.md
-    master-backlog-executor/
-      SKILL.md
-      scripts/preflight.py               # read-only batch-admission gate
+templates/backlog-helpers/
+  README.md
+  .claude/
+    backlog-helpers.yml                    # the project profile TEMPLATE
+    skills/
+      add-to-backlog/SKILL.md
+      backlog-analyzer/
+        SKILL.md
+        scripts/apply_groom.py             # applies an approved groom without losing notes or artifacts
+      semiauto-backlog-execution/SKILL.md
+      no-research-backlog-execution/SKILL.md
+      pr-from-backlog/SKILL.md
+      master-backlog-executor/
+        SKILL.md
+        scripts/preflight.py               # read-only batch-admission gate
 ```
