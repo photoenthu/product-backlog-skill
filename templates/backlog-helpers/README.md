@@ -1,6 +1,6 @@
 # backlog-helpers
 
-A reusable set of **Claude Code skills that take a product-backlog item all the way to shipped** — impact analysis, spec, review, plan, TDD implementation, verification, ship, and a plain-language report for whoever has to live with the result.
+A reusable set of **Claude Code skills that take a product-backlog item all the way to shipped** — impact analysis, spec, review, plan, TDD implementation, verification, ship, and a plain-language report for whoever has to live with the result — and keep the backlog itself honest: well-formed, groomed, and ranked against what the project is for.
 
 These started life inside one specific project and were generalized. Everything project-specific now lives in **one file** — `.claude/backlog-helpers.yml` — so the skills themselves are drop-in and stay upgradable.
 
@@ -8,12 +8,13 @@ They ship as **templates** inside the [`product-backlog-skill`](https://github.c
 
 ---
 
-## The six skills
+## The seven skills
 
 | Skill | What it does | When to reach for it |
 |---|---|---|
 | **`add-to-backlog`** | Turns a one-line ask into well-formed, de-duplicated backlog row(s). Decides atomic-vs-phased split, captures priority and build-timing as real schema fields, commits. | "Put X on the backlog" |
 | **`backlog-analyzer`** | Grooms **one item you doubt**. Checks each of its claims against the code, commits, specs and other items, returns one verdict (stands / revise / done / retire), and proposes the change. Writes only after you approve. | "Is BL-140 still worth doing?" |
+| **`auto-prioritize`** | Re-ranks **every open item** against the project's outcome goals. The AI scores each item; the backlog CLI turns the scores into a balanced spread of critical / high / medium / low and keeps a blocker at least as high as what it blocks. Ends with a **proposal** you accept or reject, change by change, in the backlog editor — and learns from every rejection and every priority you change by hand. | "Is the backlog ranked right?" |
 | **`semiauto-backlog-execution`** | One item → shipped. **Interactive front half** (you answer the design questions), **autonomous back half** (spec, review, plan, build, ship). Carries the optional research hook. | You want a say in the design |
 | **`no-research-backlog-execution`** | Same as above with the domain-research hook removed entirely. | Engineering work; nothing to research |
 | **`pr-from-backlog`** | One item → shipped, **fully hands-off**. Self-resolves every design question and reports each call in a required *Decisions I made for you* log. Escalates only for UI design, real blockers, destructive ops, and any new backlog row. | "Just do it" |
@@ -58,7 +59,9 @@ cp -R "$SRC/.claude/skills/"* .claude/skills/
 cp -n "$SRC/.claude/backlog-helpers.yml" .claude/
 ```
 
-**Upgrading** is the same commands. `cp -R` overwrites the skill files with the new version; `cp -n` never overwrites the profile you already filled in. Commit the copied skills with your project so everyone working on it gets the same version.
+**Upgrading** is the same commands. `cp -R` overwrites the skill files with the new version and brings in any skill added since you last copied; `cp -n` never overwrites the profile you already filled in. Commit the copied skills with your project so everyone working on it gets the same version.
+
+Because the profile is never overwritten, a block added to the template later (such as `prioritization:`) is not added to yours. Every such block is optional, with the template's values as defaults; copy it across from `$SRC/.claude/backlog-helpers.yml` only if you want to change them.
 
 Then **fill in `.claude/backlog-helpers.yml`** — see the next section, which does it for you.
 
@@ -71,10 +74,10 @@ Open a Claude Code session **in the new project's root** and paste the prompt be
 ````text
 I've installed the backlog-helpers skills into this project. Set them up for it.
 
-Read `.claude/backlog-helpers.yml` — that's the project profile the six backlog
-skills (`add-to-backlog`, `backlog-analyzer`, `semiauto-backlog-execution`,
-`no-research-backlog-execution`, `pr-from-backlog`, `master-backlog-executor`)
-read on every run. It's currently a template full of TODOs and empty fields.
+Read `.claude/backlog-helpers.yml` — that's the project profile the seven backlog
+skills (`add-to-backlog`, `backlog-analyzer`, `auto-prioritize`,
+`semiauto-backlog-execution`, `no-research-backlog-execution`, `pr-from-backlog`,
+`master-backlog-executor`) read on every run. It's currently a template full of TODOs and empty fields.
 Your job is to replace it with a filled-in profile that is TRUE for this repo.
 
 Work in this order:
@@ -110,6 +113,9 @@ Work in this order:
      say yes if there's a genuine body of outside knowledge that should ground
      design decisions.
    - Who gains from this project's work today, and who later (for `grooming`).
+   - What outcomes this project is trying to achieve, in my own words (for
+     `auto-prioritize`). Skip this if docs/backlog/outcome-goals.md already
+     has text in it.
    - Anything a fully-autonomous run must never do without asking me first.
 
 3. WRITE THE PROFILE. Fill in every field you can justify. Leave a field empty
@@ -132,14 +138,17 @@ Work in this order:
 
 6. CREATE the `artifacts.specs_dir` and `artifacts.plans_dir` directories with
    a `.gitkeep`, and initialize the backlog store if it doesn't exist yet
-   (the new-product-backlog CLI self-initializes on first `add`).
+   (the new-product-backlog CLI self-initializes on first `add`). If I gave
+   you outcome goals in step 2, write them to `outcome-goals.md` next to the
+   backlog JSON, in my words — tidy the formatting, but do not add, drop or
+   sharpen a goal. If I gave none, leave the file out; never draft goals for me.
 
 7. SANITY-CHECK IT. Run every verification command you wrote down and show me
    the output. A profile with a command that doesn't run is worse than an empty
    one.
 
 8. REPORT BACK: a short summary of the profile you wrote, every field you left
-   empty and why, and which of the six skills I should reach for first.
+   empty and why, and which of the seven skills I should reach for first.
 
 Do not modify the SKILL.md files themselves — everything project-specific
 belongs in the profile.
@@ -161,11 +170,20 @@ belongs in the profile.
 | `deployment` | **The only place deployment is described** — procedure, verify, timing cautions, revert, rollout convention |
 | `observability` | Where a human sees a shipped feature working |
 | `research` | **The optional domain-research hook** — off by default |
-| `grooming` | Who gains from the work, extra read-only evidence and off-limits sources for `backlog-analyzer` |
+| `grooming` | Who gains from the work, extra read-only evidence and off-limits sources for `backlog-analyzer` and `auto-prioritize` |
+| `prioritization` | The spread `auto-prioritize` keeps (ceilings on critical and high, a floor on low) and how much goal alignment, urgency and leverage each count. Optional — the defaults are 10% / 25% / 20% and 5 / 3 / 2 |
 | `escalation` | Extra hard stops for fully-autonomous runs |
 | `operator` | How plain the closing checklist must be, and the reply phrases |
 
 **Empty fields are safe.** Every step documents its fallback — an empty `deployment.procedure` means "committed and pushed is shipped", and the skill says exactly that in its report rather than pretending a deploy happened. What is *not* safe is a field with a command that doesn't work: the skills will run it faithfully.
+
+### One thing that is *not* in the profile: the outcome goals
+
+`auto-prioritize` ranks the backlog against what the project is trying to achieve, and that statement lives in its own file, **`outcome-goals.md`, next to the backlog JSON** (normally `docs/backlog/outcome-goals.md`). It is plain text, a few sentences or a short list, in your words. Write and edit it in the backlog editor's **Auto-prioritize** tab, or by hand.
+
+It is a separate file, not a profile key, so the editor can save it without rewriting your YAML, and so a change of direction shows up in `git log` as its own one-file diff. If the file is missing or empty, `auto-prioritize` stops and asks you to write it. It never invents goals.
+
+Two more files appear beside it once you use the skill, in `docs/backlog/auto-prioritize/`: `learnings.json` (every proposal you rejected and every priority you changed by hand, with your reason, plus the general rules distilled from them — committed, and editable in the tab) and `proposal.json` (the proposal waiting for your decision — git-ignored, so a pending proposal never dirties your working tree).
 
 ---
 
@@ -195,6 +213,7 @@ There is no built-in deployment. Whatever your project does — CI on push, a sc
 ```
 Adding work to the backlog?              → add-to-backlog
 Not sure an item is still worth it?      → backlog-analyzer
+Not sure the whole backlog is in order?  → auto-prioritize
 One item, want a say in the design?      → semiauto-backlog-execution
 One item, no domain questions at all?    → no-research-backlog-execution
 One item, hands-off?                     → pr-from-backlog
@@ -202,6 +221,8 @@ A batch of unrelated items, hands-off?   → master-backlog-executor
 ```
 
 `master-backlog-executor` calls `pr-from-backlog` under the hood, one subagent per item, strictly sequential, and merges every report into one summary at the end.
+
+`auto-prioritize` is the one skill you normally start from the browser: the backlog editor's **Auto-prioritize** button copies `Run the /auto-prioritize skill.` to the clipboard for you to paste into a session. The skill never changes a priority itself. It writes a proposal; the editor's Auto-prioritize tab shows each change with its reason, you tick the ones you accept (or use **Accept all** / **Reject all**), and the editor applies them. When you reject one it asks why, and when you change a priority by hand in the main table it asks why too — both answers feed the next run.
 
 ---
 
@@ -217,6 +238,7 @@ templates/backlog-helpers/
       backlog-analyzer/
         SKILL.md
         scripts/apply_groom.py             # applies an approved groom without losing notes or artifacts
+      auto-prioritize/SKILL.md             # no script of its own: the scoring maths is in the plugin's CLI
       semiauto-backlog-execution/SKILL.md
       no-research-backlog-execution/SKILL.md
       pr-from-backlog/SKILL.md

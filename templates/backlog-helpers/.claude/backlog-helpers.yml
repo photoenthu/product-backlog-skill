@@ -1,6 +1,6 @@
 # backlog-helpers — project profile
 #
-# The six backlog skills in .claude/skills/ are written to be project-agnostic.
+# The seven backlog skills in .claude/skills/ are written to be project-agnostic.
 # Everything project-specific lives HERE, in one file, so the skills themselves
 # stay copy-pasteable and upgradable.
 #
@@ -170,6 +170,22 @@ grooming:
   # What a groom must never touch, even to read.
   off_limits: []
     # - "The production database"
+
+# ---------------------------------------------------------------------------
+# Auto-prioritize: re-ranking every open item against the project's goals.
+# The goals themselves are NOT here. They live in outcome-goals.md next to the
+# backlog JSON; edit them in the backlog editor's Auto-prioritize tab.
+# Everything below is optional; the defaults shown are used when a key is absent.
+prioritization:
+  distribution:
+    critical_max_pct: 10   # at most this share of open items may be critical
+    high_max_pct: 25       # at most this share may be high
+    low_min_pct: 20        # at least this share must be low (0 turns the floor off)
+  # How much each of the three scores counts toward an item's rank.
+  weights:
+    goal_alignment: 5
+    urgency: 3
+    leverage: 2
 
 # ---------------------------------------------------------------------------
 # Extra reasons a fully-autonomous run (pr-from-backlog) must stop and ask.
