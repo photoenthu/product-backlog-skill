@@ -146,9 +146,7 @@ body::before {
 .console {
   display: flex; align-items: flex-end; justify-content: space-between;
   gap: 20px; flex-wrap: wrap;
-  padding-bottom: 20px;
-  border-bottom: 1px solid var(--border);
-  margin-bottom: 22px;
+  padding-bottom: 14px;
 }
 .brand .eyebrow {
   font-size: 11px; letter-spacing: .22em; text-transform: uppercase;
@@ -172,7 +170,7 @@ body::before {
 .readout .hold-count.zero { color: var(--muted); }
 .readout .hold-count b { color: inherit; }
 
-.header-actions { display: flex; gap: 10px; align-items: center; }
+.header-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 
 /* ---------- Buttons ---------- */
 .btn {
@@ -196,7 +194,8 @@ body::before {
 
 .btn:focus-visible, .chip:focus-visible, input:focus-visible,
 textarea:focus-visible, select:focus-visible, .th-sort:focus-visible,
-.expand-btn:focus-visible, .art-link:focus-visible, .exec-btn:focus-visible {
+.expand-btn:focus-visible, .art-link:focus-visible, .exec-btn:focus-visible,
+.art-remove:focus-visible {
   outline: 2px solid var(--focus); outline-offset: 2px;
 }
 
@@ -586,6 +585,184 @@ tr.detail-row > td.detail-cell { padding: 0; }
 .btn[disabled]:hover { background: var(--surface); border-color: var(--border-2); }
 .btn.primary[disabled]:hover { background: var(--accent); border-color: var(--accent); }
 
+/* The hidden attribute must win over any display a class sets. */
+[hidden] { display: none !important; }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip: rect(0 0 0 0); white-space: nowrap;
+}
+
+/* ---------- View tabs (Backlog / Auto-prioritize) ----------
+   The tab strip's rule replaces the header's old bottom border, so the active
+   tab's underline sits on the one line that divides chrome from content. */
+.tabs {
+  display: flex; gap: 2px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 22px;
+}
+.tab {
+  all: unset; box-sizing: border-box; cursor: pointer;
+  font-size: 14px; font-weight: 600; color: var(--muted);
+  padding: 10px 14px 11px; margin-bottom: -1px;
+  border-bottom: 2px solid transparent;
+  display: inline-flex; align-items: center; gap: 8px;
+}
+.tab:hover { color: var(--text); }
+.tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
+.tab:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: 6px; }
+.tab-count {
+  font-family: ui-monospace, monospace; font-size: 11px; font-weight: 700;
+  padding: 1px 7px; border-radius: 999px;
+  background: var(--accent); color: var(--accent-ink);
+}
+
+/* ---------- Commit readout (header) ---------- */
+.git-status {
+  display: inline-flex; align-items: center; gap: 8px;
+  font-size: 12.5px; color: var(--muted); margin-right: 4px; white-space: nowrap;
+}
+/* A held commit carries git's own explanation, which can be long. */
+.git-status.held { white-space: normal; max-width: 420px; }
+.git-status .dot {
+  width: 8px; height: 8px; border-radius: 50%; flex: none;
+  background: var(--c, var(--faint));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--c, var(--faint)) 22%, transparent);
+}
+.git-status.clean { --c: var(--st-shipped); }
+.git-status.pending { --c: var(--st-pending); }
+.git-status.held { --c: var(--block); }
+.git-status .hash { font-family: ui-monospace, monospace; color: var(--text); }
+.link-btn {
+  all: unset; cursor: pointer; color: var(--accent); font-weight: 600; border-radius: 4px;
+}
+.link-btn:hover { text-decoration: underline; }
+.link-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+/* ---------- Auto-prioritize view ---------- */
+.pz {
+  display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(0, 1fr);
+  gap: 20px; align-items: start;
+}
+.pz-side { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+.panel {
+  border: 1px solid var(--border); border-radius: 14px;
+  background: var(--surface); box-shadow: var(--shadow); min-width: 0; overflow: hidden;
+}
+.panel-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; flex-wrap: wrap;
+  padding: 14px 18px; border-bottom: 1px solid var(--border);
+}
+.panel-head h2 { margin: 0; font-size: 16px; font-weight: 800; letter-spacing: -.01em; }
+.panel-head .sub { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+.panel-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.panel-body { padding: 16px 18px; }
+.panel .empty { padding: 40px 20px; }
+.panel .empty .sub { max-width: 460px; }
+.btn.small { font-size: 13px; padding: 6px 11px; border-radius: 8px; }
+
+.band {
+  margin: 0 0 16px; padding: 10px 13px; border-radius: 10px; font-size: 13px;
+  border: 1px solid color-mix(in srgb, var(--c) 45%, transparent);
+  background: color-mix(in srgb, var(--c) 12%, transparent);
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.band.error { --c: var(--block); }
+.band.ok { --c: var(--st-shipped); }
+.band.warn { --c: var(--warn); }
+.panel-body > .band:last-child { margin-bottom: 0; }
+
+/* The spread: the row's priority rail, laid on its side. One bar for the
+   backlog as it is, one for how it would look with the ticked changes. */
+.spread {
+  display: grid; grid-template-columns: auto minmax(0, 1fr);
+  gap: 12px 16px; align-items: start;
+  padding: 16px 18px; border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.spread-label {
+  font-size: 10px; letter-spacing: .16em; text-transform: uppercase;
+  font-weight: 700; color: var(--faint); padding-top: 1px;
+}
+.spread-row { min-width: 0; }
+.rail-bar {
+  display: flex; gap: 2px; height: 10px; border-radius: 5px; overflow: hidden;
+  background: var(--surface-3);
+}
+.rail-bar span { background: var(--c); min-width: 3px; }
+.spread-counts {
+  display: flex; gap: 4px 16px; flex-wrap: wrap; margin-top: 7px;
+  font-size: 12.5px; color: var(--muted);
+}
+.spread-counts .lv { white-space: nowrap; }
+.spread-counts .sq {
+  display: inline-block; width: 8px; height: 8px; border-radius: 2px;
+  background: var(--c); margin-right: 6px;
+}
+.spread-counts .n { font-family: ui-monospace, monospace; font-weight: 700; color: var(--text); }
+.spread-counts .delta { font-family: ui-monospace, monospace; font-size: 11px; margin-left: 5px; color: var(--faint); }
+
+.table-scroll { overflow-x: auto; }
+table.pz-table { min-width: 620px; }
+.pz-table thead th { position: static; }
+.pz-table th.score-col, .pz-table td.score-cell { text-align: right; }
+.pz-table td { vertical-align: top; }
+.pz-table td.select-cell { padding-top: 13px; }
+.change-cell { white-space: nowrap; }
+.change-cell .arrow { color: var(--faint); margin: 0 7px; }
+.pz-why { color: var(--muted); font-size: 12.5px; margin-top: 3px; overflow-wrap: anywhere; }
+.score-cell { font-size: 13px; white-space: nowrap; cursor: help; }
+.badge.note { --c: var(--muted); }
+.badge.stale { --c: var(--warn); }
+tr.is-rejected .tag.to { opacity: .5; text-decoration: line-through; }
+tr.has-why { border-bottom: none; }
+tr.why-row, tr.why-row:hover { background: transparent; }
+tr.why-row > td { padding: 0 14px 12px; }
+tr.why-row > td.rail-col { padding: 0; }
+.why-in {
+  width: 100%; font: inherit; font-size: 13px; padding: 8px 11px;
+  border: 1px solid var(--border); border-radius: 9px;
+  background: var(--surface-2); color: var(--text);
+}
+.why-in::placeholder, .goals-in::placeholder { color: var(--faint); }
+
+.goals-in {
+  width: 100%; min-height: 190px; resize: vertical;
+  font: inherit; font-size: 14px; line-height: 1.5; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: 10px;
+  background: var(--surface-2); color: var(--text);
+}
+.goals-foot {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; flex-wrap: wrap; margin-top: 10px;
+}
+.goals-foot .path { font-size: 11.5px; color: var(--faint); overflow-wrap: anywhere; }
+.goals-foot .saved { font-size: 12.5px; color: var(--st-shipped); font-weight: 600; }
+.goals-foot .right { display: flex; align-items: center; gap: 10px; }
+
+/* Decisions accumulate for months; the list scrolls inside its panel
+   rather than pushing the page ever longer. */
+.learn-body { max-height: 560px; overflow-y: auto; }
+.learn-group + .learn-group { margin-top: 18px; }
+.learn-list { list-style: none; margin: 0; padding: 0; }
+.learn-list li {
+  display: flex; gap: 8px; align-items: flex-start;
+  padding: 10px 0; border-top: 1px dashed var(--border);
+}
+.learn-list li:first-child { border-top: none; padding-top: 0; }
+.learn-list li:last-child { padding-bottom: 0; }
+.learn-main { flex: 1; min-width: 0; font-size: 13px; overflow-wrap: anywhere; }
+.learn-main .who { font-weight: 600; }
+.learn-main .meta { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.learn-main .reason { margin-top: 4px; }
+.learn-main .reason.none { color: var(--faint); font-style: italic; }
+.why-change { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; }
+.why-change .arrow { color: var(--faint); }
+
+@media (max-width: 980px) {
+  .pz { grid-template-columns: 1fr; }
+}
+
 @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
 @keyframes pop { from { opacity: 0; transform: translateY(8px) scale(.98); } to { opacity: 1; transform: none; } }
 
@@ -607,7 +784,12 @@ tr.detail-row > td.detail-cell { padding: 0; }
       <div class="readout" id="readout"></div>
     </div>
     <div class="header-actions">
+      <div class="git-status" id="git-status" role="status" aria-live="polite" hidden></div>
       <button class="btn icon" id="theme-toggle" title="Toggle theme" aria-label="Toggle color theme">◑</button>
+      <button class="btn" id="prioritize-btn" type="button"
+              title="Copy the prompt that asks Claude to re-rank every open item">
+        <span class="exec-ic" aria-hidden="true">⧉</span><span class="prioritize-label">Auto-prioritize</span>
+      </button>
       <button class="btn" id="implement-btn" type="button" disabled
               title="Copy a master-backlog-executor prompt for the selected items">
         <span class="exec-ic" aria-hidden="true">⧉</span><span class="implement-label">Implement</span>
@@ -616,6 +798,15 @@ tr.detail-row > td.detail-cell { padding: 0; }
     </div>
   </header>
 
+  <nav class="tabs" role="tablist" aria-label="Views">
+    <button class="tab" id="tab-backlog" type="button" role="tab"
+            aria-controls="view-backlog" aria-selected="true">Backlog</button>
+    <button class="tab" id="tab-prioritize" type="button" role="tab"
+            aria-controls="view-prioritize" aria-selected="false">Auto-prioritize<span
+            class="tab-count" id="prioritize-count" hidden></span></button>
+  </nav>
+
+  <section id="view-backlog" role="tabpanel" aria-labelledby="tab-backlog">
   <div class="toolbar">
     <div class="search">
       <span class="glass" aria-hidden="true">⌕</span>
@@ -648,6 +839,11 @@ tr.detail-row > td.detail-cell { padding: 0; }
     </table>
     <div class="empty" id="empty" style="display:none"></div>
   </div>
+  </section>
+
+  <section id="view-prioritize" role="tabpanel" aria-labelledby="tab-prioritize" hidden>
+    <div id="prioritize-root"></div>
+  </section>
 </div>
 
 <div id="modal-root"></div>
@@ -788,6 +984,8 @@ const state = {
   expanded: new Set(),   // ids of rows whose detail drawer is open (survives re-render)
   selected: new Set(),   // ids ticked for the batch Implement prompt (never persisted)
   visibleIds: [],        // ids drawn by the last renderBody(), in display order
+  view: "backlog",       // "backlog" | "prioritize" (mirrored in location.hash)
+  pz: null,              // {goals, proposal, learnings} from GET /api/prioritize
 };
 
 const COLUMNS = [
@@ -1278,6 +1476,53 @@ function implementPrompt(ids) {
 }
 // </implementPrompt>
 
+// <prioritizePrompt>
+function prioritizePrompt() {
+  // The header's Auto-prioritize button. The auto-prioritize template skill
+  // triggers on this exact sentence: rename one, update the other.
+  return "Run the /auto-prioritize skill.";
+}
+// </prioritizePrompt>
+
+// <proposalDecisions>
+function proposalDecisions(changes, acceptedIds, reasons, sharedReason) {
+  // The body for POST /api/prioritize/decide. A change is accepted when its id
+  // is in acceptedIds, otherwise rejected. A stale change is in neither list:
+  // the server can no longer apply it and drops it by itself. A rejected row
+  // uses its own reason, else the shared one, else "".
+  const clean = function (v) { return String(v == null ? "" : v).trim(); };
+  const accepted = Object.create(null);
+  (acceptedIds || []).forEach(function (id) { accepted[id] = true; });
+  const own = reasons || {};
+  const shared = clean(sharedReason);
+  const out = { accept: [], reject: [] };
+  (changes || []).forEach(function (c) {
+    if (c.stale) return;
+    if (accepted[c.id] === true) { out.accept.push(c.id); return; }
+    const mine = Object.prototype.hasOwnProperty.call(own, c.id) ? clean(own[c.id]) : "";
+    out.reject.push({ id: c.id, reason: mine || shared });
+  });
+  return out;
+}
+// </proposalDecisions>
+
+// <projectedDistribution>
+function projectedDistribution(before, changes, acceptedIds) {
+  // How many open items would sit at each level if only the accepted changes
+  // were applied. Stale changes never move anything.
+  const out = { critical: 0, high: 0, medium: 0, low: 0 };
+  Object.keys(out).forEach(function (k) { out[k] = (before && before[k]) || 0; });
+  const accepted = Object.create(null);
+  (acceptedIds || []).forEach(function (id) { accepted[id] = true; });
+  (changes || []).forEach(function (c) {
+    if (c.stale || accepted[c.id] !== true) return;
+    out[c.from] -= 1;
+    out[c.to] += 1;
+  });
+  return out;
+}
+// </projectedDistribution>
+
 function legacyCopy(text) {
   try {
     const ta = document.createElement("textarea");
@@ -1514,6 +1759,7 @@ async function commit(promise) {
   const data = await promise;      // full backlog on success
   state.items = data.items;
   refresh();
+  refreshGit();
   return data;
 }
 async function doDiscard(item) {
@@ -1662,8 +1908,12 @@ function buildDepPicker(editingId) {
 }
 
 function closeModal() {
+  // A modal may register onDismiss for "closed without choosing" (Escape, the
+  // scrim, the ✕). The Why modal uses it to record the change with no reason.
+  const dismissed = modalState && modalState.onDismiss;
   document.getElementById("modal-root").textContent = "";
   modalState = null;
+  if (dismissed) dismissed();
 }
 
 /* ---------- Groom modal ----------
@@ -1753,16 +2003,26 @@ async function saveModal(f) {
       .filter(function (a) { return (a.label || "").trim() || (a.url || "").trim(); })
       .map(function (a) { return { label: (a.label || "").trim(), url: (a.url || "").trim() }; }),
   };
+  // Remember the stored priority: a manual change is something auto-prioritize
+  // learns from, so after a successful save we ask why.
+  const editingId = modalState.editingId;
+  const stored = editingId ? state.items.find(function (i) { return i.id === editingId; }) : null;
+  const prevPriority = stored ? stored.priority : null;
   try {
     let data;
-    if (modalState.editingId) {
-      data = await api("PATCH", "/api/items/" + encodeURIComponent(modalState.editingId), body);
+    if (editingId) {
+      data = await api("PATCH", "/api/items/" + encodeURIComponent(editingId), body);
     } else {
       data = await api("POST", "/api/items", body);
     }
     state.items = data.items;
     closeModal();
     refresh();
+    refreshGit();
+    if (editingId && prevPriority && prevPriority !== body.priority &&
+        (body.status === "new" || body.status === "pending")) {
+      openWhyModal({ id: editingId, name: body.name, from: prevPriority, to: body.priority });
+    }
   } catch (e) {
     showModalError(f.errBox, e.message);
   }
@@ -1772,6 +2032,651 @@ function showModalError(errBox, msg) {
   errBox.append(h("span", { class: "etitle" }, "Could not save. "), msg);
   errBox.classList.add("show");
   errBox.scrollIntoView({ block: "nearest" });
+}
+
+/* ============================================================= *
+ *  Views: Backlog and Auto-prioritize.
+ * ============================================================= */
+function viewFromHash() {
+  return location.hash === "#prioritize" ? "prioritize" : "backlog";
+}
+function setView(name) {
+  state.view = name === "prioritize" ? "prioritize" : "backlog";
+  const isPz = state.view === "prioritize";
+  document.getElementById("view-backlog").hidden = isPz;
+  document.getElementById("view-prioritize").hidden = !isPz;
+  document.getElementById("tab-backlog").setAttribute("aria-selected", isPz ? "false" : "true");
+  document.getElementById("tab-prioritize").setAttribute("aria-selected", isPz ? "true" : "false");
+  // Mirror the tab in the hash so a reload stays put.
+  const want = isPz ? "#prioritize" : "";
+  if (location.hash !== want) {
+    try { history.replaceState(null, "", location.pathname + location.search + want); } catch (_) {}
+  }
+  closeRowMenu();
+  if (isPz) { renderPrioritize(); loadPrioritize(); }
+}
+
+/* Copy `text`, flash the outcome on `labelEl`, then restore `idle`. */
+function flashCopy(btn, labelEl, text, idle) {
+  copyToClipboard(text).then(function (ok) {
+    labelEl.textContent = ok ? "Copied" : "Copy failed";
+    btn.classList.add(ok ? "is-copied" : "is-failed");
+    setTimeout(function () {
+      labelEl.textContent = idle;
+      btn.classList.remove("is-copied", "is-failed");
+    }, 1400);
+  });
+}
+function copyPrioritizePrompt() {
+  const btn = document.getElementById("prioritize-btn");
+  flashCopy(btn, btn.querySelector(".prioritize-label"), prioritizePrompt(), "Auto-prioritize");
+}
+
+/* ---------- Auto-prioritize: state ----------
+   state.pz is whatever the server last returned. pzUI is what the operator has
+   done on screen and not yet sent: which rows are unticked, the reasons typed,
+   an unsaved goals draft. It survives re-renders and is pruned when a change
+   leaves the proposal. */
+const pzUI = {
+  rejected: new Set(),   // ids of changes the operator unticked
+  reasons: {},           // id -> "why not" text
+  goalsDraft: null,      // unsaved goals text; null when in sync with the file
+  goalsSaved: false,     // show "Saved" once, on the render after a save
+  busy: false,
+  error: null,
+  notice: null,
+  loadError: null,
+};
+let pzLoaded = "";       // JSON of the state last rendered; skips no-op re-renders
+
+function liveChanges() {
+  const p = state.pz && state.pz.proposal;
+  return p ? p.changes.filter(function (c) { return !c.stale; }) : [];
+}
+function acceptedIds() {
+  return liveChanges()
+    .filter(function (c) { return !pzUI.rejected.has(c.id); })
+    .map(function (c) { return c.id; });
+}
+function setPrioritize(pz) {
+  state.pz = pz;
+  pzLoaded = JSON.stringify(pz);
+  pzUI.loadError = null;
+  const live = new Set(liveChanges().map(function (c) { return c.id; }));
+  Array.from(pzUI.rejected).forEach(function (id) { if (!live.has(id)) pzUI.rejected.delete(id); });
+  Object.keys(pzUI.reasons).forEach(function (id) { if (!live.has(id)) delete pzUI.reasons[id]; });
+  syncPrioritizeCount();
+}
+function syncPrioritizeCount() {
+  const el = document.getElementById("prioritize-count");
+  const n = liveChanges().length;
+  el.hidden = n === 0;
+  el.textContent = n ? String(n) : "";
+  el.title = n ? n + (n === 1 ? " proposed change" : " proposed changes") + " to review" : "";
+}
+/* Fetched on boot, on switching to the tab, on window focus (the skill writes
+   the proposal while the operator is in Claude) and by Refresh. Never polled. */
+async function loadPrioritize() {
+  try {
+    const pz = await api("GET", "/api/prioritize");
+    // Nothing changed: don't rebuild the DOM under the operator's cursor.
+    if (JSON.stringify(pz) === pzLoaded && !pzUI.loadError) return;
+    setPrioritize(pz);
+    // What is on screen is now something new: an outcome message about the
+    // previous decision would read as if it were about this.
+    pzUI.notice = null;
+    pzUI.error = null;
+  } catch (e) {
+    pzUI.loadError = e.message;
+  }
+  if (state.view === "prioritize") renderPrioritize();
+}
+
+/* ---------- Auto-prioritize: render ---------- */
+function renderPrioritize() {
+  const root = document.getElementById("prioritize-root");
+  root.textContent = "";
+  if (!state.pz) {
+    root.append(h("div", { class: "panel" }, h("div", { class: "empty" },
+      pzUI.loadError
+        ? [h("div", { class: "big" }, "Could not load auto-prioritize"),
+           h("div", { class: "sub" }, pzUI.loadError),
+           h("button", { class: "btn", type: "button", onClick: loadPrioritize }, "Try again")]
+        : h("div", { class: "sub" }, "Loading…"))));
+    return;
+  }
+  if (pzUI.loadError) root.append(h("div", { class: "band error" }, "Could not refresh. " + pzUI.loadError));
+  if (pzUI.error) root.append(h("div", { class: "band error" }, pzUI.error));
+  if (pzUI.notice) root.append(h("div", { class: "band ok" }, pzUI.notice));
+  root.append(h("div", { class: "pz" },
+    proposalPanel(),
+    h("div", { class: "pz-side" }, goalsPanel(), learningsPanel())));
+}
+
+function proposalPanel() {
+  const p = state.pz.proposal;
+  const live = liveChanges();
+  const actions = h("div", { class: "panel-actions" },
+    h("button", { class: "btn ghost small", type: "button", onClick: loadPrioritize }, "Refresh"));
+  if (live.length) {
+    actions.append(
+      h("button", { class: "btn small", type: "button", id: "pz-reject-all",
+        onClick: openRejectAllModal }, "Reject all"),
+      h("button", { class: "btn small", type: "button", id: "pz-apply",
+        onClick: function () {
+          sendDecision(proposalDecisions(p.changes, acceptedIds(), pzUI.reasons, ""));
+        } }, "Apply selected"),
+      h("button", { class: "btn primary small", type: "button", id: "pz-accept-all",
+        title: "Apply every proposed change now",
+        onClick: function () {
+          const all = live.map(function (c) { return c.id; });
+          sendDecision(proposalDecisions(p.changes, all, {}, ""));
+        } }, "Accept all"));
+  } else if (p) {
+    // Nothing left that can be applied (all out of date, or nothing moved):
+    // an empty decision makes the server clear the proposal away.
+    actions.append(h("button", { class: "btn small", type: "button", id: "pz-dismiss",
+      onClick: function () { sendDecision({ accept: [], reject: [] }); } }, "Dismiss"));
+  }
+
+  const panel = h("section", { class: "panel", "aria-label": "Proposed changes" },
+    h("div", { class: "panel-head" },
+      h("div", null,
+        h("h2", null, "Proposed changes"),
+        h("div", { class: "sub" }, proposalSummary(p))),
+      actions));
+
+  if (!p) {
+    const goalsEmpty = !(state.pz.goals.text || "").trim();
+    const copyLabel = h("span", null, "Copy the prompt");
+    const copyBtn = h("button", { class: "btn", type: "button",
+      onClick: function () { flashCopy(copyBtn, copyLabel, prioritizePrompt(), "Copy the prompt"); } },
+      h("span", { class: "exec-ic", "aria-hidden": "true" }, "⧉"), copyLabel);
+    panel.append(h("div", { class: "panel-body" },
+      goalsEmpty ? h("div", { class: "band warn" },
+        "Write your outcome goals first. Auto-prioritize ranks against them, and stops without them.") : null,
+      h("div", { class: "empty" },
+        h("div", { class: "big" }, "Nothing to review yet"),
+        h("div", { class: "sub" },
+          "Copy the prompt and paste it into Claude. It scores every open item against " +
+          "your goals, then lists the priority changes it suggests here. Nothing changes " +
+          "until you accept it."),
+        copyBtn)));
+    return panel;
+  }
+
+  panel.append(spreadBlock(p));
+  if (!p.changes.length) {
+    panel.append(h("div", { class: "empty" },
+      h("div", { class: "big" }, "No changes suggested"),
+      h("div", { class: "sub" },
+        "Every open item is already at the level its score earns.")));
+    return panel;
+  }
+  const tbody = h("tbody");
+  p.changes.forEach(function (c) { appendChangeRow(tbody, c); });
+  panel.append(h("div", { class: "table-scroll" },
+    h("table", { class: "pz-table" },
+      h("thead", null, h("tr", null,
+        h("th", { class: "rail-col", "aria-hidden": "true" }),
+        h("th", { class: "select-col" }, h("span", { class: "sr-only" }, "Accept")),
+        h("th", null, "ID"),
+        h("th", null, "Item and reason"),
+        h("th", null, "Change"),
+        h("th", { class: "score-col" }, "Score"))),
+      tbody)));
+  syncDecisionButtons(panel);
+  return panel;
+}
+
+function proposalSummary(p) {
+  if (!p) return "No proposal waiting";
+  const live = liveChanges().length;
+  const stale = p.changes.length - live;
+  let text = live + (live === 1 ? " change" : " changes") + " across " + p.openCount +
+    " open items, suggested " + fmtTimestamp(p.generatedAt);
+  if (stale) text += ". " + stale + " out of date";
+  return text;
+}
+
+function spreadBlock(p) {
+  const projected = projectedDistribution(p.before, p.changes, acceptedIds());
+  return h("div", { class: "spread", id: "pz-spread" },
+    h("div", { class: "spread-label" }, "Now"), spreadRow(p.before, null),
+    h("div", { class: "spread-label" }, "After"), spreadRow(projected, p.before));
+}
+function spreadRow(counts, base) {
+  const bar = h("div", { class: "rail-bar", role: "img",
+    "aria-label": PRIORITY_FALLBACK.map(function (lv) {
+      return (counts[lv] || 0) + " " + lv; }).join(", ") });
+  const legend = h("div", { class: "spread-counts" });
+  PRIORITY_FALLBACK.forEach(function (lv) {
+    const n = counts[lv] || 0;
+    if (n) {
+      const seg = h("span");
+      seg.style.flex = n + " 1 0";
+      seg.style.setProperty("--c", "var(--pr-" + lv + ")");
+      bar.append(seg);
+    }
+    const sq = h("span", { class: "sq" });
+    sq.style.setProperty("--c", "var(--pr-" + lv + ")");
+    const item = h("span", { class: "lv" }, sq, h("span", { class: "n" }, String(n)), " " + lv);
+    if (base) {
+      const d = n - (base[lv] || 0);
+      if (d) item.append(h("span", { class: "delta" }, (d > 0 ? "+" : "−") + Math.abs(d)));
+    }
+    legend.append(item);
+  });
+  return h("div", { class: "spread-row" }, bar, legend);
+}
+/* Ticking a row only redraws the spread and the button label: rebuilding the
+   table would throw away the reason the operator is half-way through typing. */
+function syncSpread() {
+  const old = document.getElementById("pz-spread");
+  if (old && state.pz && state.pz.proposal) old.replaceWith(spreadBlock(state.pz.proposal));
+}
+function syncDecisionButtons(scope) {
+  const btn = (scope || document).querySelector("#pz-apply");
+  if (!btn) return;
+  const live = liveChanges().length;
+  btn.textContent = "Apply selected (" + acceptedIds().length + " of " + live + ")";
+}
+
+function appendChangeRow(tbody, c) {
+  const rejected = !c.stale && pzUI.rejected.has(c.id);
+  const tr = h("tr", { class: (c.stale ? "is-discarded" : "") + (rejected ? " is-rejected has-why" : "") });
+
+  // The rail shows where the item will end up: the new level while ticked.
+  const rail = h("td", { class: "rail-col" });
+  rail.style.setProperty("--c", "var(--pr-" + (rejected || c.stale ? c.from : c.to) + ")");
+
+  const check = h("input", { type: "checkbox", class: "row-check",
+    "aria-label": "Accept the change to " + c.id,
+    disabled: c.stale || null,
+    title: c.stale ? "Can't be applied: " + (c.staleReason || "out of date") : null,
+    onChange: function () { toggleChange(c, check.checked, tr, rail); } });
+  check.checked = !c.stale && !rejected;
+
+  const nameLine = h("div", { class: "nm" }, c.name);
+  const badges = h("span", { class: "badges" });
+  if (c.stale) {
+    badges.append(h("span", { class: "badge stale",
+      title: "Can't be applied: " + (c.staleReason || "out of date") }, "Out of date"));
+  }
+  if (c.liftedBy) {
+    badges.append(h("span", { class: "badge note",
+      title: "Raised because " + c.liftedBy + " depends on it. Its own score is " + c.score + "." },
+      "Blocks " + c.liftedBy));
+  }
+  if (c.capped) {
+    badges.append(h("span", { class: "badge note",
+      title: "It scored higher, but the level above is full." }, "Level full"));
+  }
+  if (c.floored) {
+    badges.append(h("span", { class: "badge note",
+      title: "Moved down so the lowest level is not left empty." }, "Lowest ranked"));
+  }
+  if (badges.childNodes.length) nameLine.append(badges);
+
+  const sc = c.scores || {};
+  tr.append(
+    rail,
+    h("td", { class: "select-cell" }, check),
+    h("td", { class: "id-cell mono" }, h("span", { class: "idtxt" }, c.id)),
+    h("td", { class: "name-cell" }, nameLine, h("div", { class: "pz-why" }, c.rationale)),
+    h("td", { class: "change-cell" },
+      h("span", { class: "tag priority-" + c.from }, c.from),
+      h("span", { class: "arrow", "aria-label": "to" }, "→"),
+      h("span", { class: "tag to priority-" + c.to }, c.to)),
+    h("td", { class: "score-cell mono",
+      title: "Goal alignment " + sc.goalAlignment + ", urgency " + sc.urgency +
+             ", leverage " + sc.leverage + " (each out of 10)" },
+      Number(c.effectiveScore != null ? c.effectiveScore : c.score).toFixed(1)));
+  tbody.append(tr);
+  if (rejected) tbody.append(whyRow(c));
+}
+function whyRow(c) {
+  const input = h("input", { type: "text", class: "why-in", value: pzUI.reasons[c.id] || "",
+    placeholder: "Why not? Auto-prioritize learns from your reason (optional)",
+    "aria-label": "Why reject the change to " + c.id,
+    onInput: function () { pzUI.reasons[c.id] = input.value; } });
+  const rail = h("td", { class: "rail-col" });
+  rail.style.setProperty("--c", "var(--pr-" + c.from + ")");
+  return h("tr", { class: "why-row" }, rail, h("td", { colspan: 5 }, input));
+}
+function toggleChange(c, accepted, tr, rail) {
+  if (accepted) pzUI.rejected.delete(c.id); else pzUI.rejected.add(c.id);
+  tr.classList.toggle("is-rejected", !accepted);
+  tr.classList.toggle("has-why", !accepted);
+  rail.style.setProperty("--c", "var(--pr-" + (accepted ? c.to : c.from) + ")");
+  const next = tr.nextElementSibling;
+  if (accepted) {
+    if (next && next.classList.contains("why-row")) next.remove();
+  } else {
+    const row = whyRow(c);
+    tr.after(row);
+    row.querySelector("input").focus();
+  }
+  syncSpread();
+  syncDecisionButtons();
+}
+
+/* ---------- Auto-prioritize: decisions ---------- */
+async function sendDecision(payload) {
+  if (pzUI.busy) return;
+  pzUI.busy = true;
+  pzUI.error = null;
+  pzUI.notice = null;
+  document.querySelectorAll("#view-prioritize .panel-actions .btn").forEach(function (b) {
+    b.disabled = true;
+  });
+  try {
+    const res = await api("POST", "/api/prioritize/decide", payload);
+    state.items = res.backlog.items;     // the Backlog tab must show the new priorities
+    setPrioritize(res.prioritize);
+    pzUI.notice = decisionNotice(res, payload);
+    refresh();
+  } catch (e) {
+    pzUI.error = e.message;
+  }
+  pzUI.busy = false;
+  renderPrioritize();
+  refreshGit();
+}
+function decisionNotice(res, payload) {
+  const skippedIds = {};
+  (res.skipped || []).forEach(function (s) { skippedIds[s.id] = true; });
+  const applied = (res.applied || []).length;
+  const kept = (payload.reject || []).filter(function (r) { return !skippedIds[r.id]; }).length;
+  const skipped = (res.skipped || []).length;
+  const parts = [];
+  if (applied) parts.push("Changed " + applied + (applied === 1 ? " priority." : " priorities."));
+  if (kept) parts.push("Kept " + kept + " as " + (kept === 1 ? "it was." : "they were."));
+  if (skipped) parts.push("Skipped " + skipped + " that " + (skipped === 1 ? "was" : "were") + " out of date.");
+  return parts.length ? parts.join(" ") : "Proposal cleared.";
+}
+
+function openRejectAllModal() {
+  const n = liveChanges().length;
+  if (!n) return;
+  closeRowMenu();
+  modalState = { kind: "reject-all", editingId: null };
+  const reasonIn = h("textarea", { class: "groom-in", id: "f-reject-reason",
+    placeholder: "e.g. these all assume the launch is in March; it moved to June" });
+  const form = h("form", { onSubmit: function (e) {
+      e.preventDefault();
+      const payload = proposalDecisions(state.pz.proposal.changes, [], pzUI.reasons, reasonIn.value);
+      closeModal();
+      sendDecision(payload);
+    } },
+    h("div", { class: "field" },
+      h("label", { for: "f-reject-reason" }, "Why reject them all?"),
+      reasonIn,
+      h("div", { class: "hint" },
+        "Optional. Saved with each rejected change so the next run can learn from it. " +
+        "A row where you already typed a reason keeps its own.")));
+  reasonIn.addEventListener("keydown", function (e) {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); form.requestSubmit(); }
+  });
+  const root = document.getElementById("modal-root");
+  root.textContent = "";
+  const scrim = h("div", { class: "scrim",
+    onClick: function (e) { if (e.target === scrim) closeModal(); } },
+    h("div", { class: "modal groom", role: "dialog", "aria-modal": "true",
+               "aria-label": "Reject all proposed changes" },
+      h("div", { class: "modal-head" },
+        h("div", null,
+          h("div", { class: "eyebrow" }, "Auto-prioritize"),
+          h("h2", null, "Reject all " + n + (n === 1 ? " change" : " changes")),
+          h("div", { class: "subject" }, "Every item keeps the priority it has now.")),
+        h("button", { class: "x", type: "button", "aria-label": "Close", onClick: closeModal }, "✕")),
+      h("div", { class: "modal-body" }, form),
+      h("div", { class: "modal-foot" },
+        h("button", { class: "btn", type: "button", onClick: closeModal }, "Cancel"),
+        h("button", { class: "btn primary", type: "submit",
+          onClick: function () { form.requestSubmit(); } }, "Reject all"))));
+  root.append(scrim);
+  setTimeout(function () { reasonIn.focus(); }, 0);
+}
+
+/* ---------- Why modal: a priority was changed by hand ----------
+   Asked after the save has already succeeded, so it can never block an edit.
+   Skip, Escape, the scrim and ✕ all still record the change, just without a
+   reason: the change itself is evidence of how the operator ranks. */
+function openWhyModal(change) {
+  closeRowMenu();
+  const errBox = h("div", { class: "modal-error" });
+  const reasonIn = h("textarea", { class: "groom-in", id: "f-why",
+    placeholder: "e.g. a customer demo depends on this next week" });
+  const skipBtn = h("button", { class: "btn", type: "button",
+    onClick: function () { submit(""); } }, "Skip");
+  const saveBtn = h("button", { class: "btn primary", type: "submit",
+    onClick: function () { form.requestSubmit(); } }, "Save reason");
+
+  let sent = false;
+  function record(reason) {
+    if (sent) return Promise.resolve();
+    sent = true;
+    return api("POST", "/api/prioritize/learnings",
+      { itemId: change.id, from: change.from, to: change.to, reason: reason })
+      .then(function (res) {
+        if (state.pz) { state.pz.learnings = res.learnings; pzLoaded = ""; }
+        refreshGit();
+        if (state.view === "prioritize") renderPrioritize();
+      });
+  }
+  function submit(reason) {
+    skipBtn.disabled = true;
+    saveBtn.disabled = true;
+    record(reason).then(function () {
+      if (modalState) modalState.onDismiss = null;
+      closeModal();
+    }, function (e) {
+      sent = false;
+      skipBtn.disabled = false;
+      saveBtn.disabled = false;
+      errBox.textContent = "";
+      errBox.append(h("span", { class: "etitle" }, "Could not save the reason. "), e.message);
+      errBox.classList.add("show");
+    });
+  }
+  modalState = { kind: "why", editingId: null,
+    onDismiss: function () { record("").catch(function () {}); } };
+
+  const form = h("form", { onSubmit: function (e) { e.preventDefault(); submit(reasonIn.value); } },
+    errBox,
+    h("div", { class: "why-change" },
+      h("span", { class: "tag priority-" + change.from }, change.from),
+      h("span", { class: "arrow", "aria-label": "to" }, "→"),
+      h("span", { class: "tag priority-" + change.to }, change.to)),
+    h("div", { class: "field" },
+      h("label", { for: "f-why" }, "Why?"),
+      reasonIn,
+      h("div", { class: "hint" },
+        "Optional. Auto-prioritize learns how you rank from this, so its next " +
+        "proposal is closer to what you would choose.")));
+  reasonIn.addEventListener("keydown", function (e) {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); form.requestSubmit(); }
+  });
+
+  const root = document.getElementById("modal-root");
+  root.textContent = "";
+  const scrim = h("div", { class: "scrim",
+    onClick: function (e) { if (e.target === scrim) closeModal(); } },
+    h("div", { class: "modal groom", role: "dialog", "aria-modal": "true",
+               "aria-label": "Why did the priority of " + change.id + " change" },
+      h("div", { class: "modal-head" },
+        h("div", null,
+          h("div", { class: "eyebrow" }, "Priority changed"),
+          h("h2", null, change.id),
+          h("div", { class: "subject" }, change.name)),
+        h("button", { class: "x", type: "button", "aria-label": "Close", onClick: closeModal }, "✕")),
+      h("div", { class: "modal-body" }, form),
+      h("div", { class: "modal-foot" }, skipBtn, saveBtn)));
+  root.append(scrim);
+  setTimeout(function () { reasonIn.focus(); }, 0);
+}
+
+/* ---------- Auto-prioritize: outcome goals ---------- */
+function goalsPanel() {
+  const stored = state.pz.goals.text || "";
+  const ta = h("textarea", { class: "goals-in", id: "goals-in", "aria-label": "Outcome goals",
+    placeholder: "What must this project achieve, for whom, and by when?\n\n" +
+      "For example:\n- 50 paying teams by June\n- A new user gets a first result in 5 minutes\n\n" +
+      "Not a goal this year: mobile apps." });
+  ta.value = pzUI.goalsDraft != null ? pzUI.goalsDraft : stored;
+  const msg = h("span", { class: "saved" }, pzUI.goalsSaved ? "Saved" : "");
+  pzUI.goalsSaved = false;
+  const saveBtn = h("button", { class: "btn primary small", type: "button", id: "goals-save",
+    onClick: save }, "Save goals");
+  const dirty = function () { return ta.value.trim() !== stored.trim(); };
+  saveBtn.disabled = !dirty();
+  ta.addEventListener("input", function () {
+    pzUI.goalsDraft = dirty() ? ta.value : null;
+    saveBtn.disabled = !dirty();
+    msg.textContent = "";
+  });
+  const errBox = h("div", { class: "band error", hidden: true });
+
+  async function save() {
+    saveBtn.disabled = true;
+    try {
+      const pz = await api("PUT", "/api/prioritize/goals", { text: ta.value });
+      pzUI.goalsDraft = null;
+      pzUI.goalsSaved = true;
+      setPrioritize(pz);
+      renderPrioritize();
+      refreshGit();
+    } catch (e) {
+      errBox.hidden = false;
+      errBox.textContent = "Could not save the goals. " + e.message;
+      saveBtn.disabled = !dirty();
+    }
+  }
+
+  return h("section", { class: "panel", "aria-label": "Outcome goals" },
+    h("div", { class: "panel-head" },
+      h("div", null,
+        h("h2", null, "Outcome goals"),
+        h("div", { class: "sub" }, "Every open item is ranked against these."))),
+    h("div", { class: "panel-body" },
+      errBox,
+      ta,
+      h("div", { class: "goals-foot" },
+        h("span", { class: "path mono" }, state.pz.goals.path),
+        h("span", { class: "right" }, msg, saveBtn))));
+}
+
+/* ---------- Auto-prioritize: learnings ---------- */
+function learningsPanel() {
+  const learn = state.pz.learnings || { principles: [], events: [] };
+  const body = h("div", { class: "panel-body learn-body" });
+  if (!learn.principles.length && !learn.events.length) {
+    body.append(h("div", { class: "detail-empty" },
+      "Nothing yet. When you reject a suggested change, or change a priority by hand, " +
+      "your reason is kept here and used on the next run."));
+  }
+  if (learn.principles.length) {
+    const list = h("ul", { class: "learn-list" });
+    learn.principles.forEach(function (pr) {
+      list.append(h("li", null,
+        h("div", { class: "learn-main" }, pr.text,
+          h("div", { class: "meta" }, "Rule since " + String(pr.createdAt || "").slice(0, 10))),
+        deleteLearningBtn(pr.id, "Delete this rule",
+          "Delete this rule? Auto-prioritize will stop following it.")));
+    });
+    body.append(h("div", { class: "learn-group" },
+      h("div", { class: "detail-label" }, "Rules"), list));
+  }
+  if (learn.events.length) {
+    const list = h("ul", { class: "learn-list" });
+    learn.events.slice().reverse().forEach(function (ev) {
+      const what = ev.source === "manual-change"
+        ? "You changed it from " + ev.from + " to " + ev.to + "."
+        : "You kept it at " + ev.to + ". Suggested: " + ev.proposed + ".";
+      list.append(h("li", null,
+        h("div", { class: "learn-main" },
+          h("div", { class: "who" }, h("span", { class: "mono" }, ev.itemId), " " + (ev.itemName || "")),
+          h("div", { class: "meta" }, what + " " + String(ev.at || "").slice(0, 10) +
+            (ev.distilled ? ". Now part of a rule." : "")),
+          ev.reason
+            ? h("div", { class: "reason" }, ev.reason)
+            : h("div", { class: "reason none" }, "No reason given")),
+        deleteLearningBtn(ev.id, "Delete this decision", null)));
+    });
+    body.append(h("div", { class: "learn-group" },
+      h("div", { class: "detail-label" }, "Your decisions"), list));
+  }
+  return h("section", { class: "panel", "aria-label": "What auto-prioritize has learned" },
+    h("div", { class: "panel-head" },
+      h("div", null,
+        h("h2", null, "What it has learned"),
+        h("div", { class: "sub" }, "From the changes you rejected and the priorities you set by hand."))),
+    body);
+}
+function deleteLearningBtn(id, label, confirmText) {
+  return h("button", { class: "art-remove", type: "button", "aria-label": label + " (" + id + ")",
+    title: label,
+    onClick: function () {
+      if (confirmText && !confirm(confirmText)) return;
+      deleteLearning(id);
+    } }, "✕");
+}
+async function deleteLearning(id) {
+  pzUI.notice = null;
+  try {
+    const res = await api("DELETE", "/api/prioritize/learnings/" + encodeURIComponent(id));
+    state.pz.learnings = res.learnings;
+    pzLoaded = "";
+    pzUI.error = null;
+  } catch (e) {
+    pzUI.error = "Could not delete " + id + ". " + e.message;
+  }
+  renderPrioritize();
+  refreshGit();
+}
+
+/* ---------- Commit readout ----------
+   The server commits the editor's own files by itself, a few seconds after
+   the last edit. This only reports it, and offers "Commit now". It is polled
+   only while there is something waiting. */
+let gitTimer = null;
+async function refreshGit() {
+  let st = null;
+  try { st = await api("GET", "/api/git"); } catch (_) { st = null; }
+  renderGit(st);
+  const waiting = !!st && (st.state === "pending" || st.state === "held");
+  if (waiting && !gitTimer) gitTimer = setInterval(refreshGit, 5000);
+  if (!waiting && gitTimer) { clearInterval(gitTimer); gitTimer = null; }
+}
+function renderGit(st) {
+  const el = document.getElementById("git-status");
+  el.textContent = "";
+  el.className = "git-status";
+  if (!st || st.state === "off" || (st.state === "clean" && !st.commit)) {
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  el.classList.add(st.state);
+  el.append(h("span", { class: "dot", "aria-hidden": "true" }));
+  if (st.state === "clean") {
+    el.append(h("span", null, "Committed ", h("span", { class: "hash" }, st.commit),
+      st.branch ? " on " + st.branch : ""));
+    return;
+  }
+  if (st.state === "pending") {
+    el.append(h("span", null,
+      st.pending + (st.pending === 1 ? " change" : " changes") + " to commit"));
+  } else {
+    el.append(h("span", null, "Not committed: " + (st.reason || "unknown reason")));
+  }
+  el.append(h("button", { class: "link-btn", type: "button", id: "commit-now",
+    onClick: commitNow }, st.state === "pending" ? "Commit now" : "Try again"));
+}
+async function commitNow() {
+  try { renderGit(await api("POST", "/api/git/commit")); } catch (_) {}
+  refreshGit();
 }
 
 /* ---------- Theme toggle (exercises the :root[data-theme] hook) ---------- */
@@ -1800,6 +2705,13 @@ async function boot() {
   document.getElementById("new-btn").addEventListener("click", function () { openModal(null); });
   document.getElementById("implement-btn")
     .addEventListener("click", copySelectedImplementPrompt);
+  document.getElementById("prioritize-btn").addEventListener("click", copyPrioritizePrompt);
+  document.getElementById("tab-backlog").addEventListener("click", function () { setView("backlog"); });
+  document.getElementById("tab-prioritize").addEventListener("click", function () { setView("prioritize"); });
+  window.addEventListener("hashchange", function () { setView(viewFromHash()); });
+  // The skill writes its proposal while the operator is over in Claude, so
+  // coming back to this window is the moment to look for one.
+  window.addEventListener("focus", function () { loadPrioritize(); refreshGit(); });
   const searchInput = document.getElementById("search");
   searchInput.addEventListener("input", function (e) {
     state.search = e.target.value; persistView(); renderBody();
@@ -1852,6 +2764,10 @@ async function boot() {
   buildChips();
   buildHead();
   refresh();
+
+  setView(viewFromHash());
+  if (state.view !== "prioritize") loadPrioritize();   // for the tab's count badge
+  refreshGit();
 }
 
 boot();

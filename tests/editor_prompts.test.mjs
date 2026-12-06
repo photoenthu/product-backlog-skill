@@ -24,6 +24,9 @@ const backlogPrompt = extract("backlogPrompt");
 const groomPrompt = extract("groomPrompt");
 const implementPrompt = extract("implementPrompt");
 const sortBacklogIds = extract("sortBacklogIds");
+const prioritizePrompt = extract("prioritizePrompt");
+const proposalDecisions = extract("proposalDecisions");
+const projectedDistribution = extract("projectedDistribution");
 
 /* ---------- Whole-script parse guard ----------
  *
@@ -59,7 +62,8 @@ assert.doesNotThrow(
 // a bug the sentinel-block extraction above can never see, since it only
 // looks at the helper's own definition. `>=` rather than `=== 2` because a
 // helper legitimately gaining a second call site later must not fail this.
-for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBacklogIds"]) {
+for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBacklogIds",
+                    "prioritizePrompt", "proposalDecisions", "projectedDistribution"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
   assert.ok(
     occurrences >= 2,
@@ -250,5 +254,111 @@ const all = [
 assert.equal(new Set(all).size, 3, "the three prompts must be distinct");
 assert.ok(!groomPrompt("BL-1", "c").includes("master-backlog-executor"));
 assert.ok(!implementPrompt(["BL-1"]).includes("backlog-analyzer"));
+
+/* ---------- Auto-prioritize: header button + review tab ---------- */
+
+// The header button's prompt. The auto-prioritize template skill triggers on
+// this exact sentence; rename one, update the other.
+assert.equal(prioritizePrompt(), "Run the /auto-prioritize skill.");
+for (const other of all) {
+  assert.notEqual(prioritizePrompt(), other);
+  assert.ok(!other.includes("auto-prioritize"));
+}
+for (const skill of ["pr-from-backlog", "backlog-analyzer", "master-backlog-executor"]) {
+  assert.ok(!prioritizePrompt().includes(skill));
+}
+
+// proposalDecisions: what the review tab POSTs to /api/prioritize/decide.
+const changes = [
+  { id: "BL-1", from: "medium", to: "high" },
+  { id: "BL-2", from: "high", to: "low" },
+  { id: "BL-3", from: "low", to: "critical", stale: true },
+  { id: "BL-4", from: "medium", to: "low", stale: false },
+];
+
+// Accept all: every change that can still be applied. A stale one is in
+// neither list — the server would only skip it.
+assert.deepEqual(proposalDecisions(changes, ["BL-1", "BL-2", "BL-3", "BL-4"], {}, ""), {
+  accept: ["BL-1", "BL-2", "BL-4"],
+  reject: [],
+});
+
+// Reject all, one shared reason.
+assert.deepEqual(proposalDecisions(changes, [], {}, "  wrong quarter  "), {
+  accept: [],
+  reject: [
+    { id: "BL-1", reason: "wrong quarter" },
+    { id: "BL-2", reason: "wrong quarter" },
+    { id: "BL-4", reason: "wrong quarter" },
+  ],
+});
+
+// Mixed: a row's own reason beats the shared one; a blank own reason falls
+// back to it; with neither, the reason is the empty string, never undefined.
+assert.deepEqual(
+  proposalDecisions(changes, ["BL-1"], { "BL-2": " customer is waiting ", "BL-4": "   " }, "later"),
+  {
+    accept: ["BL-1"],
+    reject: [
+      { id: "BL-2", reason: "customer is waiting" },
+      { id: "BL-4", reason: "later" },
+    ],
+  },
+);
+assert.deepEqual(proposalDecisions(changes, ["BL-1", "BL-4"], {}, undefined), {
+  accept: ["BL-1", "BL-4"],
+  reject: [{ id: "BL-2", reason: "" }],
+});
+
+// A reason typed for a row that was then re-ticked is not sent.
+assert.deepEqual(
+  proposalDecisions(changes, ["BL-1", "BL-2", "BL-4"], { "BL-2": "changed my mind" }, ""),
+  { accept: ["BL-1", "BL-2", "BL-4"], reject: [] },
+);
+
+// An accepted id that is not in the proposal is ignored; empty inputs are safe.
+assert.deepEqual(proposalDecisions(changes.slice(0, 1), ["BL-1", "BL-9"], {}, ""), {
+  accept: ["BL-1"],
+  reject: [],
+});
+assert.deepEqual(proposalDecisions([], [], {}, ""), { accept: [], reject: [] });
+assert.deepEqual(proposalDecisions(null, null, null, null), { accept: [], reject: [] });
+
+// Does not mutate its inputs.
+const reasonsIn = { "BL-2": " x " };
+const acceptedIn = ["BL-1"];
+const changesIn = JSON.stringify(changes);
+proposalDecisions(changes, acceptedIn, reasonsIn, "y");
+assert.deepEqual(reasonsIn, { "BL-2": " x " });
+assert.deepEqual(acceptedIn, ["BL-1"]);
+assert.equal(JSON.stringify(changes), changesIn);
+
+// projectedDistribution: the "after your choices" rail under the proposal.
+const before = { critical: 0, high: 1, medium: 2, low: 1 };
+
+// Nothing accepted: exactly what is there now (and a copy, not the same object).
+assert.deepEqual(projectedDistribution(before, changes, []), before);
+assert.notEqual(projectedDistribution(before, changes, []), before);
+
+// Everything accepted: BL-1 medium->high, BL-2 high->low, BL-4 medium->low.
+// BL-3 is stale, so it never moves even when "accepted".
+assert.deepEqual(projectedDistribution(before, changes, ["BL-1", "BL-2", "BL-3", "BL-4"]), {
+  critical: 0, high: 1, medium: 0, low: 3,
+});
+
+// One accepted.
+assert.deepEqual(projectedDistribution(before, changes, ["BL-1"]), {
+  critical: 0, high: 2, medium: 1, low: 1,
+});
+
+// The total never changes: a change only moves an item between levels.
+const total = (d) => d.critical + d.high + d.medium + d.low;
+assert.equal(total(projectedDistribution(before, changes, ["BL-2", "BL-4"])), total(before));
+
+// Missing levels count as zero; the input is not mutated.
+assert.deepEqual(projectedDistribution({ medium: 1 }, [{ id: "BL-1", from: "medium", to: "high" }], ["BL-1"]), {
+  critical: 0, high: 1, medium: 0, low: 0,
+});
+assert.deepEqual(before, { critical: 0, high: 1, medium: 2, low: 1 });
 
 console.log("editor_prompts.test.mjs: all assertions passed");
