@@ -271,13 +271,30 @@ python3 "$BL" prioritize-learn   "$BACKLOG" --principle "TEXT" [--from L-001,L-0
 - **`prioritize-learn`** adds one principle and marks the `--from` events
   `distilled: true`. An unknown event id exits 1 and writes nothing.
 
-Added after a trial run of the skill showed a re-run could propose undoing a
-decision the operator had already made: `prioritize-propose` also prints one
-`reverses: <id> <from> -> <to> | <event id> <date> | you kept it at|set it to <level> | <reason>`
-line for every change whose item is still at the level the operator's latest
-learning event put it at (`prioritize.reversals`). Nothing is blocked. The skill
-must either name a fact that is new since the event or correct its scores, and
-the report lists whatever reversals remain.
+### Standing decisions (added after trialling the skill)
+
+Two trial runs of the skill by a fresh agent changed the design here. In the
+first, a re-run proposed undoing decisions the operator had already made and
+explained. Telling the skill, in prose, to honour them made the second agent
+bend its scores until items landed where the operator had put them, so the
+scores shown in the tab were no longer honest. The rule therefore moved into
+code:
+
+- `standing_decisions(backlog_path, data)`: for each open item, its latest
+  learning event, if the item is still at that event's `to` level. A distilled
+  event still counts.
+- `build_proposal(..., decisions=…)` step 7: a change to such an item goes to a
+  new `held` list (`id`, `name`, `priority`, `wouldBe`, `score`, `rationale`,
+  `decision`) instead of `changes`, unless its scores entry carries
+  `reconsider`, the fact that is new since the decision. A reopened change
+  carries `reverses` (the decision) and `reconsider`. `after` counts a held
+  item where it stays, so holds can take a level past its ceiling and can break
+  the blocker invariant, exactly as a rejected row can.
+- `prioritize-context` gains `decisions`. `prioritize-propose` prints a
+  `held:` line per held item and a `reverses:` line per reopened decision.
+- The tab lists held items under the table ("kept where you put them") and
+  shows the earlier decision and the new fact on a reopened row.
+- Releasing a decision: delete the learning in the tab, or move the item.
 
 `backlog.py`'s `__version__` goes from `1.0` to `1.1`.
 

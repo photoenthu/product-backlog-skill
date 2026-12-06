@@ -711,6 +711,22 @@ table.pz-table { min-width: 620px; }
 .change-cell { white-space: nowrap; }
 .change-cell .arrow { color: var(--faint); margin: 0 7px; }
 .pz-why { color: var(--muted); font-size: 12.5px; margin-top: 3px; overflow-wrap: anywhere; }
+/* The operator's own earlier decision, beside a change that reopens it. */
+.pz-prior {
+  font-size: 12.5px; margin-top: 6px; padding: 5px 9px; overflow-wrap: anywhere;
+  border-left: 2px solid var(--warn); background: var(--surface-2); color: var(--text);
+  border-radius: 0 7px 7px 0;
+}
+.pz-prior .quiet { color: var(--muted); }
+.badge.prior { --c: var(--warn); }
+.pz-held { border-top: 1px solid var(--border); padding: 14px 18px 16px; }
+.pz-held h3 { margin: 0; font-size: 13px; font-weight: 700; }
+.pz-held .sub { font-size: 12.5px; color: var(--muted); margin: 2px 0 8px; }
+.pz-held ul { list-style: none; margin: 0; padding: 0; }
+.pz-held li { font-size: 12.5px; padding: 5px 0; overflow-wrap: anywhere; }
+.pz-held li + li { border-top: 1px dashed var(--border); }
+.pz-held .idtxt { margin-right: 6px; }
+.pz-held .quiet { color: var(--muted); }
 .score-cell { font-size: 13px; white-space: nowrap; cursor: help; }
 .badge.note { --c: var(--muted); }
 .badge.stale { --c: var(--warn); }
@@ -2206,11 +2222,14 @@ function proposalPanel() {
   }
 
   panel.append(spreadBlock(p));
+  const held = heldBlock(p);
   if (!p.changes.length) {
     panel.append(h("div", { class: "empty" },
       h("div", { class: "big" }, "No changes suggested"),
-      h("div", { class: "sub" },
-        "Every open item is already at the level its score earns.")));
+      h("div", { class: "sub" }, held
+        ? "Every other open item is already at the level its score earns."
+        : "Every open item is already at the level its score earns.")));
+    if (held) panel.append(held);
     return panel;
   }
   const tbody = h("tbody");
@@ -2225,8 +2244,39 @@ function proposalPanel() {
         h("th", null, "Change"),
         h("th", { class: "score-col" }, "Score"))),
       tbody)));
+  if (held) panel.append(held);
   syncDecisionButtons(panel);
   return panel;
+}
+
+/* What the operator decided earlier, in one sentence. `d` is a standing
+   decision: { event, at, source, level, reason }. */
+function decisionText(d) {
+  const when = String(d.at || "").slice(0, 10);
+  return "You " + (d.source === "proposal-rejected" ? "kept this at " : "set this to ") +
+    d.level + (when ? " on " + when : "") + ".";
+}
+/* Items the scores would move, left where the operator put them. Not changes:
+   nothing to accept or reject, shown so the hold is never silent. */
+function heldBlock(p) {
+  const held = p.held || [];
+  if (!held.length) return null;
+  const list = h("ul");
+  held.forEach(function (x) {
+    const d = x.decision || {};
+    list.append(h("li", null,
+      h("span", { class: "idtxt mono" }, x.id), x.name,
+      h("div", { class: "quiet" },
+        decisionText(d) + (d.reason ? " “" + d.reason + "”" : "") +
+        " The scores alone would say " + x.wouldBe + ": " + x.rationale)));
+  });
+  return h("div", { class: "pz-held", id: "pz-held" },
+    h("h3", null, held.length === 1
+      ? "1 item kept where you put it" : held.length + " items kept where you put them"),
+    h("div", { class: "sub" },
+      "Your own earlier decisions stand until something changes. To let one be re-ranked, " +
+      "delete it from “What it has learned”."),
+    list);
 }
 
 function proposalSummary(p) {
@@ -2236,6 +2286,8 @@ function proposalSummary(p) {
   let text = live + (live === 1 ? " change" : " changes") + " across " + p.openCount +
     " open items, suggested " + fmtTimestamp(p.generatedAt);
   if (stale) text += ". " + stale + " out of date";
+  const held = (p.held || []).length;
+  if (held) text += ". " + held + " kept where you put " + (held === 1 ? "it" : "them");
   return text;
 }
 
@@ -2316,14 +2368,25 @@ function appendChangeRow(tbody, c) {
     badges.append(h("span", { class: "badge note",
       title: "Moved down so the lowest level is not left empty." }, "Lowest ranked"));
   }
+  if (c.reverses) {
+    badges.append(h("span", { class: "badge prior",
+      title: "This change goes against a decision you made earlier." }, "Reopens your decision"));
+  }
   if (badges.childNodes.length) nameLine.append(badges);
+
+  const reason = h("td", { class: "name-cell" }, nameLine, h("div", { class: "pz-why" }, c.rationale));
+  if (c.reverses) {
+    reason.append(h("div", { class: "pz-prior" },
+      decisionText(c.reverses) + (c.reverses.reason ? " “" + c.reverses.reason + "”" : ""),
+      h("div", null, h("span", { class: "quiet" }, "What has changed since: "), c.reconsider)));
+  }
 
   const sc = c.scores || {};
   tr.append(
     rail,
     h("td", { class: "select-cell" }, check),
     h("td", { class: "id-cell mono" }, h("span", { class: "idtxt" }, c.id)),
-    h("td", { class: "name-cell" }, nameLine, h("div", { class: "pz-why" }, c.rationale)),
+    reason,
     h("td", { class: "change-cell" },
       h("span", { class: "tag priority-" + c.from }, c.from),
       h("span", { class: "arrow", "aria-label": "to" }, "→"),

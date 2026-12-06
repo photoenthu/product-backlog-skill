@@ -222,7 +222,7 @@ A batch of unrelated items, hands-off?   → master-backlog-executor
 
 `master-backlog-executor` calls `pr-from-backlog` under the hood, one subagent per item, strictly sequential, and merges every report into one summary at the end.
 
-`auto-prioritize` is the one skill you normally start from the browser: the backlog editor's **Auto-prioritize** button copies `Run the /auto-prioritize skill.` to the clipboard for you to paste into a session. The skill never changes a priority itself. It writes a proposal; the editor's Auto-prioritize tab shows each change with its reason, you tick the ones you accept (or use **Accept all** / **Reject all**), and the editor applies them. When you reject one it asks why, and when you change a priority by hand in the main table it asks why too — both answers feed the next run.
+`auto-prioritize` is the one skill you normally start from the browser: the backlog editor's **Auto-prioritize** button copies `Run the /auto-prioritize skill.` to the clipboard for you to paste into a session. The skill never changes a priority itself. It writes a proposal; the editor's Auto-prioritize tab shows each change with its reason, you tick the ones you accept (or use **Accept all** / **Reject all**), and the editor applies them. When you reject one it asks why, and when you change a priority by hand in the main table it asks why too — both answers feed the next run. An item you have placed yourself stays where you put it on later runs, unless the skill can name something that has changed since.
 
 ---
 

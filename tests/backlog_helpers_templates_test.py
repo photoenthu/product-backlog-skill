@@ -136,7 +136,7 @@ class AutoPrioritizeContractTest(_Backlog):
         self.assertEqual(r.returncode, 0, r.stderr)
         ctx = json.loads(r.stdout)
         for key in ("goals", "goalsPath", "items", "dependents", "distribution",
-                    "closedCount", "learnings", "pendingProposal", "defaults"):
+                    "closedCount", "learnings", "decisions", "pendingProposal", "defaults"):
             self.assertIn(key, ctx)
         self.assertEqual([i["id"] for i in ctx["items"]], [a, b])
         self.assertEqual(ctx["dependents"], {a: [b]})
@@ -155,19 +155,19 @@ class AutoPrioritizeContractTest(_Backlog):
         proposal = json.loads(
             (self.path.parent / "auto-prioritize" / "proposal.json").read_text())
         self.assertEqual(set(proposal), {"version", "generatedAt", "settings", "openCount",
-                                         "before", "after", "changes", "unchanged"})
+                                         "before", "after", "changes", "unchanged", "held"})
         self.assertTrue(proposal["changes"])
         for change in proposal["changes"]:
             self.assertEqual(set(change), {"id", "name", "from", "to", "score",
                                            "effectiveScore", "scores", "rationale",
-                                           "liftedBy", "capped", "floored"})
+                                           "liftedBy", "capped", "floored",
+                                           "reverses", "reconsider"})
         self.assertEqual((self.path.parent / "auto-prioritize" / ".gitignore").read_text(),
                          "proposal.json\n")
         # The skill never changes a priority: the backlog is untouched.
         self.assertEqual(self.get(b)["priority"], "low")
 
-    def test_propose_names_changes_that_reverse_an_operator_decision(self):
-        """SKILL.md Step 5 acts on `reverses:` lines. Pin their shape."""
+    def _decided_low(self):
         a = self.add("--name", "Kept low on purpose", "--priority", "low")
         learnings = self.path.parent / "auto-prioritize" / "learnings.json"
         learnings.parent.mkdir(parents=True)
@@ -176,15 +176,41 @@ class AutoPrioritizeContractTest(_Backlog):
             "events": [{"id": "L-001", "at": "2026-11-02T09:00:00-05:00",
                         "source": "manual-change", "itemId": a, "itemName": "Kept low on purpose",
                         "from": "high", "proposed": None, "to": "low",
-                        "reason": "Nobody asked for it.", "distilled": False}]}))
+                        "reason": "Nobody asked for it.", "distilled": True}]}))
+        return a
+
+    def _propose(self, entry):
         scores = Path(self._dir.name) / "scores.json"
-        scores.write_text(json.dumps({"items": [
-            {"id": a, "goalAlignment": 9, "urgency": 9, "leverage": 9, "rationale": "Core."}]}))
+        scores.write_text(json.dumps({"items": [entry]}))
         r = _run(CLI, "prioritize-propose", self.path, "--scores", scores)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.splitlines()[-1],
-                         f"reverses: {a} low -> critical | L-001 2026-11-02 | "
-                         "you set it to low | Nobody asked for it.")
+        return r.stdout.splitlines()
+
+    def test_an_operator_decision_is_held(self):
+        """SKILL.md: the operator's decision on an item stands, in code. Pin the
+        `decisions` the skill reads and the `held:` line it reports from."""
+        a = self._decided_low()
+        ctx = json.loads(_run(CLI, "prioritize-context", self.path).stdout)
+        self.assertEqual(ctx["decisions"], [{
+            "itemId": a, "event": "L-001", "at": "2026-11-02T09:00:00-05:00",
+            "source": "manual-change", "level": "low", "reason": "Nobody asked for it."}])
+        out = self._propose({"id": a, "goalAlignment": 9, "urgency": 9, "leverage": 9,
+                             "rationale": "Core."})
+        self.assertEqual(out[0], "ok: 0 proposed changes across 1 open items, "
+                                 "1 kept where the operator put it")
+        self.assertEqual(out[-1], f"held: {a} stays at low | L-001 2026-11-02 | "
+                                  "you set it to low | Nobody asked for it. | "
+                                  "scores alone say critical")
+        self.assertEqual(self.get(a)["priority"], "low")
+
+    def test_reconsider_reopens_an_operator_decision(self):
+        a = self._decided_low()
+        out = self._propose({"id": a, "goalAlignment": 9, "urgency": 9, "leverage": 9,
+                             "rationale": "Core.", "reconsider": "Two customers asked."})
+        self.assertEqual(out[0], "ok: 1 proposed change across 1 open items")
+        self.assertEqual(out[-1], f"reverses: {a} low -> critical | L-001 2026-11-02 | "
+                                  "you set it to low | Nobody asked for it. | "
+                                  "new: Two customers asked.")
 
     def test_learn(self):
         r = _run(CLI, "prioritize-learn", self.path, "--principle", "Security stays high.")

@@ -350,6 +350,11 @@ def validate_scores(scores, data: dict) -> list:
         if not isinstance(why, str) or not why.strip() or len(why.strip()) > MAX_RATIONALE:
             problems.append(
                 f"{iid}: rationale must be 1 to {MAX_RATIONALE} characters of text")
+        again = entry.get("reconsider")
+        if again is not None and (not isinstance(again, str)
+                                  or len(again.strip()) > MAX_RATIONALE):
+            problems.append(
+                f"{iid}: reconsider must be text of at most {MAX_RATIONALE} characters")
     missing = [it["id"] for it in open_items(data) if it["id"] not in seen]
     if missing:
         problems.append(f"not scored: {', '.join(missing)}")
@@ -368,7 +373,31 @@ def _threshold_level(score: float) -> str:
     return "low"
 
 
-def build_proposal(data: dict, scores, settings=None, now=None) -> dict:
+def standing_decisions(backlog_path, data: dict) -> dict:
+    """item id -> the operator's own latest decision on an open item, while the
+    item is still at the level that decision put it at.
+
+    A decision is a learning event: a proposed change the operator rejected, or
+    a priority they changed by hand. Its `to` is the level they chose. Once the
+    item has moved off that level by another route, the decision no longer
+    describes it and is not listed. A distilled event still counts: distilling
+    turns the reasoning into a principle, it does not withdraw the decision."""
+    latest: dict = {}
+    for event in load_learnings(backlog_path)["events"]:
+        if isinstance(event, dict) and isinstance(event.get("itemId"), str):
+            latest[event["itemId"]] = event          # events are stored oldest first
+    out: dict = {}
+    for item in open_items(data):
+        event = latest.get(item["id"])
+        if event is None or event.get("to") != item["priority"]:
+            continue
+        out[item["id"]] = {"event": event.get("id"), "at": event.get("at"),
+                           "source": event.get("source"), "level": item["priority"],
+                           "reason": event.get("reason") or ""}
+    return out
+
+
+def build_proposal(data: dict, scores, settings=None, now=None, decisions=None) -> dict:
     """Turn AI scores into a proposal. Deterministic: same inputs, same output.
 
     1. own score      weighted mean of the three dimensions, 0..10
@@ -379,9 +408,16 @@ def build_proposal(data: dict, scores, settings=None, now=None) -> dict:
     5. ceilings       critical and high are capped; overflow moves down
     6. floor          the bottom of the ranking is low, at least this many
 
+    7. decisions      an item the operator has placed themselves is HELD there
+                      (`decisions`, from standing_decisions): it is listed in
+                      `held`, not `changes`, unless its scores entry carries
+                      `reconsider`, the fact that is new since that decision
+
     Steps 4-6 assign levels monotonically along the ranking, and step 3 ranks a
     blocker at or ahead of its dependents, so an open item is never at a lower
-    level than an open item that depends on it.
+    level than an open item that depends on it. Step 7 can break that, and can
+    take a level past its ceiling, exactly as a rejected row can: the operator's
+    own decision outranks the arithmetic.
     """
     settings = normalize_settings(settings)
     problems = validate_scores(scores, data)
@@ -448,13 +484,23 @@ def build_proposal(data: dict, scores, settings=None, now=None) -> dict:
             level[iid] = "low"
             floored.add(iid)
 
-    changes, unchanged = [], []
+    decisions = decisions or {}
+    changes, unchanged, held = [], [], []
     for iid in rank:
         item = by_id[iid]
         why = entry[iid]["rationale"].strip()
         if level[iid] == item["priority"]:
             unchanged.append({"id": iid, "priority": item["priority"],
                               "score": own[iid], "rationale": why})
+            continue
+        decision = decisions.get(iid)
+        again = (entry[iid].get("reconsider") or "").strip() if decision else ""
+        if decision and not again:
+            held.append({"id": iid, "name": item["name"], "priority": item["priority"],
+                         "wouldBe": level[iid], "score": own[iid], "rationale": why,
+                         "decision": dict(decision)})
+            counts[level[iid]] -= 1
+            counts[item["priority"]] += 1
             continue
         changes.append({
             "id": iid,
@@ -468,6 +514,8 @@ def build_proposal(data: dict, scores, settings=None, now=None) -> dict:
             "liftedBy": lifted[iid],
             "capped": iid in capped,
             "floored": iid in floored,
+            "reverses": dict(decision) if decision else None,
+            "reconsider": again,
         })
 
     return {
@@ -479,6 +527,7 @@ def build_proposal(data: dict, scores, settings=None, now=None) -> dict:
         "after": counts,
         "changes": changes,
         "unchanged": unchanged,
+        "held": held,
     }
 
 
@@ -536,31 +585,6 @@ def annotate_stale(proposal: dict, data: dict) -> dict:
             after[change["from"]] -= 1
             after[change["to"]] += 1
     out["before"], out["after"] = before, after
-    return out
-
-
-def reversals(backlog_path, proposal: dict) -> list:
-    """Proposed changes that move an item away from the level the operator
-    last put it at.
-
-    The operator's latest decision on an item (a rejected proposal, or a
-    priority changed by hand) is a learning event whose `to` is the level they
-    chose. If the item is still at that level and the proposal moves it, the
-    proposal goes against that decision. Nothing is blocked: the caller is told,
-    so the change can be justified by a new fact or the scores corrected."""
-    latest: dict = {}
-    for event in load_learnings(backlog_path)["events"]:
-        if isinstance(event, dict) and isinstance(event.get("itemId"), str):
-            latest[event["itemId"]] = event          # events are stored oldest first
-    out = []
-    for change in proposal.get("changes", []):
-        event = latest.get(change["id"])
-        if event is None or event.get("to") != change["from"]:
-            continue
-        out.append({"id": change["id"], "name": change.get("name", ""),
-                    "from": change["from"], "to": change["to"],
-                    "event": event.get("id"), "at": event.get("at"),
-                    "source": event.get("source"), "reason": event.get("reason") or ""})
     return out
 
 
@@ -652,6 +676,8 @@ def context(backlog_path, data: dict) -> dict:
             "principles": learnings["principles"],
             "events": [e for e in learnings["events"] if not e.get("distilled")],
         },
+        "decisions": [dict(itemId=iid, **d)
+                      for iid, d in standing_decisions(backlog_path, data).items()],
         "pendingProposal": load_proposal(backlog_path) is not None,
         "defaults": copy.deepcopy(DEFAULT_SETTINGS),
     }

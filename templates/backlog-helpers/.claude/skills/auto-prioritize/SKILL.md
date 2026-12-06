@@ -5,7 +5,7 @@ description: Use when the operator wants every open product-backlog item re-rank
 
 # Auto-prioritize
 
-Re-ranks **every open item** in the backlog against the project's outcome goals. You judge each item; code decides the levels. You give every open item three scores and a one-line reason, and the backlog CLI turns the scores into critical, high, medium and low, keeping the spread healthy and keeping a blocker at least as high as the work it blocks.
+Re-ranks **every open item** in the backlog against the project's outcome goals. You judge each item; code decides the levels. You give every open item three honest scores and a one-line reason, and the backlog CLI turns the scores into critical, high, medium and low, keeping the spread healthy, keeping a blocker at least as high as the work it blocks, and leaving any item the operator has placed themselves where they put it.
 
 **The rule that matters most: a run ends with a proposal in the editor, not a change.** Never edit a priority, by any route: not `edit --priority`, not `apply_groom.py`, not the JSON. The operator accepts or rejects each proposed change in the editor's **Auto-prioritize** tab, and the editor writes what they accept. "Just apply it" and "I trust you" do not change this: the tab's **Accept all** is one click.
 
@@ -54,6 +54,7 @@ Reach the backlog only through this CLI, never by opening the JSON. The command 
 | `distribution` | How many open items sit at each level today |
 | `learnings.principles` | Standing rules the operator's past decisions were distilled into |
 | `learnings.events` | Past decisions not yet distilled: rejected proposals and hand-made priority changes, each with the operator's reason when they gave one |
+| `decisions` | The open items the operator has placed themselves and that are still where they put them: `itemId`, `level`, the date (`at`), the `reason`, and the event it came from. The CLI holds these items at that level (Step 3) |
 | `pendingProposal` | True when an earlier proposal is still undecided |
 | `closedCount` | How many shipped and discarded items exist. They are not ranked |
 | `defaults` | The limits and weights the CLI uses when you pass no flag. A value in the profile's `prioritization:` block overrides the matching default |
@@ -82,13 +83,18 @@ Keep a short list of what you could not check. It goes in the report. So does an
 
 ## Step 3: apply what the operator has taught
 
-The learnings are how this skill comes to rank the way the operator does. Read all of them before scoring anything. **Where a learning and your own reading of the rubric disagree, the learning wins**: the operator's decisions show how they read their own goals.
+The learnings are how this skill comes to rank the way the operator does. Read all of them before scoring anything. They work at two levels, and the two are handled differently.
 
-- **A principle** is a standing rule from the operator. It decides the score it speaks about: "internal tooling stays low" means low scores for internal tooling, whatever the rubric alone would say. Let it show in the rationale of every item it moves.
-- **An event** is one decision about one item. `from` is where the item was, `proposed` is what an earlier run suggested (absent for a hand-made change), `to` is **where the operator put it**, and `reason` is why.
-  - **For that item, the decision stands.** While the item is still at the event's `to` level, score it so that it stays there (Step 4 says how scores become levels). Depart from it only for a fact that is new since the event's date: the goals were rewritten, a date came close, something it waited on shipped, the item itself was rewritten. "I read the goals differently" is not a new fact. This holds for an event with no reason too.
-  - **For other items, the reason is the lesson.** An event with a reason is a worked example: score similar items the way the reason says. An event with no reason says nothing about any other item.
-  - **When the level and the reason seem to pull apart** ("kept at high" with the reason "it's internal, it must not be critical"), the level is the decision for that item and the reason is a limit on it. Keep the item at high; take from the reason only what it says.
+**Their decision about an item is kept by the code, not by you.** Every entry in `decisions` is an item the operator put at a level themselves, by rejecting a proposed change or by changing the priority by hand. `prioritize-propose` holds each of those items where the operator put it, whatever the scores say. So:
+
+- **Score a decided item honestly, like any other.** Never bend its scores to make it land on the operator's level. The code does the holding, and honest scores are what let the report say "you have this at high; the goals alone would put it at medium".
+- **Reopen a decision only for a fact that is new since its date** (`at`): the goals were rewritten, a date came close, something it waited on shipped, the item itself was rewritten. Then add `"reconsider": "<the new fact, in a sentence>"` to that item's scores entry, and the change is proposed with the operator's earlier decision shown beside it. "I read the goals differently" is not a new fact, and neither is anything that was already true on that date. When in doubt, leave it out: the item stays put and the report says what the scores alone would do.
+
+**Their reasoning about one item is how you score the others.** This part is yours.
+
+- **A principle** is a standing rule from the operator. Where it speaks, it outranks your own reading of the rubric: "internal tooling stays low" means low scores for internal tooling. Let it show in the rationale of every item it moves.
+- **An event with a reason** is a worked example. `from` is where the item was, `proposed` is what an earlier run suggested (absent for a hand-made change), `to` is where the operator put it, `reason` is why. Score *similar* items the way the reason says. Take the reason for what it says and no more: "kept at high" with the reason "it's internal, it must not be critical" teaches that internal work is never critical, not that internal work is high.
+- **An event with no reason** says nothing about any other item.
 
 **Distil when ten or more events are waiting**, counting every event in `learnings.events`, with or without a reason. Group the ones with reasons by the reasoning they share, write each group as one general rule in the operator's own terms, and record it:
 
@@ -96,10 +102,10 @@ The learnings are how this skill comes to rank the way the operator does. Read a
 python3 "$BL" prioritize-learn "$BACKLOG" --principle "Anything a paying customer has asked for twice outranks internal tooling." --from L-003,L-007,L-011
 ```
 
-It prints the new principle's id and marks those events as distilled, so later runs read the principle, not the events. Rules for distilling:
+It prints the new principle's id and marks those events as distilled, so later runs read the principle in their place. A distilled event still holds its item: it stays in `decisions`. Rules for distilling:
 
-- At least two events with reasons behind every principle. One decision is an example, not a rule.
-- A principle must predict where the operator would put the next such item. If two groups share a theme but the operator put their items at different levels, they are two principles.
+- At least two events with reasons behind every principle, about at least two different items. One decision, or two about the same item, is an example, not a rule.
+- A principle must help place the next such item. If two groups share a theme but the operator put their items at different levels, they are two principles.
 - An event that fits no group stays as it is, and so does every event with no reason. Don't force one into a principle, and don't pass it to `--from`.
 - Never record a principle that contradicts the outcome goals. Report the conflict instead, quoting the goal and the events, and let the operator settle it by editing one or the other.
 - The operator can delete any principle or event in the tab. Say which principles you added, in the report.
@@ -114,13 +120,13 @@ Three whole numbers from 0 to 10 for each item in `items`, plus a rationale.
 | `urgency` | Nothing is lost by waiting a year | Waiting a quarter costs something real | Value is lost every week it waits, or a fixed date is near |
 | `leverage` | Affects only itself | Makes a few other things easier or safer | Removes a major risk, or makes much other work cheaper |
 
-**How scores become levels.** The CLI takes a weighted average of the three scores (by default goal alignment × 5, urgency × 3, leverage × 2, divided by 10) and cuts it at fixed lines: 8.0 and over is critical, 6.0 and over is high, 3.5 and over is medium, anything under is low. Then it steps items down where critical or high would be over their ceiling, and moves the weakest items to low if low would be under its floor. Limits are whole items, rounded down (critical and high always get at least one slot), so with 12 open items a 20% floor is 2 items, not 2.4. Know this so you can explain a result and honour an operator's decision, not so you can steer the spread.
+**How scores become levels.** The CLI takes a weighted average of the three scores (by default goal alignment × 5, urgency × 3, leverage × 2, divided by 10) and cuts it at fixed lines: 8.0 and over is critical, 6.0 and over is high, 3.5 and over is medium, anything under is low. Then it steps items down where critical or high would be over their ceiling, and moves the weakest items to low if low would be under its floor. Limits are whole items, rounded down (critical and high always get at least one slot), so with 12 open items a 20% floor is 2 items, not 2.4. Last, it puts back every item in `decisions` that has no `reconsider`, even where that takes a level past its ceiling: the operator's own choices outrank the spread. Know this so you can explain a result, not so you can steer one.
 
 - **Score the item, not its position in the graph.** Don't raise an item because others depend on it: the CLI reads the dependencies and lifts a blocker to the level of the work it blocks. Scoring that twice inflates every foundation item.
 - **Don't aim for a spread.** Ceilings and the floor are the CLI's job. Give each item the scores it deserves, even if that makes twelve items look critical; the CLI will keep the strongest and step the rest down, and show the operator which ones it stepped down.
 - **Use the whole scale.** If nothing scores under 4 or over 7, the ranking carries no information. Before writing the file, find your clearest high, middle and low item and check the rest against them.
 - **A `doNotBuildBefore` date in the future lowers `urgency`**, further the later it is. It says nothing about alignment.
-- **The current priority is not evidence.** It is the thing being checked. A learning event about the item is evidence.
+- **The current priority is not evidence.** It is the thing being checked, and that goes for an item in `decisions` too: score what the goals and the principles say, and let the code keep the operator's level.
 - **`rationale`** is one or two plain sentences, 300 characters at most, that the operator will read beside the proposed change. Name the goal it serves or fails to serve, and the fact that set the urgency. No scores in it, no jargon the operator didn't write first.
 
 **More than about forty items:** score in batches of twenty to thirty. Pick three anchor items first (a clear high, a clear middle, a clear low), score them, and re-read their scores at the start of every batch so the scale doesn't drift.
@@ -134,9 +140,14 @@ SCORES="$(mktemp "${TMPDIR:-/tmp}/prioritize-scores.XXXXXX")"
 ```json
 {"items": [
   {"id": "<ID>", "goalAlignment": 9, "urgency": 6, "leverage": 7,
-   "rationale": "The launch goal cannot be met without it, and the pilot starts in March."}
+   "rationale": "The launch goal cannot be met without it, and the pilot starts in March."},
+  {"id": "<ID>", "goalAlignment": 3, "urgency": 2, "leverage": 2,
+   "rationale": "Serves no stated goal now that the consumer plan is gone.",
+   "reconsider": "The goals were rewritten in November and no longer mention consumers."}
 ]}
 ```
+
+`reconsider` is optional, 300 characters at most, and only means something on an item listed in `decisions`.
 
 ## Step 5: build the proposal
 
@@ -152,21 +163,19 @@ It must print `ok:`, followed by the number of proposed changes, the spread befo
 
 If it exits with a list of problems instead (a missing id, a score out of range, an empty rationale), nothing was written. Fix exactly what it names in the scores file and run it again. Don't delete an item from the file to make an error go away, and don't lower your standards to make the spread look different: if the result surprises you, the scores are what to re-read, not the limits.
 
-**Lines starting `reverses:`** come after the `proposal:` line, one for each change that moves an item away from the level the operator last put it at:
+After the `proposal:` line come the operator's own decisions, one line each:
 
 ```
-reverses: <ID> high -> medium | L-004 2026-11-02 | you kept it at high | Users ask for this by name.
+held: <ID> stays at high | L-004 2026-11-02 | you kept it at high | Users ask for this by name. | scores alone say medium
+reverses: <ID> high -> low | L-009 2026-10-14 | you set it to high | no reason given | new: The goals were rewritten in November.
 ```
 
-Deal with every one before going on:
+- **`held:`** The scores would have moved the item, and the code left it where the operator put it. Nothing to fix. Don't re-score to make the line go away, and don't add `reconsider` after the fact to push the change through. It goes in the report.
+- **`reverses:`** You gave a `reconsider`, so the change is proposed, and the tab shows the operator their earlier decision and your new fact side by side. Read each one once more: if the fact after `new:` was already true on that date, take the `reconsider` out and run the command again.
 
-- **You can name a fact that is new since that date** (see Step 3). Keep the change, and open its rationale with the fact: "Since you kept this at high, the launch it waited on has shipped."
-- **The proposal file shows `capped` or `floored` for it.** The code stepped it down to keep the spread, not your scores. Leave the scores alone and say so in the report.
-- **Neither.** Your scores are wrong about how the operator values this item. Correct them so it lands where they put it, then run `prioritize-propose` again. Repeat until every remaining `reverses:` line is one of the first two kinds.
+`ok: 0 proposed changes` is a real answer: the backlog is already ranked the way the goals, the learnings and the operator's own decisions say. Go on to Step 6 all the same (you may have recorded principles), then report it.
 
-`ok: 0 proposed changes` is a real answer: the backlog is already ranked the way the goals and the learnings say. Go on to Step 6 all the same (you may have recorded principles), then report it.
-
-Read the proposal file for the report. Each entry in `changes` has `from`, `to`, `score` (the weighted average), your `rationale`, and three flags that explain a level the score alone doesn't: `liftedBy` (the id of the dependent item whose score it inherited), `capped` (stepped down because the level above was full) and `floored` (moved to low to keep a real bottom tier). When all three are empty, the level is simply where the score fell between the lines above.
+Read the proposal file for the report. Each entry in `changes` has `from`, `to`, `score` (the weighted average), your `rationale`, and three flags that explain a level the score alone doesn't: `liftedBy` (the id of the dependent item whose score it inherited), `capped` (stepped down because the level above was full) and `floored` (moved to low to keep a real bottom tier). When all three are empty, the level is simply where the score fell between the lines above. A change that reopens a decision also has `reverses` and `reconsider`. Beside `changes` are `unchanged` (already at the level the score earns) and `held` (kept where the operator put them, each with `wouldBe`).
 
 ## Step 6: commit what this run wrote
 
@@ -197,7 +206,9 @@ Plain, short English, in this order:
 1. **One line:** how many changes are proposed across how many open items.
 2. **The spread, before and after:** the four counts, as the CLI printed them.
 3. **The largest moves:** the three that cross the most levels (more than three if they tie), each with id, name, from and to, and the reason in a sentence. Where the level came from the code and not your scores, say which: lifted by `<ID>` it blocks, stepped down because the level above was full, or moved to low to keep a bottom tier.
-4. **Changes that go against an earlier decision of yours:** every `reverses:` line that is left, with what the operator decided and when, and the new fact (or the full level) that the change rests on. Leave the heading out when there are none. These are the rows to look at first.
+4. **Where your own decisions come in.** Leave the heading out when there is neither kind.
+   - *Reopened:* every `reverses:` line, with what the operator decided and when, and the new fact the change rests on. These are the rows to look at first.
+   - *Kept where you put them:* every `held:` line, with the level the scores alone would give and why, in a sentence. Say that deleting the decision in the tab's "What it has learned" list lets the item be ranked again. If held items take critical or high past its ceiling, say so in a line: it is expected, and it is theirs to change.
 5. **What I learned from:** the principles and past decisions that moved a score, the principles added in this run, and any conflict between a learning and the goals.
 6. **What I could not check**, including any blocking relationship that is described but not recorded as a dependency.
 7. **What to do next:** open the backlog editor's **Auto-prioritize** tab and accept or reject each change. If the editor isn't running:
@@ -217,8 +228,9 @@ Plain, short English, in this order:
 | Raising an item because five others depend on it | Score the item alone. The CLI lifts blockers from the dependency graph |
 | Scoring so that the spread comes out even | Score honestly. The CLI enforces the ceilings and the floor, and marks what it moved |
 | Keeping an item where it is because it is already there | The current level is what is being checked |
-| Proposing again what the operator already rejected, with nothing new to say | Their decision on that item stands. Correct the scores, or name the fact that changed |
-| Treating a principle as one input among many | It is the operator's rule. It decides the score it speaks about |
+| Bending an item's scores so it lands where the operator put it | Score honestly. The code holds the item, and the report says what the scores alone would do |
+| Adding `reconsider` because you disagree with the operator | It is for a fact that is new since their decision. Disagreement goes in the report, under "kept where you put them" |
+| Treating a principle as one input among many | It is the operator's rule. Where it speaks, it decides the score |
 | Turning one rejection into a principle | A principle needs at least two events with reasons behind it |
 | Dropping an item from the scores file after an error | Every open item is scored. Fix the score the error names |
 | Committing with `git add -A` | Name the two paths. Nothing else in the tree is yours |

@@ -590,57 +590,113 @@ class ContextAndStateTest(_Tmp):
         self.assertEqual(st["proposal"]["changes"][0]["stale"], False)
 
 
-class ReversalsTest(_Tmp):
-    """A proposed change that moves an item away from the level the operator
-    last put it at is a reversal. The CLI names each one, so the skill can
-    either justify it with a new fact or correct its scores."""
+class StandingDecisionsTest(_Tmp):
+    """The operator's latest decision on an item stands. Honest scores may say
+    otherwise; the code then holds the item where the operator put it, unless
+    the scores entry says what has changed since (`reconsider`)."""
 
     def setUp(self):
         super().setUp()
         self.data = self.save(make_data([{"priority": "high"}, {"priority": "low"},
-                                         {"priority": "medium"}]))
-
-    def propose(self, *entries):
-        return prioritize.build_proposal(self.data, {"items": list(entries)}, NO_LIMITS, NOW)
+                                         {"priority": "medium"}, {"status": "shipped"}]))
 
     def event(self, item_id, frm, to, source="manual-change", proposed=None, reason="why"):
         return prioritize.add_event(self.path, source=source, item_id=item_id, item_name="x",
                                     frm=frm, proposed=proposed, to=to, reason=reason, now=NOW)
 
-    def test_no_learnings_no_reversals(self):
-        p = self.propose(flat("BL-001", 1), flat("BL-002", 9), flat("BL-003", 5))
-        self.assertEqual(prioritize.reversals(self.path, p), [])
+    def propose(self, *entries):
+        return prioritize.build_proposal(
+            self.data, {"items": list(entries)}, NO_LIMITS, NOW,
+            decisions=prioritize.standing_decisions(self.path, self.data))
 
-    def test_change_away_from_an_operator_level(self):
+    def test_no_learnings_no_decisions(self):
+        self.assertEqual(prioritize.standing_decisions(self.path, self.data), {})
+        p = self.propose(flat("BL-001", 1), flat("BL-002", 9), flat("BL-003", 5))
+        self.assertEqual(p["held"], [])
+        self.assertEqual([c["id"] for c in p["changes"]], ["BL-002", "BL-001"])
+        self.assertTrue(all(c["reverses"] is None and c["reconsider"] == ""
+                            for c in p["changes"]))
+
+    def test_decision_is_the_latest_event_that_matches_the_current_level(self):
         self.event("BL-001", "high", "high", source="proposal-rejected", proposed="low",
                    reason="Users ask for it.")
-        self.event("BL-002", "medium", "low")
-        p = self.propose(flat("BL-001", 1), flat("BL-002", 9), flat("BL-003", 5))
-        got = prioritize.reversals(self.path, p)
-        # In the proposal's own order: highest-ranked change first.
-        self.assertEqual([(r["id"], r["from"], r["to"], r["event"], r["source"]) for r in got],
-                         [("BL-002", "low", "critical", "L-002", "manual-change"),
-                          ("BL-001", "high", "low", "L-001", "proposal-rejected")])
-        self.assertEqual(got[1]["reason"], "Users ask for it.")
-        self.assertEqual(got[1]["at"], NOW)
+        self.event("BL-002", "medium", "low", reason="")
+        self.event("BL-003", "low", "high")          # the item has since moved on to medium
+        self.event("BL-004", "low", "high")          # shipped: not ranked, so no decision
+        self.assertEqual(prioritize.standing_decisions(self.path, self.data), {
+            "BL-001": {"event": "L-001", "at": NOW, "source": "proposal-rejected",
+                       "level": "high", "reason": "Users ask for it."},
+            "BL-002": {"event": "L-002", "at": NOW, "source": "manual-change",
+                       "level": "low", "reason": ""},
+        })
 
-    def test_only_the_latest_event_for_an_item_counts(self):
-        self.event("BL-001", "low", "high")            # where it is now ...
-        self.event("BL-001", "high", "medium")         # ... but a later decision moved it on,
-        p = self.propose(flat("BL-001", 1), flat("BL-002", 1), flat("BL-003", 5))
-        # and the item has since gone back to high by another route: no reversal.
-        self.assertEqual(prioritize.reversals(self.path, p), [])
+    def test_a_later_event_replaces_an_earlier_one(self):
+        self.event("BL-001", "low", "high")
+        self.event("BL-001", "high", "medium")       # latest says medium; the item is at high
+        self.assertEqual(prioritize.standing_decisions(self.path, self.data), {})
 
-    def test_unchanged_item_is_not_a_reversal(self):
-        self.event("BL-003", "low", "medium")
-        p = self.propose(flat("BL-001", 7), flat("BL-002", 1), flat("BL-003", 5))
-        self.assertEqual(prioritize.reversals(self.path, p), [])
-
-    def test_distilled_events_still_count(self):
+    def test_distilled_events_still_stand(self):
         self.event("BL-001", "low", "high")
         prioritize.add_principle(self.path, "rule", ["L-001"], now=NOW)
-        p = self.propose(flat("BL-001", 1), flat("BL-002", 1), flat("BL-003", 5))
-        self.assertEqual([r["event"] for r in prioritize.reversals(self.path, p)], ["L-001"])
+        self.assertEqual(list(prioritize.standing_decisions(self.path, self.data)), ["BL-001"])
+
+    def test_held_item_is_not_proposed(self):
+        self.event("BL-001", "low", "high", reason="Users ask for it.")
+        p = self.propose(flat("BL-001", 1, "Nobody needs it."), flat("BL-002", 9),
+                         flat("BL-003", 5))
+        self.assertEqual([c["id"] for c in p["changes"]], ["BL-002"])
+        self.assertEqual(p["held"], [{
+            "id": "BL-001", "name": "Item 1", "priority": "high", "wouldBe": "low",
+            "score": 1.0, "rationale": "Nobody needs it.",
+            "decision": {"event": "L-001", "at": NOW, "source": "manual-change",
+                         "level": "high", "reason": "Users ask for it."}}])
+        # The spread counts the held item where it stays.
+        self.assertEqual(p["before"], {"critical": 0, "high": 1, "medium": 1, "low": 1})
+        self.assertEqual(p["after"], {"critical": 1, "high": 1, "medium": 1, "low": 0})
+        self.assertEqual(sum(p["after"].values()), p["openCount"])
+
+    def test_scores_that_agree_with_the_decision_are_simply_unchanged(self):
+        self.event("BL-001", "low", "high")
+        p = self.propose(flat("BL-001", 7), flat("BL-002", 1), flat("BL-003", 5))
+        self.assertEqual((p["held"], p["changes"]), ([], []))
+
+    def test_reconsider_reopens_the_decision(self):
+        self.event("BL-001", "low", "high", reason="Users ask for it.")
+        entry = dict(flat("BL-001", 1), reconsider="  The goals dropped the consumer plan.  ")
+        p = self.propose(entry, flat("BL-002", 1), flat("BL-003", 5))
+        self.assertEqual(p["held"], [])
+        c = change(p, "BL-001")
+        self.assertEqual((c["from"], c["to"]), ("high", "low"))
+        self.assertEqual(c["reconsider"], "The goals dropped the consumer plan.")
+        self.assertEqual(c["reverses"], {"event": "L-001", "at": NOW, "source": "manual-change",
+                                         "level": "high", "reason": "Users ask for it."})
+
+    def test_reconsider_without_a_decision_is_ignored(self):
+        entry = dict(flat("BL-002", 9), reconsider="Something changed.")
+        p = self.propose(flat("BL-001", 7), entry, flat("BL-003", 5))
+        c = change(p, "BL-002")
+        self.assertEqual((c["reverses"], c["reconsider"]), (None, ""))
+
+    def test_reconsider_must_be_short_text(self):
+        for bad in (5, ["x"], "x" * 301):
+            entry = dict(flat("BL-001", 1), reconsider=bad)
+            problems = prioritize.validate_scores(
+                {"items": [entry, flat("BL-002", 1), flat("BL-003", 5)]}, self.data)
+            self.assertEqual(problems,
+                             ["BL-001: reconsider must be text of at most 300 characters"])
+        for fine in (None, "", "A date came close."):
+            entry = dict(flat("BL-001", 1), reconsider=fine)
+            self.assertEqual(prioritize.validate_scores(
+                {"items": [entry, flat("BL-002", 1), flat("BL-003", 5)]}, self.data), [])
+
+    def test_context_lists_the_decisions(self):
+        self.event("BL-001", "low", "high", reason="Users ask for it.")
+        prioritize.add_principle(self.path, "rule", ["L-001"], now=NOW)
+        ctx = prioritize.context(self.path, self.data)
+        self.assertEqual(ctx["decisions"], [{
+            "itemId": "BL-001", "event": "L-001", "at": NOW, "source": "manual-change",
+            "level": "high", "reason": "Users ask for it."}])
+        self.assertEqual(ctx["learnings"]["events"], [], "distilled, but the decision stands")
 
 
 def _cli(*args):
@@ -661,9 +717,9 @@ class CliTest(_Tmp):
         r = _cli("prioritize-context", self.path)
         self.assertEqual(r.returncode, 0, r.stderr)
         ctx = json.loads(r.stdout)
-        self.assertEqual(sorted(ctx), ["closedCount", "defaults", "dependents", "distribution",
-                                       "goals", "goalsPath", "items", "learnings",
-                                       "pendingProposal"])
+        self.assertEqual(sorted(ctx), ["closedCount", "decisions", "defaults", "dependents",
+                                       "distribution", "goals", "goalsPath", "items",
+                                       "learnings", "pendingProposal"])
         self.assertEqual([i["id"] for i in ctx["items"]], ["BL-001", "BL-002"])
 
     def test_propose_writes_the_proposal(self):
@@ -680,21 +736,37 @@ class CliTest(_Tmp):
                          {"BL-001": "critical", "BL-002": "high"})
         self.assertTrue(json.loads(_cli("prioritize-context", self.path).stdout)["pendingProposal"])
 
-    def test_propose_names_reversals_of_operator_decisions(self):
+    def test_propose_holds_an_operator_decision(self):
         prioritize.add_event(self.path, source="proposal-rejected", item_id="BL-002",
                              item_name="Item 2", frm="medium", proposed="critical",
                              to="medium", reason="Not yet.\nWait for the pilot.", now=NOW)
         self.write_scores([flat("BL-001", 2), flat("BL-002", 9)])
         r = _cli("prioritize-propose", self.path, "--scores", self.scores)
         self.assertEqual(r.returncode, 0, r.stderr)
-        lines = [ln for ln in r.stdout.splitlines() if ln.startswith("reverses:")]
-        self.assertEqual(lines, [
-            'reverses: BL-002 medium -> high | L-001 2026-12-05 | you kept it at medium | '
-            'Not yet. Wait for the pilot.'])
-        # Without a matching decision there is no such line.
-        prioritize.delete_learning(self.path, "L-001")
+        out = r.stdout.splitlines()
+        self.assertEqual(out[0], "ok: 1 proposed change across 2 open items, "
+                                 "1 kept where the operator put it")
+        self.assertEqual(out[-1], "held: BL-002 stays at medium | L-001 2026-12-05 | "
+                                  "you kept it at medium | Not yet. Wait for the pilot. | "
+                                  "scores alone say high")
+        p = prioritize.load_proposal(self.path)
+        self.assertEqual([c["id"] for c in p["changes"]], ["BL-001"])
+        self.assertEqual([h["id"] for h in p["held"]], ["BL-002"])
+
+    def test_propose_reopens_a_decision_when_told_what_changed(self):
+        prioritize.add_event(self.path, source="manual-change", item_id="BL-002",
+                             item_name="Item 2", frm="low", proposed=None,
+                             to="medium", reason="", now=NOW)
+        self.write_scores([flat("BL-001", 2),
+                           dict(flat("BL-002", 9), reconsider="The pilot has started.")])
         r = _cli("prioritize-propose", self.path, "--scores", self.scores)
-        self.assertNotIn("reverses:", r.stdout)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout.splitlines()
+        self.assertEqual(out[0], "ok: 2 proposed changes across 2 open items")
+        self.assertEqual(out[-1], "reverses: BL-002 medium -> high | L-001 2026-12-05 | "
+                                  "you set it to medium | no reason given | "
+                                  "new: The pilot has started.")
+        self.assertNotIn("held:", r.stdout)
 
     def test_propose_flags(self):
         self.write_scores([sc("BL-001", 10, 0, 0), sc("BL-002", 0, 0, 0)])

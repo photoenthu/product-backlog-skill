@@ -120,6 +120,14 @@ shape there and nowhere else, then update `AutoPrioritizeContractTest` and the t
   item that depends on it, has a test; keep it true if you touch the ordering.
 - **The skill never writes a priority.** Accepted changes go through the server's
   `decide` route, which calls `core.edit_item` and one `core.save`.
+- **The operator's own decisions are held in code, not by prompt.** `standing_decisions()`
+  finds each open item still at the level its latest learning event put it at;
+  `build_proposal(..., decisions=…)` moves such an item to `held` unless its scores entry
+  carries `reconsider`. This was prose in the skill at first, and a trial agent faked
+  scores to comply. Keep the AI's scores honest and the hold deterministic.
+- **Trial a skill change with a fresh subagent** on a throwaway repo (`backlog.cli_path`
+  in the profile pointed at this checkout) before releasing it. Both rounds of that
+  found problems no unit test could.
 - **`proposal.json` is git-ignored on purpose** (by the `.gitignore` written beside it). A
   pending proposal must not dirty the tree.
 - Learning ids (`L-NNN`, `P-NNN`) come from counters in the file and are never reused,

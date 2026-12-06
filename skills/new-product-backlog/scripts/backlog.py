@@ -91,6 +91,18 @@ def _parse_weights(value: str) -> dict:
             for dim, n in zip(prioritize.DIMENSIONS, numbers)}
 
 
+def _one_line(text: str, limit: int = 200) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def _decision(d: dict) -> str:
+    """`L-004 2026-11-02 | you kept it at high | <reason>` for a standing decision."""
+    verb = "kept it at" if d.get("source") == "proposal-rejected" else "set it to"
+    return (f"{d.get('event')} {(d.get('at') or '')[:10]} | you {verb} {d.get('level')} | "
+            f"{_one_line(d.get('reason')) or 'no reason given'}")
+
+
 def _counts(dist: dict) -> str:
     return ", ".join(f"{level} {dist.get(level, 0)}" for level in core.PRIORITIES)
 
@@ -266,24 +278,28 @@ def main(argv: list[str]) -> int:
                     print(problem, file=sys.stderr)
                 return 1
             replaced = prioritize.load_proposal(path) is not None
-            proposal = prioritize.build_proposal(data, scores, settings)
+            proposal = prioritize.build_proposal(
+                data, scores, settings,
+                decisions=prioritize.standing_decisions(path, data))
             prioritize.save_proposal(path, proposal)
-            n = len(proposal["changes"])
+            n, kept = len(proposal["changes"]), len(proposal["held"])
             print(f"ok: {n} proposed change{'' if n == 1 else 's'} across "
                   f"{proposal['openCount']} open items"
+                  + (f", {kept} kept where the operator put {'it' if kept == 1 else 'them'}"
+                     if kept else "")
                   + (" (replaced the pending proposal)" if replaced else ""))
             print(f"before: {_counts(proposal['before'])}")
             print(f"after:  {_counts(proposal['after'])}")
             print(f"proposal: {prioritize.proposal_path(path)}")
-            # One line per change that goes against the operator's own latest
-            # decision on that item, so the caller can justify or correct it.
-            for r in prioritize.reversals(path, proposal):
-                verb = "kept it at" if r["source"] == "proposal-rejected" else "set it to"
-                reason = " ".join(r["reason"].split()) or "no reason given"
-                if len(reason) > 200:
-                    reason = reason[:197] + "..."
-                print(f"reverses: {r['id']} {r['from']} -> {r['to']} | {r['event']} "
-                      f"{(r['at'] or '')[:10]} | you {verb} {r['from']} | {reason}")
+            # The operator's own decisions: one line for each item held where
+            # they put it, and one for each change that reopens a decision.
+            for h in proposal["held"]:
+                print(f"held: {h['id']} stays at {h['priority']} | {_decision(h['decision'])} "
+                      f"| scores alone say {h['wouldBe']}")
+            for c in proposal["changes"]:
+                if c["reverses"]:
+                    print(f"reverses: {c['id']} {c['from']} -> {c['to']} | "
+                          f"{_decision(c['reverses'])} | new: {_one_line(c['reconsider'])}")
             return 0
 
         if cmd == "prioritize-learn":
