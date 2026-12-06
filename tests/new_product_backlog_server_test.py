@@ -300,5 +300,289 @@ class BindServerTest(unittest.TestCase):
             occupied.close()
 
 
+import subprocess  # noqa: E402
+
+import gitsync  # noqa: E402
+import prioritize  # noqa: E402
+
+
+def _score(item_id, value):
+    return {"id": item_id, "goalAlignment": value, "urgency": value, "leverage": value,
+            "rationale": "because"}
+
+
+class _Served(unittest.TestCase):
+    """A backlog at <tmp>/docs/backlog/product-backlog.json behind a live server."""
+    committer = None
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.dir.name).resolve()
+        self.path = self.root / "docs" / "backlog" / "product-backlog.json"
+        core.init(self.path)
+        self.prepare()
+        handler = server.make_handler(self.path, root=self.root, committer=self.committer)
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def prepare(self):
+        pass
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        if self.committer is not None:
+            self.committer.close()
+        self.dir.cleanup()
+
+    def req(self, method, route, body=None):
+        return _req(method, self.base + route, body)
+
+    def add(self, **fields):
+        status, body = self.req("POST", "/api/items", dict({"name": "Item"}, **fields))
+        self.assertEqual(status, 200, body)
+        return body["items"][-1]["id"]
+
+    def priority(self, item_id):
+        return core.get_item(core.load(self.path), item_id)["priority"]
+
+    def propose(self, values):
+        data = core.load(self.path)
+        prioritize.save_proposal(self.path, prioritize.build_proposal(
+            data, {"items": [_score(i, v) for i, v in values.items()]},
+            {"criticalMaxPct": 100, "highMaxPct": 100, "lowMinPct": 0}))
+
+
+class PrioritizeRoutesTest(_Served):
+    def test_get_with_nothing_present(self):
+        status, body = self.req("GET", "/api/prioritize")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["goals"], {"text": "", "path": "docs/backlog/outcome-goals.md"})
+        self.assertIsNone(body["proposal"])
+        self.assertEqual(body["learnings"]["events"], [])
+        self.assertEqual(body["learnings"]["principles"], [])
+
+    def test_put_goals_writes_the_file(self):
+        status, body = self.req("PUT", "/api/prioritize/goals", {"text": "Ship v1 by March."})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["goals"]["text"], "Ship v1 by March.\n")
+        self.assertEqual(prioritize.goals_path(self.path).read_text(), "Ship v1 by March.\n")
+        status, body = self.req("PUT", "/api/prioritize/goals", {"text": 5})
+        self.assertEqual(status, 400)
+        status, body = self.req("PUT", "/api/prioritize/goals", ["nope"])
+        self.assertEqual(status, 400)
+
+    def test_get_marks_stale_changes(self):
+        a = self.add()
+        self.propose({a: 9})
+        self.req("PATCH", f"/api/items/{a}", {"priority": "low"})
+        status, body = self.req("GET", "/api/prioritize")
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["proposal"]["changes"][0]["stale"])
+
+    def test_decide_accepts_and_rejects_together(self):
+        a, b, c = self.add(), self.add(), self.add()
+        self.propose({a: 9, b: 7, c: 1})
+        status, body = self.req("POST", "/api/prioritize/decide", {
+            "accept": [a], "reject": [{"id": b, "reason": "customer is waiting"}]})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["applied"], [a])
+        self.assertEqual(body["skipped"], [])
+        self.assertEqual(self.priority(a), "critical")
+        self.assertEqual(self.priority(b), "medium")
+        # The response carries the new backlog and the new tab state.
+        self.assertEqual([i["priority"] for i in body["backlog"]["items"]],
+                         ["critical", "medium", "medium"])
+        self.assertEqual([ch["id"] for ch in body["prioritize"]["proposal"]["changes"]], [c])
+        events = body["prioritize"]["learnings"]["events"]
+        self.assertEqual([(e["itemId"], e["reason"], e["proposed"]) for e in events],
+                         [(b, "customer is waiting", "high")])
+        self.assertEqual(prioritize.load_learnings(self.path)["events"], events)
+
+    def test_decide_everything_removes_the_proposal(self):
+        a = self.add()
+        self.propose({a: 9})
+        status, body = self.req("POST", "/api/prioritize/decide", {"accept": [a]})
+        self.assertEqual(status, 200, body)
+        self.assertIsNone(body["prioritize"]["proposal"])
+        self.assertFalse(prioritize.proposal_path(self.path).exists())
+
+    def test_decide_bad_request_changes_nothing(self):
+        a = self.add()
+        self.propose({a: 9})
+        for payload in ({"accept": ["BL-999"]}, {"accept": a}, ["nope"],
+                        {"accept": [a], "reject": [{"id": a}]}):
+            status, body = self.req("POST", "/api/prioritize/decide", payload)
+            self.assertEqual(status, 400, payload)
+            self.assertIn("error", body)
+        self.assertEqual(self.priority(a), "medium")
+        self.assertTrue(prioritize.proposal_path(self.path).exists())
+        self.assertFalse(prioritize.learnings_path(self.path).exists())
+
+    def test_decide_without_a_proposal(self):
+        status, body = self.req("POST", "/api/prioritize/decide", {"accept": []})
+        self.assertEqual(status, 400)
+
+    def test_manual_change_learning(self):
+        a = self.add(priority="high")
+        status, body = self.req("POST", "/api/prioritize/learnings", {
+            "itemId": a, "from": "medium", "to": "high", "reason": "demo next week"})
+        self.assertEqual(status, 200, body)
+        event = body["learnings"]["events"][0]
+        self.assertEqual((event["source"], event["itemId"], event["from"], event["to"],
+                          event["proposed"], event["reason"]),
+                         ("manual-change", a, "medium", "high", None, "demo next week"))
+        # A skipped reason is still recorded.
+        status, body = self.req("POST", "/api/prioritize/learnings", {
+            "itemId": a, "from": "high", "to": "low", "reason": ""})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(len(body["learnings"]["events"]), 2)
+
+    def test_manual_change_bad_requests(self):
+        a = self.add()
+        for payload in ({"itemId": "BL-999", "from": "low", "to": "high"},
+                        {"itemId": a, "from": "urgent", "to": "high"},
+                        {"itemId": a, "from": "high", "to": "high"},
+                        {"itemId": a}):
+            status, body = self.req("POST", "/api/prioritize/learnings", payload)
+            self.assertEqual(status, 400, payload)
+        self.assertFalse(prioritize.learnings_path(self.path).exists())
+
+    def test_delete_learning(self):
+        a = self.add()
+        self.req("POST", "/api/prioritize/learnings",
+                 {"itemId": a, "from": "low", "to": "medium", "reason": "r"})
+        prioritize.add_principle(self.path, "rule", [])
+        status, body = self.req("DELETE", "/api/prioritize/learnings/L-001")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["learnings"]["events"], [])
+        status, body = self.req("DELETE", "/api/prioritize/learnings/P-001")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["learnings"]["principles"], [])
+        status, body = self.req("DELETE", "/api/prioritize/learnings/L-001")
+        self.assertEqual(status, 400)
+
+    def test_corrupt_learnings_file_is_a_400_and_is_kept(self):
+        lp = prioritize.learnings_path(self.path)
+        lp.parent.mkdir()
+        lp.write_text("{nope")
+        status, body = self.req("GET", "/api/prioritize")
+        self.assertEqual(status, 400)
+        self.assertIn("learnings.json", body["error"])
+        self.assertEqual(lp.read_text(), "{nope")
+
+    def test_git_routes_are_off_without_a_committer(self):
+        status, body = self.req("GET", "/api/git")
+        self.assertEqual((status, body["state"]), (200, "off"))
+        status, body = self.req("POST", "/api/git/commit")
+        self.assertEqual((status, body["state"]), (200, "off"))
+
+    def test_unknown_routes(self):
+        self.assertEqual(self.req("POST", "/api/nope", {})[0], 404)
+        self.assertEqual(self.req("PUT", "/api/nope", {})[0], 404)
+        self.assertEqual(self.req("PUT", "/api/items/BL-001", {})[0], 404)
+        self.assertEqual(self.req("DELETE", "/api/nope")[0], 404)
+
+
+class DescribeEditTest(unittest.TestCase):
+    BASE = {"id": "BL-007", "name": "N", "description": "", "status": "new",
+            "priority": "medium", "dependencies": [], "doNotBuildBefore": None,
+            "artifacts": [], "notes": "", "createdAt": "a", "updatedAt": "a"}
+
+    def edit(self, **changes):
+        return server.describe_edit(self.BASE, dict(self.BASE, updatedAt="b", **changes))
+
+    def test_lines(self):
+        self.assertEqual(self.edit(priority="high"), "BL-007: priority medium -> high")
+        self.assertEqual(self.edit(status="pending"), "BL-007: status new -> pending")
+        self.assertEqual(self.edit(notes="x", description="y"), "BL-007: description, notes")
+        self.assertEqual(self.edit(priority="low", status="shipped", name="Z"),
+                         "BL-007: status new -> shipped, priority medium -> low, name")
+        self.assertEqual(self.edit(), "BL-007: edited")
+
+
+class ServerCommitTest(_Served):
+    """Every editor write is recorded, and one flush commits them: only the
+    backlog's own files, under a message built from what changed."""
+
+    def git(self, *args):
+        r = subprocess.run(["git", "-C", str(self.root), *args], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def prepare(self):
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "editor@example.com")
+        self.git("config", "user.name", "Editor Test")
+        self.git("config", "commit.gpgsign", "false")
+        self.git("config", "core.hooksPath", str(self.root / ".git" / "hooks"))
+        (self.root / "app.py").write_text("one\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "base")
+        self.committer = gitsync.Committer(self.path.parent, prioritize.owned_paths(self.path),
+                                           delay=3600)
+
+    def message(self):
+        return self.git("log", "-1", "--format=%B").strip()
+
+    def test_patch_then_commit_now(self):
+        a = self.add()
+        self.req("POST", "/api/git/commit")
+        (self.root / "app.py").write_text("two\n")         # a coding session's work
+        self.req("PATCH", f"/api/items/{a}", {"priority": "high"})
+        status, body = self.req("GET", "/api/git")
+        self.assertEqual((body["state"], body["pending"], body["branch"]), ("pending", 1, "main"))
+        status, body = self.req("POST", "/api/git/commit")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["state"], "clean")
+        self.assertEqual(body["commit"], self.git("rev-parse", "--short", "HEAD").strip())
+        self.assertEqual(self.message(), f"chore(backlog): {a}: priority medium -> high")
+        self.assertEqual(self.git("status", "--porcelain").splitlines(), [" M app.py"])
+
+    def test_every_write_contributes_a_line(self):
+        a = self.add()
+        b = self.add()
+        # Discard the newer one and hard-delete the older, so the next id is
+        # fresh (hard-deleting the highest id would let `add` hand it out again).
+        self.req("DELETE", f"/api/items/{b}?mode=discard")
+        self.req("DELETE", f"/api/items/{a}?mode=hard")
+        self.req("PUT", "/api/prioritize/goals", {"text": "Goal."})
+        c = self.add()
+        self.propose({c: 9})
+        self.req("POST", "/api/prioritize/decide", {"accept": [c]})
+        self.req("POST", "/api/prioritize/learnings",
+                 {"itemId": c, "from": "critical", "to": "low", "reason": "r"})
+        self.req("POST", "/api/prioritize/learnings",
+                 {"itemId": c, "from": "low", "to": "high", "reason": ""})
+        self.req("DELETE", "/api/prioritize/learnings/L-002")
+        self.req("POST", "/api/git/commit")
+        self.assertEqual(self.message().splitlines(), [
+            "chore(backlog): 10 edits in the editor",
+            "",
+            f"{a}: added",
+            f"{b}: added",
+            f"{b}: discarded",
+            f"{a}: deleted",
+            "outcome goals updated",
+            f"{c}: added",
+            "auto-prioritize: accepted 1, rejected 0",
+            f"{c}: priority reason recorded",
+            f"{c}: priority change recorded",
+            "learning L-002 deleted",
+        ])
+        self.assertEqual(self.git("status", "--porcelain").splitlines(), [])
+        tracked = self.git("ls-files")
+        self.assertIn("docs/backlog/outcome-goals.md", tracked)
+        self.assertIn("docs/backlog/auto-prioritize/learnings.json", tracked)
+        self.assertNotIn("proposal.json", tracked)
+
+    def test_failed_write_records_nothing(self):
+        self.req("POST", "/api/items", {"name": "A", "dependencies": ["BL-999"]})
+        self.req("PATCH", "/api/items/BL-404", {"priority": "high"})
+        self.assertEqual(self.req("GET", "/api/git")[1]["pending"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

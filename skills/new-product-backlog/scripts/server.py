@@ -15,8 +15,23 @@ Routes:
   PATCH  /api/items/<id>        -> edit item        (body: changed fields)
   DELETE /api/items/<id>?mode=discard|hard -> discard (default) or hard-delete
 
-All mutating routes return the full, updated backlog (200) or {"error": msg}
-(400) on a BacklogError.
+  Auto-prioritize (formats owned by prioritize.py):
+  GET    /api/prioritize            -> {goals: {text, path}, proposal, learnings}
+  PUT    /api/prioritize/goals      -> write outcome-goals.md   (body: {text})
+  POST   /api/prioritize/decide     -> apply decisions on the pending proposal
+                                       (body: {accept: [id], reject: [{id, reason}]})
+                                       -> {backlog, prioritize, applied, skipped}
+  POST   /api/prioritize/learnings  -> record a manual priority change
+                                       (body: {itemId, from, to, reason})
+  DELETE /api/prioritize/learnings/<id> -> delete one event (L-) or principle (P-)
+
+  The editor commits its own files (gitsync.py):
+  GET    /api/git               -> {state, branch, commit, pending, reason}
+  POST   /api/git/commit        -> commit now, then the same status
+
+The item routes return the full, updated backlog (200) or {"error": msg} (400)
+on a BacklogError. After every successful write the handler records one summary
+line with the committer, which batches them into a single path-limited commit.
 
 `run_server` auto-selects a free port: it starts at the requested port and
 scans upward to the first one that's available, so a busy port never crashes
@@ -34,6 +49,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 import core
+import prioritize
 
 TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "templates"
 EDITOR_HTML = TEMPLATE_DIR / "editor.html"
@@ -75,8 +91,28 @@ def project_root(backlog_path: Path) -> Path:
     return d
 
 
-def make_handler(path: Path, root: Path | None = None):
-    lock = threading.Lock()
+_EDIT_VALUE_FIELDS = ("status", "priority")
+_EDIT_NAMED_FIELDS = ("name", "description", "dependencies", "doNotBuildBefore",
+                      "notes", "artifacts")
+_GIT_OFF = {"state": "off", "branch": None, "commit": None, "pending": 0,
+            "reason": "auto-commit is not available"}
+
+
+def describe_edit(before: dict, after: dict) -> str:
+    """One commit-message line for an edit: status and priority show their
+    values (they are what a reader of the log cares about); other fields are
+    just named."""
+    parts = [f"{k} {before.get(k)} -> {after.get(k)}"
+             for k in _EDIT_VALUE_FIELDS if before.get(k) != after.get(k)]
+    parts += [k for k in _EDIT_NAMED_FIELDS if before.get(k) != after.get(k)]
+    return f"{after['id']}: " + (", ".join(parts) if parts else "edited")
+
+
+def make_handler(path: Path, root: Path | None = None, committer=None):
+    """`committer` is an optional gitsync.Committer. When given, its lock is
+    the write lock (so a commit never lands mid-write) and every successful
+    write records one line with it. With none, nothing is ever committed."""
+    lock = committer.lock if committer is not None else threading.Lock()
     path = Path(path)
     base_root = Path(root).resolve() if root is not None else project_root(path)
     base_dir = path.resolve().parent  # the backlog file's own directory
@@ -109,9 +145,21 @@ def make_handler(path: Path, root: Path | None = None):
                 return {}
             raw = self.rfile.read(length)
             try:
-                return json.loads(raw.decode("utf-8"))
-            except json.JSONDecodeError:
+                body = json.loads(raw.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 raise core.BacklogError("request body is not valid JSON")
+            if not isinstance(body, dict):
+                raise core.BacklogError("request body must be a JSON object")
+            return body
+
+        def _note(self, line: str) -> None:
+            """Record a write for the next batched commit. Call inside the
+            lock, after the save succeeded."""
+            if committer is not None:
+                committer.note(line)
+
+        def _prioritize_state(self, data: dict) -> dict:
+            return prioritize.state(path, data, base_root)
 
         def _kwargs_from_body(self, body: dict) -> dict:
             return {FIELD_MAP[k]: v for k, v in body.items() if k in FIELD_MAP}
@@ -139,6 +187,13 @@ def make_handler(path: Path, root: Path | None = None):
                     self._send_json(200, {"path": str(path.absolute()), "root": str(base_root)})
                 except (core.BacklogError, OSError) as e:
                     self._send_json(400, {"error": str(e)})
+            elif route == "/api/prioritize":
+                try:
+                    self._send_json(200, self._prioritize_state(core.load(path)))
+                except (core.BacklogError, OSError) as e:
+                    self._send_json(400, {"error": str(e)})
+            elif route == "/api/git":
+                self._send_json(200, committer.status() if committer is not None else _GIT_OFF)
             elif route == "/file":
                 rel = parse_qs(urlparse(self.path).query).get("path", [""])[0]
                 self._serve_artifact(rel)
@@ -242,15 +297,61 @@ def make_handler(path: Path, root: Path | None = None):
 
         # ---- POST ----
         def do_POST(self):
-            if urlparse(self.path).path != "/api/items":
+            route = urlparse(self.path).path
+            if route == "/api/git/commit":
+                # Not under the lock: flush() takes it itself.
+                return self._send_json(
+                    200, committer.flush() if committer is not None else _GIT_OFF)
+            handlers = {
+                "/api/items": self._post_item,
+                "/api/prioritize/decide": self._post_decide,
+                "/api/prioritize/learnings": self._post_learning,
+            }
+            handler = handlers.get(route)
+            if handler is None:
+                return self._send_json(404, {"error": "not found"})
+            try:
+                with lock:
+                    self._send_json(200, handler(self._read_body()))
+            except core.BacklogError as e:
+                self._send_json(400, {"error": str(e)})
+
+        def _post_item(self, body: dict) -> dict:
+            data = core.load(path)
+            item = core.add_item(data, **self._add_kwargs(body))
+            core.save(path, data)
+            self._note(f"{item['id']}: added")
+            return data
+
+        def _post_decide(self, body: dict) -> dict:
+            data = core.load(path)
+            result = prioritize.decide(path, data, body.get("accept", []),
+                                       body.get("reject", []))
+            if result["applied"] or result["rejected"]:
+                self._note(f"auto-prioritize: accepted {len(result['applied'])}, "
+                           f"rejected {result['rejected']}")
+            return {"backlog": data, "prioritize": self._prioritize_state(data),
+                    "applied": result["applied"], "skipped": result["skipped"]}
+
+        def _post_learning(self, body: dict) -> dict:
+            data = core.load(path)
+            event = prioritize.record_manual_change(
+                path, data, body.get("itemId"), body.get("from"), body.get("to"),
+                body.get("reason", ""))
+            self._note(f"{event['itemId']}: priority "
+                       f"{'reason' if event['reason'] else 'change'} recorded")
+            return {"learnings": prioritize.load_learnings(path)}
+
+        # ---- PUT ----
+        def do_PUT(self):
+            if urlparse(self.path).path != "/api/prioritize/goals":
                 return self._send_json(404, {"error": "not found"})
             try:
                 with lock:
                     body = self._read_body()
-                    data = core.load(path)
-                    core.add_item(data, **self._add_kwargs(body))
-                    core.save(path, data)
-                    self._send_json(200, data)
+                    prioritize.write_goals(path, body.get("text"))
+                    self._note("outcome goals updated")
+                    self._send_json(200, self._prioritize_state(core.load(path)))
             except core.BacklogError as e:
                 self._send_json(400, {"error": str(e)})
 
@@ -270,8 +371,10 @@ def make_handler(path: Path, root: Path | None = None):
                 with lock:
                     body = self._read_body()
                     data = core.load(path)
-                    core.edit_item(data, item_id, **self._kwargs_from_body(body))
+                    before = dict(core.get_item(data, item_id))
+                    after = core.edit_item(data, item_id, **self._kwargs_from_body(body))
                     core.save(path, data)
+                    self._note(describe_edit(before, after))
                     self._send_json(200, data)
             except core.BacklogError as e:
                 self._send_json(400, {"error": str(e)})
@@ -279,6 +382,16 @@ def make_handler(path: Path, root: Path | None = None):
         # ---- DELETE ----
         def do_DELETE(self):
             parsed = urlparse(self.path)
+            if parsed.path.startswith("/api/prioritize/learnings/"):
+                learning_id = parsed.path[len("/api/prioritize/learnings/"):]
+                try:
+                    with lock:
+                        prioritize.delete_learning(path, learning_id)
+                        self._note(f"learning {learning_id} deleted")
+                        self._send_json(200, {"learnings": prioritize.load_learnings(path)})
+                except core.BacklogError as e:
+                    self._send_json(400, {"error": str(e)})
+                return
             if not parsed.path.startswith("/api/items/"):
                 return self._send_json(404, {"error": "not found"})
             item_id = parsed.path[len("/api/items/"):]
@@ -291,6 +404,7 @@ def make_handler(path: Path, root: Path | None = None):
                     else:
                         core.discard_item(data, item_id)
                     core.save(path, data)
+                    self._note(f"{item_id}: {'deleted' if mode == 'hard' else 'discarded'}")
                     self._send_json(200, data)
             except core.BacklogError as e:
                 self._send_json(400, {"error": str(e)})
@@ -323,17 +437,50 @@ def bind_server(handler, port: int, host: str = HOST, max_attempts: int = 50) ->
     ) from last_err
 
 
-def run_server(path: Path, port: int = 8765, host: str = HOST) -> None:
-    core.init(Path(path))
-    httpd = bind_server(make_handler(path), port, host)
+def _interrupt_on_sigterm() -> None:
+    """Make `kill <pid>` behave like Ctrl-C, so a server stopped that way still
+    makes its final commit. Only possible from the main thread."""
+    import signal
+
+    def _raise(signum, frame):
+        raise KeyboardInterrupt
+
+    try:
+        signal.signal(signal.SIGTERM, _raise)
+    except (ValueError, OSError, AttributeError):
+        pass
+
+
+def run_server(path: Path, port: int = 8765, host: str = HOST,
+               commit: bool = True, commit_delay: float = 15.0) -> None:
+    """Serve the editor. With `commit` on (the default) the editor's own files
+    are committed `commit_delay` seconds after the last edit, and once more on
+    shutdown; see gitsync.py."""
+    import gitsync
+
+    path = Path(path)
+    core.init(path)
+    abs_path = path.resolve()
+    committer = gitsync.Committer(abs_path.parent, prioritize.owned_paths(abs_path),
+                                  delay=commit_delay, enabled=commit)
+    httpd = bind_server(make_handler(path, committer=committer), port, host)
     actual = httpd.server_address[1]
     url = f"http://{host}:{actual}/"
     if actual != port:
         print(f"port {port} was busy; using free port {actual} instead")
     print(f"new-product-backlog editor serving {path}")
+    status = committer.status()
+    if status["state"] == "off":
+        print(f"auto-commit: off ({status['reason']})")
+    else:
+        print(f"auto-commit: on. The backlog's own files are committed {commit_delay:g}s "
+              f"after your last edit, never pushed (--no-commit turns this off)")
     print(f"open {url} (Ctrl-C to stop)")
+    _interrupt_on_sigterm()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\nstopped")
         httpd.shutdown()
+    finally:
+        committer.close()

@@ -133,6 +133,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("next-id"); sp.add_argument("path")
     sub.add_parser("now")
     sp = sub.add_parser("serve"); sp.add_argument("path"); sp.add_argument("--port", type=int, default=8765)
+    sp.add_argument("--no-commit", action="store_true",
+                    help="do not commit the editor's own files after edits")
+    sp.add_argument("--commit-delay", type=float, default=15.0,
+                    help="seconds of quiet after the last edit before committing (default 15)")
     sp = sub.add_parser("default-path"); sp.add_argument("--root")
     sp = sub.add_parser("prioritize-context"); sp.add_argument("path")
     sp = sub.add_parser("prioritize-propose"); sp.add_argument("path")
@@ -161,7 +165,8 @@ def main(argv: list[str]) -> int:
 
         if cmd == "serve":
             import server
-            server.run_server(Path(args.path), args.port)
+            server.run_server(Path(args.path), args.port, commit=not args.no_commit,
+                              commit_delay=args.commit_delay)
             return 0
 
         if cmd == "default-path":
