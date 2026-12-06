@@ -275,6 +275,15 @@ def main(argv: list[str]) -> int:
             print(f"before: {_counts(proposal['before'])}")
             print(f"after:  {_counts(proposal['after'])}")
             print(f"proposal: {prioritize.proposal_path(path)}")
+            # One line per change that goes against the operator's own latest
+            # decision on that item, so the caller can justify or correct it.
+            for r in prioritize.reversals(path, proposal):
+                verb = "kept it at" if r["source"] == "proposal-rejected" else "set it to"
+                reason = " ".join(r["reason"].split()) or "no reason given"
+                if len(reason) > 200:
+                    reason = reason[:197] + "..."
+                print(f"reverses: {r['id']} {r['from']} -> {r['to']} | {r['event']} "
+                      f"{(r['at'] or '')[:10]} | you {verb} {r['from']} | {reason}")
             return 0
 
         if cmd == "prioritize-learn":

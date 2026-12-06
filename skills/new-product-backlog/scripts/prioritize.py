@@ -539,6 +539,31 @@ def annotate_stale(proposal: dict, data: dict) -> dict:
     return out
 
 
+def reversals(backlog_path, proposal: dict) -> list:
+    """Proposed changes that move an item away from the level the operator
+    last put it at.
+
+    The operator's latest decision on an item (a rejected proposal, or a
+    priority changed by hand) is a learning event whose `to` is the level they
+    chose. If the item is still at that level and the proposal moves it, the
+    proposal goes against that decision. Nothing is blocked: the caller is told,
+    so the change can be justified by a new fact or the scores corrected."""
+    latest: dict = {}
+    for event in load_learnings(backlog_path)["events"]:
+        if isinstance(event, dict) and isinstance(event.get("itemId"), str):
+            latest[event["itemId"]] = event          # events are stored oldest first
+    out = []
+    for change in proposal.get("changes", []):
+        event = latest.get(change["id"])
+        if event is None or event.get("to") != change["from"]:
+            continue
+        out.append({"id": change["id"], "name": change.get("name", ""),
+                    "from": change["from"], "to": change["to"],
+                    "event": event.get("id"), "at": event.get("at"),
+                    "source": event.get("source"), "reason": event.get("reason") or ""})
+    return out
+
+
 def decide(backlog_path, data: dict, accept_ids, rejections, now=None) -> dict:
     """Apply the operator's decisions on the pending proposal.
 

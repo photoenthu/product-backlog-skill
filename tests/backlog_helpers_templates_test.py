@@ -166,6 +166,26 @@ class AutoPrioritizeContractTest(_Backlog):
         # The skill never changes a priority: the backlog is untouched.
         self.assertEqual(self.get(b)["priority"], "low")
 
+    def test_propose_names_changes_that_reverse_an_operator_decision(self):
+        """SKILL.md Step 5 acts on `reverses:` lines. Pin their shape."""
+        a = self.add("--name", "Kept low on purpose", "--priority", "low")
+        learnings = self.path.parent / "auto-prioritize" / "learnings.json"
+        learnings.parent.mkdir(parents=True)
+        learnings.write_text(json.dumps({
+            "version": 1, "counters": {"event": 1, "principle": 0}, "principles": [],
+            "events": [{"id": "L-001", "at": "2026-11-02T09:00:00-05:00",
+                        "source": "manual-change", "itemId": a, "itemName": "Kept low on purpose",
+                        "from": "high", "proposed": None, "to": "low",
+                        "reason": "Nobody asked for it.", "distilled": False}]}))
+        scores = Path(self._dir.name) / "scores.json"
+        scores.write_text(json.dumps({"items": [
+            {"id": a, "goalAlignment": 9, "urgency": 9, "leverage": 9, "rationale": "Core."}]}))
+        r = _run(CLI, "prioritize-propose", self.path, "--scores", scores)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[-1],
+                         f"reverses: {a} low -> critical | L-001 2026-11-02 | "
+                         "you set it to low | Nobody asked for it.")
+
     def test_learn(self):
         r = _run(CLI, "prioritize-learn", self.path, "--principle", "Security stays high.")
         self.assertEqual(r.returncode, 0, r.stderr)

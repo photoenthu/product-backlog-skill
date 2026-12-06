@@ -271,6 +271,14 @@ python3 "$BL" prioritize-learn   "$BACKLOG" --principle "TEXT" [--from L-001,L-0
 - **`prioritize-learn`** adds one principle and marks the `--from` events
   `distilled: true`. An unknown event id exits 1 and writes nothing.
 
+Added after a trial run of the skill showed a re-run could propose undoing a
+decision the operator had already made: `prioritize-propose` also prints one
+`reverses: <id> <from> -> <to> | <event id> <date> | you kept it at|set it to <level> | <reason>`
+line for every change whose item is still at the level the operator's latest
+learning event put it at (`prioritize.reversals`). Nothing is blocked. The skill
+must either name a fact that is new since the event or correct its scores, and
+the report lists whatever reversals remain.
+
 `backlog.py`'s `__version__` goes from `1.0` to `1.1`.
 
 ## Server routes (`server.py`)

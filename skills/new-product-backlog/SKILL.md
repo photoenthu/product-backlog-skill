@@ -129,7 +129,9 @@ python3 <skill-dir>/scripts/backlog.py serve docs/backlog/product-backlog.json -
 #   prioritize-context   JSON: outcome goals, every open item, dependents, the current
 #                        spread, learnings, and whether a proposal is pending
 #   prioritize-propose   validate a scores file, bucket it, write the proposal. Prints "ok: ..."
-#                        or exits 1 listing every problem, having written nothing
+#                        or exits 1 listing every problem, having written nothing. Adds one
+#                        "reverses: ..." line per change that goes against the user's own
+#                        latest decision on that item
 #   prioritize-learn     record one principle distilled from learning events; prints its id
 python3 <skill-dir>/scripts/backlog.py prioritize-context docs/backlog/product-backlog.json
 python3 <skill-dir>/scripts/backlog.py prioritize-propose docs/backlog/product-backlog.json \
@@ -292,7 +294,7 @@ Re-ranks every open item (`new` or `pending`) against the project's outcome goal
 3. **The editor's Auto-prioritize tab** — where the human decides:
    - **Outcome goals.** A text box that saves to `outcome-goals.md`. The skill refuses to run while this is empty; it never invents goals.
    - **The proposal.** One row per proposed change: item, from → to, the rationale, and why the code moved it if it did (lifted by an item it blocks, stepped down because the level above was full, or moved to low to keep a bottom tier). Each row has a checkbox. **Accept all** applies every change in one click; **Apply selected** applies the ticked rows and rejects the unticked ones; **Reject all** rejects everything. A bar shows the spread before and after, updating as rows are ticked. A row whose item changed since the proposal was made is marked out of date and cannot be applied; when only such rows are left, **Dismiss** clears the proposal away. Running the skill again replaces a pending proposal.
-   - **Learning.** Every rejection asks why (optional; a rejection without a reason is still recorded as a weaker signal). Changing an open item's priority by hand in the Backlog tab asks why too. Both land in `learnings.json`, which the tab lists and lets the user delete from. The skill reads them on the next run, and distils them into standing principles once ten or more have built up — that is how it comes to rank the way the user does.
+   - **Learning.** Every rejection asks why (optional; a rejection without a reason is still recorded as a weaker signal). Changing an open item's priority by hand in the Backlog tab asks why too. Both land in `learnings.json`, which the tab lists and lets the user delete from. The skill reads them on the next run, and distils them into standing principles once ten or more have built up — that is how it comes to rank the way the user does. A decision the user made about an item stands: `prioritize-propose` names every proposed change that would undo one (`reverses: …`), and the skill must either point to a fact that is new since then or correct its scores.
 
 Accepted changes are written by the editor's server through `core.edit_item` and one validated `core.save`, so the sole-writer guarantee holds.
 
@@ -326,7 +328,7 @@ python3 <skill-dir>/scripts/backlog.py default-path --root /path/to/some/project
 - `edit`, `discard`, and `rm` print a short human string by default (`edited BL-014`, `discarded BL-005`, `removed BL-007`); pass `--json` on any of them to get the affected item as JSON instead (`rm --json` prints `{"removed": "BL-007"}`, since the item no longer exists to echo back).
 - `get`, `list`, and `find` always print JSON — a single item object for `get`, an array for `list`/`find`.
 - `find <path> [--name-contains STR] [--status S] [--priority P] [--artifact-url STR] [--depends-on BL-NNN]` returns items matching **all** of the given filters (AND-composed; omitted filters are ignored) as a JSON array — this is the query a consumer uses to check "does an item like this already exist" before deciding whether to `add` or `edit`.
-- `prioritize-context` always prints JSON; `prioritize-propose` prints `ok: N proposed change(s) across M open items` followed by the spread before and after; `prioritize-learn` prints the new principle's id (e.g. `P-003`). They exist since CLI version 1.1.
+- `prioritize-context` always prints JSON; `prioritize-propose` prints `ok: N proposed change(s) across M open items` followed by the spread before and after, the proposal's path, and any `reverses:` lines; `prioritize-learn` prints the new principle's id (e.g. `P-003`). They exist since CLI version 1.1.
 - Exit codes are consistent everywhere: `0` success, `1` a `BacklogError` (validation failure, referential-integrity violation, file not found), `2` a usage error (bad flags, missing required argument) — a consumer can branch on `$?` without parsing stderr.
 - `--version` (top-level flag) prints `new-product-backlog 1.1` — the CLI's own interface version, independent of the plugin/marketplace version — for a consumer that wants to guard against calling flags that don't exist yet in an older install.
 
