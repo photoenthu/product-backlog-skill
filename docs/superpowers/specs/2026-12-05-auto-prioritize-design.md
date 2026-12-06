@@ -1,6 +1,6 @@
 # Auto-prioritize, and an editor that commits its own work — Design
 
-_Date: 2026-12-05 · Status: Awaiting review_
+_Date: 2026-12-05 · Status: Approved and implemented in 0.11.0_
 
 ## Problem
 

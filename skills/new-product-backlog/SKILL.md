@@ -18,6 +18,14 @@ The skill is invoked at the end of (or part-way through) a session to capture wh
 - `<project>` is the git toplevel. Resolve it with `git rev-parse --show-toplevel`; fall back to the cwd if that fails (not a git repo). The cwd is the project root even when the user invokes from a subdirectory.
 - If the file doesn't exist, create it with the CLI's `init` subcommand (see below). `init` is idempotent — it writes the canonical empty file `{ "schemaVersion": 1, "items": [] }` only if the file is missing, and creates `docs/backlog/` if needed.
 
+Three more files can appear beside it. They belong to **auto-prioritize** (see that section) and are written only by the editor's server and the three `prioritize-*` subcommands — the same "Python is the only writer" rule applies to them:
+
+| File | What it holds | In git |
+|---|---|---|
+| `docs/backlog/outcome-goals.md` | What the project is trying to achieve, as free text. Edited in the editor's Auto-prioritize tab (or by hand — it is plain markdown) | Yes |
+| `docs/backlog/auto-prioritize/learnings.json` | Every proposed change the user rejected and every priority they changed by hand, with their reason, plus principles distilled from those | Yes |
+| `docs/backlog/auto-prioritize/proposal.json` | The proposal waiting for the user's decision. Ignored by the `.gitignore` written beside it, so a pending proposal never dirties the tree | No |
+
 ## The one rule
 
 **The JSON file is mutated ONLY through `scripts/backlog.py`.** Never edit it with the Read/Edit/Write tools, never hand-write or hand-patch JSON, never `sed` it. Every change — add, edit, discard, remove — goes through the CLI (or the editor server, which calls the same code).
@@ -111,7 +119,23 @@ python3 <skill-dir>/scripts/backlog.py next-id docs/backlog/product-backlog.json
 python3 <skill-dir>/scripts/backlog.py now
 
 # Launch the localhost editor (see "The editor" below). Default --port 8765.
+# In a git repo the editor commits its own writes (see "The editor commits its own work"):
+#   --no-commit              leave every edit uncommitted, as older versions did
+#   --commit-delay SECONDS   quiet period before a commit (default 15)
 python3 <skill-dir>/scripts/backlog.py serve docs/backlog/product-backlog.json --port 8765
+
+# Auto-prioritize plumbing (see "Auto-prioritize" below). These are driven by the
+# auto-prioritize template skill; they never change a priority.
+#   prioritize-context   JSON: outcome goals, every open item, dependents, the current
+#                        spread, learnings, and whether a proposal is pending
+#   prioritize-propose   validate a scores file, bucket it, write the proposal. Prints "ok: ..."
+#                        or exits 1 listing every problem, having written nothing
+#   prioritize-learn     record one principle distilled from learning events; prints its id
+python3 <skill-dir>/scripts/backlog.py prioritize-context docs/backlog/product-backlog.json
+python3 <skill-dir>/scripts/backlog.py prioritize-propose docs/backlog/product-backlog.json \
+  --scores /tmp/scores.json --critical-max 10 --high-max 25 --low-min 20 --weights 5,3,2
+python3 <skill-dir>/scripts/backlog.py prioritize-learn docs/backlog/product-backlog.json \
+  --principle "Anything a paying customer asked for outranks internal tooling." --from L-001,L-004
 ```
 
 `--status` and `--priority` are validated by argparse against the enums, so a typo like `--status done` fails fast with a usage error before any file is touched.
@@ -219,6 +243,8 @@ If the port (8765 by default, or whatever `--port` requests) is already in use, 
 
 The editor is a self-contained page (inline CSS/JS, no CDN, theme-aware) that lists all items and supports add/edit, delete (discard by default, hard-delete as an explicit option), column sort, multi-select status/priority filter chips, text search across id/name/description/notes, and per-row checkboxes for batching several items into one execution prompt. Rows are **expandable** to reveal the full description, notes, and artifact links, and it surfaces warnings when a dependency isn't yet `shipped` or when `doNotBuildBefore` is in the future. Two independent toolbar toggles suppress those two classes of not-yet-actionable work: **Hide Blocked** drops items waiting on an unshipped dependency, and **Hide Embargo** drops items whose `doNotBuildBefore` is still in the future (a date equal to today is *not* embargoed — that item is startable). Both compose with each other and with the chips and search.
 
+The page has two tabs under the header: **Backlog** (everything above) and **Auto-prioritize** (see that section; `#prioritize` in the URL opens it directly, and a count on the tab shows how many proposed changes are waiting).
+
 **Artifact links** resolve two ways: a full `http(s)://` URL opens externally in a new tab; an **in-repo path** (e.g. `docs/superpowers/plans/foo.md`) is served by the editor's server from the **project root** (git toplevel of the backlog, else the repo layout's root) via a `/file` route, so it opens in the browser. `/file` accepts the path repo-root-relative, backlog-dir-relative, or absolute, and serves whichever resolves *inside* the project root; anything that escapes the root is refused.
 
 **Markdown artifacts render as formatted, read-only HTML.** A `.md`/`.markdown` artifact opens as a styled, readable page (headings, bold/italic, inline + fenced code, lists, blockquotes, tables, links) instead of raw text. The original file is never modified — it's read and rendered on the fly. Rendering is done by the bundled `scripts/mdview.py` (pure stdlib, no dependencies): it **escapes all raw HTML** in the markdown (an embedded `<script>` shows as visible text, never executes) and **sanitizes link hrefs** (only `http(s)`, in-page anchors, and in-repo relative paths — which are routed back through `/file`, so cross-doc references open in the viewer too). Everything else (HTML/SVG/XML artifacts) is still served as inert `text/plain`, so no artifact can script the editor's origin.
@@ -232,6 +258,7 @@ The editor is a self-contained page (inline CSS/JS, no CDN, theme-aware) that li
 | Expanded item, under the description | **No Research** | `Implement BL-NNN using no-research-backlog-execution.` |
 | Row `⋯` menu | **Groom** | `Run the /backlog-analyzer skill for BL-NNN. User's concern/feedback is: <your concern>.` |
 | Header, next to `+ New item` | **Implement** | `Run the /master-backlog-executor skill for these backlog ids: BL-AAA, BL-BBB, BL-CCC.` |
+| Header, and the Auto-prioritize tab | **Auto-prioritize** | `Run the /auto-prioritize skill.` |
 
 `BL-NNN` is the item's own id. **Groom** opens a modal that captures what worries you about the entry — required, since the analyzer skill hard-gates on a concern — and copies the prompt when you confirm; if the browser blocks clipboard access, the modal stays open with the prompt shown so nothing you typed is lost. **Implement** batches whatever rows you tick in the checkbox column: it stays disabled until something is selected, shows the running count (`Implement (3)`), and lists the ids in ascending numeric order. Selections survive search/filter changes (so you can assemble a batch across several searches) but are not remembered across a page reload. Discarded rows can't be ticked, because `master-backlog-executor`'s pre-flight gate declines an entire batch that contains one.
 
@@ -240,6 +267,38 @@ Filter/sort/search state also persists across page refreshes (per-backlog, in `l
 Critically, the browser **never writes to disk**: every mutation POSTs/PATCHes/DELETEs to the local server, which routes through the same validating `core` functions the CLI uses and returns the authoritative backlog for the page to re-render. So the editor is a **safe manual path** — it can't produce an invalid file any more than the CLI can. The server binds **127.0.0.1 only** (no auth, single local user, not reachable from the network).
 
 One deliberate asymmetry with the CLI: the editor's **hard-delete always forces** (like `rm --force`). Deleting an item that others depend on will succeed and strip that id from every dependent's `dependencies` list — it never refuses the way `rm` does without `--force`. Discard (the default action) is the non-destructive choice; reach for hard-delete only when you mean it.
+
+### The editor commits its own work
+
+When the backlog is inside a git repository, `serve` commits what the editor writes. Without this, every edit made in the browser sat uncommitted until some later, unrelated coding session swept it into one of its own commits.
+
+- **Batched.** Each write records one summary line; 15 seconds after the last write (`--commit-delay`), and again on shutdown (Ctrl-C or SIGTERM), the server makes **one** commit. One sitting is one commit: `chore(backlog): BL-012: priority medium -> high`, or `chore(backlog): 4 edits in the editor` with the lines in the body.
+- **Only its own files, named explicitly.** The commit is `git commit -- <paths>` over `product-backlog.json`, `outcome-goals.md`, `auto-prioritize/learnings.json` and `auto-prioritize/.gitignore` — never `git add -A`, never `commit -a`. Whatever else is in the working tree, staged, unstaged or untracked, is left exactly as it was. This matters because the editor is normally open on the same branch a coding session is working on.
+- **Never pushes, never skips hooks.** The commit rides along with the next push. A rejecting pre-commit hook holds the commit and shows the hook's message.
+- **Holds when committing would be unsafe:** a merge, rebase, cherry-pick, revert or bisect in progress, or a detached HEAD. The edits stay on disk and the commit is retried.
+- **A header readout** shows the state: `Committed a1b2c3d on main`, `N changes to commit` with a **Commit now** button, or `Not committed: <reason>` with **Try again**. It is hidden when auto-commit is off.
+- **Off** with `--no-commit`, and automatically when the backlog is not in a git repository or git ignores the backlog's files.
+
+One known limit: the editor's commit can land between a coding session's commit and an immediate `git commit --amend`. If that matters for a session, run `serve --no-commit` for its duration.
+
+Edits made through the **CLI** are not committed by the server; the "Commit prompt" below still governs those.
+
+## Auto-prioritize
+
+Re-ranks every open item (`new` or `pending`) against the project's outcome goals, with the user deciding every change. It has three parts:
+
+1. **The `auto-prioritize` skill** — a *template* skill, copied into the project from `templates/backlog-helpers/` like `pr-from-backlog` (it is not one of this plugin's own skills). It reads the goals and the learnings, gives each open item three 0–10 scores (`goalAlignment`, `urgency`, `leverage`) and a one-line rationale, and calls `prioritize-propose`. It never changes a priority.
+2. **The bucketing, in `scripts/prioritize.py`** — deterministic and tested. A weighted score per item (weights 5/3/2 by default); a blocker inherits the score of any open item that depends on it; thresholds (≥ 8.0 critical, ≥ 6.0 high, ≥ 3.5 medium, else low); then ceilings (critical ≤ 10%, high ≤ 25% of open items, never fewer than one slot) and a floor (low ≥ 20%). An open item is never ranked below an open item that depends on it. The limits and weights can be overridden per project in the `prioritization:` block of `.claude/backlog-helpers.yml`, which the skill passes as flags.
+3. **The editor's Auto-prioritize tab** — where the human decides:
+   - **Outcome goals.** A text box that saves to `outcome-goals.md`. The skill refuses to run while this is empty; it never invents goals.
+   - **The proposal.** One row per proposed change: item, from → to, the rationale, and why the code moved it if it did (lifted by an item it blocks, stepped down because the level above was full, or moved to low to keep a bottom tier). Each row has a checkbox. **Accept all** applies every change in one click; **Apply selected** applies the ticked rows and rejects the unticked ones; **Reject all** rejects everything. A bar shows the spread before and after, updating as rows are ticked. A row whose item changed since the proposal was made is marked out of date and cannot be applied; when only such rows are left, **Dismiss** clears the proposal away. Running the skill again replaces a pending proposal.
+   - **Learning.** Every rejection asks why (optional; a rejection without a reason is still recorded as a weaker signal). Changing an open item's priority by hand in the Backlog tab asks why too. Both land in `learnings.json`, which the tab lists and lets the user delete from. The skill reads them on the next run, and distils them into standing principles once ten or more have built up — that is how it comes to rank the way the user does.
+
+Accepted changes are written by the editor's server through `core.edit_item` and one validated `core.save`, so the sole-writer guarantee holds.
+
+**When the user asks to prioritize the backlog in a session:** if the project has the `auto-prioritize` skill in `.claude/skills/`, run it. If it doesn't, say that the skill is a template to copy in (see `templates/backlog-helpers/README.md`); don't improvise a re-ranking with `edit --priority`, which would skip both the proposal and the learning.
+
+Server routes behind the tab (localhost only, for reference — automation uses the CLI, not these): `GET /api/prioritize`, `PUT /api/prioritize/goals`, `POST /api/prioritize/decide`, `POST /api/prioritize/learnings`, `DELETE /api/prioritize/learnings/<id>`, `GET /api/git`, `POST /api/git/commit`.
 
 ## Integration: calling this skill from other skills
 
@@ -267,8 +326,9 @@ python3 <skill-dir>/scripts/backlog.py default-path --root /path/to/some/project
 - `edit`, `discard`, and `rm` print a short human string by default (`edited BL-014`, `discarded BL-005`, `removed BL-007`); pass `--json` on any of them to get the affected item as JSON instead (`rm --json` prints `{"removed": "BL-007"}`, since the item no longer exists to echo back).
 - `get`, `list`, and `find` always print JSON — a single item object for `get`, an array for `list`/`find`.
 - `find <path> [--name-contains STR] [--status S] [--priority P] [--artifact-url STR] [--depends-on BL-NNN]` returns items matching **all** of the given filters (AND-composed; omitted filters are ignored) as a JSON array — this is the query a consumer uses to check "does an item like this already exist" before deciding whether to `add` or `edit`.
+- `prioritize-context` always prints JSON; `prioritize-propose` prints `ok: N proposed change(s) across M open items` followed by the spread before and after; `prioritize-learn` prints the new principle's id (e.g. `P-003`). They exist since CLI version 1.1.
 - Exit codes are consistent everywhere: `0` success, `1` a `BacklogError` (validation failure, referential-integrity violation, file not found), `2` a usage error (bad flags, missing required argument) — a consumer can branch on `$?` without parsing stderr.
-- `--version` (top-level flag) prints `new-product-backlog 1.0` — the CLI's own interface version, independent of the plugin/marketplace version — for a consumer that wants to guard against calling flags that don't exist yet in an older install.
+- `--version` (top-level flag) prints `new-product-backlog 1.1` — the CLI's own interface version, independent of the plugin/marketplace version — for a consumer that wants to guard against calling flags that don't exist yet in an older install.
 
 A concrete add-or-update flow, e.g. a `pr-from-backlog`-style skill that upserts an item by title:
 
@@ -305,6 +365,8 @@ After all writes are done, surface this **once** at the end:
 - **skip** — leave the file modified in the working tree; don't stash, don't stage.
 
 If unrelated files are dirty, that's fine — staging by explicit path won't pull them in; don't warn about them. If the cwd isn't a git repo, skip the prompt with a one-line note.
+
+This prompt is for changes **this skill made through the CLI**. Edits the user makes in the editor are committed by the editor's server (see "The editor commits its own work"), so don't offer to commit those, and expect to see `chore(backlog): …` commits in `git log` that no session made. If `git status` shows the backlog file already clean after your writes because the running editor committed them, say so and skip the prompt, offering only the push.
 
 ## Anti-patterns to avoid
 

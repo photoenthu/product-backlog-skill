@@ -163,7 +163,7 @@ The full JSON Schema (draft 2020-12) lives at `skills/new-product-backlog/schema
 
 ## CLI reference
 
-All commands: `python3 skills/new-product-backlog/scripts/backlog.py <cmd> ...`. Subcommands: `init`, `add`, `edit`, `discard`, `rm`, `get`, `list`, `validate`, `next-id`, `now`, `serve`.
+All commands: `python3 skills/new-product-backlog/scripts/backlog.py <cmd> ...`. Subcommands: `init`, `add`, `edit`, `discard`, `rm`, `get`, `list`, `find`, `validate`, `next-id`, `now`, `default-path`, `serve`, and the three `prioritize-*` commands behind [auto-prioritize](#auto-prioritize).
 
 ```bash
 # Create the file if missing (idempotent) — also makes docs/backlog/ if needed.
@@ -206,7 +206,8 @@ python3 skills/new-product-backlog/scripts/backlog.py now
 - **`--json`** on `add`/`edit`/`discard`/`rm` prints the affected item as JSON instead of the human-readable string (`rm --json` prints `{"removed": "<id>"}`); omitting it keeps the original plain-text output.
 - **`find <path> [--name-contains STR] [--status S] [--priority P] [--artifact-url STR] [--depends-on BL-NNN]`** prints items matching *all* given filters (AND-composed) as a JSON array — always JSON, no `--json` flag needed. Use it to check whether an item already exists before deciding to `add` or `edit`.
 - **`default-path [--root DIR]`** prints the canonical backlog path for the current project (`<root|git-root|cwd>/docs/backlog/product-backlog.json`), so scripts never have to hardcode the location.
-- **`--version`** (top-level flag) prints the CLI's own interface version, e.g. `new-product-backlog 1.0`.
+- **`--version`** (top-level flag) prints the CLI's own interface version, e.g. `new-product-backlog 1.1`.
+- **`prioritize-context`, `prioritize-propose`, `prioritize-learn`** (CLI 1.1) are the plumbing behind [auto-prioritize](#auto-prioritize). They are driven by the `auto-prioritize` template skill and never change a priority.
 
 These are what make the skill callable as a subprocess from *other* skills (in this project or a different one) — see [`skills/new-product-backlog/SKILL.md`](skills/new-product-backlog/SKILL.md#integration-calling-this-skill-from-other-skills) for the full integration contract and a copy-pasteable add-or-update example.
 
@@ -219,11 +220,25 @@ python3 skills/new-product-backlog/scripts/backlog.py serve docs/backlog/product
 
 If the requested port is busy, `serve` scans upward to the next free port automatically and prints the URL it actually bound to.
 
-The server binds `127.0.0.1` only — no auth, single local user, not reachable from the network. The page itself is a self-contained HTML file (inline CSS/JS, no CDN, theme-aware) that lists all items and supports add/edit, delete (discard by default, hard-delete as an explicit option), column sort, multi-select status/priority filter chips, text search across id/name/description/notes, and a checkbox column for ticking several items into one batch. Rows expand to show the full description, notes, and artifact links, and it warns when a dependency isn't yet `shipped`, or when `doNotBuildBefore` is in the future. Two independent toolbar toggles hide the not-yet-actionable: **Hide Blocked** (waiting on an unshipped dependency) and **Hide Embargo** (`doNotBuildBefore` still in the future; a date equal to today stays visible). Filter/sort/search state persists across refreshes (per-backlog). The editor never talks to Claude itself — Auto/Semi/No Research buttons under each item and a Groom entry in its `⋯` menu copy ready-to-paste single-item execution prompts, and the header's Implement button copies one prompt naming every ticked id.
+The server binds `127.0.0.1` only — no auth, single local user, not reachable from the network. The page itself is a self-contained HTML file (inline CSS/JS, no CDN, theme-aware) that lists all items and supports add/edit, delete (discard by default, hard-delete as an explicit option), column sort, multi-select status/priority filter chips, text search across id/name/description/notes, and a checkbox column for ticking several items into one batch. Rows expand to show the full description, notes, and artifact links, and it warns when a dependency isn't yet `shipped`, or when `doNotBuildBefore` is in the future. Two independent toolbar toggles hide the not-yet-actionable: **Hide Blocked** (waiting on an unshipped dependency) and **Hide Embargo** (`doNotBuildBefore` still in the future; a date equal to today stays visible). Filter/sort/search state persists across refreshes (per-backlog). The editor never talks to Claude itself — Auto/Semi/No Research buttons under each item and a Groom entry in its `⋯` menu copy ready-to-paste single-item execution prompts, the header's Implement button copies one prompt naming every ticked id, and the header's Auto-prioritize button copies `Run the /auto-prioritize skill.`
+
+**The editor commits its own work.** In a git repository, `serve` commits what you change in the browser: one commit 15 seconds after your last edit (and on shutdown), so a sitting is one `chore(backlog): …` commit instead of a pile of uncommitted edits that some later coding session sweeps into an unrelated commit. The commit names the backlog's own files explicitly (`git commit -- <paths>`: the JSON, `outcome-goals.md`, and the auto-prioritize learnings) — never `git add -A` — so anything else in your working tree, staged or not, is left exactly as it was, even when a coding session is working on the same branch. It never pushes and never skips hooks; it holds off during a merge or rebase. A readout in the header shows the last commit, or what is waiting and why. `serve --no-commit` turns it off; `--commit-delay SECONDS` changes the quiet period.
 
 Artifact links: full `http(s)://` URLs open externally; in-repo paths (e.g. `docs/plans/foo.md`) are served from the project root via a traversal-safe `/file` route so they open in the browser. The path may be repo-root-relative, backlog-dir-relative, or absolute — whichever resolves inside the project root wins; escapes are refused.
 
 **Markdown artifacts (`.md`) render as formatted, read-only HTML** — headings, bold/italic, code, lists, blockquotes, tables, links — via the bundled pure-stdlib `mdview.py`. The original file is never modified. Raw HTML in the markdown is escaped (an embedded `<script>` shows as text, never runs) and link hrefs are sanitized; other HTML/SVG artifacts are still served as inert `text/plain`.
+
+## Auto-prioritize
+
+The editor's second tab, **Auto-prioritize**, re-ranks every open item against what the project is trying to achieve, and leaves every change to you.
+
+1. **Write the outcome goals** in the tab. They are saved to `docs/backlog/outcome-goals.md`, a plain markdown file in git.
+2. **Click Auto-prioritize** (in the header or the tab). It copies `Run the /auto-prioritize skill.`; paste it into a Claude session in the project. The skill is one of the [backlog-helpers templates](#backlog-helpers-template-skills-for-executing-the-backlog), so copy it into the project first.
+3. **The skill scores, the code buckets.** The AI reads the goals, the project's specs and plans, and what it has learned from you, and gives each open item three 0–10 scores (goal alignment, urgency, leverage) with a one-line reason. `prioritize.py` then does the arithmetic the same way every time: a weighted score; a blocker inherits the score of anything that depends on it; thresholds into critical / high / medium / low; ceilings so that at most 10% of open items are critical and 25% high; a floor so at least 20% are low. An item is never ranked below something that depends on it. The limits and weights are configurable in `.claude/backlog-helpers.yml`.
+4. **You decide, in the tab.** Each proposed change is a row with its reason and a checkbox, beside a bar showing the spread before and after. **Accept all**, **Reject all**, or tick rows and **Apply selected**. Nothing changes in the backlog until you do.
+5. **It learns.** Rejecting a change asks why. Changing a priority by hand in the Backlog tab asks why too. Both are stored in `docs/backlog/auto-prioritize/learnings.json`, listed (and deletable) in the tab, read by the skill on its next run, and distilled into standing principles as they build up — so over time it ranks the way you do.
+
+The pending proposal lives in `docs/backlog/auto-prioritize/proposal.json`, which is git-ignored so it never dirties your working tree.
 
 ## How it differs from `product-backlog`
 
@@ -241,7 +256,7 @@ Artifact links: full `http(s)://` URLs open externally; in-repo paths (e.g. `doc
 
 # backlog-helpers (template skills for executing the backlog)
 
-`templates/backlog-helpers/` holds six project-level skills that take items from the `new-product-backlog` store **all the way to shipped**: `add-to-backlog`, `backlog-analyzer` (what the editor's **Groom** option runs), `semiauto-backlog-execution`, `no-research-backlog-execution`, `pr-from-backlog`, and `master-backlog-executor`.
+`templates/backlog-helpers/` holds seven project-level skills that keep the `new-product-backlog` store in order and take its items **all the way to shipped**: `add-to-backlog`, `backlog-analyzer` (what the editor's **Groom** option runs), `auto-prioritize` (what the editor's **Auto-prioritize** button runs), `semiauto-backlog-execution`, `no-research-backlog-execution`, `pr-from-backlog`, and `master-backlog-executor`.
 
 They are **templates, not plugin skills**. Installing the plugin does not turn them on. You copy them into a project's `.claude/skills/` and describe that project once in `.claude/backlog-helpers.yml` (test commands, push policy, deploy steps, and so on). They read and write the backlog only through this plugin's CLI.
 
@@ -267,7 +282,10 @@ product-backlog-skill/
 │       │   └── product-backlog.schema.json
 │       ├── scripts/
 │       │   ├── core.py                   # data model, validation, mutations
-│       │   ├── backlog.py                # CLI (init/add/edit/discard/rm/get/list/validate/next-id/now/serve)
+│       │   ├── backlog.py                # CLI (init/add/edit/discard/rm/get/list/find/validate/serve/prioritize-*…)
+│       │   ├── prioritize.py             # auto-prioritize: bucketing, proposal, learnings, outcome goals
+│       │   ├── gitsync.py                # the editor's batched, path-limited commits
+│       │   ├── mdview.py                 # markdown → read-only HTML for artifact links
 │       │   └── server.py                 # localhost HTTP API backing the editor
 │       └── templates/
 │           └── editor.html               # the live editor
@@ -276,7 +294,7 @@ product-backlog-skill/
 │       ├── README.md
 │       └── .claude/
 │           ├── backlog-helpers.yml       # per-project profile template
-│           └── skills/                   # add-to-backlog, backlog-analyzer, *-backlog-execution, …
+│           └── skills/                   # add-to-backlog, backlog-analyzer, auto-prioritize, *-backlog-execution, …
 ├── tests/
 ├── LICENSE
 └── README.md
