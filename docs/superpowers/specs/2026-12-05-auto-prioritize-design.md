@@ -170,7 +170,8 @@ The AI writes one file:
    top-down, an item that would exceed a cap takes the next level down, and is
    marked `capped`.
 6. **Floor.** `lowFloor = floor(n · low_min_pct / 100)`. If fewer items are low,
-   the lowest-ranked non-low items become low until the floor is met.
+   the lowest-ranked non-low items become low until the floor is met, and are
+   marked `floored`.
 
 Every step assigns levels monotonically along the ranking, and step 3 ranks a
 blocker at or ahead of its dependents. So the invariant holds by construction:
@@ -191,7 +192,7 @@ blocker at or ahead of its dependents. So the invariant holds by construction:
     {"id": "BL-012", "name": "…", "from": "medium", "to": "high",
      "score": 7.6, "effectiveScore": 7.6,
      "scores": {"goalAlignment": 9, "urgency": 6, "leverage": 7},
-     "rationale": "…", "liftedBy": null, "capped": false}
+     "rationale": "…", "liftedBy": null, "capped": false, "floored": false}
   ],
   "unchanged": [
     {"id": "BL-003", "priority": "low", "score": 2.1, "rationale": "…"}
@@ -200,7 +201,9 @@ blocker at or ahead of its dependents. So the invariant holds by construction:
 ```
 
 `changes` holds only items whose level would change. `after` is the
-distribution if every change were accepted.
+distribution if every change were accepted. When the server returns a proposal
+it recomputes `before` from the backlog as it is now, and `after` from the
+changes that are not stale, so the counts stay true after a partial decision.
 
 ### Learnings file
 
@@ -226,7 +229,9 @@ distribution if every change were accepted.
 
 - `from` is the priority before, `to` is what the operator ended with,
   `proposed` is what the skill suggested (`null` for a manual change).
-- Ids are `max + 1` in each series and never reused.
+- Ids are never reused, even after a deletion: the file keeps a
+  `"counters": {"event": n, "principle": n}` object holding the last number
+  issued in each series.
 - A missing file reads as `{"version": 1, "principles": [], "events": []}`.
 
 ### Other functions
@@ -238,7 +243,9 @@ distribution if every change were accepted.
   non-stale changes with `core.edit_item`, appends a `proposal-rejected` event
   per rejection, removes decided and stale changes from the proposal, and
   deletes the proposal file when `changes` is empty. Returns
-  `{applied, skipped}`. The caller saves the backlog once.
+  `{applied, skipped, rejected}`. It saves the backlog itself, once, before it
+  writes the learnings or the proposal, so a backlog that fails validation
+  leaves all three files untouched.
 - `add_event`, `add_principle`, `delete_learning`, `read_goals`, `write_goals`.
 
 ## CLI: three new `backlog.py` subcommands
@@ -424,7 +431,7 @@ Run the /auto-prioritize skill.
      - **Apply selected**: ticked rows are accepted, unticked rows are rejected.
    - One row per change: checkbox (ticked by default), id, name, `from → to` as
      priority tags, the rationale, the score, and a marker when the item was
-     `liftedBy` a dependent or `capped` by a ceiling.
+     `liftedBy` a dependent, `capped` by a ceiling, or `floored`.
    - Unticking a row reveals an inline **Why not?** text input for that row.
    - A stale row is greyed, its checkbox disabled, with the reason shown.
    - The projected distribution updates as rows are ticked and unticked.
