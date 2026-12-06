@@ -155,7 +155,10 @@ class AutoPrioritizeContractTest(_Backlog):
         proposal = json.loads(
             (self.path.parent / "auto-prioritize" / "proposal.json").read_text())
         self.assertEqual(set(proposal), {"version", "generatedAt", "settings", "openCount",
-                                         "before", "after", "changes", "unchanged", "held"})
+                                         "limits", "before", "after", "changes",
+                                         "unchanged", "held"})
+        self.assertEqual(set(proposal["limits"]), {"criticalMax", "highMax", "lowMin"})
+        self.assertTrue(r.stdout.splitlines()[3].startswith("limits: critical at most "))
         self.assertTrue(proposal["changes"])
         for change in proposal["changes"]:
             self.assertEqual(set(change), {"id", "name", "from", "to", "score",
@@ -200,7 +203,7 @@ class AutoPrioritizeContractTest(_Backlog):
                                  "1 kept where the operator put it")
         self.assertEqual(out[-1], f"held: {a} stays at low | L-001 2026-11-02 | "
                                   "you set it to low | Nobody asked for it. | "
-                                  "scores alone say critical")
+                                  "otherwise critical")
         self.assertEqual(self.get(a)["priority"], "low")
 
     def test_reconsider_reopens_an_operator_decision(self):

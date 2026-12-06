@@ -498,7 +498,8 @@ def build_proposal(data: dict, scores, settings=None, now=None, decisions=None) 
         if decision and not again:
             held.append({"id": iid, "name": item["name"], "priority": item["priority"],
                          "wouldBe": level[iid], "score": own[iid], "rationale": why,
-                         "decision": dict(decision)})
+                         "liftedBy": lifted[iid], "capped": iid in capped,
+                         "floored": iid in floored, "decision": dict(decision)})
             counts[level[iid]] -= 1
             counts[item["priority"]] += 1
             continue
@@ -523,6 +524,7 @@ def build_proposal(data: dict, scores, settings=None, now=None, decisions=None) 
         "generatedAt": now or core.now_iso(),
         "settings": settings,
         "openCount": n,
+        "limits": {"criticalMax": critical_cap, "highMax": high_cap, "lowMin": low_floor},
         "before": distribution(items),
         "after": counts,
         "changes": changes,

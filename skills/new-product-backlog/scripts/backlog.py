@@ -290,12 +290,15 @@ def main(argv: list[str]) -> int:
                   + (" (replaced the pending proposal)" if replaced else ""))
             print(f"before: {_counts(proposal['before'])}")
             print(f"after:  {_counts(proposal['after'])}")
+            lim = proposal["limits"]
+            print(f"limits: critical at most {lim['criticalMax']}, high at most "
+                  f"{lim['highMax']}, low at least {lim['lowMin']}")
             print(f"proposal: {prioritize.proposal_path(path)}")
             # The operator's own decisions: one line for each item held where
             # they put it, and one for each change that reopens a decision.
             for h in proposal["held"]:
                 print(f"held: {h['id']} stays at {h['priority']} | {_decision(h['decision'])} "
-                      f"| scores alone say {h['wouldBe']}")
+                      f"| otherwise {h['wouldBe']}")
             for c in proposal["changes"]:
                 if c["reverses"]:
                     print(f"reverses: {c['id']} {c['from']} -> {c['to']} | "

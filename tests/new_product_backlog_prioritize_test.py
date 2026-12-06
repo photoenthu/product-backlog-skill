@@ -648,6 +648,7 @@ class StandingDecisionsTest(_Tmp):
         self.assertEqual(p["held"], [{
             "id": "BL-001", "name": "Item 1", "priority": "high", "wouldBe": "low",
             "score": 1.0, "rationale": "Nobody needs it.",
+            "liftedBy": None, "capped": False, "floored": False,
             "decision": {"event": "L-001", "at": NOW, "source": "manual-change",
                          "level": "high", "reason": "Users ask for it."}}])
         # The spread counts the held item where it stays.
@@ -748,7 +749,9 @@ class CliTest(_Tmp):
                                  "1 kept where the operator put it")
         self.assertEqual(out[-1], "held: BL-002 stays at medium | L-001 2026-12-05 | "
                                   "you kept it at medium | Not yet. Wait for the pilot. | "
-                                  "scores alone say high")
+                                  "otherwise high")
+        self.assertEqual(out[3], "limits: critical at most 1, high at most 1, low at least 0")
+        self.assertTrue(prioritize.load_proposal(self.path)["held"][0]["capped"])
         p = prioritize.load_proposal(self.path)
         self.assertEqual([c["id"] for c in p["changes"]], ["BL-001"])
         self.assertEqual([h["id"] for h in p["held"]], ["BL-002"])

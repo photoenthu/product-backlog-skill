@@ -285,13 +285,15 @@ code:
   event still counts.
 - `build_proposal(..., decisions=…)` step 7: a change to such an item goes to a
   new `held` list (`id`, `name`, `priority`, `wouldBe`, `score`, `rationale`,
-  `decision`) instead of `changes`, unless its scores entry carries
+  `liftedBy`, `capped`, `floored`, `decision`) instead of `changes`, unless its scores entry carries
   `reconsider`, the fact that is new since the decision. A reopened change
   carries `reverses` (the decision) and `reconsider`. `after` counts a held
   item where it stays, so holds can take a level past its ceiling and can break
   the blocker invariant, exactly as a rejected row can.
 - `prioritize-context` gains `decisions`. `prioritize-propose` prints a
   `held:` line per held item and a `reverses:` line per reopened decision.
+- The proposal also records `limits` (`criticalMax`, `highMax`, `lowMin`, in
+  whole items), printed by `prioritize-propose` as a `limits:` line.
 - The tab lists held items under the table ("kept where you put them") and
   shows the earlier decision and the new fact on a reopened row.
 - Releasing a decision: delete the learning in the tab, or move the item.

@@ -2268,7 +2268,7 @@ function heldBlock(p) {
       h("span", { class: "idtxt mono" }, x.id), x.name,
       h("div", { class: "quiet" },
         decisionText(d) + (d.reason ? " “" + d.reason + "”" : "") +
-        " The scores alone would say " + x.wouldBe + ": " + x.rationale)));
+        " Otherwise it would be " + x.wouldBe + ": " + x.rationale)));
   });
   return h("div", { class: "pz-held", id: "pz-held" },
     h("h3", null, held.length === 1
