@@ -122,5 +122,55 @@ class PreflightTest(_Backlog):
             self.assertIn(reason, r.stdout)
 
 
+class AutoPrioritizeContractTest(_Backlog):
+    """The auto-prioritize template skill has no script of its own: it drives
+    three CLI subcommands and reads their JSON. This pins the shapes it relies
+    on, end to end, against a backlog built by the real CLI."""
+
+    def test_context_then_propose(self):
+        a = self.add("--name", "Foundation")
+        b = self.add("--name", "Feature", "--depends", a, "--priority", "low")
+        self.add("--name", "Old", "--status", "shipped")
+
+        r = _run(CLI, "prioritize-context", self.path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        ctx = json.loads(r.stdout)
+        for key in ("goals", "goalsPath", "items", "dependents", "distribution",
+                    "closedCount", "learnings", "pendingProposal", "defaults"):
+            self.assertIn(key, ctx)
+        self.assertEqual([i["id"] for i in ctx["items"]], [a, b])
+        self.assertEqual(ctx["dependents"], {a: [b]})
+        self.assertEqual(set(ctx["learnings"]), {"principles", "events"})
+        self.assertEqual(ctx["goals"], "")
+
+        scores = Path(self._dir.name) / "scores.json"
+        scores.write_text(json.dumps({"items": [
+            {"id": i["id"], "goalAlignment": 9, "urgency": 8, "leverage": 7,
+             "rationale": "Needed for the launch goal."} for i in ctx["items"]]}))
+        r = _run(CLI, "prioritize-propose", self.path, "--scores", scores,
+                 "--critical-max", 10, "--high-max", 25, "--low-min", 20, "--weights", "5,3,2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith("ok:"), r.stdout)
+
+        proposal = json.loads(
+            (self.path.parent / "auto-prioritize" / "proposal.json").read_text())
+        self.assertEqual(set(proposal), {"version", "generatedAt", "settings", "openCount",
+                                         "before", "after", "changes", "unchanged"})
+        self.assertTrue(proposal["changes"])
+        for change in proposal["changes"]:
+            self.assertEqual(set(change), {"id", "name", "from", "to", "score",
+                                           "effectiveScore", "scores", "rationale",
+                                           "liftedBy", "capped", "floored"})
+        self.assertEqual((self.path.parent / "auto-prioritize" / ".gitignore").read_text(),
+                         "proposal.json\n")
+        # The skill never changes a priority: the backlog is untouched.
+        self.assertEqual(self.get(b)["priority"], "low")
+
+    def test_learn(self):
+        r = _run(CLI, "prioritize-learn", self.path, "--principle", "Security stays high.")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "P-001")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -19,8 +19,12 @@ Subcommands:
   validate <path>
   next-id <path>
   now
-  serve <path> [--port N]
+  serve <path> [--port N] [--no-commit] [--commit-delay SECONDS]
   default-path [--root DIR]
+  prioritize-context <path>            (JSON: goals, open items, learnings)
+  prioritize-propose <path> --scores FILE [--critical-max PCT --high-max PCT
+       --low-min PCT --weights G,U,L]  (writes the proposal the editor reviews)
+  prioritize-learn <path> --principle TEXT [--from L-001,L-002]
   --version
 """
 from __future__ import annotations
@@ -34,7 +38,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import core  # noqa: E402
 
-__version__ = "1.0"
+__version__ = "1.1"
 
 
 def default_backlog_path(root: str | Path | None = None) -> Path:
@@ -71,6 +75,24 @@ def _parse_artifacts(pairs: list[str] | None) -> list[dict] | None:
         label, url = pair.split("=", 1)
         out.append({"label": label.strip(), "url": url.strip()})
     return out
+
+
+def _parse_weights(value: str) -> dict:
+    """"5,3,2" -> weights for goalAlignment, urgency, leverage."""
+    import prioritize
+    parts = [x.strip() for x in value.split(",")]
+    if len(parts) != len(prioritize.DIMENSIONS):
+        raise core.BacklogError("--weights needs three numbers: goalAlignment,urgency,leverage")
+    try:
+        numbers = [float(x) for x in parts]
+    except ValueError:
+        raise core.BacklogError(f"--weights must be numbers, got: {value}")
+    return {dim: (int(n) if n == int(n) else n)
+            for dim, n in zip(prioritize.DIMENSIONS, numbers)}
+
+
+def _counts(dist: dict) -> str:
+    return ", ".join(f"{level} {dist.get(level, 0)}" for level in core.PRIORITIES)
 
 
 def _add_common_flags(sp, require_name):
@@ -112,6 +134,16 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("now")
     sp = sub.add_parser("serve"); sp.add_argument("path"); sp.add_argument("--port", type=int, default=8765)
     sp = sub.add_parser("default-path"); sp.add_argument("--root")
+    sp = sub.add_parser("prioritize-context"); sp.add_argument("path")
+    sp = sub.add_parser("prioritize-propose"); sp.add_argument("path")
+    sp.add_argument("--scores", required=True, help="JSON file of AI scores, one per open item")
+    sp.add_argument("--critical-max", type=int, help="max %% of open items that may be critical")
+    sp.add_argument("--high-max", type=int, help="max %% of open items that may be high")
+    sp.add_argument("--low-min", type=int, help="min %% of open items that must be low")
+    sp.add_argument("--weights", help="goalAlignment,urgency,leverage e.g. 5,3,2")
+    sp = sub.add_parser("prioritize-learn"); sp.add_argument("path")
+    sp.add_argument("--principle", required=True, help="a general rule distilled from events")
+    sp.add_argument("--from", dest="from_events", help="comma-separated L-NNN event ids")
     return p
 
 
@@ -201,6 +233,50 @@ def main(argv: list[str]) -> int:
                 depends_on=args.depends_on,
             )
             print(json.dumps(matches, indent=2)); return 0
+
+        if cmd == "prioritize-context":
+            import prioritize
+            print(json.dumps(prioritize.context(path, core.load(path)), indent=2)); return 0
+
+        if cmd == "prioritize-propose":
+            import prioritize
+            try:
+                scores = json.loads(Path(args.scores).read_text(encoding="utf-8"))
+            except OSError as e:
+                raise core.BacklogError(f"could not read the scores file: {e}")
+            except json.JSONDecodeError as e:
+                raise core.BacklogError(f"the scores file is not valid JSON: {e}")
+            settings = {}
+            for key, value in (("criticalMaxPct", args.critical_max),
+                               ("highMaxPct", args.high_max), ("lowMinPct", args.low_min)):
+                if value is not None:
+                    settings[key] = value
+            if args.weights is not None:
+                settings["weights"] = _parse_weights(args.weights)
+            data = core.load(path)
+            settings = prioritize.normalize_settings(settings)
+            problems = prioritize.validate_scores(scores, data)
+            if problems:
+                for problem in problems:
+                    print(problem, file=sys.stderr)
+                return 1
+            replaced = prioritize.load_proposal(path) is not None
+            proposal = prioritize.build_proposal(data, scores, settings)
+            prioritize.save_proposal(path, proposal)
+            n = len(proposal["changes"])
+            print(f"ok: {n} proposed change{'' if n == 1 else 's'} across "
+                  f"{proposal['openCount']} open items"
+                  + (" (replaced the pending proposal)" if replaced else ""))
+            print(f"before: {_counts(proposal['before'])}")
+            print(f"after:  {_counts(proposal['after'])}")
+            print(f"proposal: {prioritize.proposal_path(path)}")
+            return 0
+
+        if cmd == "prioritize-learn":
+            import prioritize
+            principle = prioritize.add_principle(path, args.principle,
+                                                 _parse_depends(args.from_events) or [])
+            print(principle["id"]); return 0
 
         if cmd == "validate":
             problems = core.validate(core.load(path))

@@ -494,7 +494,7 @@ class VersionTest(unittest.TestCase):
     def test_version_flag(self):
         r = _run("--version")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("1.0", r.stdout)
+        self.assertIn("1.1", r.stdout)
 
 
 if __name__ == "__main__":

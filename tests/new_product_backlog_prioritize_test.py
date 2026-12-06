@@ -590,5 +590,92 @@ class ContextAndStateTest(_Tmp):
         self.assertEqual(st["proposal"]["changes"][0]["stale"], False)
 
 
+def _cli(*args):
+    return subprocess.run([sys.executable, str(CLI), *map(str, args)],
+                          capture_output=True, text=True)
+
+
+class CliTest(_Tmp):
+    def setUp(self):
+        super().setUp()
+        self.save(make_data([{}, {"deps": ["BL-001"]}, {"status": "shipped"}]))
+        self.scores = self.dir.parent / "scores.json"
+
+    def write_scores(self, entries):
+        self.scores.write_text(json.dumps({"items": entries}))
+
+    def test_context(self):
+        r = _cli("prioritize-context", self.path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        ctx = json.loads(r.stdout)
+        self.assertEqual(sorted(ctx), ["closedCount", "defaults", "dependents", "distribution",
+                                       "goals", "goalsPath", "items", "learnings",
+                                       "pendingProposal"])
+        self.assertEqual([i["id"] for i in ctx["items"]], ["BL-001", "BL-002"])
+
+    def test_propose_writes_the_proposal(self):
+        self.write_scores([flat("BL-001", 2), flat("BL-002", 9)])
+        r = _cli("prioritize-propose", self.path, "--scores", self.scores)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith("ok:"), r.stdout)
+        self.assertIn("2 proposed change", r.stdout)
+        p = prioritize.load_proposal(self.path)
+        self.assertEqual(p["settings"], prioritize.DEFAULT_SETTINGS)
+        # BL-001 blocks BL-002, so it is lifted above it; the critical cap of one
+        # then pushes BL-002 down to high.
+        self.assertEqual({c["id"]: c["to"] for c in p["changes"]},
+                         {"BL-001": "critical", "BL-002": "high"})
+        self.assertTrue(json.loads(_cli("prioritize-context", self.path).stdout)["pendingProposal"])
+
+    def test_propose_flags(self):
+        self.write_scores([sc("BL-001", 10, 0, 0), sc("BL-002", 0, 0, 0)])
+        r = _cli("prioritize-propose", self.path, "--scores", self.scores,
+                 "--critical-max", 100, "--high-max", 100, "--low-min", 0, "--weights", "1,0,0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        p = prioritize.load_proposal(self.path)
+        self.assertEqual(p["settings"], {"criticalMaxPct": 100, "highMaxPct": 100, "lowMinPct": 0,
+                                         "weights": {"goalAlignment": 1, "urgency": 0,
+                                                     "leverage": 0}})
+        self.assertEqual({c["id"]: c["to"] for c in p["changes"]},
+                         {"BL-001": "critical", "BL-002": "low"})
+
+    def test_propose_invalid_scores_exit_1_and_write_nothing(self):
+        self.write_scores([flat("BL-001", 5)])
+        r = _cli("prioritize-propose", self.path, "--scores", self.scores)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("BL-002", r.stderr)
+        self.assertFalse(prioritize.proposal_path(self.path).exists())
+
+    def test_propose_bad_inputs(self):
+        self.write_scores([flat("BL-001", 5), flat("BL-002", 5)])
+        for extra in (["--weights", "1,2"], ["--weights", "a,b,c"], ["--critical-max", "101"]):
+            r = _cli("prioritize-propose", self.path, "--scores", self.scores, *extra)
+            self.assertEqual(r.returncode, 1, extra)
+            self.assertTrue(r.stderr.strip(), extra)
+        self.scores.write_text("{nope")
+        r = _cli("prioritize-propose", self.path, "--scores", self.scores)
+        self.assertEqual(r.returncode, 1)
+        r = _cli("prioritize-propose", self.path, "--scores", self.dir / "missing.json")
+        self.assertEqual(r.returncode, 1)
+        self.assertFalse(prioritize.proposal_path(self.path).exists())
+
+    def test_learn(self):
+        prioritize.add_event(self.path, source="manual-change", item_id="BL-001",
+                             item_name="x", frm="low", proposed=None, to="high",
+                             reason="r", now=NOW)
+        r = _cli("prioritize-learn", self.path, "--principle", "Blockers first.",
+                 "--from", "L-001")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "P-001")
+        learn = prioritize.load_learnings(self.path)
+        self.assertEqual(learn["principles"][0]["text"], "Blockers first.")
+        self.assertTrue(learn["events"][0]["distilled"])
+        r = _cli("prioritize-learn", self.path, "--principle", "x", "--from", "L-001,L-009")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("L-009", r.stderr)
+        r = _cli("prioritize-learn", self.path, "--principle", "No events behind this one.")
+        self.assertEqual(r.stdout.strip(), "P-002")
+
+
 if __name__ == "__main__":
     unittest.main()
