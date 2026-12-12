@@ -87,6 +87,31 @@ copy into **their** project's `.claude/skills/`. Keep them there, under the `.cl
   test pins the JSON shapes and output lines its `SKILL.md` relies on.
 - Changing them is a release (bump the three version fields): users copy from the plugin cache.
 
+## `backlog-setup`: one owner for install state
+
+`skills/backlog-setup/` is a plugin skill (not a template) that installs, upgrades and
+checks a project's backlog tooling. `scripts/setup.py` is the deterministic half; the
+`SKILL.md` does the reviewing, the interview and the report.
+
+- **`setup.py` owns `.claude/backlog-helpers.lock.json`** (the per-file hashes of each
+  installed skill) and the eight-case state table in the spec
+  (`docs/superpowers/specs/2026-12-12-backlog-setup-design.md`). `tests/backlog_setup_test.py`
+  pins every case. Change a case there and in the test together.
+- **A copy in state `review` is never written by the script.** Only Claude edits it, one
+  approved change at a time, then calls `record`. That is the promise to projects whose
+  copies hold their own instructions (the Day Trading Bot's do). Keep it.
+- **Changing a template is how an upgrade reaches projects.** The next `inspect` there
+  sees `outdated` (untouched copy, replaced) or `review` (changed copy, proposed). A new
+  file under a template skill is picked up automatically.
+- `setup.py` finds its repo from its own path, so it runs the same from the plugin cache,
+  a clone (`~/.claude/product-backlog-skill`, written into `cli_path` as `$HOME/...`) or
+  this working tree. It has no YAML parser: the profile is read by a line reader that
+  knows four scalars, the top-level blocks and `TODO` values. Don't grow it into a parser.
+- The walkthrough that used to be a paste-in prompt in the templates README lives only in
+  `SKILL.md` Step 5 now. Don't reintroduce a second copy.
+- Trial a change to the skill with fresh subagents on throwaway repos in at least three
+  states (empty, half-installed with an edited copy, complete) before releasing it.
+
 ## `backlog.py` CLI signature
 
 Every subcommand takes the backlog **path as a positional argument**, first:

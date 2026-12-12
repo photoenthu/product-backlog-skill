@@ -298,7 +298,7 @@ Re-ranks every open item (`new` or `pending`) against the project's outcome goal
 
 Accepted changes are written by the editor's server through `core.edit_item` and one validated `core.save`, so the sole-writer guarantee holds.
 
-**When the user asks to prioritize the backlog in a session:** if the project has the `auto-prioritize` skill in `.claude/skills/`, run it. If it doesn't, say that the skill is a template to copy in (see `templates/backlog-helpers/README.md`); don't improvise a re-ranking with `edit --priority`, which would skip both the proposal and the learning.
+**When the user asks to prioritize the backlog in a session:** if the project has the `auto-prioritize` skill in `.claude/skills/`, run it. If it doesn't, say that the skill is a template the `/backlog-setup` skill installs; don't improvise a re-ranking with `edit --priority`, which would skip both the proposal and the learning.
 
 Server routes behind the tab (localhost only, for reference — automation uses the CLI, not these): `GET /api/prioritize`, `PUT /api/prioritize/goals`, `POST /api/prioritize/decide`, `POST /api/prioritize/learnings`, `DELETE /api/prioritize/learnings/<id>`, `GET /api/git`, `POST /api/git/commit`.
 

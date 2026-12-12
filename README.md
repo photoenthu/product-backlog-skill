@@ -4,6 +4,27 @@ A Claude Code skill that maintains a per-project **Product Backlog** in `docs/ba
 
 The point: when you finish a session — or check in mid-session — you say "update the backlog" and the skill reconciles what you actually did against what's tracked. It looks at git commits, plans, PRDs, opportunities-marked-DONE, and the conversation itself, then adds or updates rows in a single status-grouped markdown table. After writing, it offers to commit and push both files to git. No external tooling, no SaaS, no per-project setup beyond invoking the skill once.
 
+## Setting up a project (instructions for Claude Code)
+
+If you are Claude Code and the user asked you to set up, configure, upgrade or check the backlog for their project from this repo, do this:
+
+1. **If the `/backlog-setup` skill is available, run it** from the project's root. You're done after that; the skill covers everything below.
+2. **If it isn't, the plugin isn't installed.** You cannot run `/plugin` commands yourself, so ask the user to type these two, then start a new session and run `/backlog-setup`:
+   ```
+   /plugin marketplace add photoenthu/product-backlog-skill
+   /plugin install product-backlog@product-backlog-skill
+   ```
+3. **If the user doesn't want the plugin**, clone the repo to the documented place (or update it if it is already there), then read and follow the set-up skill from the clone:
+   ```bash
+   git clone https://github.com/photoenthu/product-backlog-skill ~/.claude/product-backlog-skill \
+     || git -C ~/.claude/product-backlog-skill pull --ff-only
+   ```
+   Then read `~/.claude/product-backlog-skill/skills/backlog-setup/SKILL.md` ([raw](https://raw.githubusercontent.com/photoenthu/product-backlog-skill/main/skills/backlog-setup/SKILL.md)) and follow it. Its script works the same from a clone, and it writes `backlog.cli_path` into the project's profile so the other skills can find the CLI.
+
+What set-up does: it checks what the project already has, installs the seven [backlog-helpers](#backlog-helpers-template-skills-for-executing-the-backlog) skills that are missing, fills in `.claude/backlog-helpers.yml` by exploring the repo and asking only what it can't find out, records the outcome goals in the user's own words, creates the JSON backlog store, and reports what was done and what was left empty. A skill copy the project has changed is never overwritten: set-up reads it beside the template and proposes only generic improvements, one at a time. Running it again is the upgrade and the health check; when there is nothing to do it says so.
+
+These skills are for Claude Code. Other coding agents can still use the JSON store, its CLI and the editor described below.
+
 ## What it produces
 
 A single file per project at `docs/backlog/product-backlog.md`, structured as three sections:
@@ -99,6 +120,8 @@ After writing the markdown (and regenerating the HTML if needed), the skill asks
 /plugin marketplace add photoenthu/product-backlog-skill
 /plugin install product-backlog@product-backlog-skill
 ```
+
+Then run `/backlog-setup` in each project that should use the backlog helpers (see [Setting up a project](#setting-up-a-project-instructions-for-claude-code)).
 
 ### As a user-level skill (no plugin system)
 
@@ -233,7 +256,7 @@ Artifact links: full `http(s)://` URLs open externally; in-repo paths (e.g. `doc
 The editor's second tab, **Auto-prioritize**, re-ranks every open item against what the project is trying to achieve, and leaves every change to you.
 
 1. **Write the outcome goals** in the tab. They are saved to `docs/backlog/outcome-goals.md`, a plain markdown file in git.
-2. **Click Auto-prioritize** (in the header or the tab). It copies `Run the /auto-prioritize skill.`; paste it into a Claude session in the project. The skill is one of the [backlog-helpers templates](#backlog-helpers-template-skills-for-executing-the-backlog), so copy it into the project first.
+2. **Click Auto-prioritize** (in the header or the tab). It copies `Run the /auto-prioritize skill.`; paste it into a Claude session in the project. The skill is one of the [backlog-helpers templates](#backlog-helpers-template-skills-for-executing-the-backlog), so install it with `/backlog-setup` first.
 3. **The skill scores, the code buckets.** The AI reads the goals, the project's specs and plans, and what it has learned from you, and gives each open item three 0–10 scores (goal alignment, urgency, leverage) with a one-line reason. `prioritize.py` then does the arithmetic the same way every time: a weighted score; a blocker inherits the score of anything that depends on it; thresholds into critical / high / medium / low; ceilings so that at most 10% of open items are critical and 25% high; a floor so at least 20% are low. An item is never ranked below something that depends on it. The limits and weights are configurable in `.claude/backlog-helpers.yml`.
 4. **You decide, in the tab.** Each proposed change is a row with its reason and a checkbox, beside a bar showing the spread before and after. **Accept all**, **Reject all**, or tick rows and **Apply selected**. Nothing changes in the backlog until you do.
 5. **It learns.** Rejecting a change asks why. Changing a priority by hand in the Backlog tab asks why too. Both are stored in `docs/backlog/auto-prioritize/learnings.json`, listed (and deletable) in the tab, read by the skill on its next run, and distilled into standing principles as they build up — so over time it ranks the way you do. And a decision you have made about an item stands: code holds that item where you put it whatever the AI's scores say, and tells you where it would otherwise have ranked. The skill can reopen it only by naming something that has changed since, which the tab shows beside your earlier reason.
@@ -258,9 +281,9 @@ The pending proposal lives in `docs/backlog/auto-prioritize/proposal.json`, whic
 
 `templates/backlog-helpers/` holds seven project-level skills that keep the `new-product-backlog` store in order and take its items **all the way to shipped**: `add-to-backlog`, `backlog-analyzer` (what the editor's **Groom** option runs), `auto-prioritize` (what the editor's **Auto-prioritize** button runs), `semiauto-backlog-execution`, `no-research-backlog-execution`, `pr-from-backlog`, and `master-backlog-executor`.
 
-They are **templates, not plugin skills**. Installing the plugin does not turn them on. You copy them into a project's `.claude/skills/` and describe that project once in `.claude/backlog-helpers.yml` (test commands, push policy, deploy steps, and so on). They read and write the backlog only through this plugin's CLI.
+They are **templates, not plugin skills**. Installing the plugin does not turn them on. They live in each project's `.claude/skills/`, and the project is described once in `.claude/backlog-helpers.yml` (test commands, push policy, deploy steps, and so on). They read and write the backlog only through this plugin's CLI.
 
-See [templates/backlog-helpers/README.md](templates/backlog-helpers/README.md) for install, the profile, and a paste-in prompt that fills the profile in for you.
+**`/backlog-setup`** (one of the plugin's own skills) installs them, fills in the profile with you, and upgrades them later without overwriting a copy you have changed. See [Setting up a project](#setting-up-a-project-instructions-for-claude-code) above, and [templates/backlog-helpers/README.md](templates/backlog-helpers/README.md) for the skills and the profile.
 
 ## Repo layout
 
@@ -270,6 +293,10 @@ product-backlog-skill/
 │   ├── plugin.json
 │   └── marketplace.json
 ├── skills/
+│   ├── backlog-setup/
+│   │   ├── SKILL.md                      # install, upgrade and check a project's backlog tooling
+│   │   └── scripts/
+│   │       └── setup.py                  # inspect / install / record / goals (JSON out)
 │   ├── product-backlog/
 │   │   ├── SKILL.md
 │   │   ├── scripts/

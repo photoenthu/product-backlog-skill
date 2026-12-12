@@ -4,7 +4,7 @@ A reusable set of **Claude Code skills that take a product-backlog item all the 
 
 These started life inside one specific project and were generalized. Everything project-specific now lives in **one file** — `.claude/backlog-helpers.yml` — so the skills themselves are drop-in and stay upgradable.
 
-They ship as **templates** inside the [`product-backlog-skill`](https://github.com/photoenthu/product-backlog-skill) repo, next to the `new-product-backlog` store they read and write. (They used to live in a separate `backlog-helpers` repo; this directory replaces it.) Unlike the plugin's own skills, they are not loaded automatically: you copy them into each project that wants them, because they find their bundled scripts at `<project>/.claude/skills/<skill>/scripts/`.
+They ship as **templates** inside the [`product-backlog-skill`](https://github.com/photoenthu/product-backlog-skill) repo, next to the `new-product-backlog` store they read and write. (They used to live in a separate `backlog-helpers` repo; this directory replaces it.) Unlike the plugin's own skills, they are not loaded automatically: they are installed into each project that wants them (by `/backlog-setup`, below), because they find their bundled scripts at `<project>/.claude/skills/<skill>/scripts/`.
 
 ---
 
@@ -32,127 +32,27 @@ Two ideas run through all of them:
 1. **Claude Code.**
 2. **The `product-backlog` plugin** (from this repo: `/plugin marketplace add photoenthu/product-backlog-skill`, then `/plugin install product-backlog@product-backlog-skill`). The skills read and write the backlog only through its `new-product-backlog` Python CLI, which owns id allocation, schema validation, referential integrity, and atomic writes. The skills auto-discover it at:
    `~/.claude/plugins/cache/product-backlog-skill/product-backlog/*/skills/new-product-backlog/scripts/backlog.py`
-   If yours lives elsewhere, set `backlog.cli_path` in the profile.
+   If yours lives elsewhere, set `backlog.cli_path` in the profile (`/backlog-setup` does this for you).
 3. **The `superpowers` plugin** — the execution skills call `brainstorming`, `writing-plans`, `subagent-driven-development`, `test-driven-development`, `verification-before-completion`, and `finishing-a-development-branch`.
 4. **`frontend-design`** (optional) — used when a unit reshapes a user-facing surface.
 
 ---
 
-## Install into a project
+## Install, upgrade and check: `/backlog-setup`
 
-If the `product-backlog` plugin is installed, the templates are already on your machine in its plugin cache. From your project root:
+Open a Claude Code session in the project's root and run **`/backlog-setup`** (a skill of the `product-backlog` plugin). It:
 
-```bash
-SRC="$(ls -d ~/.claude/plugins/cache/product-backlog-skill/product-backlog/*/templates/backlog-helpers 2>/dev/null | sort -V | tail -1)"
-mkdir -p .claude/skills
-cp -R "$SRC/.claude/skills/"* .claude/skills/
-cp -n "$SRC/.claude/backlog-helpers.yml" .claude/
-```
+1. **Inspects** the project: which of the seven skills are there and whether each copy is current, out of date or changed; the profile and its `TODO` fields; the backlog store; the goals.
+2. **Installs** the skills that are missing and replaces copies that are untouched but out of date. It **never overwrites a copy you have changed**: it reads your copy beside the template, keeps every project-specific instruction, proposes only generic improvements the template has gained, and applies the ones you approve.
+3. **Fills in `.claude/backlog-helpers.yml`** with you: it explores the repo first (manifest, CI, config, UI, persistence, scheduled work, observability) and asks only what it can't find out. It writes what it can justify, leaves the rest empty, and runs every verification command it wrote down.
+4. **Records your outcome goals** in your words in `outcome-goals.md` (never drafted for you), and creates the backlog store and the specs and plans folders.
+5. **Reports** what it did, what it left empty, and which skill to reach for first.
 
-Without the plugin cache, copy from a clone instead:
+**Run it again any time.** The second run is the upgrade (after the plugin updates) and the health check, and when there is nothing to do it says so. It remembers what it installed and reviewed in `.claude/backlog-helpers.lock.json`, which you commit with the project; don't edit it by hand.
 
-```bash
-git clone --depth 1 https://github.com/photoenthu/product-backlog-skill /tmp/product-backlog-skill
-SRC=/tmp/product-backlog-skill/templates/backlog-helpers
-mkdir -p .claude/skills
-cp -R "$SRC/.claude/skills/"* .claude/skills/
-cp -n "$SRC/.claude/backlog-helpers.yml" .claude/
-```
+**Without the plugin:** clone the repo to `~/.claude/product-backlog-skill` and ask Claude to read and follow `~/.claude/product-backlog-skill/skills/backlog-setup/SKILL.md`. Set-up then writes `backlog.cli_path` into the profile, written with `$HOME` so it isn't tied to your username.
 
-**Upgrading** is the same commands. `cp -R` overwrites the skill files with the new version and brings in any skill added since you last copied; `cp -n` never overwrites the profile you already filled in. Commit the copied skills with your project so everyone working on it gets the same version.
-
-Because the profile is never overwritten, a block added to the template later (such as `prioritization:`) is not added to yours. Every such block is optional, with the template's values as defaults; copy it across from `$SRC/.claude/backlog-helpers.yml` only if you want to change them.
-
-Then **fill in `.claude/backlog-helpers.yml`** — see the next section, which does it for you.
-
----
-
-## Setting up a new project — paste this into Claude
-
-Open a Claude Code session **in the new project's root** and paste the prompt below verbatim. It walks the repo, fills in the profile, and asks you only about the things it genuinely cannot discover.
-
-````text
-I've installed the backlog-helpers skills into this project. Set them up for it.
-
-Read `.claude/backlog-helpers.yml` — that's the project profile the seven backlog
-skills (`add-to-backlog`, `backlog-analyzer`, `auto-prioritize`,
-`semiauto-backlog-execution`, `no-research-backlog-execution`, `pr-from-backlog`,
-`master-backlog-executor`) read on every run. It's currently a template full of TODOs and empty fields.
-Your job is to replace it with a filled-in profile that is TRUE for this repo.
-
-Work in this order:
-
-1. EXPLORE FIRST, ASK SECOND. Before asking me anything, investigate the repo
-   and write down what you found:
-   - Language, package manager, and build tooling (read the manifest:
-     package.json / pyproject.toml / go.mod / Cargo.toml / Gemfile / etc.)
-   - The real test, lint, format-check, typecheck and build commands. Prefer
-     what CI actually runs (.github/workflows, .gitlab-ci.yml, Makefile,
-     scripts in the manifest) over what a README claims. Verify at least the
-     test command actually runs.
-   - Where configuration and settings live, and how many environments there are.
-   - Whether there's a UI, an admin surface, or a CLI where a human sets or
-     sees things — and where its code lives. This is the surface that gets
-     missed most often, so find it explicitly.
-   - Where persistence and migrations live.
-   - Any scheduled or background work (cron, workers, queues, timers).
-   - How the project logs / reports / alerts — where a human would go to see
-     that a new feature is actually working.
-   - Whether docs/backlog/ and docs/superpowers/ already exist.
-   - The default branch, and whether the repo looks trunk-based or PR-based.
-
-2. THEN ASK ME, in one batch, only what you could not determine:
-   - How code actually gets deployed to wherever it runs, step by concrete step
-     (or "it doesn't — pushing is shipping").
-   - How to verify a deploy landed, and how to undo one.
-   - Any times or conditions when deploying is unsafe.
-   - Which paths are safety-critical — where a bug is expensive or hard to undo.
-   - Whether I want pushes to happen automatically, after asking, or via PRs.
-   - Whether this project has a real subject-matter domain where correctness is
-     an expert question rather than a software question. Default is NO — only
-     say yes if there's a genuine body of outside knowledge that should ground
-     design decisions.
-   - Who gains from this project's work today, and who later (for `grooming`).
-   - What outcomes this project is trying to achieve, in my own words (for
-     `auto-prioritize`). Skip this if docs/backlog/outcome-goals.md already
-     has text in it.
-   - Anything a fully-autonomous run must never do without asking me first.
-
-3. WRITE THE PROFILE. Fill in every field you can justify. Leave a field empty
-   rather than guessing — the skills have documented fallbacks for empty
-   fields, but they will faithfully execute a wrong command you invented.
-   Keep the explanatory comments in the file.
-
-4. FILL IN `impact_surfaces` CAREFULLY. This is the part that pays off most.
-   One entry per layer of this codebase that a change might touch, each with a
-   concrete `where` path and a one-line note on what's easy to miss there.
-   Base it on what you found in step 1, not on a generic checklist.
-
-5. IF I SAID YES TO A DOMAIN in step 2, set `research.enabled: true` and write
-   `research.procedure` as literal, concrete instructions: where the corpus
-   lives, how to search it, when to commission new research and with what tool,
-   where new output gets stored, and what a citation looks like here. If the
-   domain has separately-governed sub-areas whose doctrine must not be mixed,
-   list them in `research.scopes`. If I said no, leave the whole block off —
-   `no-research-backlog-execution` is then the natural default skill.
-
-6. CREATE the `artifacts.specs_dir` and `artifacts.plans_dir` directories with
-   a `.gitkeep`, and initialize the backlog store if it doesn't exist yet
-   (the new-product-backlog CLI self-initializes on first `add`). If I gave
-   you outcome goals in step 2, write them to `outcome-goals.md` next to the
-   backlog JSON, in my words — tidy the formatting, but do not add, drop or
-   sharpen a goal. If I gave none, leave the file out; never draft goals for me.
-
-7. SANITY-CHECK IT. Run every verification command you wrote down and show me
-   the output. A profile with a command that doesn't run is worse than an empty
-   one.
-
-8. REPORT BACK: a short summary of the profile you wrote, every field you left
-   empty and why, and which of the seven skills I should reach for first.
-
-Do not modify the SKILL.md files themselves — everything project-specific
-belongs in the profile.
-````
+**Don't `cp -R` the templates over existing copies.** That overwrites any copy you have changed and leaves set-up without a record of what you had. Commit the copied skills with your project so everyone working on it gets the same version.
 
 ---
 

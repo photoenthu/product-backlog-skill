@@ -11,8 +11,8 @@
 #   thing and say so in the report") — it never invents a command or a
 #   deployment procedure.
 #
-# FILL THIS IN FIRST. See README.md for a prompt you can paste into a Claude
-# session that will walk your repo and fill this file in for you.
+# FILL THIS IN FIRST. Run /backlog-setup in a Claude Code session: it walks your
+# repo, fills this file in with you, and installs or upgrades the skills.
 
 # ---------------------------------------------------------------------------
 project:
@@ -33,7 +33,9 @@ project:
 backlog:
   # The skills read and write the backlog ONLY through the new-product-backlog
   # Python CLI (see README prerequisites). Leave cli_path empty to auto-discover
-  # it from the installed plugin cache; set it if you vendored the CLI.
+  # it from the installed plugin cache. /backlog-setup sets it when the CLI is
+  # somewhere else, such as a clone. "$HOME/..." is fine: the skills put this
+  # value inside double quotes, so the shell expands it.
   cli_path: ""
   # Path to the backlog JSON, relative to the repo root. Leave empty to let the
   # CLI resolve it with `default-path`.
