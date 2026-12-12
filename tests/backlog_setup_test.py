@@ -107,7 +107,14 @@ class SkillStateTest(_Setup):
         self.assertEqual(rec["skills"][self.S]["local"], rec["skills"][self.S]["template"])
 
     def test_second_install_writes_nothing(self):
-        self.install()
+        out = self.install()
+        self.assertIn("created .claude/backlog-helpers.lock.json", out["changed"])
+        pending = self.inspect()["uncommitted"]
+        self.assertIn(".claude/backlog-helpers.lock.json", pending)
+        self.assertIn(f".claude/skills/{self.S}/SKILL.md", pending)
+        (self.proj / "unrelated.txt").write_text("not set-up's\n")
+        self.assertNotIn("unrelated.txt", self.inspect()["uncommitted"])
+        (self.proj / "unrelated.txt").unlink()
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "setup")
         lock = self.proj / ".claude/backlog-helpers.lock.json"
@@ -116,6 +123,7 @@ class SkillStateTest(_Setup):
         self.assertEqual(out, {"changed": [], "skipped": []})
         self.assertEqual(lock.stat().st_mtime_ns, before)
         self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.inspect()["uncommitted"], [])
 
     def test_unrecorded_identical_copy_is_current_and_install_records_it(self):
         shutil.copytree(self.tpl(self.S), self.local(self.S))

@@ -47,30 +47,42 @@ prints JSON. If your shell doesn't keep variables between commands, set `ROOT` a
 
 ## Step 1: inspect
 
+First note `git status --porcelain` as a baseline, before any other command runs (Step 7
+compares against it). Then:
+
 ```bash
 python3 "$SETUP" inspect "$ROOT"
 ```
 
-It changes nothing. Unless you are taking the short path below, tell the operator in a
-few plain lines what is already there: which skills are installed and in what state,
-whether there is a profile and how complete it is, whether there is a backlog and goals.
-The keys:
+It changes nothing. If `nothingToDo` is true, take the short path at the end of this
+step. Otherwise tell the operator in a few plain lines what is already there: which
+skills are installed and in what state, whether there is a profile and how complete it
+is, whether there is a backlog and goals. The keys:
 
 | Key | Meaning |
 |---|---|
-| `skills[]` | One entry per template skill: `state` is `missing`, `current` (same as the template), `outdated` (an untouched copy of an older template, safe to replace), `kept` (differs from the template, already reviewed, nothing new to bring in) or `review` (differs, and needs you). `reason` says why a review is due; `localOnly` lists files only this project has; `templateHash` is what Step 4 passes to `record`; `recorded` is false when `install` still has to note the copy |
+| `skills[]` | One entry per template skill: `state` is `missing`, `current` (same as the template), `outdated` (an untouched copy of an older template, safe to replace), `kept` (differs from the template, already reviewed, nothing new to bring in) or `review` (differs, and needs you). `reason` says why a review is due; `localOnly` lists files only this project has; `templateHash` (one hash over all of the template's files for that skill) is what Step 4 passes to `record`; `recorded` is false when `install` still has to note the copy |
 | `profile` | `exists`, `todoFields` (fields still `TODO`), `missingBlocks` (optional blocks added to the template since this profile was written), `commentsInBlocks` (multi-line values that have swallowed comment lines; see Step 5) |
 | `cli` | Where the backlog CLI is. `action` is `none`, `write` (set `backlog.cli_path` to `recommended`) or `fix` (the profile's `cli_path` points nowhere) |
 | `prerequisites` | Whether the `product-backlog` plugin, `superpowers` and `frontend-design` are installed |
-| `store`, `goals`, `folders` | The backlog JSON (`valid`), `outcome-goals.md` (`hasText`, or `declined` when the operator chose to give none), the specs and plans folders |
+| `store`, `goals`, `folders` | The backlog JSON (`valid`), `outcome-goals.md` (`hasText`, or `declined` when the operator chose to give none; the decline is kept in the lock file), the specs and plans folders |
+| `uncommitted` | Set-up's own files (profile, lock file, the seven skills, store, goals, folders) that git shows as untracked or changed. Nothing else in the project is listed |
 | `markdownBacklog` | The older markdown backlog, if this project has one |
 | `nothingToDo` | True when there is nothing for set-up to do |
 
-**The short path.** If `nothingToDo` is true and no skill is in state `review`, run Step 7
-(the health check) and give a short report: "nothing to do", the verification results,
-and any warning that still applies: a machine-specific `cli_path`, a missing `superpowers`,
-and one line naming any `missingBlocks` (no question; the operator can ask for them). That
-is the whole run.
+**The short path.** When `nothingToDo` is true, run Step 7 (the health check) and give a
+short report: "nothing to do", the verification results, and one line for each of these
+that applies:
+
+- a machine-specific `cli_path`;
+- a missing `superpowers`;
+- goals `declined` ("auto-prioritize has no goals to rank against; ask set-up to add
+  them, or write them in the editor's Auto-prioritize tab");
+- `missingBlocks`, by name (no question; the operator can ask for them);
+- `uncommitted` files: list them and offer to commit them, under the rules at the end of
+  Step 8.
+
+That is the whole run.
 
 ## Step 2: prerequisites
 
@@ -228,8 +240,15 @@ Whether or not you interview:
    **Multi-line values.** The template keeps example comments indented under some keys
    (`# e.g. |` under `procedure`, for one). YAML treats any line inside a `|` or `>` block
    as part of the value, so if you turn such a key into a block, delete the indented
-   example lines under it first, or the example becomes part of the instructions. After
-   writing, run `inspect` again: `profile.commentsInBlocks` must be empty.
+   example lines under it first, or the example becomes part of the instructions. Delete
+   examples only under a key you turn into a block; keep every other comment. After
+   writing, run `inspect` again: `profile.commentsInBlocks` must be empty. If a YAML parser
+   happens to be available (`python3 -c "import yaml"`, or `ruby -ryaml`), parse the file
+   once as well.
+
+   **When the repo and an answer disagree**, or two answers conflict (a revert step that
+   an escalation trigger forbids, say), point it out and ask once. Write what the operator
+   confirms; if they stand by the answer, write it and note the mismatch in the report.
 4. **Fill in `impact_surfaces` carefully.** It pays off most. One entry per layer of this
    codebase a change might touch, each with a concrete `where` path and a one-line note on
    what is easy to miss there. Base it on what you found, not on a generic checklist.
@@ -280,7 +299,7 @@ Run every non-empty command under `verification:` (`tests`, `lint`, `format_chec
 - **An existing profile:** report a failing command and leave it as it is. The operator
   decides.
 
-Compare `git status --porcelain` before and after. Files the commands created (caches,
+Compare `git status --porcelain` with the Step 1 baseline. Files the commands created (caches,
 build output) are not set-up's: leave them in place, mention them in one line (a
 `.gitignore` entry may be worth suggesting), and keep them out of the commit list.
 
@@ -314,8 +333,8 @@ Then report, briefly:
 - **Where to start:** usually `add-to-backlog` to put work on the backlog, then
   `auto-prioritize` once there are a few items and goals.
 
-Last, list the files set-up created or changed (not the verification byproducts) and ask
-whether to commit them. On a yes,
+Last, list the files set-up created or changed (the final inspect's `uncommitted`; not the
+verification byproducts) and ask whether to commit them. On a yes,
 commit **by explicit path** (`git add -- <paths>` then `git commit -- <paths>`; never
 `git add -A`, `git add .` or `commit -a`). Push only when `project.push_policy` is `auto`;
 otherwise ask (for `branch`, offer a branch and a PR instead of pushing to the primary branch).

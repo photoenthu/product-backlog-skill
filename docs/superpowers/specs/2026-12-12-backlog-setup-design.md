@@ -148,6 +148,7 @@ only. A file the template dropped is left where it is.
               "plans": {"path": "docs/superpowers/plans", "exists": false}},
   "markdownBacklog": {"path": "docs/backlog/product-backlog.md", "exists": false},
   "record": {"path": ".claude/backlog-helpers.lock.json", "exists": true},
+  "uncommitted": [".claude/backlog-helpers.yml"],
   "nothingToDo": false
 }
 ```
@@ -183,6 +184,9 @@ Paths inside the project are relative to the root.
   write for it: for `current`, an entry whose local and template hashes both equal the
   template; for `kept`, any entry unless `editedSinceRecord`. Else false. A changed plugin
   version alone does not make an entry stale.
+- **`uncommitted`** lists set-up's own paths (profile, record, the seven skill folders, store,
+  goals, specs and plans folders) that `git status` shows as untracked or changed, so a
+  run that ends without a commit is noticed on the next run. Other files are never listed.
 - **`nothingToDo`** is true when every skill is `current` or `kept` and recorded, the
   profile exists with no `todoFields` and no `commentsInBlocks`, `cli.action` is `none`, the
   store is valid, the goals have text or were declined, and both folders exist. Missing

@@ -339,6 +339,27 @@ def store_state(root: Path, store: Path) -> dict:
     return out
 
 
+def uncommitted(root: Path, profile) -> list:
+    """Set-up's own paths that git shows as untracked or changed. Others are ignored."""
+    store = store_path(root, profile)
+    paths = [PROFILE_REL, RECORD_REL, _rel(root, store), _rel(root, prioritize.goals_path(store))]
+    paths += [f"{SKILLS_REL}/{n}" for n in template_skill_names()]
+    paths += [_rel(root, p) for p in folder_paths(root, profile).values()]
+    r = subprocess.run(["git", "-C", str(root), "status", "--porcelain=v1", "-z",
+                        "--untracked-files=all", "--", *paths], capture_output=True, text=True)
+    out, tokens = [], r.stdout.split("\0")
+    i = 0
+    while i < len(tokens):
+        entry = tokens[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        out.append(entry[3:])
+        if entry[0] in "RC":
+            i += 1  # a rename or copy is followed by its original path
+    return sorted(out)
+
+
 def goals_state(root: Path, store: Path, record: dict) -> dict:
     try:
         has_text = bool(prioritize.read_goals(store).strip())
@@ -377,6 +398,7 @@ def cmd_inspect(root: Path) -> dict:
         "folders": folders,
         "markdownBacklog": {"path": MARKDOWN_REL, "exists": (root / MARKDOWN_REL).is_file()},
         "record": {"path": RECORD_REL, "exists": (root / RECORD_REL).exists()},
+        "uncommitted": uncommitted(root, profile),
     }
     out["nothingToDo"] = (
         all(s["state"] in ("current", "kept") and s["recorded"] for s in skills)
@@ -430,8 +452,12 @@ def cmd_install(root: Path, only: list) -> dict:
             p.mkdir(parents=True)
             (p / ".gitkeep").write_text("")
             changed.append(f"created folder {_rel(root, p)}")
-    if write_record(root, record) and not changed:
-        changed.append(f"rewrote {RECORD_REL}")
+    existed = (root / RECORD_REL).exists()
+    if write_record(root, record):
+        if not existed:
+            changed.append(f"created {RECORD_REL}")
+        elif not changed:
+            changed.append(f"rewrote {RECORD_REL}")
     return {"changed": changed, "skipped": skipped}
 
 
