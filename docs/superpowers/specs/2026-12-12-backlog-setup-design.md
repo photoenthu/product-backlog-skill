@@ -64,8 +64,8 @@ Exit 0 on success, 1 on a refusal or error (message on stderr).
 |---|---|---|
 | `inspect <root>` | never | Prints one JSON object describing the project (below). |
 | `install <root> [--skill NAME]…` | yes | Copies `missing` and `outdated` skills, the profile if absent, creates the specs and plans folders and the backlog store if absent, records `current` and `kept` skills. Refuses a named skill whose state is `review`. |
-| `record <root> --skill NAME` | yes | Records a skill's copy as it stands now. Called after a review, whatever its outcome. |
-| `goals <root>` | yes | Reads the goals text on stdin and writes it with `prioritize.write_goals`, creating the store's folder if needed. Refuses empty text. |
+| `record <root> --skill NAME [--expect HASH]` | yes | Records a skill's copy as it stands now. Called after a review, whatever its outcome. With `--expect` (the skill's `templateHash` from `inspect`) it refuses if the template changed since it was read. |
+| `goals <root> [--replace \| --decline]` | yes | Reads the goals text on stdin and writes it with `prioritize.write_goals`, creating the store's folder if needed. Refuses empty text, and refuses to overwrite goals that have text unless `--replace`. `--decline` instead records `"goals": "declined"` in the record; writing goals later removes it. |
 
 `install` prints `{"changed": [...], "skipped": [{"name", "reason"}]}`: one line per change
 made, and each skill left alone because it needs review. `install` with no `--skill` acts
@@ -137,12 +137,13 @@ only. A file the template dropped is left where it is.
   "prerequisites": {"productBacklogPlugin": true, "superpowers": true, "frontendDesign": false},
   "skills": [
     {"name": "pr-from-backlog", "state": "review", "reason": "unrecorded",
-     "editedSinceRecord": false, "recorded": false, "recordedVersion": null, "localOnly": ["scripts/trading_hours_gate.py"]}
+     "editedSinceRecord": false, "recorded": false, "templateHash": "<sha256>", "recordedVersion": null, "localOnly": ["scripts/trading_hours_gate.py"]}
   ],
   "profile": {"path": ".claude/backlog-helpers.yml", "exists": true,
-              "todoFields": ["project.name"], "missingBlocks": ["prioritization"]},
+              "todoFields": ["project.name"], "missingBlocks": ["prioritization"],
+              "commentsInBlocks": []},
   "store": {"path": "docs/backlog/product-backlog.json", "exists": true, "valid": true, "error": ""},
-  "goals": {"path": "docs/backlog/outcome-goals.md", "hasText": false},
+  "goals": {"path": "docs/backlog/outcome-goals.md", "hasText": false, "declined": false},
   "folders": {"specs": {"path": "docs/superpowers/specs", "exists": true},
               "plans": {"path": "docs/superpowers/plans", "exists": false}},
   "markdownBacklog": {"path": "docs/backlog/product-backlog.md", "exists": false},
@@ -159,14 +160,18 @@ Paths inside the project are relative to the root.
   (after expanding `$HOME` and `~`); `none` when it is set and resolves, or when it is empty
   and a plugin-cache CLI exists; else `write`. `recommended` is the CLI path with the home
   folder written as `$HOME` (an absolute path outside home), and empty when `source.kind`
-  is `plugin-cache`. `machineSpecific` is true when `recommended` is neither empty nor the
-  documented clone location.
+  is `plugin-cache`. `machineSpecific` judges the path the profile holds (or, before one is
+  written and `action` is not `none`, the one set-up would write): true unless empty or the
+  documented clone location (`$HOME`, `${HOME}` or `~` form).
 - **`prerequisites`** come from `~/.claude/plugins/installed_plugins.json` (keys starting
   `product-backlog@`, `superpowers@`, `frontend-design@`). A missing or unreadable file
   means all false.
 - **`profile`** is read as text. A top-level block is a line matching `^[A-Za-z_]+:`.
   `missingBlocks` is the template's blocks less the profile's. `todoFields` are lines
-  whose value is exactly `TODO` (quoted or not), named `block.key`.
+  whose value is exactly `TODO` (quoted or not), named `block.key`. `commentsInBlocks`
+  names each key whose `|` or `>` block value holds a line starting with `#`: YAML keeps
+  that line as part of the value, which is how a template example indented under a key
+  ends up inside the instructions (found in the trials).
 - **Profile scalars** (`backlog.cli_path`, `backlog.path`, `artifacts.specs_dir`,
   `artifacts.plans_dir`) are read with a line reader: the indented `key:` line under the
   named top-level block, value quoted or bare, trailing comment dropped. If a value cannot be
@@ -179,10 +184,11 @@ Paths inside the project are relative to the root.
   template; for `kept`, any entry unless `editedSinceRecord`. Else false. A changed plugin
   version alone does not make an entry stale.
 - **`nothingToDo`** is true when every skill is `current` or `kept` and recorded, the
-  profile exists with no `todoFields`, `cli.action` is `none`, the store is valid, the
-  goals have text, and both folders exist. Missing optional blocks and the markdown
-  backlog do not count. Empty goals do count, on purpose: `auto-prioritize` cannot run
-  without them, so a user who declines to write them is asked again on the next run.
+  profile exists with no `todoFields` and no `commentsInBlocks`, `cli.action` is `none`, the
+  store is valid, the goals have text or were declined, and both folders exist. Missing
+  optional blocks and the markdown backlog do not count. (An earlier draft counted empty
+  goals so that a user who declined would be asked every run; the trials showed that this
+  makes a set-up project never quiet, so a decline is now recorded.)
 
 The root must be a git work tree. If it is not, every subcommand exits 1 with
 "not a git repository", and the skill asks the user whether to run `git init`.
@@ -208,7 +214,7 @@ and the root (`git rev-parse --show-toplevel`), then:
    Rules: never replace the file wholesale; never port a template step that would read the
    profile in place of an instruction the local copy already states (a pre-profile copy's
    inline deploy steps stay authoritative); never touch local-only files. Show each proposed
-   change, apply only those approved, then run `record --skill NAME`. "Nothing worth
+   change, apply only those approved, then run `record --skill NAME --expect <templateHash>`. "Nothing worth
    porting" is a valid outcome and is recorded the same way.
 5. **Profile.** If the profile was copied this run or has `todoFields`, run the walkthrough
    (the former paste-in prompt): explore the repo, ask in one batch only what could not be
@@ -220,7 +226,7 @@ and the root (`git rev-parse --show-toplevel`), then:
 6. **Goals.** If the goals have no text, ask for them in the step-5 batch (or alone when
    there is no interview). Write them through `setup.py goals`, in the user's words: tidy
    the formatting, never add, drop or sharpen a goal. If the user gives none, leave the
-   file out.
+   file out and run `goals --decline`, so later runs don't ask again.
 7. **Verify.** Run every non-empty `verification` command and show the result. In a new
    profile, a command that does not run is fixed or emptied before it is kept. In an
    existing profile, a failing command is reported and left as it is.

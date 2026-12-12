@@ -51,23 +51,26 @@ prints JSON. If your shell doesn't keep variables between commands, set `ROOT` a
 python3 "$SETUP" inspect "$ROOT"
 ```
 
-It changes nothing. Tell the operator in a few plain lines what is already there: which
-skills are installed and in what state, whether there is a profile and how complete it is,
-whether there is a backlog and goals. The keys:
+It changes nothing. Unless you are taking the short path below, tell the operator in a
+few plain lines what is already there: which skills are installed and in what state,
+whether there is a profile and how complete it is, whether there is a backlog and goals.
+The keys:
 
 | Key | Meaning |
 |---|---|
-| `skills[]` | One entry per template skill: `state` is `missing`, `current` (same as the template), `outdated` (an untouched copy of an older template, safe to replace), `kept` (differs from the template, already reviewed, nothing new to bring in) or `review` (differs, and needs you). `reason` says why a review is due; `localOnly` lists files only this project has |
-| `profile` | `exists`, `todoFields` (fields still `TODO`), `missingBlocks` (optional blocks added to the template since this profile was written) |
+| `skills[]` | One entry per template skill: `state` is `missing`, `current` (same as the template), `outdated` (an untouched copy of an older template, safe to replace), `kept` (differs from the template, already reviewed, nothing new to bring in) or `review` (differs, and needs you). `reason` says why a review is due; `localOnly` lists files only this project has; `templateHash` is what Step 4 passes to `record`; `recorded` is false when `install` still has to note the copy |
+| `profile` | `exists`, `todoFields` (fields still `TODO`), `missingBlocks` (optional blocks added to the template since this profile was written), `commentsInBlocks` (multi-line values that have swallowed comment lines; see Step 5) |
 | `cli` | Where the backlog CLI is. `action` is `none`, `write` (set `backlog.cli_path` to `recommended`) or `fix` (the profile's `cli_path` points nowhere) |
 | `prerequisites` | Whether the `product-backlog` plugin, `superpowers` and `frontend-design` are installed |
-| `store`, `goals`, `folders` | The backlog JSON (`valid`), `outcome-goals.md` (`hasText`), the specs and plans folders |
+| `store`, `goals`, `folders` | The backlog JSON (`valid`), `outcome-goals.md` (`hasText`, or `declined` when the operator chose to give none), the specs and plans folders |
 | `markdownBacklog` | The older markdown backlog, if this project has one |
 | `nothingToDo` | True when there is nothing for set-up to do |
 
-**If `nothingToDo` is true and no skill is in state `review`**, skip to Step 7 (the health
-check), then report "nothing to do" in one line plus the verification results. That is
-the whole run.
+**The short path.** If `nothingToDo` is true and no skill is in state `review`, run Step 7
+(the health check) and give a short report: "nothing to do", the verification results,
+and any warning that still applies: a machine-specific `cli_path`, a missing `superpowers`,
+and one line naming any `missingBlocks` (no question; the operator can ask for them). That
+is the whole run.
 
 ## Step 2: prerequisites
 
@@ -98,11 +101,14 @@ listed under `skipped`), never overwrites a profile, and never touches a file li
 
 Take the skills in state `review` one at a time. For each:
 
-1. **Read both copies in full**: `$ROOT/.claude/skills/<name>/SKILL.md` and the template
-   at `templates/backlog-helpers/.claude/skills/<name>/SKILL.md` in the repo the script
-   lives in (`source.repo` in the inspect output), plus any script both have. Note the
-   `reason`: `unrecorded` (never reviewed), `template-changed` (reviewed before; the
-   template has moved on since) or `edited-and-template-changed`.
+1. **Read the two copies**: `$ROOT/.claude/skills/<name>/SKILL.md` and the template at
+   `templates/backlog-helpers/.claude/skills/<name>/SKILL.md` in the repo the script lives
+   in (`source.repo` in the inspect output), plus any script both have. Start with
+   `diff -u <local> <template>`. When the copies share their structure and differ in a
+   few places, read each differing region within its section. When they are structured
+   differently (typically a copy written before the profile existed), read both in full.
+   Note the `reason`: `unrecorded` (never reviewed), `template-changed` (reviewed before;
+   the template has moved on since) or `edited-and-template-changed`.
 2. **Sort every difference into one of three kinds:**
    - **Project-specific.** Knowledge of this project: its research sources and how to
      route them, its deploy steps and gates, its modes and accounts, its own scripts, its
@@ -120,27 +126,42 @@ Take the skills in state `review` one at a time. For each:
      the local copy already states. A copy written before the profile existed keeps its
      own inline deploy steps, research routing and gates as the authority. A template
      step that conflicts with a project-specific one is reported, not applied.
+   - If the local copy doesn't read the profile at all (it never mentions
+     `backlog-helpers.yml`), don't add anything that reads it. A template feature that
+     depends on a profile key is reported as not applicable, not proposed.
    - Never touch a file in `localOnly`.
-   - Leave out differences that are only wording, ordering or formatting.
+   - Leave out differences that are only wording, ordering or formatting. A proposal may
+     make a small consequential edit to the local text around it (a count, a list of
+     headings) only if the proposal names that edit.
 4. **Show the proposals** for that skill as a numbered list. For each one: what it adds,
    why it helps here, and where it would go. Ask which to apply (all, none, or by number).
-   Apply only the approved ones, by editing the local file in place.
+   If there are many, group them by theme. Apply only the approved ones, by editing the
+   local file in place. If there are none, say so in one line and go straight to
+   recording; there is nothing to ask.
 5. **Record it**, whatever the outcome, including "nothing worth porting" and "none
-   approved":
+   approved", passing the `templateHash` that `inspect` gave for this skill:
 
    ```bash
-   python3 "$SETUP" record "$ROOT" --skill <name>
+   python3 "$SETUP" record "$ROOT" --skill <name> --expect <templateHash>
    ```
 
    That is what makes the next run quiet: the skill becomes `kept` and is not reviewed
-   again until either the local copy or the template changes.
+   again until either the local copy or the template changes. If `record` refuses
+   because the template changed since you read it, run `inspect` again and review the
+   skill against the template as it is now.
+6. **Note what the kept copy says about how this project works** when it doesn't read the
+   profile: how it pushes, deploys, gates and finds the CLI. For that skill its own text
+   wins over the profile. List each contradiction with the profile in the report, so the
+   operator knows which one applies where.
 
 ## Step 5: the profile
 
 `.claude/backlog-helpers.yml` is the one file the skills read for everything about this
 project. **Run the interview below only if the profile was copied in Step 3 or has
 `todoFields`.** An existing profile with no `TODO` fields is not interviewed: its empty
-fields are taken as deliberate. Never change a filled-in value unless the operator asks.
+fields are taken as deliberate. Outside an interview, never change a filled-in value
+unless the operator asks. In an interview, a value still at its template default (such
+as `push_policy: "ask"` or `expertise: "novice"`) may be set from the operator's answers.
 
 Whether or not you interview:
 
@@ -153,16 +174,23 @@ Whether or not you interview:
 - **`profile.missingBlocks`:** offer each one once (for example `prioritization`, which
   sets the spread `auto-prioritize` keeps). Every such block is optional, with defaults.
   Copy it from the template only on a yes, comments included.
+- **`profile.commentsInBlocks` is not empty:** those values have swallowed comment lines
+  (see "Multi-line values" below). Remove the comment lines if you wrote that value in
+  this run; otherwise report it and fix it only with a yes.
 
 ### The interview
 
 1. **Explore first, ask second.** Before asking anything, investigate the repo and note
    what you found:
+   - The project's name and one-line description (manifest, README), for `project.name`
+     and `project.description`.
    - Language, package manager and build tooling (read the manifest: `package.json`,
      `pyproject.toml`, `go.mod`, `Cargo.toml`, `Gemfile` and so on).
    - The real test, lint, format-check, typecheck and build commands. Prefer what CI
      actually runs (`.github/workflows`, `.gitlab-ci.yml`, `Makefile`, the manifest's
-     scripts) over what a README claims. Run at least the test command.
+     scripts) over what a README claims. Run at least the test command. If CI's literal
+     command doesn't run on this machine (`python` where only `python3` exists, say), use
+     the equivalent that does and note the difference in the report.
    - Where configuration and settings live, and how many environments there are.
    - Whether there is a UI, an admin surface or a CLI where a human sets or sees things,
      and where its code lives. This is the surface that gets missed most often, so find it
@@ -176,7 +204,8 @@ Whether or not you interview:
      skills): the profile must agree with them.
 2. **Then ask, in one batch, only what you could not determine:**
    - How code gets deployed, step by concrete step (or "it doesn't; pushing is shipping").
-   - How to verify a deploy landed, and how to undo one.
+   - How to verify that a deploy landed.
+   - How to undo a deploy.
    - Times or conditions when deploying is unsafe.
    - Which paths are safety-critical: where a bug is expensive or hard to undo.
    - Whether pushes should happen automatically, after asking, or through PRs.
@@ -185,9 +214,22 @@ Whether or not you interview:
    - Who gains from this project's work today, and who later (`grooming.value_context`).
    - What outcomes the project is trying to achieve, in their own words (Step 6). Skip
      this when `goals.hasText` is true.
-   - Anything a fully autonomous run must never do without asking first.
+   - Anything a fully autonomous run must never do without asking first. This goes in
+     `escalation.extra_triggers`, which only `pr-from-backlog` and
+     `master-backlog-executor` read; say so in the report.
+   - Whether the closing checklists should be plain and jargon-free (`novice`) or may be
+     terse and use project vocabulary (`expert`), for `operator.expertise`.
 3. **Write the profile.** Fill in every field you can justify from what you found or were
-   told. Leave a field empty rather than guess. Keep the explanatory comments.
+   told. Leave a field empty rather than guess. Keep the explanatory comments. The
+   `deployment`, `observability` and `grooming` fields are instructions to an agent, so
+   plain sentences are fine there. "It doesn't deploy; pushing is shipping" is written as
+   an empty `deployment.procedure`: that is exactly what empty means to the skills.
+
+   **Multi-line values.** The template keeps example comments indented under some keys
+   (`# e.g. |` under `procedure`, for one). YAML treats any line inside a `|` or `>` block
+   as part of the value, so if you turn such a key into a block, delete the indented
+   example lines under it first, or the example becomes part of the instructions. After
+   writing, run `inspect` again: `profile.commentsInBlocks` must be empty.
 4. **Fill in `impact_surfaces` carefully.** It pays off most. One entry per layer of this
    codebase a change might touch, each with a concrete `where` path and a one-line note on
    what is easy to miss there. Base it on what you found, not on a generic checklist.
@@ -204,8 +246,9 @@ belongs in the profile.
 
 `auto-prioritize` ranks the backlog against what the project is trying to achieve. If
 `goals.hasText` is false, ask for the goals in the Step 5 batch (or on their own when
-there was no interview). Write what the operator gives you, in their words: tidy the
-formatting, but never add, drop, merge or sharpen a goal.
+there was no interview). Write what the operator gives you, in their words. Tidying means
+formatting only: list markers, line breaks, obvious capitalisation ("i" to "I"). Never add,
+drop, merge, reword or sharpen a goal.
 
 ```bash
 python3 "$SETUP" goals "$ROOT" <<'GOALS'
@@ -213,9 +256,18 @@ python3 "$SETUP" goals "$ROOT" <<'GOALS'
 GOALS
 ```
 
-If they give none, leave the file out and say so in the report. **Never draft goals for
-them**, not even as a suggestion to edit. They can write them later in the backlog
-editor's Auto-prioritize tab.
+`goals` refuses to overwrite goals that already have text. Pass `--replace` only when the
+operator asked to replace them.
+
+If they give none, record that, so later runs don't ask again, and say so in the report:
+
+```bash
+python3 "$SETUP" goals "$ROOT" --decline
+```
+
+**Never draft goals for them**, not even as a suggestion to edit. They can write them
+later in the backlog editor's Auto-prioritize tab, or by running set-up again and asking
+to add goals.
 
 ## Step 7: verify
 
@@ -227,6 +279,10 @@ Run every non-empty command under `verification:` (`tests`, `lint`, `format_chec
   one.
 - **An existing profile:** report a failing command and leave it as it is. The operator
   decides.
+
+Compare `git status --porcelain` before and after. Files the commands created (caches,
+build output) are not set-up's: leave them in place, mention them in one line (a
+`.gitignore` entry may be worth suggesting), and keep them out of the commit list.
 
 ## Step 8: finish
 
@@ -243,20 +299,23 @@ Then report, briefly:
 - **Done:** skills copied, updated or reviewed (and which proposals were applied), the
   profile fields written, the goals, the store.
 - **Left empty, and why:** each profile field you didn't fill, goals if none were given.
-- **Kept with local changes:** each skill in state `kept`, and any upstream suggestions
-  from Step 4.
+- **Kept with local changes:** each skill in state `kept`, any upstream suggestions from
+  Step 4, and, for a kept copy that doesn't read the profile, where it and the profile
+  disagree.
 - **Warnings:** a machine-specific `cli_path`; a missing `superpowers`; failing
   verification commands.
 - **The markdown backlog**, if `markdownBacklog.exists`: "this project also has a markdown
   backlog at `docs/backlog/product-backlog.md`. The seven skills use only the JSON store,
   so the markdown one was left as it is."
-- **The editor:** `python3 <cli> serve <store>`, then open the address it prints. It
-  commits its own edits to the backlog files 15 seconds after the last one; add
-  `--no-commit` to turn that off.
+- **The editor:** `python3 "<cli>" serve "<store>"`, where `<cli>` is the profile's
+  `cli_path` (keep `$HOME`; the double quotes let the shell expand it) or, with the
+  plugin installed, `cli.path`. Then open the address it prints. It commits its own edits
+  to the backlog files 15 seconds after the last one; add `--no-commit` to turn that off.
 - **Where to start:** usually `add-to-backlog` to put work on the backlog, then
   `auto-prioritize` once there are a few items and goals.
 
-Last, list the files set-up created or changed and ask whether to commit them. On a yes,
+Last, list the files set-up created or changed (not the verification byproducts) and ask
+whether to commit them. On a yes,
 commit **by explicit path** (`git add -- <paths>` then `git commit -- <paths>`; never
 `git add -A`, `git add .` or `commit -a`). Push only when `project.push_policy` is `auto`;
 otherwise ask (for `branch`, offer a branch and a PR instead of pushing to the primary branch).
