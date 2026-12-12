@@ -238,7 +238,8 @@ class ProjectStateTest(_Setup):
     def test_empty_project(self):
         out = self.inspect()
         self.assertEqual(out["profile"], {"path": ".claude/backlog-helpers.yml", "exists": False,
-                                          "todoFields": [], "missingBlocks": []})
+                                          "todoFields": [], "missingBlocks": [],
+                                          "commentsInBlocks": []})
         self.assertEqual(out["store"], {"path": "docs/backlog/product-backlog.json",
                                         "exists": False, "valid": None, "error": ""})
         self.assertEqual(out["goals"], {"path": "docs/backlog/outcome-goals.md", "hasText": False})
@@ -273,6 +274,23 @@ class ProjectStateTest(_Setup):
         self.assertEqual(i["folders"]["specs"]["path"], "design/specs")
         self.assertEqual(i["folders"]["plans"]["path"], "docs/superpowers/plans")
 
+    def test_comment_lines_inside_a_block_scalar_are_flagged(self):
+        self.write_profile(
+            "deployment:\n"
+            "  procedure: |\n"
+            "    Push to main.\n"
+            "    # e.g. |\n"
+            "    #   1. make deploy-infra\n"
+            "  verify: \"\"\n"
+            "    # e.g. \"curl -fsS https://example.internal/healthz\"\n"
+            "observability:\n"
+            "  surfaces: []\n")
+        self.assertEqual(self.inspect()["profile"]["commentsInBlocks"], ["deployment.procedure"])
+
+    def test_template_profile_has_no_comments_in_blocks(self):
+        self.install()
+        self.assertEqual(self.inspect()["profile"]["commentsInBlocks"], [])
+
     def test_invalid_store_reported(self):
         (self.proj / "docs/backlog").mkdir(parents=True)
         (self.proj / "docs/backlog/product-backlog.json").write_text("{not json")
@@ -290,6 +308,15 @@ class ProjectStateTest(_Setup):
         self.assertEqual((self.proj / "docs/backlog/outcome-goals.md").read_text(),
                          "Grow paying users.\n")
         self.assertTrue(self.inspect()["goals"]["hasText"])
+
+    def test_existing_goals_need_replace(self):
+        self.run_setup("goals", str(self.proj), stdin="Old goal.\n")
+        r = self.run_setup("goals", str(self.proj), stdin="New goal.\n", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--replace", r.stderr)
+        self.assertEqual((self.proj / "docs/backlog/outcome-goals.md").read_text(), "Old goal.\n")
+        self.run_setup("goals", str(self.proj), "--replace", stdin="New goal.\n")
+        self.assertEqual((self.proj / "docs/backlog/outcome-goals.md").read_text(), "New goal.\n")
 
     def test_empty_goals_refused(self):
         r = self.run_setup("goals", str(self.proj), stdin="  \n", check=False)
@@ -315,6 +342,10 @@ class ProjectStateTest(_Setup):
         self.run_setup("goals", str(self.proj), stdin="Ship the demo.\n")
         self.assertTrue(self.inspect()["nothingToDo"])
         self.assertEqual(self.install(), {"changed": [], "skipped": []})
+        prof.write_text(prof.read_text().replace(
+            '  procedure: ""', '  procedure: |\n    Push to main.'))
+        self.assertEqual(self.inspect()["profile"]["commentsInBlocks"], ["deployment.procedure"])
+        self.assertFalse(self.inspect()["nothingToDo"])
 
 
 class CliElsewhereTest(_Setup):

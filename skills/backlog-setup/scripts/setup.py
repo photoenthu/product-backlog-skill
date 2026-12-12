@@ -4,7 +4,7 @@
   setup.py inspect <root>                      what is there (JSON, writes nothing)
   setup.py install <root> [--skill NAME]...    copy missing/outdated skills, profile, store, folders
   setup.py record  <root> --skill NAME         record a skill copy as it stands (after a review)
-  setup.py goals   <root>                      write outcome-goals.md from stdin
+  setup.py goals   <root> [--replace]          write outcome-goals.md from stdin
 
 Pure stdlib. It finds the repo it belongs to from its own location, so it runs the
 same from the plugin cache, a clone, or a working tree. SKILL.md beside this folder
@@ -234,6 +234,30 @@ def todo_fields(text: str) -> list:
     return [f"{b}.{k}" for b, k, raw in _walk(text) if _scalar(raw) == "TODO"]
 
 
+def comments_in_blocks(text: str) -> list:
+    """Keys whose `|` or `>` block holds a line starting with `#`.
+
+    YAML keeps such a line as part of the value, so a template example comment left
+    indented under a key that now holds a block becomes part of the instructions."""
+    found, block, key, indent = [], None, None, None
+    for line in text.splitlines():
+        width = len(line) - len(line.lstrip())
+        if key is not None:
+            if not line.strip() or width > indent:
+                if line.lstrip().startswith("#") and f"{block}.{key}" not in found:
+                    found.append(f"{block}.{key}")
+                continue
+            key = None
+        m = _TOP.match(line)
+        if m:
+            block = m.group(1)
+            continue
+        k = _KEY.match(line)
+        if k and block and re.match(r"[|>][-+0-9]*\s*(#.*)?$", k.group(2).strip()):
+            key, indent = k.group(1), width
+    return found
+
+
 def read_profile(root: Path):
     p = root / PROFILE_REL
     return p.read_text(encoding="utf-8") if p.is_file() else None
@@ -324,10 +348,12 @@ def cmd_inspect(root: Path) -> dict:
     profile = read_profile(root)
     store = store_path(root, profile)
     skills = [skill_state(root, n, record) for n in template_skill_names()]
-    prof = {"path": PROFILE_REL, "exists": profile is not None, "todoFields": [], "missingBlocks": []}
+    prof = {"path": PROFILE_REL, "exists": profile is not None, "todoFields": [], "missingBlocks": [],
+            "commentsInBlocks": []}
     if profile is not None:
         have = top_blocks(profile)
         prof["todoFields"] = todo_fields(profile)
+        prof["commentsInBlocks"] = comments_in_blocks(profile)
         prof["missingBlocks"] = [b for b in top_blocks(TEMPLATE_PROFILE.read_text(encoding="utf-8"))
                                  if b not in have]
     folders = {k: {"path": _rel(root, p), "exists": p.is_dir()}
@@ -347,7 +373,7 @@ def cmd_inspect(root: Path) -> dict:
     }
     out["nothingToDo"] = (
         all(s["state"] in ("current", "kept") and s["recorded"] for s in skills)
-        and prof["exists"] and not prof["todoFields"]
+        and prof["exists"] and not prof["todoFields"] and not prof["commentsInBlocks"]
         and out["cli"]["action"] == "none"
         and out["store"]["valid"] is True
         and out["goals"]["hasText"]
@@ -413,10 +439,13 @@ def cmd_record(root: Path, name: str) -> dict:
     return {"recorded": name, "how": record["skills"][name]["how"]}
 
 
-def cmd_goals(root: Path, text: str) -> dict:
+def cmd_goals(root: Path, text: str, replace: bool = False) -> dict:
     if not text.strip():
         raise SetupError("no goals text on stdin; leave the file out instead of writing it empty")
     store = store_path(root, read_profile(root))
+    if not replace and prioritize.read_goals(store).strip():
+        raise SetupError(f"{_rel(root, prioritize.goals_path(store))} already has goals; "
+                         "pass --replace only if the operator asked to replace them")
     store.parent.mkdir(parents=True, exist_ok=True)
     prioritize.write_goals(store, text)
     return {"written": _rel(root, prioritize.goals_path(store))}
@@ -438,7 +467,7 @@ def main(argv=None) -> int:
     sp = sub.add_parser("install"); sp.add_argument("root")
     sp.add_argument("--skill", action="append", default=[])
     sp = sub.add_parser("record"); sp.add_argument("root"); sp.add_argument("--skill", required=True)
-    sp = sub.add_parser("goals"); sp.add_argument("root")
+    sp = sub.add_parser("goals"); sp.add_argument("root"); sp.add_argument("--replace", action="store_true")
     args = p.parse_args(argv)
     try:
         root = git_root(args.root)
@@ -449,7 +478,7 @@ def main(argv=None) -> int:
         elif args.cmd == "record":
             out = cmd_record(root, args.skill)
         else:
-            out = cmd_goals(root, sys.stdin.read())
+            out = cmd_goals(root, sys.stdin.read(), args.replace)
     except (SetupError, core.BacklogError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
