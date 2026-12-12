@@ -1,0 +1,262 @@
+---
+name: backlog-setup
+description: Use when a project needs the product-backlog tooling set up, upgraded or checked. Installs the seven backlog-helpers template skills into the project's .claude/skills/, fills in .claude/backlog-helpers.yml by exploring the repo and asking only what it cannot find out, records the operator's outcome goals in their own words, creates the JSON backlog store, and reports what was done and what was left empty. Running it again is the upgrade and the health check, and says "nothing to do" when that is true. A skill copy the project has changed is never overwritten; set-up reads it beside the template and proposes only generic improvements, keeping every project-specific instruction. Triggers include "/backlog-setup", "set up the backlog", "configure the backlog from this repo", "set up the backlog from github.com/photoenthu/product-backlog-skill", "install the backlog helpers", "upgrade the backlog skills" and "check my backlog setup". Not for adding items (add-to-backlog) or ranking them (auto-prioritize).
+---
+
+# Backlog set-up
+
+One command that leaves a project ready to use the backlog: the seven template skills in
+`.claude/skills/`, a profile that is true for this repo, the outcome goals in the
+operator's words, a valid backlog store, and a short report. The same command is the
+upgrade and the health check.
+
+**The two rules that matter most:**
+
+1. **Never override a project's own instructions.** A skill copy that differs from the
+   template may hold years of project knowledge (how to research, how to deploy, what
+   gates apply). You never replace it. You propose generic improvements, one at a time,
+   and change only what the operator approves.
+2. **Never invent.** Not a command, not a deploy step, not a goal. An empty field is
+   safe: every skill documents its fallback. A wrong command is not: the skills will run
+   it faithfully.
+
+The deterministic work (what is installed, copying, the record of what was installed) is
+done by `scripts/setup.py`. You do the reasoning: the review, the interview and the report.
+Don't edit `.claude/backlog-helpers.lock.json` by hand, and don't copy skills with `cp`.
+
+## Step 0: find the script and the project
+
+```bash
+ROOT="$(git rev-parse --show-toplevel)"
+```
+
+If that fails, the folder is not a git repository. The backlog skills need one (they find
+their scripts at the git root and commit their work), so ask the operator whether to run
+`git init`. Don't run it without a yes.
+
+The script is `scripts/setup.py` in this skill's own folder:
+
+- Run as a plugin skill, it is `<this skill's base directory>/scripts/setup.py`.
+- Followed from a clone, it is
+  `"$HOME/.claude/product-backlog-skill/skills/backlog-setup/scripts/setup.py"` (or
+  wherever the operator cloned the repo; it is beside this file).
+
+Below, `SETUP` stands for that path. Every subcommand takes the project root first and
+prints JSON. If your shell doesn't keep variables between commands, set `ROOT` and
+`SETUP` again in each one.
+
+## Step 1: inspect
+
+```bash
+python3 "$SETUP" inspect "$ROOT"
+```
+
+It changes nothing. Tell the operator in a few plain lines what is already there: which
+skills are installed and in what state, whether there is a profile and how complete it is,
+whether there is a backlog and goals. The keys:
+
+| Key | Meaning |
+|---|---|
+| `skills[]` | One entry per template skill: `state` is `missing`, `current` (same as the template), `outdated` (an untouched copy of an older template, safe to replace), `kept` (differs from the template, already reviewed, nothing new to bring in) or `review` (differs, and needs you). `reason` says why a review is due; `localOnly` lists files only this project has |
+| `profile` | `exists`, `todoFields` (fields still `TODO`), `missingBlocks` (optional blocks added to the template since this profile was written) |
+| `cli` | Where the backlog CLI is. `action` is `none`, `write` (set `backlog.cli_path` to `recommended`) or `fix` (the profile's `cli_path` points nowhere) |
+| `prerequisites` | Whether the `product-backlog` plugin, `superpowers` and `frontend-design` are installed |
+| `store`, `goals`, `folders` | The backlog JSON (`valid`), `outcome-goals.md` (`hasText`), the specs and plans folders |
+| `markdownBacklog` | The older markdown backlog, if this project has one |
+| `nothingToDo` | True when there is nothing for set-up to do |
+
+**If `nothingToDo` is true and no skill is in state `review`**, skip to Step 7 (the health
+check), then report "nothing to do" in one line plus the verification results. That is
+the whole run.
+
+## Step 2: prerequisites
+
+- **`superpowers` missing:** the execution skills (`semiauto-backlog-execution`,
+  `no-research-backlog-execution`, `pr-from-backlog`, `master-backlog-executor`) call its
+  skills. Tell the operator to type `/plugin marketplace add obra/superpowers-marketplace`
+  and `/plugin install superpowers@superpowers-marketplace`. You cannot run `/plugin`
+  commands yourself. Carry on: the store, `add-to-backlog`, `backlog-analyzer` and
+  `auto-prioritize` work without it.
+- **`frontend-design` missing:** mention it as optional (used when a unit reshapes a
+  user-facing surface).
+- **The `product-backlog` plugin missing:** fine when you are running from a clone; Step 5
+  sets `backlog.cli_path`.
+
+## Step 3: install
+
+```bash
+python3 "$SETUP" install "$ROOT"
+```
+
+It copies every `missing` and `outdated` skill, copies the profile template if there is
+no profile, creates the backlog store and the specs and plans folders if they are
+missing, and updates the record. It never touches a skill in state `review` (those are
+listed under `skipped`), never overwrites a profile, and never touches a file listed in
+`localOnly`. Tell the operator what `changed` lists.
+
+## Step 4: review each skill that differs
+
+Take the skills in state `review` one at a time. For each:
+
+1. **Read both copies in full**: `$ROOT/.claude/skills/<name>/SKILL.md` and the template
+   at `templates/backlog-helpers/.claude/skills/<name>/SKILL.md` in the repo the script
+   lives in (`source.repo` in the inspect output), plus any script both have. Note the
+   `reason`: `unrecorded` (never reviewed), `template-changed` (reviewed before; the
+   template has moved on since) or `edited-and-template-changed`.
+2. **Sort every difference into one of three kinds:**
+   - **Project-specific.** Knowledge of this project: its research sources and how to
+     route them, its deploy steps and gates, its modes and accounts, its own scripts, its
+     vocabulary. **Kept exactly as it is.** You don't edit, move, shorten or "generalize" it.
+   - **A generic improvement the template has and the local copy lacks.** A step,
+     safeguard or rule that would help any project (for example a pre-ship verification
+     pass, asking before filing a new backlog row, a log of decisions made without asking).
+     **Proposed**, written in the local copy's own terms and placed in its own section
+     structure, not pasted from the template.
+   - **A generic improvement the local copy has and the template lacks.** **Reported** as a
+     possible upstream change to the template. Nothing is touched.
+3. **Rules for proposals:**
+   - Never replace the file wholesale, and never reorganize it to match the template.
+   - Never port a template step that would read the profile in place of an instruction
+     the local copy already states. A copy written before the profile existed keeps its
+     own inline deploy steps, research routing and gates as the authority. A template
+     step that conflicts with a project-specific one is reported, not applied.
+   - Never touch a file in `localOnly`.
+   - Leave out differences that are only wording, ordering or formatting.
+4. **Show the proposals** for that skill as a numbered list. For each one: what it adds,
+   why it helps here, and where it would go. Ask which to apply (all, none, or by number).
+   Apply only the approved ones, by editing the local file in place.
+5. **Record it**, whatever the outcome, including "nothing worth porting" and "none
+   approved":
+
+   ```bash
+   python3 "$SETUP" record "$ROOT" --skill <name>
+   ```
+
+   That is what makes the next run quiet: the skill becomes `kept` and is not reviewed
+   again until either the local copy or the template changes.
+
+## Step 5: the profile
+
+`.claude/backlog-helpers.yml` is the one file the skills read for everything about this
+project. **Run the interview below only if the profile was copied in Step 3 or has
+`todoFields`.** An existing profile with no `TODO` fields is not interviewed: its empty
+fields are taken as deliberate. Never change a filled-in value unless the operator asks.
+
+Whether or not you interview:
+
+- **`cli.action` is `write`:** set `backlog.cli_path` to the `recommended` value, written
+  exactly (keep `$HOME`; the skills put it inside double quotes, so the shell expands it).
+  If `cli.machineSpecific` is true, the path only works on this machine; say so in the
+  report.
+- **`cli.action` is `fix`:** the profile's `cli_path` points nowhere. Tell the operator,
+  suggest `recommended`, and change it only with their yes.
+- **`profile.missingBlocks`:** offer each one once (for example `prioritization`, which
+  sets the spread `auto-prioritize` keeps). Every such block is optional, with defaults.
+  Copy it from the template only on a yes, comments included.
+
+### The interview
+
+1. **Explore first, ask second.** Before asking anything, investigate the repo and note
+   what you found:
+   - Language, package manager and build tooling (read the manifest: `package.json`,
+     `pyproject.toml`, `go.mod`, `Cargo.toml`, `Gemfile` and so on).
+   - The real test, lint, format-check, typecheck and build commands. Prefer what CI
+     actually runs (`.github/workflows`, `.gitlab-ci.yml`, `Makefile`, the manifest's
+     scripts) over what a README claims. Run at least the test command.
+   - Where configuration and settings live, and how many environments there are.
+   - Whether there is a UI, an admin surface or a CLI where a human sets or sees things,
+     and where its code lives. This is the surface that gets missed most often, so find it
+     explicitly.
+   - Where persistence and migrations live.
+   - Any scheduled or background work (cron, workers, queues, timers).
+   - How the project logs, reports or alerts: where a human would go to see that a new
+     feature works.
+   - The default branch, and whether the repo looks trunk-based or PR-based.
+   - Project-specific instructions already present (`CLAUDE.md`, `AGENTS.md`, existing
+     skills): the profile must agree with them.
+2. **Then ask, in one batch, only what you could not determine:**
+   - How code gets deployed, step by concrete step (or "it doesn't; pushing is shipping").
+   - How to verify a deploy landed, and how to undo one.
+   - Times or conditions when deploying is unsafe.
+   - Which paths are safety-critical: where a bug is expensive or hard to undo.
+   - Whether pushes should happen automatically, after asking, or through PRs.
+   - Whether the project has a real subject-matter domain where correctness is an expert
+     question rather than a software question. The default is no.
+   - Who gains from this project's work today, and who later (`grooming.value_context`).
+   - What outcomes the project is trying to achieve, in their own words (Step 6). Skip
+     this when `goals.hasText` is true.
+   - Anything a fully autonomous run must never do without asking first.
+3. **Write the profile.** Fill in every field you can justify from what you found or were
+   told. Leave a field empty rather than guess. Keep the explanatory comments.
+4. **Fill in `impact_surfaces` carefully.** It pays off most. One entry per layer of this
+   codebase a change might touch, each with a concrete `where` path and a one-line note on
+   what is easy to miss there. Base it on what you found, not on a generic checklist.
+5. **Research.** If the operator said yes to a domain, set `research.enabled: true` and
+   write `research.procedure` as literal instructions: where the corpus lives, how to
+   search it, when to commission new research and with what tool, where new output goes,
+   what a citation looks like. List separately governed sub-areas in `research.scopes`. If
+   they said no, leave the block as it is, switched off.
+
+Don't modify any skill's `SKILL.md` in this step. Everything project-specific that is new
+belongs in the profile.
+
+## Step 6: the outcome goals
+
+`auto-prioritize` ranks the backlog against what the project is trying to achieve. If
+`goals.hasText` is false, ask for the goals in the Step 5 batch (or on their own when
+there was no interview). Write what the operator gives you, in their words: tidy the
+formatting, but never add, drop, merge or sharpen a goal.
+
+```bash
+python3 "$SETUP" goals "$ROOT" <<'GOALS'
+<the operator's goals, as they gave them>
+GOALS
+```
+
+If they give none, leave the file out and say so in the report. **Never draft goals for
+them**, not even as a suggestion to edit. They can write them later in the backlog
+editor's Auto-prioritize tab.
+
+## Step 7: verify
+
+Run every non-empty command under `verification:` (`tests`, `lint`, `format_check`,
+`typecheck`, `build`, then each `extra`) once, from `$ROOT`, and show the result.
+
+- **A profile written in this run:** a command that doesn't run is fixed or emptied
+  before you keep it. A profile with a command that doesn't work is worse than an empty
+  one.
+- **An existing profile:** report a failing command and leave it as it is. The operator
+  decides.
+
+## Step 8: finish
+
+Run `install` once more (it creates any folder the interview renamed, and otherwise
+changes nothing), then `inspect`:
+
+```bash
+python3 "$SETUP" install "$ROOT"
+python3 "$SETUP" inspect "$ROOT"
+```
+
+Then report, briefly:
+
+- **Done:** skills copied, updated or reviewed (and which proposals were applied), the
+  profile fields written, the goals, the store.
+- **Left empty, and why:** each profile field you didn't fill, goals if none were given.
+- **Kept with local changes:** each skill in state `kept`, and any upstream suggestions
+  from Step 4.
+- **Warnings:** a machine-specific `cli_path`; a missing `superpowers`; failing
+  verification commands.
+- **The markdown backlog**, if `markdownBacklog.exists`: "this project also has a markdown
+  backlog at `docs/backlog/product-backlog.md`. The seven skills use only the JSON store,
+  so the markdown one was left as it is."
+- **The editor:** `python3 <cli> serve <store>`, then open the address it prints. It
+  commits its own edits to the backlog files 15 seconds after the last one; add
+  `--no-commit` to turn that off.
+- **Where to start:** usually `add-to-backlog` to put work on the backlog, then
+  `auto-prioritize` once there are a few items and goals.
+
+Last, list the files set-up created or changed and ask whether to commit them. On a yes,
+commit **by explicit path** (`git add -- <paths>` then `git commit -- <paths>`; never
+`git add -A`, `git add .` or `commit -a`). Push only when `project.push_policy` is `auto`;
+otherwise ask (for `branch`, offer a branch and a PR instead of pushing to the primary branch).
