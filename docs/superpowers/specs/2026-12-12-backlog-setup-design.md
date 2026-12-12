@@ -49,7 +49,7 @@ clone, or the maintainer's working tree. From there:
 
 It imports `prioritize` from the CLI's folder for `goals_path`, `read_goals` and
 `write_goals`, so the goals file has one owner. It calls `backlog.py` as a subprocess for
-`init`, `validate` and `default-path`, so the store has one writer.
+`init` and `validate`, so the store has one writer.
 
 Nothing changes in `backlog.py` (its `__version__` stays `1.1`) or in the seven template
 skills. The profile template's comments change: `cli_path` may use `$HOME`, and "fill this
@@ -65,9 +65,11 @@ Exit 0 on success, 1 on a refusal or error (message on stderr).
 | `inspect <root>` | never | Prints one JSON object describing the project (below). |
 | `install <root> [--skill NAME]…` | yes | Copies `missing` and `outdated` skills, the profile if absent, creates the specs and plans folders and the backlog store if absent, records `current` and `kept` skills. Refuses a named skill whose state is `review`. |
 | `record <root> --skill NAME` | yes | Records a skill's copy as it stands now. Called after a review, whatever its outcome. |
-| `goals <root>` | yes | Reads the goals text on stdin and writes it with `prioritize.write_goals`. |
+| `goals <root>` | yes | Reads the goals text on stdin and writes it with `prioritize.write_goals`, creating the store's folder if needed. Refuses empty text. |
 
-`install` with no `--skill` acts on every skill. Run twice in a row, it writes nothing the
+`install` prints `{"changed": [...], "skipped": [{"name", "reason"}]}`: one line per change
+made, and each skill left alone because it needs review. `install` with no `--skill` acts
+on every skill. Run twice in a row, it writes nothing the
 second time: the record is rewritten only when its content changes, and holds no
 timestamps that move on their own.
 
@@ -135,7 +137,7 @@ only. A file the template dropped is left where it is.
   "prerequisites": {"productBacklogPlugin": true, "superpowers": true, "frontendDesign": false},
   "skills": [
     {"name": "pr-from-backlog", "state": "review", "reason": "unrecorded",
-     "editedSinceRecord": false, "recordedVersion": null, "localOnly": ["scripts/trading_hours_gate.py"]}
+     "editedSinceRecord": false, "recorded": false, "recordedVersion": null, "localOnly": ["scripts/trading_hours_gate.py"]}
   ],
   "profile": {"path": ".claude/backlog-helpers.yml", "exists": true,
               "todoFields": ["project.name"], "missingBlocks": ["prioritization"]},
@@ -169,8 +171,13 @@ Paths inside the project are relative to the root.
   `artifacts.plans_dir`) are read with a line reader: the indented `key:` line under the
   named top-level block, value quoted or bare, trailing comment dropped. If a value cannot be
   read, the template default is used.
-- **`store.path`** is `backlog.path` from the profile, else `backlog.py default-path
-  --root <root>`. `valid` is null when the store does not exist.
+- **`store.path`** is `backlog.path` from the profile, else `docs/backlog/product-backlog.json`
+  (what `backlog.py default-path --root <root>` gives). `valid` is null when the store does
+  not exist.
+- **`recorded`** (per skill) is true when the record already holds what `install` would
+  write for it: for `current`, an entry whose local and template hashes both equal the
+  template; for `kept`, any entry unless `editedSinceRecord`. Else false. A changed plugin
+  version alone does not make an entry stale.
 - **`nothingToDo`** is true when every skill is `current` or `kept` and recorded, the
   profile exists with no `todoFields`, `cli.action` is `none`, the store is valid, the
   goals have text, and both folders exist. Missing optional blocks and the markdown
