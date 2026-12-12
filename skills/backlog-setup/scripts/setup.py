@@ -3,8 +3,8 @@
 
   setup.py inspect <root>                      what is there (JSON, writes nothing)
   setup.py install <root> [--skill NAME]...    copy missing/outdated skills, profile, store, folders
-  setup.py record  <root> --skill NAME         record a skill copy as it stands (after a review)
-  setup.py goals   <root> [--replace]          write outcome-goals.md from stdin
+  setup.py record  <root> --skill NAME [--expect HASH]   record a skill copy as it stands (after a review)
+  setup.py goals   <root> [--replace | --decline]       write outcome-goals.md from stdin, or record "none given"
 
 Pure stdlib. It finds the repo it belongs to from its own location, so it runs the
 same from the plugin cache, a clone, or a working tree. SKILL.md beside this folder
@@ -99,6 +99,11 @@ def template_hashes(name: str) -> dict:
     return {k: _sha(p) for k, p in _files(TEMPLATE_SKILLS / name).items()}
 
 
+def tree_hash(hashes: dict) -> str:
+    """One hash for a skill's whole template, for `record --expect`."""
+    return hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+
+
 # ----------------------------------------------------------------- record ----
 
 def read_record(root: Path) -> dict:
@@ -143,6 +148,7 @@ def skill_state(root: Path, name: str, record: dict) -> dict:
     rec = record["skills"].get(name)
     e = {"name": name, "state": None, "reason": None, "editedSinceRecord": False,
          "recorded": False, "recordedVersion": rec.get("version") if rec else None,
+         "templateHash": tree_hash(tpl),
          "localOnly": sorted(set(_files(sdir)) - set(tpl))}
     if not (sdir / "SKILL.md").is_file():
         e["state"] = "missing"
@@ -333,12 +339,13 @@ def store_state(root: Path, store: Path) -> dict:
     return out
 
 
-def goals_state(root: Path, store: Path) -> dict:
+def goals_state(root: Path, store: Path, record: dict) -> dict:
     try:
         has_text = bool(prioritize.read_goals(store).strip())
     except core.BacklogError:
         has_text = False
-    return {"path": _rel(root, prioritize.goals_path(store)), "hasText": has_text}
+    return {"path": _rel(root, prioritize.goals_path(store)), "hasText": has_text,
+            "declined": not has_text and record.get("goals") == "declined"}
 
 
 # --------------------------------------------------------------- commands ----
@@ -366,7 +373,7 @@ def cmd_inspect(root: Path) -> dict:
         "skills": skills,
         "profile": prof,
         "store": store_state(root, store),
-        "goals": goals_state(root, store),
+        "goals": goals_state(root, store, record),
         "folders": folders,
         "markdownBacklog": {"path": MARKDOWN_REL, "exists": (root / MARKDOWN_REL).is_file()},
         "record": {"path": RECORD_REL, "exists": (root / RECORD_REL).exists()},
@@ -376,7 +383,7 @@ def cmd_inspect(root: Path) -> dict:
         and prof["exists"] and not prof["todoFields"] and not prof["commentsInBlocks"]
         and out["cli"]["action"] == "none"
         and out["store"]["valid"] is True
-        and out["goals"]["hasText"]
+        and (out["goals"]["hasText"] or out["goals"]["declined"])
         and all(f["exists"] for f in folders.values()))
     return out
 
@@ -428,15 +435,25 @@ def cmd_install(root: Path, only: list) -> dict:
     return {"changed": changed, "skipped": skipped}
 
 
-def cmd_record(root: Path, name: str) -> dict:
+def cmd_record(root: Path, name: str, expect: str = "") -> dict:
     if name not in template_skill_names():
         raise SetupError(f"unknown skill: {name}")
+    if expect and expect != tree_hash(template_hashes(name)):
+        raise SetupError(f"the {name} template changed since you read it; "
+                         "run inspect again and review it against the template as it is now")
     if not (root / SKILLS_REL / name / "SKILL.md").is_file():
         raise SetupError(f"{name} is not installed in {root}")
     record = read_record(root)
     record["skills"][name] = record_entry(root, name)
     write_record(root, record)
     return {"recorded": name, "how": record["skills"][name]["how"]}
+
+
+def cmd_goals_decline(root: Path) -> dict:
+    record = read_record(root)
+    record["goals"] = "declined"
+    write_record(root, record)
+    return {"goals": "declined"}
 
 
 def cmd_goals(root: Path, text: str, replace: bool = False) -> dict:
@@ -448,6 +465,9 @@ def cmd_goals(root: Path, text: str, replace: bool = False) -> dict:
                          "pass --replace only if the operator asked to replace them")
     store.parent.mkdir(parents=True, exist_ok=True)
     prioritize.write_goals(store, text)
+    record = read_record(root)
+    if record.pop("goals", None) is not None:
+        write_record(root, record)
     return {"written": _rel(root, prioritize.goals_path(store))}
 
 
@@ -467,7 +487,11 @@ def main(argv=None) -> int:
     sp = sub.add_parser("install"); sp.add_argument("root")
     sp.add_argument("--skill", action="append", default=[])
     sp = sub.add_parser("record"); sp.add_argument("root"); sp.add_argument("--skill", required=True)
-    sp = sub.add_parser("goals"); sp.add_argument("root"); sp.add_argument("--replace", action="store_true")
+    sp.add_argument("--expect", default="", help="templateHash from inspect: refuse if the template moved")
+    sp = sub.add_parser("goals"); sp.add_argument("root")
+    g = sp.add_mutually_exclusive_group()
+    g.add_argument("--replace", action="store_true", help="overwrite goals that already have text")
+    g.add_argument("--decline", action="store_true", help="record that the operator gave no goals")
     args = p.parse_args(argv)
     try:
         root = git_root(args.root)
@@ -476,7 +500,9 @@ def main(argv=None) -> int:
         elif args.cmd == "install":
             out = cmd_install(root, args.skill)
         elif args.cmd == "record":
-            out = cmd_record(root, args.skill)
+            out = cmd_record(root, args.skill, args.expect)
+        elif args.decline:
+            out = cmd_goals_decline(root)
         else:
             out = cmd_goals(root, sys.stdin.read(), args.replace)
     except (SetupError, core.BacklogError) as e:

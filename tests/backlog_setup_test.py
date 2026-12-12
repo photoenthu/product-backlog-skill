@@ -200,6 +200,19 @@ class SkillStateTest(_Setup):
         self.assertEqual(r.returncode, 1)
         self.assertIn("unknown skill", r.stderr)
 
+    def test_record_refuses_a_template_that_changed_since_inspect(self):
+        shutil.copytree(self.tpl(self.S), self.local(self.S))
+        self.append(self.local(self.S) / "SKILL.md", "\nproject note\n")
+        seen = self.skill(self.S)["templateHash"]
+        self.append(self.tpl(self.S) / "SKILL.md", "\nnew template step\n")
+        r = self.run_setup("record", str(self.proj), "--skill", self.S, "--expect", seen, check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("changed since", r.stderr)
+        now = self.skill(self.S)["templateHash"]
+        self.assertNotEqual(now, seen)
+        self.run_setup("record", str(self.proj), "--skill", self.S, "--expect", now)
+        self.assertEqual(self.skill(self.S)["state"], "kept")
+
     def test_record_refuses_a_missing_skill(self):
         r = self.run_setup("record", str(self.proj), "--skill", self.S, check=False)
         self.assertEqual(r.returncode, 1)
@@ -242,7 +255,8 @@ class ProjectStateTest(_Setup):
                                           "commentsInBlocks": []})
         self.assertEqual(out["store"], {"path": "docs/backlog/product-backlog.json",
                                         "exists": False, "valid": None, "error": ""})
-        self.assertEqual(out["goals"], {"path": "docs/backlog/outcome-goals.md", "hasText": False})
+        self.assertEqual(out["goals"], {"path": "docs/backlog/outcome-goals.md", "hasText": False,
+                                        "declined": False})
         self.assertFalse(out["folders"]["specs"]["exists"])
         self.assertFalse(out["markdownBacklog"]["exists"])
         self.assertFalse(out["nothingToDo"])
@@ -318,6 +332,16 @@ class ProjectStateTest(_Setup):
         self.run_setup("goals", str(self.proj), "--replace", stdin="New goal.\n")
         self.assertEqual((self.proj / "docs/backlog/outcome-goals.md").read_text(), "New goal.\n")
 
+    def test_declined_goals_settle_until_goals_are_written(self):
+        self.run_setup("goals", str(self.proj), "--decline")
+        g = self.inspect()["goals"]
+        self.assertEqual((g["hasText"], g["declined"]), (False, True))
+        self.assertFalse((self.proj / "docs/backlog/outcome-goals.md").exists())
+        self.run_setup("goals", str(self.proj), stdin="A goal.\n")
+        self.assertEqual(self.inspect()["goals"]["declined"], False)
+        rec = json.loads((self.proj / ".claude/backlog-helpers.lock.json").read_text())
+        self.assertNotIn("goals", rec)
+
     def test_empty_goals_refused(self):
         r = self.run_setup("goals", str(self.proj), stdin="  \n", check=False)
         self.assertEqual(r.returncode, 1)
@@ -339,6 +363,8 @@ class ProjectStateTest(_Setup):
         text = text.replace('description: "TODO"', 'description: "A demo"')
         text = text.replace('cli_path: ""', f'cli_path: "{self.repo / "skills/new-product-backlog/scripts/backlog.py"}"')
         prof.write_text(text)
+        self.run_setup("goals", str(self.proj), "--decline")
+        self.assertTrue(self.inspect()["nothingToDo"], "declined goals are settled")
         self.run_setup("goals", str(self.proj), stdin="Ship the demo.\n")
         self.assertTrue(self.inspect()["nothingToDo"])
         self.assertEqual(self.install(), {"changed": [], "skipped": []})
