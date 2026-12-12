@@ -178,16 +178,179 @@ def _copy_skill(root: Path, name: str) -> None:
         shutil.copymode(src, target)
 
 
+# ---------------------------------------------------------------- profile ----
+# No YAML library in the stdlib: a line reader that knows only what set-up needs.
+
+_TOP = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*):")
+_KEY = re.compile(r"^\s+([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$")
+
+
+def _scalar(raw: str):
+    """A one-line YAML scalar's value; None for anything multi-line or nested."""
+    raw = raw.strip()
+    if raw.startswith('"'):
+        m = re.match(r'"((?:[^"\\]|\\.)*)"', raw)
+        return m.group(1).replace('\\"', '"').replace("\\\\", "\\") if m else None
+    if raw.startswith("'"):
+        m = re.match(r"'((?:[^']|'')*)'", raw)
+        return m.group(1).replace("''", "'") if m else None
+    if raw.startswith("#"):
+        return ""
+    value = re.split(r"\s+#", raw, maxsplit=1)[0].strip()
+    if value in ("|", ">", "|-", ">-", "[]", "{}"):
+        return None
+    return value
+
+
+def _walk(text: str):
+    """Yield (block, key, raw value) for each indented key line, skipping comments."""
+    block = None
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        m = _TOP.match(line)
+        if m:
+            block = m.group(1)
+            continue
+        k = _KEY.match(line)
+        if k and block:
+            yield block, k.group(1), k.group(2)
+
+
+def top_blocks(text: str) -> list:
+    return [m.group(1) for m in map(_TOP.match, text.splitlines()) if m]
+
+
+def profile_scalar(text, block: str, key: str):
+    if not text:
+        return None
+    for b, k, raw in _walk(text):
+        if b == block and k == key:
+            return _scalar(raw)
+    return None
+
+
+def todo_fields(text: str) -> list:
+    return [f"{b}.{k}" for b, k, raw in _walk(text) if _scalar(raw) == "TODO"]
+
+
+def read_profile(root: Path):
+    p = root / PROFILE_REL
+    return p.read_text(encoding="utf-8") if p.is_file() else None
+
+
+# -------------------------------------------------------------- locations ----
+
+def _rel(root: Path, p: Path) -> str:
+    try:
+        return p.relative_to(root).as_posix()
+    except ValueError:
+        return str(p)
+
+
+def store_path(root: Path, profile) -> Path:
+    return root / (profile_scalar(profile, "backlog", "path") or DEFAULT_STORE_REL)
+
+
+def folder_paths(root: Path, profile) -> dict:
+    return {"specs": root / (profile_scalar(profile, "artifacts", "specs_dir") or DEFAULT_SPECS_REL),
+            "plans": root / (profile_scalar(profile, "artifacts", "plans_dir") or DEFAULT_PLANS_REL)}
+
+
+def _home_form(p: Path) -> str:
+    try:
+        return "$HOME/" + p.relative_to(Path.home().resolve()).as_posix()
+    except ValueError:
+        return str(p)
+
+
+def cli_info(profile) -> dict:
+    value = profile_scalar(profile, "backlog", "cli_path") or ""
+    in_cache = source_kind() == "plugin-cache"
+    recommended = "" if in_cache else _home_form(CLI)
+    if value:
+        resolves = Path(os.path.expanduser(os.path.expandvars(value))).is_file()
+        action = "none" if resolves else "fix"
+    elif in_cache or any((Path.home() / CACHE_REL).glob(f"*/{CLI_REL}")):
+        action = "none"
+    else:
+        action = "write"
+    documented = f"$HOME/{CLONE_REL}/{CLI_REL}"
+    return {"path": str(CLI), "profileValue": value, "action": action,
+            "recommended": recommended,
+            "machineSpecific": bool(recommended) and recommended != documented}
+
+
+def prerequisites() -> dict:
+    try:
+        data = json.loads((Path.home() / ".claude/plugins/installed_plugins.json").read_text())
+        keys = list((data.get("plugins") or {}).keys())
+    except (OSError, ValueError, AttributeError):
+        keys = []
+
+    def has(prefix):
+        return any(k.startswith(prefix) for k in keys)
+
+    return {"productBacklogPlugin": has("product-backlog@"), "superpowers": has("superpowers@"),
+            "frontendDesign": has("frontend-design@")}
+
+
+def store_state(root: Path, store: Path) -> dict:
+    out = {"path": _rel(root, store), "exists": store.is_file(), "valid": None, "error": ""}
+    if out["exists"]:
+        r = subprocess.run([sys.executable, str(CLI), "validate", str(store)],
+                           capture_output=True, text=True)
+        out["valid"] = r.returncode == 0
+        if not out["valid"]:
+            lines = (r.stderr or r.stdout).strip().splitlines()
+            out["error"] = lines[-1] if lines else "invalid"
+    return out
+
+
+def goals_state(root: Path, store: Path) -> dict:
+    try:
+        has_text = bool(prioritize.read_goals(store).strip())
+    except core.BacklogError:
+        has_text = False
+    return {"path": _rel(root, prioritize.goals_path(store)), "hasText": has_text}
+
+
 # --------------------------------------------------------------- commands ----
 
 def cmd_inspect(root: Path) -> dict:
     record = read_record(root)
-    return {
+    profile = read_profile(root)
+    store = store_path(root, profile)
+    skills = [skill_state(root, n, record) for n in template_skill_names()]
+    prof = {"path": PROFILE_REL, "exists": profile is not None, "todoFields": [], "missingBlocks": []}
+    if profile is not None:
+        have = top_blocks(profile)
+        prof["todoFields"] = todo_fields(profile)
+        prof["missingBlocks"] = [b for b in top_blocks(TEMPLATE_PROFILE.read_text(encoding="utf-8"))
+                                 if b not in have]
+    folders = {k: {"path": _rel(root, p), "exists": p.is_dir()}
+               for k, p in folder_paths(root, profile).items()}
+    out = {
         "version": plugin_version(),
         "source": {"repo": str(REPO), "kind": source_kind()},
-        "skills": [skill_state(root, n, record) for n in template_skill_names()],
+        "cli": cli_info(profile),
+        "prerequisites": prerequisites(),
+        "skills": skills,
+        "profile": prof,
+        "store": store_state(root, store),
+        "goals": goals_state(root, store),
+        "folders": folders,
+        "markdownBacklog": {"path": MARKDOWN_REL, "exists": (root / MARKDOWN_REL).is_file()},
         "record": {"path": RECORD_REL, "exists": (root / RECORD_REL).exists()},
     }
+    out["nothingToDo"] = (
+        all(s["state"] in ("current", "kept") and s["recorded"] for s in skills)
+        and prof["exists"] and not prof["todoFields"]
+        and out["cli"]["action"] == "none"
+        and out["store"]["valid"] is True
+        and out["goals"]["hasText"]
+        and all(f["exists"] for f in folders.values()))
+    return out
 
 
 def cmd_install(root: Path, only: list) -> dict:
@@ -215,6 +378,23 @@ def cmd_install(root: Path, only: list) -> dict:
         elif not e["recorded"]:
             record["skills"][n] = record_entry(root, n)
             changed.append(f"recorded skill {n}")
+    if not (root / PROFILE_REL).exists():
+        (root / PROFILE_REL).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(TEMPLATE_PROFILE, root / PROFILE_REL)
+        changed.append(f"copied profile {PROFILE_REL}")
+    profile = read_profile(root)
+    store = store_path(root, profile)
+    if not store.exists():
+        r = subprocess.run([sys.executable, str(CLI), "init", str(store)],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            raise SetupError(f"backlog.py init failed: {(r.stderr or r.stdout).strip()}")
+        changed.append(f"created store {_rel(root, store)}")
+    for p in folder_paths(root, profile).values():
+        if not p.is_dir():
+            p.mkdir(parents=True)
+            (p / ".gitkeep").write_text("")
+            changed.append(f"created folder {_rel(root, p)}")
     if write_record(root, record) and not changed:
         changed.append(f"rewrote {RECORD_REL}")
     return {"changed": changed, "skipped": skipped}
@@ -229,6 +409,15 @@ def cmd_record(root: Path, name: str) -> dict:
     record["skills"][name] = record_entry(root, name)
     write_record(root, record)
     return {"recorded": name, "how": record["skills"][name]["how"]}
+
+
+def cmd_goals(root: Path, text: str) -> dict:
+    if not text.strip():
+        raise SetupError("no goals text on stdin; leave the file out instead of writing it empty")
+    store = store_path(root, read_profile(root))
+    store.parent.mkdir(parents=True, exist_ok=True)
+    prioritize.write_goals(store, text)
+    return {"written": _rel(root, prioritize.goals_path(store))}
 
 
 def source_kind() -> str:
@@ -247,6 +436,7 @@ def main(argv=None) -> int:
     sp = sub.add_parser("install"); sp.add_argument("root")
     sp.add_argument("--skill", action="append", default=[])
     sp = sub.add_parser("record"); sp.add_argument("root"); sp.add_argument("--skill", required=True)
+    sp = sub.add_parser("goals"); sp.add_argument("root")
     args = p.parse_args(argv)
     try:
         root = git_root(args.root)
@@ -254,8 +444,10 @@ def main(argv=None) -> int:
             out = cmd_inspect(root)
         elif args.cmd == "install":
             out = cmd_install(root, args.skill)
-        else:
+        elif args.cmd == "record":
             out = cmd_record(root, args.skill)
+        else:
+            out = cmd_goals(root, sys.stdin.read())
     except (SetupError, core.BacklogError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

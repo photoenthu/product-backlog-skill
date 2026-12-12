@@ -212,5 +212,168 @@ class SkillStateTest(_Setup):
         self.assertIn("not a git repository", r.stderr)
 
 
+PROFILE = """\
+# a comment that says TODO
+project:
+  name: "TODO"
+  description: 'A thing'   # trailing comment
+  primary_branch: main
+backlog:
+  cli_path: ""
+  path: "data/bl.json"   # where it lives
+artifacts:
+  specs_dir: "design/specs"
+  plans_dir: ""
+verification:
+  tests: "true"
+"""
+
+
+class ProjectStateTest(_Setup):
+    def write_profile(self, text):
+        p = self.proj / ".claude/backlog-helpers.yml"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+    def test_empty_project(self):
+        out = self.inspect()
+        self.assertEqual(out["profile"], {"path": ".claude/backlog-helpers.yml", "exists": False,
+                                          "todoFields": [], "missingBlocks": []})
+        self.assertEqual(out["store"], {"path": "docs/backlog/product-backlog.json",
+                                        "exists": False, "valid": None, "error": ""})
+        self.assertEqual(out["goals"], {"path": "docs/backlog/outcome-goals.md", "hasText": False})
+        self.assertFalse(out["folders"]["specs"]["exists"])
+        self.assertFalse(out["markdownBacklog"]["exists"])
+        self.assertFalse(out["nothingToDo"])
+
+    def test_fresh_install_creates_profile_store_and_folders(self):
+        out = self.install()
+        self.assertIn("copied profile .claude/backlog-helpers.yml", out["changed"])
+        i = self.inspect()
+        self.assertTrue(i["profile"]["exists"])
+        self.assertEqual(i["profile"]["todoFields"], ["project.name", "project.description"])
+        self.assertEqual(i["profile"]["missingBlocks"], [])
+        self.assertEqual((i["store"]["exists"], i["store"]["valid"]), (True, True))
+        for f in ("specs", "plans"):
+            self.assertTrue(i["folders"][f]["exists"])
+            self.assertTrue((self.proj / i["folders"][f]["path"] / ".gitkeep").is_file())
+
+    def test_install_never_overwrites_a_profile(self):
+        self.write_profile(PROFILE)
+        self.install()
+        self.assertEqual((self.proj / ".claude/backlog-helpers.yml").read_text(), PROFILE)
+
+    def test_profile_reader(self):
+        self.write_profile(PROFILE)
+        i = self.inspect()
+        self.assertEqual(i["profile"]["todoFields"], ["project.name"])
+        self.assertIn("prioritization", i["profile"]["missingBlocks"])
+        self.assertNotIn("project", i["profile"]["missingBlocks"])
+        self.assertEqual(i["store"]["path"], "data/bl.json")
+        self.assertEqual(i["folders"]["specs"]["path"], "design/specs")
+        self.assertEqual(i["folders"]["plans"]["path"], "docs/superpowers/plans")
+
+    def test_invalid_store_reported(self):
+        (self.proj / "docs/backlog").mkdir(parents=True)
+        (self.proj / "docs/backlog/product-backlog.json").write_text("{not json")
+        s = self.inspect()["store"]
+        self.assertEqual((s["exists"], s["valid"]), (True, False))
+        self.assertTrue(s["error"])
+
+    def test_markdown_backlog_detected(self):
+        (self.proj / "docs/backlog").mkdir(parents=True)
+        (self.proj / "docs/backlog/product-backlog.md").write_text("# Product Backlog\n")
+        self.assertTrue(self.inspect()["markdownBacklog"]["exists"])
+
+    def test_goals_written_through_prioritize(self):
+        self.run_setup("goals", str(self.proj), stdin="Grow paying users.\n\n")
+        self.assertEqual((self.proj / "docs/backlog/outcome-goals.md").read_text(),
+                         "Grow paying users.\n")
+        self.assertTrue(self.inspect()["goals"]["hasText"])
+
+    def test_empty_goals_refused(self):
+        r = self.run_setup("goals", str(self.proj), stdin="  \n", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertFalse((self.proj / "docs/backlog/outcome-goals.md").exists())
+
+    def test_prerequisites(self):
+        self.assertEqual(self.inspect()["prerequisites"],
+                         {"productBacklogPlugin": False, "superpowers": False, "frontendDesign": False})
+        p = self.home / ".claude/plugins/installed_plugins.json"
+        p.parent.mkdir(parents=True)
+        p.write_text(json.dumps({"version": 2, "plugins": {"superpowers@superpowers-marketplace": []}}))
+        self.assertEqual(self.inspect()["prerequisites"],
+                         {"productBacklogPlugin": False, "superpowers": True, "frontendDesign": False})
+
+    def test_nothing_to_do_after_complete_setup(self):
+        self.install()
+        prof = self.proj / ".claude/backlog-helpers.yml"
+        text = prof.read_text().replace('name: "TODO"', 'name: "Demo"')
+        text = text.replace('description: "TODO"', 'description: "A demo"')
+        text = text.replace('cli_path: ""', f'cli_path: "{self.repo / "skills/new-product-backlog/scripts/backlog.py"}"')
+        prof.write_text(text)
+        self.run_setup("goals", str(self.proj), stdin="Ship the demo.\n")
+        self.assertTrue(self.inspect()["nothingToDo"])
+        self.assertEqual(self.install(), {"changed": [], "skipped": []})
+
+
+class CliElsewhereTest(_Setup):
+    """The repo is a clone outside HOME: cli_path must be written, as an absolute path."""
+
+    def cli(self):
+        return self.inspect()["cli"]
+
+    def test_write_when_no_profile_value_and_no_cache(self):
+        c = self.cli()
+        self.assertEqual(c["action"], "write")
+        self.assertEqual(c["recommended"], str(self.repo / "skills/new-product-backlog/scripts/backlog.py"))
+        self.assertTrue(c["machineSpecific"])
+        self.assertEqual(self.inspect()["source"]["kind"], "clone")
+
+    def test_none_when_a_plugin_cache_cli_exists(self):
+        cached = self.home / ".claude/plugins/cache/product-backlog-skill/product-backlog/0.12.0/skills/new-product-backlog/scripts/backlog.py"
+        cached.parent.mkdir(parents=True)
+        cached.write_text("")
+        self.assertEqual(self.cli()["action"], "none")
+
+    def test_fix_when_profile_value_does_not_resolve(self):
+        self.install()
+        prof = self.proj / ".claude/backlog-helpers.yml"
+        prof.write_text(prof.read_text().replace('cli_path: ""', 'cli_path: "$HOME/nowhere/backlog.py"'))
+        c = self.cli()
+        self.assertEqual((c["action"], c["profileValue"]), ("fix", "$HOME/nowhere/backlog.py"))
+
+    def test_none_when_profile_value_resolves_with_home(self):
+        self.install()
+        real = self.home / "x/backlog.py"
+        real.parent.mkdir(parents=True)
+        real.write_text("")
+        prof = self.proj / ".claude/backlog-helpers.yml"
+        prof.write_text(prof.read_text().replace('cli_path: ""', 'cli_path: "$HOME/x/backlog.py"'))
+        self.assertEqual(self.cli()["action"], "none")
+
+
+class CliDocumentedCloneTest(_Setup):
+    def repo_location(self):
+        return self.home / ".claude/product-backlog-skill"
+
+    def test_recommended_uses_home_and_is_not_machine_specific(self):
+        c = self.inspect()["cli"]
+        self.assertEqual(c["recommended"],
+                         "$HOME/.claude/product-backlog-skill/skills/new-product-backlog/scripts/backlog.py")
+        self.assertFalse(c["machineSpecific"])
+        self.assertEqual(c["action"], "write")
+
+
+class CliPluginCacheTest(_Setup):
+    def repo_location(self):
+        return self.home / ".claude/plugins/cache/product-backlog-skill/product-backlog/0.12.0"
+
+    def test_plugin_cache_needs_no_cli_path(self):
+        out = self.inspect()
+        self.assertEqual(out["source"]["kind"], "plugin-cache")
+        self.assertEqual((out["cli"]["action"], out["cli"]["recommended"]), ("none", ""))
+
+
 if __name__ == "__main__":
     unittest.main()
