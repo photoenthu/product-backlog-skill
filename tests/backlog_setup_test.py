@@ -364,6 +364,24 @@ class CliDocumentedCloneTest(_Setup):
         self.assertFalse(c["machineSpecific"])
         self.assertEqual(c["action"], "write")
 
+    def test_profile_holding_the_documented_path_is_not_machine_specific(self):
+        self.install()
+        prof = self.proj / ".claude/backlog-helpers.yml"
+        rec = self.inspect()["cli"]["recommended"]
+        prof.write_text(prof.read_text().replace('cli_path: ""', f'cli_path: "{rec}"'))
+        c = self.inspect()["cli"]
+        self.assertEqual((c["action"], c["machineSpecific"]), ("none", False))
+
+    def test_machine_specific_is_judged_on_the_profile_value(self):
+        self.install()
+        real = self.home / "elsewhere/backlog.py"
+        real.parent.mkdir(parents=True)
+        real.write_text("")
+        prof = self.proj / ".claude/backlog-helpers.yml"
+        prof.write_text(prof.read_text().replace('cli_path: ""', 'cli_path: "$HOME/elsewhere/backlog.py"'))
+        c = self.inspect()["cli"]
+        self.assertEqual((c["action"], c["machineSpecific"]), ("none", True))
+
 
 class CliPluginCacheTest(_Setup):
     def repo_location(self):

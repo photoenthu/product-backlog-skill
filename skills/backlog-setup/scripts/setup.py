@@ -275,10 +275,12 @@ def cli_info(profile) -> dict:
         action = "none"
     else:
         action = "write"
-    documented = f"$HOME/{CLONE_REL}/{CLI_REL}"
+    # Judge the path the profile holds; before one is written, the one set-up would write.
+    effective = value or ("" if action == "none" else recommended)
+    documented = {f"{home}/{CLONE_REL}/{CLI_REL}" for home in ("$HOME", "${HOME}", "~")}
     return {"path": str(CLI), "profileValue": value, "action": action,
             "recommended": recommended,
-            "machineSpecific": bool(recommended) and recommended != documented}
+            "machineSpecific": bool(effective) and effective not in documented}
 
 
 def prerequisites() -> dict:
