@@ -185,10 +185,12 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
     def on_start(pid):
         state["run"]["pid"] = pid
         store.save_state(path, state)
+        _end_if_stopped(path, state, clock)
 
     def on_heartbeat():
         state["run"]["heartbeat"] = store.iso(clock())
         store.save_state(path, state)
+        _end_if_stopped(path, state, clock)
 
     try:
         done = runner(spec, on_start=on_start, on_heartbeat=on_heartbeat)
@@ -221,15 +223,26 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
             "item": work["item"], "result": outcome}
 
 
+def _end_if_stopped(path, state, clock) -> None:
+    """If the stop switch is set, end the run now. A `stop` from another
+    process can land before the pid was recorded; the tick knows the pid, so
+    it honours the switch at its next start or heartbeat."""
+    if store.stopped(path) is not None:
+        _kill_run(state["run"], clock())
+
+
 def _judge(path, work, done):
     """(outcome, error, stage_result) for a finished run. The outcome is one
     of ok, failed, timeout, stopped, invalid-result. The model's own claim of
-    success counts for nothing: only what it produced is checked."""
+    success counts for nothing: only what it produced is checked. A run that
+    returns while the stop switch is set is `stopped`, whatever it reported:
+    it must never advance its item."""
+    if store.stopped(path) is not None:
+        return "stopped", done.get("error"), None
     if done.get("timedOut"):
         return "timeout", done.get("error"), None
     if done.get("error"):
-        # A run ended by the stop switch dies with an error; that is not a failure.
-        return ("stopped" if store.stopped(path) else "failed"), done["error"], None
+        return "failed", done["error"], None
     if work["kind"] == "probe":
         answer = str((done.get("result") or {}).get("result") or "").strip()
         if answer != "OK":
@@ -447,7 +460,11 @@ def _trim(log_path: Path) -> None:
 
 def stop(backlog_path, by: str, now: datetime | None = None) -> dict:
     """Set the stop switch and end the current run. Nothing starts again
-    until resume()."""
+    until resume().
+
+    `killed: False` with a run recorded means the run's process was not found
+    yet (its pid is not recorded). The tick ends it at its next start or
+    heartbeat check, and never advances its item."""
     path = Path(backlog_path).resolve()
     now = now or store.now_utc()
     store.set_stop(path, by, now)
@@ -484,6 +501,9 @@ def leave(backlog_path, item_id: str, now: datetime | None = None) -> dict:
     path = Path(backlog_path).resolve()
     with core.write_lock(path):
         data = core.load(path)
+        item = core.get_item(data, item_id)
+        if not item.get("factory"):
+            return item                 # not in the factory: nothing to change
         item = core.set_factory(data, item_id, None)
         core.save(path, data)
     events.append(path, "left", now=now or store.now_utc(), item=item_id)

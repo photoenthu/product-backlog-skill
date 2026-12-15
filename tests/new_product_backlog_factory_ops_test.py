@@ -124,6 +124,18 @@ class StageTest(Project):
         self.assertNotIn("factory", self.item(a))
         self.assertEqual(self.types(), ["stage-set", "left"])
 
+    def test_leave_on_an_item_not_in_the_factory_changes_nothing(self):
+        a = self.add("A")
+        before = self.item(a)
+        self.assertEqual(factory.leave(self.path, a, NOW), before)
+        self.assertEqual(self.item(a), before)
+        self.assertEqual(self.types(), [])
+
+    def test_leave_an_unknown_item_raises(self):
+        with self.assertRaises(core.BacklogError):
+            factory.leave(self.path, "BL-999", NOW)
+        self.assertEqual(self.types(), [])
+
 
 class StatusTest(Project):
     def test_a_fresh_project(self):

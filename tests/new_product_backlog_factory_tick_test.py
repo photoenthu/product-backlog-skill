@@ -861,5 +861,68 @@ class StageRecoverTest(Project):
         self.assertEqual(core.get_item(core.load(self.path), a)["factory"]["attempts"], {})
 
 
+class StopRaceTest(Sleeper):
+    """A stop that lands while a run is starting must still end the run."""
+
+    def setUp(self):
+        super().setUp()
+        self.configure(enabled=True, probe=NO_PROBE)
+        data = core.load(self.path)
+        self.a = core.add_item(data, name="A")["id"]
+        core.set_factory(data, self.a, {"stage": "groom", "stageSince": "2026-12-14T00:00:00Z",
+                                        "attempts": {}})
+        core.save(self.path, data)
+
+    def factory_of(self):
+        return core.get_item(core.load(self.path), self.a)["factory"]
+
+    def writes_result(self, spec):
+        Path(spec["resultPath"]).write_text(json.dumps({"verdict": "stands"}))
+
+    def test_a_stop_before_on_start_ends_the_run_at_once(self):
+        procs = []
+
+        def during(spec, on_start, on_heartbeat):
+            proc = self.sleeper(spec["sessionId"])
+            procs.append(proc)
+            self.writes_result(spec)
+            store.set_stop(self.path, "test", NOW)
+            on_start(proc.pid)
+
+        result = self.tick(self.runner(during=during), stages={"groom": handler()})
+        self.assertEqual(result["result"], "stopped")
+        self.assertIsNotNone(procs[0].wait(timeout=10))
+        self.assertEqual(self.factory_of()["stage"], "groom")
+        self.assertEqual(self.factory_of()["attempts"], {})
+
+    def test_a_stop_before_a_heartbeat_ends_the_run(self):
+        procs = []
+
+        def during(spec, on_start, on_heartbeat):
+            proc = self.sleeper(spec["sessionId"])
+            procs.append(proc)
+            self.writes_result(spec)
+            on_start(proc.pid)
+            self.assertIsNone(proc.poll())          # no stop yet: still running
+            store.set_stop(self.path, "test", NOW)
+            on_heartbeat()
+
+        result = self.tick(self.runner(during=during), stages={"groom": handler()})
+        self.assertEqual(result["result"], "stopped")
+        self.assertIsNotNone(procs[0].wait(timeout=10))
+        self.assertEqual(self.factory_of()["stage"], "groom")
+
+    def test_a_good_result_does_not_advance_a_stopped_item(self):
+        def during(spec, on_start, on_heartbeat):
+            self.writes_result(spec)
+            store.set_stop(self.path, "test", NOW)
+
+        result = self.tick(self.runner(during=during), stages={"groom": handler()})
+        self.assertEqual(result["result"], "stopped")
+        self.assertEqual(self.factory_of(), {
+            "stage": "groom", "stageSince": "2026-12-14T00:00:00Z", "attempts": {}})
+        self.assertNotIn("stage-advanced", self.types())
+
+
 if __name__ == "__main__":
     unittest.main()
