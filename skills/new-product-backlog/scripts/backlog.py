@@ -31,6 +31,8 @@ Subcommands:
   factory enable <path> | factory disable <path>
   factory config <path> [--set FILE]   (print the settings, or replace them)
   factory set-stage <path> <id> <stage> | factory leave <path> <id>
+  factory doctor <path> [--probe]      (is this project ready? --probe starts one real run)
+  factory launchd <path> install|uninstall|print
   --version
 """
 from __future__ import annotations
@@ -217,6 +219,25 @@ def _factory(args, path: Path) -> int:
         print(f"{args.id}: left the factory")
         return 0
 
+    if action == "doctor":
+        import factory_install
+        checks = factory_install.doctor(path, probe=args.probe)
+        for check in checks:
+            print(f"{'ok  ' if check['ok'] else 'FAIL'} {check['name']}: {check['detail']}")
+        return 0 if all(check["ok"] for check in checks) else 1
+
+    if action == "launchd":
+        import plistlib
+        import factory_install
+        if args.op == "print":
+            sys.stdout.write(plistlib.dumps(factory_install.job(path)).decode("utf-8"))
+            return 0
+        if args.op == "install":
+            print(f"installed and loaded: {factory_install.install(path)}")
+            return 0
+        print("removed" if factory_install.uninstall(path) else "no job was installed")
+        return 0
+
     print(f"unknown factory action: {action}", file=sys.stderr)
     return 2
 
@@ -273,6 +294,11 @@ def build_parser() -> argparse.ArgumentParser:
     fp = fsub.add_parser("set-stage"); fp.add_argument("path"); fp.add_argument("id")
     fp.add_argument("stage", choices=core.FACTORY_STAGES)
     fp = fsub.add_parser("leave"); fp.add_argument("path"); fp.add_argument("id")
+    fp = fsub.add_parser("doctor"); fp.add_argument("path")
+    fp.add_argument("--probe", action="store_true",
+                    help="start one real headless run now to check the login")
+    fp = fsub.add_parser("launchd"); fp.add_argument("path")
+    fp.add_argument("op", choices=("install", "uninstall", "print"))
     return p
 
 
