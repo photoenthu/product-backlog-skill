@@ -146,20 +146,26 @@ def _next_work(path, cfg, state, now, stages):
     ready = [item for item in core.load(path)["items"]
              if item.get("factory")
              and item["factory"]["stage"] in stages
-             and item["factory"]["stage"] not in SKIP_STAGES]
-    if not ready:
-        return None
+             and item["factory"]["stage"] not in SKIP_STAGES
+             and item.get("status") not in ("shipped", "discarded")]
     ready.sort(key=lambda item: (core.PRIORITIES.index(item["priority"]),
                                  int(core.ID_RE.match(item["id"]).group(1))))
-    item = ready[0]
-    stage = item["factory"]["stage"]
-    run_id = _run_id(now, stage, item["id"])
-    result_path = store.runs_dir(path) / run_id / "result.json"
-    spec = dict(stages[stage]["spec"](item, cfg, result_path))
-    spec.setdefault("cwd", str(_project_root(path)))
-    spec["resultPath"] = str(result_path)
-    return {"kind": "item", "stage": stage, "item": item["id"], "runId": run_id,
-            "handler": stages[stage], "resultPath": str(result_path), "spec": spec}
+    for item in ready:
+        stage = item["factory"]["stage"]
+        run_id = _run_id(now, stage, item["id"])
+        result_path = store.runs_dir(path) / run_id / "result.json"
+        try:
+            spec = dict(stages[stage]["spec"](item, cfg, result_path))
+        except Exception as e:      # a handler is foreign code: its failure is the item's
+            note = _settle(path, cfg, {"stage": stage, "item": item["id"]}, "invalid-result",
+                           f"spec raised: {type(e).__name__}: {e}", None, now)[2]
+            _announce(path, note, item["id"], stage, now)
+            continue
+        spec.setdefault("cwd", str(_project_root(path)))
+        spec["resultPath"] = str(result_path)
+        return {"kind": "item", "stage": stage, "item": item["id"], "runId": run_id,
+                "handler": stages[stage], "resultPath": str(result_path), "spec": spec}
+    return None
 
 
 def _run(path, cfg, state, runner, clock, work, now) -> dict:
@@ -191,19 +197,26 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
     finished = clock()
     outcome, error, stage_result = _judge(path, work, done)
     result = done.get("result") or {}
+    note = None
+    if work["kind"] == "item":
+        # The run record stays in state until the row is written, so anything
+        # that raises in here leaves it for the next tick's recovery to count.
+        outcome, error, note = _settle(path, cfg, work, outcome, error, stage_result, finished)
+    state["run"] = None
+    if work["kind"] == "probe" and outcome != "stopped":
+        state["lastProbeDay"] = store.iso(now)[:10]
+        state["probe"] = {"at": store.iso(finished), "ok": outcome == "ok", "error": error,
+                          "credentialExpiresAt": result.get("credential_expires_at")}
+    # What remains: a tick that dies between the row write above and this
+    # state write counts that failure twice on recovery. That errs toward
+    # parking, never toward running the item for ever.
+    store.save_state(path, state)
     events.append(path, "run-finished", now=finished, run=work["runId"], stage=work["stage"],
                   item=work["item"], model=spec["model"], outcome=outcome, error=error,
                   durationMs=done.get("durationMs"),
                   usage=factory_runner.usage(result) or None,
                   costUsd=result.get("total_cost_usd"))
-    state["run"] = None
-    if work["kind"] == "probe":
-        if outcome != "stopped":
-            state["lastProbeDay"] = store.iso(now)[:10]
-            state["probe"] = {"at": store.iso(finished), "ok": outcome == "ok", "error": error,
-                              "credentialExpiresAt": result.get("credential_expires_at")}
-    else:
-        _settle(path, cfg, work, outcome, error, stage_result, finished)
+    _announce(path, note, work["item"], work["stage"], finished)    # commit last: git is slow
     return {"outcome": "ran", "run": work["runId"], "stage": work["stage"],
             "item": work["item"], "result": outcome}
 
@@ -230,34 +243,49 @@ def _judge(path, work, done):
         return "invalid-result", f"the result file could not be read as JSON: {e}", None
     if not isinstance(stage_result, dict):
         return "invalid-result", "the result file must hold a JSON object", None
-    problems = work["handler"]["validate"](stage_result)
+    try:
+        problems = work["handler"]["validate"](stage_result)
+    except Exception as e:
+        return "invalid-result", f"validate raised: {type(e).__name__}: {e}", None
     if problems:
         return "invalid-result", "; ".join(problems), None
     return "ok", None, stage_result
 
 
-def _settle(path, cfg, work, outcome, error, stage_result, now) -> None:
+def _settle(path, cfg, work, outcome, error, stage_result, now):
     """Write what a finished run means for its item: the next stage, one more
     failed attempt, or parked. A run ended by the stop switch changes nothing.
-    `work` needs only "stage" and "item" unless the outcome is ok."""
+    `work` needs only "stage" and "item" unless the outcome is ok.
+
+    Returns (outcome, error, note): the outcome that was applied (an ok run
+    can turn into a failure here) and, when a row was written, the (event
+    type, event fields, commit line) for `_announce`, else None. Writes the
+    row only; the caller clears the run record, then announces."""
     if outcome == "stopped":
-        return
+        return outcome, error, None
     stage, item_id = work["stage"], work["item"]
     with core.write_lock(path):
         data = core.load(path)
         try:
             item = core.get_item(data, item_id)
         except core.BacklogError:
-            return                                # removed while the run was going
+            return outcome, error, None           # removed while the run was going
         state = dict(item.get("factory") or {})
         if state.get("stage") != stage:
-            return                                # the operator moved it meanwhile
+            return outcome, error, None           # the operator moved it meanwhile
         target = None
         if outcome == "ok":
-            target = work["handler"]["next"](item, stage_result)
-            if target not in core.FACTORY_STAGES:
-                outcome = "invalid-result"
-                error = f"the handler named an unknown stage: {target!r}"
+            try:
+                target = work["handler"]["next"](item, stage_result)
+            except Exception as e:
+                outcome, error = "invalid-result", f"next raised: {type(e).__name__}: {e}"
+            else:
+                if target not in core.FACTORY_STAGES:
+                    outcome = "invalid-result"
+                    error = f"the handler named an unknown stage: {target!r}"
+                elif target == stage:
+                    outcome = "invalid-result"
+                    error = "next returned the item's own stage"
         attempts = dict(state.get("attempts") or {})
         if outcome == "ok":
             state = {"stage": target, "stageSince": store.iso(now), "attempts": attempts}
@@ -279,6 +307,14 @@ def _settle(path, cfg, work, outcome, error, stage_result, now) -> None:
                 line = f"factory: {item_id} {stage} failed, will retry"
         core.set_factory(data, item_id, state)
         core.save(path, data)
+    return outcome, error, (kind, extra, line)
+
+
+def _announce(path, note, item_id, stage, now) -> None:
+    """The event and the commit for a row `_settle` has written."""
+    if note is None:
+        return
+    kind, extra, line = note
     events.append(path, kind, now=now, item=item_id, stage=stage, **extra)
     _commit(path, [line])
 
@@ -350,11 +386,16 @@ def _recover(path, cfg, state, now) -> None:
     info = run if isinstance(run, dict) else {}
     events.append(path, "run-abandoned", now=now, run=info.get("id"),
                   stage=info.get("stage"), item=info.get("item"), killed=killed)
-    state["run"] = None
     item, stage = info.get("item"), info.get("stage")
+    note = None
     if isinstance(item, str) and item and isinstance(stage, str) and stage:
-        _settle(path, cfg, {"stage": stage, "item": item},
-                "failed", "the launcher died during the run", None, now)
+        # Not wrapped, by design: if settling raises, the run record stays and
+        # the next tick tries again, so the attempt is never lost.
+        note = _settle(path, cfg, {"stage": stage, "item": item},
+                       "failed", "the launcher died during the run", None, now)[2]
+    state["run"] = None
+    store.save_state(path, state)
+    _announce(path, note, item, stage, now)
 
 
 def _upkeep(path, cfg, state, now) -> None:

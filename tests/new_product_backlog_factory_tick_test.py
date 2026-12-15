@@ -731,6 +731,120 @@ class CommitTest(Project):
         self.assertEqual(sorted(git(self.root, "status", "--porcelain").splitlines()),
                          sorted([" M src/a.py", "M  src/b.py", "?? notes.txt"]))
 
+
+def raising(**fns):
+    """A handler whose named parts raise."""
+    h = handler()
+    for name, message in fns.items():
+        def boom(*args, _m=message):
+            raise ValueError(_m)
+        h[name] = boom
+    return h
+
+
+class HandlerFailureTest(Project):
+    # StageTest's fixtures, without re-running its tests.
+    def setUp(self):
+        Project.setUp(self)
+        self.configure(enabled=True, probe=NO_PROBE)
+        self.a = self.add("A")
+
+    add = StageTest.add
+    writes = StageTest.writes
+    factory_of = StageTest.factory_of
+
+    def test_next_raising_parks_the_item_and_stops_running_it(self):
+        stages = {"groom": raising(next="bad field")}
+        first = self.tick(self.writes(), stages=stages)
+        self.assertEqual(first["result"], "invalid-result")
+        self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
+        self.tick(self.writes(), stages=stages, now=NOW + timedelta(minutes=10))
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["attempts"]), ("parked", {"groom": 2}))
+        self.assertIn("next raised: ValueError: bad field", state["lastError"])
+        self.assertEqual(self.tick(self.writes(), stages=stages,
+                                   now=NOW + timedelta(minutes=20))["outcome"], "idle")
+        self.assertEqual(len(self.specs), 2)
+
+    def test_validate_raising_is_an_invalid_result(self):
+        result = self.tick(self.writes(), stages={"groom": raising(validate="oops")})
+        self.assertEqual(result["result"], "invalid-result")
+        state = self.factory_of(self.a)
+        self.assertEqual(state["attempts"], {"groom": 1})
+        self.assertEqual(state["lastError"], "validate raised: ValueError: oops")
+
+    def test_spec_raising_fails_that_item_and_the_next_one_runs(self):
+        b = self.add("B")
+        good_handler = handler()
+        calls = []
+
+        def spec(item, cfg, result_path):
+            calls.append(item["id"])
+            if item["id"] == self.a:
+                raise ValueError("no spec")
+            return good_handler["spec"](item, cfg, result_path)
+
+        stages = {"groom": dict(good_handler, spec=spec)}
+        result = self.tick(self.writes(), stages=stages)
+        self.assertEqual((result["outcome"], result["item"]), ("ran", b))
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["attempts"], state["lastError"]),
+                         ("groom", {"groom": 1}, "spec raised: ValueError: no spec"))
+        self.assertEqual(len(self.specs), 1)
+        self.assertEqual(calls, [self.a, b])
+
+    def test_spec_always_raising_parks_the_item_after_max_attempts(self):
+        stages = {"groom": raising(spec="no spec")}
+        self.assertEqual(self.tick(self.writes(), stages=stages)["outcome"], "idle")
+        self.tick(self.writes(), stages=stages, now=NOW + timedelta(minutes=10))
+        self.assertEqual(self.factory_of(self.a)["stage"], "parked")
+        self.assertEqual(self.specs, [])
+
+    def test_an_unknown_stage_is_reported_as_the_outcome(self):
+        result = self.tick(self.writes(), stages={"groom": handler("nowhere")})
+        self.assertEqual(result["result"], "invalid-result")
+        finished = [e for e in events.recent(self.path, 200) if e["type"] == "run-finished"]
+        self.assertEqual(finished[0]["outcome"], "invalid-result")
+
+    def test_next_returning_the_items_own_stage_is_a_failure(self):
+        result = self.tick(self.writes(), stages={"groom": handler("groom")})
+        self.assertEqual(result["result"], "invalid-result")
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["attempts"], state["lastError"]),
+                         ("groom", {"groom": 1}, "next returned the item's own stage"))
+
+    def test_shipped_and_discarded_items_are_never_worked(self):
+        b = self.add("B")
+        c = self.add("C")
+        data = core.load(self.path)
+        core.edit_item(data, self.a, status="shipped")
+        core.edit_item(data, b, status="discarded")
+        core.save(self.path, data)
+        result = self.tick(self.writes(), stages={"groom": handler()})
+        self.assertEqual(result["item"], c)
+        self.assertEqual(self.tick(self.writes(), stages={"groom": handler()})["outcome"], "idle")
+
+    def test_a_settle_that_raises_still_counts_the_attempt_next_tick(self):
+        stages = {"groom": handler()}
+        real_save = core.save
+        fail = {"once": True}
+
+        def save(path, data):
+            if fail["once"]:
+                fail["once"] = False
+                raise core.BacklogError("disk full")
+            return real_save(path, data)
+
+        with mock.patch.object(factory.core, "save", save):
+            with self.assertRaises(core.BacklogError):
+                self.tick(self.writes(), stages=stages)
+        self.assertEqual(self.state()["run"]["item"], self.a)
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        self.tick(stages={}, now=NOW + timedelta(minutes=10))
+        self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
+        self.assertIsNone(self.state()["run"])
+
+
 class StageRecoverTest(Project):
     def test_a_malformed_run_record_is_cleared_without_settling(self):
         self.configure(enabled=True, probe=NO_PROBE)
