@@ -66,9 +66,12 @@ def gitignore_path(backlog_path) -> Path:
 
 
 def owned_paths(backlog_path) -> list:
-    """The files the editor is allowed to commit. Never the proposal."""
+    """The files the editor and the factory launcher are allowed to commit.
+    Never the proposal, and never the factory's state or event log."""
+    import factory_store
     return [Path(backlog_path), goals_path(backlog_path),
-            learnings_path(backlog_path), gitignore_path(backlog_path)]
+            learnings_path(backlog_path), gitignore_path(backlog_path)
+            ] + factory_store.owned_paths(backlog_path)
 
 
 # ------------------------------------------------------------------- io ----

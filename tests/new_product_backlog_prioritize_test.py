@@ -337,7 +337,9 @@ class ProposalTest(_Tmp):
         self.assertEqual(prioritize.owned_paths(self.path), [
             self.path, self.dir / "outcome-goals.md",
             self.dir / "auto-prioritize" / "learnings.json",
-            self.dir / "auto-prioritize" / ".gitignore"])
+            self.dir / "auto-prioritize" / ".gitignore",
+            self.dir / "factory" / "config.json",
+            self.dir / "factory" / ".gitignore"])
 
 
 class StaleTest(unittest.TestCase):

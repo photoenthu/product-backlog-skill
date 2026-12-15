@@ -1,0 +1,300 @@
+# skills/new-product-backlog/scripts/factory_store.py
+"""The files the backlog factory keeps, and nothing else. Pure stdlib.
+
+With D = the directory holding the backlog JSON:
+  D/factory/config.json            the project's factory settings (committed)
+  D/factory/.gitignore             ignores everything below (committed)
+  D/factory/state.json             last tick, current run, last refusal, probe
+  D/factory/events-YYYY-MM.jsonl   the event log (factory_events.py)
+  D/factory/summary.json           per-day totals of compressed months
+  D/factory/tick.lock              the project's tick lock
+  D/factory/stop                   the stop switch: exists means stopped
+  D/factory/runs/<run-id>/         a stage run's result file
+  D/factory/launchd.log            launchd's output for the job
+
+All times are UTC, written YYYY-MM-DDTHH:MM:SSZ.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+import core
+import factory_windows
+
+try:
+    import fcntl
+except ImportError:           # not POSIX: the tick lock is not enforced
+    fcntl = None
+
+VERSION = 1
+USAGE_KEYS = ("inputTokens", "outputTokens", "cacheReadInputTokens",
+              "cacheCreationInputTokens", "costUSD")
+GITIGNORE = ("state.json\nsummary.json\nlocal.json\nevents-*.jsonl\nevents-*.jsonl.gz\n"
+             "tick.lock\nstop\nlaunchd.log\nruns/\n*.tmp\n")
+_ISO = "%Y-%m-%dT%H:%M:%SZ"
+
+DEFAULT_CONFIG = {
+    "version": VERSION,
+    "enabled": False,          # the operator switches the factory on
+    "tickMinutes": 10,         # how often launchd runs a tick
+    "maxAttempts": 2,          # failures of one stage before an item is parked
+    "blackout": [],            # factory_windows.py
+    "log": {"compressAfterMonths": 3, "deleteAfterMonths": 12},
+    "probe": {"enabled": True, "model": "haiku", "timeoutSeconds": 120,
+              "maxBudgetUsd": 0.25},
+}
+EMPTY_STATE = {
+    "version": VERSION,
+    "lastTick": None,          # when a tick last held the lock
+    "lastOutcome": None,       # that tick's outcome
+    "run": None,               # the run in progress, if any
+    "refused": None,           # {"check", "at", "detail"} while ticks are refused
+    "probe": None,             # {"at", "ok", "error", "credentialExpiresAt"}
+    "lastProbeDay": None,      # UTC date of the last probe
+    "lastUpkeepDay": None,     # UTC date of the last log upkeep
+}
+
+
+# ---------------------------------------------------------------- paths ----
+
+def factory_dir(backlog_path) -> Path:
+    return Path(backlog_path).parent / "factory"
+
+
+def config_path(backlog_path) -> Path:
+    return factory_dir(backlog_path) / "config.json"
+
+
+def gitignore_path(backlog_path) -> Path:
+    return factory_dir(backlog_path) / ".gitignore"
+
+
+def state_path(backlog_path) -> Path:
+    return factory_dir(backlog_path) / "state.json"
+
+
+def stop_path(backlog_path) -> Path:
+    return factory_dir(backlog_path) / "stop"
+
+
+def lock_path(backlog_path) -> Path:
+    return factory_dir(backlog_path) / "tick.lock"
+
+
+def runs_dir(backlog_path) -> Path:
+    return factory_dir(backlog_path) / "runs"
+
+
+def launchd_log_path(backlog_path) -> Path:
+    return factory_dir(backlog_path) / "launchd.log"
+
+
+def owned_paths(backlog_path) -> list:
+    """The factory files that belong in git. prioritize.owned_paths() adds
+    these to the set the editor and the launcher may commit."""
+    return [config_path(backlog_path), gitignore_path(backlog_path)]
+
+
+# ----------------------------------------------------------------- time ----
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso(when: datetime) -> str:
+    return when.astimezone(timezone.utc).strftime(_ISO)
+
+
+def parse_iso(text: str) -> datetime:
+    return datetime.strptime(text, _ISO).replace(tzinfo=timezone.utc)
+
+
+# ------------------------------------------------------------------- io ----
+
+def write_json(path: Path, obj) -> None:
+    """Atomic write: temp file in the same directory, then os.replace."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def ensure_dir(backlog_path) -> Path:
+    """Create D/factory and its .gitignore. Returns the directory."""
+    directory = factory_dir(backlog_path)
+    directory.mkdir(parents=True, exist_ok=True)
+    ignore = gitignore_path(backlog_path)
+    try:
+        current = ignore.read_text(encoding="utf-8")
+    except OSError:
+        current = None
+    if current != GITIGNORE:
+        ignore.write_text(GITIGNORE, encoding="utf-8")
+    return directory
+
+
+# --------------------------------------------------------------- config ----
+
+def _whole(value, low: int, high: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+
+
+def validate_config(cfg: object) -> list[str]:
+    """Problems with a factory config. Empty list == valid."""
+    if not isinstance(cfg, dict):
+        return ["config: must be an object"]
+    problems: list[str] = []
+    extra = [k for k in cfg if k not in DEFAULT_CONFIG]
+    if extra:
+        problems.append(f"config: unknown field(s): {', '.join(extra)}")
+    missing = [k for k in DEFAULT_CONFIG if k not in cfg]
+    if missing:
+        return problems + [f"config: missing field(s): {', '.join(missing)}"]
+
+    if cfg["version"] != VERSION:
+        problems.append(f"config.version: must equal {VERSION}")
+    if not isinstance(cfg["enabled"], bool):
+        problems.append("config.enabled: must be true or false")
+    if not _whole(cfg["tickMinutes"], 1, 1440):
+        problems.append("config.tickMinutes: must be a whole number from 1 to 1440")
+    if not _whole(cfg["maxAttempts"], 1, 10):
+        problems.append("config.maxAttempts: must be a whole number from 1 to 10")
+    problems.extend("config." + p for p in factory_windows.validate(cfg["blackout"]))
+
+    log = cfg["log"]
+    if not isinstance(log, dict) or set(log) != set(DEFAULT_CONFIG["log"]):
+        problems.append("config.log: must have exactly compressAfterMonths and deleteAfterMonths")
+    elif not (_whole(log["compressAfterMonths"], 1, 120)
+              and _whole(log["deleteAfterMonths"], 2, 240)
+              and log["deleteAfterMonths"] > log["compressAfterMonths"]):
+        problems.append("config.log: compressAfterMonths must be at least 1 and "
+                        "deleteAfterMonths must be larger")
+
+    probe = cfg["probe"]
+    if not isinstance(probe, dict) or set(probe) != set(DEFAULT_CONFIG["probe"]):
+        problems.append("config.probe: must have exactly enabled, model, timeoutSeconds "
+                        "and maxBudgetUsd")
+    else:
+        if not isinstance(probe["enabled"], bool):
+            problems.append("config.probe.enabled: must be true or false")
+        if not (isinstance(probe["model"], str) and probe["model"].strip()):
+            problems.append("config.probe.model: must be a model name")
+        if not _whole(probe["timeoutSeconds"], 10, 3600):
+            problems.append("config.probe.timeoutSeconds: must be a whole number from 10 to 3600")
+        budget = probe["maxBudgetUsd"]
+        if (isinstance(budget, bool) or not isinstance(budget, (int, float)) or budget <= 0):
+            problems.append("config.probe.maxBudgetUsd: must be a number above 0")
+    return problems
+
+
+def load_config(backlog_path) -> dict:
+    """The project's config. Defaults when there is no file; a key the file
+    lacks is filled from the defaults, so a later release can add settings."""
+    try:
+        text = config_path(backlog_path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return copy.deepcopy(DEFAULT_CONFIG)
+    except OSError as e:
+        raise core.BacklogError(f"could not read the factory config: {e}")
+    try:
+        cfg = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise core.BacklogError(f"the factory config is not valid JSON: {e}")
+    if isinstance(cfg, dict):
+        for key, value in DEFAULT_CONFIG.items():
+            cfg.setdefault(key, copy.deepcopy(value))
+    problems = validate_config(cfg)
+    if problems:
+        raise core.BacklogError("the factory config is invalid:\n  - " + "\n  - ".join(problems))
+    return cfg
+
+
+def save_config(backlog_path, cfg: dict) -> dict:
+    problems = validate_config(cfg)
+    if problems:
+        raise core.BacklogError("cannot save the factory config:\n  - " + "\n  - ".join(problems))
+    ensure_dir(backlog_path)
+    write_json(config_path(backlog_path), cfg)
+    return cfg
+
+
+# ---------------------------------------------------------------- state ----
+
+def load_state(backlog_path) -> dict:
+    """The volatile state. Missing or unreadable means a fresh one: nothing
+    in it is worth stopping the factory for."""
+    state = copy.deepcopy(EMPTY_STATE)
+    try:
+        stored = json.loads(state_path(backlog_path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return state
+    if isinstance(stored, dict):
+        state.update({k: v for k, v in stored.items() if k in EMPTY_STATE})
+    return state
+
+
+def save_state(backlog_path, state: dict) -> None:
+    ensure_dir(backlog_path)
+    write_json(state_path(backlog_path), state)
+
+
+# ---------------------------------------------------------- stop switch ----
+
+def stopped(backlog_path):
+    """{"at", "by"} while the stop switch is set, else None. A stop file made
+    by hand (`touch stop`) counts."""
+    try:
+        text = stop_path(backlog_path).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    try:
+        info = json.loads(text)
+    except json.JSONDecodeError:
+        info = None
+    if not isinstance(info, dict):
+        return {"at": None, "by": "file"}
+    return {"at": info.get("at"), "by": info.get("by") or "file"}
+
+
+def set_stop(backlog_path, by: str, now: datetime | None = None) -> dict:
+    ensure_dir(backlog_path)
+    info = {"at": iso(now or now_utc()), "by": by}
+    write_json(stop_path(backlog_path), info)
+    return info
+
+
+def clear_stop(backlog_path) -> bool:
+    """Clear the stop switch. True if it was set."""
+    try:
+        stop_path(backlog_path).unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+# ------------------------------------------------------------ tick lock ----
+
+@contextmanager
+def tick_lock(backlog_path):
+    """Yield True when this process holds the project's tick lock, False when
+    another tick does. Never waits. The descriptor is not inherited by a child
+    process, so a run that outlives its tick does not keep the lock."""
+    ensure_dir(backlog_path)
+    fd = os.open(lock_path(backlog_path), os.O_RDWR | os.O_CREAT, 0o644)
+    held = True
+    try:
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                held = False
+        yield held
+    finally:
+        if held and fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
