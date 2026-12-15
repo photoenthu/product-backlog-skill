@@ -17,6 +17,7 @@ Most ticks find nothing to do and use no tokens.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -188,7 +189,7 @@ def _judge(path, work, done):
 def _is_the_run(pid, session_id) -> bool:
     """True only when `pid` leads its own process group and its command line
     carries this run's `--session-id`. Any doubt means no."""
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+    if not isinstance(pid, int) or isinstance(pid, bool) or not 0 < pid <= 2**31 - 1:
         return False
     if not isinstance(session_id, str) or not session_id:
         return False
@@ -197,9 +198,9 @@ def _is_the_run(pid, session_id) -> bool:
             return False
         out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True,
                              text=True, timeout=10, check=True).stdout
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, OverflowError, ValueError, subprocess.SubprocessError):
         return False
-    return ("--session-id " + session_id) in out
+    return re.search(r"--session-id " + re.escape(session_id) + r"(\s|$)", out) is not None
 
 
 def _kill_run(run, now: datetime) -> bool:
@@ -218,11 +219,13 @@ def _kill_run(run, now: datetime) -> bool:
     deadline = time.monotonic() + KILL_GRACE_SECONDS
     while time.monotonic() < deadline:
         if not _is_the_run(pid, session_id):
-            return True
+            break
         time.sleep(0.1)
+    # The group id cannot be reused while the group exists, so a final SIGKILL
+    # reaches any member that ignored SIGTERM, and nothing else.
     try:
         os.killpg(pid, signal.SIGKILL)
-    except OSError:
+    except (ProcessLookupError, PermissionError):
         pass
     return True
 
@@ -232,6 +235,7 @@ def _recover(path, cfg, state, now) -> None:
     that died. End it and say so."""
     run = state.get("run")
     if not run:
+        state["run"] = None
         return
     killed = _kill_run(run, now)
     info = run if isinstance(run, dict) else {}
@@ -261,8 +265,11 @@ def _upkeep(path, cfg, state, now) -> None:
         runs = store.runs_dir(path)
         if runs.is_dir():
             for entry in runs.iterdir():
-                if entry.is_dir() and entry.stat().st_mtime < cutoff:
-                    shutil.rmtree(entry, ignore_errors=True)
+                try:
+                    if entry.is_dir() and entry.stat().st_mtime < cutoff:
+                        shutil.rmtree(entry)
+                except OSError as e:
+                    events.append(path, "upkeep-failed", now=now, error=str(e))
     except OSError as e:
         events.append(path, "upkeep-failed", now=now, error=str(e))
     try:
@@ -272,9 +279,11 @@ def _upkeep(path, cfg, state, now) -> None:
 
 
 def _trim(log_path: Path) -> None:
+    """Keep the tail of launchd's log. A missing log is fine; any other
+    failure raises, for the caller to report."""
     try:
         if log_path.stat().st_size <= LAUNCHD_LOG_MAX:
             return
-        log_path.write_bytes(log_path.read_bytes()[-LAUNCHD_LOG_KEEP:])
-    except OSError:
-        pass
+    except FileNotFoundError:
+        return
+    log_path.write_bytes(log_path.read_bytes()[-LAUNCHD_LOG_KEEP:])

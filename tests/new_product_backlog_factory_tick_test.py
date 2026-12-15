@@ -263,6 +263,49 @@ class UpkeepTest(Project):
         self.assertEqual(self.state()["lastUpkeepDay"], "2026-12-14")
 
 
+class UpkeepFailureTest(Project):
+    def failures(self):
+        return [e for e in events.recent(self.path, 50) if e["type"] == "upkeep-failed"]
+
+    def test_a_failed_log_trim_is_reported(self):
+        log = store.launchd_log_path(self.path)
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_bytes(b"x" * (factory.LAUNCHD_LOG_MAX + 1))
+        real = Path.write_bytes
+
+        def broken(self_, data):
+            if self_ == log:
+                raise OSError("disk full")
+            return real(self_, data)
+
+        with mock.patch.object(Path, "write_bytes", broken):
+            self.tick()
+        self.assertEqual(len(self.failures()), 1)
+        self.assertIn("disk full", self.failures()[0]["error"])
+        self.assertEqual(self.state()["lastUpkeepDay"], "2026-12-14")
+
+    def test_one_bad_run_folder_does_not_stop_the_purge(self):
+        runs = store.runs_dir(self.path)
+        first, second = runs / "a-old", runs / "b-old"
+        for folder in (first, second):
+            folder.mkdir(parents=True)
+            os.utime(folder, (NOW.timestamp() - 8 * 86400,) * 2)
+        real = Path.stat
+
+        def stat(self_, *a, **k):
+            if self_.name == "a-old":
+                raise OSError("denied")
+            return real(self_, *a, **k)
+
+        real_iter = Path.iterdir
+        order = lambda self_: iter(sorted(real_iter(self_)))   # a-old first, deterministically
+        with mock.patch.object(Path, "stat", stat), mock.patch.object(Path, "iterdir", order):
+            self.tick()
+        self.assertTrue(first.exists())
+        self.assertFalse(second.exists())
+        self.assertEqual(len(self.failures()), 1)
+
+
 class Sleeper(Project):
     """Recovery against real processes. Each is a harmless sleeper that is
     always killed and reaped; none is ever the real claude binary."""
@@ -342,13 +385,30 @@ class RecoverProcessTest(Sleeper):
         gone = subprocess.Popen([sys.executable, "-c", "pass"])
         gone.wait()
         self.assertFalse(factory._is_the_run(gone.pid, "aaaa-1111"))
+        for huge in (2**31, 2**40, 2**63):
+            self.assertFalse(factory._is_the_run(huge, "aaaa-1111"))
+
+    def test_the_session_id_is_matched_as_a_whole_token(self):
+        longer = self.sleeper("abcd")
+        self.assertFalse(factory._is_the_run(longer.pid, "abc"))
+        self.assertTrue(factory._is_the_run(longer.pid, "abcd"))
+        shorter = self.sleeper("abc")
+        self.assertFalse(factory._is_the_run(shorter.pid, "abcd"))
+        self.assertTrue(factory._is_the_run(shorter.pid, "abc"))
 
     def test_the_process_must_lead_its_own_group(self):
         proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)",
                                  "--session-id", "cccc-3333"])      # same group as the test
         self.addCleanup(lambda: (proc.kill(), proc.wait()))
-        time.sleep(0.3)
-        self.assertFalse(factory._is_the_run(proc.pid, "cccc-3333"))
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            shown = subprocess.run(["ps", "-o", "command=", "-p", str(proc.pid)],
+                                   capture_output=True, text=True).stdout
+            if "--session-id cccc-3333" in shown:
+                break
+            time.sleep(0.05)
+        self.assertIn("--session-id cccc-3333", shown)      # the command line matches...
+        self.assertFalse(factory._is_the_run(proc.pid, "cccc-3333"))   # ...only the group fails
 
     def test_a_process_that_ignores_sigterm_is_still_ended(self):
         proc = self.sleeper("dddd-4444", ignore_term=True)
@@ -358,6 +418,50 @@ class RecoverProcessTest(Sleeper):
         self.assertTrue(self.abandoned()[0]["killed"])
         proc.wait(timeout=10)
 
+    def test_a_group_member_that_ignores_sigterm_does_not_outlive_recovery(self):
+        code = ("import subprocess, sys, time\n"
+                "c = subprocess.Popen([sys.executable, '-c', 'import signal, time; "
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True); "
+                "time.sleep(60)'], stdout=subprocess.PIPE, text=True)\n"
+                "c.stdout.readline()\n"
+                "print(c.pid, flush=True)\n"
+                "time.sleep(60)\n")
+        proc = subprocess.Popen([sys.executable, "-c", "import time\n" + code,
+                                 "--session-id", "eeee-5555"],
+                                start_new_session=True, stdout=subprocess.PIPE, text=True)
+
+        def cleanup():
+            try:
+                os.killpg(proc.pid, 9)
+            except OSError:
+                pass
+            proc.wait()
+            proc.stdout.close()
+
+        self.addCleanup(cleanup)
+        child = int(proc.stdout.readline())          # printed once the child ignores SIGTERM
+        self.leave_run(pid=proc.pid, sessionId="eeee-5555")
+        with mock.patch.object(factory, "KILL_GRACE_SECONDS", 0.5):
+            self.tick()
+        deadline = time.time() + 5
+        gone = False
+        while time.time() < deadline and not gone:
+            try:
+                os.kill(child, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                gone = True
+        self.assertTrue(gone, "the SIGTERM-ignoring group member survived recovery")
+
+    def test_a_falsy_run_record_is_cleared(self):
+        for falsy in ({}, "", 0, []):
+            state = self.state()
+            state["run"] = falsy
+            store.save_state(self.path, state)
+            self.tick(now=NOW + timedelta(minutes=1 + len(self.abandoned())))
+            self.assertIsNone(self.state()["run"])
+        self.assertEqual(self.abandoned(), [])
+
     def test_badly_typed_run_records_are_cleared(self):
         for bad_run in ("garbage", 7, ["x"]):
             state = self.state()
@@ -365,11 +469,12 @@ class RecoverProcessTest(Sleeper):
             store.save_state(self.path, state)
             self.tick(now=NOW + timedelta(minutes=len(self.abandoned()) + 1))
             self.assertIsNone(self.state()["run"])
-        for changes in ({"pid": "123"}, {"timeoutSeconds": "120"}, {"startedAt": 5}):
+        for changes in ({"pid": "123"}, {"pid": 2**40}, {"timeoutSeconds": "120"},
+                        {"startedAt": 5}):
             self.leave_run(**changes)
             self.tick(now=NOW + timedelta(minutes=len(self.abandoned()) + 10))
             self.assertIsNone(self.state()["run"])
-        self.assertEqual(len(self.abandoned()), 6)
+        self.assertEqual(len(self.abandoned()), 7)
         self.assertFalse(any(e["killed"] for e in self.abandoned()))
 
 
