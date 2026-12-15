@@ -17,6 +17,7 @@ sys.path.insert(0, str(SCRIPTS))
 import core  # noqa: E402
 import factory  # noqa: E402
 import factory_events as events  # noqa: E402
+import factory_machine as machine  # noqa: E402
 import factory_store as store  # noqa: E402
 
 NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)   # a Monday; 10:00 in New York
@@ -47,8 +48,20 @@ class Project(unittest.TestCase):
         self.path = self.root / "docs" / "backlog" / "product-backlog.json"
         core.init(self.path)
         self.specs = []
+        # Never the real machine folder: see factory_machine.py.
+        # Outside self.root: some tests make that a git repo, and a machine
+        # folder inside it would show up as an untracked file.
+        self._machine_tmp = tempfile.TemporaryDirectory()
+        self.machine_dir = Path(self._machine_tmp.name).resolve() / "machine"
+        self._machine_before = os.environ.get(machine.ENV)
+        os.environ[machine.ENV] = str(self.machine_dir)
 
     def tearDown(self):
+        if self._machine_before is None:
+            os.environ.pop(machine.ENV, None)
+        else:
+            os.environ[machine.ENV] = self._machine_before
+        self._machine_tmp.cleanup()
         self._dir.cleanup()
 
     def configure(self, **changes):
@@ -922,6 +935,74 @@ class StopRaceTest(Sleeper):
         self.assertEqual(self.factory_of(), {
             "stage": "groom", "stageSince": "2026-12-14T00:00:00Z", "attempts": {}})
         self.assertNotIn("stage-advanced", self.types())
+
+
+class MachineTest(Project):
+    """Several factories on one computer take turns at the run slot."""
+
+    def other(self):
+        """Another project's backlog on the same machine."""
+        return self.root / "other" / "docs" / "backlog" / "product-backlog.json"
+
+    def test_no_run_starts_while_another_factory_has_the_slot(self):
+        self.configure(enabled=True)                      # the daily probe is due
+        with machine.turn(self.other(), "other", NOW, 10) as held:
+            self.assertTrue(held["held"])
+            result = self.tick()
+        self.assertEqual(result, {
+            "outcome": "machine",
+            "detail": "another factory is running on this machine (other)"})
+        self.assertEqual(self.specs, [])
+        self.assertEqual(self.state()["refused"]["check"], "machine")
+        # The slot is free on the next tick, and this factory has waited longest.
+        self.assertEqual(self.tick(now=NOW + timedelta(minutes=10))["outcome"], "ran")
+        self.assertEqual(len(self.specs), 1)
+        self.assertIsNone(self.state()["refused"])
+
+    def test_a_long_wait_is_one_line_in_the_log(self):
+        self.configure(enabled=True)
+        with machine.turn(self.other(), "other", NOW, 10):
+            self.tick()
+            self.tick(now=NOW + timedelta(minutes=10))
+        self.assertEqual(self.types().count("tick-refused"), 1)
+
+    def test_the_slot_is_held_for_the_whole_run(self):
+        self.configure(enabled=True)
+        seen = []
+
+        def during(spec, on_start, on_heartbeat):
+            with machine.turn(self.other(), "other", NOW, 10) as turn:
+                seen.append(dict(turn))
+
+        self.assertEqual(self.tick(runner=self.runner(during=during))["outcome"], "ran")
+        self.assertEqual(seen, [{
+            "held": False,
+            "detail": f"another factory is running on this machine ({self.root.name})"}])
+        # And it is given back afterwards.
+        with machine.turn(self.other(), "other", NOW + timedelta(minutes=1), 10) as turn:
+            self.assertTrue(turn["held"])
+
+    def test_a_factory_that_stops_asking_leaves_the_queue(self):
+        self.configure(enabled=True)
+        with machine.turn(self.other(), "other", NOW, 10):
+            self.assertEqual(self.tick()["outcome"], "machine")
+        self.configure(enabled=False)                     # switched off while waiting
+        self.assertEqual(self.tick(now=NOW + timedelta(minutes=10))["outcome"], "disabled")
+        # Had it stayed on the list, the other factory would be told to wait behind it.
+        with machine.turn(self.other(), "other", NOW + timedelta(minutes=11), 10) as turn:
+            self.assertTrue(turn["held"])
+
+    def test_a_tick_that_starts_nothing_never_touches_the_machine_folder(self):
+        self.assertEqual(self.tick()["outcome"], "disabled")
+        self.configure(enabled=True, probe=NO_PROBE)
+        self.assertEqual(self.tick()["outcome"], "idle")
+        # With the probe due again, and NOW inside the window.
+        self.configure(probe=store.DEFAULT_CONFIG["probe"], blackout=MARKET)
+        self.assertEqual(self.tick()["outcome"], "blackout")
+        self.assertFalse(self.machine_dir.exists())
+
+    def test_the_real_machine_folder_is_never_used(self):
+        self.assertEqual(machine.machine_dir(), self.machine_dir)
 
 
 if __name__ == "__main__":

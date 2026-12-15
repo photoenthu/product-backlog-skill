@@ -139,6 +139,8 @@ def _factory_lines(status: dict) -> list:
         head = f"running {run['stage']}" + (f" for {run['item']}" if run.get("item") else "")
     elif status["blackout"]["active"]:
         head = f"in a blackout window until {status['blackout']['until']}"
+    elif (state.get("refused") or {}).get("check") == "machine":
+        head = "waiting, " + state["refused"]["detail"]
     else:
         head = "idle"
     lines = [f"factory: {head}", f"last tick: {state.get('lastTick') or 'never'}"]

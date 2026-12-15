@@ -404,4 +404,16 @@ assert.equal(factoryHealth(fx({ config: { enabled: false, tickMinutes: 10 }, sta
 assert.equal(factoryHealth(fx({ stopped: { by: "x" }, state: never }), T).state, "stale");
 assert.equal(factoryHealth(fx({ stopped: { by: "x" }, blackout: { active: true, until: "u", next: null } }), T).state, "stopped");
 
+/* ---------- factoryHealth: waiting for the machine's run slot ---------- */
+const queued = fx({ state: { lastTick: "2026-12-14T14:55:00Z", run: null, refused: {
+  check: "machine", at: "2026-12-14T14:55:00Z",
+  detail: "another factory is running on this machine (nibmate)" } } });
+assert.equal(factoryHealth(queued, T).state, "waiting");
+assert.equal(factoryHealth(queued, T).label, "Waiting for its turn");
+// An open blackout window outranks it; a refusal for another reason is not "waiting".
+assert.equal(factoryHealth(Object.assign({}, queued,
+  { blackout: { active: true, until: "u", next: null } }), T).state, "blackout");
+assert.equal(factoryHealth(fx({ state: { lastTick: "2026-12-14T14:55:00Z", run: null,
+  refused: { check: "blackout", at: null, detail: "x" } } }), T).state, "idle");
+
 console.log("editor_prompts.test.mjs: all assertions passed");

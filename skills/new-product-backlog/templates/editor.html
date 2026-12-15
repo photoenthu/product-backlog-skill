@@ -647,7 +647,7 @@ tr.detail-row > td.detail-cell { padding: 0; }
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--c, var(--faint)) 22%, transparent);
 }
 .fx-state.running, .fx-state.idle { --c: var(--st-shipped); }
-.fx-state.blackout, .fx-state.off { --c: var(--st-pending); }
+.fx-state.blackout, .fx-state.waiting, .fx-state.off { --c: var(--st-pending); }
 .fx-state.stopped, .fx-state.stale { --c: var(--block); }
 .fx-detail { color: var(--muted); font-size: 13px; margin-top: 6px; overflow-wrap: anywhere; }
 table.fx-table { width: 100%; min-width: 0; border-collapse: collapse; font-size: 13px; }
@@ -1610,6 +1610,10 @@ function factoryHealth(status, nowMs) {
   if (status.blackout && status.blackout.active) {
     return { state: "blackout", label: "In a blackout window",
       detail: "No run starts and nothing merges until " + status.blackout.until + "." };
+  }
+  if (st.refused && st.refused.check === "machine") {
+    return { state: "waiting", label: "Waiting for its turn",
+      detail: "Another factory on this computer is running, or has waited longer. Only one runs at a time." };
   }
   return { state: "idle", label: "Idle", detail: "Nothing is ready to run." };
 }

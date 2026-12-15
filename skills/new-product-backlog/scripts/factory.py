@@ -10,7 +10,9 @@ code that a test can drive with a fake.
   4. find work: the daily login probe, else the next item whose stage has a
      handler
   5. refuse if a blackout window is open, or would open during the run
-  6. start the run, wait for it, judge its result, write what changed
+  6. take this machine's run slot, or leave: another project's factory is
+     running, or has waited longer (factory_machine.py)
+  7. start the run, wait for it, judge its result, write what changed
 
 Most ticks find nothing to do and use no tokens.
 """
@@ -28,6 +30,7 @@ from pathlib import Path
 
 import core
 import factory_events as events
+import factory_machine as machine
 import factory_runner
 import factory_store as store
 import factory_windows as windows
@@ -86,6 +89,17 @@ def tick(backlog_path, runner=None, now: datetime | None = None,
 
 
 def _tick(path, cfg, state, runner, clock, stages) -> dict:
+    was_waiting = (state.get("refused") or {}).get("check") == "machine"
+    result = _admit(path, cfg, state, runner, clock, stages)
+    if was_waiting and result["outcome"] not in ("ran", "machine"):
+        # It was in the machine's queue and has stopped asking. Leave the
+        # queue now, so no other factory waits behind this one.
+        machine.withdraw(path)
+    return result
+
+
+def _admit(path, cfg, state, runner, clock, stages) -> dict:
+    """Every check between a tick and a run, in order, then the run."""
     now = clock()
     _recover(path, cfg, state, now)
     _upkeep(path, cfg, state, now)
@@ -106,8 +120,13 @@ def _tick(path, cfg, state, runner, clock, stages) -> dict:
         else:
             detail = "a blackout window opens at " + store.iso(block["startsAt"])
         return _refuse(path, state, now, "blackout", detail)
-    state["refused"] = None
-    return _run(path, cfg, state, runner, clock, work, now)
+    # Last, because it is the only check shared with other projects: a
+    # factory that its own checks would refuse must not take up a place.
+    with machine.turn(path, _project_root(path).name, now, cfg["tickMinutes"]) as turn:
+        if not turn["held"]:
+            return _refuse(path, state, now, "machine", turn["detail"])
+        state["refused"] = None
+        return _run(path, cfg, state, runner, clock, work, now)
 
 
 def _refuse(path, state, now, check: str, detail: str) -> dict:

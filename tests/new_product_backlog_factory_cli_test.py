@@ -1,6 +1,7 @@
 """`backlog.py factory ...` as a subprocess. No test here switches the factory
 on and then ticks, because that would start a real probe run."""
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -11,8 +12,9 @@ SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backl
 CLI = SCRIPTS / "backlog.py"
 
 
-def _run(*args):
-    return subprocess.run([sys.executable, str(CLI), *args], capture_output=True, text=True)
+def _run(*args, env=None):
+    return subprocess.run([sys.executable, str(CLI), *args], capture_output=True, text=True,
+                          env=env)
 
 
 class FactoryCliTest(unittest.TestCase):
@@ -20,14 +22,16 @@ class FactoryCliTest(unittest.TestCase):
         self._dir = tempfile.TemporaryDirectory()
         self.root = Path(self._dir.name).resolve()
         self.path = self.root / "docs" / "backlog" / "product-backlog.json"
-        r = _run("init", str(self.path))
+        # Never the real machine folder: a tick would queue behind a real factory.
+        self.env = dict(os.environ, BACKLOG_FACTORY_MACHINE_DIR=str(self.root / "machine"))
+        r = _run("init", str(self.path), env=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def tearDown(self):
         self._dir.cleanup()
 
     def factory(self, action, *args):
-        return _run("factory", action, str(self.path), *args)
+        return _run("factory", action, str(self.path), *args, env=self.env)
 
     def ok(self, action, *args):
         r = self.factory(action, *args)
@@ -51,6 +55,16 @@ class FactoryCliTest(unittest.TestCase):
         recent = self.status()["recent"]
         self.assertEqual([e["type"] for e in recent], ["config-changed", "config-changed"])
         self.assertEqual([e["enabled"] for e in recent], [False, True])
+
+    def test_status_says_when_it_is_waiting_for_the_machine(self):
+        self.ok("enable")
+        state = self.path.parent / "factory" / "state.json"
+        state.write_text(json.dumps({"refused": {
+            "check": "machine", "at": "2026-12-14T15:00:00Z",
+            "detail": "another factory is running on this machine (nibmate)"}}))
+        self.assertEqual(
+            self.ok("status").splitlines()[0],
+            "factory: waiting, another factory is running on this machine (nibmate)")
 
     def test_a_tick_while_switched_off_starts_nothing_and_prints_nothing(self):
         self.assertEqual(self.ok("tick"), "")
@@ -105,18 +119,18 @@ class FactoryCliTest(unittest.TestCase):
         self.assertEqual(self.ok("config"), before)
 
     def test_set_stage_and_leave(self):
-        r = _run("add", str(self.path), "--name", "A")
+        r = _run("add", str(self.path), "--name", "A", env=self.env)
         item_id = r.stdout.strip()
         self.assertEqual(self.ok("set-stage", item_id, "groom").strip(), f"{item_id}: groom")
-        item = json.loads(_run("get", str(self.path), item_id).stdout)
+        item = json.loads(_run("get", str(self.path), item_id, env=self.env).stdout)
         self.assertEqual(item["factory"]["stage"], "groom")
         self.assertEqual(self.ok("status").splitlines()[-1], "items: groom 1")
         self.assertEqual(self.ok("leave", item_id).strip(), f"{item_id}: left the factory")
-        item = json.loads(_run("get", str(self.path), item_id).stdout)
+        item = json.loads(_run("get", str(self.path), item_id, env=self.env).stdout)
         self.assertNotIn("factory", item)
 
     def test_bad_stage_and_bad_item(self):
-        _run("add", str(self.path), "--name", "A")
+        _run("add", str(self.path), "--name", "A", env=self.env)
         self.assertEqual(self.factory("set-stage", "BL-001", "nowhere").returncode, 2)
         self.assertEqual(self.factory("set-stage", "BL-999", "groom").returncode, 1)
         self.assertEqual(self.factory("leave", "BL-999").returncode, 1)
@@ -130,7 +144,7 @@ class FactoryCliTest(unittest.TestCase):
         self.assertEqual(self.ok("status").splitlines()[0], "factory: idle")
 
     def test_a_missing_action_is_a_usage_error(self):
-        self.assertEqual(_run("factory").returncode, 2)
+        self.assertEqual(_run("factory", env=self.env).returncode, 2)
 
 
 if __name__ == "__main__":
