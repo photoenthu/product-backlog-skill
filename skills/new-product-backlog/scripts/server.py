@@ -44,6 +44,7 @@ import json
 import mimetypes
 import subprocess
 import threading
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
@@ -116,6 +117,14 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
     path = Path(path)
     base_root = Path(root).resolve() if root is not None else project_root(path)
     base_dir = path.resolve().parent  # the backlog file's own directory
+
+    @contextmanager
+    def writing():
+        """The in-process write lock, then the cross-process one. `flush()`
+        takes only the first, so it must not be called inside this."""
+        with lock:
+            with core.write_lock(path):
+                yield
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -311,7 +320,7 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
             if handler is None:
                 return self._send_json(404, {"error": "not found"})
             try:
-                with lock:
+                with writing():
                     self._send_json(200, handler(self._read_body()))
             except core.BacklogError as e:
                 self._send_json(400, {"error": str(e)})
@@ -347,7 +356,7 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
             if urlparse(self.path).path != "/api/prioritize/goals":
                 return self._send_json(404, {"error": "not found"})
             try:
-                with lock:
+                with writing():
                     body = self._read_body()
                     prioritize.write_goals(path, body.get("text"))
                     self._note("outcome goals updated")
@@ -368,7 +377,7 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 return self._send_json(404, {"error": "not found"})
             item_id = route[len("/api/items/"):]
             try:
-                with lock:
+                with writing():
                     body = self._read_body()
                     data = core.load(path)
                     before = dict(core.get_item(data, item_id))
@@ -385,7 +394,7 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
             if parsed.path.startswith("/api/prioritize/learnings/"):
                 learning_id = parsed.path[len("/api/prioritize/learnings/"):]
                 try:
-                    with lock:
+                    with writing():
                         prioritize.delete_learning(path, learning_id)
                         self._note(f"learning {learning_id} deleted")
                         self._send_json(200, {"learnings": prioritize.load_learnings(path)})
@@ -397,7 +406,7 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
             item_id = parsed.path[len("/api/items/"):]
             mode = (parse_qs(parsed.query).get("mode", ["discard"]))[0]
             try:
-                with lock:
+                with writing():
                     data = core.load(path)
                     if mode == "hard":
                         core.remove_item(data, item_id, force=True)

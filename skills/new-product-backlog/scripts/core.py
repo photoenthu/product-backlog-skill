@@ -10,9 +10,15 @@ from __future__ import annotations
 import json
 import os
 import re
+from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+try:
+    import fcntl
+except ImportError:           # not POSIX: no cross-process lock
+    fcntl = None
 
 ET = ZoneInfo("America/New_York")
 SCHEMA_VERSION = 1            # what a new file is created with
@@ -84,6 +90,28 @@ def save(path: Path, data: dict) -> None:
     if problems:
         raise BacklogError("cannot save invalid backlog:\n  - " + "\n  - ".join(problems))
     _write_raw(path, data)
+
+
+@contextmanager
+def write_lock(path):
+    """Hold an exclusive cross-process lock for one load-modify-save of the
+    backlog at `path`. The lock is on the backlog's directory itself, so no
+    lock file appears in the project. Blocks until free. Not re-entrant: take
+    it once, at the outermost level."""
+    if fcntl is None:
+        yield
+        return
+    directory = Path(path).resolve().parent
+    directory.mkdir(parents=True, exist_ok=True)
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def next_id(data: dict) -> str:

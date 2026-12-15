@@ -191,20 +191,20 @@ def main(argv: list[str]) -> int:
 
         if cmd == "add":
             core.init(path)
-            data = core.load(path)
-            item = core.add_item(
-                data, name=args.name, description=args.description or "",
-                status=args.status or core.DEFAULT_STATUS,
-                priority=args.priority or core.DEFAULT_PRIORITY,
-                dependencies=_parse_depends(args.depends),
-                do_not_build_before=args.dnbb, notes=args.notes or "",
-                artifacts=_parse_artifacts(args.artifact),
-            )
-            core.save(path, data)
+            with core.write_lock(path):
+                data = core.load(path)
+                item = core.add_item(
+                    data, name=args.name, description=args.description or "",
+                    status=args.status or core.DEFAULT_STATUS,
+                    priority=args.priority or core.DEFAULT_PRIORITY,
+                    dependencies=_parse_depends(args.depends),
+                    do_not_build_before=args.dnbb, notes=args.notes or "",
+                    artifacts=_parse_artifacts(args.artifact),
+                )
+                core.save(path, data)
             print(json.dumps(item, indent=2) if args.json else item["id"]); return 0
 
         if cmd == "edit":
-            data = core.load(path)
             changes = {}
             if args.name is not None: changes["name"] = args.name
             if args.description is not None: changes["description"] = args.description
@@ -215,20 +215,24 @@ def main(argv: list[str]) -> int:
             if args.artifact is not None: changes["artifacts"] = _parse_artifacts(args.artifact)
             if args.clear_dnbb: changes["do_not_build_before"] = None
             elif args.dnbb is not None: changes["do_not_build_before"] = args.dnbb
-            item = core.edit_item(data, args.id, **changes)
-            core.save(path, data)
+            with core.write_lock(path):
+                data = core.load(path)
+                item = core.edit_item(data, args.id, **changes)
+                core.save(path, data)
             print(json.dumps(item, indent=2) if args.json else f"edited {args.id}"); return 0
 
         if cmd == "discard":
-            data = core.load(path)
-            item = core.discard_item(data, args.id, notes=args.notes)
-            core.save(path, data)
+            with core.write_lock(path):
+                data = core.load(path)
+                item = core.discard_item(data, args.id, notes=args.notes)
+                core.save(path, data)
             print(json.dumps(item, indent=2) if args.json else f"discarded {args.id}"); return 0
 
         if cmd == "rm":
-            data = core.load(path)
-            core.remove_item(data, args.id, force=args.force)
-            core.save(path, data)
+            with core.write_lock(path):
+                data = core.load(path)
+                core.remove_item(data, args.id, force=args.force)
+                core.save(path, data)
             if args.json:
                 print(json.dumps({"removed": args.id}))
             else:
