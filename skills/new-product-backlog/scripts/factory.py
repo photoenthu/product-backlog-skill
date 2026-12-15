@@ -441,3 +441,87 @@ def _trim(log_path: Path) -> None:
     except FileNotFoundError:
         return
     log_path.write_bytes(log_path.read_bytes()[-LAUNCHD_LOG_KEEP:])
+
+
+# ------------------------------------------------- the operator's actions ----
+
+def stop(backlog_path, by: str, now: datetime | None = None) -> dict:
+    """Set the stop switch and end the current run. Nothing starts again
+    until resume()."""
+    path = Path(backlog_path).resolve()
+    now = now or store.now_utc()
+    store.set_stop(path, by, now)
+    run = store.load_state(path).get("run")
+    killed = bool(run) and _kill_run(run, now)
+    events.append(path, "stopped", now=now, by=by, killed=killed)
+    return {"stopped": True, "killed": killed}
+
+
+def resume(backlog_path, by: str, now: datetime | None = None) -> dict:
+    path = Path(backlog_path).resolve()
+    cleared = store.clear_stop(path)
+    if cleared:
+        events.append(path, "resumed", now=now or store.now_utc(), by=by)
+    return {"stopped": False, "cleared": cleared}
+
+
+def set_stage(backlog_path, item_id: str, stage: str, now: datetime | None = None) -> dict:
+    """Put an item at a stage: entering the factory, moving it, or unparking
+    it. Attempt counts start again. Returns the item."""
+    path = Path(backlog_path).resolve()
+    now = now or store.now_utc()
+    with core.write_lock(path):
+        data = core.load(path)
+        item = core.set_factory(data, item_id, {
+            "stage": stage, "stageSince": store.iso(now), "attempts": {}})
+        core.save(path, data)
+    events.append(path, "stage-set", now=now, item=item_id, stage=stage)
+    return item
+
+
+def leave(backlog_path, item_id: str, now: datetime | None = None) -> dict:
+    """Take an item out of the factory. Returns the item."""
+    path = Path(backlog_path).resolve()
+    with core.write_lock(path):
+        data = core.load(path)
+        item = core.set_factory(data, item_id, None)
+        core.save(path, data)
+    events.append(path, "left", now=now or store.now_utc(), item=item_id)
+    return item
+
+
+# ------------------------------------------------------------- status ----
+
+def status(backlog_path, now: datetime | None = None) -> dict:
+    """Everything the Factory tab and `factory status` show. Reads only."""
+    path = Path(backlog_path).resolve()
+    now = now or store.now_utc()
+    cfg = store.load_config(path)
+    hit = windows.active(cfg["blackout"], now)
+    upcoming = windows.next_start(cfg["blackout"], now)
+    try:
+        items = core.load(path)["items"]
+    except core.BacklogError:
+        items = []
+    board: dict = {}
+    for item in items:
+        state = item.get("factory")
+        if not state:
+            continue
+        board.setdefault(state["stage"], []).append({
+            "id": item["id"], "name": item["name"], "priority": item["priority"],
+            "stageSince": state["stageSince"], "attempts": state.get("attempts", {}),
+            "lastError": state.get("lastError"), "parkedFrom": state.get("parkedFrom"),
+            "parkedReason": state.get("parkedReason")})
+    return {
+        "now": store.iso(now),
+        "config": cfg,
+        "state": store.load_state(path),
+        "stopped": store.stopped(path),
+        "blackout": {"active": hit is not None,
+                     "until": store.iso(hit[1]) if hit else None,
+                     "next": store.iso(upcoming) if upcoming else None},
+        "board": board,
+        "recent": events.recent(path, 50),
+        "days": events.days(path, 14, now=now),
+    }

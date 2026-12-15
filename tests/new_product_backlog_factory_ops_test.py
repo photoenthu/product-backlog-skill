@@ -1,0 +1,171 @@
+"""factory: stop, resume, set_stage, leave and the status projection."""
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import core  # noqa: E402
+import factory  # noqa: E402
+import factory_events as events  # noqa: E402
+import factory_store as store  # noqa: E402
+
+NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)   # a Monday; 10:00 in New York
+MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
+           "tz": "America/New_York"}]
+USAGE = {"claude-haiku-5-5": {"inputTokens": 3, "outputTokens": 1, "cacheReadInputTokens": 0,
+                              "cacheCreationInputTokens": 9, "costUSD": 0.01}}
+SLEEPER = [sys.executable, "-c", "import time; time.sleep(60)"]
+SID = "3f2b8c1e-6a4d-4e0b-9c57-1d2e3f4a5b6c"
+OTHER_SID = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
+
+
+class Project(unittest.TestCase):
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.root = Path(self._dir.name).resolve()
+        self.path = self.root / "docs" / "backlog" / "product-backlog.json"
+        core.init(self.path)
+
+    def tearDown(self):
+        self._dir.cleanup()
+
+    def add(self, name, priority="medium"):
+        data = core.load(self.path)
+        item = core.add_item(data, name=name, priority=priority)
+        core.save(self.path, data)
+        return item["id"]
+
+    def item(self, item_id):
+        return core.get_item(core.load(self.path), item_id)
+
+    def types(self):
+        return [e["type"] for e in reversed(events.recent(self.path, 200))]
+
+    def record_run(self, pid, started_at, timeout, session_id="x"):
+        state = store.load_state(self.path)
+        state["run"] = {"id": "r", "stage": "probe", "item": None, "startedAt": started_at,
+                        "heartbeat": started_at, "pid": pid, "timeoutSeconds": timeout,
+                        "sessionId": session_id}
+        store.save_state(self.path, state)
+
+
+class StopTest(Project):
+    def test_stop_and_resume(self):
+        self.assertEqual(factory.stop(self.path, "editor", NOW),
+                         {"stopped": True, "killed": False})
+        self.assertEqual(store.stopped(self.path),
+                         {"at": "2026-12-14T15:00:00Z", "by": "editor"})
+        self.assertEqual(factory.resume(self.path, "editor", NOW),
+                         {"stopped": False, "cleared": True})
+        self.assertEqual(factory.resume(self.path, "editor", NOW),
+                         {"stopped": False, "cleared": False})
+        self.assertIsNone(store.stopped(self.path))
+        self.assertEqual(self.types(), ["stopped", "resumed"])
+
+    def test_stop_ends_the_current_run(self):
+        child = subprocess.Popen(SLEEPER + ["--session-id", SID], start_new_session=True)
+        self.addCleanup(self._reap, child)
+        self.record_run(child.pid, store.iso(NOW), 600, SID)
+        result = factory.stop(self.path, "editor", NOW + timedelta(seconds=30))
+        self.assertTrue(result["killed"])
+        self.assertEqual(child.wait(timeout=10), -signal.SIGTERM)
+
+    def test_a_process_that_is_not_the_run_is_not_signalled(self):
+        child = subprocess.Popen(SLEEPER, start_new_session=True)
+        self.addCleanup(self._reap, child)
+        self.record_run(child.pid, store.iso(NOW), 600, OTHER_SID)
+        self.assertFalse(factory.stop(self.path, "editor", NOW)["killed"])
+        time.sleep(0.2)
+        self.assertIsNone(child.poll())
+
+    @staticmethod
+    def _reap(child):
+        if child.poll() is None:
+            child.kill()
+        child.wait()
+
+
+class StageTest(Project):
+    def test_set_stage_enters_moves_and_unparks(self):
+        a = self.add("A")
+        item = factory.set_stage(self.path, a, "groom", NOW)
+        self.assertEqual(item["factory"], {"stage": "groom", "stageSince": "2026-12-14T15:00:00Z",
+                                           "attempts": {}})
+        data = core.load(self.path)
+        core.set_factory(data, a, {"stage": "parked", "stageSince": "x",
+                                   "attempts": {"groom": 2}, "parkedFrom": "groom",
+                                   "parkedReason": "r", "lastError": "e"})
+        core.save(self.path, data)
+        factory.set_stage(self.path, a, "groom", NOW + timedelta(hours=1))
+        self.assertEqual(self.item(a)["factory"], {
+            "stage": "groom", "stageSince": "2026-12-14T16:00:00Z", "attempts": {}})
+        self.assertEqual(self.types(), ["stage-set", "stage-set"])
+
+    def test_bad_requests_change_nothing(self):
+        a = self.add("A")
+        with self.assertRaises(core.BacklogError):
+            factory.set_stage(self.path, a, "nowhere", NOW)
+        with self.assertRaises(core.BacklogError):
+            factory.set_stage(self.path, "BL-999", "groom", NOW)
+        self.assertNotIn("factory", self.item(a))
+        self.assertEqual(self.types(), [])
+
+    def test_leave(self):
+        a = self.add("A")
+        factory.set_stage(self.path, a, "groom", NOW)
+        self.assertNotIn("factory", factory.leave(self.path, a, NOW))
+        self.assertNotIn("factory", self.item(a))
+        self.assertEqual(self.types(), ["stage-set", "left"])
+
+
+class StatusTest(Project):
+    def test_a_fresh_project(self):
+        status = factory.status(self.path, NOW)
+        self.assertEqual(sorted(status), ["blackout", "board", "config", "days", "now",
+                                          "recent", "state", "stopped"])
+        self.assertEqual(status["now"], "2026-12-14T15:00:00Z")
+        self.assertEqual(status["config"], store.DEFAULT_CONFIG)
+        self.assertEqual(status["state"], store.EMPTY_STATE)
+        self.assertIsNone(status["stopped"])
+        self.assertEqual(status["blackout"], {"active": False, "until": None, "next": None})
+        self.assertEqual((status["board"], status["recent"], status["days"]), ({}, [], {}))
+        self.assertFalse(store.factory_dir(self.path).exists())      # it creates nothing
+
+    def test_everything_the_tab_shows(self):
+        cfg = store.load_config(self.path)
+        cfg.update(enabled=True, blackout=MARKET)
+        store.save_config(self.path, cfg)
+        a, b = self.add("A", priority="critical"), self.add("B")
+        factory.set_stage(self.path, a, "groom", NOW)
+        factory.set_stage(self.path, b, "parked", NOW)
+        factory.stop(self.path, "editor", NOW)
+        events.append(self.path, "run-finished", now=NOW, stage="probe", outcome="ok",
+                      usage=USAGE)
+
+        status = factory.status(self.path, NOW)
+
+        self.assertEqual(status["blackout"], {"active": True, "until": "2026-12-14T21:00:00Z",
+                                              "next": "2026-12-15T14:30:00Z"})
+        self.assertEqual(status["stopped"]["by"], "editor")
+        self.assertEqual(status["board"]["groom"], [{
+            "id": a, "name": "A", "priority": "critical",
+            "stageSince": "2026-12-14T15:00:00Z", "attempts": {}, "lastError": None,
+            "parkedFrom": None, "parkedReason": None}])
+        self.assertEqual([entry["id"] for entry in status["board"]["parked"]], [b])
+        self.assertEqual(status["days"]["2026-12-14"]["runs"], 1)
+        self.assertEqual(status["recent"][0]["type"], "run-finished")
+
+    def test_a_project_with_no_backlog_file(self):
+        elsewhere = self.root / "other" / "product-backlog.json"
+        self.assertEqual(factory.status(elsewhere, NOW)["board"], {})
+
+
+if __name__ == "__main__":
+    unittest.main()
