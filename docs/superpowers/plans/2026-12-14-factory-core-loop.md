@@ -61,7 +61,7 @@
 
 **Schema version.** A new backlog file is still written as version 1. The file becomes version 2 the first time an item is given a `factory` object, and stays 2. A project that never uses the factory keeps a file every older copy of the CLI can read.
 
-**The login test.** A daily probe: one `claude -p "Reply with exactly: OK"` on the cheapest model with no tools, started by the tick like any other run. Its outcome, usage and the login's expiry date are recorded. A week of green probes under launchd is the test; `factory doctor` reports it.
+**The login test.** A daily probe: one `claude -p "Reply with exactly: OK"` on the cheapest model with no tools, started by the tick like any other run. Its outcome, usage and the login's expiry date are recorded. One probe started by the launchd job is the test (spec decision 13; a week of probes was asked for at first); `factory doctor` reports it.
 
 **What a headless run returns** (checked on 2026-12-14 against Claude Code 2.1.327 with one live run): `--output-format json` prints one object with `type: "result"`, `subtype`, `is_error`, `result`, `total_cost_usd`, `num_turns`, `duration_ms`, `session_id`, `credential_expires_at`, and `modelUsage`, a map of model id to `inputTokens`, `outputTokens`, `cacheReadInputTokens`, `cacheCreationInputTokens`, `costUSD`. The flags `--max-turns`, `--max-budget-usd`, `--permission-mode`, `--permission-prompts none`, `--session-id`, `--tools ""` and `--settings` are all accepted. Stdin must be closed or the CLI waits three seconds for it.
 
@@ -5842,7 +5842,7 @@ These change the maintainer's machine or account, so say them and do them only o
    python3 $CLI factory doctor "$F"              # all five checks should now be ok
    ```
 
-   Then leave it for a week. Each day's first tick runs the login probe. `python3 $CLI factory status "$F"` and the Factory tab show whether it passed. Seven green days under launchd is the login test the spec asked for; a failure names the reason and is the first input to sub-project 2.
+   Each day's first tick runs the login probe. `python3 $CLI factory status "$F"` and the Factory tab show whether it passed. One probe started by the launchd job is the login test (spec decision 13, which replaced the week of probes first asked for); a later failure names the reason and is an input to sub-project 2.
 4. **Extra-usage credits** should be off in their Claude account before the factory does more than probe.
 
 ---

@@ -39,6 +39,7 @@ repo can't answer, a merge above the lowest risk tier, and the release.
 | 10 | Event log growth | **Monthly files, compressed after three months, deleted after twelve.** Totals are rolled into a kept daily summary first. |
 | 11 | Quiet hours for the project | **Blackout windows**: a per-project list of days, times and a timezone in which no run starts and no auto-merge happens. |
 | 12 | Several factories on one computer | **One run at a time across the machine**, taken in turn. A tick must hold the machine's run slot before it starts a model; a factory that had to wait goes ahead of one that has just run. The limit is a machine setting, 1 by default. |
+| 13 | Does a sub-project wait on an observation period? | **No.** Decided on 2026-12-15, replacing the week-long login test. A sub-project's gate is a check that can be run on the day: one probe started by the launchd job answers, and `factory doctor` passes. The daily probe keeps checking the login afterwards, and a later failure is handled when it happens. The report-only modes and the governor's measurement-only fortnight are how a shipped stage starts out in a project; none of them delays the next sub-project. |
 
 Where the research argued against the plan as first stated, decisions 3, 4 and 5 are the
 outcome. The fourth point, a Claude agent reviewing Claude's work, is handled under
@@ -451,12 +452,25 @@ Each is its own spec, plan and release, and is usable without the ones after it.
 
 | # | Sub-project | Delivers | Must settle in its own spec |
 |---|---|---|---|
-| 1 | Core loop and Factory tab | The `factory` object and schema bump, state file, event log with rotation and summary, config, `factory tick` with lock, stop switch, blackout windows and watchdog, the machine-wide run slot, the launchd job, the Factory tab | File names; the launchd login test (a job that runs a trivial headless prompt for a week) |
+| 1 | Core loop and Factory tab | The `factory` object and schema bump, state file, event log with rotation and summary, config, `factory tick` with lock, stop switch, blackout windows and watchdog, the machine-wide run slot, the launchd job, the Factory tab | File names; the launchd login test (one trivial headless prompt started by the launchd job; passed on 2026-12-15 for this repo and for nibmate) |
 | 2 | Governor | Ledger, account-meter probe, rate learning, the admission checks, budget view | Which meter a headless run can read; what a run returns at the plan limit |
 | 3 | Front half | Factory mode for `auto-prioritize` and `backlog-analyzer`, daily selection, triage, all report-only at first | The readiness and checkability rubric; the one-way-door matcher |
 | 4 | Decisions | The questions skill, decision records, precedents, the Decisions tab, Telegram | Telegram details (button limits, one poller per token); precedent matching |
 | 5 | Execution | Worktrees, build with the route's skill, verify, review, push, PR, merge policy, hooks and deny rules | Whether deny hooks reliably block writes and pushes on the installed CLI; keeping local `main` in step after a merge when the tree has uncommitted work (default: fast-forward only when clean, otherwise show "main is behind") |
 | 6 | Upkeep and oversight | The `docs` stage, changelog, doc sweep, the auditor, learnings from parked items and review findings | The auditor's verdict schema and which verdicts code may apply |
+
+### The pilot
+
+Two factories were switched on on 2026-12-15: this repo's and nibmate's (the news analysis
+app, low risk, where each stage is tried before the Day Trading Bot's factory is enabled).
+The trading bot has no factory yet. For both projects a tick started by launchd ran the
+login probe and it answered, so a headless run can reach the login from a launchd job on
+this Mac. Sub-projects 2 to 6 follow one after another, per decision 13.
+
+One measurement from those probes belongs to sub-project 2: a run that only replies "OK"
+read about 59,000 cached input tokens and wrote about 18,000 more, because a headless run
+loads the operator's whole Claude Code context (instructions, skills, connectors). Every
+run carries that floor, so the governor's ledger and each stage's cap must count it.
 
 ### Carried forward from sub-project 1's review
 

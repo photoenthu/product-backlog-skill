@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "enabled": true,
+  "tickMinutes": 10,
+  "maxAttempts": 2,
+  "blackout": [],
+  "log": {
+    "compressAfterMonths": 3,
+    "deleteAfterMonths": 12
+  },
+  "probe": {
+    "enabled": true,
+    "model": "haiku",
+    "timeoutSeconds": 120,
+    "maxBudgetUsd": 0.25
+  }
+}

@@ -1,0 +1,11 @@
+state.json
+summary.json
+local.json
+events-*.jsonl
+events-*.jsonl.gz
+tick.lock
+stop
+launchd.log
+runs/
+*.tmp
+*.bad
