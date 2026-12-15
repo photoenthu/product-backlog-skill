@@ -29,6 +29,13 @@ Routes:
   GET    /api/git               -> {state, branch, commit, pending, reason}
   POST   /api/git/commit        -> commit now, then the same status
 
+  The backlog factory (formats owned by factory*.py):
+  GET    /api/factory           -> status: config, state, stopped, blackout,
+                                   board, recent events, 14 days of totals
+  POST   /api/factory/stop      -> set the stop switch, end the current run
+  POST   /api/factory/resume    -> clear the stop switch
+  PUT    /api/factory/config    -> validate and save settings (body: {config})
+
 The item routes return the full, updated backlog (200) or {"error": msg} (400)
 on a BacklogError. After every successful write the handler records one summary
 line with the committer, which batches them into a single path-limited commit.
@@ -50,6 +57,9 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 import core
+import factory
+import factory_events
+import factory_store
 import prioritize
 
 TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "templates"
@@ -201,6 +211,11 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                     self._send_json(200, self._prioritize_state(core.load(path)))
                 except (core.BacklogError, OSError) as e:
                     self._send_json(400, {"error": str(e)})
+            elif route == "/api/factory":
+                try:
+                    self._send_json(200, factory.status(path))
+                except (core.BacklogError, OSError) as e:
+                    self._send_json(400, {"error": str(e)})
             elif route == "/api/git":
                 self._send_json(200, committer.status() if committer is not None else _GIT_OFF)
             elif route == "/file":
@@ -311,6 +326,16 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 # Not under the lock: flush() takes it itself.
                 return self._send_json(
                     200, committer.flush() if committer is not None else _GIT_OFF)
+            if route in ("/api/factory/stop", "/api/factory/resume"):
+                # Not under the lock: stop() may wait several seconds for the run to
+                # end, and neither route writes the backlog or any committed file.
+                self._read_body()
+                act = factory.stop if route.endswith("stop") else factory.resume
+                try:
+                    act(path, by="editor")
+                    return self._send_json(200, factory.status(path))
+                except (core.BacklogError, OSError) as e:
+                    return self._send_json(400, {"error": str(e)})
             handlers = {
                 "/api/items": self._post_item,
                 "/api/prioritize/decide": self._post_decide,
@@ -353,7 +378,10 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
 
         # ---- PUT ----
         def do_PUT(self):
-            if urlparse(self.path).path != "/api/prioritize/goals":
+            route = urlparse(self.path).path
+            if route == "/api/factory/config":
+                return self._put_factory_config()
+            if route != "/api/prioritize/goals":
                 return self._send_json(404, {"error": "not found"})
             try:
                 with writing():
@@ -361,6 +389,17 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                     prioritize.write_goals(path, body.get("text"))
                     self._note("outcome goals updated")
                     self._send_json(200, self._prioritize_state(core.load(path)))
+            except core.BacklogError as e:
+                self._send_json(400, {"error": str(e)})
+
+        def _put_factory_config(self):
+            try:
+                with writing():
+                    body = self._read_body()
+                    factory_store.save_config(path, body.get("config"))
+                    factory_events.append(path, "config-changed", by="editor")
+                    self._note("factory settings updated")
+                    self._send_json(200, factory.status(path))
             except core.BacklogError as e:
                 self._send_json(400, {"error": str(e)})
 

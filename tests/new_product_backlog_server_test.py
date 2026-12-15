@@ -302,6 +302,8 @@ class BindServerTest(unittest.TestCase):
 
 import subprocess  # noqa: E402
 
+import factory  # noqa: E402
+import factory_store  # noqa: E402
 import gitsync  # noqa: E402
 import prioritize  # noqa: E402
 
@@ -582,6 +584,113 @@ class ServerCommitTest(_Served):
         self.req("POST", "/api/items", {"name": "A", "dependencies": ["BL-999"]})
         self.req("PATCH", "/api/items/BL-404", {"priority": "high"})
         self.assertEqual(self.req("GET", "/api/git")[1]["pending"], 0)
+
+
+STATUS_KEYS = ["blackout", "board", "config", "days", "now", "recent", "state", "stopped"]
+MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
+           "tz": "America/New_York"}]
+
+
+class FactoryRoutesTest(_Served):
+    def config(self):
+        status, body = self.req("GET", "/api/factory")
+        self.assertEqual(status, 200, body)
+        return body["config"]
+
+    def test_status(self):
+        status, body = self.req("GET", "/api/factory")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(sorted(body), STATUS_KEYS)
+        self.assertIs(body["config"]["enabled"], False)
+        self.assertEqual(body["board"], {})
+
+    def test_the_board_shows_items_in_the_factory(self):
+        a = self.add()
+        factory.set_stage(self.path, a, "groom")
+        status, body = self.req("GET", "/api/factory")
+        self.assertEqual([entry["id"] for entry in body["board"]["groom"]], [a])
+
+    def test_stop_and_resume(self):
+        status, body = self.req("POST", "/api/factory/stop")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(sorted(body), STATUS_KEYS)
+        self.assertEqual(body["stopped"]["by"], "editor")
+        status, body = self.req("POST", "/api/factory/resume")
+        self.assertEqual(status, 200, body)
+        self.assertIsNone(body["stopped"])
+        self.assertEqual([e["type"] for e in body["recent"]], ["resumed", "stopped"])
+
+    def test_stop_does_not_wait_for_the_write_lock(self):
+        with core.write_lock(self.path):
+            r = urllib.request.Request(self.base + "/api/factory/stop", data=b"{}",
+                                       method="POST",
+                                       headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(r, timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+
+    def test_save_config(self):
+        cfg = self.config()
+        cfg["enabled"] = True
+        cfg["blackout"] = MARKET
+        status, body = self.req("PUT", "/api/factory/config", {"config": cfg})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["config"], cfg)
+        self.assertEqual(factory_store.load_config(self.path), cfg)
+        self.assertEqual(body["recent"][0]["type"], "config-changed")
+
+    def test_an_invalid_config_is_a_400_and_writes_nothing(self):
+        cfg = self.config()
+        cfg["tickMinutes"] = 0
+        status, body = self.req("PUT", "/api/factory/config", {"config": cfg})
+        self.assertEqual(status, 400)
+        self.assertIn("tickMinutes", body["error"])
+        status, body = self.req("PUT", "/api/factory/config", {})
+        self.assertEqual(status, 400)
+        self.assertFalse(factory_store.config_path(self.path).exists())
+
+    def test_a_corrupt_config_is_a_400_on_read(self):
+        factory_store.ensure_dir(self.path)
+        factory_store.config_path(self.path).write_text("{not json")
+        status, body = self.req("GET", "/api/factory")
+        self.assertEqual(status, 400)
+        self.assertIn("not valid JSON", body["error"])
+
+
+class FactoryCommitTest(_Served):
+    """Saved settings are committed like any other editor write: only the
+    factory's two committed files, never its state or its log."""
+
+    def git(self, *args):
+        r = subprocess.run(["git", "-C", str(self.root), *args], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def prepare(self):
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "editor@example.com")
+        self.git("config", "user.name", "Editor Test")
+        self.git("config", "commit.gpgsign", "false")
+        self.git("config", "core.hooksPath", str(self.root / ".git" / "hooks"))
+        (self.root / "app.py").write_text("one\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "base")
+        self.committer = gitsync.Committer(self.path.parent, prioritize.owned_paths(self.path),
+                                           delay=3600)
+
+    def test_saved_settings_are_committed_with_the_gitignore(self):
+        status, body = self.req("GET", "/api/factory")
+        cfg = body["config"]
+        cfg["enabled"] = True
+        status, body = self.req("PUT", "/api/factory/config", {"config": cfg})
+        self.assertEqual(status, 200, body)
+        self.req("POST", "/api/factory/stop")              # writes only ignored files
+        status, body = self.req("POST", "/api/git/commit")
+        self.assertEqual(body["state"], "clean", body)
+        self.assertEqual(self.git("log", "-1", "--format=%s").strip(),
+                         "chore(backlog): factory settings updated")
+        self.assertEqual(sorted(self.git("show", "--name-only", "--format=", "HEAD").split()),
+                         ["docs/backlog/factory/.gitignore", "docs/backlog/factory/config.json"])
+        self.assertEqual(self.git("status", "--porcelain").strip(), "")
 
 
 if __name__ == "__main__":
