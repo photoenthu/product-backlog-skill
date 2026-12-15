@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** A launcher (`backlog.py factory tick`) that launchd runs every ten minutes, with a lock, a stop switch, blackout windows, an event log that rotates and purges itself, per-item factory state on the backlog row, a daily headless login probe, and a Factory tab in the editor that shows all of it.
+**Goal:** A launcher (`backlog.py factory tick`) that launchd runs every ten minutes, with a lock, a stop switch, blackout windows, a run slot shared by every factory on the machine, an event log that rotates and purges itself, per-item factory state on the backlog row, a daily headless login probe, and a Factory tab in the editor that shows all of it.
 
-**Architecture:** Plain Python decides everything; a model is started only through one injected `runner` function, so the whole loop is unit-tested with a fake. Six small stdlib modules sit beside `core.py`, each with one job (windows, store, events, runner, tick, install). The editor server gains read and write routes over the same modules, and `editor.html` gains a third tab. No real stage skill exists yet: this sub-project ships the engine, the daily probe as its one real run, and the stage-handler contract that sub-projects 3 to 6 plug into.
+**Architecture:** Plain Python decides everything; a model is started only through one injected `runner` function, so the whole loop is unit-tested with a fake. Seven small stdlib modules sit beside `core.py`, each with one job (windows, store, events, runner, tick, install, machine). The editor server gains read and write routes over the same modules, and `editor.html` gains a third tab. No real stage skill exists yet: this sub-project ships the engine, the daily probe as its one real run, and the stage-handler contract that sub-projects 3 to 6 plug into.
 
 **Tech Stack:** Python 3.9+ stdlib only (`fcntl`, `zoneinfo`, `plistlib`, `gzip`, `subprocess`), the existing `editor.html` (vanilla JS, `h()` helper), Node's built-in test style (`node tests/*.mjs`), `unittest`, macOS launchd.
 
@@ -13,14 +13,15 @@
 ## Global Constraints
 
 - Pure stdlib on both sides. No pip, no npm, no test-runner config.
-- Work directly on `main` (project rule). Commit after every task. Push only at the end of Task 14, after all four suites pass.
-- `skills/new-product-backlog/` is symlinked into the maintainer's live editors (ports 8770 and 8780). An edit to `editor.html` is served to them at once; a `server.py` change is not, until they restart. Never leave `editor.html` in a state that throws at load. Do not restart those services; Task 14 tells the maintainer they need one.
+- Work directly on `main` (project rule). Commit after every task. Push only at the end of Task 15, after all four suites pass.
+- `skills/new-product-backlog/` is symlinked into the maintainer's live editors (ports 8770 and 8780). An edit to `editor.html` is served to them at once; a `server.py` change is not, until they restart. Never leave `editor.html` in a state that throws at load. Do not restart those services; Task 15 tells the maintainer they need one.
 - The backlog JSON is written only through `core`. Never Edit, Write or `sed` it.
 - Commit the factory's own files by explicit path only, through `gitsync.Committer`. Never `git add -A`, `git add .`, `commit -a`, never push from code, never `--no-verify`.
 - `backlog.py` subcommands take the backlog path as a positional argument. For the new group the shape is `backlog.py factory <action> <path> [...]`.
 - `editor.html`: build DOM with `h()` and `textContent`, never `innerHTML` with data. `function () {}`, not arrows. Two-space indent. A pure helper between `// <name>` and `// </name>` sentinels must reference nothing outside itself.
 - All factory timestamps are UTC, written `YYYY-MM-DDTHH:MM:SSZ`.
 - Never start a real `claude` run from a test. Tests pass a fake runner or a fake binary.
+- From Task 14 on, a test that ticks sets `BACKLOG_FACTORY_MACHINE_DIR` to a temporary directory, so it never touches the real machine folder or a real factory's place in the queue.
 - CLI interface version goes `1.1` → `1.2`. Plugin version goes `0.12.0` → `0.13.0` in all three fields.
 - Tests to run before the push (all four):
   ```bash
@@ -47,6 +48,17 @@
 | `D/factory/runs/<run-id>/result.json` | ignored | a stage run's result file; removed after 7 days |
 | `D/factory/launchd.log` | ignored | launchd's stdout and stderr for the job; trimmed at 1 MB |
 
+**The machine folder.** One folder per user, outside every project: `~/.claude/product-backlog-factory/` (or `$BACKLOG_FACTORY_MACHINE_DIR`). It is shared by every factory on the computer and holds nothing a project owns.
+
+| Path | Holds |
+|---|---|
+| `config.json` | optional, written by hand: `{"maxConcurrentRuns": 1}` |
+| `queue.json` | which factories are waiting for a run slot and since when; which hold one |
+| `queue.lock` | a lock held for milliseconds around `queue.json` |
+| `slot-1.lock` … `slot-N.lock` | the run slots; a tick holds one for a whole run (`flock`) |
+
+**Several factories on one computer.** One model run at a time across all of them, taken in turn (spec decision 12). The launchd jobs are not staggered: every job is loaded at login, so ticks fire together, and that is harmless because a tick that starts no run costs one short Python process. The limit is on runs.
+
 **Schema version.** A new backlog file is still written as version 1. The file becomes version 2 the first time an item is given a `factory` object, and stays 2. A project that never uses the factory keeps a file every older copy of the CLI can read.
 
 **The login test.** A daily probe: one `claude -p "Reply with exactly: OK"` on the cheapest model with no tools, started by the tick like any other run. Its outcome, usage and the login's expiry date are recorded. A week of green probes under launchd is the test; `factory doctor` reports it.
@@ -69,12 +81,13 @@ All new Python lives in `skills/new-product-backlog/scripts/`, flat, like the mo
 | `factory_runner.py` (new) | Start one `claude -p` run with a scrubbed environment and a hard timeout; parse its result. Knows nothing about the backlog. |
 | `factory.py` (new) | The tick: lock, recover, upkeep, admission, pick work, run, judge, settle. Also `stop`, `resume`, `set_stage`, `leave`, `status`. |
 | `factory_install.py` (new) | The launchd job (label, plist, install, uninstall) and `doctor`. |
+| `factory_machine.py` (new) | The run slot and waiting list shared by every factory on the machine. Knows nothing about the backlog. |
 | `backlog.py` (modify) | The `factory` subcommand group; version 1.2; mutating commands take `core.write_lock`. |
 | `prioritize.py` (modify) | `owned_paths()` gains the factory's two committed files. |
 | `server.py` (modify) | `GET /api/factory`, `POST /api/factory/stop`, `POST /api/factory/resume`, `PUT /api/factory/config`; handlers take `core.write_lock`. |
 | `templates/editor.html` (modify) | The Factory tab, `factoryHealth()` pure helper, generalised `setView()`. |
 
-Tests, one file per module: `tests/new_product_backlog_factory_row_test.py`, `..._write_lock_test.py`, `..._factory_windows_test.py`, `..._factory_store_test.py`, `..._factory_events_test.py`, `..._factory_runner_test.py`, `..._factory_tick_test.py`, `..._factory_ops_test.py`, `..._factory_cli_test.py`, `..._factory_install_test.py`; additions to `tests/new_product_backlog_server_test.py`, `tests/new_product_backlog_schema_test.py`, `tests/new_product_backlog_prioritize_test.py`, `tests/new_product_backlog_core_test.py` and `tests/editor_prompts.test.mjs`.
+Tests, one file per module: `tests/new_product_backlog_factory_row_test.py`, `..._write_lock_test.py`, `..._factory_windows_test.py`, `..._factory_store_test.py`, `..._factory_events_test.py`, `..._factory_runner_test.py`, `..._factory_tick_test.py`, `..._factory_ops_test.py`, `..._factory_cli_test.py`, `..._factory_install_test.py`, `..._factory_machine_test.py`; additions to `tests/new_product_backlog_server_test.py`, `tests/new_product_backlog_schema_test.py`, `tests/new_product_backlog_prioritize_test.py`, `tests/new_product_backlog_core_test.py` and `tests/editor_prompts.test.mjs`.
 
 Every new Python test file starts with this header (shown once here, repeated in each task):
 
@@ -5002,7 +5015,660 @@ git commit -m "feat(editor): Factory tab: health, parked items, board, record, e
 
 ---
 
-### Task 14: Docs, version bump, full test run, push, and the hand-off to the pilot
+### Task 14: One run at a time across the machine
+
+One computer can run a factory for each of several projects, each with its own launchd job. launchd loads every job at login, so their ticks fire in the same second, and without this task three projects would start three headless runs together. Offsetting the start times would not help: a run lasts far longer than any offset. This task limits the thing that costs CPU and memory, a model run, to one at a time across every factory of this user on this machine, taken in turn.
+
+**Files:**
+- Create: `skills/new-product-backlog/scripts/factory_machine.py`
+- Modify: `skills/new-product-backlog/scripts/factory.py` (`_tick`)
+- Modify: `skills/new-product-backlog/scripts/backlog.py` (`_factory_lines`)
+- Modify: `skills/new-product-backlog/templates/editor.html` (`factoryHealth`, one CSS rule)
+- Modify: `tests/new_product_backlog_factory_tick_test.py`, `tests/new_product_backlog_factory_cli_test.py`, `tests/editor_prompts.test.mjs`
+- Test: `tests/new_product_backlog_factory_machine_test.py` (create)
+
+**Interfaces:**
+- Consumes: `factory_store.iso`, `factory_store.write_json`; in `factory.py`, `_recover`, `_upkeep`, `_refuse`, `_next_work`, `_run`, `_project_root`, `windows.blocks`.
+- Produces:
+  - `factory_machine.ENV == "BACKLOG_FACTORY_MACHINE_DIR"`; `machine_dir() -> Path`, which is `$BACKLOG_FACTORY_MACHINE_DIR` or `~/.claude/product-backlog-factory`.
+  - `max_runs() -> int` — `maxConcurrentRuns` from `<machine dir>/config.json`; 1 when the file is missing, unreadable or out of the range 1 to 8.
+  - `turn(backlog_path, name: str, now: datetime, tick_minutes: int)` — a context manager. Yields `{"held": True, "detail": None}` and holds a run slot for the `with` block, or yields `{"held": False, "detail": str}` at once. It never waits.
+  - `withdraw(backlog_path) -> None` — take a factory off the waiting list.
+  - `factory.tick` gains one outcome, `{"outcome": "machine", "detail": str}`, with `state["refused"]["check"] == "machine"`.
+  - `factoryHealth` gains the state `waiting`, between `blackout` and `idle`.
+- Files in the machine folder: `config.json` (optional, written by hand), `queue.json`, `queue.lock`, `slot-1.lock` to `slot-N.lock`.
+
+**The rule for turns.** A factory that asks and is not given a slot goes on a waiting list with the time it first asked. A factory is not given a slot while another has been waiting since an earlier time. An entry lapses two of its factory's tick intervals plus one minute after that factory last asked. A factory whose tick decides not to ask (off, stopped, nothing to do, blackout) is taken off the list at that tick.
+
+- [ ] **Step 1: Write the failing tests for the module**
+
+Create `tests/new_product_backlog_factory_machine_test.py`:
+
+```python
+"""The machine-wide run slot. Every test points the machine folder at a
+temporary directory: a test must never queue behind, or block, a real factory
+running on the computer it runs on."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import factory_machine as machine  # noqa: E402
+
+NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
+# A separate process that takes the slot and sits on it until it is killed.
+HOLDER = """
+import sys, time
+from datetime import datetime, timezone
+sys.path.insert(0, sys.argv[1])
+import factory_machine
+with factory_machine.turn(sys.argv[2], "holder", datetime.now(timezone.utc), 10) as turn:
+    print("held" if turn["held"] else "refused", flush=True)
+    time.sleep(60)
+"""
+
+
+def later(minutes):
+    return NOW + timedelta(minutes=minutes)
+
+
+class Machine(unittest.TestCase):
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        base = Path(self._dir.name).resolve()
+        self.dir = base / "machine"
+        self._before = os.environ.get(machine.ENV)
+        os.environ[machine.ENV] = str(self.dir)
+        self.a = base / "alpha" / "product-backlog.json"
+        self.b = base / "beta" / "product-backlog.json"
+        self.c = base / "gamma" / "product-backlog.json"
+
+    def tearDown(self):
+        if self._before is None:
+            os.environ.pop(machine.ENV, None)
+        else:
+            os.environ[machine.ENV] = self._before
+        self._dir.cleanup()
+
+    def ask(self, path, name, now=NOW, tick=10):
+        """Ask for a turn and give it straight back. Returns what turn() said."""
+        with machine.turn(path, name, now, tick) as turn:
+            return dict(turn)
+
+    def queue(self):
+        return json.loads((self.dir / "queue.json").read_text())
+
+
+class FolderTest(Machine):
+    def test_the_folder(self):
+        self.assertEqual(machine.machine_dir(), self.dir)
+        del os.environ[machine.ENV]
+        self.assertEqual(machine.machine_dir(),
+                         Path.home() / ".claude" / "product-backlog-factory")
+
+    def test_the_limit(self):
+        self.assertEqual(machine.max_runs(), 1)                 # no file
+        self.dir.mkdir(parents=True)
+        for text, expected in (('{"maxConcurrentRuns": 2}', 2), ('{"maxConcurrentRuns": 8}', 8),
+                               ('{"maxConcurrentRuns": 0}', 1), ('{"maxConcurrentRuns": 9}', 1),
+                               ('{"maxConcurrentRuns": "2"}', 1),
+                               ('{"maxConcurrentRuns": true}', 1),
+                               ("{}", 1), ("[2]", 1), ("{not json", 1)):
+            (self.dir / "config.json").write_text(text)
+            self.assertEqual(machine.max_runs(), expected, text)
+
+
+class TurnTest(Machine):
+    def test_a_free_machine_grants_the_turn(self):
+        with machine.turn(self.a, "alpha", NOW, 10) as turn:
+            self.assertEqual(turn, {"held": True, "detail": None})
+            self.assertEqual(self.queue()["running"], {"1": {
+                "name": "alpha", "path": str(self.a), "since": "2026-12-14T15:00:00Z"}})
+        self.assertEqual(self.queue(), {"waiting": {}, "running": {}})
+
+    def test_a_second_factory_is_refused_while_one_runs(self):
+        with machine.turn(self.a, "alpha", NOW, 10):
+            self.assertEqual(self.ask(self.b, "beta"), {
+                "held": False,
+                "detail": "another factory is running on this machine (alpha)"})
+            self.assertEqual(self.queue()["waiting"], {str(self.b): {
+                "name": "beta", "since": "2026-12-14T15:00:00Z",
+                "expires": "2026-12-14T15:21:00Z"}})
+        self.assertTrue(self.ask(self.b, "beta", later(1))["held"])
+        self.assertEqual(self.queue()["waiting"], {})
+
+    def test_the_longest_waiting_factory_goes_first(self):
+        with machine.turn(self.a, "alpha", NOW, 10):
+            self.ask(self.b, "beta", later(1))
+            self.ask(self.c, "gamma", later(2))
+        self.assertEqual(self.ask(self.c, "gamma", later(3)), {
+            "held": False, "detail": "waiting for its turn on this machine, behind beta"})
+        self.assertTrue(self.ask(self.b, "beta", later(4))["held"])
+        self.assertTrue(self.ask(self.c, "gamma", later(5))["held"])
+
+    def test_the_factory_that_just_ran_gives_way_to_one_that_waited(self):
+        with machine.turn(self.a, "alpha", NOW, 10):
+            self.ask(self.b, "beta", later(5))
+        again = self.ask(self.a, "alpha", later(10))
+        self.assertFalse(again["held"])
+        self.assertIn("behind beta", again["detail"])
+        self.assertTrue(self.ask(self.b, "beta", later(15))["held"])
+        self.assertTrue(self.ask(self.a, "alpha", later(20))["held"])
+
+    def test_a_waiting_entry_lapses_when_its_factory_stops_asking(self):
+        with machine.turn(self.a, "alpha", NOW, 10):
+            self.ask(self.b, "beta")                      # kept until 15:21
+        self.assertFalse(self.ask(self.a, "alpha", later(20))["held"])
+        self.assertTrue(self.ask(self.a, "alpha", later(21))["held"])
+
+    def test_the_wait_is_kept_for_two_of_the_factorys_own_ticks(self):
+        with machine.turn(self.a, "alpha", NOW, 10):
+            self.ask(self.b, "beta", tick=30)
+            self.assertEqual(self.queue()["waiting"][str(self.b)]["expires"],
+                             "2026-12-14T16:01:00Z")
+
+    def test_withdraw(self):
+        with machine.turn(self.a, "alpha", NOW, 10):
+            self.ask(self.b, "beta")
+        machine.withdraw(self.b)
+        self.assertTrue(self.ask(self.a, "alpha", later(1))["held"])
+        machine.withdraw(self.c)                          # was not waiting: nothing happens
+
+    def test_two_slots(self):
+        self.dir.mkdir(parents=True)
+        (self.dir / "config.json").write_text('{"maxConcurrentRuns": 2}')
+        with machine.turn(self.a, "alpha", NOW, 10) as one:
+            with machine.turn(self.b, "beta", NOW, 10) as two:
+                self.assertTrue(one["held"] and two["held"])
+                self.assertEqual(self.ask(self.c, "gamma")["detail"],
+                                 "another factory is running on this machine (alpha, beta)")
+            self.assertTrue(self.ask(self.c, "gamma", later(1))["held"])
+
+    def test_an_error_inside_the_turn_still_frees_the_slot(self):
+        with self.assertRaises(RuntimeError):
+            with machine.turn(self.a, "alpha", NOW, 10):
+                raise RuntimeError("the run blew up")
+        self.assertTrue(self.ask(self.b, "beta")["held"])
+        self.assertEqual(self.queue()["running"], {})
+
+    def test_a_damaged_queue_file_is_started_again(self):
+        self.dir.mkdir(parents=True)
+        (self.dir / "queue.json").write_text("{not json")
+        self.assertTrue(self.ask(self.a, "alpha")["held"])
+        (self.dir / "queue.json").write_text(
+            '{"waiting": {"x": 5, "y": {"since": 1}}, "running": []}')
+        self.assertTrue(self.ask(self.a, "alpha")["held"])
+        self.assertEqual(self.queue(), {"waiting": {}, "running": {}})
+
+    def test_the_slot_is_freed_when_its_holder_is_killed(self):
+        holder = subprocess.Popen([sys.executable, "-c", HOLDER, str(SCRIPTS), str(self.a)],
+                                  stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), "held")
+            self.assertFalse(self.ask(self.b, "beta")["held"])
+            holder.kill()
+            holder.wait(timeout=10)
+            # Nothing tidied up after the holder; the kernel freed its lock.
+            self.assertTrue(self.ask(self.b, "beta", later(1))["held"])
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+                holder.wait(timeout=10)
+            holder.stdout.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
+```
+
+- [ ] **Step 2: Run them to see them fail**
+
+Run: `python3 -m unittest tests/new_product_backlog_factory_machine_test.py -v`
+Expected: `ModuleNotFoundError: No module named 'factory_machine'`.
+
+- [ ] **Step 3: Implement `factory_machine.py`**
+
+Create `skills/new-product-backlog/scripts/factory_machine.py`:
+
+```python
+# skills/new-product-backlog/scripts/factory_machine.py
+"""One run at a time across every factory on this machine. Pure stdlib.
+
+Each project has its own launchd job and its own tick lock, so three projects
+could start three headless runs at once. Before a tick starts a run it must
+hold one of this machine's run slots: a flock on a file in a folder that all
+of this user's factories share. The kernel frees a slot when the tick's
+process ends, however it ends, so a crash cannot leave one taken.
+
+Turns are fair. A factory that asked and got no slot goes on a waiting list,
+and a factory is given no slot while another has been waiting longer. A
+waiting entry lapses when its factory stops asking, so nobody waits long
+behind an absent one.
+
+  <machine dir>/config.json   {"maxConcurrentRuns": 1}; optional, written by hand
+  <machine dir>/queue.json    {"waiting": {...}, "running": {...}}
+  <machine dir>/queue.lock    held for milliseconds around queue.json
+  <machine dir>/slot-N.lock   held for a whole run
+
+The folder is ~/.claude/product-backlog-factory, or $BACKLOG_FACTORY_MACHINE_DIR.
+Every test sets that variable, so a test never touches the real folder.
+
+Times in queue.json are the factory's UTC strings (YYYY-MM-DDTHH:MM:SSZ),
+which sort as text; they are compared as text and never parsed.
+"""
+from __future__ import annotations
+
+import json
+import os
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import factory_store as store
+
+try:
+    import fcntl
+except ImportError:              # no flock on this platform: every turn is granted
+    fcntl = None
+
+ENV = "BACKLOG_FACTORY_MACHINE_DIR"
+MAX_RUNS_LIMIT = 8
+
+
+def machine_dir() -> Path:
+    override = os.environ.get(ENV)
+    return Path(override) if override else Path.home() / ".claude" / "product-backlog-factory"
+
+
+def max_runs() -> int:
+    """How many runs may be going at once on this machine. 1 unless
+    config.json says otherwise; anything unreadable or out of range is 1."""
+    try:
+        text = (machine_dir() / "config.json").read_text(encoding="utf-8")
+        value = json.loads(text)["maxConcurrentRuns"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return 1
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 1
+    return value if 1 <= value <= MAX_RUNS_LIMIT else 1
+
+
+def _load_queue(directory: Path) -> dict:
+    try:
+        queue = json.loads((directory / "queue.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        queue = {}
+    if not isinstance(queue, dict):
+        queue = {}
+    for key in ("waiting", "running"):
+        if not isinstance(queue.get(key), dict):
+            queue[key] = {}
+    return queue
+
+
+@contextmanager
+def _queue(directory: Path):
+    """queue.json, read and written back under a lock held for milliseconds."""
+    directory.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(directory / "queue.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        queue = _load_queue(directory)
+        yield queue
+        store.write_json(directory / "queue.json", queue)
+    finally:
+        os.close(fd)
+
+
+def _try_slot(directory: Path, limit: int):
+    """A free slot as (number, fd), or None when every slot is taken."""
+    for number in range(1, limit + 1):
+        fd = os.open(str(directory / f"slot-{number}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            continue
+        return number, fd
+    return None
+
+
+@contextmanager
+def turn(backlog_path, name: str, now: datetime, tick_minutes: int):
+    """Ask for a run slot. Yields {"held": True, "detail": None} and keeps the
+    slot for the `with` block, or yields {"held": False, "detail": why} at
+    once. It never waits: a refused factory asks again on its next tick."""
+    if fcntl is None:
+        yield {"held": True, "detail": None}
+        return
+    directory = machine_dir()
+    key = str(Path(backlog_path).resolve())
+    stamp = store.iso(now)
+    slot = None
+    detail = None
+    with _queue(directory) as queue:
+        # Entries still in force. A damaged or lapsed one is dropped.
+        waiting = {k: v for k, v in queue["waiting"].items()
+                   if isinstance(v, dict) and isinstance(v.get("since"), str)
+                   and str(v.get("expires", "")) > stamp}
+        mine = waiting.pop(key, None)
+        since = mine["since"] if mine else stamp
+        ahead = sorted((v["since"], str(v.get("name") or k))
+                       for k, v in waiting.items() if v["since"] < since)
+        if ahead:
+            detail = f"waiting for its turn on this machine, behind {ahead[0][1]}"
+        else:
+            slot = _try_slot(directory, max_runs())
+            if slot is None:
+                names = sorted(str(v.get("name") or "?")
+                               for v in queue["running"].values() if isinstance(v, dict))
+                detail = "another factory is running on this machine"
+                if names:
+                    detail += f" ({', '.join(names)})"
+        if slot is None:
+            waiting[key] = {"name": name, "since": since,
+                            "expires": store.iso(now + timedelta(minutes=2 * tick_minutes + 1))}
+        else:
+            queue["running"][str(slot[0])] = {"name": name, "path": key, "since": stamp}
+        queue["waiting"] = waiting
+    if slot is None:
+        yield {"held": False, "detail": detail}
+        return
+    try:
+        yield {"held": True, "detail": None}
+    finally:
+        os.close(slot[1])                    # this is what frees the slot
+        with _queue(directory) as queue:
+            # Only our own note: by now another factory may hold this slot.
+            if (queue["running"].get(str(slot[0])) or {}).get("path") == key:
+                del queue["running"][str(slot[0])]
+
+
+def withdraw(backlog_path) -> None:
+    """Take a factory off the waiting list: it is no longer asking."""
+    if fcntl is None:
+        return
+    key = str(Path(backlog_path).resolve())
+    with _queue(machine_dir()) as queue:
+        queue["waiting"].pop(key, None)
+```
+
+- [ ] **Step 4: Run the tests to see them pass**
+
+Run: `python3 -m unittest tests/new_product_backlog_factory_machine_test.py -v`
+Expected: 13 tests, `OK`.
+
+- [ ] **Step 5: Isolate the tick tests, and write the failing tick tests**
+
+Every tick test from now on must point the machine folder at its own temporary directory. Otherwise a test that starts a run would queue behind a real factory on this computer, and block one.
+
+In `tests/new_product_backlog_factory_tick_test.py`, add this import after `import factory_events as events  # noqa: E402`:
+
+```python
+import factory_machine as machine  # noqa: E402
+```
+
+Replace `Project.setUp` and `Project.tearDown` with:
+
+```python
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.root = Path(self._dir.name).resolve()
+        self.path = self.root / "docs" / "backlog" / "product-backlog.json"
+        core.init(self.path)
+        self.specs = []
+        # Never the real machine folder: see factory_machine.py.
+        self.machine_dir = self.root / "machine"
+        self._machine_before = os.environ.get(machine.ENV)
+        os.environ[machine.ENV] = str(self.machine_dir)
+
+    def tearDown(self):
+        if self._machine_before is None:
+            os.environ.pop(machine.ENV, None)
+        else:
+            os.environ[machine.ENV] = self._machine_before
+        self._dir.cleanup()
+```
+
+Append this class above the file's `if __name__ == "__main__":` line:
+
+```python
+class MachineTest(Project):
+    """Several factories on one computer take turns at the run slot."""
+
+    def other(self):
+        """Another project's backlog on the same machine."""
+        return self.root / "other" / "docs" / "backlog" / "product-backlog.json"
+
+    def test_no_run_starts_while_another_factory_has_the_slot(self):
+        self.configure(enabled=True)                      # the daily probe is due
+        with machine.turn(self.other(), "other", NOW, 10) as held:
+            self.assertTrue(held["held"])
+            result = self.tick()
+        self.assertEqual(result, {
+            "outcome": "machine",
+            "detail": "another factory is running on this machine (other)"})
+        self.assertEqual(self.specs, [])
+        self.assertEqual(self.state()["refused"]["check"], "machine")
+        # The slot is free on the next tick, and this factory has waited longest.
+        self.assertEqual(self.tick(now=NOW + timedelta(minutes=10))["outcome"], "ran")
+        self.assertEqual(len(self.specs), 1)
+        self.assertIsNone(self.state()["refused"])
+
+    def test_a_long_wait_is_one_line_in_the_log(self):
+        self.configure(enabled=True)
+        with machine.turn(self.other(), "other", NOW, 10):
+            self.tick()
+            self.tick(now=NOW + timedelta(minutes=10))
+        self.assertEqual(self.types().count("tick-refused"), 1)
+
+    def test_the_slot_is_held_for_the_whole_run(self):
+        self.configure(enabled=True)
+        seen = []
+
+        def during(spec, on_start, on_heartbeat):
+            with machine.turn(self.other(), "other", NOW, 10) as turn:
+                seen.append(dict(turn))
+
+        self.assertEqual(self.tick(runner=self.runner(during=during))["outcome"], "ran")
+        self.assertEqual(seen, [{
+            "held": False,
+            "detail": f"another factory is running on this machine ({self.root.name})"}])
+        # And it is given back afterwards.
+        with machine.turn(self.other(), "other", NOW + timedelta(minutes=1), 10) as turn:
+            self.assertTrue(turn["held"])
+
+    def test_a_factory_that_stops_asking_leaves_the_queue(self):
+        self.configure(enabled=True)
+        with machine.turn(self.other(), "other", NOW, 10):
+            self.assertEqual(self.tick()["outcome"], "machine")
+        self.configure(enabled=False)                     # switched off while waiting
+        self.assertEqual(self.tick(now=NOW + timedelta(minutes=10))["outcome"], "disabled")
+        # Had it stayed on the list, the other factory would be told to wait behind it.
+        with machine.turn(self.other(), "other", NOW + timedelta(minutes=11), 10) as turn:
+            self.assertTrue(turn["held"])
+
+    def test_a_tick_that_starts_nothing_never_touches_the_machine_folder(self):
+        self.assertEqual(self.tick()["outcome"], "disabled")
+        self.configure(enabled=True, probe=NO_PROBE)
+        self.assertEqual(self.tick()["outcome"], "idle")
+        # With the probe due again, and NOW inside the window.
+        self.configure(probe=store.DEFAULT_CONFIG["probe"], blackout=MARKET)
+        self.assertEqual(self.tick()["outcome"], "blackout")
+        self.assertFalse(self.machine_dir.exists())
+```
+
+Run: `python3 -m unittest tests/new_product_backlog_factory_tick_test.py -v`
+Expected: the first four `MachineTest` tests fail (the tick does not know the slot yet, so the first reports `'ran' != 'machine'`); the fifth and all 33 earlier tests pass.
+
+- [ ] **Step 6: Take the turn in the tick**
+
+In `skills/new-product-backlog/scripts/factory.py`, add the import after `import factory_events as events`:
+
+```python
+import factory_machine as machine
+```
+
+In the module docstring, replace steps 5 and 6 of the list with:
+
+```
+  5. refuse if a blackout window is open, or would open during the run
+  6. take this machine's run slot, or leave: another project's factory is
+     running, or has waited longer (factory_machine.py)
+  7. start the run, wait for it, judge its result, write what changed
+```
+
+Replace the whole of `_tick` with these two functions:
+
+```python
+def _tick(path, cfg, state, runner, clock, stages) -> dict:
+    now = clock()
+    was_waiting = (state.get("refused") or {}).get("check") == "machine"
+    result = _admit(path, cfg, state, runner, clock, stages, now)
+    if was_waiting and result["outcome"] not in ("ran", "machine"):
+        # It was in the machine's queue and has stopped asking. Leave the
+        # queue now, so no other factory waits behind this one.
+        machine.withdraw(path)
+    return result
+
+
+def _admit(path, cfg, state, runner, clock, stages, now) -> dict:
+    """Every check between a tick and a run, in order, then the run."""
+    _recover(path, cfg, state, now)
+    _upkeep(path, cfg, state, now)
+    if not cfg["enabled"]:
+        return _refuse(path, state, now, "disabled", "the factory is switched off")
+    stop = store.stopped(path)
+    if stop is not None:
+        return _refuse(path, state, now, "stopped", f"stopped by {stop['by']}")
+    work = _next_work(path, cfg, state, now, stages)
+    if work is None:
+        state["refused"] = None
+        return {"outcome": "idle"}
+    block = windows.blocks(cfg["blackout"], now, work["spec"]["timeoutSeconds"])
+    if block is not None:
+        if block["reason"] == "inside":
+            detail = "in a blackout window until " + store.iso(block["until"])
+        else:
+            detail = "a blackout window opens at " + store.iso(block["startsAt"])
+        return _refuse(path, state, now, "blackout", detail)
+    # Last, because it is the only check shared with other projects: a
+    # factory that its own checks would refuse must not take up a place.
+    with machine.turn(path, _project_root(path).name, now, cfg["tickMinutes"]) as turn:
+        if not turn["held"]:
+            return _refuse(path, state, now, "machine", turn["detail"])
+        state["refused"] = None
+        return _run(path, cfg, state, runner, clock, work, now)
+```
+
+Run: `python3 -m unittest tests/new_product_backlog_factory_tick_test.py tests/new_product_backlog_factory_ops_test.py -v`
+Expected: 38 + 9 tests, `OK`.
+
+- [ ] **Step 7: Say so in `factory status`**
+
+In `tests/new_product_backlog_factory_cli_test.py`, add this test to `FactoryCliTest`:
+
+```python
+    def test_status_says_when_it_is_waiting_for_the_machine(self):
+        self.ok("enable")
+        state = self.path.parent / "factory" / "state.json"
+        state.write_text(json.dumps({"refused": {
+            "check": "machine", "at": "2026-12-14T15:00:00Z",
+            "detail": "another factory is running on this machine (nibmate)"}}))
+        self.assertEqual(
+            self.ok("status").splitlines()[0],
+            "factory: waiting, another factory is running on this machine (nibmate)")
+```
+
+Run: `python3 -m unittest tests/new_product_backlog_factory_cli_test.py -v`
+Expected: the new test fails with `'factory: idle' != 'factory: waiting, ...'`.
+
+In `backlog.py`, in `_factory_lines`, replace:
+
+```python
+    else:
+        head = "idle"
+```
+
+with:
+
+```python
+    elif (state.get("refused") or {}).get("check") == "machine":
+        head = "waiting, " + state["refused"]["detail"]
+    else:
+        head = "idle"
+```
+
+Run the same command again. Expected: 10 tests, `OK`.
+
+- [ ] **Step 8: Say so in the Factory tab**
+
+`editor.html` is live for the maintainer's editors as soon as it is saved; make both edits, then run the suites at once.
+
+In `tests/editor_prompts.test.mjs`, add directly above the final `console.log(` line:
+
+```js
+/* ---------- factoryHealth: waiting for the machine's run slot ---------- */
+const queued = fx({ state: { lastTick: "2026-12-14T14:55:00Z", run: null, refused: {
+  check: "machine", at: "2026-12-14T14:55:00Z",
+  detail: "another factory is running on this machine (nibmate)" } } });
+assert.equal(factoryHealth(queued, T).state, "waiting");
+assert.equal(factoryHealth(queued, T).label, "Waiting for its turn");
+// An open blackout window outranks it; a refusal for another reason is not "waiting".
+assert.equal(factoryHealth(Object.assign({}, queued,
+  { blackout: { active: true, until: "u", next: null } }), T).state, "blackout");
+assert.equal(factoryHealth(fx({ state: { lastTick: "2026-12-14T14:55:00Z", run: null,
+  refused: { check: "blackout", at: null, detail: "x" } } }), T).state, "idle");
+```
+
+Run: `node tests/editor_prompts.test.mjs`
+Expected: `AssertionError`, `'idle' !== 'waiting'`.
+
+In `editor.html`, inside `factoryHealth`, replace its last line, `return { state: "idle", label: "Idle", detail: "Nothing is ready to run." };`, with:
+
+```js
+  if (st.refused && st.refused.check === "machine") {
+    return { state: "waiting", label: "Waiting for its turn",
+      detail: "Another factory on this computer is running, or has waited longer. Only one runs at a time." };
+  }
+  return { state: "idle", label: "Idle", detail: "Nothing is ready to run." };
+```
+
+In the Factory view's CSS, replace `.fx-state.blackout, .fx-state.off { --c: var(--st-pending); }` with:
+
+```css
+.fx-state.blackout, .fx-state.waiting, .fx-state.off { --c: var(--st-pending); }
+```
+
+The health panel already prints the tick's own reason ("Not starting work: another factory is running on this machine (nibmate)."), so the tab names the factory that has the slot without further changes.
+
+Run: `node tests/editor_filters.test.mjs && node tests/editor_prompts.test.mjs && node tests/parse_feature_cell.test.mjs`
+Expected: three lines ending `all assertions passed`.
+
+- [ ] **Step 9: Run every Python test, then commit**
+
+Run: `python3 -m unittest discover -s tests -p "*_test.py"`
+Expected: `OK`.
+
+```bash
+git add skills/new-product-backlog/scripts/factory_machine.py tests/new_product_backlog_factory_machine_test.py
+git commit -m "feat(factory): one run at a time across the machine, taken in turn" -- \
+  skills/new-product-backlog/scripts/factory_machine.py skills/new-product-backlog/scripts/factory.py \
+  skills/new-product-backlog/scripts/backlog.py skills/new-product-backlog/templates/editor.html \
+  tests/new_product_backlog_factory_machine_test.py tests/new_product_backlog_factory_tick_test.py \
+  tests/new_product_backlog_factory_cli_test.py tests/editor_prompts.test.mjs
+```
+
+---
+
+### Task 15: Docs, version bump, full test run, push, and the hand-off to the pilot
 
 **Files:**
 - Modify: `skills/new-product-backlog/SKILL.md`
@@ -5023,12 +5689,14 @@ In `skills/new-product-backlog/SKILL.md`, in the bullet that says `--version` pr
 
 `backlog.py factory ...` (CLI 1.2) is the start of an unattended factory that works backlog items on a schedule. This release ships the launcher and its status tab; it does not yet groom or build anything.
 
-- `factory tick <path>` is one launcher pass, and is what launchd runs every ten minutes. It takes the project's lock, refuses if the factory is switched off, stopped, or in a blackout window, and otherwise starts at most one headless `claude -p` run. Today the only run is a daily login probe on the cheapest model. It prints nothing unless a run happened.
+- `factory tick <path>` is one launcher pass, and is what launchd runs every ten minutes. It takes the project's lock, refuses if the factory is switched off, stopped, or in a blackout window, waits its turn if another project's factory on the same computer is running, and otherwise starts at most one headless `claude -p` run. Today the only run is a daily login probe on the cheapest model. It prints nothing unless a run happened.
 - `factory status <path> [--json]`, `factory stop`, `factory resume`, `factory enable`, `factory disable`, `factory config <path> [--set FILE]`.
 - `factory set-stage <path> <id> <stage>` and `factory leave <path> <id>` put an item into the factory, move it, unpark it, or take it out.
 - `factory launchd <path> install|uninstall|print` manages the launchd job. `factory doctor <path> [--probe]` checks the project is ready; `--probe` starts one real run.
 
 An item the factory is working on carries a `factory` object (`stage`, `stageSince`, `attempts`, and when parked `parkedFrom`, `parkedReason`, `lastError`). The file's `schemaVersion` becomes 2 the first time an item gets one; a project that never uses the factory stays at 1. Do not write the object yourself: use `set-stage` and `leave`.
+
+Several projects on one computer can each run a factory. Only one run goes at a time across all of them, in turn: a factory that had to wait goes ahead of one that has just run. `factory status` says `waiting` and names the factory that has the slot. The limit can be raised by hand in `~/.claude/product-backlog-factory/config.json` (`{"maxConcurrentRuns": 2}`).
 
 Settings live in `docs/backlog/factory/config.json` (committed). State, the event log and run results live beside it and are git-ignored. The event log is one file per month, compressed after three months and deleted after twelve, with daily totals kept in `summary.json`.
 ```
@@ -5052,6 +5720,7 @@ The plan is a factory that works the backlog on a schedule and involves you only
 
 - **A launcher in plain Python.** launchd runs `backlog.py factory tick <backlog>` every ten minutes. It decides in code whether anything may start; a model is only ever started for one narrow job.
 - **Guards.** One run at a time per project, a stop switch (the tab, the CLI, or `touch docs/backlog/factory/stop`), and blackout windows: days and hours, in a named timezone, when nothing starts and nothing would merge. A run is not started if it could still be going when a window opens.
+- **Several projects, one computer.** Each project has its own factory and launchd job, and only one of them runs a model at a time. They take turns, so a project with a long queue cannot shut the others out. The Factory tab shows "Waiting for its turn" and which factory has the slot.
 - **A daily login check.** One tiny headless run on the cheapest model, to prove an unattended run can log in on your subscription. The tab shows the result and when the login expires.
 - **A log that looks after itself.** One event file per month, compressed after three months, deleted after twelve; daily totals are kept.
 - **Off until you switch it on.**
@@ -5067,7 +5736,7 @@ python3 skills/new-product-backlog/scripts/backlog.py factory status "$F"
 Factory runs never see `ANTHROPIC_API_KEY`, so they stay on your Claude subscription. Turn extra-usage credits off in your Claude account before leaving the factory unattended: a headless run can bill to them without asking.
 ```
 
-In the "Repo layout" section, add the six new scripts to the `scripts/` listing in the same style as its neighbours: `factory.py` (the launcher), `factory_store.py` (config, state, stop switch, lock), `factory_events.py` (event log), `factory_windows.py` (blackout windows), `factory_runner.py` (one headless run), `factory_install.py` (launchd job and doctor).
+In the "Repo layout" section, add the seven new scripts to the `scripts/` listing in the same style as its neighbours: `factory.py` (the launcher), `factory_store.py` (config, state, stop switch, lock), `factory_events.py` (event log), `factory_windows.py` (blackout windows), `factory_runner.py` (one headless run), `factory_install.py` (launchd job and doctor), `factory_machine.py` (the run slot shared by every factory on the computer).
 
 - [ ] **Step 3: `CLAUDE.md`**
 
@@ -5093,6 +5762,14 @@ core loop; real stages arrive with sub-projects 3 to 6.
   is what stops one overwriting the other. It is not re-entrant: take it once, outermost.
 - **`factory.SKIP_STAGES` (`decide`, `done`, `parked`) are never run**, whatever handlers
   exist. An item waiting on the operator must not be picked up by a handler by mistake.
+- **One run at a time across the machine** (`factory_machine.py`). The slot is a `flock`
+  held by the tick's process for the whole run, in `~/.claude/product-backlog-factory/`.
+  It is the last admission check, so a factory its own checks would refuse never takes a
+  place in the queue. Do not replace it with staggered launchd start times: a run
+  outlasts any offset.
+- **A test that ticks sets `BACKLOG_FACTORY_MACHINE_DIR`** to a temporary directory. The
+  maintainer's real factories run on this computer; a test that used the real folder
+  would wait behind them, or hold them up.
 - **A recorded pid is trusted only inside its run's time limit** (`_kill_run`). Do not
   widen that: a stale pid may belong to something else by then.
 - **Two files are committed** (`factory/config.json`, `factory/.gitignore`) and are in
@@ -5152,7 +5829,8 @@ Expected: the push succeeds. `git status --short` shows nothing from this work (
 These change the maintainer's machine or account, so say them and do them only on a go-ahead:
 
 1. **Their two running editors need a restart** to serve `/api/factory`: `com.subhadip.backlog-editor` (port 8770) and `com.subhadip.nibmate-backlog-editor` (port 8780). Until then the Factory tab in those editors shows "Could not load the factory". The restart is `launchctl kickstart -k "gui/$(id -u)/<label>"`; check with `curl http://127.0.0.1:<port>/api/factory`.
-2. **The pilot on this repo.** This repo has no JSON backlog yet, so the pilot starts by creating one:
+2. **Factories for the other two projects.** Day Trading Bot and the news analysis app each get their own job with the same three commands as the pilot below, run with their own backlog path. Nothing has to be configured for them to share the computer: all three use the same machine folder and take turns. Note that the trading bot's blackout window stops only its own factory; the other two can still run during market hours unless they are given the same window.
+3. **The pilot on this repo.** This repo has no JSON backlog yet, so the pilot starts by creating one:
 
    ```bash
    F=docs/backlog/product-backlog.json
@@ -5165,14 +5843,14 @@ These change the maintainer's machine or account, so say them and do them only o
    ```
 
    Then leave it for a week. Each day's first tick runs the login probe. `python3 $CLI factory status "$F"` and the Factory tab show whether it passed. Seven green days under launchd is the login test the spec asked for; a failure names the reason and is the first input to sub-project 2.
-3. **Extra-usage credits** should be off in their Claude account before the factory does more than probe.
+4. **Extra-usage credits** should be off in their Claude account before the factory does more than probe.
 
 ---
 
 ## Self-review notes (for the plan's author; nothing to execute)
 
-**Spec coverage for sub-project 1.** The `factory` object and schema bump: Task 1. State file: Task 4. Event log with rotation and summary: Task 5; purge and its daily trigger: Tasks 5 and 7. Config: Task 4. `factory tick` with lock, stop switch, blackout windows and watchdog: Tasks 4, 3, 7 and 8 (the watchdog's parts that exist yet: abandoned runs, repeated failures, log upkeep, old run folders). The launchd job: Task 11. The Factory tab: Tasks 12 and 13. File names and the launchd login test: settled at the top; the probe is Task 7 and its report is Task 11. The write rule (CLI core only, explicit-path commits, `owned_paths`, `_note`): Tasks 2, 4, 8 and 12. Testing section of the spec (runner as a parameter, isolation test, CDP check): Tasks 7, 8 and 13.
+**Spec coverage for sub-project 1.** The `factory` object and schema bump: Task 1. State file: Task 4. Event log with rotation and summary: Task 5; purge and its daily trigger: Tasks 5 and 7. Config: Task 4. `factory tick` with lock, stop switch, blackout windows and watchdog: Tasks 4, 3, 7 and 8 (the watchdog's parts that exist yet: abandoned runs, repeated failures, log upkeep, old run folders). The machine-wide run slot (spec decision 12): Task 14. The launchd job: Task 11. The Factory tab: Tasks 12 and 13. File names and the launchd login test: settled at the top; the probe is Task 7 and its report is Task 11. The write rule (CLI core only, explicit-path commits, `owned_paths`, `_note`): Tasks 2, 4, 8 and 12. Testing section of the spec (runner as a parameter, isolation test, CDP check): Tasks 7, 8 and 13.
 
 **Deliberately not here**, each named in the spec as another sub-project: the governor's reserve and share checks, the Budget panel, `--auto` skills, selection, triage, decisions, Telegram, worktrees, verify, review, merge, docs upkeep, the auditor, and the `/backlog-setup` factory step. The tab's "Needs you" panel shows parked items only until decisions and merges exist.
 
-**Names used across tasks:** `core.set_factory`, `core.write_lock`, `core.FACTORY_STAGES`; `factory_windows.validate/active/next_start/blocks`; `factory_store.*` as listed in Task 4; `factory_events.append/recent/add_to_days/load_summary/days/upkeep`; `factory_runner.run/usage/find_binary/new_session_id`; `factory.tick/probe_spec/stop/resume/set_stage/leave/status/STAGES/SKIP_STAGES/PROBE_PROMPT`; `factory_install.label/plist_path/plist/job/install/uninstall/doctor`.
+**Names used across tasks:** `core.set_factory`, `core.write_lock`, `core.FACTORY_STAGES`; `factory_windows.validate/active/next_start/blocks`; `factory_store.*` as listed in Task 4; `factory_events.append/recent/add_to_days/load_summary/days/upkeep`; `factory_runner.run/usage/find_binary/new_session_id`; `factory.tick/probe_spec/stop/resume/set_stage/leave/status/STAGES/SKIP_STAGES/PROBE_PROMPT`; `factory_install.label/plist_path/plist/job/install/uninstall/doctor`; `factory_machine.ENV/machine_dir/max_runs/turn/withdraw`.

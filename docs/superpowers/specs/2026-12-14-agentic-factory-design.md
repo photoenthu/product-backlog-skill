@@ -38,6 +38,7 @@ repo can't answer, a merge above the lowest risk tier, and the release.
 | 9 | Core shape | **One stage per run, driven by a state machine in the launcher.** `build` is one run using the existing execution skill end to end. |
 | 10 | Event log growth | **Monthly files, compressed after three months, deleted after twelve.** Totals are rolled into a kept daily summary first. |
 | 11 | Quiet hours for the project | **Blackout windows**: a per-project list of days, times and a timezone in which no run starts and no auto-merge happens. |
+| 12 | Several factories on one computer | **One run at a time across the machine**, taken in turn. A tick must hold the machine's run slot before it starts a model; a factory that had to wait goes ahead of one that has just run. The limit is a machine setting, 1 by default. |
 
 Where the research argued against the plan as first stated, decisions 3, 4 and 5 are the
 outcome. The fourth point, a Claude agent reviewing Claude's work, is handled under
@@ -98,8 +99,10 @@ Everything is stdlib Python and the existing `editor.html`, as the repo is now.
    (code) follows it.
 6. Otherwise pick the next ready item and stage. Stages that are code (`verify`,
    `merge`) are done in the tick itself.
-7. For a model stage: start one `claude -p` run, wait for it within its timeout, validate
-   its result file, write the row through the CLI core, append events.
+7. For a model stage: take the machine's run slot, or leave and ask again on the next
+   tick (see "Several factories on one machine"). Then start one `claude -p` run, wait
+   for it within its timeout, validate its result file, write the row through the CLI
+   core, append events.
 
 Most ticks find nothing to do and use no tokens.
 
@@ -169,6 +172,10 @@ without the object is simply not in the factory.
 
 All of these live beside the backlog. Their names are fixed in sub-project 1.
 
+- **Machine folder** (outside every project, `~/.claude/product-backlog-factory/`): the
+  run slot and the waiting list shared by every factory this user runs on this machine,
+  and one optional setting, how many runs may be going at once.
+
 ### The write rule
 
 The backlog file exists only in the main checkout. Only the launcher and the editor
@@ -216,8 +223,43 @@ weekly reset.
 4. **Project share.** This week's ledger for the stage's model, plus the stage's cap,
    must fit inside the project's percentage for that model. (Runs only.)
 
+5. **Machine slot.** No other factory on this machine is running, and none has been
+   waiting longer. (Runs only. See "Several factories on one machine".)
+
 A refused run leaves the item where it is. The status tab shows which check refused it.
-The operator gets at most one notice a day.
+The operator gets at most one notice a day. Waiting for the machine slot is routine and
+sends no notice.
+
+### Several factories on one machine
+
+One computer can run a factory for each of several projects. Each has its own launchd
+job, config, lock, state and log, and they all start on the same clock: launchd loads
+every job at login, so their ticks fire in the same second. Left alone, three projects
+would start three headless runs together.
+
+Offsetting the start times does not prevent this. A build runs for much longer than any
+offset, so the runs would still overlap. What is limited is the thing that costs CPU and
+memory, a model run:
+
+- **A run slot.** Before a tick starts any run, the daily probe included, it takes a
+  lock on a file in the machine folder and holds it until the run ends. The kernel frees
+  it when the tick's process ends, however it ends, so a crash cannot leave it taken. A
+  tick that cannot get it starts nothing, records "waiting for the machine" and asks
+  again next tick. Ticks that start no run never touch the slot, so three ticks in the
+  same second cost three short Python processes.
+- **Turns.** A factory that was refused goes on a waiting list. A factory never starts
+  while another has been waiting longer, so one project with a long queue cannot shut
+  the others out: after each of its runs, whoever waited goes next. An entry lapses
+  when its factory stops asking (switched off, stopped, in a blackout window, nothing
+  left to do), so nobody waits behind an absent factory.
+- **The limit** is one run at a time. A machine with room for more can raise it in the
+  machine folder's config; it is a property of the computer, not of a project.
+- **Each project's own checks come first.** A factory in a blackout window or over its
+  share does not ask for the slot.
+
+The account's usage is shared in the same way: every factory draws on one subscription.
+Each project's share is its own setting, and the account reserve (check 3) is the check
+that spans them.
 
 **From a percentage to a number.** The governor samples the account meter around runs
 and learns how much cost-equivalent moves it one point, per model. For the first two
@@ -363,7 +405,8 @@ decision. The auditor's own veto rate is shown on the status tab.
 
 A view of the event log, the summary and the state:
 
-1. **Health**: running, stopped, in blackout or budget-refused; the current run with
+1. **Health**: running, stopped, in blackout, waiting for the machine or
+   budget-refused; the current run with
    item, stage and elapsed time. A "factory is not running" banner when the last tick is
    older than three intervals.
 2. **Needs you**: decisions waiting, PRs to merge, parked items, each linked.
@@ -408,7 +451,7 @@ Each is its own spec, plan and release, and is usable without the ones after it.
 
 | # | Sub-project | Delivers | Must settle in its own spec |
 |---|---|---|---|
-| 1 | Core loop and Factory tab | The `factory` object and schema bump, state file, event log with rotation and summary, config, `factory tick` with lock, stop switch, blackout windows and watchdog, the launchd job, the Factory tab | File names; the launchd login test (a job that runs a trivial headless prompt for a week) |
+| 1 | Core loop and Factory tab | The `factory` object and schema bump, state file, event log with rotation and summary, config, `factory tick` with lock, stop switch, blackout windows and watchdog, the machine-wide run slot, the launchd job, the Factory tab | File names; the launchd login test (a job that runs a trivial headless prompt for a week) |
 | 2 | Governor | Ledger, account-meter probe, rate learning, the admission checks, budget view | Which meter a headless run can read; what a run returns at the plan limit |
 | 3 | Front half | Factory mode for `auto-prioritize` and `backlog-analyzer`, daily selection, triage, all report-only at first | The readiness and checkability rubric; the one-way-door matcher |
 | 4 | Decisions | The questions skill, decision records, precedents, the Decisions tab, Telegram | Telegram details (button limits, one poller per token); precedent matching |
@@ -427,6 +470,10 @@ Each is its own spec, plan and release, and is usable without the ones after it.
 - Hidden scenario tests kept away from the build agent. The first version relies on
   `main`'s copy of existing tests, the profile's commands and the reviewer.
 - Market holidays in blackout windows.
+- Staggered start times for the launchd jobs. The run slot makes ticks that fire together
+  harmless, and an offset would not keep long runs apart.
+- A machine-wide blackout window. Each project sets its own; a window on one project
+  does not stop another project's factory on the same computer.
 - Version bumps and releases by the factory.
 
 ## Not yet verified
