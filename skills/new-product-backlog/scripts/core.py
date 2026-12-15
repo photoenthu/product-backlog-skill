@@ -15,7 +15,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 1            # what a new file is created with
+FACTORY_SCHEMA_VERSION = 2    # required once any item carries a factory object
+SCHEMA_VERSIONS = (SCHEMA_VERSION, FACTORY_SCHEMA_VERSION)
 STATUSES = ("new", "pending", "shipped", "discarded")
 PRIORITIES = ("critical", "high", "medium", "low")
 DEFAULT_STATUS = "new"
@@ -28,6 +30,14 @@ ITEM_KEYS = (
     "id", "name", "description", "status", "priority", "dependencies",
     "doNotBuildBefore", "artifacts", "notes", "createdAt", "updatedAt",
 )
+
+# Present only on items the backlog factory is working on. Written after the
+# ITEM_KEYS, in this order.
+OPTIONAL_ITEM_KEYS = ("factory",)
+FACTORY_STAGES = ("groom", "triage", "questions", "decide", "build", "verify",
+                  "review", "merge", "docs", "done", "parked")
+FACTORY_REQUIRED = ("stage", "stageSince", "attempts")
+FACTORY_OPTIONAL = ("lastError", "parkedFrom", "parkedReason")
 
 
 class BacklogError(Exception):
@@ -105,7 +115,7 @@ def _validate_item(item: object, index: int) -> list[str]:
     missing = [k for k in ITEM_KEYS if k not in item]
     if missing:
         problems.append(f"{prefix}: missing required field(s): {', '.join(missing)}")
-    extra = [k for k in item if k not in ITEM_KEYS]
+    extra = [k for k in item if k not in ITEM_KEYS and k not in OPTIONAL_ITEM_KEYS]
     if extra:
         problems.append(f"{prefix}: unknown field(s): {', '.join(extra)}")
 
@@ -148,6 +158,40 @@ def _validate_item(item: object, index: int) -> list[str]:
         if not ok:
             problems.append(f"{prefix}.artifacts: must be a list of {{label, url}} non-empty strings")
 
+    if "factory" in item:
+        problems.extend(_validate_factory(item["factory"], prefix))
+
+    return problems
+
+
+def _validate_factory(factory: object, prefix: str) -> list[str]:
+    p = f"{prefix}.factory"
+    if not isinstance(factory, dict):
+        return [f"{p}: must be an object"]
+    problems: list[str] = []
+    missing = [k for k in FACTORY_REQUIRED if k not in factory]
+    if missing:
+        problems.append(f"{p}: missing required field(s): {', '.join(missing)}")
+    extra = [k for k in factory if k not in FACTORY_REQUIRED and k not in FACTORY_OPTIONAL]
+    if extra:
+        problems.append(f"{p}: unknown field(s): {', '.join(extra)}")
+    if "stage" in factory and factory["stage"] not in FACTORY_STAGES:
+        problems.append(f"{p}.stage: must be one of {', '.join(FACTORY_STAGES)}")
+    if "stageSince" in factory and not (
+            isinstance(factory["stageSince"], str) and factory["stageSince"]):
+        problems.append(f"{p}.stageSince: must be a non-empty string")
+    if "attempts" in factory:
+        attempts = factory["attempts"]
+        ok = isinstance(attempts, dict) and all(
+            k in FACTORY_STAGES and isinstance(v, int) and not isinstance(v, bool) and v >= 0
+            for k, v in attempts.items())
+        if not ok:
+            problems.append(f"{p}.attempts: must map stage names to whole counts")
+    for k in ("lastError", "parkedReason"):
+        if k in factory and not isinstance(factory[k], str):
+            problems.append(f"{p}.{k}: must be a string")
+    if "parkedFrom" in factory and factory["parkedFrom"] not in FACTORY_STAGES:
+        problems.append(f"{p}.parkedFrom: must be one of {', '.join(FACTORY_STAGES)}")
     return problems
 
 
@@ -160,13 +204,17 @@ def validate(data: object) -> list[str]:
     problems: list[str] = []
     if not isinstance(data, dict):
         return ["top level: must be an object"]
-    if data.get("schemaVersion") != SCHEMA_VERSION:
-        problems.append(f"schemaVersion: must equal {SCHEMA_VERSION}")
+    version = data.get("schemaVersion")
+    if version not in SCHEMA_VERSIONS:
+        problems.append("schemaVersion: must be 1 or 2")
     items = data.get("items")
     if not isinstance(items, list):
         return problems + ["items: must be an array"]
     for i, item in enumerate(items):
         problems.extend(_validate_item(item, i))
+    if version == SCHEMA_VERSION and any(
+            isinstance(it, dict) and "factory" in it for it in items):
+        problems.append("schemaVersion: must be 2 when an item has a factory object")
     problems.extend(_validate_integrity(items))
     return problems
 
@@ -238,8 +286,13 @@ def _find_index(data: dict, item_id: str) -> int:
 
 
 def _ordered(item: dict) -> dict:
-    """Return the item with keys in canonical ITEM_KEYS order."""
-    return {k: item[k] for k in ITEM_KEYS}
+    """Return the item with keys in canonical order: ITEM_KEYS, then any
+    optional keys it has."""
+    out = {k: item[k] for k in ITEM_KEYS}
+    for k in OPTIONAL_ITEM_KEYS:
+        if k in item:
+            out[k] = item[k]
+    return out
 
 
 def add_item(
@@ -327,6 +380,31 @@ def discard_item(data: dict, item_id: str, notes: str | None = None, _now: str |
     if notes is not None:
         kwargs["notes"] = notes
     return edit_item(data, item_id, **kwargs)
+
+
+def set_factory(data: dict, item_id: str, factory: dict | None,
+                _updated_at: str | None = None) -> dict:
+    """Set an item's factory object, or remove it with None. Setting one makes
+    the file schema version 2. Raises (leaving `data` untouched) if the result
+    would be invalid. Returns the item."""
+    idx = _find_index(data, item_id)
+    current = dict(data["items"][idx])
+    version = data.get("schemaVersion", SCHEMA_VERSION)
+    if factory is None:
+        current.pop("factory", None)
+    else:
+        current["factory"] = factory
+        version = FACTORY_SCHEMA_VERSION
+    current["updatedAt"] = _updated_at or now_iso()
+
+    candidate_items = list(data["items"])
+    candidate_items[idx] = current
+    problems = validate({"schemaVersion": version, "items": candidate_items})
+    if problems:
+        raise BacklogError("cannot set factory state:\n  - " + "\n  - ".join(problems))
+    data["schemaVersion"] = version
+    data["items"][idx] = _ordered(current)
+    return data["items"][idx]
 
 
 def remove_item(data: dict, item_id: str, force: bool = False) -> None:

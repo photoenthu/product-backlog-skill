@@ -33,7 +33,19 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         self.assertEqual(set(ITEM["required"]), set(core.ITEM_KEYS))
 
     def test_schema_properties_cover_exactly_the_item_keys(self):
-        self.assertEqual(set(ITEM["properties"].keys()), set(core.ITEM_KEYS))
+        self.assertEqual(set(ITEM["properties"].keys()),
+                         set(core.ITEM_KEYS) | set(core.OPTIONAL_ITEM_KEYS))
+
+    def test_factory_object_matches_core(self):
+        factory = ITEM["properties"]["factory"]
+        self.assertEqual(factory["properties"]["stage"]["enum"], list(core.FACTORY_STAGES))
+        self.assertEqual(factory["properties"]["parkedFrom"]["enum"], list(core.FACTORY_STAGES))
+        self.assertEqual(set(factory["required"]), set(core.FACTORY_REQUIRED))
+        self.assertEqual(set(factory["properties"]),
+                         set(core.FACTORY_REQUIRED) | set(core.FACTORY_OPTIONAL))
+        self.assertIs(factory["additionalProperties"], False)
+        self.assertEqual(SCHEMA["properties"]["schemaVersion"]["enum"],
+                         list(core.SCHEMA_VERSIONS))
 
 
 if __name__ == "__main__":

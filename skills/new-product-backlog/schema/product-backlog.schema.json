@@ -6,7 +6,7 @@
   "additionalProperties": false,
   "required": ["schemaVersion", "items"],
   "properties": {
-    "schemaVersion": { "type": "integer", "const": 1 },
+    "schemaVersion": { "type": "integer", "enum": [1, 2] },
     "items": {
       "type": "array",
       "items": { "$ref": "#/$defs/item" }
@@ -49,7 +49,31 @@
         },
         "notes": { "type": "string" },
         "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" }
+        "updatedAt": { "type": "string" },
+        "factory": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["stage", "stageSince", "attempts"],
+          "properties": {
+            "stage": {
+              "type": "string",
+              "enum": ["groom", "triage", "questions", "decide", "build", "verify",
+                       "review", "merge", "docs", "done", "parked"]
+            },
+            "stageSince": { "type": "string", "minLength": 1 },
+            "attempts": {
+              "type": "object",
+              "additionalProperties": { "type": "integer", "minimum": 0 }
+            },
+            "lastError": { "type": "string" },
+            "parkedFrom": {
+              "type": "string",
+              "enum": ["groom", "triage", "questions", "decide", "build", "verify",
+                       "review", "merge", "docs", "done", "parked"]
+            },
+            "parkedReason": { "type": "string" }
+          }
+        }
       }
     }
   }
