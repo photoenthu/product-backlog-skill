@@ -270,8 +270,8 @@ The plan is a factory that works the backlog on a schedule and involves you only
 
 **What 0.13.0 ships:** the launcher and the editor's **Factory** tab. It does not groom, build or merge anything yet.
 
-- **A launcher in plain Python.** launchd runs `backlog.py factory tick <backlog>` every ten minutes. It decides in code whether anything may start; a model is only ever started for one narrow job.
-- **Guards.** One run at a time per project, a stop switch (the tab, the CLI, or `touch docs/backlog/factory/stop`), and blackout windows: days and hours, in a named timezone, when nothing starts and nothing would merge. A run is not started if it could still be going when a window opens.
+- **A launcher in plain Python.** launchd runs `backlog.py factory tick <backlog>` every ten minutes by default (`tickMinutes`). It decides in code whether anything may start; a model is only ever started for one narrow job.
+- **Guards.** One run at a time per project, a stop switch (the tab, the CLI, or `touch docs/backlog/factory/stop`; an unreadable stop file counts as stopped), the editor only answers requests addressed to localhost and refuses cross-site writes, and blackout windows: days and hours, in a named timezone, when nothing starts and nothing would merge. A run is not started if it could still be going when a window opens.
 - **Several projects, one computer.** Each project has its own factory and launchd job, and only one of them runs a model at a time. They take turns, so a project with a long queue cannot shut the others out. The Factory tab shows "Waiting for its turn" and `factory status` says `waiting`. Blackout windows are per project: one project's window does not stop the others.
 - **A daily login check.** One tiny headless run on the cheapest model, to prove an unattended run can log in on your subscription. The tab shows the result and when the login expires.
 - **A log that looks after itself.** One event file per month, compressed after three months, deleted after twelve; daily totals are kept.
@@ -284,6 +284,8 @@ python3 skills/new-product-backlog/scripts/backlog.py factory launchd "$F" insta
 python3 skills/new-product-backlog/scripts/backlog.py factory enable "$F"            # switch on
 python3 skills/new-product-backlog/scripts/backlog.py factory status "$F"
 ```
+
+The launchd job points at the copy of `backlog.py` it was installed from. After a plugin upgrade, or a change to `tickMinutes`, run `factory launchd "$F" install` again; `factory doctor` says when that is needed.
 
 Factory runs never see `ANTHROPIC_API_KEY`, so they stay on your Claude subscription. Turn extra-usage credits off in your Claude account before leaving the factory unattended: a headless run can bill to them without asking.
 

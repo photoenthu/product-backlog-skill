@@ -164,8 +164,12 @@ shape there and nowhere else, then update `AutoPrioritizeContractTest` and the t
 `docs/superpowers/specs/2026-12-14-agentic-factory-design.md`). Sub-project 1 shipped the
 core loop; real stages arrive with sub-projects 3 to 6.
 
-- **A model is started in exactly one place:** the `runner` handed to `factory.tick()`.
-  Every decision around it is code. Never add a second place that shells out to `claude`.
+- **A model is started in exactly one place:** the one `Popen` of `claude` is in
+  `factory_runner.run`, and it has exactly two callers: the tick (`factory._run`) and
+  `factory doctor --probe` (`factory_install.doctor`). The second is an operator action
+  that runs outside the tick lock, the stop switch, blackout windows and the machine's run
+  slot. Every decision around the tick's run is code. Never add a third caller or a second
+  place that shells out to `claude`.
 - **No test starts a real run.** Tests pass a fake runner, a fake binary, a fake
   `launchctl` and a fake home. `factory enable` followed by `factory tick` starts a real
   probe: never do that in a test, and not on a fixture either. The CLI test file's
@@ -189,6 +193,24 @@ core loop; real stages arrive with sub-projects 3 to 6.
 - **Row writes go through `core.set_factory` inside `core.write_lock`.** The launcher and
   the editor are separate processes; `write_lock` (a `flock` on the backlog's directory)
   is what stops one overwriting the other. It is not re-entrant: take it once, outermost.
+- **The editor only answers requests addressed to localhost, and refuses cross-site
+  writes** (`Handler._allowed` in `server.py`): the `Host` header must be `127.0.0.1`,
+  `localhost` or `[::1]`, and a write carrying an `Origin` must be this server's own. It
+  runs first in every `do_*`, before a body is read or a lock taken. Why: a web page the
+  operator visits could otherwise POST to `127.0.0.1` and plant an item, and once stage
+  handlers exist a planted item is a prompt to an unattended agent. Add no CORS headers.
+- **`factory_store.stopped()` fails closed.** Only a missing `stop` file means "not
+  stopped"; a directory, a permission error or a file that cannot be decoded all mean
+  stopped (by `file`). `clear_stop` on something it cannot remove raises `BacklogError`
+  naming the path.
+- **`core.write_lock` is an addition, never a new way to fail.** If the backlog's directory
+  is missing or cannot be locked it runs the block unlocked (and creates nothing). The
+  server reads every request body before entering `writing()`, so a stalled client cannot
+  hold the cross-process lock against the CLI and the launcher.
+- **`lastOutcome: "error"` is what makes a failing launcher visible.** `factory.tick`
+  records it when a tick raises; `factory status` and the tab's `factoryHealth` read it.
+  Anything that catches a tick's exception must still record it, or status goes back to
+  saying "idle" while every tick fails.
 - **Stop and resume do not take the write lock** (server routes and CLI). `factory.stop`
   can wait `KILL_GRACE_SECONDS` for a run to end, and neither writes the backlog.
 - **`factory.SKIP_STAGES` (`decide`, `done`, `parked`) are never run**, whatever handlers
