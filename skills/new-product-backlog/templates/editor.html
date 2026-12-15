@@ -648,7 +648,7 @@ tr.detail-row > td.detail-cell { padding: 0; }
 }
 .fx-state.running, .fx-state.idle { --c: var(--st-shipped); }
 .fx-state.blackout, .fx-state.waiting, .fx-state.off { --c: var(--st-pending); }
-.fx-state.stopped, .fx-state.stale { --c: var(--block); }
+.fx-state.stopped, .fx-state.stale, .fx-state.error { --c: var(--block); }
 .fx-detail { color: var(--muted); font-size: 13px; margin-top: 6px; overflow-wrap: anywhere; }
 table.fx-table { width: 100%; min-width: 0; border-collapse: collapse; font-size: 13px; }
 .fx-table thead th { position: static; }
@@ -1607,6 +1607,14 @@ function factoryHealth(status, nowMs) {
       label: "Running " + run.stage + (run.item ? " for " + run.item : ""),
       detail: "Started " + minutes(Date.parse(run.startedAt || "") || nowMs) + " minutes ago." };
   }
+  if (st.lastOutcome === "error") {
+    return { state: "error", label: "The last tick failed",
+      detail: "The launcher hit an error and started nothing. See docs/backlog/factory/launchd.log, or run \"backlog.py factory tick\" by hand to see it." };
+  }
+  if (st.probe && st.probe.ok === false) {
+    return { state: "error", label: "The login check failed",
+      detail: (st.probe.error || "No detail was recorded") + ". Unattended runs cannot log in until this is fixed." };
+  }
   if (status.blackout && status.blackout.active) {
     return { state: "blackout", label: "In a blackout window",
       detail: "No run starts and nothing merges until " + status.blackout.until + "." };
@@ -1614,6 +1622,9 @@ function factoryHealth(status, nowMs) {
   if (st.refused && st.refused.check === "machine") {
     return { state: "waiting", label: "Waiting for its turn",
       detail: "Another factory on this computer is running, or has waited longer. Only one runs at a time." };
+  }
+  if (st.refused && st.refused.detail) {
+    return { state: "idle", label: "Idle", detail: "Not starting work: " + st.refused.detail + "." };
   }
   return { state: "idle", label: "Idle", detail: "Nothing is ready to run." };
 }
@@ -2884,13 +2895,13 @@ async function loadFactory() {
   if (state.view === "factory" && !typing) renderFactory();
 }
 /* One operator action: send it, keep the status it returns, say what happened. */
-async function fxSend(method, url, body, notice) {
+async function fxSend(method, url, body, notice, fromSave) {
   fxUI.error = null;
   fxUI.notice = null;
   try {
     state.fx = await api(method, url, body);
     fxUI.notice = notice;
-    if (method === "PUT") fxUI.configDraft = null;
+    if (fromSave) fxUI.configDraft = null;      // only the Save button's text is spent
     refreshGit();
   } catch (e) {
     fxUI.error = e.message;
@@ -3041,11 +3052,13 @@ function fxSettingsPanel(fx) {
         return;
       }
       fxUI.configDraft = ta.value;      // kept if the server refuses it
-      fxSend("PUT", "/api/factory/config", { config: cfg }, "Settings saved.");
+      fxSend("PUT", "/api/factory/config", { config: cfg }, "Settings saved.", true);
     } }, "Save settings");
   return fxPanel("Settings",
     "Blackout windows, the tick interval, log retention and the login check. " +
-    "Saved to docs/backlog/factory/config.json and committed.",
+    "Saved to docs/backlog/factory/config.json and committed. " +
+    "A changed tickMinutes takes effect after " +
+    "\"backlog.py factory launchd <path> install\" is run again.",
     [save], [errBox, ta]);
 }
 

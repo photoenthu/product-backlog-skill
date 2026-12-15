@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -187,8 +188,9 @@ def validate_config(cfg: object) -> list[str]:
         if not _whole(probe["timeoutSeconds"], 10, 3600):
             problems.append("config.probe.timeoutSeconds: must be a whole number from 10 to 3600")
         budget = probe["maxBudgetUsd"]
-        if (isinstance(budget, bool) or not isinstance(budget, (int, float)) or budget <= 0):
-            problems.append("config.probe.maxBudgetUsd: must be a number above 0")
+        if (isinstance(budget, bool) or not isinstance(budget, (int, float))
+                or not math.isfinite(budget) or budget <= 0):
+            problems.append("config.probe.maxBudgetUsd: must be a finite number above 0")
     return problems
 
 
@@ -235,6 +237,9 @@ def load_state(backlog_path) -> dict:
         return state
     if isinstance(stored, dict):
         state.update({k: v for k, v in stored.items() if k in EMPTY_STATE})
+    for key in ("refused", "run", "probe"):   # a bad hand edit must not fail every tick
+        if not isinstance(state[key], dict):
+            state[key] = None
     return state
 
 
@@ -247,11 +252,14 @@ def save_state(backlog_path, state: dict) -> None:
 
 def stopped(backlog_path):
     """{"at", "by"} while the stop switch is set, else None. A stop file made
-    by hand (`touch stop`) counts."""
+    by hand (`touch stop`) counts. Fails closed: only a missing file means
+    "not stopped"; anything that cannot be read or decoded means stopped."""
     try:
         text = stop_path(backlog_path).read_text(encoding="utf-8")
-    except OSError:
+    except FileNotFoundError:
         return None
+    except (OSError, UnicodeDecodeError):
+        return {"at": None, "by": "file"}
     try:
         info = json.loads(text)
     except json.JSONDecodeError:
@@ -275,6 +283,10 @@ def clear_stop(backlog_path) -> bool:
         return True
     except FileNotFoundError:
         return False
+    except OSError as e:
+        raise core.BacklogError(
+            f"could not clear the stop switch at {stop_path(backlog_path)} ({e}); "
+            "remove it by hand")
 
 
 # ------------------------------------------------------------ tick lock ----
@@ -291,10 +303,13 @@ def tick_lock(backlog_path):
         if fcntl is not None:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                held = False
+            except BlockingIOError:
+                held = False            # any other error propagates, after the close below
         yield held
     finally:
         if held and fcntl is not None:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
         os.close(fd)

@@ -147,6 +147,17 @@ class AdmissionTest(Project):
         self.assertIsNone(self.state()["refused"])
 
 
+class MissingBacklogTest(Project):
+    def test_a_tick_on_a_backlog_that_is_gone_creates_nothing(self):
+        gone = self.root / "elsewhere" / "docs" / "backlog" / "product-backlog.json"
+        with self.assertRaises(core.BacklogError) as ctx:
+            factory.tick(gone, runner=self.runner(), now=NOW, stages={})
+        self.assertIn("no backlog at", str(ctx.exception))
+        self.assertFalse((gone.parent / "factory").exists())
+        self.assertFalse(gone.parent.exists())
+        self.assertEqual(self.specs, [])
+
+
 class ProbeTest(Project):
     def setUp(self):
         super().setUp()
@@ -488,7 +499,9 @@ class RecoverProcessTest(Sleeper):
             self.leave_run(**changes)
             self.tick(now=NOW + timedelta(minutes=len(self.abandoned()) + 10))
             self.assertIsNone(self.state()["run"])
-        self.assertEqual(len(self.abandoned()), 7)
+        # A run record that is not an object is dropped by load_state (it names
+        # no process to abandon); the four with a bad field are abandoned.
+        self.assertEqual(len(self.abandoned()), 4)
         self.assertFalse(any(e["killed"] for e in self.abandoned()))
 
 

@@ -139,6 +139,8 @@ def _factory_lines(status: dict) -> list:
         head = f"running {run['stage']}" + (f" for {run['item']}" if run.get("item") else "")
     elif status["blackout"]["active"]:
         head = f"in a blackout window until {status['blackout']['until']}"
+    elif state.get("lastOutcome") == "error":
+        head = "error, the last tick failed (see factory/launchd.log)"
     elif (state.get("refused") or {}).get("check") == "machine":
         detail = state["refused"].get("detail") or ""
         head = "waiting, " + detail if detail else "waiting"

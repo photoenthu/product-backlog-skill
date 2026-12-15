@@ -56,6 +56,21 @@ class FactoryCliTest(unittest.TestCase):
         self.assertEqual([e["type"] for e in recent], ["config-changed", "config-changed"])
         self.assertEqual([e["enabled"] for e in recent], [False, True])
 
+    def test_status_says_when_the_last_tick_failed(self):
+        self.ok("enable")
+        state = self.path.parent / "factory" / "state.json"
+        state.write_text(json.dumps({"lastTick": "2026-12-14T15:00:00Z",
+                                     "lastOutcome": "error"}))
+        self.assertEqual(self.ok("status").splitlines()[0],
+                         "factory: error, the last tick failed (see factory/launchd.log)")
+
+    def test_a_tick_on_a_missing_backlog_is_one_error_line_and_creates_nothing(self):
+        gone = self.root / "nowhere" / "docs" / "backlog" / "product-backlog.json"
+        r = _run("factory", "tick", str(gone), env=self.env)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.strip().splitlines(), [f"error: no backlog at {gone}"])
+        self.assertFalse(gone.parent.exists())
+
     def test_status_says_when_it_is_waiting_for_the_machine(self):
         self.ok("enable")
         state = self.path.parent / "factory" / "state.json"

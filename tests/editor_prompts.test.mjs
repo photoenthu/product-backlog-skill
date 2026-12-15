@@ -64,7 +64,7 @@ assert.doesNotThrow(
 // looks at the helper's own definition. `>=` rather than `=== 2` because a
 // helper legitimately gaining a second call site later must not fail this.
 for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBacklogIds",
-                    "prioritizePrompt", "proposalDecisions", "projectedDistribution"]) {
+                    "prioritizePrompt", "proposalDecisions", "projectedDistribution", "factoryHealth"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
   assert.ok(
     occurrences >= 2,
@@ -415,5 +415,40 @@ assert.equal(factoryHealth(Object.assign({}, queued,
   { blackout: { active: true, until: "u", next: null } }), T).state, "blackout");
 assert.equal(factoryHealth(fx({ state: { lastTick: "2026-12-14T14:55:00Z", run: null,
   refused: { check: "blackout", at: null, detail: "x" } } }), T).state, "idle");
+
+/* ---------- factoryHealth: a failing launcher and a failed login ---------- */
+const failedTick = { lastTick: "2026-12-14T14:55:00Z", run: null, lastOutcome: "error" };
+const h1 = factoryHealth(fx({ state: failedTick }), T);
+assert.equal(h1.state, "error");
+assert.equal(h1.label, "The last tick failed");
+assert.match(h1.detail, /launchd\.log/);
+const badLogin = { lastTick: "2026-12-14T14:55:00Z", run: null,
+  probe: { at: "x", ok: false, error: "not logged in" } };
+const h2 = factoryHealth(fx({ state: badLogin }), T);
+assert.equal(h2.state, "error");
+assert.equal(h2.label, "The login check failed");
+assert.equal(h2.detail, "not logged in. Unattended runs cannot log in until this is fixed.");
+assert.match(factoryHealth(fx({ state: { lastTick: "2026-12-14T14:55:00Z", run: null,
+  probe: { at: "x", ok: false, error: null } } }), T).detail, /^No detail was recorded\./);
+// The tick's own failure is checked first.
+assert.equal(factoryHealth(fx({ state: Object.assign({}, badLogin, { lastOutcome: "error" }) }), T).label,
+  "The last tick failed");
+// A good probe is not an error.
+assert.equal(factoryHealth(fx({ state: { lastTick: "2026-12-14T14:55:00Z", run: null,
+  probe: { at: "x", ok: true, error: null } } }), T).state, "idle");
+// running outranks error; stopped outranks error; error outranks blackout; stale outranks error.
+const runningNow = { stage: "build", item: "BL-1", startedAt: "2026-12-14T14:55:00Z",
+  heartbeat: "2026-12-14T14:59:30Z" };
+assert.equal(factoryHealth(fx({ state: Object.assign({}, failedTick, { run: runningNow }) }), T).state, "running");
+assert.equal(factoryHealth(fx({ stopped: { by: "editor" }, state: failedTick }), T).state, "stopped");
+assert.equal(factoryHealth(fx({ state: failedTick,
+  blackout: { active: true, until: "u", next: null } }), T).state, "error");
+assert.equal(factoryHealth(fx({ state: Object.assign({}, failedTick, { lastTick: "2026-12-14T14:00:00Z" }) }), T).state, "stale");
+// An idle factory that was refused says why.
+const refusedIdle = factoryHealth(fx({ state: { lastTick: "2026-12-14T14:55:00Z", run: null,
+  refused: { check: "blackout", at: null, detail: "a blackout window opens at 16:00" } } }), T);
+assert.equal(refusedIdle.state, "idle");
+assert.equal(refusedIdle.label, "Idle");
+assert.equal(refusedIdle.detail, "Not starting work: a blackout window opens at 16:00.");
 
 console.log("editor_prompts.test.mjs: all assertions passed");

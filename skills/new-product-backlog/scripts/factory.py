@@ -73,6 +73,8 @@ def tick(backlog_path, runner=None, now: datetime | None = None,
     runner = runner or factory_runner.run
     clock = (lambda: now) if now is not None else store.now_utc
     stages = STAGES if stages is None else stages
+    if not path.is_file():              # before anything is created beside it
+        raise core.BacklogError(f"no backlog at {path}")
     with store.tick_lock(path) as held:
         if not held:
             return {"outcome": "locked"}

@@ -1,8 +1,12 @@
 """factory_store: the files the factory keeps beside the backlog."""
+import errno
 import json
+import math
+import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -149,7 +153,65 @@ class StopTest(_Project):
         self.assertEqual(store.stopped(self.path), {"at": None, "by": "file"})
 
 
+class StopFailsClosedTest(_Project):
+    def test_a_stop_that_is_a_directory_means_stopped(self):
+        store.ensure_dir(self.path)
+        store.stop_path(self.path).mkdir()
+        self.assertEqual(store.stopped(self.path), {"at": None, "by": "file"})
+
+    def test_a_stop_that_is_not_utf8_means_stopped(self):
+        store.ensure_dir(self.path)
+        store.stop_path(self.path).write_bytes(b"\xff\xfe\x00\x80garbage")
+        self.assertEqual(store.stopped(self.path), {"at": None, "by": "file"})
+
+    def test_clearing_a_stop_that_is_a_directory_is_one_clear_error(self):
+        store.ensure_dir(self.path)
+        store.stop_path(self.path).mkdir()
+        with self.assertRaises(core.BacklogError) as ctx:
+            store.clear_stop(self.path)
+        self.assertIn(str(store.stop_path(self.path)), str(ctx.exception))
+        self.assertIn("remove it by hand", str(ctx.exception))
+
+
+class StateShapeTest(_Project):
+    def test_a_stored_refused_that_is_not_an_object_is_dropped(self):
+        store.ensure_dir(self.path)
+        for key in ("refused", "run", "probe"):
+            for bad in ("oops", ["x"], 5, True):
+                store.state_path(self.path).write_text(json.dumps({key: bad, "lastTick": "t"}))
+                state = store.load_state(self.path)
+                self.assertIsNone(state[key], (key, bad))
+                self.assertEqual(state["lastTick"], "t")
+
+    def test_an_object_or_null_is_kept(self):
+        store.ensure_dir(self.path)
+        store.state_path(self.path).write_text(
+            json.dumps({"refused": {"check": "machine"}, "run": None}))
+        state = store.load_state(self.path)
+        self.assertEqual(state["refused"], {"check": "machine"})
+        self.assertIsNone(state["run"])
+
+
+class BudgetIsFiniteTest(_Project):
+    def test_nan_and_infinity_are_refused(self):
+        for bad in (float("nan"), float("inf")):
+            cfg = store.load_config(self.path)
+            cfg["probe"]["maxBudgetUsd"] = bad
+            problems = store.validate_config(cfg)
+            self.assertTrue(any("maxBudgetUsd" in p for p in problems), bad)
+        cfg = store.load_config(self.path)
+        cfg["probe"]["maxBudgetUsd"] = 0.5
+        self.assertEqual(store.validate_config(cfg), [])
+
+
 class TickLockTest(_Project):
+    def test_an_unexpected_flock_error_is_not_read_as_another_tick(self):
+        with mock.patch.object(store.fcntl, "flock",
+                               side_effect=OSError(errno.ENOTSUP, "no locks here")):
+            with self.assertRaises(OSError):
+                with store.tick_lock(self.path):
+                    self.fail("must not run the body")
+
     def test_only_one_holder(self):
         with store.tick_lock(self.path) as first:
             self.assertTrue(first)
