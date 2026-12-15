@@ -17,8 +17,20 @@ FAKE = """#!{python}
 import json, os, sys, time
 args = sys.argv[1:]
 prompt = args[args.index("-p") + 1]
+import subprocess
+def child(detached=False):
+    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(%d)" % (4 if detached else 30)],
+                            start_new_session=detached).pid
 if prompt == "sleep":
     time.sleep(60)
+if prompt == "detached":
+    open("pids", "w").write(str(child(True)))
+    time.sleep(60)
+if prompt == "tree":
+    open("pids", "w").write("%d %d" % (os.getpid(), child()))
+    time.sleep(60)
+if prompt == "lingering":
+    open("pids", "w").write(str(child()))
 if prompt == "garbage":
     print("this is not json")
     sys.exit(0)
@@ -31,6 +43,8 @@ out = {"type": "result", "subtype": "success", "is_error": False, "result": "OK"
                                            "contextWindow": 1000000}},
        "argv": args, "env": sorted(os.environ), "cwd": os.getcwd(),
        "stdin_closed": sys.stdin.read() == ""}
+if prompt == "maxturns":
+    out.update(subtype="error_max_turns")
 if prompt == "fail":
     out.update(subtype="error_max_turns", is_error=True)
     print(json.dumps(out))
@@ -131,6 +145,86 @@ class RunnerTest(unittest.TestCase):
         done = runner.run(self.spec(binary=str(self.dir / "nope")))
         self.assertIsNone(done["exitCode"])
         self.assertTrue(done["error"].startswith("could not start claude"))
+
+    def alive(self, pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def assert_gone(self, *pids):
+        deadline = time.time() + 3
+        while time.time() < deadline and any(self.alive(p) for p in pids):
+            time.sleep(0.05)
+        for pid in pids:
+            self.assertFalse(self.alive(pid), "pid %d still running" % pid)
+
+    def pids(self):
+        return [int(x) for x in (self.dir / "pids").read_text().split()]
+
+    def test_a_detached_descendant_holding_the_pipe_cannot_stall_the_timeout(self):
+        started = time.time()
+        try:
+            done = runner.run(self.spec("detached", timeoutSeconds=1))
+            elapsed = time.time() - started
+        finally:
+            for pid in self.pids():     # the detached child outlives the run on purpose
+                if self.alive(pid):
+                    os.kill(pid, 9)
+        self.assertTrue(done["timedOut"])
+        self.assertLess(elapsed, 3.5)
+
+    def test_a_finished_run_is_not_timed_out_by_a_lingering_child(self):
+        started = time.time()
+        done = runner.run(self.spec("lingering", timeoutSeconds=10))
+        self.assertLess(time.time() - started, 5)
+        self.assertFalse(done["timedOut"])
+        self.assertIsNone(done["error"])
+        self.assertEqual(done["result"]["result"], "OK")
+        self.assert_gone(*self.pids())
+
+    def test_a_timeout_kills_the_whole_tree(self):
+        done = runner.run(self.spec("tree", timeoutSeconds=1))
+        self.assertTrue(done["timedOut"])
+        self.assert_gone(*self.pids())
+
+    def test_a_raising_callback_kills_the_run_and_propagates(self):
+        pids = []
+
+        def boom():
+            raise RuntimeError("heartbeat failed")
+        with self.assertRaises(RuntimeError):
+            runner.run(self.spec("sleep"), on_start=pids.append, on_heartbeat=boom,
+                       heartbeat_seconds=0.2)
+        self.assert_gone(pids[0])
+
+    def test_a_raising_on_start_kills_the_run(self):
+        pids = []
+
+        def boom(pid):
+            pids.append(pid)
+            raise RuntimeError("start failed")
+        with self.assertRaises(RuntimeError):
+            runner.run(self.spec("sleep"), on_start=boom)
+        self.assert_gone(pids[0])
+
+    def test_a_result_that_is_not_a_success_is_a_failure(self):
+        done = runner.run(self.spec("maxturns"))
+        self.assertEqual(done["exitCode"], 0)
+        self.assertEqual(done["error"], "run failed: error_max_turns")
+        self.assertIn("claude-haiku-5-5", runner.usage(done["result"]))
+
+    def test_zero_heartbeat_interval_does_not_spin(self):
+        beats = []
+        runner.run(self.spec("sleep", timeoutSeconds=1),
+                   on_heartbeat=lambda: beats.append(1), heartbeat_seconds=0)
+        self.assertLess(len(beats), 15)
+
+    def test_the_budget_is_a_plain_decimal(self):
+        for value, text in ((1e-05, "0.00001"), (0.25, "0.25"), (2, "2")):
+            argv = runner.build_argv(self.spec(maxBudgetUsd=value))
+            self.assertEqual(argv[argv.index("--max-budget-usd") + 1], text)
 
     def test_usage(self):
         result = runner.run(self.spec())["result"]

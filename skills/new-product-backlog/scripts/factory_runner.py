@@ -1,7 +1,7 @@
 # skills/new-product-backlog/scripts/factory_runner.py
 """Start one headless Claude Code run and report what happened. Pure stdlib.
 Knows nothing about the backlog: the launcher hands it a spec and gets a
-result. Tests replace this whole function with a fake.
+result. Tests replace the function `run` with a fake.
 
 Checked against Claude Code 2.1.327 on 2026-12-14:
   claude -p <prompt> --output-format json prints ONE object:
@@ -26,14 +26,17 @@ import os
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
 import uuid
+from decimal import Decimal
 from pathlib import Path
 
 import factory_store as store
 
 ENV_KEEP = ("HOME", "PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE",
             "TMPDIR", "TERM", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR")
+MAX_STDOUT_BYTES = 10 * 1024 * 1024   # a runaway child cannot exhaust memory
 KILL_GRACE = 10.0     # seconds between SIGTERM and SIGKILL
 _FALLBACK_BINARIES = (".local/bin/claude",)
 _SYSTEM_BINARIES = ("/opt/homebrew/bin/claude", "/usr/local/bin/claude")
@@ -69,7 +72,7 @@ def build_argv(spec: dict) -> list:
             "--output-format", "json",
             "--model", spec["model"],
             "--max-turns", str(spec["maxTurns"]),
-            "--max-budget-usd", str(spec["maxBudgetUsd"]),
+            "--max-budget-usd", _plain_decimal(spec["maxBudgetUsd"]),
             "--permission-mode", spec.get("permissionMode", "manual"),
             "--permission-prompts", "none",
             "--session-id", spec["sessionId"]]
@@ -109,25 +112,45 @@ def _tail(text: str) -> str:
     return (text or "").strip()[-500:]
 
 
-def _kill(proc):
-    """End the run's whole process group. Returns what it had printed."""
+def _plain_decimal(value) -> str:
+    """0.25 -> '0.25', 1e-05 -> '0.00001'; never an exponent."""
+    text = format(Decimal(str(value)), "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _killpg(proc, sig):
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(proc.pid, sig)
     except (ProcessLookupError, PermissionError):
         pass
+
+
+def _kill(proc):
+    """End the run's whole process group and reap the leader."""
+    _killpg(proc, signal.SIGTERM)
     try:
-        return proc.communicate(timeout=KILL_GRACE)
+        proc.wait(timeout=KILL_GRACE)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        return proc.communicate()
+        pass
+    _killpg(proc, signal.SIGKILL)    # also ends anything that ignored SIGTERM
+    proc.wait()
+
+
+def _read_head(f) -> str:
+    f.seek(0)
+    return f.read(MAX_STDOUT_BYTES).decode("utf-8", "replace")
+
+
+def _read_tail(f) -> str:
+    f.seek(0, os.SEEK_END)
+    f.seek(max(0, f.tell() - 4 * 500))
+    return f.read().decode("utf-8", "replace")
 
 
 def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float = 30.0) -> dict:
     """Run one headless session to its end or its time limit. Never raises
-    for a run that fails; the error is in the returned dict."""
+    for a run that fails; the error is in the returned dict. An exception from
+    a callback (or Ctrl-C) ends the run's process group and then propagates."""
     started = time.monotonic()
 
     def done(exit_code, timed_out, result, error, stderr):
@@ -135,33 +158,46 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
                 "durationMs": int((time.monotonic() - started) * 1000),
                 "result": result, "error": error, "stderr": _tail(stderr)}
 
-    try:
-        proc = subprocess.Popen(
-            build_argv(spec), cwd=str(spec["cwd"]), env=scrubbed_env(spec.get("env")),
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, start_new_session=True)   # its own group, so it can be ended whole
-    except OSError as e:
-        return done(None, False, None, f"could not start claude: {e}", "")
-    if on_start is not None:
-        on_start(proc.pid)
-
-    deadline = started + float(spec["timeoutSeconds"])
-    while True:
-        wait = max(0.0, min(heartbeat_seconds, deadline - time.monotonic()))
+    # Files, not pipes: the run is over when the process is, whatever a
+    # descendant that kept an inherited descriptor does afterwards.
+    with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
         try:
-            out, err = proc.communicate(timeout=wait)
-            break
-        except subprocess.TimeoutExpired:
-            if time.monotonic() >= deadline:
-                out, err = _kill(proc)
-                return done(proc.returncode, True, None,
-                            f"timed out after {spec['timeoutSeconds']}s", err)
-            if on_heartbeat is not None:
-                on_heartbeat()
+            proc = subprocess.Popen(
+                build_argv(spec), cwd=str(spec["cwd"]), env=scrubbed_env(spec.get("env")),
+                stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f,
+                start_new_session=True)   # its own group, so it can be ended whole
+        except OSError as e:
+            return done(None, False, None, f"could not start claude: {e}", "")
+        try:
+            if on_start is not None:
+                on_start(proc.pid)
+            deadline = started + float(spec["timeoutSeconds"])
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _kill(proc)
+                    return done(proc.returncode, True, None,
+                                f"timed out after {spec['timeoutSeconds']}s", _read_tail(err_f))
+                try:
+                    proc.wait(timeout=min(max(heartbeat_seconds, 0.1), remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    if on_heartbeat is not None:
+                        on_heartbeat()
+            # The leader is reaped, so its pid could in theory be reused before
+            # this signal; the window is microseconds and a group id outlives
+            # its leader while any member remains, so it is accepted.
+            _killpg(proc, signal.SIGKILL)
+        except BaseException:
+            _kill(proc)
+            raise
+        out, err = _read_head(out_f), _read_tail(err_f)
 
     result, error = parse_result(out)
-    if result is not None and (proc.returncode != 0 or result.get("is_error")):
-        error = f"run failed: {result.get('subtype') or 'exit ' + str(proc.returncode)}"
+    if result is not None and (proc.returncode != 0 or result.get("is_error")
+                               or result.get("subtype") != "success"):
+        subtype = result.get("subtype")
+        error = f"run failed: {subtype if subtype != 'success' and subtype else 'exit ' + str(proc.returncode)}"
     elif result is None and proc.returncode != 0:
         error = f"claude exited {proc.returncode}: {_tail(err) or error}"
     return done(proc.returncode, False, result, error, err)
