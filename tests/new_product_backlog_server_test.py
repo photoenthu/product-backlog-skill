@@ -1,3 +1,4 @@
+import http.client
 import json
 import socket
 import sys
@@ -16,6 +17,7 @@ import core  # noqa: E402
 import server  # noqa: E402
 
 import tempfile
+from unittest import mock
 
 
 def _req(method, url, body=None):
@@ -303,6 +305,7 @@ class BindServerTest(unittest.TestCase):
 import subprocess  # noqa: E402
 
 import factory  # noqa: E402
+import factory_events  # noqa: E402
 import factory_store  # noqa: E402
 import gitsync  # noqa: E402
 import prioritize  # noqa: E402
@@ -654,6 +657,180 @@ class FactoryRoutesTest(_Served):
         status, body = self.req("GET", "/api/factory")
         self.assertEqual(status, 400)
         self.assertIn("not valid JSON", body["error"])
+
+
+class _NotingCommitter:
+    """Stands in for gitsync.Committer: records what the handler notes."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.lines = []
+
+    def note(self, line):
+        self.lines.append(line)
+
+    def status(self):
+        return {"state": "clean"}
+
+    def flush(self):
+        return self.status()
+
+    def close(self):
+        pass
+
+
+class FactoryBodyAndNoteTest(_Served):
+    def prepare(self):
+        self.committer = _NotingCommitter()
+
+    def raw(self, method, route, body=b"", headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=5)
+        try:
+            conn.request(method, route, body=body,
+                         headers=dict({"Content-Type": "application/json"}, **(headers or {})))
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read().decode() or "null")
+        finally:
+            conn.close()
+
+    def test_a_malformed_body_on_stop_is_a_400_not_a_dropped_connection(self):
+        for route in ("/api/factory/stop", "/api/factory/resume"):
+            status, body = self.raw("POST", route, b"this is not json")
+            self.assertEqual(status, 400, route)
+            self.assertIn("not valid JSON", body["error"])
+        self.assertIsNone(factory_store.stopped(self.path))
+
+    def test_a_config_save_whose_event_append_fails_is_still_saved_and_noted(self):
+        cfg = factory_store.load_config(self.path)
+        cfg["enabled"] = True
+        with mock.patch.object(factory_events, "append", side_effect=OSError("disk full")):
+            status, body = self.raw("PUT", "/api/factory/config",
+                                    json.dumps({"config": cfg}).encode())
+        self.assertIn(status, (200, 400))
+        self.assertIsInstance(body, dict)
+        self.assertTrue(factory_store.load_config(self.path)["enabled"])
+        self.assertIn("factory settings updated", self.committer.lines)
+
+    def test_a_config_that_cannot_be_written_is_a_400(self):
+        cfg = factory_store.load_config(self.path)
+        with mock.patch.object(factory_store, "write_json", side_effect=OSError("read-only")):
+            status, body = self.raw("PUT", "/api/factory/config",
+                                    json.dumps({"config": cfg}).encode())
+        self.assertEqual(status, 400)
+        self.assertIn("read-only", body["error"])
+        self.assertEqual(self.committer.lines, [])
+
+
+class RequestOriginTest(_Served):
+    """Only requests addressed to localhost, and no cross-site write."""
+
+    def raw(self, method, route, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=5)
+        try:
+            data = json.dumps(body).encode() if body is not None else None
+            conn.request(method, route, body=data,
+                         headers=dict({"Content-Type": "text/plain"}, **(headers or {})))
+            resp = conn.getresponse()
+            payload = resp.read()
+            return resp.status, payload
+        finally:
+            conn.close()
+
+    @property
+    def authority(self):
+        return f"127.0.0.1:{self.httpd.server_address[1]}"
+
+    def test_a_foreign_origin_cannot_clear_the_stop_switch(self):
+        factory.stop(self.path, by="operator")
+        status, payload = self.raw("POST", "/api/factory/resume", {},
+                                   {"Origin": "https://evil.example"})
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(payload), {"error": "cross-site request refused"})
+        self.assertIsNotNone(factory_store.stopped(self.path))
+
+    def test_a_foreign_origin_cannot_add_an_item(self):
+        status, _ = self.raw("POST", "/api/items", {"name": "planted"},
+                             {"Origin": "https://evil.example"})
+        self.assertEqual(status, 403)
+        self.assertEqual(core.load(self.path)["items"], [])
+
+    def test_every_write_method_is_checked(self):
+        item = self.add()
+        evil = {"Origin": "http://evil.example"}
+        for method, route, body in (
+                ("PATCH", f"/api/items/{item}", {"priority": "high"}),
+                ("DELETE", f"/api/items/{item}", None),
+                ("PUT", "/api/prioritize/goals", {"text": "x"}),
+                ("PUT", "/api/factory/config", {"config": {}}),
+                ("POST", "/api/factory/stop", {})):
+            status, _ = self.raw(method, route, body, evil)
+            self.assertEqual(status, 403, (method, route))
+        self.assertEqual(core.get_item(core.load(self.path), item)["status"], "new")
+        self.assertIsNone(factory_store.stopped(self.path))
+
+    def test_a_foreign_host_is_refused_for_reads(self):
+        for route in ("/api/factory", "/"):
+            status, payload = self.raw("GET", route, None, {"Host": "evil.example"})
+            self.assertEqual(status, 403, route)
+            self.assertEqual(json.loads(payload),
+                             {"error": "this editor only answers requests addressed to localhost"})
+
+    def test_a_missing_or_odd_host_is_refused(self):
+        for host in ("", "evil.example:80", "127.0.0.1.evil.example", "localhost.evil.example:1",
+                     "[::2]:80"):
+            status, _ = self.raw("GET", "/api/factory", None, {"Host": host})
+            self.assertEqual(status, 403, host)
+
+    def test_the_pages_own_shape_is_served(self):
+        own = {"Origin": "http://" + self.authority, "Host": self.authority}
+        self.assertEqual(self.raw("GET", "/api/factory", None, own)[0], 200)
+        self.assertEqual(self.raw("GET", "/", None, own)[0], 200)
+        self.assertEqual(self.raw("POST", "/api/items", {"name": "mine"}, own)[0], 200)
+
+    def test_localhost_and_a_bracketed_loopback_host_are_served(self):
+        port = self.httpd.server_address[1]
+        for host in (f"localhost:{port}", f"LocalHost:{port}", "localhost", f"[::1]:{port}",
+                     "[::1]"):
+            self.assertEqual(self.raw("GET", "/api/factory", None, {"Host": host})[0], 200, host)
+        self.assertEqual(self.raw("POST", "/api/items", {"name": "x"},
+                                  {"Host": f"localhost:{port}",
+                                   "Origin": f"http://localhost:{port}"})[0], 200)
+
+    def test_an_origin_for_a_different_port_or_scheme_is_refused(self):
+        port = self.httpd.server_address[1]
+        for origin in (f"http://127.0.0.1:{port + 1}", f"https://127.0.0.1:{port}",
+                       f"http://localhost:{port}", "null"):
+            status, _ = self.raw("POST", "/api/items", {"name": "x"}, {"Origin": origin})
+            self.assertEqual(status, 403, origin)
+        self.assertEqual(core.load(self.path)["items"], [])
+
+    def test_no_origin_is_allowed(self):
+        self.assertEqual(self.raw("POST", "/api/items", {"name": "cli"})[0], 200)
+
+    def test_a_refused_request_takes_no_lock_and_reads_no_body(self):
+        with core.write_lock(self.path):
+            status, _ = self.raw("POST", "/api/items", {"name": "x"},
+                                 {"Origin": "http://evil.example"})
+        self.assertEqual(status, 403)
+
+
+class WriteLockTakenTest(_Served):
+    def test_a_patch_waits_while_another_process_holds_the_backlog_lock(self):
+        item = self.add()
+        result = {}
+
+        def patch():
+            result["r"] = self.req("PATCH", f"/api/items/{item}", {"priority": "high"})
+
+        with core.write_lock(self.path):
+            worker = threading.Thread(target=patch, daemon=True)
+            worker.start()
+            worker.join(0.5)
+            self.assertTrue(worker.is_alive(), "the PATCH did not wait for the write lock")
+            self.assertEqual(self.priority(item), "medium")
+        worker.join(10)
+        self.assertFalse(worker.is_alive(), "the PATCH never finished after the lock was released")
+        self.assertEqual(result["r"][0], 200)
+        self.assertEqual(self.priority(item), "high")
 
 
 class FactoryCommitTest(_Served):

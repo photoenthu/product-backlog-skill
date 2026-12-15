@@ -36,6 +36,11 @@ Routes:
   POST   /api/factory/resume    -> clear the stop switch
   PUT    /api/factory/config    -> validate and save settings (body: {config})
 
+Only requests addressed to localhost are answered (the Host header must be
+127.0.0.1, localhost or [::1]), and a write that carries an Origin header must
+come from this server's own page. Both checks run before the body is read or any
+lock is taken, so a web page the operator visits can neither write nor wait on us.
+
 The item routes return the full, updated backlog (200) or {"error": msg} (400)
 on a BacklogError. After every successful write the handler records one summary
 line with the committer, which batches them into a single path-limited commit.
@@ -76,6 +81,8 @@ FIELD_MAP = {
 
 # Content types that could execute script in the editor's own origin (and thus
 # reach the mutating /api routes) are served as inert text/plain instead.
+_LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+
 _ACTIVE_TYPES = {"text/html", "application/xhtml+xml", "image/svg+xml", "application/xml"}
 
 
@@ -131,7 +138,11 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
     @contextmanager
     def writing():
         """The in-process write lock, then the cross-process one. `flush()`
-        takes only the first, so it must not be called inside this."""
+        takes only the first, so it must not be called inside this.
+
+        Request bodies are read before entering. The response is still sent
+        inside, where it always was: moving it is a bigger change than was
+        judged safe, and a client that stalls on reading it can still hold the lock."""
         with lock:
             with core.write_lock(path):
                 yield
@@ -139,6 +150,21 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass  # keep the console quiet
+
+        def _allowed(self, writes: bool) -> bool:
+            """The Host/Origin rule. Sends the refusal itself and returns False
+            for a request that must go no further. Runs first in every do_*."""
+            host = self.headers.get("Host") or ""
+            name = host[:host.find("]") + 1] if host.startswith("[") else host.split(":")[0]
+            if name.lower() not in _LOCAL_HOSTS:
+                self._send_json(403, {"error": "this editor only answers requests "
+                                               "addressed to localhost"})
+                return False
+            origin = self.headers.get("Origin")
+            if writes and origin is not None and origin.lower() != ("http://" + host).lower():
+                self._send_json(403, {"error": "cross-site request refused"})
+                return False
+            return True
 
         def _send_json(self, status, obj):
             payload = json.dumps(obj).encode("utf-8")
@@ -185,6 +211,8 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
 
         # ---- GET ----
         def do_GET(self):
+            if not self._allowed(writes=False):
+                return
             route = urlparse(self.path).path
             if route == "/":
                 try:
@@ -321,6 +349,8 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
 
         # ---- POST ----
         def do_POST(self):
+            if not self._allowed(writes=True):
+                return
             route = urlparse(self.path).path
             if route == "/api/git/commit":
                 # Not under the lock: flush() takes it itself.
@@ -329,9 +359,9 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
             if route in ("/api/factory/stop", "/api/factory/resume"):
                 # Not under the lock: stop() may wait several seconds for the run to
                 # end, and neither route writes the backlog or any committed file.
-                self._read_body()
                 act = factory.stop if route.endswith("stop") else factory.resume
                 try:
+                    self._read_body()
                     act(path, by="editor")
                     return self._send_json(200, factory.status(path))
                 except (core.BacklogError, OSError) as e:
@@ -345,8 +375,9 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
             if handler is None:
                 return self._send_json(404, {"error": "not found"})
             try:
+                body = self._read_body()        # before the lock: a stalled client holds nothing
                 with writing():
-                    self._send_json(200, handler(self._read_body()))
+                    self._send_json(200, handler(body))
             except core.BacklogError as e:
                 self._send_json(400, {"error": str(e)})
 
@@ -378,14 +409,16 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
 
         # ---- PUT ----
         def do_PUT(self):
+            if not self._allowed(writes=True):
+                return
             route = urlparse(self.path).path
             if route == "/api/factory/config":
                 return self._put_factory_config()
             if route != "/api/prioritize/goals":
                 return self._send_json(404, {"error": "not found"})
             try:
+                body = self._read_body()
                 with writing():
-                    body = self._read_body()
                     prioritize.write_goals(path, body.get("text"))
                     self._note("outcome goals updated")
                     self._send_json(200, self._prioritize_state(core.load(path)))
@@ -394,13 +427,16 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
 
         def _put_factory_config(self):
             try:
+                body = self._read_body()
                 with writing():
-                    body = self._read_body()
                     factory_store.save_config(path, body.get("config"))
-                    factory_events.append(path, "config-changed", by="editor")
-                    self._note("factory settings updated")
+                    self._note("factory settings updated")   # the file is written: note it
+                    try:
+                        factory_events.append(path, "config-changed", by="editor")
+                    except OSError:
+                        pass            # the log is not worth failing a saved setting for
                     self._send_json(200, factory.status(path))
-            except core.BacklogError as e:
+            except (core.BacklogError, OSError) as e:
                 self._send_json(400, {"error": str(e)})
 
         def _add_kwargs(self, body: dict) -> dict:
@@ -411,13 +447,15 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
 
         # ---- PATCH ----
         def do_PATCH(self):
+            if not self._allowed(writes=True):
+                return
             route = urlparse(self.path).path
             if not route.startswith("/api/items/"):
                 return self._send_json(404, {"error": "not found"})
             item_id = route[len("/api/items/"):]
             try:
+                body = self._read_body()
                 with writing():
-                    body = self._read_body()
                     data = core.load(path)
                     before = dict(core.get_item(data, item_id))
                     after = core.edit_item(data, item_id, **self._kwargs_from_body(body))
@@ -429,6 +467,8 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
 
         # ---- DELETE ----
         def do_DELETE(self):
+            if not self._allowed(writes=True):
+                return
             parsed = urlparse(self.path)
             if parsed.path.startswith("/api/prioritize/learnings/"):
                 learning_id = parsed.path[len("/api/prioritize/learnings/"):]

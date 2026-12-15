@@ -59,5 +59,39 @@ class WriteLockTest(unittest.TestCase):
                     pass
 
 
+CLI = SCRIPTS / "backlog.py"
+
+
+class CliTakesTheLockTest(unittest.TestCase):
+    def test_edit_waits_for_the_write_lock(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "product-backlog.json"
+            core.init(path)
+            data = core.load(path)
+            item_id = core.add_item(data, name="A")["id"]
+            core.save(path, data)
+            proc = None
+            try:
+                with core.write_lock(path):
+                    proc = subprocess.Popen(
+                        [sys.executable, str(CLI), "edit", str(path), item_id,
+                         "--priority", "high"],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    time.sleep(0.5)
+                    self.assertIsNone(proc.poll(), "backlog.py edit did not wait for the lock")
+                try:
+                    out, err = proc.communicate(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+                    self.fail("backlog.py edit never finished after the lock was released")
+                self.assertEqual(proc.returncode, 0, err)
+                self.assertEqual(core.load(path)["items"][0]["priority"], "high")
+            finally:
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
+
+
 if __name__ == "__main__":
     unittest.main()
