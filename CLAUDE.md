@@ -208,7 +208,9 @@ core loop; real stages arrive with sub-projects 3 to 6.
   server reads every request body before entering `writing()`, so a stalled client cannot
   hold the cross-process lock against the CLI and the launcher.
 - **`lastOutcome: "error"` is what makes a failing launcher visible.** `factory.tick`
-  records it when a tick raises; `factory status` and the tab's `factoryHealth` read it.
+  records it when a tick fails after loading its config and state (a config that cannot be
+  loaded and a missing backlog are reported by `factory status` and by the tick's one
+  `error:` line instead); `factory status` and the tab's `factoryHealth` read it.
   Anything that catches a tick's exception must still record it, or status goes back to
   saying "idle" while every tick fails.
 - **Stop and resume do not take the write lock** (server routes and CLI). `factory.stop`

@@ -66,6 +66,21 @@ class FactoryCliTest(unittest.TestCase):
         self.assertEqual(self.ok("status").splitlines()[0],
                          "factory: error, the last tick failed (see factory/launchd.log)")
 
+    def test_status_ranks_a_failed_tick_above_a_blackout_like_the_tab(self):
+        self.ok("enable")
+        cfg = json.loads(self.ok("config"))
+        cfg["blackout"] = [{"days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+                            "start": "00:00", "end": "23:59", "tz": "UTC"}]
+        cfg_file = self.root / "cfg.json"
+        cfg_file.write_text(json.dumps(cfg))
+        self.ok("config", "--set", str(cfg_file))
+        self.assertTrue(self.status()["blackout"]["active"])   # open now (but for 23:59)
+        state = self.path.parent / "factory" / "state.json"
+        state.write_text(json.dumps({"lastTick": "2026-12-14T15:00:00Z",
+                                     "lastOutcome": "error"}))
+        self.assertEqual(self.ok("status").splitlines()[0],
+                         "factory: error, the last tick failed (see factory/launchd.log)")
+
     def test_a_tick_on_a_missing_backlog_is_one_error_line_and_creates_nothing(self):
         gone = self.root / "nowhere" / "docs" / "backlog" / "product-backlog.json"
         r = _run("factory", "tick", str(gone), env=self.env)

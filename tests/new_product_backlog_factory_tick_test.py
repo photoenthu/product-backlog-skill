@@ -861,7 +861,16 @@ class HandlerFailureTest(Project):
                  ("timeoutSeconds", lambda o: o.update(timeoutSeconds=True)),
                  ("timeoutSeconds", lambda o: o.update(timeoutSeconds=0)),
                  ("prompt", lambda o: o.update(prompt="")),
-                 ("model", lambda o: o.update(model=None)))
+                 ("model", lambda o: o.update(model=None)),
+                 ("maxTurns", lambda o: o.pop("maxTurns")),
+                 ("maxTurns", lambda o: o.update(maxTurns="40")),
+                 ("maxTurns", lambda o: o.update(maxTurns=True)),
+                 ("maxTurns", lambda o: o.update(maxTurns=0)),
+                 ("maxBudgetUsd", lambda o: o.pop("maxBudgetUsd")),
+                 ("maxBudgetUsd", lambda o: o.update(maxBudgetUsd=float("nan"))),
+                 ("maxBudgetUsd", lambda o: o.update(maxBudgetUsd=float("inf"))),
+                 ("maxBudgetUsd", lambda o: o.update(maxBudgetUsd=True)),
+                 ("maxBudgetUsd", lambda o: o.update(maxBudgetUsd=0)))
         for n, (key, mutate) in enumerate(cases):
             with self.subTest(key=key, n=n):
                 data = core.load(self.path)
@@ -885,6 +894,22 @@ class HandlerFailureTest(Project):
             lambda o: o.pop("timeoutSeconds")))
         self.assertEqual((result["outcome"], result["item"]), ("ran", b))
         self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
+
+    def test_a_spec_without_maxturns_or_with_a_nan_budget_does_not_block_a_later_item(self):
+        b = self.add("B")
+        for n, mutate in enumerate((lambda o: o.pop("maxTurns"),
+                                    lambda o: o.update(maxBudgetUsd=float("nan")))):
+            with self.subTest(n=n):
+                data = core.load(self.path)
+                core.set_factory(data, self.a, {"stage": "groom", "stageSince": "x",
+                                                "attempts": {}})
+                core.set_factory(data, b, {"stage": "groom", "stageSince": "x",
+                                           "attempts": {}})
+                core.save(self.path, data)
+                result = self.tick(self.writes(), stages=self.bad_spec_for_a(mutate),
+                                   now=NOW + timedelta(minutes=10 * n))
+                self.assertEqual((result["outcome"], result["item"]), ("ran", b))
+                self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
 
     def bad_validate_for_a(self, answer):
         good_handler = handler()

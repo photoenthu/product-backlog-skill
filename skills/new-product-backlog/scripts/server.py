@@ -79,10 +79,11 @@ FIELD_MAP = {
     "artifacts": "artifacts",
 }
 
-# Content types that could execute script in the editor's own origin (and thus
-# reach the mutating /api routes) are served as inert text/plain instead.
+# Host names the editor answers to (a request for any other is refused).
 _LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 
+# Content types that could execute script in the editor's own origin (and thus
+# reach the mutating /api routes) are served as inert text/plain instead.
 _ACTIVE_TYPES = {"text/html", "application/xhtml+xml", "image/svg+xml", "application/xml"}
 
 

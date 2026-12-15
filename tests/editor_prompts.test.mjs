@@ -28,6 +28,7 @@ const prioritizePrompt = extract("prioritizePrompt");
 const proposalDecisions = extract("proposalDecisions");
 const projectedDistribution = extract("projectedDistribution");
 const factoryHealth = extract("factoryHealth");
+const fxDraftAfterToggle = extract("fxDraftAfterToggle");
 
 /* ---------- Whole-script parse guard ----------
  *
@@ -64,7 +65,7 @@ assert.doesNotThrow(
 // looks at the helper's own definition. `>=` rather than `=== 2` because a
 // helper legitimately gaining a second call site later must not fail this.
 for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBacklogIds",
-                    "prioritizePrompt", "proposalDecisions", "projectedDistribution", "factoryHealth"]) {
+                    "prioritizePrompt", "proposalDecisions", "projectedDistribution", "factoryHealth", "fxDraftAfterToggle"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
   assert.ok(
     occurrences >= 2,
@@ -365,7 +366,7 @@ assert.deepEqual(before, { critical: 0, high: 1, medium: 2, low: 1 });
 /* ---------- factoryHealth: the Factory tab's one-line verdict ---------- */
 const T = Date.parse("2026-12-14T15:00:00Z");
 const fx = (over) => Object.assign({
-  config: { enabled: true, tickMinutes: 10 },
+  config: { enabled: true, tickMinutes: 10, probe: { enabled: true } },
   state: { lastTick: "2026-12-14T14:55:00Z", run: null },
   stopped: null,
   blackout: { active: false, until: null, next: null },
@@ -452,3 +453,22 @@ assert.equal(refusedIdle.label, "Idle");
 assert.equal(refusedIdle.detail, "Not starting work: a blackout window opens at 16:00.");
 
 console.log("editor_prompts.test.mjs: all assertions passed");
+
+/* ---------- factoryHealth: a switched-off login check is not an error ---------- */
+assert.equal(factoryHealth(fx({
+  config: { enabled: true, tickMinutes: 10, probe: { enabled: false } },
+  state: { lastTick: "2026-12-14T14:55:00Z", run: null, probe: { at: "x", ok: false, error: "old" } } }), T).state, "idle");
+assert.equal(factoryHealth(fx({
+  config: { enabled: true, tickMinutes: 10, probe: { enabled: true } },
+  state: { lastTick: "2026-12-14T14:55:00Z", run: null, probe: { at: "x", ok: false, error: "old" } } }), T).state, "error");
+
+/* ---------- fxDraftAfterToggle: the settings box follows the on/off switch ---------- */
+const draftIn = JSON.stringify({ enabled: true, tickMinutes: 12, blackout: [] }, null, 2);
+const draftOut = JSON.parse(fxDraftAfterToggle(draftIn, false));
+assert.equal(draftOut.enabled, false);
+assert.equal(draftOut.tickMinutes, 12);
+assert.deepEqual(draftOut.blackout, []);
+assert.equal(JSON.parse(fxDraftAfterToggle(JSON.stringify({ tickMinutes: 5 }), true)).enabled, true);
+for (const bad of ["{ not json", "[]", "null", "7", "\"x\"", ""]) {
+  assert.equal(fxDraftAfterToggle(bad, false), bad);
+}

@@ -19,6 +19,7 @@ Most ticks find nothing to do and use no tokens.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -208,6 +209,13 @@ def _bad_spec_key(spec: dict):
     seconds = spec.get("timeoutSeconds")
     if not (isinstance(seconds, int) and not isinstance(seconds, bool) and seconds > 0):
         return "timeoutSeconds"
+    turns = spec.get("maxTurns")           # build_argv indexes both of these
+    if not (isinstance(turns, int) and not isinstance(turns, bool) and turns > 0):
+        return "maxTurns"
+    budget = spec.get("maxBudgetUsd")
+    if not (isinstance(budget, (int, float)) and not isinstance(budget, bool)
+            and math.isfinite(budget) and budget > 0):
+        return "maxBudgetUsd"
     return None
 
 

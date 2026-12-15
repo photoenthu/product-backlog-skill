@@ -1611,7 +1611,7 @@ function factoryHealth(status, nowMs) {
     return { state: "error", label: "The last tick failed",
       detail: "The launcher hit an error and started nothing. See docs/backlog/factory/launchd.log, or run \"backlog.py factory tick\" by hand to see it." };
   }
-  if (st.probe && st.probe.ok === false) {
+  if (cfg.probe && cfg.probe.enabled && st.probe && st.probe.ok === false) {
     return { state: "error", label: "The login check failed",
       detail: (st.probe.error || "No detail was recorded") + ". Unattended runs cannot log in until this is fixed." };
   }
@@ -2894,14 +2894,33 @@ async function loadFactory() {
   const typing = document.activeElement && document.activeElement.id === "fx-config";
   if (state.view === "factory" && !typing) renderFactory();
 }
-/* One operator action: send it, keep the status it returns, say what happened. */
-async function fxSend(method, url, body, notice, fromSave) {
+// <fxDraftAfterToggle>
+/* The settings box holds the whole config, "enabled" included. After the on/off
+   switch the server's value wins: set it in an unsaved draft too, or the next
+   Save would put the old value back. A draft that is not a JSON object stays. */
+function fxDraftAfterToggle(draft, enabled) {
+  let obj;
+  try {
+    obj = JSON.parse(draft);
+  } catch (e) {
+    return draft;
+  }
+  if (obj === null || typeof obj !== "object" || Array.isArray(obj)) return draft;
+  obj.enabled = enabled;
+  return JSON.stringify(obj, null, 2);
+}
+// </fxDraftAfterToggle>
+
+/* One operator action: send it, keep the status it returns, say what happened.
+   afterOk, if given, runs once the request has succeeded, before the redraw. */
+async function fxSend(method, url, body, notice, fromSave, afterOk) {
   fxUI.error = null;
   fxUI.notice = null;
   try {
     state.fx = await api(method, url, body);
     fxUI.notice = notice;
     if (fromSave) fxUI.configDraft = null;      // only the Save button's text is spent
+    if (afterOk) afterOk();
     refreshGit();
   } catch (e) {
     fxUI.error = e.message;
@@ -2962,7 +2981,12 @@ function fxHealthPanel(fx) {
       const next = JSON.parse(JSON.stringify(cfg));
       next.enabled = !cfg.enabled;
       fxSend("PUT", "/api/factory/config", { config: next },
-        next.enabled ? "The factory is switched on." : "The factory is switched off.");
+        next.enabled ? "The factory is switched on." : "The factory is switched off.",
+        false, function () {
+          if (fxUI.configDraft !== null) {
+            fxUI.configDraft = fxDraftAfterToggle(fxUI.configDraft, state.fx.config.enabled);
+          }
+        });
     } }, cfg.enabled ? "Switch off" : "Switch on");
   const refresh = h("button", { class: "btn small ghost", type: "button", onClick: loadFactory }, "Refresh");
   return fxPanel("Factory", "What the launcher is doing in this project.", [stop, toggle, refresh], [
