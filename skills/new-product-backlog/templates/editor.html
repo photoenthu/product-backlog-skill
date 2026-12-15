@@ -638,6 +638,38 @@ tr.detail-row > td.detail-cell { padding: 0; }
 .link-btn:hover { text-decoration: underline; }
 .link-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
+/* ---------- Factory view ---------- */
+.fx { display: flex; flex-direction: column; gap: 20px; }
+.fx-state { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 800; }
+.fx-state .dot {
+  width: 10px; height: 10px; border-radius: 50%; flex: none;
+  background: var(--c, var(--faint));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--c, var(--faint)) 22%, transparent);
+}
+.fx-state.running, .fx-state.idle { --c: var(--st-shipped); }
+.fx-state.blackout, .fx-state.off { --c: var(--st-pending); }
+.fx-state.stopped, .fx-state.stale { --c: var(--block); }
+.fx-detail { color: var(--muted); font-size: 13px; margin-top: 6px; overflow-wrap: anywhere; }
+table.fx-table { width: 100%; min-width: 0; border-collapse: collapse; font-size: 13px; }
+.fx-table thead th { position: static; }
+.fx-table th, .fx-table td {
+  text-align: left; padding: 7px 10px; vertical-align: top;
+  border-top: 1px solid var(--border);
+}
+.fx-table thead th, .fx-table tbody tr:first-child > * { border-top: 0; }
+.fx-table th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+.fx-list { list-style: none; margin: 0; padding: 0; font-size: 12.5px; }
+.fx-list li { padding: 5px 0; overflow-wrap: anywhere; }
+.fx-list li + li { border-top: 1px dashed var(--border); }
+.fx-list .ts { font-family: ui-monospace, monospace; color: var(--muted); margin-right: 8px; }
+.fx-config {
+  display: block; width: 100%; min-height: 280px; box-sizing: border-box; resize: vertical;
+  font-family: ui-monospace, monospace; font-size: 12.5px; line-height: 1.5;
+  padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+}
+.fx-config:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+
 /* ---------- Auto-prioritize view ---------- */
 .pz {
   display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(0, 1fr);
@@ -820,6 +852,8 @@ tr.why-row > td.rail-col { padding: 0; }
     <button class="tab" id="tab-prioritize" type="button" role="tab"
             aria-controls="view-prioritize" aria-selected="false">Auto-prioritize<span
             class="tab-count" id="prioritize-count" hidden></span></button>
+    <button class="tab" id="tab-factory" type="button" role="tab"
+            aria-controls="view-factory" aria-selected="false">Factory</button>
   </nav>
 
   <section id="view-backlog" role="tabpanel" aria-labelledby="tab-backlog">
@@ -859,6 +893,10 @@ tr.why-row > td.rail-col { padding: 0; }
 
   <section id="view-prioritize" role="tabpanel" aria-labelledby="tab-prioritize" hidden>
     <div id="prioritize-root"></div>
+  </section>
+
+  <section id="view-factory" role="tabpanel" aria-labelledby="tab-factory" hidden>
+    <div id="factory-root"></div>
   </section>
 </div>
 
@@ -1000,8 +1038,9 @@ const state = {
   expanded: new Set(),   // ids of rows whose detail drawer is open (survives re-render)
   selected: new Set(),   // ids ticked for the batch Implement prompt (never persisted)
   visibleIds: [],        // ids drawn by the last renderBody(), in display order
-  view: "backlog",       // "backlog" | "prioritize" (mirrored in location.hash)
+  view: "backlog",       // "backlog" | "prioritize" | "factory" (mirrored in location.hash)
   pz: null,              // {goals, proposal, learnings} from GET /api/prioritize
+  fx: null,              // the status object from GET /api/factory
 };
 
 const COLUMNS = [
@@ -1539,6 +1578,43 @@ function projectedDistribution(before, changes, acceptedIds) {
 }
 // </projectedDistribution>
 
+// <factoryHealth>
+function factoryHealth(status, nowMs) {
+  const cfg = status.config || {};
+  const st = status.state || {};
+  const run = st.run || null;
+  const lastTick = Date.parse(st.lastTick || "") || 0;
+  const heartbeat = run ? (Date.parse(run.heartbeat || "") || 0) : 0;
+  const last = Math.max(lastTick, heartbeat);
+  const stale = !last || nowMs - last > 3 * (cfg.tickMinutes || 10) * 60000;
+  const minutes = function (fromMs) { return Math.max(0, Math.round((nowMs - fromMs) / 60000)); };
+  if (!cfg.enabled) {
+    return { state: "off", label: "Switched off", detail: stale
+      ? "The launcher is not running here either. Install the launchd job before you switch on."
+      : "The launcher is ticking. It will start work when you switch the factory on." };
+  }
+  if (stale) {
+    return { state: "stale", label: "The factory is not running", detail: last
+      ? "The last tick was " + minutes(last) + " minutes ago. Check the launchd job."
+      : "The launcher has never run here. Install the launchd job." };
+  }
+  if (status.stopped) {
+    return { state: "stopped", label: "Stopped",
+      detail: "Stopped by " + (status.stopped.by || "a stop file") + ". Nothing runs until you resume." };
+  }
+  if (run) {
+    return { state: "running",
+      label: "Running " + run.stage + (run.item ? " for " + run.item : ""),
+      detail: "Started " + minutes(Date.parse(run.startedAt || "") || nowMs) + " minutes ago." };
+  }
+  if (status.blackout && status.blackout.active) {
+    return { state: "blackout", label: "In a blackout window",
+      detail: "No run starts and nothing merges until " + status.blackout.until + "." };
+  }
+  return { state: "idle", label: "Idle", detail: "Nothing is ready to run." };
+}
+// </factoryHealth>
+
 function legacyCopy(text) {
   try {
     const ta = document.createElement("textarea");
@@ -2053,23 +2129,26 @@ function showModalError(errBox, msg) {
 /* ============================================================= *
  *  Views: Backlog and Auto-prioritize.
  * ============================================================= */
+const VIEWS = ["backlog", "prioritize", "factory"];
 function viewFromHash() {
-  return location.hash === "#prioritize" ? "prioritize" : "backlog";
+  const name = location.hash.replace(/^#/, "");
+  return VIEWS.indexOf(name) > 0 ? name : "backlog";
 }
 function setView(name) {
-  state.view = name === "prioritize" ? "prioritize" : "backlog";
-  const isPz = state.view === "prioritize";
-  document.getElementById("view-backlog").hidden = isPz;
-  document.getElementById("view-prioritize").hidden = !isPz;
-  document.getElementById("tab-backlog").setAttribute("aria-selected", isPz ? "false" : "true");
-  document.getElementById("tab-prioritize").setAttribute("aria-selected", isPz ? "true" : "false");
+  state.view = VIEWS.indexOf(name) >= 0 ? name : "backlog";
+  VIEWS.forEach(function (v) {
+    document.getElementById("view-" + v).hidden = v !== state.view;
+    document.getElementById("tab-" + v).setAttribute("aria-selected", v === state.view ? "true" : "false");
+  });
   // Mirror the tab in the hash so a reload stays put.
-  const want = isPz ? "#prioritize" : "";
+  const want = state.view === "backlog" ? "" : "#" + state.view;
   if (location.hash !== want) {
     try { history.replaceState(null, "", location.pathname + location.search + want); } catch (_) {}
   }
   closeRowMenu();
-  if (isPz) { renderPrioritize(); loadPrioritize(); }
+  if (state.view === "prioritize") { renderPrioritize(); loadPrioritize(); }
+  if (state.view === "factory") { renderFactory(); loadFactory(); }
+  syncFactoryTimer();
 }
 
 /* Copy `text`, flash the outcome on `labelEl`, then restore `idle`. */
@@ -2761,6 +2840,211 @@ function initTheme() {
   });
 }
 
+/* ============================================================= *
+ *  Factory view. A projection of GET /api/factory, fetched on
+ *  switching to the tab, on window focus, and every 30 s while
+ *  the tab is showing.
+ * ============================================================= */
+const fxUI = { loadError: null, error: null, notice: null, configDraft: null };
+let fxTimer = null;
+const FX_STAGES = ["groom", "triage", "questions", "decide", "build", "verify",
+                   "review", "merge", "docs", "done", "parked"];
+
+function fxWhen(iso) {
+  if (!iso) return "never";
+  const d = new Date(iso);
+  return isNaN(d.getTime()) ? String(iso) : d.toLocaleString();
+}
+function fxPanel(title, sub, actions, body) {
+  return h("div", { class: "panel" },
+    h("div", { class: "panel-head" },
+      h("div", null, h("h2", null, title), sub ? h("div", { class: "sub" }, sub) : null),
+      actions ? h("div", { class: "panel-actions" }, actions) : null),
+    h("div", { class: "panel-body" }, body));
+}
+function syncFactoryTimer() {
+  const showing = state.view === "factory";
+  if (showing && !fxTimer) fxTimer = setInterval(loadFactory, 30000);
+  if (!showing && fxTimer) { clearInterval(fxTimer); fxTimer = null; }
+}
+async function loadFactory() {
+  try {
+    state.fx = await api("GET", "/api/factory");
+    fxUI.loadError = null;
+    fxUI.notice = null;
+  } catch (e) {
+    fxUI.loadError = e.message;
+  }
+  // Don't rebuild the settings box under the operator's cursor.
+  const typing = document.activeElement && document.activeElement.id === "fx-config";
+  if (state.view === "factory" && !typing) renderFactory();
+}
+/* One operator action: send it, keep the status it returns, say what happened. */
+async function fxSend(method, url, body, notice) {
+  fxUI.error = null;
+  fxUI.notice = null;
+  try {
+    state.fx = await api(method, url, body);
+    fxUI.notice = notice;
+    if (method === "PUT") fxUI.configDraft = null;
+    refreshGit();
+  } catch (e) {
+    fxUI.error = e.message;
+  }
+  renderFactory();
+}
+
+function renderFactory() {
+  const root = document.getElementById("factory-root");
+  root.textContent = "";
+  if (!state.fx) {
+    root.append(h("div", { class: "panel" }, h("div", { class: "empty" },
+      fxUI.loadError
+        ? [h("div", { class: "big" }, "Could not load the factory"),
+           h("div", { class: "sub" }, fxUI.loadError +
+             ". If this editor was started before the factory was added, restart it."),
+           h("button", { class: "btn", type: "button", onClick: loadFactory }, "Try again")]
+        : h("div", { class: "sub" }, "Loading…"))));
+    return;
+  }
+  const fx = state.fx;
+  if (fxUI.loadError) root.append(h("div", { class: "band error" }, "Could not refresh. " + fxUI.loadError));
+  if (fxUI.error) root.append(h("div", { class: "band error" }, fxUI.error));
+  if (fxUI.notice) root.append(h("div", { class: "band ok" }, fxUI.notice));
+  root.append(h("div", { class: "fx" },
+    fxHealthPanel(fx), fxNeedsYouPanel(fx), fxBoardPanel(fx),
+    fxRecordPanel(fx), fxEventsPanel(fx), fxSettingsPanel(fx)));
+}
+
+function fxHealthPanel(fx) {
+  const health = factoryHealth(fx, Date.now());
+  const cfg = fx.config;
+  const st = fx.state;
+  const probe = st.probe;
+  const lines = [
+    h("div", { class: "fx-detail" }, health.detail),
+    h("div", { class: "fx-detail" }, "Last tick: " + fxWhen(st.lastTick) + "." +
+      (st.refused ? " Not starting work: " + st.refused.detail + "." : "")),
+    h("div", { class: "fx-detail" }, !probe
+      ? "Login check: not run yet."
+      : "Login check: " + (probe.ok ? "ok" : "FAILED (" + (probe.error || "no detail") + ")") +
+        " at " + fxWhen(probe.at) + "." +
+        (probe.credentialExpiresAt ? " Login valid until " + fxWhen(probe.credentialExpiresAt) + "." : "")),
+  ];
+  if (fx.blackout.next) {
+    lines.push(h("div", { class: "fx-detail" },
+      "Next blackout window opens " + fxWhen(fx.blackout.next) + "."));
+  }
+  const stop = fx.stopped
+    ? h("button", { class: "btn small primary", type: "button", id: "fx-resume",
+        onClick: function () { fxSend("POST", "/api/factory/resume", {}, "Resumed."); } }, "Resume")
+    : h("button", { class: "btn small danger", type: "button", id: "fx-stop",
+        onClick: function () {
+          fxSend("POST", "/api/factory/stop", {}, "Stopped. Nothing runs until you resume.");
+        } }, "Stop");
+  const toggle = h("button", { class: "btn small", type: "button", id: "fx-toggle",
+    onClick: function () {
+      const next = JSON.parse(JSON.stringify(cfg));
+      next.enabled = !cfg.enabled;
+      fxSend("PUT", "/api/factory/config", { config: next },
+        next.enabled ? "The factory is switched on." : "The factory is switched off.");
+    } }, cfg.enabled ? "Switch off" : "Switch on");
+  const refresh = h("button", { class: "btn small ghost", type: "button", onClick: loadFactory }, "Refresh");
+  return fxPanel("Factory", "What the launcher is doing in this project.", [stop, toggle, refresh], [
+    h("div", { class: "fx-state " + health.state },
+      h("span", { class: "dot" }), h("span", { id: "fx-health" }, health.label)),
+    lines]);
+}
+
+function fxNeedsYouPanel(fx) {
+  const parked = fx.board.parked || [];
+  const body = parked.length
+    ? h("ul", { class: "fx-list" }, parked.map(function (it) {
+        return h("li", null, h("span", { class: "ts" }, it.id),
+          it.name + ": " + (it.parkedReason || "parked"));
+      }))
+    : h("div", { class: "fx-detail" }, "Nothing is waiting on you.");
+  return fxPanel("Needs you", "Items the factory could not finish on its own.", null, body);
+}
+
+function fxBoardPanel(fx) {
+  const rows = FX_STAGES.filter(function (s) { return (fx.board[s] || []).length; }).map(function (s) {
+    return h("tr", null,
+      h("th", { scope: "row" }, s),
+      h("td", null, fx.board[s].map(function (it) {
+        const tries = (it.attempts && it.attempts[s]) || 0;
+        return h("div", null, it.id + " " + it.name +
+          (tries ? " (failed " + tries + (tries === 1 ? " time)" : " times)") : ""));
+      })));
+  });
+  const body = rows.length
+    ? h("table", { class: "fx-table", id: "fx-board" }, h("tbody", null, rows))
+    : h("div", { class: "fx-detail", id: "fx-board" }, "No items are in the factory.");
+  return fxPanel("Board", "Items by the stage they are waiting at.", null, body);
+}
+
+function fxRecordPanel(fx) {
+  const days = Object.keys(fx.days).sort().reverse();
+  const sub = "Runs in the last 14 days. Cost is the list-price equivalent of the tokens used, not a charge.";
+  if (!days.length) return fxPanel("Record", sub, null, h("div", { class: "fx-detail" }, "No runs yet."));
+  const rows = days.map(function (day) {
+    const d = fx.days[day];
+    let cost = 0;
+    Object.keys(d.models).forEach(function (m) { cost += d.models[m].costUSD || 0; });
+    const outcomes = Object.keys(d.outcomes).sort().map(function (o) {
+      return o + " " + d.outcomes[o];
+    }).join(", ");
+    return h("tr", null, h("td", null, day), h("td", null, String(d.runs)),
+      h("td", null, outcomes), h("td", null, "$" + cost.toFixed(2)));
+  });
+  return fxPanel("Record", sub, null, h("table", { class: "fx-table" },
+    h("thead", null, h("tr", null, h("th", null, "Day (UTC)"), h("th", null, "Runs"),
+      h("th", null, "Outcomes"), h("th", null, "Cost-equivalent"))),
+    h("tbody", null, rows)));
+}
+
+function fxEventsPanel(fx) {
+  const shown = ["item", "stage", "outcome", "check", "to", "by", "detail", "error", "reason", "file"];
+  const body = fx.recent.length
+    ? h("ul", { class: "fx-list" }, fx.recent.map(function (e) {
+        const parts = [e.type];
+        shown.forEach(function (k) {
+          if (e[k] != null && e[k] !== "") parts.push(k + " " + e[k]);
+        });
+        return h("li", null, h("span", { class: "ts" }, fxWhen(e.ts)), parts.join(" · "));
+      }))
+    : h("div", { class: "fx-detail" }, "Nothing has happened yet.");
+  return fxPanel("Recent events", "The newest 50.", null, body);
+}
+
+function fxSettingsPanel(fx) {
+  const stored = JSON.stringify(fx.config, null, 2);
+  const ta = h("textarea", { class: "fx-config", id: "fx-config", spellcheck: "false",
+    "aria-label": "Factory settings as JSON" });
+  ta.value = fxUI.configDraft != null ? fxUI.configDraft : stored;
+  ta.addEventListener("input", function () {
+    fxUI.configDraft = ta.value === stored ? null : ta.value;
+  });
+  const errBox = h("div", { class: "band error", hidden: true });
+  const save = h("button", { class: "btn primary small", type: "button", id: "fx-save",
+    onClick: function () {
+      let cfg;
+      try {
+        cfg = JSON.parse(ta.value);
+      } catch (e) {
+        errBox.hidden = false;
+        errBox.textContent = "This is not valid JSON. " + e.message;
+        return;
+      }
+      fxUI.configDraft = ta.value;      // kept if the server refuses it
+      fxSend("PUT", "/api/factory/config", { config: cfg }, "Settings saved.");
+    } }, "Save settings");
+  return fxPanel("Settings",
+    "Blackout windows, the tick interval, log retention and the login check. " +
+    "Saved to docs/backlog/factory/config.json and committed.",
+    [save], [errBox, ta]);
+}
+
 /* ---------- Boot ---------- */
 async function boot() {
   initTheme();
@@ -2771,10 +3055,14 @@ async function boot() {
   document.getElementById("prioritize-btn").addEventListener("click", copyPrioritizePrompt);
   document.getElementById("tab-backlog").addEventListener("click", function () { setView("backlog"); });
   document.getElementById("tab-prioritize").addEventListener("click", function () { setView("prioritize"); });
+  document.getElementById("tab-factory").addEventListener("click", function () { setView("factory"); });
   window.addEventListener("hashchange", function () { setView(viewFromHash()); });
   // The skill writes its proposal while the operator is over in Claude, so
   // coming back to this window is the moment to look for one.
-  window.addEventListener("focus", function () { loadPrioritize(); refreshGit(); });
+  window.addEventListener("focus", function () {
+    loadPrioritize(); refreshGit();
+    if (state.view === "factory") loadFactory();
+  });
   const searchInput = document.getElementById("search");
   searchInput.addEventListener("input", function (e) {
     state.search = e.target.value; persistView(); renderBody();

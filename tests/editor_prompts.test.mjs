@@ -27,6 +27,7 @@ const sortBacklogIds = extract("sortBacklogIds");
 const prioritizePrompt = extract("prioritizePrompt");
 const proposalDecisions = extract("proposalDecisions");
 const projectedDistribution = extract("projectedDistribution");
+const factoryHealth = extract("factoryHealth");
 
 /* ---------- Whole-script parse guard ----------
  *
@@ -360,5 +361,47 @@ assert.deepEqual(projectedDistribution({ medium: 1 }, [{ id: "BL-1", from: "medi
   critical: 0, high: 1, medium: 0, low: 0,
 });
 assert.deepEqual(before, { critical: 0, high: 1, medium: 2, low: 1 });
+
+/* ---------- factoryHealth: the Factory tab's one-line verdict ---------- */
+const T = Date.parse("2026-12-14T15:00:00Z");
+const fx = (over) => Object.assign({
+  config: { enabled: true, tickMinutes: 10 },
+  state: { lastTick: "2026-12-14T14:55:00Z", run: null },
+  stopped: null,
+  blackout: { active: false, until: null, next: null },
+}, over);
+const never = { lastTick: null, run: null };
+
+assert.equal(factoryHealth(fx({}), T).state, "idle");
+assert.equal(factoryHealth(fx({ config: { enabled: false, tickMinutes: 10 } }), T).state, "off");
+
+// Stale: no tick for more than three intervals (30 minutes here).
+assert.equal(factoryHealth(fx({ state: { lastTick: "2026-12-14T14:29:00Z", run: null } }), T).state, "stale");
+assert.equal(factoryHealth(fx({ state: { lastTick: "2026-12-14T14:31:00Z", run: null } }), T).state, "idle");
+assert.equal(factoryHealth(fx({ state: never }), T).state, "stale");
+assert.match(factoryHealth(fx({ state: never }), T).detail, /never run/);
+assert.match(factoryHealth(fx({ state: { lastTick: "2026-12-14T14:00:00Z", run: null } }), T).detail, /60 minutes ago/);
+
+// During a long run other ticks leave at the lock and never touch lastTick;
+// the run's own heartbeat is what shows the launcher is alive.
+const running = fx({ state: { lastTick: "2026-12-14T14:00:00Z", run: {
+  stage: "build", item: "BL-012", startedAt: "2026-12-14T14:00:00Z",
+  heartbeat: "2026-12-14T14:59:30Z" } } });
+assert.equal(factoryHealth(running, T).state, "running");
+assert.equal(factoryHealth(running, T).label, "Running build for BL-012");
+assert.match(factoryHealth(running, T).detail, /60 minutes ago/);
+const probing = fx({ state: { lastTick: "2026-12-14T14:59:00Z", run: {
+  stage: "probe", item: null, startedAt: "2026-12-14T14:59:00Z",
+  heartbeat: "2026-12-14T14:59:00Z" } } });
+assert.equal(factoryHealth(probing, T).label, "Running probe");
+
+assert.equal(factoryHealth(fx({ stopped: { by: "editor", at: null } }), T).state, "stopped");
+assert.match(factoryHealth(fx({ stopped: { by: "editor", at: null } }), T).detail, /editor/);
+assert.equal(factoryHealth(fx({ blackout: { active: true, until: "2026-12-14T21:00:00Z", next: null } }), T).state, "blackout");
+
+// Precedence: off, then stale, then stopped.
+assert.equal(factoryHealth(fx({ config: { enabled: false, tickMinutes: 10 }, state: never }), T).state, "off");
+assert.equal(factoryHealth(fx({ stopped: { by: "x" }, state: never }), T).state, "stale");
+assert.equal(factoryHealth(fx({ stopped: { by: "x" }, blackout: { active: true, until: "u", next: null } }), T).state, "stopped");
 
 console.log("editor_prompts.test.mjs: all assertions passed");
