@@ -25,6 +25,12 @@ Subcommands:
   prioritize-propose <path> --scores FILE [--critical-max PCT --high-max PCT
        --low-min PCT --weights G,U,L]  (writes the proposal the editor reviews)
   prioritize-learn <path> --principle TEXT [--from L-001,L-002]
+  factory tick <path>                  (one launcher pass; what launchd runs)
+  factory status <path> [--json]
+  factory stop <path> | factory resume <path>
+  factory enable <path> | factory disable <path>
+  factory config <path> [--set FILE]   (print the settings, or replace them)
+  factory set-stage <path> <id> <stage> | factory leave <path> <id>
   --version
 """
 from __future__ import annotations
@@ -38,7 +44,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import core  # noqa: E402
 
-__version__ = "1.1"
+__version__ = "1.2"
 
 
 def default_backlog_path(root: str | Path | None = None) -> Path:
@@ -119,6 +125,98 @@ def _add_common_flags(sp, require_name):
     sp.add_argument("--json", action="store_true", help="print the item as JSON")
 
 
+def _factory_lines(status: dict) -> list:
+    """`factory status` for a person: four lines."""
+    cfg, state = status["config"], status["state"]
+    run = state.get("run")
+    if not cfg["enabled"]:
+        head = "off"
+    elif status["stopped"]:
+        head = f"stopped by {status['stopped']['by']}"
+    elif run:
+        head = f"running {run['stage']}" + (f" for {run['item']}" if run.get("item") else "")
+    elif status["blackout"]["active"]:
+        head = f"in a blackout window until {status['blackout']['until']}"
+    else:
+        head = "idle"
+    lines = [f"factory: {head}", f"last tick: {state.get('lastTick') or 'never'}"]
+    probe = state.get("probe")
+    if not probe:
+        lines.append("login probe: not run yet")
+    else:
+        verdict = "ok" if probe["ok"] else f"FAILED ({probe.get('error') or 'no detail'})"
+        until = (f", login valid until {probe['credentialExpiresAt']}"
+                 if probe.get("credentialExpiresAt") else "")
+        lines.append(f"login probe: {verdict} at {probe['at']}{until}")
+    counts = ", ".join(f"{stage} {len(items)}" for stage, items in status["board"].items())
+    lines.append("items: " + (counts or "none in the factory"))
+    return lines
+
+
+def _factory(args, path: Path) -> int:
+    """The `factory` command group. Raises BacklogError for main() to report."""
+    import factory
+    import factory_events
+    import factory_store
+    action = args.action
+
+    if action == "tick":
+        result = factory.tick(path)
+        if result["outcome"] == "ran":      # quiet otherwise: launchd logs every line
+            print(json.dumps(result))
+        return 0
+
+    if action == "status":
+        status = factory.status(path)
+        print(json.dumps(status, indent=2) if args.json else "\n".join(_factory_lines(status)))
+        return 0
+
+    if action == "stop":
+        result = factory.stop(path, by="cli")
+        print("stopped" + (" (the current run was ended)" if result["killed"] else ""))
+        return 0
+
+    if action == "resume":
+        print("resumed" if factory.resume(path, by="cli")["cleared"] else "was not stopped")
+        return 0
+
+    if action in ("enable", "disable"):
+        cfg = factory_store.load_config(path)
+        cfg["enabled"] = action == "enable"
+        factory_store.save_config(path, cfg)
+        factory_events.append(path, "config-changed", by="cli", enabled=cfg["enabled"])
+        print("the factory is switched " + ("on" if cfg["enabled"] else "off"))
+        return 0
+
+    if action == "config":
+        if args.set_file is None:
+            print(json.dumps(factory_store.load_config(path), indent=2))
+            return 0
+        try:
+            cfg = json.loads(Path(args.set_file).read_text(encoding="utf-8"))
+        except OSError as e:
+            raise core.BacklogError(f"could not read the config file: {e}")
+        except json.JSONDecodeError as e:
+            raise core.BacklogError(f"the config file is not valid JSON: {e}")
+        factory_store.save_config(path, cfg)
+        factory_events.append(path, "config-changed", by="cli")
+        print("ok")
+        return 0
+
+    if action == "set-stage":
+        item = factory.set_stage(path, args.id, args.stage)
+        print(f"{args.id}: {item['factory']['stage']}")
+        return 0
+
+    if action == "leave":
+        factory.leave(path, args.id)
+        print(f"{args.id}: left the factory")
+        return 0
+
+    print(f"unknown factory action: {action}", file=sys.stderr)
+    return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="backlog.py")
     p.add_argument("--version", action="version", version=f"new-product-backlog {__version__}")
@@ -160,6 +258,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("prioritize-learn"); sp.add_argument("path")
     sp.add_argument("--principle", required=True, help="a general rule distilled from events")
     sp.add_argument("--from", dest="from_events", help="comma-separated L-NNN event ids")
+    sp = sub.add_parser("factory")
+    fsub = sp.add_subparsers(dest="action", required=True)
+    for name in ("tick", "stop", "resume", "enable", "disable"):
+        fsub.add_parser(name).add_argument("path")
+    fp = fsub.add_parser("status"); fp.add_argument("path")
+    fp.add_argument("--json", action="store_true", help="print the full status as JSON")
+    fp = fsub.add_parser("config"); fp.add_argument("path")
+    fp.add_argument("--set", dest="set_file", help="replace the settings from this JSON file")
+    fp = fsub.add_parser("set-stage"); fp.add_argument("path"); fp.add_argument("id")
+    fp.add_argument("stage", choices=core.FACTORY_STAGES)
+    fp = fsub.add_parser("leave"); fp.add_argument("path"); fp.add_argument("id")
     return p
 
 
@@ -185,6 +294,9 @@ def main(argv: list[str]) -> int:
             print(default_backlog_path(args.root)); return 0
 
         path = Path(args.path)
+
+        if cmd == "factory":
+            return _factory(args, path)
 
         if cmd == "next-id":
             print(core.next_id(core.load(path))); return 0

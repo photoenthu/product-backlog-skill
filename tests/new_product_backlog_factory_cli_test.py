@@ -1,0 +1,115 @@
+"""`backlog.py factory ...` as a subprocess. No test here switches the factory
+on and then ticks, because that would start a real probe run."""
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
+CLI = SCRIPTS / "backlog.py"
+
+
+def _run(*args):
+    return subprocess.run([sys.executable, str(CLI), *args], capture_output=True, text=True)
+
+
+class FactoryCliTest(unittest.TestCase):
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.root = Path(self._dir.name).resolve()
+        self.path = self.root / "docs" / "backlog" / "product-backlog.json"
+        r = _run("init", str(self.path))
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def tearDown(self):
+        self._dir.cleanup()
+
+    def factory(self, action, *args):
+        return _run("factory", action, str(self.path), *args)
+
+    def ok(self, action, *args):
+        r = self.factory(action, *args)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def status(self):
+        return json.loads(self.ok("status", "--json"))
+
+    def test_status_on_a_fresh_project(self):
+        self.assertEqual(self.ok("status").splitlines(), [
+            "factory: off", "last tick: never", "login probe: not run yet",
+            "items: none in the factory"])
+        self.assertIs(self.status()["config"]["enabled"], False)
+
+    def test_enable_and_disable(self):
+        self.assertEqual(self.ok("enable").strip(), "the factory is switched on")
+        self.assertIs(self.status()["config"]["enabled"], True)
+        self.assertEqual(self.ok("disable").strip(), "the factory is switched off")
+        self.assertIs(self.status()["config"]["enabled"], False)
+        self.assertEqual([e["type"] for e in self.status()["recent"]],
+                         ["config-changed", "config-changed"])
+
+    def test_a_tick_while_switched_off_starts_nothing_and_prints_nothing(self):
+        self.assertEqual(self.ok("tick"), "")
+        state = self.status()["state"]
+        self.assertEqual(state["lastOutcome"], "disabled")
+        self.assertIsNotNone(state["lastTick"])
+
+    def test_config_round_trip_and_validation(self):
+        cfg = json.loads(self.ok("config"))
+        cfg["tickMinutes"] = 5
+        draft = self.root / "draft.json"
+        draft.write_text(json.dumps(cfg))
+        self.assertEqual(self.ok("config", "--set", str(draft)).strip(), "ok")
+        self.assertEqual(json.loads(self.ok("config"))["tickMinutes"], 5)
+
+        cfg["tickMinutes"] = 0
+        draft.write_text(json.dumps(cfg))
+        r = self.factory("config", "--set", str(draft))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("tickMinutes", r.stderr)
+        self.assertEqual(json.loads(self.ok("config"))["tickMinutes"], 5)
+
+        r = self.factory("config", "--set", str(self.root / "missing.json"))
+        self.assertEqual(r.returncode, 1)
+
+    def test_a_corrupt_config_fails_the_tick_loudly(self):
+        self.ok("enable")
+        (self.path.parent / "factory" / "config.json").write_text("{not json")
+        r = self.factory("tick")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error:", r.stderr)
+
+    def test_set_stage_and_leave(self):
+        r = _run("add", str(self.path), "--name", "A")
+        item_id = r.stdout.strip()
+        self.assertEqual(self.ok("set-stage", item_id, "groom").strip(), f"{item_id}: groom")
+        item = json.loads(_run("get", str(self.path), item_id).stdout)
+        self.assertEqual(item["factory"]["stage"], "groom")
+        self.assertEqual(self.ok("status").splitlines()[-1], "items: groom 1")
+        self.assertEqual(self.ok("leave", item_id).strip(), f"{item_id}: left the factory")
+        item = json.loads(_run("get", str(self.path), item_id).stdout)
+        self.assertNotIn("factory", item)
+
+    def test_bad_stage_and_bad_item(self):
+        _run("add", str(self.path), "--name", "A")
+        self.assertEqual(self.factory("set-stage", "BL-001", "nowhere").returncode, 2)
+        self.assertEqual(self.factory("set-stage", "BL-999", "groom").returncode, 1)
+        self.assertEqual(self.factory("leave", "BL-999").returncode, 1)
+
+    def test_stop_and_resume(self):
+        self.ok("enable")
+        self.assertEqual(self.ok("stop").strip(), "stopped")
+        self.assertEqual(self.ok("status").splitlines()[0], "factory: stopped by cli")
+        self.assertEqual(self.ok("resume").strip(), "resumed")
+        self.assertEqual(self.ok("resume").strip(), "was not stopped")
+        self.assertEqual(self.ok("status").splitlines()[0], "factory: idle")
+
+    def test_a_missing_action_is_a_usage_error(self):
+        self.assertEqual(_run("factory").returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
