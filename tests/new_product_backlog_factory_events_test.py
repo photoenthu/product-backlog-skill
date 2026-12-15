@@ -1,0 +1,144 @@
+"""factory_events: the append-only log and its archival."""
+import gzip
+import json
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import core  # noqa: E402
+import factory_events as events  # noqa: E402
+import factory_store as store  # noqa: E402
+
+
+def utc(*parts):
+    return datetime(*parts, tzinfo=timezone.utc)
+
+
+def finished(path, when, outcome="ok", stage="probe", cost=0.01):
+    return events.append(
+        path, "run-finished", now=when, run="r", stage=stage, outcome=outcome,
+        usage={"claude-haiku-5-5": {"inputTokens": 10, "outputTokens": 2,
+                                    "cacheReadInputTokens": 1, "cacheCreationInputTokens": 5,
+                                    "costUSD": cost}})
+
+
+class _Project(unittest.TestCase):
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.path = Path(self._dir.name).resolve() / "docs" / "backlog" / "product-backlog.json"
+        core.init(self.path)
+        self.dir = store.factory_dir(self.path)
+
+    def tearDown(self):
+        self._dir.cleanup()
+
+
+class AppendTest(_Project):
+    def test_one_json_line_per_event_in_a_monthly_file(self):
+        event = events.append(self.path, "run-started", now=utc(2026, 12, 14, 15, 0),
+                              run="r1", stage="probe", item=None)
+        self.assertEqual(event, {"ts": "2026-12-14T15:00:00Z", "type": "run-started",
+                                 "run": "r1", "stage": "probe"})
+        events.append(self.path, "stopped", now=utc(2027, 1, 2, 3, 4), by="editor")
+        self.assertEqual((self.dir / "events-2026-12.jsonl").read_text().count("\n"), 1)
+        self.assertEqual(json.loads((self.dir / "events-2027-01.jsonl").read_text()),
+                         {"ts": "2027-01-02T03:04:00Z", "type": "stopped", "by": "editor"})
+
+    def test_recent_is_newest_first_across_files_and_skips_a_torn_line(self):
+        for day in (1, 2, 3):
+            events.append(self.path, "a", now=utc(2026, 11, day), n=day)
+        events.append(self.path, "a", now=utc(2026, 12, 1), n=4)
+        with open(self.dir / "events-2026-12.jsonl", "a") as f:
+            f.write('{"ts": "2026-12-02T00:00')          # a write cut short
+        self.assertEqual([e["n"] for e in events.recent(self.path)], [4, 3, 2, 1])
+        self.assertEqual([e["n"] for e in events.recent(self.path, 2)], [4, 3])
+
+    def test_recent_on_a_project_with_no_log(self):
+        self.assertEqual(events.recent(self.path), [])
+
+
+class DaysTest(_Project):
+    def test_run_finished_events_fold_into_day_totals(self):
+        finished(self.path, utc(2026, 12, 14, 1))
+        finished(self.path, utc(2026, 12, 14, 2), outcome="failed", stage="groom", cost=0.5)
+        finished(self.path, utc(2026, 12, 13, 2))
+        events.append(self.path, "run-started", now=utc(2026, 12, 14, 3))
+        days = events.days(self.path, 14, now=utc(2026, 12, 14, 12))
+        self.assertEqual(sorted(days), ["2026-12-13", "2026-12-14"])
+        day = days["2026-12-14"]
+        self.assertEqual(day["runs"], 2)
+        self.assertEqual(day["outcomes"], {"ok": 1, "failed": 1})
+        self.assertEqual(day["stages"], {"probe": 1, "groom": 1})
+        model = day["models"]["claude-haiku-5-5"]
+        self.assertEqual(model["inputTokens"], 20)
+        self.assertEqual(model["cacheCreationInputTokens"], 10)
+        self.assertAlmostEqual(model["costUSD"], 0.51)
+
+    def test_only_the_last_n_days(self):
+        finished(self.path, utc(2026, 12, 1, 1))
+        finished(self.path, utc(2026, 12, 14, 1))
+        self.assertEqual(sorted(events.days(self.path, 14, now=utc(2026, 12, 14, 12))),
+                         ["2026-12-01", "2026-12-14"])
+        self.assertEqual(sorted(events.days(self.path, 13, now=utc(2026, 12, 14, 12))),
+                         ["2026-12-14"])
+
+
+class UpkeepTest(_Project):
+    def test_old_months_are_rolled_up_then_compressed(self):
+        finished(self.path, utc(2026, 8, 20, 1))
+        finished(self.path, utc(2026, 9, 14, 1))      # exactly 3 months old in December
+        finished(self.path, utc(2026, 10, 1, 1))      # 2 months old: left alone
+        done = events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        self.assertEqual(done, [("compressed", "events-2026-08.jsonl"),
+                                ("compressed", "events-2026-09.jsonl")])
+        self.assertFalse((self.dir / "events-2026-08.jsonl").exists())
+        self.assertTrue((self.dir / "events-2026-10.jsonl").exists())
+        with gzip.open(self.dir / "events-2026-08.jsonl.gz", "rt") as f:
+            self.assertEqual(json.loads(f.readline())["type"], "run-finished")
+        summary = events.load_summary(self.path)
+        self.assertEqual(summary["rolled"], ["2026-08", "2026-09"])
+        self.assertEqual(summary["days"]["2026-08-20"]["runs"], 1)
+
+    def test_the_summary_keeps_history_after_compression(self):
+        finished(self.path, utc(2026, 8, 20, 1))
+        events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        days = events.days(self.path, 365, now=utc(2026, 12, 14))
+        self.assertEqual(days["2026-08-20"]["runs"], 1)
+
+    def test_a_month_is_never_counted_twice(self):
+        finished(self.path, utc(2026, 8, 20, 1))
+        events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        # A crash after the roll-up but before the unlink leaves the file behind.
+        finished(self.path, utc(2026, 8, 20, 1))
+        events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        self.assertEqual(events.load_summary(self.path)["days"]["2026-08-20"]["runs"], 1)
+
+    def test_compressed_months_are_deleted_after_the_limit(self):
+        finished(self.path, utc(2025, 12, 1, 1))      # 12 months old: deleted
+        finished(self.path, utc(2026, 1, 1, 1))       # 11 months old: kept
+        events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        done = events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        self.assertEqual(done, [("deleted", "events-2025-12.jsonl.gz")])
+        self.assertFalse((self.dir / "events-2025-12.jsonl.gz").exists())
+        self.assertTrue((self.dir / "events-2026-01.jsonl.gz").exists())
+        self.assertEqual(events.load_summary(self.path)["days"]["2025-12-01"]["runs"], 1)
+
+    def test_other_files_are_never_touched(self):
+        store.ensure_dir(self.path)
+        (self.dir / "events-notes.jsonl").write_text("mine\n")
+        (self.dir / "config.json").write_text("{}\n")
+        self.assertEqual(events.upkeep(self.path, 3, 12, now=utc(2030, 1, 1)), [])
+        self.assertTrue((self.dir / "events-notes.jsonl").exists())
+
+    def test_no_factory_directory(self):
+        other = Path(self._dir.name) / "elsewhere" / "product-backlog.json"
+        self.assertEqual(events.upkeep(other, 3, 12), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
