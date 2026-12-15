@@ -161,7 +161,11 @@ def _factory(args, path: Path) -> int:
     action = args.action
 
     if action == "tick":
-        result = factory.tick(path)
+        try:
+            result = factory.tick(path)
+        except OSError as e:                # unattended: one line for launchd's log
+            print(f"error: {e}", file=sys.stderr)
+            return 1
         if result["outcome"] == "ran":      # quiet otherwise: launchd logs every line
             print(json.dumps(result))
         return 0

@@ -48,8 +48,9 @@ class FactoryCliTest(unittest.TestCase):
         self.assertIs(self.status()["config"]["enabled"], True)
         self.assertEqual(self.ok("disable").strip(), "the factory is switched off")
         self.assertIs(self.status()["config"]["enabled"], False)
-        self.assertEqual([e["type"] for e in self.status()["recent"]],
-                         ["config-changed", "config-changed"])
+        recent = self.status()["recent"]
+        self.assertEqual([e["type"] for e in recent], ["config-changed", "config-changed"])
+        self.assertEqual([e["enabled"] for e in recent], [False, True])
 
     def test_a_tick_while_switched_off_starts_nothing_and_prints_nothing(self):
         self.assertEqual(self.ok("tick"), "")
@@ -76,11 +77,32 @@ class FactoryCliTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
 
     def test_a_corrupt_config_fails_the_tick_loudly(self):
-        self.ok("enable")
-        (self.path.parent / "factory" / "config.json").write_text("{not json")
+        folder = self.path.parent / "factory"
+        folder.mkdir(parents=True)
+        (folder / "config.json").write_text("{not json")
         r = self.factory("tick")
         self.assertEqual(r.returncode, 1)
         self.assertIn("error:", r.stderr)
+        self.assertEqual(r.stdout, "")
+
+    def test_an_os_error_in_a_tick_is_one_line_not_a_traceback(self):
+        (self.path.parent / "factory").write_text("in the way")   # a file where the folder goes
+        r = self.factory("tick")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stdout, "")
+        self.assertNotIn("Traceback", r.stderr)
+        lines = [ln for ln in r.stderr.splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 1, r.stderr)
+        self.assertTrue(lines[0].startswith("error:"), r.stderr)
+
+    def test_config_set_rejects_a_non_object(self):
+        before = self.ok("config")
+        draft = self.root / "draft.json"
+        draft.write_text("[]")
+        r = self.factory("config", "--set", str(draft))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error:", r.stderr)
+        self.assertEqual(self.ok("config"), before)
 
     def test_set_stage_and_leave(self):
         r = _run("add", str(self.path), "--name", "A")
