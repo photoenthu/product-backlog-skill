@@ -16,14 +16,14 @@ Most ticks find nothing to do and use no tokens.
 """
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import signal
-from datetime import datetime, timedelta
+import subprocess
+import time
+from datetime import datetime
 from pathlib import Path
 
-import core
 import factory_events as events
 import factory_runner
 import factory_store as store
@@ -33,7 +33,7 @@ PROBE_PROMPT = "Reply with exactly: OK"
 RUN_DIR_DAYS = 7                # a run's result folder is kept this long
 LAUNCHD_LOG_MAX = 1_000_000     # bytes; past this the job's log is trimmed
 LAUNCHD_LOG_KEEP = 200_000      # bytes kept after a trim
-PID_GRACE_SECONDS = 120         # a recorded pid is trusted this long past its run's limit
+KILL_GRACE_SECONDS = 5          # SIGTERM to SIGKILL, when ending an orphaned run
 
 STAGES: dict = {}
 """Stage name -> handler. Empty in this release; each later sub-project
@@ -85,6 +85,7 @@ def _tick(path, cfg, state, runner, clock, stages) -> dict:
     now = clock()
     _recover(path, cfg, state, now)
     _upkeep(path, cfg, state, now)
+    now = clock()                       # recovery and upkeep can take a while
     if not cfg["enabled"]:
         return _refuse(path, state, now, "disabled", "the factory is switched off")
     stop = store.stopped(path)
@@ -148,7 +149,10 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
         state["run"]["heartbeat"] = store.iso(clock())
         store.save_state(path, state)
 
-    done = runner(spec, on_start=on_start, on_heartbeat=on_heartbeat)
+    try:
+        done = runner(spec, on_start=on_start, on_heartbeat=on_heartbeat)
+    finally:
+        state["run"]["pid"] = None      # the runner has ended and reaped the group
     finished = clock()
     outcome, error, stage_result = _judge(path, work, done)
     result = done.get("result") or {}
@@ -158,7 +162,7 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
                   usage=factory_runner.usage(result) or None,
                   costUsd=result.get("total_cost_usd"))
     state["run"] = None
-    if work["kind"] == "probe":
+    if work["kind"] == "probe" and outcome != "stopped":
         state["lastProbeDay"] = store.iso(now)[:10]
         state["probe"] = {"at": store.iso(finished), "ok": outcome == "ok", "error": error,
                           "credentialExpiresAt": result.get("credential_expires_at")}
@@ -181,24 +185,45 @@ def _judge(path, work, done):
     return "ok", None, None
 
 
-def _kill_run(run: dict, now: datetime) -> bool:
-    """SIGTERM the run's process group, if it can still be alive. The recorded
-    pid is trusted only until the run's own time limit (plus a grace), so a
-    pid the system has since given to something else is never signalled."""
-    pid = run.get("pid")
-    if not pid:
+def _is_the_run(pid, session_id) -> bool:
+    """True only when `pid` leads its own process group and its command line
+    carries this run's `--session-id`. Any doubt means no."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if not isinstance(session_id, str) or not session_id:
         return False
     try:
-        started = store.parse_iso(run["startedAt"])
-    except (KeyError, TypeError, ValueError):
+        if os.getpgid(pid) != pid:
+            return False
+        out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True,
+                             text=True, timeout=10, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
         return False
-    limit = timedelta(seconds=(run.get("timeoutSeconds") or 0) + PID_GRACE_SECONDS)
-    if now > started + limit:
+    return ("--session-id " + session_id) in out
+
+
+def _kill_run(run, now: datetime) -> bool:
+    """End the run's process group, if the recorded pid is still the run (its
+    session id is on the command line). SIGTERM, then SIGKILL after the grace.
+    A pid that is anything else is never signalled."""
+    if not isinstance(run, dict):
+        return False
+    pid, session_id = run.get("pid"), run.get("sessionId")
+    if not _is_the_run(pid, session_id):
         return False
     try:
         os.killpg(pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
+    except OSError:
         return False
+    deadline = time.monotonic() + KILL_GRACE_SECONDS
+    while time.monotonic() < deadline:
+        if not _is_the_run(pid, session_id):
+            return True
+        time.sleep(0.1)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
     return True
 
 
@@ -209,8 +234,9 @@ def _recover(path, cfg, state, now) -> None:
     if not run:
         return
     killed = _kill_run(run, now)
-    events.append(path, "run-abandoned", now=now, run=run.get("id"),
-                  stage=run.get("stage"), item=run.get("item"), killed=killed)
+    info = run if isinstance(run, dict) else {}
+    events.append(path, "run-abandoned", now=now, run=info.get("id"),
+                  stage=info.get("stage"), item=info.get("item"), killed=killed)
     state["run"] = None
 
 
@@ -231,12 +257,18 @@ def _upkeep(path, cfg, state, now) -> None:
     for action, name in done:
         events.append(path, "log-" + action, now=now, file=name)
     cutoff = now.timestamp() - RUN_DIR_DAYS * 86400
-    runs = store.runs_dir(path)
-    if runs.is_dir():
-        for entry in runs.iterdir():
-            if entry.is_dir() and entry.stat().st_mtime < cutoff:
-                shutil.rmtree(entry, ignore_errors=True)
-    _trim(store.launchd_log_path(path))
+    try:
+        runs = store.runs_dir(path)
+        if runs.is_dir():
+            for entry in runs.iterdir():
+                if entry.is_dir() and entry.stat().st_mtime < cutoff:
+                    shutil.rmtree(entry, ignore_errors=True)
+    except OSError as e:
+        events.append(path, "upkeep-failed", now=now, error=str(e))
+    try:
+        _trim(store.launchd_log_path(path))
+    except OSError as e:
+        events.append(path, "upkeep-failed", now=now, error=str(e))
 
 
 def _trim(log_path: Path) -> None:

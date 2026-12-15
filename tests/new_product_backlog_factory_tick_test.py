@@ -1,11 +1,12 @@
 """factory.tick: admission, the daily probe, recovery, upkeep and the stage
 engine. No real run is ever started: every test hands tick a fake runner."""
-import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -250,9 +251,170 @@ class UpkeepTest(Project):
     def test_an_unreadable_summary_does_not_stop_the_tick(self):
         self.configure(enabled=True, probe=NO_PROBE)
         (store.factory_dir(self.path) / "summary.json").mkdir(parents=True)
+        old = store.runs_dir(self.path) / "old"
+        old.mkdir(parents=True)
+        os.utime(old, (NOW.timestamp() - 8 * 86400,) * 2)
+        log = store.launchd_log_path(self.path)
+        log.write_bytes(b"x" * (factory.LAUNCHD_LOG_MAX + 1))
         self.assertEqual(self.tick()["outcome"], "idle")
         self.assertIn("upkeep-failed", self.types())
+        self.assertFalse(old.exists())
+        self.assertEqual(log.stat().st_size, factory.LAUNCHD_LOG_KEEP)
         self.assertEqual(self.state()["lastUpkeepDay"], "2026-12-14")
+
+
+class Sleeper(Project):
+    """Recovery against real processes. Each is a harmless sleeper that is
+    always killed and reaped; none is ever the real claude binary."""
+
+    def sleeper(self, session_id, ignore_term=False):
+        code = "import time; time.sleep(60)"
+        if ignore_term:
+            code = ("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                    "print('ready', flush=True); time.sleep(60)")
+        proc = subprocess.Popen([sys.executable, "-c", code, "--session-id", session_id],
+                                start_new_session=True, stdout=subprocess.PIPE, text=True)
+
+        def cleanup():
+            try:
+                os.killpg(proc.pid, 9)
+            except OSError:
+                pass
+            proc.wait()
+            proc.stdout.close()
+
+        self.addCleanup(cleanup)
+        if ignore_term:
+            proc.stdout.readline()
+        else:
+            deadline = time.time() + 5
+            while not factory._is_the_run(proc.pid, session_id) and time.time() < deadline:
+                time.sleep(0.05)
+        return proc
+
+    def leave_run(self, **changes):
+        run = {"id": "20261214T060000Z-probe", "stage": "probe", "item": None,
+               "startedAt": "2026-12-14T06:00:00Z", "heartbeat": "2026-12-14T06:00:30Z",
+               "pid": None, "timeoutSeconds": 120, "sessionId": "x"}
+        run.update(changes)
+        state = self.state()
+        state["run"] = run
+        store.save_state(self.path, state)
+
+    def abandoned(self):
+        return [e for e in events.recent(self.path, 50) if e["type"] == "run-abandoned"]
+
+    def alive(self, proc):
+        return proc.poll() is None
+
+
+class RecoverProcessTest(Sleeper):
+    def setUp(self):
+        super().setUp()
+        self.configure(enabled=True, probe=NO_PROBE)
+
+    def test_a_live_run_far_past_its_limit_is_ended(self):
+        proc = self.sleeper("aaaa-1111")
+        self.leave_run(pid=proc.pid, sessionId="aaaa-1111")
+        self.assertEqual(self.tick()["outcome"], "idle")
+        self.assertTrue(self.abandoned()[0]["killed"])
+        proc.wait(timeout=10)
+        self.assertIsNone(self.state()["run"])
+
+    def test_a_process_that_is_not_the_run_is_left_alone(self):
+        proc = self.sleeper("aaaa-1111")
+        self.leave_run(pid=proc.pid, sessionId="some-other-id")
+        self.tick()
+        self.assertFalse(self.abandoned()[0]["killed"])
+        self.assertIsNone(self.state()["run"])
+        self.assertTrue(self.alive(proc))
+
+    def test_the_identity_check(self):
+        mine = self.sleeper("aaaa-1111")
+        other = self.sleeper("bbbb-2222")
+        self.assertTrue(factory._is_the_run(mine.pid, "aaaa-1111"))
+        self.assertFalse(factory._is_the_run(other.pid, "aaaa-1111"))
+        self.assertFalse(factory._is_the_run(mine.pid, ""))
+        self.assertFalse(factory._is_the_run(mine.pid, None))
+        self.assertFalse(factory._is_the_run(mine.pid, 5))
+        self.assertFalse(factory._is_the_run(0, "aaaa-1111"))
+        self.assertFalse(factory._is_the_run("1", "aaaa-1111"))
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        self.assertFalse(factory._is_the_run(gone.pid, "aaaa-1111"))
+
+    def test_the_process_must_lead_its_own_group(self):
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)",
+                                 "--session-id", "cccc-3333"])      # same group as the test
+        self.addCleanup(lambda: (proc.kill(), proc.wait()))
+        time.sleep(0.3)
+        self.assertFalse(factory._is_the_run(proc.pid, "cccc-3333"))
+
+    def test_a_process_that_ignores_sigterm_is_still_ended(self):
+        proc = self.sleeper("dddd-4444", ignore_term=True)
+        self.leave_run(pid=proc.pid, sessionId="dddd-4444")
+        with mock.patch.object(factory, "KILL_GRACE_SECONDS", 0.5):
+            self.tick()
+        self.assertTrue(self.abandoned()[0]["killed"])
+        proc.wait(timeout=10)
+
+    def test_badly_typed_run_records_are_cleared(self):
+        for bad_run in ("garbage", 7, ["x"]):
+            state = self.state()
+            state["run"] = bad_run
+            store.save_state(self.path, state)
+            self.tick(now=NOW + timedelta(minutes=len(self.abandoned()) + 1))
+            self.assertIsNone(self.state()["run"])
+        for changes in ({"pid": "123"}, {"timeoutSeconds": "120"}, {"startedAt": 5}):
+            self.leave_run(**changes)
+            self.tick(now=NOW + timedelta(minutes=len(self.abandoned()) + 10))
+            self.assertIsNone(self.state()["run"])
+        self.assertEqual(len(self.abandoned()), 6)
+        self.assertFalse(any(e["killed"] for e in self.abandoned()))
+
+
+class RunnerFailureTest(Project):
+    def test_a_runner_that_raises_leaves_no_pid(self):
+        self.configure(enabled=True)
+
+        def during(spec, on_start, on_heartbeat):
+            on_start(4242)
+            raise RuntimeError("boom")
+
+        with self.assertRaises(RuntimeError):
+            self.tick(self.runner(during=during))
+        run = self.state()["run"]
+        self.assertIsNotNone(run)
+        self.assertIsNone(run["pid"])
+
+    def test_a_stopped_probe_is_tried_again_after_resume(self):
+        self.configure(enabled=True)
+
+        def during(spec, on_start, on_heartbeat):
+            store.set_stop(self.path, "test", NOW)
+
+        self.assertEqual(self.tick(self.runner(bad("claude exited -15: "),
+                                               during=during))["result"], "stopped")
+        state = self.state()
+        self.assertIsNone(state["probe"])
+        self.assertIsNone(state["lastProbeDay"])
+        self.assertIn("run-finished", self.types())
+
+
+class ClockTest(Project):
+    def test_the_time_is_taken_again_after_upkeep(self):
+        self.configure(enabled=True, blackout=MARKET)
+        early = datetime(2026, 12, 14, 13, 0, tzinfo=timezone.utc)   # 08:00 in New York
+        times = iter([early, early, NOW])    # lastTick, the tick's start, after upkeep
+        last = []
+
+        def clock():
+            last.append(next(times, NOW))
+            return last[-1]
+
+        with mock.patch.object(store, "now_utc", clock):
+            result = factory.tick(self.path, runner=self.runner(), stages={})
+        self.assertEqual(result["outcome"], "blackout")   # judged at the reading taken after upkeep
 
 
 if __name__ == "__main__":
