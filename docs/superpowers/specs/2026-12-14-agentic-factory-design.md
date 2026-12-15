@@ -30,7 +30,7 @@ repo can't answer, a merge above the lowest risk tier, and the release.
 | 1 | Where does it run? | **A general plugin feature, piloted on this repo.** `/backlog-setup` installs it into any project. |
 | 2 | What starts the agents? | **launchd on the operator's Mac runs a Python launcher, which starts `claude -p`.** No cloud runner. State may be local to the machine. |
 | 3 | How does work reach `main`? | **A worktree, a branch and a PR per item.** The lowest-risk tier auto-merges from day one when every gate passes; the operator merges the rest. The policy is a per-project setting. |
-| 4 | What does the quota mean? | **A per-model weekly percentage, enforced on the factory's own ledger**, plus an account-wide reserve. Measurement-only for the first two weeks. Extra-usage credits off. |
+| 4 | What does the quota mean? | **A per-model weekly percentage, enforced on the factory's own ledger**, plus an account-wide reserve. The project share blocks nothing until the governor has learned a rate (or been given one). Extra-usage credits off. |
 | 5 | What is the supervisor? | **A code watchdog from the start; a read-only "CTO" auditor agent added last.** Code applies the auditor's verdicts. No agent directs another agent mid-run. |
 | 6 | An unanswered question | **Reversible questions proceed on the recommended default at a deadline; one-way doors wait for the operator.** Other items carry on. |
 | 7 | Telegram | **Alerts, answer buttons for closed questions, and a stop command.** Free-text answers are given in the Decisions tab. |
@@ -39,7 +39,7 @@ repo can't answer, a merge above the lowest risk tier, and the release.
 | 10 | Event log growth | **Monthly files, compressed after three months, deleted after twelve.** Totals are rolled into a kept daily summary first. |
 | 11 | Quiet hours for the project | **Blackout windows**: a per-project list of days, times and a timezone in which no run starts and no auto-merge happens. |
 | 12 | Several factories on one computer | **One run at a time across the machine**, taken in turn. A tick must hold the machine's run slot before it starts a model; a factory that had to wait goes ahead of one that has just run. The limit is a machine setting, 1 by default. |
-| 13 | Does a sub-project wait on an observation period? | **No.** Decided on 2026-12-15, replacing the week-long login test. A sub-project's gate is a check that can be run on the day: one probe started by the launchd job answers, and `factory doctor` passes. The daily probe keeps checking the login afterwards, and a later failure is handled when it happens. The report-only modes and the governor's measurement-only fortnight are how a shipped stage starts out in a project; none of them delays the next sub-project. |
+| 13 | Does a sub-project wait on an observation period? | **No.** Decided on 2026-12-15, replacing the week-long login test. A sub-project's gate is a check that can be run on the day: one probe started by the launchd job answers, and `factory doctor` passes. The daily probe keeps checking the login afterwards, and a later failure is handled when it happens. The report-only modes are how a shipped stage starts out in a project; none of them delays the next sub-project. |
 
 Where the research argued against the plan as first stated, decisions 3, 4 and 5 are the
 outcome. The fourth point, a Claude agent reviewing Claude's work, is handled under
@@ -263,9 +263,10 @@ Each project's share is its own setting, and the account reserve (check 3) is th
 that spans them.
 
 **From a percentage to a number.** The governor samples the account meter around runs
-and learns how much cost-equivalent moves it one point, per model. For the first two
-weeks check 4 logs what it would have refused and blocks nothing; checks 1 to 3 are
-enforced from the first day. If no per-model meter can be read on the operator's plan,
+and learns how much cost-equivalent moves it one point. Until it has a rate, check 4
+logs what it would have refused and blocks nothing; checks 1 to 3 are enforced from the
+first day. (This replaced a fixed two-week measuring period, per decision 13; the
+governor's own spec, `2026-12-15-factory-governor-design.md`, has the detail.) If no per-model meter can be read on the operator's plan,
 the general weekly meter is used for every model, and the operator can set the rate by
 hand. The share is shown as an estimate, with its source.
 
@@ -469,8 +470,8 @@ this Mac. Sub-projects 2 to 6 follow one after another, per decision 13.
 
 One measurement from those probes belongs to sub-project 2: a run that only replies "OK"
 read about 59,000 cached input tokens and wrote about 18,000 more, because a headless run
-loads the operator's whole Claude Code context (instructions, skills, connectors). Every
-run carries that floor, so the governor's ledger and each stage's cap must count it.
+loads the operator's whole Claude Code context (instructions, skills, plugins, and the
+mail and file connectors). Sub-project 2 strips that from every factory run.
 
 ### Carried forward from sub-project 1's review
 
