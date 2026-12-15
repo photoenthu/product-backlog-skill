@@ -263,19 +263,52 @@ class OrphanTest(Machine):
         self.assertFalse((self.dir / "queue.json").exists())
         self.assertFalse(self.ask(self.b, "beta")["held"])
 
-    def test_a_flock_failure_that_is_not_would_block_propagates(self):
+    def _flock_fails_on_slot_one(self):
+        """Patch flock so the slot-1 file (recognised by inode) fails with
+        ENOTSUP; every other file gets the real flock."""
+        self.dir.mkdir(parents=True, exist_ok=True)
+        slot = self.dir / "slot-1.lock"
+        slot.touch()
+        inode = os.stat(slot).st_ino
         real = fcntl.flock
 
         def flock(fd, op):
-            if op & fcntl.LOCK_NB and os.readlink("/dev/fd/%d" % fd).endswith("slot-1.lock"):
-                raise OSError(errno.ENOTSUP, "no locks here")
+            if os.fstat(fd).st_ino == inode:
+                raise OSError(errno.ENOTSUP, "not supported")
             return real(fd, op)
 
-        with mock.patch.object(machine.fcntl, "flock", flock):
-            with self.assertRaises(OSError) as caught:
-                with machine.turn(self.a, "alpha", NOW, 10):
-                    pass
+        return mock.patch.object(machine.fcntl, "flock", flock)
+
+    def _assert_enotsup(self):
+        with self.assertRaises(OSError) as caught:
+            with machine.turn(self.a, "alpha", NOW, 10):
+                pass
         self.assertNotIsInstance(caught.exception, (BlockingIOError, machine.QueueBusy))
+        self.assertEqual(caught.exception.errno, errno.ENOTSUP)
+
+    def test_a_flock_failure_that_is_not_would_block_propagates(self):
+        # Case A: no note, so _try_slot meets the failure.
+        with self._flock_fails_on_slot_one():
+            self._assert_enotsup()
+
+    def test_a_flock_failure_while_checking_a_note_propagates(self):
+        # Case B: a note for slot 1, so _lock_held meets the failure.
+        self.dir.mkdir(parents=True)
+        (self.dir / "queue.json").write_text(json.dumps(
+            {"waiting": {}, "running": {"1": {"name": "x", "path": "/x", "since": "2026-12-14T14:00:00Z"}}}))
+        with self._flock_fails_on_slot_one():
+            self._assert_enotsup()
+
+    def test_a_malformed_running_key_is_dropped_not_fatal(self):
+        self.dir.mkdir(parents=True)
+        entry = {"name": "x", "path": "/x", "since": "2026-12-14T14:00:00Z"}
+        (self.dir / "queue.json").write_text(json.dumps(
+            {"waiting": {}, "running": {"\u00b2": entry, "x": entry, "": entry}}))
+        with machine.turn(self.a, "alpha", NOW, 10) as turn:
+            self.assertTrue(turn["held"])
+            running = json.loads((self.dir / "queue.json").read_text())["running"]
+            self.assertEqual(set(running), {"1"})
+        self.assertEqual(json.loads((self.dir / "queue.json").read_text())["running"], {})
 
     def test_a_busy_queue_lock_never_blocks_for_long(self):
         self.dir.mkdir(parents=True)

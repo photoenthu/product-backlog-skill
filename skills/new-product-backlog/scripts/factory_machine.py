@@ -8,7 +8,9 @@ of this user's factories share. The kernel frees that lock when the tick's
 process ends, however it ends, so a crash cannot leave one taken for ever.
 But the model runs in its own session and can outlive a killed tick, so a
 slot also counts as taken while the run noted for it (pid and session id in
-queue.json) is still alive; a factory's tick notes the run when it starts.
+queue.json) is still alive; a factory's tick notes the run when it starts. Known limit: a tick killed
+after its run starts but before note_run writes the note leaves that run
+unprotected until the project's own next tick recovers it.
 
 Turns are fair. A factory that asked and got no slot goes on a waiting list,
 and a factory is given no slot while another has been waiting longer. A
@@ -121,12 +123,22 @@ def _lock_held(directory: Path, number) -> bool:
 def _in_force(directory: Path, running: dict, alive) -> dict:
     """The running notes that still mean a taken slot: the slot's lock is held,
     or the lock is free but the recorded run is alive (its tick died, the
-    model did not). Everything else, damaged or stale, is dropped."""
+    model did not). Everything else, damaged or stale, is dropped.
+
+    `alive` runs while the queue lock is held and can take seconds; other
+    factories then see "the machine's queue is busy" and ask again on their
+    next tick."""
     kept = {}
     for key, entry in running.items():
-        if not isinstance(entry, dict) or not isinstance(key, str) or not key.isdigit():
+        if not isinstance(entry, dict) or not isinstance(key, str):
             continue
-        if _lock_held(directory, int(key)):
+        try:
+            number = int(key) if key.isascii() and key.isdecimal() else None
+        except ValueError:
+            number = None
+        if number is None:
+            continue                 # not a plain slot number
+        if _lock_held(directory, number):
             kept[key] = entry
             continue
         pid, session_id = entry.get("pid"), entry.get("sessionId")
@@ -173,6 +185,7 @@ def turn(backlog_path, name: str, now: datetime, tick_minutes: int, alive=None):
     stamp = store.iso(now)
     slot = None
     detail = None
+    busy = False
     try:
         with _queue(directory) as queue:
             queue["running"] = running = _in_force(directory, queue["running"], alive)
@@ -202,6 +215,8 @@ def turn(backlog_path, name: str, now: datetime, tick_minutes: int, alive=None):
                 running[str(slot[0])] = {"name": name, "path": key, "since": stamp}
             queue["waiting"] = waiting
     except QueueBusy:
+        busy = True
+    if busy:
         yield {"held": False, "detail": "the machine's queue is busy"}
         return
     if slot is None:
