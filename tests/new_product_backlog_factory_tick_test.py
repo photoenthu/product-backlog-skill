@@ -14,6 +14,9 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
+# A test process can never start the real claude: see factory_runner.NO_REAL_RUNS_ENV.
+os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
+
 import core  # noqa: E402
 import factory  # noqa: E402
 import factory_events as events  # noqa: E402
@@ -825,6 +828,95 @@ class HandlerFailureTest(Project):
         self.tick(self.writes(), stages=stages, now=NOW + timedelta(minutes=10))
         self.assertEqual(self.factory_of(self.a)["stage"], "parked")
         self.assertEqual(self.specs, [])
+
+    def test_a_long_error_is_capped_in_the_row(self):
+        long_error = "x" * 2000
+        stages = {"groom": handler()}
+        self.tick(self.runner(done=bad(long_error)), stages=stages)
+        self.tick(self.runner(done=bad(long_error)), stages=stages,
+                  now=NOW + timedelta(minutes=10))
+        state = self.factory_of(self.a)
+        self.assertEqual(state["stage"], "parked")
+        for key in ("lastError", "parkedReason"):
+            self.assertEqual(len(state[key]), factory.MAX_ROW_TEXT + 3, key)
+            self.assertTrue(state[key].endswith("..."), key)
+        self.assertTrue(state["lastError"].startswith("x" * 500))
+
+    def bad_spec_for_a(self, mutate):
+        """A handler whose spec is wrong for item A only."""
+        good_handler = handler()
+
+        def spec(item, cfg, result_path):
+            out = dict(good_handler["spec"](item, cfg, result_path))
+            if item["id"] == self.a:
+                mutate(out)
+            return out
+
+        return {"groom": dict(good_handler, spec=spec)}
+
+    def test_a_spec_with_a_missing_or_badly_typed_key_is_a_failed_attempt(self):
+        b = self.add("B")
+        cases = (("timeoutSeconds", lambda o: o.pop("timeoutSeconds")),
+                 ("timeoutSeconds", lambda o: o.update(timeoutSeconds="900")),
+                 ("timeoutSeconds", lambda o: o.update(timeoutSeconds=True)),
+                 ("timeoutSeconds", lambda o: o.update(timeoutSeconds=0)),
+                 ("prompt", lambda o: o.update(prompt="")),
+                 ("model", lambda o: o.update(model=None)))
+        for n, (key, mutate) in enumerate(cases):
+            with self.subTest(key=key, n=n):
+                data = core.load(self.path)
+                core.set_factory(data, self.a, {"stage": "groom", "stageSince": "x",
+                                                "attempts": {}})
+                core.set_factory(data, b, {"stage": "triage", "stageSince": "x",
+                                           "attempts": {}})
+                core.save(self.path, data)
+                before = len(self.specs)
+                result = self.tick(self.writes(), stages=self.bad_spec_for_a(mutate),
+                                   now=NOW + timedelta(minutes=10 * n))
+                state = self.factory_of(self.a)
+                self.assertEqual((state["stage"], state["attempts"]), ("groom", {"groom": 1}))
+                self.assertEqual(state["lastError"], f"spec is missing or has a bad {key}")
+                self.assertEqual(len(self.specs), before)       # A was never run
+                self.assertNotEqual(result["outcome"], "error")
+
+    def test_a_bad_spec_does_not_block_a_later_item(self):
+        b = self.add("B")
+        result = self.tick(self.writes(), stages=self.bad_spec_for_a(
+            lambda o: o.pop("timeoutSeconds")))
+        self.assertEqual((result["outcome"], result["item"]), ("ran", b))
+        self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
+
+    def bad_validate_for_a(self, answer):
+        good_handler = handler()
+        return {"groom": dict(good_handler, validate=lambda r: answer)}
+
+    def test_validate_that_does_not_return_a_list_of_strings_is_invalid(self):
+        for answer in (None, "looks fine", ("a",), [1], {"a": 1}, True):
+            with self.subTest(answer=answer):
+                data = core.load(self.path)
+                core.set_factory(data, self.a, {"stage": "groom", "stageSince": "x",
+                                                "attempts": {}})
+                core.save(self.path, data)
+                result = self.tick(self.writes(), stages=self.bad_validate_for_a(answer))
+                self.assertEqual(result["result"], "invalid-result")
+                state = self.factory_of(self.a)
+                self.assertEqual((state["stage"], state["attempts"]), ("groom", {"groom": 1}))
+                self.assertEqual(state["lastError"], "validate must return a list of problems")
+
+    def test_an_empty_list_from_validate_still_means_valid(self):
+        result = self.tick(self.writes(), stages=self.bad_validate_for_a([]))
+        self.assertEqual(result["result"], "ok")
+
+    def test_a_later_item_still_runs_after_one_that_keeps_failing_validation(self):
+        b = self.add("B")
+        good_handler = handler()
+        stages = {"groom": dict(good_handler, validate=lambda r: None)}
+        self.tick(self.writes(), stages=stages)
+        self.tick(self.writes(), stages=stages, now=NOW + timedelta(minutes=10))
+        self.assertEqual(self.factory_of(self.a)["stage"], "parked")
+        result = self.tick(self.writes(), stages={"groom": good_handler},
+                           now=NOW + timedelta(minutes=20))
+        self.assertEqual((result["outcome"], result["item"]), ("ran", b))
 
     def test_an_unknown_stage_is_reported_as_the_outcome(self):
         result = self.tick(self.writes(), stages={"groom": handler("nowhere")})

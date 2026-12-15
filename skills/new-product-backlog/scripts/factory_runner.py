@@ -36,6 +36,10 @@ import factory_store as store
 
 ENV_KEEP = ("HOME", "PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE",
             "TMPDIR", "TERM", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR")
+# Tests set this (to anything non-empty) before they import the factory. While it
+# is set, `run` starts nothing unless the spec names the binary, so a test that
+# forgets to pass a fake cannot start a paid run with the real claude.
+NO_REAL_RUNS_ENV = "BACKLOG_FACTORY_NO_REAL_RUNS"
 MAX_STDOUT_BYTES = 10 * 1024 * 1024   # a runaway child cannot exhaust memory
 KILL_GRACE = 10.0     # seconds between SIGTERM and SIGKILL
 _FALLBACK_BINARIES = (".local/bin/claude",)
@@ -151,6 +155,8 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
     """Run one headless session to its end or its time limit. Never raises
     for a run that fails; the error is in the returned dict. An exception from
     a callback (or Ctrl-C) ends the run's process group and then propagates."""
+    if os.environ.get(NO_REAL_RUNS_ENV) and not spec.get("binary"):
+        raise RuntimeError(f"refusing to start a real run: {NO_REAL_RUNS_ENV} is set")
     started = time.monotonic()
 
     def done(exit_code, timed_out, result, error, stderr):

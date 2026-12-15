@@ -1,5 +1,6 @@
 import http.client
 import json
+import os
 import socket
 import sys
 import threading
@@ -12,6 +13,9 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+
+# A test process can never start the real claude: see factory_runner.NO_REAL_RUNS_ENV.
+os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
 import core  # noqa: E402
 import server  # noqa: E402

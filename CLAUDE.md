@@ -170,6 +170,9 @@ core loop; real stages arrive with sub-projects 3 to 6.
   `launchctl` and a fake home. `factory enable` followed by `factory tick` starts a real
   probe: never do that in a test, and not on a fixture either. The CLI test file's
   docstring states the rule.
+  Every test module that imports the factory sets `BACKLOG_FACTORY_NO_REAL_RUNS`
+  (`factory_runner.NO_REAL_RUNS_ENV`) before it does, and while it is set
+  `factory_runner.run` refuses to start any process unless the spec names a `binary`.
 - **A run's result is judged, never trusted.** `_judge` reads the result file and the
   handler validates it. A stage reports through `factory.STAGES[name]`: `spec`, `validate`,
   `next`. Keep the model's claim of success out of every transition.

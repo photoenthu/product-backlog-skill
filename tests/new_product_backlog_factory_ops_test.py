@@ -1,6 +1,7 @@
 """factory: stop, resume, set_stage, leave and the status projection."""
 import signal
 import subprocess
+import os
 import sys
 import tempfile
 import time
@@ -10,6 +11,9 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+
+# A test process can never start the real claude: see factory_runner.NO_REAL_RUNS_ENV.
+os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
 import core  # noqa: E402
 import factory  # noqa: E402

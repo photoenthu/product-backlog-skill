@@ -6,6 +6,8 @@ The job runs `backlog.py factory tick <backlog>` every `tickMinutes`. It
 points at the backlog.py beside this file. After a plugin upgrade that path
 may be gone (the plugin cache is versioned): `doctor` says so, and installing
 again fixes it. Changing `tickMinutes` needs a re-install for the same reason.
+Installing or uninstalling while a run is going ends the tick, and the run is
+ended by the project's next tick.
 """
 from __future__ import annotations
 
@@ -103,6 +105,48 @@ def uninstall(backlog_path, run=subprocess.run, home=None) -> bool:
         return False
 
 
+def _check_job(add, run, path, cfg, target) -> None:
+    """The launchd check for an installed plist: readable, this copy, a live
+    interpreter, the configured interval, and loaded."""
+    try:
+        installed = plistlib.loads(target.read_bytes())
+        args = installed["ProgramArguments"]
+        usable = (isinstance(args, list) and len(args) >= 2
+                  and all(isinstance(a, str) for a in args))
+    except Exception:                       # any damage means "install it again"
+        usable = False
+    if not usable:
+        add("launchd", False, "the plist could not be read; install it again")
+        return
+    script = Path(args[1])
+    here = Path(__file__).resolve().parent / "backlog.py"
+    if not script.exists():
+        add("launchd", False,
+            f"the job points at {script}, which no longer exists; install it again")
+    elif script.resolve() != here:
+        add("launchd", False,
+            f"the job runs {script}, not this copy ({here}); run "
+            f'"factory launchd {path} install" from the copy you want')
+    elif not Path(args[0]).exists():
+        add("launchd", False,
+            f"the job's Python ({args[0]}) no longer exists; install it again")
+    elif installed.get("StartInterval") != cfg["tickMinutes"] * 60:
+        add("launchd", False, "the job's interval differs from tickMinutes; install it again")
+    else:
+        label_ = installed.get("Label") or label(path)
+        try:
+            shown = run(["launchctl", "print", f"gui/{os.getuid()}/{label_}"],
+                        capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            add("launchd", False, "launchctl print did not answer within 10 seconds")
+        except OSError as e:
+            add("launchd", False, f"launchctl could not be run: {e}")
+        else:
+            add("launchd", shown.returncode == 0,
+                "loaded" if shown.returncode == 0
+                else "installed but not loaded; install it again")
+
+
 def doctor(backlog_path, probe: bool = False, runner=None, home=None,
            run=subprocess.run, binary=None, environ=None) -> list:
     """Is this project ready for the factory? Five checks, each
@@ -116,9 +160,15 @@ def doctor(backlog_path, probe: bool = False, runner=None, home=None,
 
     binary = binary or factory_runner.find_binary()
     if binary and Path(binary).exists():
-        version = run([binary, "--version"], capture_output=True, text=True)
-        add("claude", version.returncode == 0,
-            f"{(version.stdout or version.stderr or '').strip()} at {binary}")
+        try:
+            version = run([binary, "--version"], capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            add("claude", False, f"{binary} --version did not answer within 10 seconds")
+        except OSError as e:
+            add("claude", False, f"{binary} could not be run: {e}")
+        else:
+            add("claude", version.returncode == 0,
+                f"{(version.stdout or version.stderr or '').strip()} at {binary}")
     else:
         add("claude", False, "the claude command was not found")
 
@@ -140,20 +190,7 @@ def doctor(backlog_path, probe: bool = False, runner=None, home=None,
         add("launchd", False,
             f"no job is installed; run: backlog.py factory launchd {path} install")
     else:
-        installed = plistlib.loads(target.read_bytes())
-        script = Path(installed["ProgramArguments"][1])
-        if not script.exists():
-            add("launchd", False,
-                f"the job points at {script}, which no longer exists; install it again")
-        elif installed.get("StartInterval") != cfg["tickMinutes"] * 60:
-            add("launchd", False,
-                "the job's interval differs from tickMinutes; install it again")
-        else:
-            shown = run(["launchctl", "print", f"gui/{os.getuid()}/{installed['Label']}"],
-                        capture_output=True, text=True)
-            add("launchd", shown.returncode == 0,
-                "loaded" if shown.returncode == 0
-                else "installed but not loaded; install it again")
+        _check_job(add, run, path, cfg, target)
 
     if probe:
         spec = factory.probe_spec(path, cfg)

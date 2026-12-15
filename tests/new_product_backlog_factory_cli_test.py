@@ -10,6 +10,8 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
 CLI = SCRIPTS / "backlog.py"
+# A test process can never start the real claude: see factory_runner.NO_REAL_RUNS_ENV.
+os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
 
 def _run(*args, env=None):

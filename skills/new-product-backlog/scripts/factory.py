@@ -186,10 +186,28 @@ def _next_work(path, cfg, state, now, stages):
                            f"spec raised: {type(e).__name__}: {e}", None, now)[2]
             _announce(path, note, item["id"], stage, now)
             continue
+        bad = _bad_spec_key(spec)
+        if bad is not None:         # same: a handler's spec is foreign code
+            note = _settle(path, cfg, {"stage": stage, "item": item["id"]}, "invalid-result",
+                           f"spec is missing or has a bad {bad}", None, now)[2]
+            _announce(path, note, item["id"], stage, now)
+            continue
         spec.setdefault("cwd", str(_project_root(path)))
         spec["resultPath"] = str(result_path)
         return {"kind": "item", "stage": stage, "item": item["id"], "runId": run_id,
                 "handler": stages[stage], "resultPath": str(result_path), "spec": spec}
+    return None
+
+
+def _bad_spec_key(spec: dict):
+    """The first required key of a handler's spec that is missing or the wrong
+    type, else None."""
+    for key in ("prompt", "model"):
+        if not (isinstance(spec.get(key), str) and spec[key].strip()):
+            return key
+    seconds = spec.get("timeoutSeconds")
+    if not (isinstance(seconds, int) and not isinstance(seconds, bool) and seconds > 0):
+        return "timeoutSeconds"
     return None
 
 
@@ -291,9 +309,18 @@ def _judge(path, work, done):
         problems = work["handler"]["validate"](stage_result)
     except Exception as e:
         return "invalid-result", f"validate raised: {type(e).__name__}: {e}", None
+    if not (isinstance(problems, list) and all(isinstance(p, str) for p in problems)):
+        return "invalid-result", "validate must return a list of problems", None
     if problems:
         return "invalid-result", "; ".join(problems), None
     return "ok", None, stage_result
+
+
+MAX_ROW_TEXT = 500      # lastError and parkedReason are committed with the row
+
+
+def _cap(text: str) -> str:
+    return text if len(text) <= MAX_ROW_TEXT else text[:MAX_ROW_TEXT] + "..."
 
 
 def _settle(path, cfg, work, outcome, error, stage_result, now):
@@ -336,12 +363,12 @@ def _settle(path, cfg, work, outcome, error, stage_result, now):
             kind, extra = "stage-advanced", {"to": target}
             line = f"factory: {item_id} {stage} -> {target}"
         else:
-            why = error or outcome
+            why = _cap(error or outcome)
             attempts[stage] = attempts.get(stage, 0) + 1
             state["attempts"] = attempts
             state["lastError"] = why
             if attempts[stage] >= cfg["maxAttempts"]:
-                reason = f"{stage} failed {attempts[stage]} times: {why}"
+                reason = _cap(f"{stage} failed {attempts[stage]} times: {why}")
                 state.update(stage="parked", stageSince=store.iso(now),
                              parkedFrom=stage, parkedReason=reason)
                 kind, extra = "item-parked", {"reason": reason}

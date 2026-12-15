@@ -97,15 +97,29 @@ def write_lock(path):
     """Hold an exclusive cross-process lock for one load-modify-save of the
     backlog at `path`. The lock is on the backlog's directory itself, so no
     lock file appears in the project. Blocks until free. Not re-entrant: take
-    it once, at the outermost level."""
-    if fcntl is None:
+    it once, at the outermost level.
+
+    The lock is an addition, never a new way to fail: where the directory is
+    missing or the filesystem cannot lock it (some network mounts), the block
+    runs unlocked, as it did before the lock existed. That fallback covers only
+    taking the lock, never an exception from the caller's block. Nothing is
+    created here: a mistyped path leaves no folders behind."""
+    fd = None
+    if fcntl is not None:
+        try:
+            fd = os.open(Path(path).resolve().parent, os.O_RDONLY)
+        except OSError:
+            fd = None
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError:
+                os.close(fd)
+                fd = None
+    if fd is None:
         yield
         return
-    directory = Path(path).resolve().parent
-    directory.mkdir(parents=True, exist_ok=True)
-    fd = os.open(directory, os.O_RDONLY)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
         try:

@@ -4,10 +4,14 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+
+# A test process can never start the real claude: see factory_runner.NO_REAL_RUNS_ENV.
+os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
 import factory_runner as runner  # noqa: E402
 
@@ -51,6 +55,26 @@ if prompt == "fail":
     sys.exit(1)
 print(json.dumps(out))
 """
+
+
+class NoRealRunsTest(unittest.TestCase):
+    def test_a_spec_that_names_no_binary_is_refused_and_no_process_starts(self):
+        spec = {"prompt": "hello", "model": "haiku", "maxTurns": 1, "maxBudgetUsd": 0.25,
+                "timeoutSeconds": 20, "cwd": tempfile.gettempdir(),
+                "sessionId": runner.new_session_id()}
+        self.assertTrue(os.environ.get(runner.NO_REAL_RUNS_ENV))
+        with mock.patch.object(runner.subprocess, "Popen") as popen:
+            with self.assertRaises(RuntimeError) as ctx:
+                runner.run(spec)
+        self.assertEqual(str(ctx.exception),
+                         "refusing to start a real run: BACKLOG_FACTORY_NO_REAL_RUNS is set")
+        popen.assert_not_called()
+
+    def test_a_spec_that_names_a_binary_is_allowed(self):
+        spec = {"binary": "/nonexistent/claude", "prompt": "x", "model": "haiku",
+                "maxTurns": 1, "maxBudgetUsd": 0.25, "timeoutSeconds": 20,
+                "cwd": tempfile.gettempdir(), "sessionId": runner.new_session_id()}
+        self.assertIn("could not start claude", runner.run(spec)["error"])
 
 
 class RunnerTest(unittest.TestCase):

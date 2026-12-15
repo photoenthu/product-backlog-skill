@@ -11,6 +11,9 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
+# A test process can never start the real claude: see factory_runner.NO_REAL_RUNS_ENV.
+os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
+
 import core  # noqa: E402
 import factory  # noqa: E402
 import factory_install as install  # noqa: E402
@@ -48,6 +51,13 @@ class PlistTest(Project):
         self.assertEqual(label, install.label(str(self.path)))
         other = self.root.parent / "Other" / "docs" / "backlog" / "product-backlog.json"
         self.assertNotEqual(label, install.label(other))
+
+    def test_the_same_folder_name_under_different_parents_gets_different_labels(self):
+        one = self.root.parent / "one" / "app" / "docs" / "backlog" / "product-backlog.json"
+        two = self.root.parent / "two" / "app" / "docs" / "backlog" / "product-backlog.json"
+        self.assertNotEqual(install.label(one), install.label(two))
+        self.assertTrue(install.label(one).startswith(install.LABEL_PREFIX + "app-"))
+        self.assertTrue(install.label(two).startswith(install.LABEL_PREFIX + "app-"))
 
     def test_plist(self):
         job = install.plist(self.path, tick_minutes=5, script="/x/backlog.py",
@@ -163,6 +173,95 @@ class DoctorTest(Project):
         check = self.doctor()["launchd"]
         self.assertFalse(check["ok"])
         self.assertIn("no longer exists", check["detail"])
+
+    def edit_job(self, **changes):
+        target = self.installed()
+        job = plistlib.loads(target.read_bytes())
+        for key, value in changes.items():
+            job[key] = value
+        target.write_bytes(plistlib.dumps(job))
+        return job
+
+    def test_a_plist_that_cannot_be_parsed(self):
+        target = self.installed()
+        target.write_bytes(b"this is not a plist")
+        check = self.doctor()["launchd"]
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["detail"], "the plist could not be read; install it again")
+
+    def test_a_plist_without_usable_program_arguments(self):
+        python = sys.executable
+        for bad in (None, "string", [python], [python, 5], []):
+            with self.subTest(bad=bad):
+                target = self.installed()
+                job = plistlib.loads(target.read_bytes())
+                if bad is None:
+                    del job["ProgramArguments"]
+                else:
+                    job["ProgramArguments"] = bad
+                target.write_bytes(plistlib.dumps(job))
+                check = self.doctor()["launchd"]
+                self.assertFalse(check["ok"])
+                self.assertEqual(check["detail"],
+                                 "the plist could not be read; install it again")
+
+    def test_a_job_that_runs_a_different_copy(self):
+        other = self.root / "elsewhere" / "backlog.py"
+        other.parent.mkdir()
+        other.write_text("")
+        job = plistlib.loads(self.installed().read_bytes())
+        job["ProgramArguments"][1] = str(other)
+        install.plist_path(self.path, self.home).write_bytes(plistlib.dumps(job))
+        check = self.doctor()["launchd"]
+        self.assertFalse(check["ok"])
+        here = SCRIPTS.resolve() / "backlog.py"
+        self.assertEqual(
+            check["detail"],
+            f"the job runs {other}, not this copy ({here}); run "
+            f'"factory launchd {self.path} install" from the copy you want')
+
+    def test_a_job_whose_python_is_gone(self):
+        job = plistlib.loads(self.installed().read_bytes())
+        job["ProgramArguments"][0] = "/nope/python3"
+        install.plist_path(self.path, self.home).write_bytes(plistlib.dumps(job))
+        check = self.doctor()["launchd"]
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["detail"],
+                         "the job's Python (/nope/python3) no longer exists; install it again")
+
+    def test_launchctl_print_that_hangs_or_is_missing_is_a_failed_check(self):
+        self.installed()
+        for exc, word in ((subprocess.TimeoutExpired(["launchctl"], 10), "did not answer"),
+                          (FileNotFoundError("launchctl"), "could not be run")):
+            def run(argv, _exc=exc, **kwargs):
+                if argv[0] == "launchctl":
+                    raise _exc
+                return fake_run([])(argv, **kwargs)
+            check = self.doctor(run=run)["launchd"]
+            self.assertFalse(check["ok"])
+            self.assertIn(word, check["detail"])
+
+    def test_launchctl_print_gets_a_timeout(self):
+        self.installed()
+        seen = []
+
+        def run(argv, **kwargs):
+            seen.append((argv[:2], kwargs.get("timeout")))
+            return fake_run([])(argv, **kwargs)
+        self.doctor(run=run)
+        self.assertIn((["launchctl", "print"], 10), seen)
+        self.assertIn(([str(self.claude), "--version"], 10), seen)
+
+    def test_a_claude_that_hangs_or_cannot_run_is_a_failed_check(self):
+        for exc, word in ((subprocess.TimeoutExpired(["claude"], 10), "did not answer"),
+                          (PermissionError("denied"), "could not be run")):
+            def run(argv, _exc=exc, **kwargs):
+                if argv[-1] == "--version":
+                    raise _exc
+                return fake_run([])(argv, **kwargs)
+            check = self.doctor(run=run)["claude"]
+            self.assertFalse(check["ok"])
+            self.assertIn(word, check["detail"])
 
     def test_claude_missing(self):
         self.assertFalse(self.doctor(binary=str(self.root / "nope"))["claude"]["ok"])

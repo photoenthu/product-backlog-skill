@@ -1,9 +1,11 @@
 """core.write_lock excludes a second process for the length of a write."""
+import errno
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
@@ -57,6 +59,60 @@ class WriteLockTest(unittest.TestCase):
             for _ in range(2):
                 with core.write_lock(path):
                     pass
+
+
+class FallbackTest(unittest.TestCase):
+    def test_a_filesystem_that_cannot_lock_still_runs_the_block_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "product-backlog.json"
+            core.init(path)
+            ran = []
+            with mock.patch.object(core.fcntl, "flock",
+                                   side_effect=OSError(errno.ENOTSUP, "no locks")):
+                with core.write_lock(path):
+                    ran.append(1)
+            self.assertEqual(ran, [1])
+
+    def test_a_directory_that_does_not_exist_is_not_created(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "nope" / "docs" / "backlog" / "product-backlog.json"
+            ran = []
+            with core.write_lock(path):
+                ran.append(1)
+            self.assertEqual(ran, [1])
+            self.assertEqual(list(Path(d).iterdir()), [])
+
+    def test_an_exception_in_the_block_propagates_and_the_block_runs_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "product-backlog.json"
+            core.init(path)
+            for patched in (False, True):
+                ran = []
+                ctx = (mock.patch.object(core.fcntl, "flock",
+                                         side_effect=OSError(errno.ENOTSUP, "x"))
+                       if patched else mock.patch.object(core, "ID_RE", core.ID_RE))
+                with ctx:
+                    with self.assertRaises(OSError) as raised:
+                        with core.write_lock(path):
+                            ran.append(1)
+                            raise OSError(errno.EIO, "from the caller")
+                self.assertEqual(ran, [1])
+                self.assertEqual(raised.exception.errno, errno.EIO)
+
+    def test_add_on_a_fresh_project_still_works_and_takes_the_lock(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "docs" / "backlog" / "product-backlog.json"
+            r = subprocess.run([sys.executable, str(SCRIPTS / "backlog.py"), "add", str(path),
+                                "--name", "X"], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(len(core.load(path)["items"]), 1)
+            seen = []
+            real = core.fcntl.flock
+            with mock.patch.object(core.fcntl, "flock",
+                                   side_effect=lambda fd, op: (seen.append(op), real(fd, op))[1]):
+                with core.write_lock(path):
+                    pass
+            self.assertIn(core.fcntl.LOCK_EX, seen)
 
 
 CLI = SCRIPTS / "backlog.py"
