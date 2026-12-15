@@ -16,6 +16,7 @@ Most ticks find nothing to do and use no tokens.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -25,6 +26,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import core
 import factory_events as events
 import factory_runner
 import factory_store as store
@@ -35,6 +37,7 @@ RUN_DIR_DAYS = 7                # a run's result folder is kept this long
 LAUNCHD_LOG_MAX = 1_000_000     # bytes; past this the job's log is trimmed
 LAUNCHD_LOG_KEEP = 200_000      # bytes kept after a trim
 KILL_GRACE_SECONDS = 5          # SIGTERM to SIGKILL, when ending an orphaned run
+SKIP_STAGES = ("decide", "done", "parked")   # never run: waiting on the operator, or finished
 
 STAGES: dict = {}
 """Stage name -> handler. Empty in this release; each later sub-project
@@ -124,17 +127,48 @@ def _run_id(now: datetime, stage: str, item) -> str:
     return "-".join(part for part in (stamp, stage, item) if part)
 
 
+def _project_root(path: Path) -> Path:
+    """<root> when the backlog is at <root>/docs/backlog/, else its folder."""
+    folder = path.parent
+    if folder.name == "backlog" and folder.parent.name == "docs":
+        return folder.parent.parent
+    return folder
+
+
 def _next_work(path, cfg, state, now, stages):
-    """The probe when it is due. (Task 8 adds: else the next ready item.)"""
+    """The probe when it is due; else the first item whose stage has a
+    handler, highest priority first, then lowest id."""
     if cfg["probe"]["enabled"] and state.get("lastProbeDay") != store.iso(now)[:10]:
         return {"kind": "probe", "stage": "probe", "item": None,
                 "runId": _run_id(now, "probe", None), "spec": probe_spec(path, cfg)}
-    return None
+    if not stages:
+        return None
+    ready = [item for item in core.load(path)["items"]
+             if item.get("factory")
+             and item["factory"]["stage"] in stages
+             and item["factory"]["stage"] not in SKIP_STAGES]
+    if not ready:
+        return None
+    ready.sort(key=lambda item: (core.PRIORITIES.index(item["priority"]),
+                                 int(core.ID_RE.match(item["id"]).group(1))))
+    item = ready[0]
+    stage = item["factory"]["stage"]
+    run_id = _run_id(now, stage, item["id"])
+    result_path = store.runs_dir(path) / run_id / "result.json"
+    spec = dict(stages[stage]["spec"](item, cfg, result_path))
+    spec.setdefault("cwd", str(_project_root(path)))
+    spec["resultPath"] = str(result_path)
+    return {"kind": "item", "stage": stage, "item": item["id"], "runId": run_id,
+            "handler": stages[stage], "resultPath": str(result_path), "spec": spec}
 
 
 def _run(path, cfg, state, runner, clock, work, now) -> dict:
     spec = dict(work["spec"])
     spec["sessionId"] = factory_runner.new_session_id()
+    if work["kind"] == "item":
+        # Made only now, after every admission check, so a refused tick
+        # leaves no empty folder behind.
+        Path(work["resultPath"]).parent.mkdir(parents=True, exist_ok=True)
     state["run"] = {"id": work["runId"], "stage": work["stage"], "item": work["item"],
                     "startedAt": store.iso(now), "heartbeat": store.iso(now), "pid": None,
                     "timeoutSeconds": spec["timeoutSeconds"], "sessionId": spec["sessionId"]}
@@ -163,10 +197,13 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
                   usage=factory_runner.usage(result) or None,
                   costUsd=result.get("total_cost_usd"))
     state["run"] = None
-    if work["kind"] == "probe" and outcome != "stopped":
-        state["lastProbeDay"] = store.iso(now)[:10]
-        state["probe"] = {"at": store.iso(finished), "ok": outcome == "ok", "error": error,
-                          "credentialExpiresAt": result.get("credential_expires_at")}
+    if work["kind"] == "probe":
+        if outcome != "stopped":
+            state["lastProbeDay"] = store.iso(now)[:10]
+            state["probe"] = {"at": store.iso(finished), "ok": outcome == "ok", "error": error,
+                              "credentialExpiresAt": result.get("credential_expires_at")}
+    else:
+        _settle(path, cfg, work, outcome, error, stage_result, finished)
     return {"outcome": "ran", "run": work["runId"], "stage": work["stage"],
             "item": work["item"], "result": outcome}
 
@@ -180,10 +217,82 @@ def _judge(path, work, done):
     if done.get("error"):
         # A run ended by the stop switch dies with an error; that is not a failure.
         return ("stopped" if store.stopped(path) else "failed"), done["error"], None
-    answer = str((done.get("result") or {}).get("result") or "").strip()
-    if answer != "OK":
-        return "failed", "the probe did not answer OK", None
-    return "ok", None, None
+    if work["kind"] == "probe":
+        answer = str((done.get("result") or {}).get("result") or "").strip()
+        if answer != "OK":
+            return "failed", "the probe did not answer OK", None
+        return "ok", None, None
+    try:
+        stage_result = json.loads(Path(work["resultPath"]).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "invalid-result", "the run wrote no result file", None
+    except (OSError, ValueError) as e:
+        return "invalid-result", f"the result file could not be read as JSON: {e}", None
+    if not isinstance(stage_result, dict):
+        return "invalid-result", "the result file must hold a JSON object", None
+    problems = work["handler"]["validate"](stage_result)
+    if problems:
+        return "invalid-result", "; ".join(problems), None
+    return "ok", None, stage_result
+
+
+def _settle(path, cfg, work, outcome, error, stage_result, now) -> None:
+    """Write what a finished run means for its item: the next stage, one more
+    failed attempt, or parked. A run ended by the stop switch changes nothing.
+    `work` needs only "stage" and "item" unless the outcome is ok."""
+    if outcome == "stopped":
+        return
+    stage, item_id = work["stage"], work["item"]
+    with core.write_lock(path):
+        data = core.load(path)
+        try:
+            item = core.get_item(data, item_id)
+        except core.BacklogError:
+            return                                # removed while the run was going
+        state = dict(item.get("factory") or {})
+        if state.get("stage") != stage:
+            return                                # the operator moved it meanwhile
+        target = None
+        if outcome == "ok":
+            target = work["handler"]["next"](item, stage_result)
+            if target not in core.FACTORY_STAGES:
+                outcome = "invalid-result"
+                error = f"the handler named an unknown stage: {target!r}"
+        attempts = dict(state.get("attempts") or {})
+        if outcome == "ok":
+            state = {"stage": target, "stageSince": store.iso(now), "attempts": attempts}
+            kind, extra = "stage-advanced", {"to": target}
+            line = f"factory: {item_id} {stage} -> {target}"
+        else:
+            why = error or outcome
+            attempts[stage] = attempts.get(stage, 0) + 1
+            state["attempts"] = attempts
+            state["lastError"] = why
+            if attempts[stage] >= cfg["maxAttempts"]:
+                reason = f"{stage} failed {attempts[stage]} times: {why}"
+                state.update(stage="parked", stageSince=store.iso(now),
+                             parkedFrom=stage, parkedReason=reason)
+                kind, extra = "item-parked", {"reason": reason}
+                line = f"factory: {item_id} parked at {stage}"
+            else:
+                kind, extra = "stage-failed", {"attempts": attempts[stage], "error": why}
+                line = f"factory: {item_id} {stage} failed, will retry"
+        core.set_factory(data, item_id, state)
+        core.save(path, data)
+    events.append(path, kind, now=now, item=item_id, stage=stage, **extra)
+    _commit(path, [line])
+
+
+def _commit(path: Path, lines: list) -> None:
+    """Commit the launcher's row changes the way the editor commits its own:
+    by explicit path, only the owned files, never pushed. A no-op outside a
+    git work tree."""
+    import gitsync
+    import prioritize
+    committer = gitsync.Committer(path.parent, prioritize.owned_paths(path))
+    for line in lines:
+        committer.note(line)
+    committer.close()
 
 
 def _is_the_run(pid, session_id) -> bool:
@@ -242,6 +351,10 @@ def _recover(path, cfg, state, now) -> None:
     events.append(path, "run-abandoned", now=now, run=info.get("id"),
                   stage=info.get("stage"), item=info.get("item"), killed=killed)
     state["run"] = None
+    item, stage = info.get("item"), info.get("stage")
+    if isinstance(item, str) and item and isinstance(stage, str) and stage:
+        _settle(path, cfg, {"stage": stage, "item": item},
+                "failed", "the launcher died during the run", None, now)
 
 
 def _upkeep(path, cfg, state, now) -> None:

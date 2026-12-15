@@ -1,5 +1,6 @@
 """factory.tick: admission, the daily probe, recovery, upkeep and the stage
 engine. No real run is ever started: every test hands tick a fake runner."""
+import json
 import os
 import subprocess
 import sys
@@ -520,6 +521,230 @@ class ClockTest(Project):
         with mock.patch.object(store, "now_utc", clock):
             result = factory.tick(self.path, runner=self.runner(), stages={})
         self.assertEqual(result["outcome"], "blackout")   # judged at the reading taken after upkeep
+
+
+def handler(target="triage", problems=None):
+    """A stage handler as a later sub-project would register it."""
+    return {
+        "spec": lambda item, cfg, result_path: {
+            "prompt": f"groom {item['id']} and write {result_path}", "model": "opus",
+            "maxTurns": 40, "maxBudgetUsd": 5, "timeoutSeconds": 900},
+        "validate": lambda result: list(problems or []),
+        "next": lambda item, result: target,
+    }
+
+
+class StageTest(Project):
+    def setUp(self):
+        super().setUp()
+        self.configure(enabled=True, probe=NO_PROBE)
+        self.a = self.add("A")
+
+    def add(self, name, priority="medium", stage="groom"):
+        data = core.load(self.path)
+        item = core.add_item(data, name=name, priority=priority)
+        if stage:
+            core.set_factory(data, item["id"], {
+                "stage": stage, "stageSince": "2026-12-14T00:00:00Z", "attempts": {}})
+        core.save(self.path, data)
+        return item["id"]
+
+    def writes(self, result=None, done=None):
+        """A runner that leaves a result file, as a stage skill would."""
+        def during(spec, on_start, on_heartbeat):
+            Path(spec["resultPath"]).write_text(
+                json.dumps({"verdict": "stands"} if result is None else result))
+        return self.runner(done, during=during)
+
+    def factory_of(self, item_id):
+        return core.get_item(core.load(self.path), item_id).get("factory")
+
+    def test_a_good_run_moves_the_item_on(self):
+        result = self.tick(self.writes(), stages={"groom": handler()})
+        self.assertEqual((result["outcome"], result["stage"], result["item"], result["result"]),
+                         ("ran", "groom", self.a, "ok"))
+        self.assertEqual(self.factory_of(self.a), {
+            "stage": "triage", "stageSince": "2026-12-14T15:00:00Z", "attempts": {}})
+        spec = self.specs[0]
+        self.assertEqual(spec["cwd"], str(self.root))
+        result_path = Path(spec["resultPath"])
+        self.assertEqual(result_path.name, "result.json")
+        self.assertEqual(result_path.parent.name, f"20261214T150000Z-groom-{self.a}")
+        self.assertEqual(result_path.parent.parent, store.runs_dir(self.path))
+        self.assertIn(str(result_path), spec["prompt"])
+        self.assertEqual(self.types(), ["run-started", "run-finished", "stage-advanced"])
+
+    def test_highest_priority_first_then_lowest_id(self):
+        self.add("B")
+        c = self.add("C", priority="critical")
+        stages = {"groom": handler()}
+        self.assertEqual(self.tick(self.writes(), stages=stages)["item"], c)
+        self.assertEqual(self.tick(self.writes(), stages=stages)["item"], self.a)
+
+    def test_stages_without_a_handler_and_the_waiting_stages_are_skipped(self):
+        self.add("B", stage="build")
+        self.add("C", stage="parked")
+        self.add("D", stage="decide")
+        self.add("E", stage=None)
+        stages = {"groom": handler("build"), "parked": handler(), "decide": handler()}
+        self.assertEqual(self.tick(self.writes(), stages=stages)["item"], self.a)
+        self.assertEqual(self.tick(self.writes(), stages=stages)["outcome"], "idle")
+
+    def test_no_result_file_is_a_failed_attempt(self):
+        result = self.tick(stages={"groom": handler()})
+        self.assertEqual(result["result"], "invalid-result")
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["attempts"], state["lastError"]),
+                         ("groom", {"groom": 1}, "the run wrote no result file"))
+        self.assertEqual(self.types()[-1], "stage-failed")
+
+    def test_the_second_failure_parks_the_item(self):
+        stages = {"groom": handler()}
+        self.tick(stages=stages)
+        self.tick(stages=stages, now=NOW + timedelta(minutes=10))
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["parkedFrom"], state["attempts"]),
+                         ("parked", "groom", {"groom": 2}))
+        self.assertIn("groom failed 2 times", state["parkedReason"])
+        self.assertEqual(self.types()[-1], "item-parked")
+        self.assertEqual(self.tick(stages=stages, now=NOW + timedelta(minutes=20))["outcome"],
+                         "idle")
+
+    def test_a_result_the_handler_rejects(self):
+        self.tick(self.writes(), stages={"groom": handler(problems=["verdict: unknown value"])})
+        self.assertEqual(self.factory_of(self.a)["lastError"], "verdict: unknown value")
+
+    def test_a_result_that_is_not_an_object(self):
+        self.tick(self.writes(result=[1]), stages={"groom": handler()})
+        self.assertEqual(self.factory_of(self.a)["lastError"],
+                         "the result file must hold a JSON object")
+
+    def test_a_failed_run_then_a_timeout(self):
+        stages = {"groom": handler()}
+        self.assertEqual(self.tick(self.writes(done=bad()), stages=stages)["result"], "failed")
+        late = self.tick(self.writes(done=bad("timed out after 900s", timed_out=True)),
+                         stages=stages, now=NOW + timedelta(minutes=10))
+        self.assertEqual(late["result"], "timeout")
+        self.assertEqual(self.factory_of(self.a)["stage"], "parked")
+
+    def test_an_unknown_next_stage_is_a_failure(self):
+        self.tick(self.writes(), stages={"groom": handler("nowhere")})
+        state = self.factory_of(self.a)
+        self.assertEqual(state["stage"], "groom")
+        self.assertIn("unknown stage", state["lastError"])
+
+    def test_success_keeps_the_attempt_history_and_drops_the_error(self):
+        stages = {"groom": handler()}
+        self.tick(stages=stages)                                    # one failure
+        self.tick(self.writes(), stages=stages, now=NOW + timedelta(minutes=10))
+        self.assertEqual(self.factory_of(self.a), {
+            "stage": "triage", "stageSince": "2026-12-14T15:10:00Z",
+            "attempts": {"groom": 1}})
+
+    def test_an_item_moved_during_the_run_is_left_alone(self):
+        def during(spec, on_start, on_heartbeat):
+            data = core.load(self.path)
+            core.set_factory(data, self.a, {"stage": "decide", "stageSince": "x",
+                                            "attempts": {}})
+            core.save(self.path, data)
+
+        self.tick(self.runner(during=during), stages={"groom": handler()})
+        self.assertEqual(self.factory_of(self.a)["stage"], "decide")
+        self.assertEqual(self.types(), ["run-started", "run-finished"])
+
+    def test_a_run_ended_by_the_stop_switch_is_not_an_attempt(self):
+        def during(spec, on_start, on_heartbeat):
+            store.set_stop(self.path, "test", NOW)
+
+        result = self.tick(self.runner(bad("claude exited -15: "), during=during),
+                           stages={"groom": handler()})
+        self.assertEqual(result["result"], "stopped")
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+
+    def test_a_run_abandoned_by_a_dead_tick_counts_as_a_failure(self):
+        state = self.state()
+        state["run"] = {"id": "r", "stage": "groom", "item": self.a,
+                        "startedAt": "2026-12-14T14:00:00Z", "heartbeat": "2026-12-14T14:00:30Z",
+                        "pid": None, "timeoutSeconds": 900, "sessionId": "x"}
+        store.save_state(self.path, state)
+        self.tick(stages={})
+        self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
+        self.assertEqual(self.types(), ["run-abandoned", "stage-failed"])
+
+    def test_the_blackout_check_uses_the_stage_run_length(self):
+        self.configure(blackout=MARKET)                 # the handler's run may take 15 min
+        stages = {"groom": handler()}
+        early = datetime(2026, 12, 14, 13, 0, tzinfo=timezone.utc)
+        self.assertEqual(self.tick(self.writes(), stages=stages, now=early)["outcome"], "ran")
+        b = self.add("B")
+        close = datetime(2026, 12, 14, 14, 20, tzinfo=timezone.utc)
+        self.assertEqual(self.tick(self.writes(), stages=stages, now=close)["outcome"],
+                         "blackout")
+        self.assertEqual(list(store.runs_dir(self.path).glob("*-" + b)), [])
+
+
+def git(cwd, *args):
+    r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    if r.returncode:
+        raise AssertionError(f"git {' '.join(args)} failed: {r.stderr}")
+    return r.stdout
+
+
+class CommitTest(Project):
+    """The launcher commits its own row changes, and only those. The operator
+    works on the same branch, so their staged, unstaged and untracked files
+    must come through a tick untouched."""
+
+    def setUp(self):
+        super().setUp()
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "config", "user.email", "factory@example.com")
+        git(self.root, "config", "user.name", "Factory Test")
+        git(self.root, "config", "commit.gpgsign", "false")
+        git(self.root, "config", "core.hooksPath", str(self.root / ".git" / "hooks"))
+        (self.root / "src").mkdir()
+        (self.root / "src" / "a.py").write_text("one\n")
+        (self.root / "src" / "b.py").write_text("one\n")
+        self.configure(enabled=True, probe=NO_PROBE)
+        data = core.load(self.path)
+        self.a = core.add_item(data, name="A")["id"]
+        core.set_factory(data, self.a, {"stage": "groom", "stageSince": "x", "attempts": {}})
+        core.save(self.path, data)
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "base")
+
+    def test_only_the_backlog_is_committed(self):
+        (self.root / "src" / "a.py").write_text("two\n")              # unstaged
+        (self.root / "src" / "b.py").write_text("two\n")
+        git(self.root, "add", "src/b.py")                             # staged
+        (self.root / "notes.txt").write_text("mine\n")                # untracked
+
+        def during(spec, on_start, on_heartbeat):
+            Path(spec["resultPath"]).write_text("{}")
+
+        self.tick(self.runner(during=during), stages={"groom": handler()})
+
+        self.assertEqual(git(self.root, "log", "-1", "--format=%s").strip(),
+                         f"chore(backlog): factory: {self.a} groom -> triage")
+        self.assertEqual(git(self.root, "show", "--name-only", "--format=", "HEAD").split(),
+                         ["docs/backlog/product-backlog.json"])
+        self.assertEqual(sorted(git(self.root, "status", "--porcelain").splitlines()),
+                         sorted([" M src/a.py", "M  src/b.py", "?? notes.txt"]))
+
+class StageRecoverTest(Project):
+    def test_a_malformed_run_record_is_cleared_without_settling(self):
+        self.configure(enabled=True, probe=NO_PROBE)
+        data = core.load(self.path)
+        a = core.add_item(data, name="A")["id"]
+        core.set_factory(data, a, {"stage": "groom", "stageSince": "x", "attempts": {}})
+        core.save(self.path, data)
+        state = self.state()
+        state["run"] = {"id": "r", "stage": 7, "item": ["x"], "pid": "no"}
+        store.save_state(self.path, state)
+        self.tick(stages={})
+        self.assertIsNone(self.state()["run"])
+        self.assertEqual(self.types(), ["run-abandoned"])
+        self.assertEqual(core.get_item(core.load(self.path), a)["factory"]["attempts"], {})
 
 
 if __name__ == "__main__":
