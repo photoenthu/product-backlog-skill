@@ -302,6 +302,21 @@ Accepted changes are written by the editor's server through `core.edit_item` and
 
 Server routes behind the tab (localhost only, for reference — automation uses the CLI, not these): `GET /api/prioritize`, `PUT /api/prioritize/goals`, `POST /api/prioritize/decide`, `POST /api/prioritize/learnings`, `DELETE /api/prioritize/learnings/<id>`, `GET /api/git`, `POST /api/git/commit`.
 
+## The factory launcher
+
+`backlog.py factory ...` (CLI 1.2) is the start of an unattended factory that works backlog items on a schedule. This release ships the launcher and its status tab; it does not yet groom or build anything.
+
+- `factory tick <path>` is one launcher pass, and is what launchd runs every ten minutes (`tickMinutes`). It takes the project's lock, refuses if the factory is switched off, stopped, or in a blackout window, waits its turn if another project's factory on the same computer is running, and otherwise starts at most one headless `claude -p` run. Today the only run is a daily login probe on the cheapest model. It prints nothing unless a run happened.
+- `factory status <path> [--json]`, `factory stop`, `factory resume`, `factory enable`, `factory disable`, `factory config <path> [--set FILE]`.
+- `factory set-stage <path> <id> <stage>` and `factory leave <path> <id>` put an item into the factory, move it, unpark it, or take it out.
+- `factory launchd <path> install|uninstall|print` manages the launchd job. `factory doctor <path> [--probe]` checks the project is ready; `--probe` starts one real run at once, without waiting for the machine's run slot.
+
+An item the factory is working on carries a `factory` object (`stage`, `stageSince`, `attempts`, and when parked `parkedFrom`, `parkedReason`, `lastError`). The file's `schemaVersion` becomes 2 the first time an item gets one; a project that never uses the factory stays at 1. Do not write the object yourself: use `set-stage` and `leave`.
+
+Several projects on one computer can each run a factory. Only one run goes at a time across all of them, in turn: a factory that had to wait goes ahead of one that has just run. `factory status` says `waiting` and names the factory that has the slot. The limit can be raised by hand in `~/.claude/product-backlog-factory/config.json` (`{"maxConcurrentRuns": 2}`).
+
+Settings live in `docs/backlog/factory/config.json` (committed). State, the event log and run results live beside it and are git-ignored. The event log is one file per month, compressed after three months and deleted after twelve (`log.compressAfterMonths`, `log.deleteAfterMonths`), with daily totals kept in `summary.json`.
+
 ## Integration: calling this skill from other skills
 
 Other skills can drive this backlog too — not just the session-analysis workflow above. A `pr-from-backlog` skill that marks an item shipped when its PR merges, an `add-to-backlog` skill invoked from a completely different project (a trading bot, a web app, anything), or any other automation can mutate `product-backlog.json` by shelling out to `scripts/backlog.py`. This section is the contract for that.
@@ -330,7 +345,7 @@ python3 <skill-dir>/scripts/backlog.py default-path --root /path/to/some/project
 - `find <path> [--name-contains STR] [--status S] [--priority P] [--artifact-url STR] [--depends-on BL-NNN]` returns items matching **all** of the given filters (AND-composed; omitted filters are ignored) as a JSON array — this is the query a consumer uses to check "does an item like this already exist" before deciding whether to `add` or `edit`.
 - `prioritize-context` always prints JSON; `prioritize-propose` prints `ok: N proposed change(s) across M open items` followed by the spread before and after, the limits in whole items, the proposal's path, and any `held:` and `reverses:` lines; `prioritize-learn` prints the new principle's id (e.g. `P-003`). They exist since CLI version 1.1.
 - Exit codes are consistent everywhere: `0` success, `1` a `BacklogError` (validation failure, referential-integrity violation, file not found), `2` a usage error (bad flags, missing required argument) — a consumer can branch on `$?` without parsing stderr.
-- `--version` (top-level flag) prints `new-product-backlog 1.1` — the CLI's own interface version, independent of the plugin/marketplace version — for a consumer that wants to guard against calling flags that don't exist yet in an older install.
+- `--version` (top-level flag) prints `new-product-backlog 1.2` — the CLI's own interface version, independent of the plugin/marketplace version — for a consumer that wants to guard against calling flags that don't exist yet in an older install.
 
 A concrete add-or-update flow, e.g. a `pr-from-backlog`-style skill that upserts an item by title:
 

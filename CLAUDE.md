@@ -129,7 +129,7 @@ The dependency flag is `--depends`, **not** `--deps`. `add` auto-creates the fil
 **Python is the only writer** for `product-backlog.json`. Never hand-edit it with sed,
 Edit, or Write — that bypasses the schema validator and atomic write.
 
-`backlog.py`'s `__version__` is the CLI's own interface version (`1.1`), separate from the
+`backlog.py`'s `__version__` is the CLI's own interface version (`1.2`), separate from the
 plugin version. Bump it when a subcommand or flag is added; `SKILL.md`, `README.md` and
 `test_version_flag` all quote it.
 
@@ -157,6 +157,69 @@ shape there and nowhere else, then update `AutoPrioritizeContractTest` and the t
   pending proposal must not dirty the tree.
 - Learning ids (`L-NNN`, `P-NNN`) come from counters in the file and are never reused,
   unlike `BL-NNN` after a hard-delete of the highest id.
+
+## The factory: code sequences, a model judges
+
+`factory*.py` is the launcher for the backlog factory (umbrella spec:
+`docs/superpowers/specs/2026-12-14-agentic-factory-design.md`). Sub-project 1 shipped the
+core loop; real stages arrive with sub-projects 3 to 6.
+
+- **A model is started in exactly one place:** the `runner` handed to `factory.tick()`.
+  Every decision around it is code. Never add a second place that shells out to `claude`.
+- **No test starts a real run.** Tests pass a fake runner, a fake binary, a fake
+  `launchctl` and a fake home. `factory enable` followed by `factory tick` starts a real
+  probe: never do that in a test, and not on a fixture either. The CLI test file's
+  docstring states the rule.
+- **A run's result is judged, never trusted.** `_judge` reads the result file and the
+  handler validates it. A stage reports through `factory.STAGES[name]`: `spec`, `validate`,
+  `next`. Keep the model's claim of success out of every transition.
+- **A handler is foreign code.** Anything `spec`, `validate` or `next` raises, and a
+  `next` that names an unknown stage or the item's own stage, is an ordinary failed
+  attempt (`invalid-result`), counted toward `maxAttempts`. It never stops the tick or
+  blocks the queue behind it.
+- **The stop switch wins over the result.** The tick checks it when a run starts and on
+  every heartbeat, kills the run, and a run that returns while the switch is set is
+  `stopped`: it never advances its item and is not counted as a failed attempt.
+- **The row is settled before the run record is cleared.** A tick that dies in between
+  leaves the record for the next tick's recovery, so an attempt is never lost (it can be
+  counted twice, which errs toward parking).
+- **Row writes go through `core.set_factory` inside `core.write_lock`.** The launcher and
+  the editor are separate processes; `write_lock` (a `flock` on the backlog's directory)
+  is what stops one overwriting the other. It is not re-entrant: take it once, outermost.
+- **Stop and resume do not take the write lock** (server routes and CLI). `factory.stop`
+  can wait `KILL_GRACE_SECONDS` for a run to end, and neither writes the backlog.
+- **`factory.SKIP_STAGES` (`decide`, `done`, `parked`) are never run**, whatever handlers
+  exist. An item waiting on the operator must not be picked up by a handler by mistake.
+- **One run at a time across the machine** (`factory_machine.py`). A slot is taken while
+  its `flock` is held by a tick OR the run noted on it (pid and session id, checked with
+  `_is_the_run`) is still alive, so a tick that is killed does not free the slot under its
+  own orphaned run. It is the last admission check, so a factory its own checks would
+  refuse never takes a place in the queue. The queue lock is never waited on for long
+  (`QueueBusy`), and only `BlockingIOError` means "taken". Do not replace any of this with
+  staggered launchd start times: a run outlasts any offset.
+- **A test that ticks sets `BACKLOG_FACTORY_MACHINE_DIR`** to a temporary directory. The
+  maintainer's real factories run on this computer; a test that used the real folder
+  would wait behind them, or hold them up.
+- **A recorded pid is never trusted by itself** (`_is_the_run`, `_kill_run`). Before a
+  signal is sent, the process must be its own group's leader and carry the run's
+  `--session-id` on its command line. A stale pid may belong to something else; without
+  that match nothing is killed. Known limit: a descendant that started its own session
+  is not found this way.
+- **Two files are committed** (`factory/config.json`, `factory/.gitignore`) and are in
+  `prioritize.owned_paths()`. Everything else under `factory/` is git-ignored by that
+  `.gitignore`. A new file there must be one or the other, on purpose. A damaged
+  `summary.json` is set aside as `summary.json.<stamp>.bad` (ignored too), never deleted.
+- **The event log repairs itself and says so.** `append` keeps a torn last line apart
+  from the new one; `upkeep` reports `log-compressed`, `log-deleted`, `log-unreadable`,
+  `log-failed` and `log-summary-reset`, and a step that raises becomes an `upkeep-failed`
+  event instead of ending the tick. Readers go line by line in bytes: one bad line never
+  hides the rest.
+- **Refusals are logged when the reason changes**, not per tick, and a tick that ran
+  nothing prints nothing. Both keep the event log and `launchd.log` small; keep it so.
+- **The plist points at this checkout's `backlog.py`.** A plugin upgrade can move it;
+  `factory doctor` reports that and `factory launchd <path> install` repairs it.
+- **Headless facts were checked on 2026-12-14 against Claude Code 2.1.327** and are
+  written at the top of `factory_runner.py`. Re-check them there when the CLI changes.
 
 ## `gitsync.py`: commit by explicit path, only ever
 

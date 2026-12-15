@@ -229,8 +229,9 @@ python3 skills/new-product-backlog/scripts/backlog.py now
 - **`--json`** on `add`/`edit`/`discard`/`rm` prints the affected item as JSON instead of the human-readable string (`rm --json` prints `{"removed": "<id>"}`); omitting it keeps the original plain-text output.
 - **`find <path> [--name-contains STR] [--status S] [--priority P] [--artifact-url STR] [--depends-on BL-NNN]`** prints items matching *all* given filters (AND-composed) as a JSON array — always JSON, no `--json` flag needed. Use it to check whether an item already exists before deciding to `add` or `edit`.
 - **`default-path [--root DIR]`** prints the canonical backlog path for the current project (`<root|git-root|cwd>/docs/backlog/product-backlog.json`), so scripts never have to hardcode the location.
-- **`--version`** (top-level flag) prints the CLI's own interface version, e.g. `new-product-backlog 1.1`.
+- **`--version`** (top-level flag) prints the CLI's own interface version, e.g. `new-product-backlog 1.2`.
 - **`prioritize-context`, `prioritize-propose`, `prioritize-learn`** (CLI 1.1) are the plumbing behind [auto-prioritize](#auto-prioritize). They are driven by the `auto-prioritize` template skill and never change a priority.
+- **`factory tick|status|stop|resume|enable|disable|config|set-stage|leave|doctor|launchd`** (CLI 1.2) are the launcher for the [backlog factory](#the-backlog-factory).
 
 These are what make the skill callable as a subprocess from *other* skills (in this project or a different one) — see [`skills/new-product-backlog/SKILL.md`](skills/new-product-backlog/SKILL.md#integration-calling-this-skill-from-other-skills) for the full integration contract and a copy-pasteable add-or-update example.
 
@@ -262,6 +263,29 @@ The editor's second tab, **Auto-prioritize**, re-ranks every open item against w
 5. **It learns.** Rejecting a change asks why. Changing a priority by hand in the Backlog tab asks why too. Both are stored in `docs/backlog/auto-prioritize/learnings.json`, listed (and deletable) in the tab, read by the skill on its next run, and distilled into standing principles as they build up — so over time it ranks the way you do. And a decision you have made about an item stands: code holds that item where you put it whatever the AI's scores say, and tells you where it would otherwise have ranked. The skill can reopen it only by naming something that has changed since, which the tab shows beside your earlier reason.
 
 The pending proposal lives in `docs/backlog/auto-prioritize/proposal.json`, which is git-ignored so it never dirties your working tree.
+
+## The backlog factory
+
+The plan is a factory that works the backlog on a schedule and involves you only for real decisions. It is being built in stages; the design is in [`docs/superpowers/specs/2026-12-14-agentic-factory-design.md`](docs/superpowers/specs/2026-12-14-agentic-factory-design.md).
+
+**What 0.13.0 ships:** the launcher and the editor's **Factory** tab. It does not groom, build or merge anything yet.
+
+- **A launcher in plain Python.** launchd runs `backlog.py factory tick <backlog>` every ten minutes. It decides in code whether anything may start; a model is only ever started for one narrow job.
+- **Guards.** One run at a time per project, a stop switch (the tab, the CLI, or `touch docs/backlog/factory/stop`), and blackout windows: days and hours, in a named timezone, when nothing starts and nothing would merge. A run is not started if it could still be going when a window opens.
+- **Several projects, one computer.** Each project has its own factory and launchd job, and only one of them runs a model at a time. They take turns, so a project with a long queue cannot shut the others out. The Factory tab shows "Waiting for its turn" and `factory status` says `waiting`. Blackout windows are per project: one project's window does not stop the others.
+- **A daily login check.** One tiny headless run on the cheapest model, to prove an unattended run can log in on your subscription. The tab shows the result and when the login expires.
+- **A log that looks after itself.** One event file per month, compressed after three months, deleted after twelve; daily totals are kept.
+- **Off until you switch it on.**
+
+```bash
+F=docs/backlog/product-backlog.json
+python3 skills/new-product-backlog/scripts/backlog.py factory doctor "$F"            # what is missing
+python3 skills/new-product-backlog/scripts/backlog.py factory launchd "$F" install   # load the job
+python3 skills/new-product-backlog/scripts/backlog.py factory enable "$F"            # switch on
+python3 skills/new-product-backlog/scripts/backlog.py factory status "$F"
+```
+
+Factory runs never see `ANTHROPIC_API_KEY`, so they stay on your Claude subscription. Turn extra-usage credits off in your Claude account before leaving the factory unattended: a headless run can bill to them without asking.
 
 ## How it differs from `product-backlog`
 
@@ -312,6 +336,13 @@ product-backlog-skill/
 │       │   ├── backlog.py                # CLI (init/add/edit/discard/rm/get/list/find/validate/serve/prioritize-*…)
 │       │   ├── prioritize.py             # auto-prioritize: bucketing, proposal, learnings, outcome goals
 │       │   ├── gitsync.py                # the editor's batched, path-limited commits
+│       │   ├── factory.py                # the factory launcher
+│       │   ├── factory_store.py          # config, state, stop switch, lock
+│       │   ├── factory_events.py         # event log
+│       │   ├── factory_windows.py        # blackout windows
+│       │   ├── factory_runner.py         # one headless run
+│       │   ├── factory_install.py        # launchd job and doctor
+│       │   ├── factory_machine.py        # the run slot shared by every factory on the computer
 │       │   ├── mdview.py                 # markdown → read-only HTML for artifact links
 │       │   └── server.py                 # localhost HTTP API backing the editor
 │       └── templates/
