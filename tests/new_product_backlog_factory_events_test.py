@@ -233,6 +233,19 @@ class UpkeepTest(_Project):
             {"version": 1, "rolled": [], "days": {"2026-08-20": {"runs": 1, "outcomes": {},
                                                                    "stages": []}}},
         ]
+        full = {k: 0 for k in store.USAGE_KEYS}
+        ok = {"runs": 1, "outcomes": {}, "stages": {}, "models": {}}
+        for field, value in (("runs", None), ("runs", "1"), ("runs", True),
+                             ("outcomes", {"a": "1"}), ("outcomes", {"a": True}),
+                             ("stages", {"a": "1"}), ("models", {"m": []}),
+                             ("models", {"m": dict(full, inputTokens="5")}),
+                             ("models", {"m": dict(full, inputTokens=True)})):
+            day = dict(ok)
+            if value is None:
+                del day[field]
+            else:
+                day[field] = value
+            bad_shapes.append({"version": 1, "rolled": [], "days": {"2026-08-20": day}})
         for shape in bad_shapes:
             with self.subTest(shape=shape):
                 for p in self.dir.glob("*") if self.dir.exists() else []:
@@ -242,6 +255,16 @@ class UpkeepTest(_Project):
                 done = events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
                 self.assertEqual(done[0][0], "summary-reset")
                 self.assertEqual(events.load_summary(self.path)["days"]["2026-08-20"]["runs"], 1)
+
+    def test_an_undecodable_summary_is_set_aside_and_rebuilt(self):
+        finished(self.path, utc(2026, 8, 20, 1))
+        (self.dir / "summary.json").write_bytes(b"\xff\xfe")
+        self.assertEqual(events.days(self.path, 365, now=utc(2026, 12, 14))
+                         ["2026-08-20"]["runs"], 1)
+        done = events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        self.assertEqual(done[0][0], "summary-reset")
+        self.assertEqual(len(list(self.dir.glob("summary.json.*.bad"))), 1)
+        self.assertEqual(events.load_summary(self.path)["days"]["2026-08-20"]["runs"], 1)
 
     def test_set_aside_summaries_never_overwrite_each_other(self):
         store.ensure_dir(self.path)
@@ -272,7 +295,7 @@ class UpkeepTest(_Project):
 
         with mock.patch.object(events.os, "replace", failing):
             done = events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
-        self.assertEqual(done, [("unreadable", "events-2026-08.jsonl")])
+        self.assertEqual(done, [("failed", "events-2026-08.jsonl")])
         self.assertEqual(list(self.dir.glob("events-*.jsonl.gz")), [])
         self.assertTrue((self.dir / "events-2026-08.jsonl").exists())
         events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
