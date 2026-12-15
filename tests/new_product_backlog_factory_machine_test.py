@@ -1,12 +1,16 @@
 """The machine-wide run slot. Every test points the machine folder at a
 temporary directory: a test must never queue behind, or block, a real factory
 running on the computer it runs on."""
+import errno
+import fcntl
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -175,6 +179,116 @@ class TurnTest(Machine):
                 holder.kill()
                 holder.wait(timeout=10)
             holder.stdout.close()
+
+
+class OrphanTest(Machine):
+    """A slot stays taken while its run is alive, whoever holds the lock."""
+
+    def hold(self, name):
+        fd = os.open(str(self.dir / name), os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.addCleanup(os.close, fd)
+        return fd
+
+    def write_queue(self, running):
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / "queue.json").write_text(json.dumps({"waiting": {}, "running": running}))
+
+    def note(self, **extra):
+        entry = {"name": "alpha", "path": str(self.a), "since": "2026-12-14T14:00:00Z"}
+        entry.update(extra)
+        return entry
+
+    def test_an_orphaned_run_keeps_the_slot(self):
+        self.write_queue({"1": self.note(pid=4242, sessionId="sid-1")})
+        calls = []
+
+        def alive(pid, session_id):
+            calls.append((pid, session_id))
+            return True
+
+        with machine.turn(self.b, "beta", NOW, 10, alive=alive) as turn:
+            self.assertEqual(turn, {
+                "held": False,
+                "detail": "another factory is running on this machine (alpha)"})
+        self.assertEqual(calls, [(4242, "sid-1")])
+        self.assertIn(str(self.b), self.queue()["waiting"])
+        self.assertIn("1", self.queue()["running"])
+
+    def test_a_dead_orphan_frees_the_slot_and_its_note_goes(self):
+        self.write_queue({"1": self.note(pid=4242, sessionId="sid-1")})
+        calls = []
+        with machine.turn(self.b, "beta", NOW, 10,
+                          alive=lambda p, s: calls.append((p, s)) or False) as turn:
+            self.assertTrue(turn["held"])
+            self.assertEqual(self.queue()["running"]["1"]["name"], "beta")
+        self.assertEqual(calls, [(4242, "sid-1")])
+        self.assertEqual(self.queue()["running"], {})
+
+    def test_without_an_alive_check_no_note_is_an_orphan(self):
+        self.write_queue({"1": self.note(pid=4242, sessionId="sid-1")})
+        self.assertTrue(self.ask(self.b, "beta")["held"])
+
+    def test_note_run_records_the_run_on_the_callers_own_entry(self):
+        machine.note_run(self.a, 1, "nothing")             # holds nothing: no effect
+        self.assertFalse((self.dir / "queue.json").exists() and self.queue()["running"])
+        with machine.turn(self.a, "alpha", NOW, 10):
+            machine.note_run(self.b, 7, "not-mine")        # not the holder: no effect
+            machine.note_run(self.a, 99, "sid-9")
+            self.assertEqual(self.queue()["running"], {"1": {
+                "name": "alpha", "path": str(self.a), "since": "2026-12-14T15:00:00Z",
+                "pid": 99, "sessionId": "sid-9"}})
+
+    def test_a_lowered_limit_holds_while_a_higher_slot_is_still_running(self):
+        self.dir.mkdir(parents=True)
+        (self.dir / "config.json").write_text('{"maxConcurrentRuns": 1}')
+        self.hold("slot-2.lock")
+        self.write_queue({"2": self.note()})
+        turn = self.ask(self.b, "beta")
+        self.assertFalse(turn["held"])
+        self.assertIn("alpha", turn["detail"])
+
+    def test_a_stale_note_is_dropped_and_not_named(self):
+        self.write_queue({"1": self.note(), "x": self.note(), "2": "junk"})
+        self.assertTrue(self.ask(self.b, "beta")["held"])          # no lock, no pid
+        self.assertEqual(self.queue()["running"], {})
+        self.hold("slot-1.lock")
+        refused = self.ask(self.c, "gamma", later(1))
+        self.assertFalse(refused["held"])
+        self.assertEqual(refused["detail"], "another factory is running on this machine")
+
+    def test_a_held_lock_with_no_note_is_still_respected(self):
+        self.dir.mkdir(parents=True)
+        self.hold("slot-1.lock")
+        self.assertFalse((self.dir / "queue.json").exists())
+        self.assertFalse(self.ask(self.b, "beta")["held"])
+
+    def test_a_flock_failure_that_is_not_would_block_propagates(self):
+        real = fcntl.flock
+
+        def flock(fd, op):
+            if op & fcntl.LOCK_NB and os.readlink("/dev/fd/%d" % fd).endswith("slot-1.lock"):
+                raise OSError(errno.ENOTSUP, "no locks here")
+            return real(fd, op)
+
+        with mock.patch.object(machine.fcntl, "flock", flock):
+            with self.assertRaises(OSError) as caught:
+                with machine.turn(self.a, "alpha", NOW, 10):
+                    pass
+        self.assertNotIsInstance(caught.exception, (BlockingIOError, machine.QueueBusy))
+
+    def test_a_busy_queue_lock_never_blocks_for_long(self):
+        self.dir.mkdir(parents=True)
+        self.hold("queue.lock")
+        with mock.patch.object(machine, "QUEUE_LOCK_TRIES", 3), \
+                mock.patch.object(machine, "QUEUE_LOCK_PAUSE", 0.01):
+            started = time.monotonic()
+            self.assertEqual(self.ask(self.a, "alpha"),
+                             {"held": False, "detail": "the machine's queue is busy"})
+            machine.withdraw(self.a)
+            machine.note_run(self.a, 1, "x")
+            self.assertLess(time.monotonic() - started, 2)
+        self.assertFalse((self.dir / "queue.json").exists())
 
 
 if __name__ == "__main__":

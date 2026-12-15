@@ -1005,5 +1005,74 @@ class MachineTest(Project):
         self.assertEqual(machine.machine_dir(), self.machine_dir)
 
 
+class MachineRunTest(Sleeper):
+    """The slot follows the model run, not the tick that started it."""
+
+    def other(self):
+        return self.root / "other" / "docs" / "backlog" / "product-backlog.json"
+
+    def test_during_a_run_the_slots_note_carries_the_run(self):
+        self.configure(enabled=True)
+        seen = []
+
+        def during(spec, on_start, on_heartbeat):
+            on_start(4321)
+            seen.append((json.loads((self.machine_dir / "queue.json").read_text())["running"],
+                         spec["sessionId"]))
+
+        self.assertEqual(self.tick(runner=self.runner(during=during))["outcome"], "ran")
+        running, session_id = seen[0]
+        self.assertEqual(running["1"]["path"], str(self.path))
+        self.assertEqual((running["1"]["pid"], running["1"]["sessionId"]), (4321, session_id))
+
+    def test_an_orphaned_run_of_another_factory_blocks_the_tick(self):
+        self.configure(enabled=True)
+        proc = self.sleeper("orph-1111")
+        self.machine_dir.mkdir(parents=True)
+        (self.machine_dir / "queue.json").write_text(json.dumps({"waiting": {}, "running": {
+            "1": {"name": "other", "path": str(self.other()), "since": "2026-12-14T14:00:00Z",
+                  "pid": proc.pid, "sessionId": "orph-1111"}}}))
+        self.assertEqual(self.tick()["outcome"], "machine")
+        self.assertEqual(self.specs, [])
+        os.killpg(proc.pid, 9)
+        proc.wait(timeout=10)
+        self.assertEqual(self.tick(now=NOW + timedelta(minutes=10))["outcome"], "ran")
+
+    def waiting_behind_another(self, now):
+        self.configure(enabled=True)
+        with machine.turn(self.other(), "other", now, 10):
+            self.assertEqual(self.tick(now=now)["outcome"], "machine")
+        queue = json.loads((self.machine_dir / "queue.json").read_text())
+        self.assertIn(str(self.path), queue["waiting"])
+
+    def on_the_list(self):
+        queue = json.loads((self.machine_dir / "queue.json").read_text())
+        return str(self.path) in queue["waiting"]
+
+    def test_a_waiting_factory_that_has_nothing_to_do_is_stopped_or_in_blackout_leaves(self):
+        self.waiting_behind_another(NOW)
+        self.configure(probe=NO_PROBE)                          # nothing to do
+        self.assertEqual(self.tick(now=NOW + timedelta(minutes=1))["outcome"], "idle")
+        self.assertFalse(self.on_the_list())
+        self.configure(probe=store.DEFAULT_CONFIG["probe"])
+        self.waiting_behind_another(NOW + timedelta(minutes=2))
+        store.set_stop(self.path, "test", NOW)                  # stopped
+        self.assertEqual(self.tick(now=NOW + timedelta(minutes=3))["outcome"], "stopped")
+        self.assertFalse(self.on_the_list())
+        store.clear_stop(self.path)
+        self.waiting_behind_another(NOW + timedelta(minutes=4))
+        self.configure(blackout=MARKET)                         # in a blackout window
+        self.assertEqual(self.tick(now=NOW + timedelta(minutes=5))["outcome"], "blackout")
+        self.assertFalse(self.on_the_list())
+
+    def test_a_withdraw_that_fails_does_not_change_the_outcome(self):
+        self.waiting_behind_another(NOW)
+        self.configure(enabled=False)
+        with mock.patch.object(machine, "withdraw", side_effect=OSError("disk full")):
+            self.assertEqual(self.tick(now=NOW + timedelta(minutes=1))["outcome"], "disabled")
+        failed = [e for e in events.recent(self.path, 50) if e["type"] == "machine-failed"]
+        self.assertEqual([e["error"] for e in failed], ["disk full"])
+
+
 if __name__ == "__main__":
     unittest.main()

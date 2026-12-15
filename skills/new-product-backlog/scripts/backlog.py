@@ -140,7 +140,8 @@ def _factory_lines(status: dict) -> list:
     elif status["blackout"]["active"]:
         head = f"in a blackout window until {status['blackout']['until']}"
     elif (state.get("refused") or {}).get("check") == "machine":
-        head = "waiting, " + state["refused"]["detail"]
+        detail = state["refused"].get("detail") or ""
+        head = "waiting, " + detail if detail else "waiting"
     else:
         head = "idle"
     lines = [f"factory: {head}", f"last tick: {state.get('lastTick') or 'never'}"]

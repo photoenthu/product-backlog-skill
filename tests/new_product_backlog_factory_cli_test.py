@@ -66,6 +66,14 @@ class FactoryCliTest(unittest.TestCase):
             self.ok("status").splitlines()[0],
             "factory: waiting, another factory is running on this machine (nibmate)")
 
+    def test_status_says_waiting_when_the_refusal_has_no_detail(self):
+        self.ok("enable")                                   # enable and status only: no tick
+        state = self.path.parent / "factory" / "state.json"
+        state.write_text(json.dumps({"refused": {"check": "machine"}}))
+        r = self.factory("status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[0], "factory: waiting")
+
     def test_a_tick_while_switched_off_starts_nothing_and_prints_nothing(self):
         self.assertEqual(self.ok("tick"), "")
         state = self.status()["state"]

@@ -94,7 +94,10 @@ def _tick(path, cfg, state, runner, clock, stages) -> dict:
     if was_waiting and result["outcome"] not in ("ran", "machine"):
         # It was in the machine's queue and has stopped asking. Leave the
         # queue now, so no other factory waits behind this one.
-        machine.withdraw(path)
+        try:
+            machine.withdraw(path)
+        except OSError as e:
+            events.append(path, "machine-failed", now=clock(), error=str(e))
     return result
 
 
@@ -122,7 +125,8 @@ def _admit(path, cfg, state, runner, clock, stages) -> dict:
         return _refuse(path, state, now, "blackout", detail)
     # Last, because it is the only check shared with other projects: a
     # factory that its own checks would refuse must not take up a place.
-    with machine.turn(path, _project_root(path).name, now, cfg["tickMinutes"]) as turn:
+    with machine.turn(path, _project_root(path).name, now, cfg["tickMinutes"],
+                      alive=_is_the_run) as turn:
         if not turn["held"]:
             return _refuse(path, state, now, "machine", turn["detail"])
         state["refused"] = None
@@ -204,6 +208,12 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
     def on_start(pid):
         state["run"]["pid"] = pid
         store.save_state(path, state)
+        try:
+            machine.note_run(path, pid, spec["sessionId"])
+        except OSError:
+            # The note is a second line of defence; failing to write it must
+            # not end a run that has just started.
+            pass
         _end_if_stopped(path, state, clock)
 
     def on_heartbeat():

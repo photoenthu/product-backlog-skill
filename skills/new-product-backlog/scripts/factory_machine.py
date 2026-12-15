@@ -4,8 +4,11 @@
 Each project has its own launchd job and its own tick lock, so three projects
 could start three headless runs at once. Before a tick starts a run it must
 hold one of this machine's run slots: a flock on a file in a folder that all
-of this user's factories share. The kernel frees a slot when the tick's
-process ends, however it ends, so a crash cannot leave one taken.
+of this user's factories share. The kernel frees that lock when the tick's
+process ends, however it ends, so a crash cannot leave one taken for ever.
+But the model runs in its own session and can outlive a killed tick, so a
+slot also counts as taken while the run noted for it (pid and session id in
+queue.json) is still alive; a factory's tick notes the run when it starts.
 
 Turns are fair. A factory that asked and got no slot goes on a waiting list,
 and a factory is given no slot while another has been waiting longer. A
@@ -27,6 +30,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -40,6 +44,8 @@ except ImportError:              # no flock on this platform: every turn is gran
 
 ENV = "BACKLOG_FACTORY_MACHINE_DIR"
 MAX_RUNS_LIMIT = 8
+QUEUE_LOCK_TRIES = 20
+QUEUE_LOCK_PAUSE = 0.1
 
 
 def machine_dir() -> Path:
@@ -73,13 +79,26 @@ def _load_queue(directory: Path) -> dict:
     return queue
 
 
+class QueueBusy(OSError):
+    """queue.lock stayed held for the whole of the retries."""
+
+
 @contextmanager
 def _queue(directory: Path):
-    """queue.json, read and written back under a lock held for milliseconds."""
+    """queue.json, read and written back under a lock held for milliseconds.
+    The lock is never waited for long: a process stopped inside it would
+    otherwise hang every factory's tick. Raises QueueBusy when it stays held."""
     directory.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(directory / "queue.lock"), os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        for attempt in range(QUEUE_LOCK_TRIES):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if attempt == QUEUE_LOCK_TRIES - 1:
+                    raise QueueBusy("the machine's queue is busy")
+                time.sleep(QUEUE_LOCK_PAUSE)
         queue = _load_queue(directory)
         yield queue
         store.write_json(directory / "queue.json", queue)
@@ -87,24 +106,65 @@ def _queue(directory: Path):
         os.close(fd)
 
 
-def _try_slot(directory: Path, limit: int):
-    """A free slot as (number, fd), or None when every slot is taken."""
+def _lock_held(directory: Path, number) -> bool:
+    """True when someone holds slot-N.lock. Only "would block" means held."""
+    fd = os.open(str(directory / f"slot-{number}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)                 # closing also drops a lock we just took
+    return False
+
+
+def _in_force(directory: Path, running: dict, alive) -> dict:
+    """The running notes that still mean a taken slot: the slot's lock is held,
+    or the lock is free but the recorded run is alive (its tick died, the
+    model did not). Everything else, damaged or stale, is dropped."""
+    kept = {}
+    for key, entry in running.items():
+        if not isinstance(entry, dict) or not isinstance(key, str) or not key.isdigit():
+            continue
+        if _lock_held(directory, int(key)):
+            kept[key] = entry
+            continue
+        pid, session_id = entry.get("pid"), entry.get("sessionId")
+        if (alive is not None and isinstance(pid, int) and not isinstance(pid, bool)
+                and isinstance(session_id, str) and alive(pid, session_id)):
+            kept[key] = entry
+    return kept
+
+
+def _try_slot(directory: Path, limit: int, taken):
+    """The lowest free slot as (number, fd), or None. `taken` are numbers with
+    a note in force. A lock held with no note is skipped too."""
     for number in range(1, limit + 1):
+        if str(number) in taken:
+            continue
         fd = os.open(str(directory / f"slot-{number}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except BlockingIOError:
             os.close(fd)
             continue
+        except BaseException:
+            os.close(fd)
+            raise
         return number, fd
     return None
 
 
 @contextmanager
-def turn(backlog_path, name: str, now: datetime, tick_minutes: int):
+def turn(backlog_path, name: str, now: datetime, tick_minutes: int, alive=None):
     """Ask for a run slot. Yields {"held": True, "detail": None} and keeps the
     slot for the `with` block, or yields {"held": False, "detail": why} at
-    once. It never waits: a refused factory asks again on its next tick."""
+    once. It never waits: a refused factory asks again on its next tick.
+
+    A slot counts as taken while its lock is held OR its recorded run is still
+    alive: the model runs in its own session, so a tick killed mid-run frees
+    the lock while the run carries on. `alive(pid, session_id)` says whether
+    that run is still there; with None no note is ever taken for an orphan."""
     if fcntl is None:
         yield {"held": True, "detail": None}
         return
@@ -113,31 +173,37 @@ def turn(backlog_path, name: str, now: datetime, tick_minutes: int):
     stamp = store.iso(now)
     slot = None
     detail = None
-    with _queue(directory) as queue:
-        # Entries still in force. A damaged or lapsed one is dropped.
-        waiting = {k: v for k, v in queue["waiting"].items()
-                   if isinstance(v, dict) and isinstance(v.get("since"), str)
-                   and str(v.get("expires", "")) > stamp}
-        mine = waiting.pop(key, None)
-        since = mine["since"] if mine else stamp
-        ahead = sorted((v["since"], str(v.get("name") or k))
-                       for k, v in waiting.items() if v["since"] < since)
-        if ahead:
-            detail = f"waiting for its turn on this machine, behind {ahead[0][1]}"
-        else:
-            slot = _try_slot(directory, max_runs())
+    try:
+        with _queue(directory) as queue:
+            queue["running"] = running = _in_force(directory, queue["running"], alive)
+            # Entries still in force. A damaged or lapsed one is dropped.
+            waiting = {k: v for k, v in queue["waiting"].items()
+                       if isinstance(v, dict) and isinstance(v.get("since"), str)
+                       and str(v.get("expires", "")) > stamp}
+            mine = waiting.pop(key, None)
+            since = mine["since"] if mine else stamp
+            ahead = sorted((v["since"], str(v.get("name") or k))
+                           for k, v in waiting.items() if v["since"] < since)
+            limit = max_runs()
+            if ahead:
+                detail = f"waiting for its turn on this machine, behind {ahead[0][1]}"
+            else:
+                if len(running) < limit:
+                    slot = _try_slot(directory, limit, running)
+                if slot is None:
+                    names = sorted(str(v.get("name") or "?") for v in running.values())
+                    detail = "another factory is running on this machine"
+                    if names:
+                        detail += f" ({', '.join(names)})"
             if slot is None:
-                names = sorted(str(v.get("name") or "?")
-                               for v in queue["running"].values() if isinstance(v, dict))
-                detail = "another factory is running on this machine"
-                if names:
-                    detail += f" ({', '.join(names)})"
-        if slot is None:
-            waiting[key] = {"name": name, "since": since,
-                            "expires": store.iso(now + timedelta(minutes=2 * tick_minutes + 1))}
-        else:
-            queue["running"][str(slot[0])] = {"name": name, "path": key, "since": stamp}
-        queue["waiting"] = waiting
+                waiting[key] = {"name": name, "since": since,
+                                "expires": store.iso(now + timedelta(minutes=2 * tick_minutes + 1))}
+            else:
+                running[str(slot[0])] = {"name": name, "path": key, "since": stamp}
+            queue["waiting"] = waiting
+    except QueueBusy:
+        yield {"held": False, "detail": "the machine's queue is busy"}
+        return
     if slot is None:
         yield {"held": False, "detail": detail}
         return
@@ -145,10 +211,29 @@ def turn(backlog_path, name: str, now: datetime, tick_minutes: int):
         yield {"held": True, "detail": None}
     finally:
         os.close(slot[1])                    # this is what frees the slot
-        with _queue(directory) as queue:
-            # Only our own note: by now another factory may hold this slot.
-            if (queue["running"].get(str(slot[0])) or {}).get("path") == key:
-                del queue["running"][str(slot[0])]
+        try:
+            with _queue(directory) as queue:
+                # Only our own note: by now another factory may hold this slot.
+                if (queue["running"].get(str(slot[0])) or {}).get("path") == key:
+                    del queue["running"][str(slot[0])]
+        except OSError:
+            pass        # a note left behind is dropped by the next factory that asks
+
+
+def note_run(backlog_path, pid: int, session_id: str) -> None:
+    """Record the run's pid and session id on this factory's running note, so
+    that the slot stays taken if the tick dies and the run does not."""
+    if fcntl is None:
+        return
+    key = str(Path(backlog_path).resolve())
+    try:
+        with _queue(machine_dir()) as queue:
+            for entry in queue["running"].values():
+                if isinstance(entry, dict) and entry.get("path") == key:
+                    entry["pid"] = pid
+                    entry["sessionId"] = session_id
+    except QueueBusy:
+        pass
 
 
 def withdraw(backlog_path) -> None:
@@ -156,5 +241,8 @@ def withdraw(backlog_path) -> None:
     if fcntl is None:
         return
     key = str(Path(backlog_path).resolve())
-    with _queue(machine_dir()) as queue:
-        queue["waiting"].pop(key, None)
+    try:
+        with _queue(machine_dir()) as queue:
+            queue["waiting"].pop(key, None)
+    except QueueBusy:
+        pass            # the entry lapses by itself
