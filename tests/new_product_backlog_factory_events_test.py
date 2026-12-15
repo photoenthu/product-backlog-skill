@@ -1,9 +1,11 @@
 """factory_events: the append-only log and its archival."""
 import gzip
 import json
+import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -163,8 +165,9 @@ class UpkeepTest(_Project):
         events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
         (self.dir / "summary.json").write_text("{not json")
         done = events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
-        self.assertEqual(done, [("summary-reset", "summary.json.bad")])
-        self.assertEqual((self.dir / "summary.json.bad").read_text(), "{not json")
+        self.assertEqual(done, [("summary-reset", "summary.json.20261214T000000Z.bad")])
+        self.assertEqual((self.dir / "summary.json.20261214T000000Z.bad").read_text(),
+                         "{not json")
         self.assertEqual(events.load_summary(self.path)["days"]["2026-08-20"]["runs"], 1)
 
     def test_an_unreadable_archive_is_reported_and_left_alone(self):
@@ -179,10 +182,10 @@ class UpkeepTest(_Project):
     def test_an_unreadable_live_month_is_not_recorded_as_empty(self):
         store.ensure_dir(self.path)
         live = self.dir / "events-2026-01.jsonl"
-        live.write_bytes(b"\xff\xfe\x00bad")
+        live.mkdir()                                   # reading it raises OSError
         done = events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
         self.assertEqual(done, [("unreadable", "events-2026-01.jsonl")])
-        self.assertTrue(live.exists())
+        self.assertTrue(live.is_dir())
         self.assertEqual(events.load_summary(self.path)["rolled"], [])
 
     def test_a_malformed_run_finished_does_not_stop_upkeep(self):
@@ -197,6 +200,112 @@ class UpkeepTest(_Project):
         self.assertEqual(day["runs"], 2)
         self.assertEqual(day["models"]["n"]["inputTokens"], 0)
         self.assertEqual(day["models"]["n"]["outputTokens"], 3)
+
+    def test_a_line_torn_inside_a_multibyte_character_costs_only_itself(self):
+        events.append(self.path, "run-finished", now=utc(2026, 8, 20, 1), outcome="ok")
+        events.append(self.path, "run-finished", now=utc(2026, 8, 20, 2), outcome="ok")
+        live = self.dir / "events-2026-08.jsonl"
+        with open(live, "ab") as f:
+            f.write('{"type": "x", "note": "caf'.encode() + "\u00e9".encode()[:1])
+        events.append(self.path, "run-finished", now=utc(2026, 8, 20, 3), outcome="ok")
+        self.assertEqual(len(events.recent(self.path)), 3)
+        done = events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        self.assertEqual(done, [("compressed", "events-2026-08.jsonl")])
+        self.assertEqual(events.load_summary(self.path)["days"]["2026-08-20"]["runs"], 3)
+        self.assertEqual(events.days(self.path, 365, now=utc(2026, 12, 14))
+                         ["2026-08-20"]["runs"], 3)
+
+    def test_an_unreadable_summary_is_not_set_aside(self):
+        finished(self.path, utc(2026, 8, 20, 1))
+        (self.dir / "summary.json").mkdir()
+        with self.assertRaises(OSError):
+            events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        self.assertTrue((self.dir / "summary.json").is_dir())
+        self.assertTrue((self.dir / "events-2026-08.jsonl").exists())
+        self.assertEqual([p.name for p in self.dir.glob("*.bad")], [])
+
+    def test_a_summary_of_the_wrong_shape_is_corrupt(self):
+        bad_shapes = [
+            {"version": 1, "rolled": "2026-08", "days": {}},
+            {"version": 1, "rolled": [1], "days": {}},
+            {"version": 1, "rolled": [], "days": []},
+            {"version": 1, "rolled": [], "days": {"2026-08-20": 5}},
+            {"version": 1, "rolled": [], "days": {"2026-08-20": {"runs": 1, "outcomes": {},
+                                                                   "stages": []}}},
+        ]
+        for shape in bad_shapes:
+            with self.subTest(shape=shape):
+                for p in self.dir.glob("*") if self.dir.exists() else []:
+                    p.unlink()
+                finished(self.path, utc(2026, 8, 20, 1))
+                (self.dir / "summary.json").write_text(json.dumps(shape))
+                done = events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+                self.assertEqual(done[0][0], "summary-reset")
+                self.assertEqual(events.load_summary(self.path)["days"]["2026-08-20"]["runs"], 1)
+
+    def test_set_aside_summaries_never_overwrite_each_other(self):
+        store.ensure_dir(self.path)
+        for text in ("{one", "{two"):
+            (self.dir / "summary.json").write_text(text)
+            events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        bad = sorted(p.read_text() for p in self.dir.glob("summary.json.*.bad"))
+        self.assertEqual(bad, ["{one", "{two"])
+
+    def test_a_non_string_outcome_or_stage_counts_as_unknown(self):
+        events.append(self.path, "run-finished", now=utc(2026, 8, 20, 1),
+                      outcome=["x"], stage={"a": 1})
+        events.append(self.path, "run-finished", now=utc(2026, 8, 20, 2), outcome=7)
+        done = events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        self.assertEqual(done, [("compressed", "events-2026-08.jsonl")])
+        day = events.load_summary(self.path)["days"]["2026-08-20"]
+        self.assertEqual(day["outcomes"], {"unknown": 2})
+        self.assertEqual(day["stages"], {"unknown": 2})
+
+    def test_a_failed_archive_move_leaves_no_archive_and_the_next_pass_finishes(self):
+        finished(self.path, utc(2026, 8, 20, 1))
+        real = os.replace
+
+        def failing(src, dst, *a, **k):
+            if str(dst).endswith(".gz"):
+                raise OSError("disk")
+            return real(src, dst, *a, **k)
+
+        with mock.patch.object(events.os, "replace", failing):
+            done = events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        self.assertEqual(done, [("unreadable", "events-2026-08.jsonl")])
+        self.assertEqual(list(self.dir.glob("events-*.jsonl.gz")), [])
+        self.assertTrue((self.dir / "events-2026-08.jsonl").exists())
+        events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        self.assertFalse((self.dir / "events-2026-08.jsonl").exists())
+        self.assertEqual(events.load_summary(self.path)["days"]["2026-08-20"]["runs"], 1)
+        with gzip.open(self.dir / "events-2026-08.jsonl.gz", "rt") as f:
+            self.assertEqual(len(f.read().splitlines()), 1)
+
+    def test_rolled_month_with_no_archive_and_a_live_file_is_compressed_once(self):
+        finished(self.path, utc(2026, 8, 20, 1))
+        live = self.dir / "events-2026-08.jsonl"
+        leftover = live.read_bytes()
+        events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        (self.dir / "events-2026-08.jsonl.gz").unlink()    # crash before the archive
+        live.write_bytes(leftover)
+        events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        self.assertFalse(live.exists())
+        self.assertEqual(events.load_summary(self.path)["days"]["2026-08-20"]["runs"], 1)
+        with gzip.open(self.dir / "events-2026-08.jsonl.gz", "rt") as f:
+            self.assertEqual(len(f.read().splitlines()), 1)
+
+    def test_summary_lost_with_both_live_file_and_archive_present(self):
+        finished(self.path, utc(2026, 8, 20, 1))
+        live = self.dir / "events-2026-08.jsonl"
+        leftover = live.read_bytes()
+        events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        live.write_bytes(leftover)
+        (self.dir / "summary.json").unlink()
+        events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        self.assertFalse(live.exists())
+        self.assertEqual(events.load_summary(self.path)["days"]["2026-08-20"]["runs"], 1)
+        with gzip.open(self.dir / "events-2026-08.jsonl.gz", "rt") as f:
+            self.assertEqual(len(f.read().splitlines()), 1)
 
     def test_compressed_months_are_deleted_after_the_limit(self):
         finished(self.path, utc(2025, 12, 1, 1))      # 12 months old: deleted

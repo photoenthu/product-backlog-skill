@@ -57,26 +57,27 @@ def append(backlog_path, type_: str, now: datetime | None = None, **fields) -> d
 
 
 def _read_strict(path: Path) -> list:
-    """Every parseable event in one file, oldest first. A line cut short by a
-    crash is skipped; a file that cannot be read raises (OSError, EOFError,
-    zlib.error, UnicodeDecodeError)."""
+    """Every parseable event in one file, oldest first. The file is read as
+    bytes and each line decoded on its own, so a line cut short by a crash
+    (even inside a multi-byte character) is skipped and costs only itself. A
+    file that cannot be read raises (OSError, EOFError, zlib.error)."""
     opener = gzip.open if path.name.endswith(".gz") else open
     out = []
-    with opener(path, "rt", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
+    with opener(path, "rb") as f:
+        for raw in f:
+            raw = raw.strip()
+            if not raw:
                 continue
             try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
+                event = json.loads(raw.decode("utf-8"))
+            except ValueError:        # JSONDecodeError and UnicodeDecodeError
                 continue
             if isinstance(event, dict):
                 out.append(event)
     return out
 
 
-_UNREADABLE = (OSError, EOFError, zlib.error, UnicodeDecodeError)
+_UNREADABLE = (OSError, EOFError, zlib.error)
 
 
 def _read(path: Path) -> list:
@@ -117,9 +118,13 @@ def add_to_days(days: dict, events: list) -> dict:
         day = days.setdefault(ts[:10],
                               {"runs": 0, "outcomes": {}, "stages": {}, "models": {}})
         day["runs"] += 1
-        outcome = event.get("outcome") or "unknown"
+        outcome = event.get("outcome")
+        if not isinstance(outcome, str) or not outcome:
+            outcome = "unknown"
         day["outcomes"][outcome] = day["outcomes"].get(outcome, 0) + 1
-        stage = event.get("stage") or "unknown"
+        stage = event.get("stage")
+        if not isinstance(stage, str) or not stage:
+            stage = "unknown"
         day["stages"][stage] = day["stages"].get(stage, 0) + 1
         usage = event.get("usage")
         if not isinstance(usage, dict):
@@ -184,25 +189,56 @@ def _write_archive(target: Path, chunks: list) -> None:
     os.replace(tmp, target)
 
 
-def _load_summary_for_upkeep(backlog_path, done: list) -> dict:
-    """The summary, or an empty one if summary.json is corrupt, in which case
-    the bad file is set aside as summary.json.bad."""
+def _summary_shape_ok(stored) -> bool:
+    """True if `stored` has the shape add_to_days writes and upkeep relies on."""
+    if not isinstance(stored, dict):
+        return False
+    rolled, found = stored.get("rolled"), stored.get("days")
+    if not isinstance(rolled, list) or not all(isinstance(m, str) for m in rolled):
+        return False
+    if not isinstance(found, dict):
+        return False
+    for day in found.values():
+        if not isinstance(day, dict):
+            return False
+        if not all(isinstance(day.get(k), dict) for k in ("outcomes", "stages", "models")):
+            return False
+    return True
+
+
+def _load_summary_for_upkeep(backlog_path, done: list, now: datetime) -> dict:
+    """The summary. A summary.json that was read and is not valid JSON, or has
+    the wrong shape, is set aside as summary.json.<UTC stamp>.bad (never over an
+    earlier one) and an empty summary is used. A file that cannot be read
+    (OSError other than missing) raises: nothing is changed."""
     path = summary_path(backlog_path)
-    if path.exists():
-        try:
-            stored = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(stored, dict):
-                raise ValueError("summary is not an object")
-        except (OSError, ValueError):
-            os.replace(path, path.with_name("summary.json.bad"))
-            done.append(("summary-reset", "summary.json.bad"))
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return load_summary(backlog_path)
+    try:
+        ok = _summary_shape_ok(json.loads(text))
+    except ValueError:
+        ok = False
+    if ok:
+        return load_summary(backlog_path)
+    stamp = now.strftime("%Y%m%dT%H%M%SZ")
+    target = path.with_name(f"summary.json.{stamp}.bad")
+    n = 1
+    while target.exists():
+        n += 1
+        target = path.with_name(f"summary.json.{stamp}-{n}.bad")
+    os.replace(path, target)
+    done.append(("summary-reset", target.name))
     return load_summary(backlog_path)
 
 
 def _roll_live(backlog_path, path: Path, month: str, summary: dict) -> None:
     """Fold a live month into the summary (once), archive it, remove it.
-    Raises one of _UNREADABLE, before anything is changed, if a file cannot
-    be read."""
+    Raises one of _UNREADABLE if a file cannot be read, before anything is
+    written. A write failure later is also possible; the disk state stays
+    safe because the summary is written first and the next pass completes
+    the work."""
     packed = Path(str(path) + ".gz")
     live = _read_strict(path)
     if month not in summary["rolled"] and not packed.exists():
@@ -248,14 +284,15 @@ def upkeep(backlog_path, compress_after: int, delete_after: int,
     gzipped months at least `delete_after` months old, once their totals are
     in the summary. Returns what was done as (action, filename) pairs; action
     is compressed, deleted, unreadable (a file that could not be read was left
-    alone) or summary-reset (a corrupt summary.json was set aside). Safe to
+    alone) or summary-reset (a corrupt summary.json was set aside under a
+    stamped .bad name). An unreadable summary.json (OSError) raises. Safe to
     interrupt and repeat: a month is added to the summary once."""
     now = (now or store.now_utc()).astimezone(timezone.utc)
     directory = store.factory_dir(backlog_path)
     done: list = []
     if not directory.is_dir():
         return done
-    summary = _load_summary_for_upkeep(backlog_path, done)
+    summary = _load_summary_for_upkeep(backlog_path, done, now)
     for path in sorted(directory.iterdir()):
         match = _LIVE.match(path.name)
         if match:
