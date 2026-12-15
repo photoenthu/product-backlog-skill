@@ -35,7 +35,7 @@ VERSION = 1
 USAGE_KEYS = ("inputTokens", "outputTokens", "cacheReadInputTokens",
               "cacheCreationInputTokens", "costUSD")
 GITIGNORE = ("state.json\nsummary.json\nlocal.json\nevents-*.jsonl\nevents-*.jsonl.gz\n"
-             "tick.lock\nstop\nlaunchd.log\nruns/\n*.tmp\n")
+             "tick.lock\nstop\nlaunchd.log\nruns/\n*.tmp\n*.bad\n")
 _ISO = "%Y-%m-%dT%H:%M:%SZ"
 
 DEFAULT_CONFIG = {

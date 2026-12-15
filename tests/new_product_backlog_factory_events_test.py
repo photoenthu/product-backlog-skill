@@ -58,6 +58,13 @@ class AppendTest(_Project):
         self.assertEqual([e["n"] for e in events.recent(self.path)], [4, 3, 2, 1])
         self.assertEqual([e["n"] for e in events.recent(self.path, 2)], [4, 3])
 
+    def test_append_after_a_torn_line_keeps_the_new_event(self):
+        events.append(self.path, "a", now=utc(2026, 12, 1), n=1)
+        with open(self.dir / "events-2026-12.jsonl", "a") as f:
+            f.write('{"ts": "2026-12-02T00:00')
+        events.append(self.path, "a", now=utc(2026, 12, 3), n=2)
+        self.assertEqual([e["n"] for e in events.recent(self.path)], [2, 1])
+
     def test_recent_on_a_project_with_no_log(self):
         self.assertEqual(events.recent(self.path), [])
 
@@ -112,11 +119,84 @@ class UpkeepTest(_Project):
 
     def test_a_month_is_never_counted_twice(self):
         finished(self.path, utc(2026, 8, 20, 1))
+        live = self.dir / "events-2026-08.jsonl"
+        leftover = live.read_bytes()
         events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
         # A crash after the roll-up but before the unlink leaves the file behind.
+        live.write_bytes(leftover)
+        events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        self.assertFalse(live.exists())
+        self.assertEqual(events.load_summary(self.path)["days"]["2026-08-20"]["runs"], 1)
+        with gzip.open(self.dir / "events-2026-08.jsonl.gz", "rt") as f:
+            self.assertEqual(len(f.read().splitlines()), 1)
+
+    def test_a_late_event_in_a_rolled_month_is_counted_and_archived(self):
         finished(self.path, utc(2026, 8, 20, 1))
         events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        finished(self.path, utc(2026, 8, 20, 5))      # a clock that went backwards
+        done = events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        self.assertEqual(done, [("compressed", "events-2026-08.jsonl")])
+        self.assertEqual(events.load_summary(self.path)["days"]["2026-08-20"]["runs"], 2)
+        with gzip.open(self.dir / "events-2026-08.jsonl.gz", "rt") as f:
+            stamps = [json.loads(line)["ts"] for line in f]
+        self.assertEqual(stamps, ["2026-08-20T01:00:00Z", "2026-08-20T05:00:00Z"])
+
+    def test_an_archive_not_in_rolled_is_folded_on_the_next_pass(self):
+        finished(self.path, utc(2026, 8, 20, 1))
+        events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        (self.dir / "summary.json").unlink()
+        events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        summary = events.load_summary(self.path)
+        self.assertEqual(summary["rolled"], ["2026-08"])
+        self.assertEqual(summary["days"]["2026-08-20"]["runs"], 1)
+
+    def test_an_old_archive_is_folded_before_it_is_deleted(self):
+        finished(self.path, utc(2025, 12, 1, 1))
+        events.upkeep(self.path, 3, 12, now=utc(2026, 6, 1))
+        (self.dir / "summary.json").unlink()
+        done = events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        self.assertEqual(done, [("deleted", "events-2025-12.jsonl.gz")])
+        self.assertEqual(events.load_summary(self.path)["days"]["2025-12-01"]["runs"], 1)
+
+    def test_a_corrupt_summary_is_set_aside_and_rebuilt(self):
+        finished(self.path, utc(2026, 8, 20, 1))
+        events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        (self.dir / "summary.json").write_text("{not json")
+        done = events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        self.assertEqual(done, [("summary-reset", "summary.json.bad")])
+        self.assertEqual((self.dir / "summary.json.bad").read_text(), "{not json")
         self.assertEqual(events.load_summary(self.path)["days"]["2026-08-20"]["runs"], 1)
+
+    def test_an_unreadable_archive_is_reported_and_left_alone(self):
+        store.ensure_dir(self.path)
+        bad = self.dir / "events-2025-01.jsonl.gz"
+        bad.write_bytes(b"this is not gzip")
+        done = events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        self.assertEqual(done, [("unreadable", "events-2025-01.jsonl.gz")])
+        self.assertTrue(bad.exists())
+        self.assertEqual(events.load_summary(self.path)["rolled"], [])
+
+    def test_an_unreadable_live_month_is_not_recorded_as_empty(self):
+        store.ensure_dir(self.path)
+        live = self.dir / "events-2026-01.jsonl"
+        live.write_bytes(b"\xff\xfe\x00bad")
+        done = events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        self.assertEqual(done, [("unreadable", "events-2026-01.jsonl")])
+        self.assertTrue(live.exists())
+        self.assertEqual(events.load_summary(self.path)["rolled"], [])
+
+    def test_a_malformed_run_finished_does_not_stop_upkeep(self):
+        events.append(self.path, "run-finished", now=utc(2026, 8, 20, 1), usage="oops")
+        events.append(self.path, "run-finished", now=utc(2026, 8, 20, 2),
+                      usage={"m": "x", "n": {"inputTokens": True, "outputTokens": 3}})
+        with open(self.dir / "events-2026-08.jsonl", "a") as f:
+            f.write('{"type": "run-finished"}\n')
+        done = events.upkeep(self.path, 3, 12, now=utc(2026, 12, 14))
+        self.assertEqual(done, [("compressed", "events-2026-08.jsonl")])
+        day = events.load_summary(self.path)["days"]["2026-08-20"]
+        self.assertEqual(day["runs"], 2)
+        self.assertEqual(day["models"]["n"]["inputTokens"], 0)
+        self.assertEqual(day["models"]["n"]["outputTokens"], 3)
 
     def test_compressed_months_are_deleted_after_the_limit(self):
         finished(self.path, utc(2025, 12, 1, 1))      # 12 months old: deleted

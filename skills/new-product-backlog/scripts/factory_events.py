@@ -12,14 +12,17 @@ from __future__ import annotations
 import copy
 import gzip
 import json
+import os
 import re
-import shutil
+import zlib
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import factory_store as store
 
 _LIVE = re.compile(r"^events-(\d{4})-(\d{2})\.jsonl$")
+_DAY = re.compile(r"^\d{4}-\d{2}-\d{2}")
 _PACKED = re.compile(r"^events-(\d{4})-(\d{2})\.jsonl\.gz$")
 
 
@@ -37,31 +40,51 @@ def append(backlog_path, type_: str, now: datetime | None = None, **fields) -> d
     event = {"ts": store.iso(now), "type": type_}
     event.update({k: v for k, v in fields.items() if v is not None})
     store.ensure_dir(backlog_path)
-    with open(log_path(backlog_path, now), "a", encoding="utf-8") as f:
-        f.write(json.dumps(event, ensure_ascii=False) + "\n")
+    path = log_path(backlog_path, now)
+    lead = ""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            if f.tell() > 0:
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    lead = "\n"        # a crash cut the last line short: keep it apart
+    except OSError:
+        pass
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(lead + json.dumps(event, ensure_ascii=False) + "\n")
     return event
 
 
-def _read(path: Path) -> list:
+def _read_strict(path: Path) -> list:
     """Every parseable event in one file, oldest first. A line cut short by a
-    crash is skipped."""
+    crash is skipped; a file that cannot be read raises (OSError, EOFError,
+    zlib.error, UnicodeDecodeError)."""
     opener = gzip.open if path.name.endswith(".gz") else open
     out = []
-    try:
-        with opener(path, "rt", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(event, dict):
-                    out.append(event)
-    except (OSError, EOFError):
-        pass
+    with opener(path, "rt", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(event, dict):
+                out.append(event)
     return out
+
+
+_UNREADABLE = (OSError, EOFError, zlib.error, UnicodeDecodeError)
+
+
+def _read(path: Path) -> list:
+    """Like _read_strict, but a file that cannot be read gives []. For readers."""
+    try:
+        return _read_strict(path)
+    except _UNREADABLE:
+        return []
 
 
 def _live_files(backlog_path) -> list:
@@ -88,17 +111,27 @@ def add_to_days(days: dict, events: list) -> dict:
     for event in events:
         if event.get("type") != "run-finished":
             continue
-        day = days.setdefault(str(event.get("ts", ""))[:10],
+        ts = event.get("ts")
+        if not isinstance(ts, str) or not _DAY.match(ts):
+            continue
+        day = days.setdefault(ts[:10],
                               {"runs": 0, "outcomes": {}, "stages": {}, "models": {}})
         day["runs"] += 1
         outcome = event.get("outcome") or "unknown"
         day["outcomes"][outcome] = day["outcomes"].get(outcome, 0) + 1
         stage = event.get("stage") or "unknown"
         day["stages"][stage] = day["stages"].get(stage, 0) + 1
-        for model, used in (event.get("usage") or {}).items():
+        usage = event.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        for model, used in usage.items():
+            if not isinstance(used, dict):
+                continue
             totals = day["models"].setdefault(model, {k: 0 for k in store.USAGE_KEYS})
             for key in store.USAGE_KEYS:
-                totals[key] += used.get(key) or 0
+                value = used.get(key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    totals[key] += value
     return days
 
 
@@ -137,32 +170,119 @@ def _months_old(year: int, month: int, now: datetime) -> int:
     return (now.year - year) * 12 + now.month - month
 
 
+def _key(event: dict) -> str:
+    return json.dumps(event, sort_keys=True, ensure_ascii=False)
+
+
+def _write_archive(target: Path, chunks: list) -> None:
+    """Write the gzip beside the target and move it into place, so an archive
+    that exists is always complete."""
+    tmp = Path(str(target) + ".tmp")
+    with gzip.open(tmp, "wb") as dst:
+        for chunk in chunks:
+            dst.write(chunk)
+    os.replace(tmp, target)
+
+
+def _load_summary_for_upkeep(backlog_path, done: list) -> dict:
+    """The summary, or an empty one if summary.json is corrupt, in which case
+    the bad file is set aside as summary.json.bad."""
+    path = summary_path(backlog_path)
+    if path.exists():
+        try:
+            stored = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(stored, dict):
+                raise ValueError("summary is not an object")
+        except (OSError, ValueError):
+            os.replace(path, path.with_name("summary.json.bad"))
+            done.append(("summary-reset", "summary.json.bad"))
+    return load_summary(backlog_path)
+
+
+def _roll_live(backlog_path, path: Path, month: str, summary: dict) -> None:
+    """Fold a live month into the summary (once), archive it, remove it.
+    Raises one of _UNREADABLE, before anything is changed, if a file cannot
+    be read."""
+    packed = Path(str(path) + ".gz")
+    live = _read_strict(path)
+    if month not in summary["rolled"] and not packed.exists():
+        add_to_days(summary["days"], live)
+        summary["rolled"].append(month)
+        store.write_json(summary_path(backlog_path), summary)
+        _write_archive(packed, [path.read_bytes()])
+    elif packed.exists():
+        if month not in summary["rolled"]:
+            # An archive with no roll-up (summary lost): count what it holds.
+            add_to_days(summary["days"], _read_strict(packed))
+            summary["rolled"].append(month)
+            store.write_json(summary_path(backlog_path), summary)
+        # Already rolled. Whatever the archive does not hold is late (a clock
+        # that went backwards); a leftover from a crash is all in the archive.
+        with gzip.open(packed, "rb") as f:
+            old_bytes = f.read()
+        held = Counter(_key(e) for e in _read_strict(packed))
+        late = []
+        for event in live:
+            if held[_key(event)] > 0:
+                held[_key(event)] -= 1
+            else:
+                late.append(event)
+        if late:
+            # Summary first, then archive, then unlink. A crash between the
+            # first two can count the late events twice; accepted, it needs a
+            # clock fault and a crash in the same instant.
+            add_to_days(summary["days"], late)
+            store.write_json(summary_path(backlog_path), summary)
+            if old_bytes and not old_bytes.endswith(b"\n"):
+                old_bytes += b"\n"
+            tail = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in late)
+            _write_archive(packed, [old_bytes, tail.encode("utf-8")])
+    else:
+        _write_archive(packed, [path.read_bytes()])
+    path.unlink()
+
+
 def upkeep(backlog_path, compress_after: int, delete_after: int,
            now: datetime | None = None) -> list:
     """Roll up and gzip months at least `compress_after` months old; delete
-    gzipped months at least `delete_after` months old. Returns what was done.
-    Safe to interrupt and repeat: a month is added to the summary once."""
+    gzipped months at least `delete_after` months old, once their totals are
+    in the summary. Returns what was done as (action, filename) pairs; action
+    is compressed, deleted, unreadable (a file that could not be read was left
+    alone) or summary-reset (a corrupt summary.json was set aside). Safe to
+    interrupt and repeat: a month is added to the summary once."""
     now = (now or store.now_utc()).astimezone(timezone.utc)
     directory = store.factory_dir(backlog_path)
     done: list = []
     if not directory.is_dir():
         return done
+    summary = _load_summary_for_upkeep(backlog_path, done)
     for path in sorted(directory.iterdir()):
         match = _LIVE.match(path.name)
-        if match and _months_old(int(match.group(1)), int(match.group(2)), now) >= compress_after:
+        if match:
+            if _months_old(int(match.group(1)), int(match.group(2)), now) < compress_after:
+                continue
             month = f"{match.group(1)}-{match.group(2)}"
-            summary = load_summary(backlog_path)
-            if month not in summary["rolled"]:
-                add_to_days(summary["days"], _read(path))
-                summary["rolled"].append(month)
-                store.write_json(summary_path(backlog_path), summary)
-            with open(path, "rb") as src, gzip.open(str(path) + ".gz", "wb") as dst:
-                shutil.copyfileobj(src, dst)
-            path.unlink()
+            try:
+                _roll_live(backlog_path, path, month, summary)
+            except _UNREADABLE:
+                summary = load_summary(backlog_path)
+                done.append(("unreadable", path.name))
+                continue
             done.append(("compressed", path.name))
             continue
         match = _PACKED.match(path.name)
-        if match and _months_old(int(match.group(1)), int(match.group(2)), now) >= delete_after:
+        if not match:
+            continue
+        month = f"{match.group(1)}-{match.group(2)}"
+        if month not in summary["rolled"]:
+            try:
+                add_to_days(summary["days"], _read_strict(path))
+            except _UNREADABLE:
+                done.append(("unreadable", path.name))
+                continue
+            summary["rolled"].append(month)
+            store.write_json(summary_path(backlog_path), summary)
+        if _months_old(int(match.group(1)), int(match.group(2)), now) >= delete_after:
             path.unlink()
             done.append(("deleted", path.name))
     return done
