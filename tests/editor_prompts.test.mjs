@@ -452,8 +452,6 @@ assert.equal(refusedIdle.state, "idle");
 assert.equal(refusedIdle.label, "Idle");
 assert.equal(refusedIdle.detail, "Not starting work: a blackout window opens at 16:00.");
 
-console.log("editor_prompts.test.mjs: all assertions passed");
-
 /* ---------- factoryHealth: a switched-off login check is not an error ---------- */
 assert.equal(factoryHealth(fx({
   config: { enabled: true, tickMinutes: 10, probe: { enabled: false } },
@@ -472,3 +470,5 @@ assert.equal(JSON.parse(fxDraftAfterToggle(JSON.stringify({ tickMinutes: 5 }), t
 for (const bad of ["{ not json", "[]", "null", "7", "\"x\"", ""]) {
   assert.equal(fxDraftAfterToggle(bad, false), bad);
 }
+
+console.log("editor_prompts.test.mjs: all assertions passed");

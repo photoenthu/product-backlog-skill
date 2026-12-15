@@ -458,6 +458,26 @@ Each is its own spec, plan and release, and is usable without the ones after it.
 | 5 | Execution | Worktrees, build with the route's skill, verify, review, push, PR, merge policy, hooks and deny rules | Whether deny hooks reliably block writes and pushes on the installed CLI; keeping local `main` in step after a merge when the tree has uncommitted work (default: fast-forward only when clean, otherwise show "main is behind") |
 | 6 | Upkeep and oversight | The `docs` stage, changelog, doc sweep, the auditor, learnings from parked items and review findings | The auditor's verdict schema and which verdicts code may apply |
 
+### Carried forward from sub-project 1's review
+
+Sub-project 1 shipped as 0.13.0. Its final review found these. None can bite while no stage
+handler exists, and each must be settled in the spec of the sub-project named, before that
+sub-project's first handler ships.
+
+| Finding | Settle in |
+|---|---|
+| Every failure is charged to the item. "Could not start claude", an expired login, a usage limit or a full disk each count toward `maxAttempts`, so a broken login would park the whole queue. The engine needs an outcome that refuses further runs without counting, and a failed login probe should hold item runs. | 2 |
+| The probe treats "the model said exactly OK" as "the login works". A result object already proves the login. A probe that fails once is not retried until the next UTC day. | 2 |
+| `doctor` looks for an API key only in the shell, not in Claude Code's own settings (`env.ANTHROPIC_API_KEY`, `apiKeyHelper`). | 2 |
+| `_settle` and `set_stage` replace the whole `factory` object on a stage change, which would wipe the triage verdict, decisions, branch and PR link. `next` can only return a stage name, `validate` does not receive the item, there is no shape for the code stages (`verify`, `merge`), and 0.13.0 rejects unknown `factory` keys. | 3 |
+| The file names for `local.json` and the precedents file are not fixed yet. | 4 |
+| Parked items in the tab's "Needs you" panel are plain text, not links. | 4 |
+| The launcher's own commit can fail silently (a busy `.git/index.lock`, a commit hook that needs a tool outside the job's short `PATH`): the row advances, the file stays modified, and no event says so. | 5 |
+| A run's time limit does not count time the computer is asleep, so a long run can wake inside a blackout window. Check the wall clock and the windows on each heartbeat. | 5 |
+| A tick ended by SIGTERM (`factory launchd uninstall` during a run) leaves its run to the project's next tick, and there is none after an uninstall. Handle SIGTERM in `factory tick` and end the run. | 5 |
+| The launchd job runs at `ProcessType: Background`, and its runs inherit that priority. | 5 |
+| The launchd job is pinned to the path of the `backlog.py` it was installed from. `doctor` now reports a job that runs another copy, but an upgrade still needs `factory launchd <path> install` again. Decide whether the job should find the newest installed copy at run time. | 2 |
+
 ## Out of scope
 
 - A cloud runner, and any requirement that factory state be reproducible from a fresh
