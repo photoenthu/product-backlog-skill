@@ -166,7 +166,8 @@ class DoctorBase(Project):
 class DoctorTest(DoctorBase):
     def test_a_project_with_nothing_installed(self):
         checks = self.doctor()
-        self.assertEqual(list(checks), ["claude", "api-key", "config", "launchd", "login", "usage"])
+        self.assertEqual(list(checks), ["claude", "api-key", "config", "stages", "launchd",
+                                        "login", "usage"])
         self.assertTrue(checks["claude"]["ok"])
         self.assertIn("2.1.327", checks["claude"]["detail"])
         self.assertTrue(checks["api-key"]["ok"])
@@ -811,6 +812,101 @@ class ProbeRecordingTest(DoctorBase):
         checks = self.doctor(probe=True, runner=self.answering())
         self.assertFalse(checks["config"]["ok"])
         self.assertEqual(store.load_state(self.path), before)
+
+
+class StageChecksTest(DoctorBase):
+    """The front half's lines: the stage modes, and two warnings. None of
+    them starts a model: the fake run sees only `claude --version`."""
+
+    def setUp(self):
+        super().setUp()
+        # The job's PATH is the claude folder plus the system folders; here
+        # the system folders are one empty folder, so git is found only when
+        # a test puts one beside the fake claude.
+        self.empty = Path(self._dir.name).resolve() / "empty-bin"
+        self.empty.mkdir()
+        patcher = mock.patch.object(install, "_SYSTEM_PATH", (str(self.empty),))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def modes(self, **modes):
+        cfg = store.load_config(self.path)
+        for name, mode in modes.items():
+            cfg["stages"][name]["mode"] = mode
+        store.save_config(self.path, cfg)
+
+    def git_beside_claude(self):
+        git = self.root / "git"
+        git.write_text("#!/bin/sh\n")
+        git.chmod(0o755)
+
+    def goals(self, text):
+        import prioritize
+        prioritize.write_goals(self.path, text)
+
+    def test_one_line_names_each_stage_and_its_mode(self):
+        check = self.doctor()["stages"]
+        self.assertTrue(check["ok"])
+        self.assertEqual(check["detail"], "prioritize off, select off, groom off, triage off")
+        self.modes(prioritize="report", select="on", groom="report", triage="report")
+        self.git_beside_claude()
+        self.goals("Grow the user base.")
+        check = self.doctor()["stages"]
+        self.assertTrue(check["ok"])
+        self.assertEqual(check["detail"],
+                         "prioritize report, select on, groom report, triage report")
+
+    def test_all_stages_off_warns_about_nothing(self):
+        checks = self.doctor()            # no goals and no git: neither matters while off
+        self.assertNotIn("goals", checks)
+        self.assertNotIn("git", checks)
+
+    def test_empty_goals_fail_while_prioritize_is_not_off(self):
+        self.git_beside_claude()
+        for mode in ("report", "on"):
+            with self.subTest(mode=mode):
+                self.modes(prioritize=mode)
+                for text in ("", "   \n"):
+                    self.goals(text)
+                    check = self.doctor()["goals"]
+                    self.assertFalse(check["ok"])
+                    self.assertIn("outcome goals are empty", check["detail"])
+                    self.assertIn(f"mode {mode}", check["detail"])
+                    self.assertIn("outcome-goals.md", check["detail"])
+        self.goals("Grow the user base.")
+        self.assertNotIn("goals", self.doctor())
+        self.goals("")
+        self.modes(prioritize="off", select="on")
+        self.assertNotIn("goals", self.doctor())
+
+    def test_git_missing_from_the_jobs_path_fails_while_a_stage_is_not_off(self):
+        for name in ("prioritize", "select", "groom", "triage"):
+            with self.subTest(stage=name):
+                self.modes(**{n: ("report" if n == name else "off")
+                              for n in ("prioritize", "select", "groom", "triage")})
+                self.goals("Grow the user base.")
+                check = self.doctor()["git"]
+                self.assertFalse(check["ok"])
+                self.assertIn("git is not on the launchd job's PATH", check["detail"])
+                self.assertIn(str(self.empty), check["detail"])
+        self.git_beside_claude()
+        self.assertNotIn("git", self.doctor())
+
+    def test_the_lines_come_after_config_and_start_no_model(self):
+        self.modes(prioritize="on", groom="report")
+        checks = self.doctor()
+        self.assertEqual(list(checks), ["claude", "api-key", "config", "stages", "goals", "git",
+                                        "launchd", "login", "usage"])
+        self.assertEqual([c for c in self.calls if c[0] == str(self.claude)],
+                         [[str(self.claude), "--version"]])
+
+    def test_an_invalid_config_gives_no_stage_lines(self):
+        store.ensure_dir(self.path)
+        store.config_path(self.path).write_text("{not json")
+        checks = self.doctor()
+        self.assertFalse(checks["config"]["ok"])
+        for name in ("stages", "goals", "git"):
+            self.assertNotIn(name, checks)
 
 
 class UsageCheckTest(DoctorBase):

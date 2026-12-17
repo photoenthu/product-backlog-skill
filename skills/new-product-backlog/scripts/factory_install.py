@@ -29,6 +29,7 @@ import factory_events as events
 import factory_machine as machine
 import factory_runner
 import factory_store as store
+import prioritize
 
 LABEL_PREFIX = "com.product-backlog.factory."
 _SYSTEM_PATH = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin",
@@ -353,6 +354,35 @@ def _record_probe(path, cfg, done, spec) -> str:
     return note
 
 
+def _stage_checks(add, path, cfg, binary) -> None:
+    """The front half's lines: one with every stage's mode, then two that
+    appear only when something is wrong. The outcome goals are read as the
+    prioritise job's `due` reads them (prioritize.read_goals), and git is
+    looked for on the PATH the launchd job gets (job_env). Neither starts a
+    model or runs git."""
+    stages = cfg["stages"]
+    add("stages", True, ", ".join(f"{name} {stages[name]['mode']}"
+                                  for name in store.DEFAULT_CONFIG["stages"]))
+    mode = stages["prioritize"]["mode"]
+    if mode != "off":
+        try:
+            empty = not prioritize.read_goals(path).strip()
+        except core.BacklogError as e:
+            add("goals", False, str(e))
+        else:
+            if empty:
+                add("goals", False,
+                    f"prioritize is in mode {mode} but the outcome goals are empty "
+                    f"({prioritize.goals_path(path)}); it does not run until they are written "
+                    "(the editor's Auto-prioritize tab)")
+    if any(stage["mode"] != "off" for stage in stages.values()):
+        job_path = job_env(binary)["PATH"]
+        if shutil.which("git", path=job_path) is None:
+            add("git", False,
+                f"git is not on the launchd job's PATH ({job_path}); the stages read the "
+                "history with it and the launcher commits with it")
+
+
 BLIND = "the last probe returned no usage reading: the account reserve is not being enforced"
 
 
@@ -390,7 +420,9 @@ def _usage_check(add, last_probe) -> None:
 def doctor(backlog_path, probe: bool = False, runner=None, home=None,
            run=subprocess.run, binary=None, environ=None) -> list:
     """Is this project ready for the factory? Six checks, each
-    {"name", "ok", "detail"}. With `probe`, the login check starts one real
+    {"name", "ok", "detail"}, and with a valid config the front half's lines
+    after the config check: `stages` always, `goals` and `git` only when they
+    fail (see _stage_checks). With `probe`, the login check starts one real
     headless run now, in the launchd job's environment (job_env), and records
     it like a tick's probe; without, it reports the last probe. The login
     check fails while the factory is on hold."""
@@ -433,6 +465,8 @@ def doctor(backlog_path, probe: bool = False, runner=None, home=None,
         cfg = store.DEFAULT_CONFIG
         config_ok = False
         add("config", False, str(e))
+    if config_ok:
+        _stage_checks(add, path, cfg, binary)
 
     target = plist_path(path, home)
     if not target.exists():
