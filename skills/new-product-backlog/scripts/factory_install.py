@@ -316,11 +316,14 @@ def _record_probe(path, cfg, done, spec) -> str:
     """Fold a probe's run into the ledger, the machine's meter and the
     project's state, like a tick's probe does. Returns text to append to the
     check's detail: the probe was paid for, so a failure to record it is a
-    note, never a traceback."""
+    note, never a traceback. A ledger line that cannot be written does not
+    stop the meter and the state being recorded. The state is loaded as the
+    tick loads it (strict), so a damaged file is set aside, not overwritten."""
     now = store.now_utc()
     ok, error = factory.probe_verdict(done)
     result = done.get("result") if isinstance(done.get("result"), dict) else {}
     started = not (done.get("exitCode") is None and not done.get("timedOut"))
+    note = ""
     try:
         events.append(path, "run-finished", now=now, stage="probe", by="doctor",
                       model=spec["model"], outcome="ok" if ok else (
@@ -329,19 +332,25 @@ def _record_probe(path, cfg, done, spec) -> str:
                       usage=factory_runner.usage(result) or None,
                       costUsd=result.get("total_cost_usd"),
                       capUsd=spec["maxBudgetUsd"] if started else None)
+    except OSError as e:
+        note = f" (not in the ledger: {e})"
+    try:
         with store.tick_lock(path) as held:
             if not held:
                 # The meter is the account's, and needs only the machine's queue lock.
                 factory._take_reading(path, None, done, spec["model"], now)
-                return " (state not recorded: a tick is running)"
-            state = store.load_state(path)
+                return note + " (state not recorded: a tick is running)"
+            state = store.load_state(path, strict=True)
+            set_aside = state.pop(store.RESET_NOTE, None)
+            if set_aside:
+                factory._quiet_event(path, "state-reset", now, file=set_aside)
             factory.absorb(path, cfg, state, done, spec["model"], now, True)
             state["lastProbeDay"] = store.iso(now)[:10]
             state["probe"] = factory.probe_record(done, now, error)
             store.save_state(path, state)
     except (OSError, core.BacklogError) as e:
-        return f" (not recorded: {e})"
-    return ""
+        return note + f" (not recorded: {e})"
+    return note
 
 
 BLIND = "the last probe returned no usage reading: the account reserve is not being enforced"

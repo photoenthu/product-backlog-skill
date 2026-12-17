@@ -364,7 +364,8 @@ class ClassifyTest(unittest.TestCase):
 
     def test_login(self):
         for status in (401, 403):
-            found = gov.classify(done(result={"api_error_status": status}), False)
+            found = gov.classify(done(result={"api_error_status": status, "is_error": True}),
+                                 False)
             self.assertEqual(found, {"kind": "login", "until": None,
                                      "detail": "the login was refused (HTTP %d)" % status})
 
@@ -399,12 +400,27 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(gov.classify(done(error="run failed: exit 1", result=clean,
                                            meter=info()), False)["kind"], "limit")
 
+    def test_a_run_that_succeeded_never_sets_a_probe_hold(self):
+        # Only a violation can hold a run that succeeded.
+        for status in (401, 403, 429, 503, 529):
+            clean = {"is_error": False, "subtype": "success", "result": "ok",
+                     "api_error_status": status}
+            for is_probe in (False, True):
+                with self.subTest(status=status, is_probe=is_probe):
+                    self.assertIsNone(gov.classify(done(result=clean), is_probe))
+        clean = {"is_error": False, "result": "ok", "api_error_status": 529}
+        found = gov.classify(done(result=clean, violation={"kind": "connectors",
+                                                           "detail": "d"}), False)
+        self.assertEqual(found["kind"], "connectors")
+
     def test_service(self):
         for status in (429, 500, 503):
-            found = gov.classify(done(result={"api_error_status": status}), False)
+            found = gov.classify(done(result={"api_error_status": status, "is_error": True}),
+                                 False)
             self.assertEqual(found["kind"], "service")
             self.assertEqual(found["detail"], "the service returned HTTP %d" % status)
-        self.assertIsNone(gov.classify(done(result={"api_error_status": 404}), False))
+        self.assertIsNone(gov.classify(done(result={"api_error_status": 404, "is_error": True}),
+                                       False))
 
     def test_probe_failures_are_login(self):
         found = gov.classify(done(error="boom"), True)
@@ -425,7 +441,7 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(gov.classify(both, False)["kind"], "overage")
         both = done(meter=info(), result={"api_error_status": 401, "is_error": True})
         self.assertEqual(gov.classify(both, False)["kind"], "limit")
-        self.assertEqual(gov.classify(done(result={"api_error_status": 429},
+        self.assertEqual(gov.classify(done(result={"api_error_status": 429, "is_error": True},
                                           meter=info(status="allowed")), False)["kind"],
                          "service")
 

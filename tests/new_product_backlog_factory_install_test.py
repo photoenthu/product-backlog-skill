@@ -647,6 +647,58 @@ class ProbeRecordingTest(DoctorBase):
         self.assertTrue(check["ok"])
         self.assertTrue(check["detail"].endswith(" (not recorded: disk full)"), check["detail"])
 
+    def test_a_passing_probe_on_another_model_leaves_a_hold_on_an_items_model(self):
+        state = store.load_state(self.path)
+        state["hold"] = {"kind": "service", "since": "2026-12-16T00:00:00Z", "detail": "x",
+                         "until": None, "nextProbeAt": "2026-12-16T01:00:00Z", "tries": 2,
+                         "model": "opus"}
+        store.save_state(self.path, state)
+        specs = []
+
+        def runner(spec, on_start=None, on_heartbeat=None):
+            specs.append(spec)
+            return self.answering()(spec)
+        check = self.doctor(probe=True, runner=runner)["login"]
+        self.assertEqual(specs[0]["model"], "haiku")         # the doctor's probe: configured
+        self.assertEqual(store.load_state(self.path)["hold"]["kind"], "service")
+        self.assertFalse(check["ok"])
+
+    def test_a_damaged_state_is_set_aside_not_overwritten(self):
+        store.ensure_dir(self.path)
+        store.state_path(self.path).write_text("{not json")
+        check = self.doctor(probe=True, runner=self.answering())["login"]
+        self.assertTrue(check["ok"], check)
+        aside = list(store.state_path(self.path).parent.glob("state.json.*.bad"))
+        self.assertEqual(len(aside), 1)
+        self.assertEqual(aside[0].read_text(), "{not json")
+        self.assertTrue(store.load_state(self.path)["probe"]["ok"])
+        self.assertNotIn(store.RESET_NOTE, json.loads(store.state_path(self.path).read_text()))
+        reset = [e for e in events.recent(self.path, 10) if e["type"] == "state-reset"]
+        self.assertEqual([e["file"] for e in reset], [aside[0].name])
+
+    def test_a_state_that_cannot_be_read_is_not_recorded_and_says_so(self):
+        store.ensure_dir(self.path)
+        store.state_path(self.path).mkdir()                 # read_bytes raises IsADirectoryError
+        check = self.doctor(probe=True, runner=self.answering())["login"]
+        self.assertIn(" (not recorded: could not read the factory state: ", check["detail"])
+        self.assertTrue(store.state_path(self.path).is_dir())
+
+    def test_an_event_log_that_fails_still_records_the_meter_and_the_state(self):
+        real = events.append
+
+        def append(path, type_, now=None, **fields):
+            if type_ == "run-finished":
+                raise OSError("disk full")
+            return real(path, type_, now=now, **fields)
+
+        with mock.patch.object(events, "append", append):
+            check = self.doctor(probe=True, runner=self.answering(meter=self.METER))["login"]
+        self.assertTrue(check["ok"], check)
+        self.assertTrue(check["detail"].endswith(" (not in the ledger: disk full)"),
+                        check["detail"])
+        self.assertTrue(store.load_state(self.path)["probe"]["ok"])
+        self.assertIn("five_hour", machine.read_meter()["windows"])
+
     def test_the_doctors_probe_is_in_the_ledger(self):
         self.doctor(probe=True, runner=self.answering(usage={"claude-haiku-5-5": {
             "costUSD": 0.02}}))

@@ -9,7 +9,9 @@ code that a test can drive with a fake.
   3. refuse if the factory is switched off or stopped
   4. find work: the login probe when it is due (daily, on a hold's schedule,
      to read a stale meter before an item runs, or to judge an item run that
-     failed without saying why), else the next item whose stage has a handler
+     failed without saying why), else the next item whose stage has a handler.
+     The probe for a hold an item run raised, or for that unexplained failure,
+     runs on the item run's model; otherwise on the configured probe model
   5. refuse while the factory is on hold, except for the probe that can end
      the hold (with the probe switched off, an item run stands in for it
      once the probe would have been due)
@@ -56,7 +58,8 @@ KILL_GRACE_SECONDS = 5          # SIGTERM to SIGKILL, when ending an orphaned ru
 RESUME_LOCK_TRIES = 20          # resume() asks for the tick lock this many times...
 RESUME_LOCK_PAUSE = 0.1         # ...this many seconds apart
 SKIP_STAGES = ("decide", "done", "parked")   # never run: waiting on the operator, or finished
-HELD_LIMIT = 3            # an item's own runs raise the same probe hold this often: its failure
+HELD_LIMIT = 3            # an item's own runs raise the same probe hold this often, a probe on
+                          # its model passing in between: its failure
 SUSPECT_MAX_HOURS = 24    # a failure the probe has not judged by then is counted anyway
 RESERVE_REPROBE_MINUTES = 240   # while refused by the reserve, the meter is re-read this seldom
 BUDGET_CHECKS = ("reserve", "share")
@@ -77,10 +80,13 @@ registers the stages it builds. A handler is a dict of three callables:
 """
 
 
-def probe_spec(backlog_path, cfg: dict) -> dict:
-    """The daily login probe: the cheapest possible run, with no tools."""
+def probe_spec(backlog_path, cfg: dict, model: str | None = None) -> dict:
+    """The login probe: the cheapest possible run, with no tools, no skills and
+    one turn, on the probe's own budget cap and timeout. `model` replaces the
+    configured probe model (the probe of a hold or a failure on that model);
+    nothing else changes."""
     probe = cfg["probe"]
-    return {"prompt": PROBE_PROMPT, "model": probe["model"], "maxTurns": 1,
+    return {"prompt": PROBE_PROMPT, "model": model or probe["model"], "maxTurns": 1,
             "maxBudgetUsd": probe["maxBudgetUsd"], "timeoutSeconds": probe["timeoutSeconds"],
             "cwd": str(store.ensure_dir(backlog_path)), "tools": "", "noSkills": True}
 
@@ -114,15 +120,18 @@ def absorb(path, cfg, state, done, model, now, is_probe, item=None, stage=None):
     """Everything a finished run teaches the governor: the meter reading goes
     to the machine's meter file, and a failure that is not the item's sets a
     hold, which records the item run that raised it (`item`, `stage`; None
-    for a probe). A passing probe ends a hold a probe can end; with the probe
-    switched off, an item run stands in for it and ends it, or lengthens it
-    when it brought nothing back.
+    for a probe) and the model to probe it on (`model`, see _hold_model). A
+    passing probe ends a hold a probe can end, if it ran on the hold's model;
+    with the probe switched off, an item run stands in for it and ends it, or
+    lengthens it when it brought nothing back or failed the same way again.
 
     Returns the hold this run set or kept, else None. When an item's own runs
-    have raised the same probe hold HELD_LIMIT times in a row (the probe
-    passing in between), no hold is set and the return is that finding with
-    "bounded": True, for the caller to count as the item's failed attempt.
-    Mutates `state`; the caller saves it."""
+    have raised the same probe hold HELD_LIMIT times in a row (a probe on the
+    same model passing in between), no hold is set and the return is that
+    finding with "bounded": True, for the caller to count as the item's failed
+    attempt. Only a run that started with no hold in force is counted: a
+    stand-in for the probe tests the hold, and an outage must not cost the
+    item an attempt. Mutates `state`; the caller saves it."""
     _take_reading(path, state, done, model, now)
     previous = state.get("hold")
     found = governor.classify(done, is_probe)
@@ -130,11 +139,13 @@ def absorb(path, cfg, state, done, model, now, is_probe, item=None, stage=None):
         if (isinstance(previous, dict) and previous.get("kind") in governor.OPERATOR_HOLDS
                 and found["kind"] not in governor.OPERATOR_HOLDS):
             return previous         # only the operator ends it: a probe's hold must not replace it
-        if (not is_probe and item is not None and found["kind"] not in governor.OPERATOR_HOLDS
+        if (not is_probe and item is not None and previous is None
+                and found["kind"] not in governor.OPERATOR_HOLDS
                 and _held_again(state, item, found["kind"]) >= HELD_LIMIT):
             return dict(found, bounded=True)
         state["hold"] = governor.hold_after(previous, found, now)
-        state["hold"].update(item=item, stage=stage)
+        state["hold"].update(item=item, stage=stage,
+                             model=_hold_model(cfg, previous, found, model, is_probe))
         if not isinstance(previous, dict) or previous.get("kind") != found["kind"]:
             _quiet_event(path, "hold-set", now, kind=found["kind"],
                          detail=state["hold"]["detail"], until=state["hold"]["until"])
@@ -142,8 +153,11 @@ def absorb(path, cfg, state, done, model, now, is_probe, item=None, stage=None):
     if not (isinstance(previous, dict) and previous.get("kind") in governor.PROBE_HOLDS):
         return None
     if is_probe and probe_verdict(done)[0]:
-        state["hold"] = None
-        _quiet_event(path, "hold-cleared", now, kind=previous["kind"], by="probe")
+        if _known_model(previous.get("model")) in (None, model):
+            state["hold"] = None
+            _quiet_event(path, "hold-cleared", now, kind=previous["kind"], by="probe")
+        # Another model answered (the doctor's probe): the hold's own model is
+        # still untested, so the hold stays for its probe.
     elif not is_probe and isinstance(done.get("result"), dict) and done["result"]:
         # Only with the probe switched off does an item run pass a probe hold
         # (_passes_hold). It started, reached the service and was not turned
@@ -156,8 +170,41 @@ def absorb(path, cfg, state, done, model, now, is_probe, item=None, stage=None):
         again = {"kind": previous["kind"], "detail": previous.get("detail"),
                  "until": previous.get("until")}
         state["hold"] = governor.hold_after(previous, again, now)
-        state["hold"].update(item=previous.get("item"), stage=previous.get("stage"))
+        state["hold"].update(item=previous.get("item"), stage=previous.get("stage"),
+                             model=previous.get("model"))
     return None
+
+
+def _known_model(value):
+    """`value` if it can name a run's model (a non-empty string naming a known
+    family, as _bad_spec_key requires of a spec), else None. A hold's or a
+    suspect's model is read from the state file, which a hand can edit."""
+    if isinstance(value, str) and value.strip() and governor.family(value) in governor.FAMILIES:
+        return value
+    return None
+
+
+def _hold_model(cfg, previous, found, model, is_probe):
+    """The model a new or lengthened hold is probed on. The same kind again
+    keeps the hold's model. Otherwise: the item run's model; for a probe, its
+    model when that is not the configured probe model (it was probing a hold
+    or a failure on that model), else None (the configured model)."""
+    if isinstance(previous, dict) and previous.get("kind") == found["kind"]:
+        return _known_model(previous.get("model"))
+    if not is_probe or model != cfg["probe"]["model"]:
+        return _known_model(model)
+    return None
+
+
+def _probe_model(cfg, state):
+    """The model the probe runs on now: a probe hold's model while one is in
+    force (the configured model if it has none), else the model of the failure
+    waiting for the probe (state["suspect"]), else the configured model. So a
+    passing probe means that model answers."""
+    hold = state.get("hold")
+    if isinstance(hold, dict) and hold.get("kind") in governor.PROBE_HOLDS:
+        return _known_model(hold.get("model")) or cfg["probe"]["model"]
+    return _known_model((state.get("suspect") or {}).get("model")) or cfg["probe"]["model"]
 
 
 def _take_reading(path, state, done, model, now) -> bool:
@@ -224,8 +271,9 @@ def _write_pending_reading(path, state, now) -> None:
 
 
 def _held_again(state, item: str, kind: str) -> int:
-    """Count one more probe hold raised by `item`'s own run; returns the count.
-    A different kind starts again at 1. At HELD_LIMIT the entry is removed."""
+    """Count one more probe hold raised by `item`'s own run, started with no
+    hold in force; returns the count. A different kind starts again at 1. At
+    HELD_LIMIT the entry is removed."""
     held = state.setdefault("heldItems", {})
     entry = held.get(item)
     count = entry["count"] + 1 if isinstance(entry, dict) and entry.get("kind") == kind else 1
@@ -291,7 +339,6 @@ def _admit(path, cfg, state, runner, clock, stages) -> dict:
     """Every check between a tick and a run, in order, then the run."""
     now = clock()
     _recover(path, cfg, state, now)
-    _settle_stale_suspect(path, cfg, state, now)
     _upkeep(path, cfg, state, now)
     _write_pending_reading(path, state, now)    # before the checks that read the meter
     now = clock()                       # recovery and upkeep can take a while
@@ -300,6 +347,7 @@ def _admit(path, cfg, state, runner, clock, stages) -> dict:
     stop = store.stopped(path)
     if stop is not None:
         return _refuse(path, state, now, "stopped", f"stopped by {stop['by']}")
+    _settle_stale_suspect(path, cfg, state, now)    # only a factory that may run counts it
     work = _next_work(path, cfg, state, now, stages)
     if work is None:
         state["refused"] = None
@@ -429,7 +477,8 @@ def _next_work(path, cfg, state, now, stages):
             item_work["meter"] = copy.deepcopy(machine.EMPTY_METER)
     if cfg["probe"]["enabled"] and _probe_due(cfg, state, now, item_work):
         return {"kind": "probe", "stage": "probe", "item": None,
-                "runId": _run_id(now, "probe", None), "spec": probe_spec(path, cfg)}
+                "runId": _run_id(now, "probe", None),
+                "spec": probe_spec(path, cfg, _probe_model(cfg, state))}
     return item_work
 
 
@@ -591,9 +640,11 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
         # passes, an ordinary failed attempt; it fails, its hold explains this.
         # The suspect replaces the run record in one state write, so a tick
         # that dies leaves one or the other, never neither.
+        # Its model goes with it: the probe that judges it runs on that model.
         state["suspect"] = {"item": work["item"], "stage": work["stage"], "error": error,
-                            "run": work["runId"], "at": store.iso(finished)}
-        outcome = "unverified"
+                            "run": work["runId"], "at": store.iso(finished),
+                            "model": spec["model"]}
+        outcome = "awaiting-probe"
     elif is_item:
         # The run record stays in state until the row is written, so anything
         # that raises in here leaves it for the next tick's recovery to count.
@@ -629,12 +680,15 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
 
 def _unexplained(done, outcome) -> bool:
     """A failed item run with nothing to say why: no result object, not a
-    timeout, not cut short for size, and it did start. An expired login can
-    look like this, and must not cost the item an attempt."""
+    timeout, not cut short for size, and not a working directory that is gone
+    (the one start failure that is surely the item's). An expired login can
+    look like this, and must not cost the item an attempt; so can a start
+    failure of another kind (startError "other"), which the probe then shows
+    to be the item's (it starts) or the factory's (a `start` hold)."""
     result = done.get("result")
     return (outcome == "failed" and not (isinstance(result, dict) and result)
             and not done.get("timedOut") and not done.get("tooLarge")
-            and not done.get("startError"))
+            and done.get("startError") != "cwd")
 
 
 def _judge_suspect(path, cfg, state, hold, now):
@@ -658,7 +712,9 @@ def _judge_suspect(path, cfg, state, hold, now):
 
 def _settle_stale_suspect(path, cfg, state, now) -> None:
     """A failure that waited SUSPECT_MAX_HOURS for the probe, or that waits
-    while the probe is switched off, is counted now."""
+    while the probe is switched off, is counted now. Called only when the
+    factory is switched on and not stopped: while it may not run, the probe
+    cannot run either, and the wait is not the failure's fault."""
     suspect = state.get("suspect")
     if not suspect:
         return

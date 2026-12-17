@@ -251,10 +251,12 @@ def classify(done: dict, is_probe: bool):
     """What a finished run says about the factory itself, not the item:
     {"kind", "detail", "until"} or None (an item's failure, or no failure).
 
-    A run that succeeded is never a limit: the reserve refuses what a rejected
-    window governs. A run that could not start is the factory's only when the
-    binary is missing or cannot be run (startError "binary"); a probe has no
-    item to blame, so any start failure of the probe counts."""
+    Only a violation can hold a run that succeeded (no error, a result object
+    that is not is_error): whatever status or rejected window it carries, the
+    reserve refuses what a rejected window governs. A run that could not start
+    is the factory's only when the binary is missing or cannot be run
+    (startError "binary"); a probe has no item to blame, so any start failure
+    of the probe counts."""
     result = done.get("result")
     result = result if isinstance(result, dict) else {}
     status = result.get("api_error_status")
@@ -263,8 +265,9 @@ def classify(done: dict, is_probe: bool):
     violation = done.get("violation")
     if isinstance(violation, dict) and violation.get("kind") in OPERATOR_HOLDS:
         return {"kind": violation["kind"], "detail": violation.get("detail"), "until": None}
-    failed = bool(done.get("error")) or bool(result.get("is_error")) or not result
-    limit = _limit_found(readings, result) if failed else None
+    if not (done.get("error") or result.get("is_error") or not result):
+        return None                 # it succeeded
+    limit = _limit_found(readings, result)
     if limit:
         names, until = limit
         detail = "the plan's usage limit was reached"
