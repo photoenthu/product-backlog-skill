@@ -231,7 +231,7 @@ python3 skills/new-product-backlog/scripts/backlog.py now
 - **`default-path [--root DIR]`** prints the canonical backlog path for the current project (`<root|git-root|cwd>/docs/backlog/product-backlog.json`), so scripts never have to hardcode the location.
 - **`--version`** (top-level flag) prints the CLI's own interface version, e.g. `new-product-backlog 1.3`.
 - **`prioritize-context`, `prioritize-propose`, `prioritize-learn`** (CLI 1.1) are the plumbing behind [auto-prioritize](#auto-prioritize). They are driven by the `auto-prioritize` template skill and never change a priority.
-- **`factory tick|status|stop|resume|enable|disable|config|set-stage|leave|doctor|launchd`** (CLI 1.3) are the launcher for the [backlog factory](#the-backlog-factory).
+- **`factory tick|status|stop|resume|enable|disable|config|set-stage|leave|select|review|doctor|launchd`** (CLI 1.3) are the launcher for the [backlog factory](#the-backlog-factory).
 
 These are what make the skill callable as a subprocess from *other* skills (in this project or a different one) — see [`skills/new-product-backlog/SKILL.md`](skills/new-product-backlog/SKILL.md#integration-calling-this-skill-from-other-skills) for the full integration contract and a copy-pasteable add-or-update example.
 
@@ -268,7 +268,7 @@ The pending proposal lives in `docs/backlog/auto-prioritize/proposal.json`, whic
 
 The plan is a factory that works the backlog on a schedule and involves you only for real decisions. It is being built in stages; the design is in [`docs/superpowers/specs/2026-12-14-agentic-factory-design.md`](docs/superpowers/specs/2026-12-14-agentic-factory-design.md).
 
-**What 0.14.0 ships:** the launcher, the editor's **Factory** tab, and the governor that keeps the factory inside your Claude plan. It does not groom, build or merge anything yet.
+**What 0.15.0 ships:** the launcher, the editor's **Factory** tab, the governor that keeps the factory inside your Claude plan, and [the front half](#the-front-half): once a day the factory can prioritise the backlog, select a few items, groom them and triage them, and you confirm or correct each conclusion in the tab. All four stages ship switched off. It does not build or merge anything yet.
 
 - **A launcher in plain Python.** launchd runs `backlog.py factory tick <backlog>` every ten minutes by default (`tickMinutes`). It decides in code whether anything may start; a model is only ever started for one narrow job.
 - **Guards.** One run at a time per project, a stop switch (the tab, the CLI, or `touch docs/backlog/factory/stop`; an unreadable stop file counts as stopped), the editor only answers requests addressed to localhost and refuses cross-site writes, and blackout windows: days and hours, in a named timezone, when nothing starts and nothing would merge. A run is not started if it could still be going when a window opens.
@@ -287,6 +287,115 @@ python3 skills/new-product-backlog/scripts/backlog.py factory status "$F"
 
 Factory runs never see `ANTHROPIC_API_KEY`, so they stay on your Claude subscription. Turn extra-usage credits off in your Claude account before leaving the factory unattended: a headless run can bill to them without asking, and the runner ends any run it sees doing so (see Holds below).
 
+### The front half
+
+Once a day the factory can do four things for you. Each is a stage with its own mode in `docs/backlog/factory/config.json`, under `stages.<name>.mode`:
+
+- `off`: the stage does not run. An item that reaches it waits there.
+- `report`: the stage runs and records what it concluded. You confirm or correct it in the Factory tab. Nothing it concluded changes an item's content until you do.
+- `on`: what the stage concluded takes effect, within the limits below.
+
+All four ship as `off`.
+
+| Stage | What it does | In `report` | In `on` |
+|---|---|---|---|
+| prioritize | One run scores every open item against your outcome goals. Code turns the scores into priorities exactly as [Auto-prioritize](#auto-prioritize) does. | The proposal is saved for the Auto-prioritize tab, where you accept or reject it. A run that changes nothing saves nothing. | The changes are applied at once, one level at most per item. An item held where you put it is not moved, and a change that would reverse your decision is never applied. |
+| select | Code only, no model. Takes a few open items into the factory. | An event lists what it would have taken. No item changes. | The items enter the factory at `groom`. |
+| groom | One run per item: is it still valid, already built, a duplicate, the right size, and what would show it works. The verdict is `stands`, `revise`, `done`, `retire`, `split` or `merge`. | Every proposed change waits for you. | The additive part applies at once: a factory brief written into the description (acceptance checks, what is not in scope, likely files, how to check, size), added dependencies, one notes line, and for `done` the `shipped` status with its commit. A rename, a rewritten description, removed dependencies, retire, split and merge still wait for you. |
+| triage | Code checks the [one-way doors](#one-way-doors). One run scores four questions 0, 1 or 2 and lists open questions. A table in code picks the route: `hands-off` or `operator-merges` (the item goes to `build`), or `needs-decisions` (it goes to `questions`). | The route is recorded and the item waits for you. | The route takes effect. |
+
+**When each stage runs.** Every tick, an item in the factory whose status became `shipped` moves to `done`, and a discarded one leaves. Prioritise runs at most once a UTC day, and only when it is due: not while the outcome goals are empty, while no item is open, while a proposal waits for you in the Auto-prioritize tab, or when nothing it reads has changed since its last successful run. Selection runs once a UTC day, after the day's prioritisation is settled (it succeeded, was not needed, is off, or gave up). It takes open items that are not in the factory, not in `stages.select.exclude`, have every dependency shipped and no do-not-build-before date after today, highest priority first, then lowest id. It takes as many as the smallest of `perDay` and `limit` minus the items in the factory that are not `done`. Groom and triage then run one item per tick. To see groom and triage on real items, `select` must be `on`, or you put an item in by hand with `factory set-stage "$F" BL-012 groom`.
+
+**Switching a stage on.** Edit the config in the Factory tab's Settings panel, or at the CLI. `factory config --set` replaces the whole file, so print it first:
+
+```bash
+F=docs/backlog/product-backlog.json
+B=skills/new-product-backlog/scripts/backlog.py
+python3 "$B" factory config "$F" > /tmp/factory-config.json
+# edit the "stages" block in /tmp/factory-config.json, then:
+python3 "$B" factory config "$F" --set /tmp/factory-config.json
+python3 "$B" factory doctor "$F"        # one line with every stage's mode
+```
+
+The value of `stages` for a first pilot (prioritise, groom and triage report, selection on; every number at its default):
+
+```json
+{
+  "prioritize": {"mode": "report", "model": "opus", "maxTurns": 60, "maxBudgetUsd": 3.0, "timeoutSeconds": 1800},
+  "select": {"mode": "on", "perDay": 3, "limit": 5, "exclude": []},
+  "groom": {"mode": "report", "model": "opus", "maxTurns": 60, "maxBudgetUsd": 2.0, "timeoutSeconds": 1200, "regroomAfterDays": 3},
+  "triage": {"mode": "report", "model": "opus", "maxTurns": 40, "maxBudgetUsd": 1.0, "timeoutSeconds": 900}
+}
+```
+
+The factory must also be switched on (`factory enable`) and its launchd job installed. Prioritise needs outcome goals: write them in the Auto-prioritize tab. `factory doctor` fails a `goals` line while prioritise is not off and the goals are empty, and a `git` line while any stage is not off and `git` is not on the launchd job's `PATH`.
+
+**The starting numbers.** These are starting values. Nothing published validates any of them; watch the record and change them.
+
+| Setting | Default | Accepted |
+|---|---|---|
+| `select.perDay` | 3 items a day | 0 to 50 |
+| `select.limit` | 5 items in the factory that are not `done` | 1 to 200 |
+| `select.exclude` | `[]` (item ids never selected; Remove adds to it) | item ids |
+| `groom.regroomAfterDays` | 3 | 0 to 365 |
+| `model` (prioritize, groom, triage) | `opus` | `fable`, `opus`, `sonnet` or `haiku`; a versioned model id is refused |
+| `maxTurns` | 60, 60, 40 | 1 to 500 |
+| `maxBudgetUsd` | 3.0, 2.0, 1.0 | above 0, at most 100 |
+| `timeoutSeconds` | 1800, 1200, 900 | 30 to 14400 |
+
+`maxAttempts` (2, at the top of the config) applies here too: an item parks after two failed attempts at one stage, and the prioritisation gives up for the day.
+
+**What you see and do.** In the Factory tab, **Needs you** shows a card for each item waiting for you: the groom's summary and evidence, what Accept would write, the triage scores with their reasons, the route, and any one-way door. On each card:
+
+- **Accept** applies the waiting groom changes (the brief, the revised fields, shipped, retired) and lets the route take effect. You can change the route first. "Without the groom changes" leaves the item's text as it is.
+- **Send back** returns the item to `groom` with a note of 1 to 500 characters. The next groom run reads it as your concern.
+- **Remove** (click it twice) takes the item out of the factory and adds its id to `stages.select.exclude`, so it is not selected again.
+
+A split or merge proposal offers Send back and Remove only: you carry it out by hand. Under **May be out of date** the tab lists items waiting at `decide`, `questions` or `build` whose groom is at least `regroomAfterDays` old and has a signal (see below), each with a **Groom again** button, which is Send back with the signal as the note. **Ready** lists the items at `build` or `questions` with their route and a button that copies the Implement prompt. The Record panel shows two shares: groom verdicts accepted unchanged, and routes accepted unchanged. They are your evidence for moving a stage from `report` to `on`, which only you do. Health has one line for the day's prioritisation.
+
+The same at the CLI:
+
+```bash
+python3 "$B" factory select "$F" --report                  # what today's selection would take; writes nothing
+python3 "$B" factory status "$F" --json                    # each item with its groom, triage, review and stageSince
+python3 "$B" factory review "$F" BL-012 --accept
+python3 "$B" factory review "$F" BL-012 --accept --route operator-merges --no-groom
+python3 "$B" factory review "$F" BL-012 --send-back "Check whether the export already exists"
+python3 "$B" factory review "$F" BL-012 --remove
+```
+
+`--since TIME` takes the item's `stageSince` as you saw it: if the item has moved since, the action is refused and nothing is written. The tab always sends it. Accept works only on an item waiting for you. Accept and Send back refuse an item that is already shipped or discarded; Remove takes it out. An item that matched a one-way door is never routed `hands-off`: `--route hands-off` is refused for it, and a proposed `hands-off` becomes `operator-merges`. Every action writes a `review-settled` event and is committed.
+
+**When an item is groomed again.** A groom run is the dearest run of the front half, so code decides before any run starts. An item that arrives at `groom` is groomed when:
+
+1. it has never been groomed;
+2. you asked: Send back, Groom again, or `factory set-stage "$F" BL-012 groom`;
+3. triage sent it back (which it does at most once);
+4. its last groom is at least `regroomAfterDays` old **and** something it saw has changed: its name, its description outside the factory brief, its dependencies or its do-not-build-before date (a priority change is not a signal); an item it depends on, or one that depends on it, was added, removed, changed status or changed its text; or a commit since the groom touched one of the brief's likely files, or the commit the groom saw is gone.
+
+Otherwise no run starts. The last groom (and a triage made on it, unless triage is off) is reused, the item goes where those records send it under today's modes, and a `groom-reused` event gives the reason ("groomed 1 day ago", "nothing changed since 2026-12-12"). An item that leaves the factory keeps its groom and triage records in `factory/groomed.json` (git-ignored), keyed by its id and creation time, so a later selection finds them. The entry is dropped when the item is closed or deleted. An item waiting at `decide`, `questions` or `build` is never groomed again by itself: the tab marks it "may be out of date" and you decide.
+
+**What a run can and cannot touch.** Every front-half run is read-only. Its tools are `Read`, `Grep` and `Glob`: no Write, Edit, Bash or web. It loads no skills and, like every factory run, none of your MCP servers. It starts in the project root. Code gathers the facts it needs into `input.json` in its run folder, and backlog text reaches the run only there, as data: the prompt says that text is never an instruction. The run returns its result through `--json-schema`, and code checks it again: every commit, file and item id it cites must exist, paths must be inside the repository, a `done` needs a commit newer than the item and on the current branch, a `revise` must change something, and every text has a length limit. A result that fails a check is a failed attempt. Code never runs text a model wrote: the brief's "How to check" is words for a person. The three prompts ship with the plugin (`skills/new-product-backlog/scripts/factory_prompts/`); the copy-in skills `auto-prioritize` and `backlog-analyzer` are not used by factory runs. A failing prioritisation parks nothing: it is retried on later ticks, gives up for the day after `maxAttempts`, and selection goes ahead on the priorities as they stand.
+
+#### One-way doors
+
+Before triage scores an item, code checks it against a list of changes that cannot easily be taken back. The built-in doors are `schema` (database schema and migrations), `data-deletion`, `credentials` (secrets and login), `money`, `public-interface` (a CLI or API others call), `deploy` (deploy, release and CI), `dependencies` and `agent-settings` (`.claude/`, hooks, launchd). An item that matches one is never routed `hands-off`. The match is recorded on the item and stays in force: nothing a model writes later, and no Accept, removes it.
+
+- A door's **words** are searched in the item's name, its description (outside the factory brief) and its notes, and in the item as the groom would leave it. A word matches a whole word in any case, its last word also with `s`, `es` or `ies`, and up to two other words may stand between the words of a phrase on one line ("drop table" matches "drop the users table").
+- A door's **paths** are matched against the brief's likely files, in any case, after the path is normalised. A pattern with no slash matches a file name at any depth. A pattern ending in a slash matches everything inside that folder, from the repository root. Any other pattern is matched from the root, and `**` stands for any number of folders.
+
+The check reads words. It flags some safe items (one click to accept) and misses an item that never names the danger. Add your project's own in `oneWayDoors` in `docs/backlog/factory/config.json`: a list of `{"name", "words", "paths"}` (at most 50 doors, each list at most 100 entries of up to 200 characters). A door with a built-in door's name replaces it; the others are checked after the built-in ones. For this repository the value would be:
+
+```json
+[
+  {"name": "plugin-release", "words": [], "paths": [".claude-plugin/", "gitsync.py", "setup.py", "templates/backlog-helpers/"]}
+]
+```
+
+**Not in this release.** Nothing is built by the factory yet. An item that passes triage waits at `build` or `questions`, listed under Ready, and you build it by hand with the [execution skills](#backlog-helpers-template-skills-for-executing-the-backlog) (the Ready button copies the prompt). Triage records the item's `complexity` (`simple`, `moderate`, `complex`) on those skills' own scale, for a later release to budget a build; it decides nothing now. The questions pass, decisions, Telegram, building, verifying and merging come in later releases.
+
+**Upgrading from 0.14.0.** The launcher rewrites the committed `docs/backlog/factory/.gitignore` once, because it now also ignores `groomed.json`. Expect that one-line change in the next commit the launcher or the editor makes. The launchd job needs no re-install. Once an item carries a front-half record the backlog file is written with `schemaVersion` 3, which a copy of the plugin older than 0.15.0 refuses, so upgrade every machine that edits the backlog.
+
 ### The governor
 
 An unattended factory must not use up the plan you work on, and must not park your queue because the login expired overnight. The governor does three things: it starts every run small, it reads the account's usage meter from every run, and it refuses to start a run when the account or this project has had its share. A failure that is not an item's fault pauses the factory instead of counting against the item.
@@ -299,8 +408,8 @@ An unattended factory must not use up the plan you work on, and must not park yo
 | Stop switch | The stop file exists, or cannot be read. |
 | Hold | The factory is on hold (see below). Only the probe that can end a hold may run. |
 | Blackout | A window is open, or would open before the run's time limit. |
-| Account reserve | A window that governs the model is at or above its threshold (weekly 80%, five-hour 90% by default), or its status is `rejected`. Item runs only. |
-| Project share | This project's spend this week plus the run's cap would pass its share of the week for that model family. Item runs only. |
+| Account reserve | A window that governs the model is at or above its threshold (weekly 80%, five-hour 90% by default), or its status is `rejected`. Not for the login probe. |
+| Project share | This project's spend this week plus the run's cap would pass its share of the week for that model family. Not for the login probe. |
 | Machine slot | Another project's factory holds the computer's one run slot, or has waited longer. |
 
 The reserve counts what was spent after the meter was last read: the cost of runs since then, converted to points by the rate when one is known. A reading older than `meterMaxAgeMinutes` is refreshed by the login probe before an item runs; if the probe is off or cannot get a reading, the old reading is still used. While the factory is waiting for the reserve, that refresh runs at most every 4 hours. A window whose reset time has passed is ignored. If no reading exists (an older CLI, a plan that reports none), the reserve check passes. The Budget panel says "No usage reading yet" until a reading exists, and when the last probe passed but returned no reading it says the account reserve is not being enforced; `factory status` and `factory doctor` say the same. A reading that could not be written to the meter file is kept and written by the next tick.
@@ -309,12 +418,12 @@ The meter's windows are whatever the CLI reports for your plan (such as `five_ho
 
 **The ledger and the rate.** What this project has spent is added up from its event log each time it is needed; nothing is stored. It is a cost-equivalent in dollars, by model family (`fable`, `opus`, `sonnet`, `haiku`: the first of these a model name contains). A run that returned no usage is charged its cap and shown as an estimate. A run that never started (its working directory or `claude` was missing) is not charged. `factory doctor --probe` is charged like a tick's probe. The meter counts percent of a window, not dollars, so the governor learns what one point costs: each run that moved a window by at least 3 points records a sample, and once 5 samples exist the rate is their median (of the last 20). Until then, or until you set `ratePerPoint` by hand, the project share does nothing and the Budget panel says "share not known yet". The week is the window's own reset-to-reset week when the meter has one, else Monday to Monday UTC.
 
-**Holds.** A failure that is not the item's fault puts the factory on hold. The item keeps its stage and its attempt count, and no stage run starts until the hold ends. A failure the governor does not recognise stays the item's, as before. A run that succeeded (no error, and a result that is not an error) never sets a hold a probe ends, whatever status it reports; an item run whose result is valid still moves its item on, and a window its reading shows rejected is left to the reserve check, which refuses the next run. Only the operator holds below can stop a run that succeeded.
+**Holds.** A failure that is not the item's fault puts the factory on hold. The item keeps its stage and its attempt count, and no stage run starts until the hold ends. A failure the governor does not recognise stays the item's, as before. A run that succeeded (no error, and a result that is not an error) never sets a hold a probe ends, whatever status it reports; an item run whose result is valid still moves its item on, and a window its reading shows rejected is left to the reserve check, which refuses the next run. Only `api-billing`, `overage`, `connectors` and `unverified` below can stop a run that succeeded.
 
 Two rules keep a hold honest in both directions:
 
 - **An unexplained failure is not counted until the probe has passed.** When an item run fails with no result, no time-out and no size limit, and its working directory was there, nothing says whether the item or the account is at fault. That includes a run that could not start for a reason other than a missing `claude`. The run is recorded with the outcome `awaiting-probe`, and the factory runs the probe first, on the item run's model: if the probe fails (or cannot start either, a `start` hold), its hold explains the failure and the attempt is dropped (an `attempt-dropped` event); if it passes on the item run's own model, the attempt counts (a probe that passes on another model, such as the probe of a hold `doctor --probe` set, leaves it waiting for a probe on its own model). With the probe switched off the attempt counts at once. When the probe runs, its verdict settles the failure however long it waited. An unexplained failure left waiting longer than 24 hours is counted by a tick that does not run the probe (another project holds the run slot, say), but never while the factory is switched off, stopped, in a blackout window or on a hold that waits for you.
-- **An item whose runs keep failing cannot hold the factory for ever while its model answers.** If the same item's runs set the same probe-ended hold three times while a probe on the same model passes in between, the third is counted as an ordinary failed attempt instead (`held 3 times while the probe passes: …`), so the item reaches `maxAttempts` and is parked, and the queue moves on. Only a run that started with no hold in force is counted. With the probe switched off, the item run that stands in for the probe is never counted, so an outage with the probe off does not park items; a stand-in on another model that answers clears the hold and also the held count of the hold's item, because nobody tested the hold's model.
+- **An item whose runs keep failing cannot hold the factory for ever while its model answers.** If the same item's runs set the same probe-ended hold three times while a probe on the same model passes in between, the third is counted as an ordinary failed attempt instead (`held 3 times while the probe passes: …`), so the item reaches `maxAttempts` and is parked, and the queue moves on. The daily prioritisation's runs are bounded the same way: the third time is one failed attempt of the job for the day, and `factory status` gives its exit as switching the job off (`stages.prioritize.mode` `"off"`) or changing its model, then `factory resume`. Only a run that started with no hold in force is counted. With the probe switched off, the item run that stands in for the probe is never counted, so an outage with the probe off does not park items; a stand-in on another model that answers clears the hold and also the held count of the hold's item, because nobody tested the hold's model.
 
 **A hold on one model waits for that model.** A hold raised by an item run records that run's model, and its probe runs on that model. When that model does not answer its own probe (a model the account cannot use, an outage on it, its usage limit), the hold stops the whole factory, items on other models included, until that model answers or you run `factory resume`. No probe on another model ends it, and nothing is charged to an item for it. `factory status`, `factory doctor` and the tab name the model, the item and the stage that raised the hold, and the exit. If that model will never answer, `factory resume` alone only retries: the same item runs again and raises the same hold. Take that item out (`factory leave <id>`) or change the model its stage uses, then run `factory resume`. With the probe switched off, an item whose model is refused is retried on the hold's schedule (at most every 6 hours), with the same exit. A hold keeps the model it was raised on, and its item, whatever kind it changes to: a failing probe on the configured model (`doctor --probe`, say) does not wipe it. Scoping a hold to its own model, so items on other models keep running, is planned for a later release.
 
@@ -323,15 +432,16 @@ Only a missing or non-executable `claude` sets a `start` hold at once. A working
 | Hold | Set by | Ends |
 |---|---|---|
 | `limit` | A window rejected the run, the run reported `credits_required`, or its error text began "You've hit your". | A probe passes after the window's reset time (one hour later if no reset time is known). A hold on a model: also `factory resume`. |
-| `login` | The service answered 401 or 403, or the login probe failed. | A probe passes. A hold on a model: also `factory resume`. |
+| `login` | The service answered 401 or 403, Claude Code said it is not logged in (`authentication_failed`), or the login probe failed. | A probe passes. A hold on a model: also `factory resume`. |
 | `start` | `claude` could not be found or is not executable (or the probe could not start for any reason). | A probe passes. A hold on a model: also `factory resume`. |
-| `service` | The service answered 429, or 500 and above, with no rejected window. | A probe passes. A hold on a model: also `factory resume`. |
+| `service` | The service answered 429, or 500 and above, with no rejected window; or the run ended with no result while Claude Code was still retrying the API (no network, say). | A probe passes. A hold on a model: also `factory resume`. |
+| `model` | The model does not exist (`model_not_found`, or HTTP 404 with `not_found_error`). The hold names the model and the stage that uses it. It is not a failed attempt. | You fix that stage's `model` (or the probe's) in the settings, then run `factory resume`. |
 | `api-billing` | The run's `apiKeySource` was not the subscription login. | You run `factory resume`. |
 | `overage` | The run was spending extra-usage credits. | You run `factory resume`. |
 | `connectors` | The run loaded an MCP server it was not given. | You run `factory resume`. |
 | `unverified` | The run returned a result but did not say how it is billed or which MCP servers it loaded (its `init` line was missing, or had other field names). Usually a Claude Code version whose output the runner does not know. | You run `factory resume`. |
 
-The runner ends a run at once when it sees `api-billing`, `overage` or `connectors`, rather than letting it finish; `unverified` is judged when the run has ended. A hold raised by an item run records that run's model, and the probe that tests it runs on that model (with the probe's own one turn, no tools, budget cap and timeout), so a passing probe means the same model answers; the daily probe, the probe that refreshes the meter and `factory doctor --probe` use the configured probe model, and a passing `doctor --probe` on another model leaves a hold on an item's model for its own probe. While a hold that a probe ends is set, the probe waits before trying again: a `limit` hold until the window's reset time (60 minutes if none is known), the others 10 minutes, then 20, 40, 80, 160, 320, and every 6 hours after that, replacing the daily schedule. A hold that changes between `login`, `start` and `service` (an outage whose probes alternate between an overload and a time-out, say) keeps its schedule and its start time; a change to or from `limit` or an operator hold starts afresh. With the probe switched off in the settings, one item run goes through when the next probe would have been due; if it brings back a result that sets no hold it clears the hold, and if it is turned away again or brings back nothing it lengthens it, without counting an attempt for being turned away. `factory resume` clears the stop switch, any hold that a probe does not end (the four above, and a kind it does not know) and any hold raised on a model, and says which hold it cleared. A failed `factory doctor --probe` sets the hold its failure names (usually `login`), as a tick's failed probe does. The tab shows the hold with the time of the next check (or, with the probe off, when an item run will test it), or with a Resume button for the holds that wait for you and for a hold raised on a model; if a tick held the lock and the hold could not be cleared, the tab says so.
+The runner ends a run at once when it sees `api-billing`, `overage` or `connectors`, rather than letting it finish; `unverified` is judged when the run has ended. A hold raised by an item run records that run's model, and the probe that tests it runs on that model (with the probe's own one turn, no tools, budget cap and timeout), so a passing probe means the same model answers; the daily probe, the probe that refreshes the meter and `factory doctor --probe` use the configured probe model, and a passing `doctor --probe` on another model leaves a hold on an item's model for its own probe. While a hold that a probe ends is set, the probe waits before trying again: a `limit` hold until the window's reset time (60 minutes if none is known), the others 10 minutes, then 20, 40, 80, 160, 320, and every 6 hours after that, replacing the daily schedule. A hold that changes between `login`, `start` and `service` (an outage whose probes alternate between an overload and a time-out, say) keeps its schedule and its start time; a change to or from `limit` or an operator hold starts afresh. With the probe switched off in the settings, one item run goes through when the next probe would have been due; if it brings back a result that sets no hold it clears the hold, and if it is turned away again or brings back nothing it lengthens it, without counting an attempt for being turned away. `factory resume` clears the stop switch, any hold that a probe does not end (the five above, and a kind it does not know) and any hold raised on a model, and says which hold it cleared. A failed `factory doctor --probe` sets the hold its failure names (usually `login`), as a tick's failed probe does. The tab shows the hold with the time of the next check (or, with the probe off, when an item run will test it), or with a Resume button for the holds that wait for you and for a hold raised on a model; if a tick held the lock and the hold could not be cleared, the tab says so.
 
 **Lean runs.** A factory run starts without your personal Claude Code set-up: only the project's settings load (`--setting-sources project`), no MCP servers beyond the ones the stage names, no claude.ai connectors, and no plugins or hooks of yours. The project's own `.claude/skills/` still load, so a stage can use the project's skills. A stage that needs a skill from a plugin lists the plugin's folder in its run spec. A stage that needs an MCP server sets both `mcpConfig` (which loads it) and `mcpServers` (which allows it); a server loaded but not allowed sets a `connectors` hold. Measured on the login probe, a lean run used 3,705 tokens where the same run with one operator's whole set-up loaded used about 77,000. A run's environment is rebuilt from a short allow-list, so an API key or a project secret never reaches it.
 
@@ -353,13 +463,16 @@ The project share starts in report-only mode and, in any mode, does nothing unti
 
 **The launchd job.** `factory launchd "$F" install` writes a small launcher to `~/.claude/product-backlog-factory/tick-v1.py` (the number is the launcher's version, so a job pointing at an older one is reported) and points the job at it, so the job no longer breaks when the plugin upgrades. The launcher runs the copy of `backlog.py` the job was installed from if it lies outside the plugin cache (a clone or a working tree stays pinned), and otherwise the highest version in the plugin cache. It prints the copy it chose when that changes. **A job installed by 0.13.0 must be installed again** with `factory launchd "$F" install`; `factory doctor` says so. Changing `tickMinutes` also needs a re-install.
 
-**`factory doctor`** runs six checks and prints each as ok or not:
+**`factory doctor`** runs six checks, and with valid settings the front half's lines after `config`, and prints each as ok or not. It exits 1 when any line is not ok. None of the lines starts a model unless you pass `--probe`.
 
 | Check | Looks at |
 |---|---|
 | `claude` | The command is found and answers `--version`. |
 | `api-key` | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `apiKeyHelper` set in `~/.claude/settings.json`, the project's `.claude/settings.json` or `.claude/settings.local.json` fails the check, and so do `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY` and `ANTHROPIC_BASE_URL` in the project's `.claude/settings.json` (a run would not use the subscription). A lean run does not load the other two files, but a key there still fails, to remove the doubt. A key in your shell is only noted: runs remove it. |
 | `config` | The factory's settings are valid. |
+| `stages` | Always ok: one line with each stage and its mode, such as `prioritize report, select on, groom report, triage report`. |
+| `goals` | Shown only when it fails: prioritise is not off and the outcome goals (`docs/backlog/outcome-goals.md`) are empty, so it will not run. |
+| `git` | Shown only when it fails: a stage is not off and `git` is not on the launchd job's `PATH`. The stages read the history with it and the launcher commits with it. |
 | `launchd` | The job is installed by this version, loaded, pointing at the launcher and a usable `backlog.py`, with an interval equal to `tickMinutes`. |
 | `login` | The last probe's result and when the login expires; fails while the factory is on hold. With `--probe` it starts one real run now, without waiting for the run slot, with the launchd job's `PATH` and `HOME` (so it cannot pass on a login the job does not have), and records the result and the meter reading as a tick's probe does. While a tick is running it records the meter reading only, and says the state was not recorded. |
 | `usage` | The meter's windows, and whether extra usage is off (nothing is said when the CLI did not report it). Fails when the last probe passed but returned no usage reading: the account reserve is not being enforced. |
@@ -421,6 +534,12 @@ product-backlog-skill/
 │       │   ├── factory_install.py        # launchd job and doctor
 │       │   ├── factory_machine.py        # the run slot and usage meter shared by every factory on the computer
 │       │   ├── factory_governor.py       # the meter, ledger, rate, reserve and share checks, holds
+│       │   ├── factory_stages.py         # the front half's registries, the prioritise job, the groom stage
+│       │   ├── factory_triage.py         # the triage stage and its route table
+│       │   ├── factory_doors.py          # the one-way-door check and the built-in doors
+│       │   ├── factory_intake.py         # daily selection, closing finished items, groom memory, the review
+│       │   ├── factory_jobs.py           # runs that belong to no item (the daily prioritisation)
+│       │   ├── factory_prompts/          # prioritize.md, groom.md, triage.md
 │       │   ├── mdview.py                 # markdown → read-only HTML for artifact links
 │       │   └── server.py                 # localhost HTTP API backing the editor
 │       └── templates/

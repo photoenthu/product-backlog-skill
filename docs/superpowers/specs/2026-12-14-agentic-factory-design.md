@@ -455,7 +455,7 @@ Each is its own spec, plan and release, and is usable without the ones after it.
 |---|---|---|---|
 | 1 | Core loop and Factory tab | The `factory` object and schema bump, state file, event log with rotation and summary, config, `factory tick` with lock, stop switch, blackout windows and watchdog, the machine-wide run slot, the launchd job, the Factory tab | File names; the launchd login test (one trivial headless prompt started by the launchd job; passed on 2026-12-15 for this repo and for nibmate) |
 | 2 | Governor | Ledger, account-meter probe, rate learning, the admission checks, budget view | Which meter a headless run can read; what a run returns at the plan limit |
-| 3 | Front half | Factory mode for `auto-prioritize` and `backlog-analyzer`, daily selection, triage, all report-only at first | The readiness and checkability rubric; the one-way-door matcher |
+| 3 | Front half | Factory mode for `auto-prioritize` and `backlog-analyzer`, daily selection, triage, all report-only at first. **Done in 0.15.0** (spec: `2026-12-17-factory-front-half-design.md`): prioritise, select, groom and triage, each `off`, `report` or `on`, all shipped `off`; the stage prompts ship in the plugin instead of a factory mode of the template skills (its decision 3) | The readiness and checkability rubric; the one-way-door matcher |
 | 4 | Decisions | The questions skill, decision records, precedents, the Decisions tab, Telegram | Telegram details (button limits, one poller per token); precedent matching |
 | 5 | Execution | Worktrees, build with the route's skill, verify, review, push, PR, merge policy, hooks and deny rules | Whether deny hooks reliably block writes and pushes on the installed CLI; keeping local `main` in step after a merge when the tree has uncommitted work (default: fast-forward only when clean, otherwise show "main is behind") |
 | 6 | Upkeep and oversight | The `docs` stage, changelog, doc sweep, the auditor, learnings from parked items and review findings | The auditor's verdict schema and which verdicts code may apply |
@@ -477,19 +477,21 @@ mail and file connectors). Sub-project 2 strips that from every factory run.
 
 Sub-project 1 shipped as 0.13.0. Its final review found these. None can bite while no stage
 handler exists, and each must be settled in the spec of the sub-project named, before that
-sub-project's first handler ships.
+sub-project's first handler ships. Sub-project 3 shipped as 0.15.0: its spec's last section
+("The carried-forward table after this sub-project") settled the rows marked 3 below and
+added the last four rows.
 
 | Finding | Settle in |
 |---|---|
 | Every failure is charged to the item. "Could not start claude", an expired login, a usage limit or a full disk each count toward `maxAttempts`, so a broken login would park the whole queue. The engine needs an outcome that refuses further runs without counting, and a failed login probe should hold item runs. | 2 (done in 0.14.0) |
 | The probe treats "the model said exactly OK" as "the login works". A result object already proves the login. A probe that fails once is not retried until the next UTC day. | 2 (done in 0.14.0) |
 | `doctor` looks for an API key only in the shell, not in Claude Code's own settings (`env.ANTHROPIC_API_KEY`, `apiKeyHelper`). | 2 (done in 0.14.0) |
-| `_settle` and `set_stage` replace the whole `factory` object on a stage change, which would wipe the triage verdict, decisions, branch and PR link. `next` can only return a stage name, `validate` does not receive the item, there is no shape for the code stages (`verify`, `merge`), and 0.13.0 rejects unknown `factory` keys. | 3 |
-| What the real CLI prints for an expired login, a reached limit and no network (result object or not, `api_error_status`, `apiKeySource` for the cloud providers) is still unmeasured; the holds recognise several signals and fail safe. Observe them on the pilot. | 3 |
-| A hold raised on one model (a refused model, an outage on it, its limit) stops the whole factory until that model answers or the operator runs `factory resume`. Scope a hold to the model it was raised on once a probe on the configured model shows the account works: items on other models keep running, a refused model holds only its own items, and nothing is charged. This needs each stage's model known before its run, and the real CLI output for a refused model, an expired login and a time-out measured first. | 3 |
-| The three-times bound can charge an item during a partial outage in which long item runs fail while the one-turn probe on the same model passes. | 3 |
-| An unexplained failure is counted when the outage that caused it is repaired before its probe runs (one tick; longer across a blackout). | 3 |
-| The probe loads the project's own `CLAUDE.md` and project skills: 18k tokens in this repo and 36k in nibmate (measured 2026-12-17), against 3.7k in an empty folder. Decide whether the probe runs from a neutral folder, and budget each stage's run knowing its fixed cost is the project's context. | 3 |
+| `_settle` and `set_stage` replace the whole `factory` object on a stage change, which would wipe the triage verdict, decisions, branch and PR link. `next` can only return a stage name, `validate` does not receive the item, there is no shape for the code stages (`verify`, `merge`), and 0.13.0 rejects unknown `factory` keys. | 3 (done in 0.15.0), except the shape of a code stage, which moves to 5 |
+| What the real CLI prints for an expired login, a reached limit and no network (result object or not, `api_error_status`, `apiKeySource` for the cloud providers) is still unmeasured; the holds recognise several signals and fail safe. Observe them on the pilot. | 3: no login, an unknown model and no network measured and built in (0.15.0). A reached limit, an overload (HTTP 529) and a model outside the plan move to 5: observe them on the pilot |
+| A hold raised on one model (a refused model, an outage on it, its limit) stops the whole factory until that model answers or the operator runs `factory resume`. Scope a hold to the model it was raised on once a probe on the configured model shows the account works: items on other models keep running, a refused model holds only its own items, and nothing is charged. This needs each stage's model known before its run, and the real CLI output for a refused model, an expired login and a time-out measured first. | 6 (moved by the front-half spec's decision 10: every stage defaults to `opus`, so scoping would change nothing yet) |
+| The three-times bound can charge an item during a partial outage in which long item runs fail while the one-turn probe on the same model passes. | Accepted in 3: it costs one attempt, a parked item is visible, and un-parking is one command |
+| An unexplained failure is counted when the outage that caused it is repaired before its probe runs (one tick; longer across a blackout). | Accepted in 3, for the same reason |
+| The probe loads the project's own `CLAUDE.md` and project skills: 18k tokens in this repo and 36k in nibmate (measured 2026-12-17), against 3.7k in an empty folder. Decide whether the probe runs from a neutral folder, and budget each stage's run knowing its fixed cost is the project's context. | Accepted in 3 (the front-half spec's decision 11: the probe stays in the project folder, where it tests what an item run meets) |
 | The file names for `local.json` and the precedents file are not fixed yet. | 4 |
 | Parked items in the tab's "Needs you" panel are plain text, not links. | 4 |
 | The launcher's own commit can fail silently (a busy `.git/index.lock`, a commit hook that needs a tool outside the job's short `PATH`): the row advances, the file stays modified, and no event says so. | 5 |
@@ -498,6 +500,10 @@ sub-project's first handler ships.
 | The launchd job runs at `ProcessType: Background`, and its runs inherit that priority. | 5 |
 | This repo's own job is pinned to the working tree its stages will edit and merge into; the launcher would run whatever `factory.py` is on disk between two ticks. Run the job from a separate clone before the first stage that writes code. | 5 |
 | The launchd job is pinned to the path of the `backlog.py` it was installed from. `doctor` now reports a job that runs another copy, but an upgrade still needs `factory launchd <path> install` again. Decide whether the job should find the newest installed copy at run time. | 2 (done in 0.14.0) |
+| The brief's text reaches the build agent. A model that read backlog text proposed it, so the build stage must treat the item as data, as it must anyway. (From sub-project 3.) | 5 |
+| The one-way-door check on the finished diff, against `oneWayDoors.paths`. (From sub-project 3.) | 5 |
+| The intake count becomes "waiting on the operator" (decisions, PRs to merge, parked) once items can move past triage unattended. (From sub-project 3.) | 5 |
+| A build run spends on up to three model families, because the execution skill picks `sonnet`, `opus` or `fable` for each sub-agent. The reserve and share checks look only at the run's own model, and a hold records only that one. Budget a build from triage's `complexity`, and check every family it may use. (From sub-project 3.) | 5 |
 
 ## Out of scope
 

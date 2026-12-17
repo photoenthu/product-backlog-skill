@@ -506,3 +506,62 @@ New for later sub-projects:
 3. **The stage prompts live in the plugin**; the copy-in skills are not touched.
 4. **Re-grooming is guarded** (decision 12).
 5. **Model names follow the execution skills' rule** (decision 13).
+
+## Settled during the build
+
+What the build settled that the sections above do not say, or say otherwise. The code is the
+authority; each line names where.
+
+- **A failing `input` is an attempt, not a failed tick.** An `input` function that raises, or
+  returns something JSON cannot carry, is one failed attempt of the item or the job, and the
+  tick ends there with no run. Only a failure to write `input.json` fails the tick
+  (`lastOutcome: "error"`). (`factory._run`, `_prepared_input`.)
+- **A job is bounded like an item.** A job whose runs keep raising a probe-ended hold is
+  counted under `HELD_LIMIT` in `state["heldItems"]` as `job:<name>`, so it cannot run ahead
+  of every item for ever. Its third time is one failed attempt of the job for the day, and
+  the hold's exit is switching the job off or changing its model. (`factory._held_key`,
+  `hold_summary`.)
+- **Shortcuts start no run**, so they are asked before the hold, blackout and budget checks,
+  and never while the factory is switched off or stopped. (`factory._next_item`.)
+- **Select in mode `off` does nothing** and does not mark the day selected, so switching it
+  on during the day takes effect on the next tick. Modes `report` and `on` mark the day
+  selected, also when nothing was taken. (`factory_intake.select`.)
+- **Prioritise and a waiting proposal.** The job is not due while a proposal with changes is
+  waiting for the operator ("a proposal is waiting"), in both modes, and a proposal that
+  appeared during the run is never replaced. A `report` run with no change saves nothing. Mode
+  `on` never applies a change that reverses an operator's decision, whatever `reconsider` says,
+  and writes one `prioritize-applied` event (`moved`, `held`, `notReversed`) besides the
+  `priority-changed` events. (`factory_stages._prioritize_due`, `_prioritize_finish`.)
+- **Groom.** The `basis` is what the run saw (stored in its `input.json`), not the backlog after
+  the run, so an edit made while the run was going is a reason to groom again later. A `done`
+  verdict needs a commit reachable from `HEAD`, in both modes. A field of `changes` that changes
+  nothing is dropped, and a `revise` that changes nothing at all is refused. A stored `head`
+  that no longer exists is the signal "the history changed". (`factory_stages.groom_validate`,
+  `effective_changes`, `groom_next`, `commit_signal`.)
+- **"Sent back" is read from the row:** a `concern`, or a `stageSince` later than `selectedAt`
+  (or no `selectedAt`, or a groom made since the selection). `sentBack` is a count of
+  triage's send-backs.
+  (`factory_stages._regroom`.)
+- **The door check.** It scans the row as it is and the item as groomed, so a waiting rewrite
+  can add a door and never remove one. A door recorded in the `triage` record stays in force for
+  every later placement, the operator's Accept included. An explicit `hands-off` route is
+  refused for an item that matched a door; a proposed one is lowered to `operator-merges`.
+  Door words match whole words in any case, with `s`, `es` or `ies` on the last word, and
+  phrases with up to two words between, on one line. The brief's own text is not word-scanned;
+  its likely files are path-matched. A path pattern with no slash matches a file name at any
+  depth, one with a trailing slash matches everything inside that folder from the repository
+  root, any other is matched from the root, after the path is normalised and case-folded. A
+  config door with a built-in door's name replaces it; the others are checked after the
+  built-in list. (`factory_doors`, `factory_triage.decision`, `factory_intake._accept`.)
+- **The operator's review names what it answers.** Every action through the server carries
+  `since`, the board entry's `stageSince`, and gets 409 when it changed; the CLI's `--since` is
+  optional. Accept and send-back are refused on a shipped or discarded item (remove takes it
+  out). The "may be out of date" mark keeps this spec's age gate (`regroomAfterDays`).
+  (`server.py`, `factory_intake.review`, `stale`.)
+- **A handler may ask for the tick's context** (`"context": True`): `input`, `validate` and
+  `next` then get `{cfg, data, backlog_path, root, now, run}` as a last argument. The groom and
+  triage handlers do. (`factory.STAGES`.)
+- **`doctor`** prints one `stages` line for all four stages, a `goals` line only when prioritise
+  is not off and the goals are empty, and a `git` line only when a stage is not off and `git` is
+  not on the launchd job's `PATH`. A failing line makes it exit 1, as every failing check does.
+  (`factory_install._stage_checks`.)

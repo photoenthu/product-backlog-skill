@@ -129,7 +129,7 @@ The dependency flag is `--depends`, **not** `--deps`. `add` auto-creates the fil
 **Python is the only writer** for `product-backlog.json`. Never hand-edit it with sed,
 Edit, or Write — that bypasses the schema validator and atomic write.
 
-`backlog.py`'s `__version__` is the CLI's own interface version (`1.2`), separate from the
+`backlog.py`'s `__version__` is the CLI's own interface version (`1.3`), separate from the
 plugin version. Bump it when a subcommand or flag is added; `SKILL.md`, `README.md` and
 `test_version_flag` all quote it.
 
@@ -163,8 +163,10 @@ shape there and nowhere else, then update `AutoPrioritizeContractTest` and the t
 `factory*.py` is the launcher for the backlog factory (umbrella spec:
 `docs/superpowers/specs/2026-12-14-agentic-factory-design.md`). Sub-project 1 shipped the
 core loop and sub-project 2 the governor (spec:
-`docs/superpowers/specs/2026-12-15-factory-governor-design.md`); real stages arrive with
-sub-projects 3 to 6.
+`docs/superpowers/specs/2026-12-15-factory-governor-design.md`) and sub-project 3 the
+front half, the first real stages (0.15.0; spec:
+`docs/superpowers/specs/2026-12-17-factory-front-half-design.md`). The stages that build
+arrive with sub-projects 4 to 6.
 
 - **A model is started in exactly one place:** the one `Popen` of `claude` is in
   `factory_runner.run`, and it has exactly two callers: the tick (`factory._run`) and
@@ -243,6 +245,10 @@ sub-projects 3 to 6.
   `prioritize.owned_paths()`. Everything else under `factory/` is git-ignored by that
   `.gitignore`. A new file there must be one or the other, on purpose. A damaged
   `summary.json` is set aside as `summary.json.<stamp>.bad` (ignored too), never deleted.
+  `store.ensure_dir` rewrites `.gitignore` whenever it differs from `GITIGNORE`, so a change
+  to that text reaches every project's committed copy on its next tick and rides in the next
+  commit the launcher or the editor makes (0.15.0 added `groomed.json`). Say so in the
+  release notes when you change it.
 - **The event log repairs itself and says so.** `append` keeps a torn last line apart
   from the new one; `upkeep` reports `log-compressed`, `log-deleted`, `log-unreadable`,
   `log-failed` and `log-summary-reset`, and a step that raises becomes an `upkeep-failed`
@@ -280,15 +286,23 @@ sub-projects 3 to 6.
 
 - **The runner kills a run on three findings:** API-key billing (`apiKeySource` not `none`),
   extra usage (`isUsingOverage`), and an MCP server it was not given. Those become the
-  `api-billing`, `overage` and `connectors` holds; with `unverified` they end only by
+  `api-billing`, `overage` and `connectors` holds; with `unverified` and `model` they end only by
   `factory resume`, which also clears a kind nothing knows (a hand edit nothing else would end)
   and a probe hold raised on a model (`held_model`), whose model may never answer its probe.
+  `model` is a model that does not exist (`model_not_found` on the assistant line, or HTTP 404
+  with `not_found_error`): it names the model and the stage that uses it (`hold_summary` says
+  to fix that stage's model, then resume), and it is never an attempt. No probe ends it,
+  because the probe cannot fix a config.
 - **A failure that is not the item's fault is a hold, never an attempt.** `governor.classify`
   is the one place that decides. An unrecognised failure stays the item's. A run that
   succeeded (no `error`, a result that is not `is_error`) is held only by a violation, never
   by a status or a rejected window; a window its reading shows rejected is the reserve's
   business. Only a missing or non-executable binary is `start` for an item run
-  (`startError: "binary"`); a missing working directory is the item's.
+  (`startError: "binary"`); a missing working directory is the item's. The measured
+  signals of 2026-12-17 are recognised by name: `authentication_failed` (or "Not logged in"
+  beside `terminal_reason: "api_error"`) is `login`, and a run that ended with `api_retry`
+  lines and no result object is `service`, read before the probe's "no result means login",
+  so an outage does not flip between the two. The three measured streams are the fixtures.
 - **An unexplained failure waits for the probe** (`state["suspect"]`). An item run that
   failed with no result, no time-out, no size limit and no `startError: "cwd"` (so a start
   failure of kind `other` too) could be the item or the account; counting it would park good
@@ -309,7 +323,11 @@ sub-projects 3 to 6.
   (`previous is None` in `absorb`): with the probe off, the item run that stands in for the
   probe tests the hold and is never counted, or an outage would park every item; a stand-in
   on another model that clears the hold also clears the hold item's count (a model nobody
-  tested must not feed it). Operator holds are not counted.
+  tested must not feed it). Operator holds are not counted. A job's runs (the daily
+  prioritisation) are bounded the same way, counted under `job:<name>` (`JOB_KEY`,
+  `_held_key`): without that, a job that keeps raising a hold would run ahead of every item
+  for ever. Its third time is one failed attempt of the job for the day; the hold's exit
+  (`hold_summary`) is switching the job off or changing its model, not `factory leave`.
 - **A hold on one model waits for that model.** A hold whose model does not answer its own
   probe (a refused model, an outage on it, its limit) stops the whole factory until that
   model answers or the operator acts. `factory resume` ends any hold on a model and drops
@@ -318,8 +336,9 @@ sub-projects 3 to 6.
   and its stage, and give the exit as `factory leave <id>` (or a change of the stage's
   model), then `factory resume`. Nothing is charged to an item for it. Do not charge an item
   on the strength of a probe on another model: two review rounds showed how that charges an
-  outage or a repaired login to a good item. The remedy is scoping the hold to its model, in
-  sub-project 3.
+  outage or a repaired login to a good item. The remedy is scoping the hold to its model,
+  moved to sub-project 6 (front-half decision 10: every stage defaults to `opus`, so
+  scoping would change nothing yet).
 - **A probe proves only the model it ran on.** A hold records the item run that raised it
   and its model (`hold["item"]`, `["stage"]`, `["model"]`; `_hold_origin`). A hold that has
   a model keeps all three whatever kind it changes to and whichever model the failing probe
@@ -350,6 +369,93 @@ sub-projects 3 to 6.
   `factory_install.py`): the launcher cannot import the plugin it is finding. A test runs both
   on the same cases and keeps them in step. Bump `LAUNCHER_VERSION` whenever its text changes;
   that renames the file, and `doctor` reports a job pointing at an older one.
+
+### The front half (prioritise, select, groom, triage)
+
+- **Where things live.** The registries (`STAGES`, `JOBS`), `stage_spec`, the prioritise job
+  and the groom stage are in `factory_stages.py`; triage in `factory_triage.py`; the door
+  check in `factory_doors.py`; job bookkeeping in `factory_jobs.py`; selection, closing,
+  the groom memory and the operator's review in `factory_intake.py`. None of them imports
+  `factory.py` at load (it imports them); `factory_intake` takes `_entered` and `_staged`
+  from it inside the functions that need them. Keep it that way, or the import cycles.
+- **Front-half runs are read-only and structured.** `stage_spec` sets `tools` to
+  `Read,Grep,Glob` and `noSkills`, and raises if a caller tries to change either. The
+  result is `structured_output` through `jsonSchema`; backlog text reaches the run only
+  inside `input.json`. The run reads text anyone with write access to the backlog wrote: a
+  run that cannot write cannot be turned against the project. Never widen the tools to make
+  a stage "work".
+- **A prompt lives beside its validator, and a test ties them.** `factory_prompts/*.md`
+  ship with the plugin; the copy-in skills are not loaded by a factory run. Each prompt
+  names every field of its schema (a test per stage). The triage prompt holds the spec's
+  four score rows and the execution skills' three complexity rows and raise-one-level
+  sentence exactly; the triage tests read the front-half spec and the three execution
+  skills' `SKILL.md`. Change a schema field, a score row or a complexity row, and change
+  the prompt and its test with it.
+- **The AI scores, code routes.** `factory_triage.ROUTE_TABLE` is the spec's route table as
+  data, one entry per row, first match wins. Placement (`place_after_groom`,
+  `place_after_triage`) is the same code for a new record and a reused one. Prioritise
+  reuses `prioritize.validate_scores`, `build_proposal` with `standing_decisions`, then
+  `one_level` and `prioritize.decide`. Never let a model's answer pick a stage or a route.
+- **A stage change merges.** `_entered` keeps the `factory` object, clears `STAGE_KEYS`,
+  resets the target stage's attempt count and merges the handler's record keys (`None`
+  removes one). `set_stage` (and the review's send-back, both through `_staged`) keeps the
+  records and clears `STAGE_KEYS` and `concern`. Never replace the whole object: it holds
+  the groom and triage records later stages need.
+- **`HANDLER_KEYS` is `core.FACTORY_RECORD_KEYS`.** A handler's `next` may set only those
+  keys and edit only `HANDLER_EDITS`; anything else is a failed attempt. A new record key
+  goes into `core.FACTORY_RECORD_KEYS` and the JSON schema together; carrying one moves the
+  file to schema version 3 (`FRONT_HALF_SCHEMA_VERSION`), so an older plugin reports an
+  unsupported version, not a damaged file.
+- **Jobs park nothing.** A job belongs to no item. Its failures count per UTC day in
+  `state["daily"]`; at `maxAttempts` it gives up until tomorrow (`job-gave-up`) and the
+  day's selection goes ahead. A job has no suspect: an unexplained failure counts at once.
+  `finish` may set only `JOB_STATE_KEYS` and must be safe to apply twice (a tick can die
+  after it saved and before the state did).
+- **`input` is asked only after admission.** A refused tick never asks it and leaves no run
+  folder. An `input` that raises, or returns something JSON cannot carry, is one failed
+  attempt of the item or the job, and the tick ends there; only a failure to write
+  `input.json` fails the tick (`lastOutcome: "error"`).
+- **`finish` (a job) and `next` (a handler) run inside `core.write_lock`.** No lock, no
+  git, nothing slow: the editor waits on that lock. Git belongs in `validate`, `input` and
+  the shortcut. `intake.review` takes no lock itself; the CLI and the server each take it
+  exactly once around it.
+- **A shortcut starts no run**, so `_next_item` asks it before the hold, blackout and budget
+  checks, and never while the factory is switched off or stopped. At most once per item per
+  tick. The groom shortcut is how a groom is reused.
+- **The re-groom guard decides before any run** (`_regroom` and `regroom_reason` in
+  `factory_stages.py`). An item is groomed when it never was, when it was sent back (a
+  `concern` on the row, or `stageSince` later than `selectedAt`: triage or the operator put
+  it back), or when its groom is at least `regroomAfterDays` old and a signal is present.
+  The groom record's `basis` is what the run saw (from `input.json`'s `groomBasis`), never
+  the backlog after the run, so an edit made during the run still counts later. A stored
+  `head` that is gone means "the history changed". The memory of an item that left is
+  `factory/groomed.json`: git-ignored, keyed by id and `createdAt`, not in `owned_paths()`,
+  pruned by the daily upkeep. `intake.stale` only marks a waiting item; nothing regrooms it
+  by itself.
+- **A waiting proposal is never replaced, and an action names its review.** The prioritise
+  job is not due while a proposal with changes waits ("a proposal is waiting"), in both
+  modes, and `finish` saves and applies nothing if one appeared during the run: the tab
+  sends ids and `decide` reads the targets from the file. Mode `on` never applies a change
+  that reverses an operator's decision, whatever `reconsider` says. Every review action the
+  server takes names `since` (the board entry's `stageSince`) and gets 409 when it changed;
+  accept and send-back refuse a shipped or discarded item.
+- **Nothing a model wrote and no accept can take a door away.** The door check scans the row
+  as it is and the item as groomed (a rewrite can add a match, never remove one), the brief's
+  likely files but not the brief's words. A door recorded on the `triage` record stays in
+  force for every later placement, the operator's Accept included; an explicit hands-off
+  route on such an item is refused, and a proposed one is lowered to `operator-merges`.
+- **Code never runs model text.** The brief's `check` is words for a person and the next
+  model. Git is called with argument lists, `--end-of-options` and a time limit; a model's
+  path is checked for existence inside the repository, never opened.
+- **Model names are bare aliases** (`store.MODEL_ALIASES`; the config refuses a versioned id),
+  so a run follows the newest release. The complexity scale is the execution skills' own:
+  triage records `complexity` and decides nothing with it. Do not grow a second model table
+  in the factory.
+- **Mode `off` means no handler for the tick** (`factory_stages.switched_on`). Select in mode
+  `off` does nothing and leaves the day unselected, so switching it on takes effect on the
+  next tick. A test that ticks with a mode switched on and no `stages=` or `jobs=` (or no
+  patch of `factory_stages.STAGES` / `JOBS`) asks the real handlers: keep the stage off, or
+  patch the registry on purpose.
 
 ## `gitsync.py`: commit by explicit path, only ever
 
