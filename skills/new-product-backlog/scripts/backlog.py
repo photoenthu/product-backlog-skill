@@ -33,7 +33,7 @@ Subcommands:
   factory set-stage <path> <id> <stage> | factory leave <path> <id>
   factory select <path> --report       (what today's selection would take; writes nothing)
   factory review <path> <id> --accept [--route R] [--no-groom] | --send-back NOTE | --remove
-                                       (the operator's answer to an item waiting at decide)
+       [--since TIME]                  (the operator's answer to an item waiting at decide)
   factory doctor <path> [--probe]      (is this project ready? --probe starts one real run)
   factory launchd <path> install|uninstall|print
   --version
@@ -283,7 +283,7 @@ def _factory(args, path: Path) -> int:
             with core.write_lock(path):         # taken once: review takes none itself
                 result = factory_intake.review(path, args.id, act, factory_store.now_utc(), "cli",
                                                route=args.route, groom=not args.no_groom,
-                                               note=args.send_back)
+                                               note=args.send_back, since=args.since)
         except factory_intake.PartlyDone as e:
             factory._commit(path.resolve(), [e.line])   # the row was saved: commit it
             raise
@@ -380,6 +380,10 @@ def build_parser() -> argparse.ArgumentParser:
     fp.add_argument("--route", choices=core.ROUTES, help="with --accept: the route to take")
     fp.add_argument("--no-groom", action="store_true",
                     help="with --accept: leave the item as it is, without the groom changes")
+    fp.add_argument("--since", metavar="TIME",
+                    help="the item's stageSince as you saw it (factory status --json); the "
+                         "action is refused if the item has moved since. Without it the "
+                         "review acts on the item as it is now")
     fp = fsub.add_parser("doctor"); fp.add_argument("path")
     fp.add_argument("--probe", action="store_true",
                     help="start one real headless run now to check the login")

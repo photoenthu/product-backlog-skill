@@ -327,6 +327,22 @@ class StatusTest(Project):
             "attempts", "id", "lastError", "name", "parkedFrom", "parkedReason", "priority",
             "stageSince"])
 
+    def test_every_entry_carries_the_stage_since_a_review_action_sends_back(self):
+        # The tab sends an entry's stageSince as `since` with every action.
+        data = core.load(self.path)
+        expected = {}
+        for n, stage in enumerate(core.FACTORY_STAGES):
+            item = core.add_item(data, name=f"Item {n}")
+            since = f"2026-12-14T1{n % 10}:00:00Z"
+            core.set_factory(data, item["id"], {"stage": stage, "stageSince": since,
+                                                "attempts": {}})
+            expected[item["id"]] = since
+        core.save(self.path, data)
+        board = factory.status(self.path, NOW)["board"]
+        found = {entry["id"]: entry["stageSince"] for entries in board.values()
+                 for entry in entries}
+        self.assertEqual(found, expected)
+
     def test_the_budget_follows_the_meter_and_survives_one_that_cannot_be_read(self):
         meter = copy.deepcopy(machine.EMPTY_METER)
         meter["windows"]["seven_day"] = {"utilization": 0.4, "resetsAt": "2026-12-20T06:00:00Z",

@@ -505,11 +505,12 @@ class Review(Backlog):
 
     def waiting(self, verdict="stands", pending=None, applied=False, triage="default",
                 reasons=("groom-report", "triage-report"), stage="decide", deps=None,
-                groom_at="2026-12-10T10:00:00Z", paths=("src/app.py",), head=None):
+                groom_at="2026-12-10T10:00:00Z", paths=("src/app.py",), head=None,
+                name="Export the report"):
         """An item at `stage` with a groom record whose basis is the row as
         it stands, a triage record and a review record."""
         data = self.data()
-        item = core.add_item(data, name="Export the report",
+        item = core.add_item(data, name=name,
                              description="Export the weekly report.",
                              notes="Asked for by sales.", dependencies=deps or [])
         mine, near = stages.basis_hashes(item, data)
@@ -546,6 +547,12 @@ class Review(Backlog):
 
     def settled(self):
         return [e for e in events.recent(self.path, 50) if e["type"] == "review-settled"]
+
+    def close(self, item_id, status):
+        """The operator ships or discards the item by hand, between ticks."""
+        data = self.data()
+        core.edit_item(data, item_id, status=status)
+        core.save(self.path, data)
 
 
 class AcceptTest(Review):
@@ -683,6 +690,40 @@ class AcceptTest(Review):
                                   "routed hands-off", route="hands-off")
         self.review(a, "accept", route="operator-merges")
         self.assertEqual(self.settled()[0]["door"], "money")
+        self.assertEqual(self.item(a)["factory"]["triage"]["door"], door)
+
+    def test_no_accept_of_a_rewrite_that_renames_a_door_away_opens_it(self):
+        # The reviewer's reproduction: the row names a door, the waiting
+        # revise renames it away, and triage proposed hands-off.
+        self.cfg["oneWayDoors"] = [{"name": "widgets", "words": ["frobnicate"], "paths": []}]
+        store.save_config(self.path, self.cfg)
+        door = {"name": "widgets", "matched": 'word "frobnicate" in the name'}
+        for groom in (True, False):
+            for route in (None, "hands-off"):
+                with self.subTest(groom=groom, route=route):
+                    a = self.waiting(verdict="revise", name="Frobnicate the widget",
+                                     triage=triage_record(route="hands-off"),
+                                     pending={"brief": copy.deepcopy(BRIEF), "notes": NOTE_LINE,
+                                              "changes": {"name": "Improve the widget"}})
+                    if route == "hands-off":
+                        before, count = self.path.read_bytes(), len(self.settled())
+                        with self.assertRaises(core.BacklogError) as caught:
+                            self.review(a, "accept", route=route, groom=groom)
+                        self.assertIn(f"{a} matched the one-way door widgets",
+                                      str(caught.exception))
+                        self.assertEqual(self.path.read_bytes(), before)
+                        self.assertEqual(len(self.settled()), count)
+                        continue
+                    result = self.review(a, "accept", groom=groom)
+                    item = self.item(a)
+                    self.assertEqual(item["name"], "Improve the widget" if groom
+                                     else "Frobnicate the widget")
+                    self.assertEqual((result["route"], result["stage"]),
+                                     ("operator-merges", "build"))
+                    record = item["factory"]["triage"]
+                    self.assertEqual((record["route"], record["door"]),
+                                     ("operator-merges", door))
+                    self.assertEqual(self.settled()[0]["door"], "widgets")
 
     def test_a_door_matched_since_triage_lowers_a_stored_hands_off(self):
         a = self.waiting(triage=triage_record(route="hands-off"))
@@ -692,6 +733,8 @@ class AcceptTest(Review):
         self.assertEqual(result["route"], "operator-merges")
         self.assertEqual(self.item(a)["factory"]["triage"]["route"], "operator-merges")
         self.assertEqual(self.settled()[0]["door"], "reports")
+        self.assertEqual(self.item(a)["factory"]["triage"]["door"],
+                         {"name": "reports", "matched": 'word "report" in the name'})
 
     def test_a_door_on_the_row_holds_when_the_accepted_rewrite_drops_its_words(self):
         # The row matches a door the triage record does not name (the door
@@ -764,6 +807,42 @@ class AcceptTest(Review):
     def test_a_stands_with_no_triage_record_is_refused(self):
         a = self.waiting(triage=None, reasons=("groom-report",))
         self.refused(a, "accept", f"{a} has no triage record")
+
+    def test_a_damaged_groom_record_is_refused_with_the_way_past_it(self):
+        routed = [
+            ({"changes": {"description": ["a list"]}}, "changes.description"),
+            ({"changes": {"name": 7}}, "changes.name"),
+            ({"changes": "rename it"}, "changes"),
+            ({"changes": {"addDependencies": "BL-001"}}, "changes.addDependencies"),
+            ({"changes": {"removeDependencies": [3]}}, "changes.removeDependencies"),
+            ({"notes": 5}, "notes"),
+            ({"brief": "short"}, "brief"),
+            ({"brief": {"acceptance": ["x"]}}, "brief"),
+            ({"status": "gone"}, "status"),
+        ]
+        for pending, what in routed:
+            with self.subTest(pending=pending):
+                a = self.waiting(verdict="revise", pending=pending)
+                self.refused(a, "accept", f"{a}: the groom record is damaged")
+                self.refused(a, "accept", what)
+                self.refused(a, "accept", "accept without the groom changes (--no-groom), "
+                                          "send it back or remove it")
+        # Without the groom changes the damaged record is no obstacle.
+        self.review(a, "accept", groom=False)
+        self.assertEqual(self.item(a)["factory"]["stage"], "build")
+
+    def test_a_damaged_done_record_is_refused_without_a_traceback(self):
+        a = self.waiting(verdict="done", triage=None, reasons=("groom-done",), paths=(),
+                         pending={"notes": NOTE_LINE, "status": "shipped"})
+        before = self.path.read_bytes()
+        with self.assertRaises(core.BacklogError) as caught:
+            self.review(a, "accept")
+        message = str(caught.exception)
+        self.assertIn(f"{a}: the groom record is damaged (a shipped status has no commit)",
+                      message)
+        self.assertIn("send it back or remove it", message)
+        self.assertNotIn("--no-groom", message)         # a done takes no accept without it
+        self.assertEqual(self.path.read_bytes(), before)
 
     def test_the_review_takes_no_lock_of_its_own_and_saves_once(self):
         a = self.waiting()
@@ -876,6 +955,87 @@ class SendBackAndRemoveTest(Review):
                 self.refused(item_id, action, message, **kw)
 
 
+class ClosedByHandTest(Review):
+    """An item the operator shipped or discarded by hand since the review was
+    raised. The tick closes it; a review action must not reverse that."""
+
+    def test_an_item_closed_by_hand_is_not_accepted_or_sent_back(self):
+        # The reviewer's three cases.
+        cases = [
+            ("shipped", dict(verdict="retire", triage=None, reasons=("groom-retire",), paths=(),
+                             pending={"notes": NOTE_LINE, "status": "discarded"})),
+            ("discarded", dict(verdict="done", triage=None, reasons=("groom-done",), paths=(),
+                               pending={"notes": NOTE_LINE, "status": "shipped",
+                                        "commit": "abc1234"})),
+            ("discarded", dict(verdict="stands")),
+        ]
+        for status, waiting in cases:
+            with self.subTest(status=status, verdict=waiting["verdict"]):
+                a = self.waiting(**waiting)
+                self.close(a, status)
+                message = (f"{a} is already {status}: the next tick closes it, or remove "
+                           "takes it out of the factory now")
+                self.refused(a, "accept", message)
+                self.refused(a, "send-back", message, note="Look again.")
+                item = self.item(a)
+                self.assertEqual((item["status"], item["factory"]["stage"]), (status, "decide"))
+
+    def test_remove_takes_a_closed_item_out_and_adds_nothing(self):
+        for status in ("shipped", "discarded"):
+            with self.subTest(status=status):
+                a = self.waiting()
+                self.close(a, status)
+                result = self.review(a, "remove")
+                self.assertNotIn("factory", self.item(a))
+                self.assertEqual(self.item(a)["status"], status)
+                self.assertEqual(store.load_groomed(self.path), {})
+                self.assertEqual(store.load_config(self.path)["stages"]["select"]["exclude"], [])
+                self.assertEqual(result["line"], f"factory: {a} removed")
+                self.assertEqual(self.settled()[0]["action"], "remove")
+
+
+class SinceTest(Review):
+    """An action names the review it answers: the stageSince the operator saw."""
+
+    SINCE = "2026-12-10T11:00:00Z"
+
+    def test_the_stage_since_the_operator_saw_lets_the_action_through(self):
+        a = self.waiting()
+        result = self.review(a, "accept", since=self.SINCE)
+        self.assertEqual(result["stage"], "build")
+
+    def test_a_stale_since_is_refused_for_every_action_and_writes_nothing(self):
+        a = self.waiting()
+        message = (f"{a} changed since you looked (it is now at decide since "
+                   f"{self.SINCE}); reload and decide again")
+        for action, kw in (("accept", {}), ("send-back", {"note": "Look again."}),
+                           ("remove", {})):
+            with self.subTest(action=action):
+                self.refused(a, action, message, since="2026-12-09T08:00:00Z", **kw)
+        with self.assertRaises(intake.Changed):
+            self.review(a, "accept", since="")
+
+    def test_an_item_that_came_back_with_a_new_review_is_not_the_one_seen(self):
+        a = self.waiting()
+        self.review(a, "send-back", note="Look again.", since=self.SINCE)
+        # The item is groomed and triaged again and waits with a new review.
+        data = self.data()
+        obj = dict(core.get_item(data, a)["factory"], stage="decide",
+                   stageSince="2026-12-14T16:00:00Z",
+                   review={"since": "2026-12-14T16:00:00Z", "reasons": ["groom-report"]})
+        obj.pop("concern", None)
+        core.set_factory(data, a, obj)
+        core.save(self.path, data)
+        with self.assertRaises(intake.Changed) as caught:
+            self.review(a, "accept", since=self.SINCE)
+        self.assertIn("it is now at decide since 2026-12-14T16:00:00Z", str(caught.exception))
+        self.assertEqual(self.item(a)["factory"]["stage"], "decide")
+
+    def test_since_must_be_a_string(self):
+        a = self.waiting()
+        self.refused(a, "accept", "since must be a string", since=5)
+
+
 class StaleTest(Review):
     def test_a_change_to_the_item_after_the_limit_is_a_signal(self):
         a = self.waiting(stage="build")
@@ -935,6 +1095,7 @@ class StaleGitTest(Review):
         git(self.root, "config", "commit.gpgsign", "false")
         git(self.root, "config", "core.hooksPath", str(self.root / ".git" / "hooks"))
         self.head = self.commit("src/app.py", "print(1)\n", "add the app")
+        intake._SIGNALS.update(at=None, found={})      # no signal from another test
         self._machine = os.environ.get("BACKLOG_FACTORY_MACHINE_DIR")
         os.environ["BACKLOG_FACTORY_MACHINE_DIR"] = str(self.root / "machine")
 
@@ -999,6 +1160,35 @@ class StaleGitTest(Review):
             self.assertIsNone(intake.stale(self.item(a), self.cfg, self.data(), self.root, NOW,
                                            git=view))
         self.assertEqual(calls, [])
+
+    def test_a_signal_is_worked_out_once_for_each_head(self):
+        a = self.waiting(stage="build", head=self.head)
+        self.commit("src/app.py", "print(2)\n", "change the app")
+        self.assertEqual(intake.stale(self.item(a), self.cfg, self.data(), self.root, NOW),
+                         "a commit touched src/app.py")
+        calls, patch = self.spy()
+        with patch:                 # the next poll, at the same HEAD
+            self.assertEqual(intake.stale(self.item(a), self.cfg, self.data(), self.root, NOW),
+                             "a commit touched src/app.py")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("rev-parse", calls[0])
+        self.commit("README.md", "hello\n", "add a readme")      # HEAD moves: work it out again
+        calls, patch = self.spy()
+        with patch:
+            self.assertEqual(intake.stale(self.item(a), self.cfg, self.data(), self.root, NOW),
+                             "a commit touched src/app.py")
+        self.assertTrue(any("log" in args for args in calls), calls)
+
+    def test_a_signal_cut_short_by_the_deadline_is_not_kept(self):
+        a = self.waiting(stage="build", head=self.head)
+        self.commit("src/app.py", "print(2)\n", "change the app")
+        view = intake.StaleGit(self.root)
+        with mock.patch.object(intake.stages, "commit_signal",
+                               side_effect=lambda *args, **kw: setattr(view, "deadline", 0)):
+            self.assertIsNone(intake.stale(self.item(a), self.cfg, self.data(), self.root, NOW,
+                                           git=view))
+        self.assertEqual(intake.stale(self.item(a), self.cfg, self.data(), self.root, NOW),
+                         "a commit touched src/app.py")
 
     def test_a_git_that_fails_is_no_signal(self):
         a = self.waiting(stage="build", head=self.head)

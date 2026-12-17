@@ -44,8 +44,10 @@ Routes:
   PUT    /api/factory/config    -> validate and save settings (body: {config})
   POST   /api/factory/review    -> the operator's answer to an item waiting at
                                    decide (body: {id, action: accept|send-back|
-                                   remove, route?, groom?, note?}); the status,
-                                   plus settled: {item, action, stage, route, status}
+                                   remove, since, route?, groom?, note?}; since is
+                                   the board entry's stageSince, and 409 when the
+                                   item has moved since); the status, plus
+                                   settled: {item, action, stage, route, status}
 
 Only requests addressed to localhost are answered (the Host header must be
 127.0.0.1, localhost or [::1]), and a write that carries an Origin header must
@@ -124,7 +126,11 @@ def project_root(backlog_path: Path) -> Path:
 
 def review_args(body: dict) -> dict:
     """The keyword arguments for factory_intake.review from a request body,
-    with every type checked, so a bad body is refused before any lock."""
+    with every type checked, so a bad body is refused before any lock. The
+    rules on how the arguments combine, and the note's length after
+    stripping, are factory_intake.checked_note's: one copy of each rule.
+    `since` is required: the stageSince of the board entry the operator
+    acted on."""
     item_id = body.get("id")
     if not (isinstance(item_id, str) and item_id):
         raise core.BacklogError("id must be a non-empty string")
@@ -140,9 +146,13 @@ def review_args(body: dict) -> dict:
     note = body.get("note")
     if note is not None and not isinstance(note, str):
         raise core.BacklogError("note must be a string")
-    if note is not None and len(note) > core.CONCERN_MAX:
-        raise core.BacklogError(f"the note must be at most {core.CONCERN_MAX} characters")
-    return {"item_id": item_id, "action": action, "route": route, "groom": groom, "note": note}
+    since = body.get("since")
+    if not isinstance(since, str):
+        raise core.BacklogError("since must be a string: the stageSince of the item as "
+                                "you saw it")
+    note = factory_intake.checked_note(action, route, groom, note)
+    return {"item_id": item_id, "action": action, "route": route, "groom": groom, "note": note,
+            "since": since}
 
 
 _EDIT_VALUE_FIELDS = ("status", "priority")
@@ -491,12 +501,17 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                         self._note(e.line)              # the row was saved: note it
                         raise
                     self._note(result["line"])
-                    status = factory.status(path)
-                    status["settled"] = {k: result[k]
-                                         for k in ("item", "action", "stage", "route", "status")}
-                    self._send_json(200, status)
+                # After the lock: the status may spend seconds on git.
+                status = factory.status(path)
+                status["settled"] = {k: result[k]
+                                     for k in ("item", "action", "stage", "route", "status")}
+                self._send_json(200, status)
+            except factory_intake.Changed as e:
+                self._send_json(409, {"error": str(e)})
             except (core.BacklogError, OSError) as e:
                 self._send_json(400, {"error": str(e)})
+            except Exception as e:      # any other failure is answered, not dropped
+                self._send_json(500, {"error": f"the review failed: {e!r}"})
 
         def _add_kwargs(self, body: dict) -> dict:
             kwargs = self._kwargs_from_body(body)

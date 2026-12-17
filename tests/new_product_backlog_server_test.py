@@ -934,6 +934,24 @@ class FactoryCommitTest(_Served):
         self.assertEqual(self.git("status", "--porcelain").strip(), "")
 
 
+SEEN = "2026-12-10T11:00:00Z"     # the stageSince of an item FactoryReviewRouteTest.waiting makes
+
+
+def _flock_held(directory) -> bool:
+    """Whether anyone holds the backlog's write lock on `directory`."""
+    import fcntl
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
 class FactoryReviewRouteTest(_Served):
     """POST /api/factory/review: the operator's answer to a waiting item."""
 
@@ -971,7 +989,7 @@ class FactoryReviewRouteTest(_Served):
 
     def test_accept_returns_the_status_and_notes_the_commit(self):
         a = self.waiting()
-        status, body = self.raw({"id": a, "action": "accept"})
+        status, body = self.raw({"id": a, "action": "accept", "since": SEEN})
         self.assertEqual(status, 200, body)
         self.assertEqual(sorted(k for k in body if k != "settled"), STATUS_KEYS)
         self.assertEqual(body["settled"], {"item": a, "action": "accept", "stage": "build",
@@ -986,12 +1004,13 @@ class FactoryReviewRouteTest(_Served):
     def test_every_action_and_option(self):
         a, b, c = self.waiting(), self.waiting(), self.waiting()
         self.assertEqual(self.raw({"id": a, "action": "accept", "route": "needs-decisions",
-                                   "groom": False})[0], 200)
+                                   "groom": False, "since": SEEN})[0], 200)
         self.assertEqual(self.row(a)["factory"]["stage"], "questions")
         self.assertEqual(self.row(a)["notes"], "")
-        self.assertEqual(self.raw({"id": b, "action": "send-back", "note": "Check it."})[0], 200)
+        self.assertEqual(self.raw({"id": b, "action": "send-back", "note": "Check it.",
+                                   "since": SEEN})[0], 200)
         self.assertEqual(self.row(b)["factory"]["concern"], "Check it.")
-        self.assertEqual(self.raw({"id": c, "action": "remove"})[0], 200)
+        self.assertEqual(self.raw({"id": c, "action": "remove", "since": SEEN})[0], 200)
         self.assertNotIn("factory", self.row(c))
         self.assertEqual(factory_store.load_config(self.path)["stages"]["select"]["exclude"],
                          [c])
@@ -1006,11 +1025,18 @@ class FactoryReviewRouteTest(_Served):
             ({"id": 7, "action": "accept"}, "id must be"),
             ({"id": a, "action": "approve"}, "action must be accept, send-back or remove"),
             ({"id": a}, "action must be accept, send-back or remove"),
-            ({"id": a, "action": "accept", "route": "fast"}, "route must be one of"),
-            ({"id": a, "action": "accept", "groom": "no"}, "groom must be true or false"),
-            ({"id": a, "action": "send-back", "note": 5}, "note must be a string"),
-            ({"id": a, "action": "send-back", "note": "x" * 501},
+            ({"id": a, "action": "accept", "route": "fast", "since": SEEN}, "route must be one of"),
+            ({"id": a, "action": "accept", "groom": "no", "since": SEEN},
+             "groom must be true or false"),
+            ({"id": a, "action": "send-back", "note": 5, "since": SEEN}, "note must be a string"),
+            ({"id": a, "action": "send-back", "note": "x" * 501, "since": SEEN},
              "the note must be at most 500 characters"),
+            ({"id": a, "action": "accept"}, "since must be a string"),
+            ({"id": a, "action": "remove", "since": None}, "since must be a string"),
+            ({"id": a, "action": "accept", "since": 5}, "since must be a string"),
+            ({"id": a, "action": "send-back", "since": SEEN}, "a send-back needs a note"),
+            ({"id": a, "action": "remove", "groom": False, "since": SEEN},
+             "a route and groom=false go only with accept"),
         ]
         with core.write_lock(self.path):            # a bad body never waits for it
             for body, message in cases:
@@ -1023,17 +1049,18 @@ class FactoryReviewRouteTest(_Served):
 
     def test_a_refusal_from_the_review_is_a_400(self):
         a = self.waiting()
-        status, body = self.raw({"id": a, "action": "send-back"})
+        status, body = self.raw({"id": a, "action": "send-back", "since": SEEN})
         self.assertEqual(status, 400)
         self.assertIn("a send-back needs a note", body["error"])
-        status, body = self.raw({"id": "BL-999", "action": "remove"})
+        status, body = self.raw({"id": "BL-999", "action": "remove", "since": SEEN})
         self.assertEqual(status, 400)
         self.assertEqual(self.committer.lines, [])
 
     def test_a_cross_site_origin_is_refused(self):
         a = self.waiting()
         before = self.path.read_bytes()
-        status, body = self.raw({"id": a, "action": "remove"}, {"Origin": "http://evil.example"})
+        status, body = self.raw({"id": a, "action": "remove", "since": SEEN},
+                                {"Origin": "http://evil.example"})
         self.assertEqual(status, 403)
         self.assertEqual(body, {"error": "cross-site request refused"})
         self.assertEqual(self.path.read_bytes(), before)
@@ -1047,7 +1074,7 @@ class FactoryReviewRouteTest(_Served):
             return real(path)
 
         with mock.patch.object(core, "write_lock", counting):
-            status, body = self.raw({"id": a, "action": "accept"})
+            status, body = self.raw({"id": a, "action": "accept", "since": SEEN})
         self.assertEqual(status, 200, body)
         self.assertEqual(len(taken), 1)
 
@@ -1056,7 +1083,7 @@ class FactoryReviewRouteTest(_Served):
         result = {}
 
         def post():
-            result["r"] = self.raw({"id": a, "action": "accept"})
+            result["r"] = self.raw({"id": a, "action": "accept", "since": SEEN})
 
         with core.write_lock(self.path):
             worker = threading.Thread(target=post, daemon=True)
@@ -1070,11 +1097,69 @@ class FactoryReviewRouteTest(_Served):
     def test_a_config_that_cannot_be_saved_is_a_400_and_the_row_is_still_noted(self):
         a = self.waiting()
         with mock.patch.object(factory_store, "write_json", side_effect=OSError("read-only")):
-            status, body = self.raw({"id": a, "action": "remove"})
+            status, body = self.raw({"id": a, "action": "remove", "since": SEEN})
         self.assertEqual(status, 400)
         self.assertIn("could not be added to stages.select.exclude", body["error"])
         self.assertNotIn("factory", self.row(a))
         self.assertEqual(self.committer.lines, [f"factory: {a} removed"])
+
+    def test_a_since_that_is_not_the_items_is_a_409_that_writes_nothing(self):
+        a = self.waiting()
+        before = self.path.read_bytes()
+        for body in ({"id": a, "action": "accept", "since": "2026-12-09T08:00:00Z"},
+                     {"id": a, "action": "send-back", "note": "x", "since": ""},
+                     {"id": a, "action": "remove", "since": "2026-12-10T11:00:01Z"}):
+            with self.subTest(body=body):
+                status, answer = self.raw(body)
+                self.assertEqual(status, 409, answer)
+                self.assertEqual(answer["error"],
+                                 f"{a} changed since you looked (it is now at decide since "
+                                 f"{SEEN}); reload and decide again")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.committer.lines, [])
+
+    def test_the_note_is_measured_after_stripping(self):
+        a = self.waiting()
+        status, body = self.raw({"id": a, "action": "send-back", "note": " " + "x" * 500 + "  ",
+                                 "since": SEEN})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.row(a)["factory"]["concern"], "x" * 500)
+
+    def test_a_damaged_groom_record_is_answered(self):
+        a = self.waiting()
+        data = core.load(self.path)
+        obj = core.get_item(data, a)["factory"]
+        obj["groom"]["pending"] = {"changes": {"description": ["a list"]}}
+        core.set_factory(data, a, obj)
+        core.save(self.path, data)
+        status, body = self.raw({"id": a, "action": "accept", "since": SEEN})
+        self.assertEqual(status, 400)
+        self.assertIn(f"{a}: the groom record is damaged", body["error"])
+        self.assertEqual(self.committer.lines, [])
+
+    def test_any_exception_from_the_review_is_answered(self):
+        a = self.waiting()
+        with mock.patch.object(server.factory_intake, "review", side_effect=KeyError("commit")):
+            status, body = self.raw({"id": a, "action": "accept", "since": SEEN})
+        self.assertEqual(status, 500)
+        self.assertIn("KeyError", body["error"])
+        self.assertEqual(self.committer.lines, [])
+        status, body = self.raw({"id": a, "action": "accept", "since": SEEN})   # still serving
+        self.assertEqual(status, 200, body)
+
+    def test_the_status_is_worked_out_after_the_write_lock_is_released(self):
+        a = self.waiting()
+        seen, real = [], factory.status
+
+        def status(*args, **kw):
+            seen.append((self.committer.lock.locked(), _flock_held(self.path.parent)))
+            return real(*args, **kw)
+
+        with mock.patch.object(server.factory, "status", status):
+            code, body = self.raw({"id": a, "action": "accept", "since": SEEN})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(seen, [(False, False)])
+        self.assertEqual(body["settled"]["stage"], "build")
 
 
 if __name__ == "__main__":

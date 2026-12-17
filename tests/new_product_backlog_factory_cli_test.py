@@ -461,6 +461,34 @@ class FactoryReviewCliTest(_Cli):
         self.assertNotIn("factory", self.row(a))
         self.assertEqual(json.loads(self.ok("config"))["stages"]["select"]["exclude"], [a])
 
+    def test_since_names_the_review_the_operator_saw(self):
+        a = self.waiting()
+        before = self.path.read_bytes()
+        r = self.factory("review", a, "--accept", "--since", "2026-12-09T08:00:00Z")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.strip(),
+                         f"error: {a} changed since you looked (it is now at decide since "
+                         "2026-12-10T11:00:00Z); reload and decide again")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.ok("review", a, "--accept", "--since", "2026-12-10T11:00:00Z")
+                         .strip(), f"{a}: accepted, route operator-merges, now at build")
+
+    def test_the_help_says_what_no_since_means(self):
+        help_text = " ".join(self.ok("review", "BL-001", "--help").split())
+        self.assertIn("--since", help_text)
+        self.assertIn("acts on the item as it is now", help_text)
+
+    def test_an_item_closed_by_hand_is_refused_in_one_line(self):
+        a = self.waiting()
+        r = _run("edit", str(self.path), a, "--status", "discarded", env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.factory("review", a, "--accept")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.strip(),
+                         f"error: {a} is already discarded: the next tick closes it, or remove "
+                         "takes it out of the factory now")
+        self.assertEqual(self.ok("review", a, "--remove").strip(), f"{a}: removed")
+
     def test_exactly_one_action(self):
         a = self.waiting()
         before = self.path.read_bytes()

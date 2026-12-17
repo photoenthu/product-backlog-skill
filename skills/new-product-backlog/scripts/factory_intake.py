@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import copy
 import sys
+import threading
 import time
 from datetime import timedelta
 from pathlib import Path
@@ -278,8 +279,14 @@ class PartlyDone(core.BacklogError):
         self.line = line
 
 
-def _checked_note(action, route, groom, note):
-    """Refuse a wrong combination of arguments. The note, stripped."""
+class Changed(core.BacklogError):
+    """The item is not where the operator saw it: its stageSince is not the
+    `since` the action names. Nothing was written."""
+
+
+def checked_note(action, route, groom, note):
+    """Refuse a wrong combination of arguments. The note, stripped, and
+    measured after stripping. The server calls this too, before its lock."""
     if action not in REVIEW_ACTIONS:
         raise core.BacklogError("action must be accept, send-back or remove")
     if not isinstance(groom, bool):
@@ -322,7 +329,7 @@ def _proposed(obj: dict) -> dict:
 
 
 def review(backlog_path, item_id: str, action: str, now, by: str, route=None, groom=True,
-           note=None) -> dict:
+           note=None, since=None) -> dict:
     """The operator's answer to what the factory concluded about an item.
 
     accept: only for an item waiting at decide with a review. With `groom`,
@@ -333,12 +340,21 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     written to the triage record with confirmedBy `by`, and the item goes
     where it leads (questions or build). A done goes to done; a retire
     leaves the factory. Split and merge are refused: they are done by hand.
-    An item that matched a one-way door is never routed hands-off.
+    An item that matched a one-way door (in the triage record, the row
+    before the accept or the row after it) is never routed hands-off, and
+    the door is written into the triage record. A groom record damaged so
+    that its changes cannot be applied is refused, naming the way past it.
 
     send-back: any item in the factory goes to groom, with `note` as its
     concern and its review removed. remove: any item in the factory leaves
-    it (its records remembered, unless it is closed) and its id is added
-    once to stages.select.exclude.
+    it, its records remembered and its id added once to
+    stages.select.exclude. An item shipped or discarded by hand is only
+    removed: nothing is remembered or excluded, and accept and send-back
+    refuse it (the next tick closes it).
+
+    `since`, when given, is the item's stageSince as the operator saw it.
+    If the item has moved since (it entered a stage again, perhaps with a
+    new review), the action raises Changed and writes nothing.
 
     The caller holds core.write_lock, as for every row write the server makes
     inside writing(): this function takes no lock. One save of the row, then
@@ -349,13 +365,22 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     after the row was raises PartlyDone. Starts no run, and works whatever
     the factory's switch, stop file, hold or blackout window."""
     path = Path(backlog_path).resolve()
-    note = _checked_note(action, route, groom, note)
+    note = checked_note(action, route, groom, note)
+    if since is not None and not isinstance(since, str):
+        raise core.BacklogError("since must be a string")
     cfg = store.load_config(path)
     data = core.load(path)
     item = core.get_item(data, item_id)
     obj = item.get("factory")
     if not obj:
         raise core.BacklogError(f"{item_id} is not in the factory")
+    if since is not None and since != obj.get("stageSince"):
+        raise Changed(f"{item_id} changed since you looked (it is now at {obj.get('stage')} "
+                      f"since {obj.get('stageSince')}); reload and decide again")
+    closed = item.get("status") in CLOSED_STATUSES
+    if closed and action != "remove":
+        raise core.BacklogError(f"{item_id} is already {item['status']}: the next tick closes "
+                                "it, or remove takes it out of the factory now")
     fields = dict(_proposed(obj), groomApplied=False, agreed=False)
     trial = copy.deepcopy(data)
     if action == "accept":
@@ -375,13 +400,15 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
         core.set_factory(trial, item_id, dict(_staged(obj, "groom", now), concern=note))
         stage, chosen, summary = "groom", None, "sent back to groom"
     else:
-        if item.get("status") not in CLOSED_STATUSES:
+        if not closed:
             remember(path, item, now)
         core.set_factory(trial, item_id, None)
-        stage, chosen, summary = None, None, "removed and excluded from selection"
+        # A closed item is never selected, so it is not excluded either.
+        summary = "removed" if closed else "removed and excluded from selection"
+        stage, chosen = None, None
     core.save(path, trial)
     failed = None
-    if action == "remove":
+    if action == "remove" and not closed:
         exclude = cfg["stages"]["select"]["exclude"]
         if item_id not in exclude:
             exclude.append(item_id)
@@ -421,7 +448,7 @@ def _accept(data, item, cfg, now, by, route, groom) -> dict:
     if not isinstance(record, dict):
         raise core.BacklogError(f"{item_id} has no groom record to accept; send it back or "
                                 "remove it")
-    verdict = record["verdict"]
+    verdict = record.get("verdict")
     if verdict in BY_HAND:
         raise core.BacklogError(f"{item_id}: a {verdict} proposal is carried out by hand; "
                                 "send it back or remove it")
@@ -441,12 +468,7 @@ def _accept(data, item, cfg, now, by, route, groom) -> dict:
             reasons = ", ".join(obj["review"].get("reasons") or [])
             raise core.BacklogError(f"{item_id} has no route to accept ({reasons}): choose one")
     before = stages.basis_hashes(item, data)
-    edits = {}
-    pending = record.get("pending") if isinstance(record.get("pending"), dict) else {}
-    if groom and pending:
-        changes = pending.get("changes")
-        changes = stages.effective_changes(changes, item) if isinstance(changes, dict) else {}
-        edits = stages.groom_edits(item, dict(pending, changes=changes), str(record["at"])[:10])
+    edits = _groom_edits(item, record) if groom else {}
     if edits:
         try:
             core.edit_item(data, item_id, **edits)
@@ -470,9 +492,11 @@ def _accept(data, item, cfg, now, by, route, groom) -> dict:
         placed = stages.place_after_groom(dict(after, factory=fresh), cfg, now)
     else:
         chosen = route or proposed
-        # The row before the accept counts too: accepting a rewrite that
-        # drops a door's words must not open that door.
-        door = (triage.get("door") or triage_stage.item_door(item, cfg)
+        # A door in any of three places is a match: the triage record, the
+        # row as it was before the accept (with the groom's waiting text),
+        # and the row as the accept leaves it. Accepting a rewrite that drops
+        # a door's words must not open that door.
+        door = (triage_stage._recorded_door(obj) or triage_stage.item_door(item, cfg)
                 or triage_stage.item_door(dict(after, factory=fresh), cfg))
         if door and chosen == "hands-off":
             if route is not None:
@@ -481,6 +505,8 @@ def _accept(data, item, cfg, now, by, route, groom) -> dict:
                     "is never routed hands-off; choose operator-merges or needs-decisions")
             chosen = "operator-merges"
         fresh["triage"] = dict(triage, route=chosen, confirmedBy=by)
+        if door:
+            fresh["triage"]["door"] = copy.deepcopy(door)  # every later placement sees it
         placed = triage_stage.place_after_triage(dict(after, factory=fresh), cfg, now)
         result.update(route=chosen, door=door["name"] if door else None)
     if placed is None or placed["stage"] not in ("questions", "build", "done"):
@@ -490,6 +516,62 @@ def _accept(data, item, cfg, now, by, route, groom) -> dict:
     core.set_factory(data, item_id, _entered(fresh, placed["stage"], placed["factory"], now))
     result["stage"] = placed["stage"]
     return result
+
+
+def _pending_problem(pending):
+    """What is wrong with a groom record's waiting changes, by hand or
+    otherwise, as a short phrase; None when Accept can apply them."""
+    changes = pending.get("changes")
+    if changes is not None:
+        if not isinstance(changes, dict):
+            return "changes is not an object"
+        for key in ("name", "description"):
+            if key in changes and not isinstance(changes[key], str):
+                return f"changes.{key} is not text"
+        for key in ("addDependencies", "removeDependencies"):
+            refs = changes.get(key)
+            if key in changes and not (isinstance(refs, list)
+                                       and all(isinstance(r, str) for r in refs)):
+                return f"changes.{key} is not a list of ids"
+    if pending.get("notes") is not None and not isinstance(pending["notes"], str):
+        return "notes is not text"
+    if pending.get("brief") is not None and not isinstance(pending["brief"], dict):
+        return "brief is not an object"
+    status = pending.get("status")
+    if status not in (None, "shipped", "discarded"):
+        return "status is not shipped or discarded"
+    if status == "shipped" and not (isinstance(pending.get("commit"), str)
+                                    and pending["commit"].strip()):
+        return "a shipped status has no commit"
+    return None
+
+
+def _groom_edits(item, record) -> dict:
+    """The edits that apply the record's waiting changes to the row as it is
+    now, through the same code as the groom stage. A record damaged so that
+    they cannot be built raises BacklogError naming the item and the way
+    past it."""
+    pending = record.get("pending")
+    if not pending:
+        return {}
+    problem = (_pending_problem(pending) if isinstance(pending, dict)
+               else "pending is not an object")
+    edits = {}
+    if problem is None:
+        try:
+            changes = pending.get("changes")
+            changes = stages.effective_changes(changes, item) if changes else {}
+            edits = stages.groom_edits(item, dict(pending, changes=changes),
+                                       str(record["at"])[:10])
+        except core.BacklogError as e:
+            problem = str(e)
+        except (KeyError, TypeError, AttributeError, ValueError) as e:
+            problem = repr(e)
+    if problem is None:
+        return edits
+    way = ("send it back or remove it" if record.get("verdict") in NO_ROUTE
+           else "accept without the groom changes (--no-groom), send it back or remove it")
+    raise core.BacklogError(f"{item['id']}: the groom record is damaged ({problem}); {way}")
 
 
 def _refresh_basis(record, before_item, after_item, data, before) -> None:
@@ -538,6 +620,33 @@ class StaleGit:
         return self._head
 
 
+# The commit signals already worked out at one HEAD of one project, keyed by
+# (item id, the head the groom saw, its likely files). The editor polls the
+# board every 30 seconds, and its own commits are what move HEAD, so most
+# polls would otherwise run the same git log again. Dropped when HEAD moves.
+_SIGNALS = {"at": None, "found": {}}
+_SIGNALS_LOCK = threading.Lock()
+
+
+def _commit_signal(root, head, item_id, seen, paths, git):
+    """stages.commit_signal for the item, worked out once per HEAD. A signal
+    the deadline cut short is not kept."""
+    at, key = (str(root), head), (item_id, seen, tuple(paths))
+    with _SIGNALS_LOCK:
+        if _SIGNALS["at"] != at:
+            _SIGNALS.update(at=at, found={})
+        if key in _SIGNALS["found"]:
+            return _SIGNALS["found"][key]
+    if git.left() <= 0:
+        return None
+    signal = stages.commit_signal(root, seen, paths, deadline=git.deadline)
+    if git.left() > 0:
+        with _SIGNALS_LOCK:
+            if _SIGNALS["at"] == at:
+                _SIGNALS["found"][key] = signal
+    return signal
+
+
 def stale(item, cfg, data, root, now, git=None):
     """Why the groom of an item waiting at decide, questions or build may be
     out of date, or None. The signal regroom_reason would give once the
@@ -548,8 +657,9 @@ def stale(item, cfg, data, root, now, git=None):
 
     Cheap, and never raises: the hashes are in memory, and the commit signal
     runs git only when HEAD (read once through `git`, a StaleGit shared by a
-    whole board) differs from the commit the groom saw, and only before its
-    deadline. Any git failure is no signal."""
+    whole board) differs from the commit the groom saw, only before its
+    deadline, and only once per HEAD for the same item and files. Any git
+    failure is no signal."""
     try:
         obj = item.get("factory") or {}
         if obj.get("stage") not in WAITING_STAGES:
@@ -570,9 +680,9 @@ def stale(item, cfg, data, root, now, git=None):
             return None
         git = git or StaleGit(root)
         head = git.head()
-        if head is None or head == seen or git.left() <= 0:
+        if head is None or head == seen:
             return None
-        return stages.commit_signal(root, seen, paths, deadline=git.deadline)
+        return _commit_signal(root, head, item.get("id"), seen, paths, git)
     except (TypeError, ValueError, AttributeError, KeyError, OSError):
         return None
 
