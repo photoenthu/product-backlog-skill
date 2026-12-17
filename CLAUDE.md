@@ -456,6 +456,25 @@ arrive with sub-projects 4 to 6.
   next tick. A test that ticks with a mode switched on and no `stages=` or `jobs=` (or no
   patch of `factory_stages.STAGES` / `JOBS`) asks the real handlers: keep the stage off, or
   patch the registry on purpose.
+- **A launcher commit that git refuses is recorded, never raised.** `factory._commit` returns
+  the committer's status and, given the tick's state, sets `state["commitFailed"]` and writes
+  one `commit-failed` event when the reason changes; a clean commit clears it. Status, doctor
+  and the tab read it. Pass the state at every new call site, or a failing hook goes unseen.
+- **`input_hash` leaves out the factory's own writes.** It hashes each item's description
+  through `without_brief` and not its `priority`, so a groom's brief and the job's own applied
+  priorities do not make the job due again the next day. Mode `on` stores no hash when a
+  change was cut short of its target, so the next day runs again. Goals and learnings stay in.
+- **Accept never writes a rewrite over the operator's text.** `_accept` refuses a pending
+  name or description change when the item's hash differs from the groom record's
+  `basis.item`; additive edits still go through. `intake.stale` marks a changed item at once;
+  `_regroom` keeps the age gate for every signal. Different on purpose: one guards a write,
+  the other decides whether to spend a run.
+- **A `done` item that is open again goes back to `groom`** (`close_finished`, with
+  `REOPENED_CONCERN` as its concern and its records kept). That is how the operator undoes an
+  unattended `done`.
+- **A retry carries `previousProblem`**: the item's `lastError` (groom, triage) or the job's
+  error for the day (added by the engine in `_prepared_input`, since a job's `input` gets no
+  state). The prompts treat it as data.
 
 ## `gitsync.py`: commit by explicit path, only ever
 
