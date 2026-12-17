@@ -29,6 +29,16 @@ Checked against Claude Code 2.1.327 on 2026-12-14 and 2026-12-15:
   That 3,705 was in an empty folder. The project's own CLAUDE.md and project
   skills still load: on 2026-12-17 the probe used 18,381 tokens in this repo
   and 35,878 in a project with a 65 KB CLAUDE.md.
+Checked on 2026-12-17, same version:
+  with --json-schema <schema> the result line also carries
+    "structured_output": {...}   (an object that matches the schema; "result"
+                                  holds the same JSON as a string)
+  a retry is a line {"type": "system", "subtype": "api_retry", "attempt": 1,
+    "max_retries": 10, "retry_delay_ms": 569, "error_status": null, "error": "unknown"};
+    error_status is null with no network, else an HTTP status
+  a failing call's assistant line can carry a top-level error name:
+    {"type": "assistant", "error": "authentication_failed", "message": {...}}
+    ("model_not_found" for a model that does not exist)
 
 Three things here keep a run on the subscription and under control:
   - the environment is rebuilt from a short allow-list, so ANTHROPIC_API_KEY
@@ -126,6 +136,8 @@ def build_argv(spec: dict) -> list:
         argv += ["--tools", spec["tools"]]
     if spec.get("settings"):
         argv += ["--settings", str(spec["settings"])]
+    if "jsonSchema" in spec:
+        argv += ["--json-schema", json.dumps(spec["jsonSchema"], separators=(",", ":"))]
     return argv
 
 
@@ -140,6 +152,10 @@ class StreamReader:
         self.first_meter = None
         self.meter = None
         self.result = None
+        self.structured = None       # the result line's structured_output, when an object
+        self.retries = 0             # api_retry lines seen
+        self.retry_status = None     # the last api_retry line's error_status
+        self.assistant_error = None  # the last assistant line's error name, if it had one
         self._offset = 0
         self._partial = b""
         self._skipping = False       # inside a line that passed MAX_LINE_BYTES
@@ -199,8 +215,16 @@ class StreamReader:
                 self.meter = info
                 if self.first_meter is None:
                     self.first_meter = info
+        elif kind == "system" and obj.get("subtype") == "api_retry":
+            self.retries += 1
+            self.retry_status = obj.get("error_status")
+        elif kind == "assistant":
+            error = obj.get("error")
+            self.assistant_error = error if isinstance(error, str) else None
         elif kind == "result":
             self.result = obj
+            structured = obj.get("structured_output")
+            self.structured = structured if isinstance(structured, dict) else None
 
 
 def violation(reader, spec, ended: bool = False):
@@ -287,7 +311,10 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
 
     `startError` says why a run never started: "cwd" (its working directory
     does not exist), "binary" (claude is missing or cannot be executed) or
-    "other"; None once it has started."""
+    "other"; None once it has started. `structured` is the result line's
+    structured_output (an object, else None); `apiRetries` counts the
+    api_retry lines, `apiRetryStatus` is the last one's error_status, and
+    `assistantError` is the last assistant line's error name."""
     if os.environ.get(NO_REAL_RUNS_ENV) and not spec.get("binary"):
         raise RuntimeError(f"refusing to start a real run: {NO_REAL_RUNS_ENV} is set")
     started = time.monotonic()
@@ -300,7 +327,10 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
                 "durationMs": int((time.monotonic() - started) * 1000),
                 "result": result, "error": error, "stderr": _tail(stderr),
                 "meter": reader.meter, "firstMeter": reader.first_meter,
-                "violation": found, "tooLarge": too_large, "startError": start_error}
+                "violation": found, "tooLarge": too_large, "startError": start_error,
+                "structured": reader.structured, "apiRetries": reader.retries,
+                "apiRetryStatus": reader.retry_status,
+                "assistantError": reader.assistant_error}
 
     if not os.path.isdir(str(spec["cwd"])):
         return done(None, False, None,

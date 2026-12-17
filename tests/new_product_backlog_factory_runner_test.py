@@ -121,6 +121,16 @@ if prompt == "nomcp":
     emit({"type": "system", "subtype": "init", "apiKeySource": "none"})
     emit(RESULT)
     sys.exit(0)
+if prompt == "structured":
+    emit(INIT)
+    for n in (1, 2):
+        emit({"type": "system", "subtype": "api_retry", "attempt": n, "max_retries": 10,
+              "retry_delay_ms": 569, "error_status": 529, "error": "unknown"})
+    emit({"type": "assistant", "error": "authentication_failed", "message": {}})
+    emit({"type": "result", "subtype": "success", "is_error": False,
+          "result": json.dumps({"verdict": "stands"}),
+          "structured_output": {"verdict": "stands"}})
+    sys.exit(0)
 emit(INIT)
 emit(meter(0.10))
 if prompt == "twometers":
@@ -216,6 +226,21 @@ class RunnerTest(unittest.TestCase):
         self.assertNotIn("--settings", plain)
         self.assertNotIn("--bare", plain)
         self.assertEqual(plain[plain.index("--permission-mode") + 1], "manual")
+
+    def test_a_run_reports_structured_output_retries_and_the_assistant_error(self):
+        done = runner.run(self.spec("structured"))
+        self.assertIsNone(done["error"])
+        self.assertEqual(done["structured"], {"verdict": "stands"})
+        self.assertEqual((done["apiRetries"], done["apiRetryStatus"], done["assistantError"]),
+                         (2, 529, "authentication_failed"))
+        plain = runner.run(self.spec())
+        self.assertEqual((plain["structured"], plain["apiRetries"], plain["apiRetryStatus"],
+                          plain["assistantError"]), (None, 0, None, None))
+
+    def test_a_run_that_never_started_still_reports_the_four_values(self):
+        done = runner.run(self.spec(cwd=str(self.dir / "gone")))
+        self.assertEqual((done["structured"], done["apiRetries"], done["apiRetryStatus"],
+                          done["assistantError"]), (None, 0, None, None))
 
     def test_a_normal_run_reports_its_meter(self):
         done = runner.run(self.spec())
@@ -389,6 +414,18 @@ class RunnerTest(unittest.TestCase):
         i = argv.index("--plugin-dir")
         self.assertEqual(argv[i:i + 4], ["--plugin-dir", "/a", "--plugin-dir", "/b"])
         self.assertEqual(argv[argv.index("--mcp-config") + 1], "/x.json")
+
+    def test_a_json_schema_is_passed_compact(self):
+        base = {"prompt": "p", "model": "m", "maxTurns": 1, "maxBudgetUsd": 1,
+                "sessionId": "s", "binary": "claude"}
+        self.assertNotIn("--json-schema", runner.build_argv(base))
+        schema = {"type": "object", "properties": {"verdict": {"type": "string"}},
+                  "required": ["verdict"]}
+        argv = runner.build_argv(dict(base, jsonSchema=schema))
+        value = argv[argv.index("--json-schema") + 1]
+        self.assertEqual(value, '{"type":"object","properties":{"verdict":{"type":"string"}},'
+                                '"required":["verdict"]}')
+        self.assertEqual(json.loads(value), schema)
 
     def test_a_run_past_its_time_limit_is_killed(self):
         beats = []
@@ -637,6 +674,33 @@ class StreamReaderTest(unittest.TestCase):
         self.write(line({"type": "x"}) * 50000 + line({"type": "result", "n": 7}))
         self.assertTrue(r.feed(self.f))
         self.assertEqual(r.result, {"type": "result", "n": 7})
+
+    def test_structured_output_retries_and_the_assistant_error(self):
+        r = runner.StreamReader()
+        self.assertEqual((r.structured, r.retries, r.retry_status, r.assistant_error),
+                         (None, 0, None, None))
+        retry = {"type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 10,
+                 "retry_delay_ms": 569, "error_status": None, "error": "unknown"}
+        self.write(line(retry) + line(dict(retry, attempt=2, error_status=529))
+                   + line(dict(retry, attempt=3, error_status=None))
+                   + line({"type": "system", "subtype": "init", "apiKeySource": "none",
+                           "mcp_servers": []})
+                   + line({"type": "assistant", "error": "model_not_found", "message": {}})
+                   + line({"type": "result", "subtype": "success", "result": '{"a": 1}',
+                           "structured_output": {"a": 1}}))
+        r.feed(self.f)
+        self.assertEqual((r.structured, r.retries, r.retry_status, r.assistant_error),
+                         ({"a": 1}, 3, None, "model_not_found"))
+
+    def test_only_objects_and_strings_are_kept(self):
+        r = runner.StreamReader()
+        self.write(line({"type": "assistant", "error": "authentication_failed"})
+                   + line({"type": "assistant", "error": {"name": "x"}, "message": {}})
+                   + line({"type": "result", "structured_output": [1, 2]}))
+        r.feed(self.f)
+        self.assertIsNone(r.assistant_error)        # the last assistant line carried none
+        self.assertIsNone(r.structured)
+        self.assertEqual(r.result["structured_output"], [1, 2])
 
     def test_only_the_first_init_counts(self):
         r = runner.StreamReader()

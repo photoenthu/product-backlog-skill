@@ -68,19 +68,33 @@ SUSPECT_MAX_HOURS = 24    # a failure the probe has not judged by then is counte
 RESERVE_REPROBE_MINUTES = 240   # while refused by the reserve, the meter is re-read this seldom
 BUDGET_CHECKS = ("reserve", "share")
 
+HANDLER_KEYS = core.FACTORY_RECORD_KEYS     # factory keys a handler's next may set
+HANDLER_EDITS = ("name", "description", "dependencies", "notes", "status", "artifacts")
+STAGE_KEYS = ("lastError", "parkedFrom", "parkedReason", "review")   # cleared on leaving a stage
+MAX_RESULT_BYTES = 256 * 1024   # a stage result, as a file or as compact JSON
+
 STAGES: dict = {}
 """Stage name -> handler. Empty in this release; each later sub-project
-registers the stages it builds. A handler is a dict of three callables:
+registers the stages it builds. A handler is a dict of three callables and
+one optional key:
 
   "spec":     (item: dict, cfg: dict, result_path: Path) -> dict
               The run to start: prompt, model, maxTurns, maxBudgetUsd and
-              timeoutSeconds, plus optional cwd, tools, settings and
-              permissionMode (see factory_runner). The prompt must tell the
-              skill to write its result as JSON to result_path.
-  "validate": (result: dict) -> list[str]
-              Problems with that result. Empty means it is acceptable.
-  "next":     (item: dict, result: dict) -> str
-              The stage the item moves to.
+              timeoutSeconds, plus optional cwd, tools, settings,
+              permissionMode and jsonSchema (see factory_runner).
+  "result":   optional. "structured": the result is the run's
+              structured_output (the spec sets jsonSchema). Absent: the
+              prompt must tell the skill to write its result as JSON to
+              result_path. Either way at most MAX_RESULT_BYTES.
+  "validate": (result: dict, item: dict) -> list[str]
+              Problems with that result, for the row as it was loaded for
+              the run. Empty means it is acceptable.
+  "next":     (item: dict, result: dict) -> str | dict
+              The stage the item moves to, or {"stage": name, "factory":
+              {...}, "edits": {...}}: "factory" sets keys in HANDLER_KEYS on
+              the row's factory object (None removes one), "edits" changes
+              the item fields in HANDLER_EDITS. Both are written with the
+              stage change, in one save. Anything else is a failed attempt.
 """
 
 
@@ -621,7 +635,8 @@ def _next_item(path, cfg, now, stages, state=None):
         spec.setdefault("cwd", str(_project_root(path)))
         spec["resultPath"] = str(result_path)
         return {"kind": "item", "stage": stage, "item": item["id"], "runId": run_id,
-                "handler": stages[stage], "resultPath": str(result_path), "spec": spec}
+                "handler": stages[stage], "resultPath": str(result_path), "spec": spec,
+                "row": item}
     return None
 
 
@@ -643,6 +658,8 @@ def _bad_spec_key(spec: dict):
     if not (isinstance(budget, (int, float)) and not isinstance(budget, bool)
             and math.isfinite(budget) and budget > 0):
         return "maxBudgetUsd"
+    if "jsonSchema" in spec and not isinstance(spec["jsonSchema"], dict):
+        return "jsonSchema"
     return None
 
 
@@ -835,16 +852,17 @@ def _judge(path, work, done):
     if work["kind"] == "probe":
         ok, why = probe_verdict(done)
         return ("ok", None, None) if ok else ("failed", why, None)
+    kind = work["handler"].get("result")
+    if kind == "structured":
+        stage_result, why = _structured_result(done)
+    elif kind is None:
+        stage_result, why = _result_file(work["resultPath"])
+    else:
+        stage_result, why = None, f"the handler names an unknown result kind: {kind!r}"
+    if why is not None:
+        return "invalid-result", why, None
     try:
-        stage_result = json.loads(Path(work["resultPath"]).read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return "invalid-result", "the run wrote no result file", None
-    except (OSError, ValueError) as e:
-        return "invalid-result", f"the result file could not be read as JSON: {e}", None
-    if not isinstance(stage_result, dict):
-        return "invalid-result", "the result file must hold a JSON object", None
-    try:
-        problems = work["handler"]["validate"](stage_result)
+        problems = work["handler"]["validate"](stage_result, work["row"])
     except Exception as e:
         return "invalid-result", f"validate raised: {type(e).__name__}: {e}", None
     if not (isinstance(problems, list) and all(isinstance(p, str) for p in problems)):
@@ -852,6 +870,43 @@ def _judge(path, work, done):
     if problems:
         return "invalid-result", "; ".join(problems), None
     return "ok", None, stage_result
+
+
+def _result_file(result_path):
+    """(result, None) from the run's result file, else (None, why). The read
+    is bounded: a file past MAX_RESULT_BYTES is refused unread."""
+    try:
+        with open(result_path, "rb") as f:
+            raw = f.read(MAX_RESULT_BYTES + 1)
+    except FileNotFoundError:
+        return None, "the run wrote no result file"
+    except OSError as e:
+        return None, f"the result file could not be read as JSON: {e}"
+    if len(raw) > MAX_RESULT_BYTES:
+        return None, f"the result file is over {MAX_RESULT_BYTES} bytes"
+    try:
+        result = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as e:   # deep nesting fits under the size limit
+        return None, f"the result file could not be read as JSON: {e}"
+    if not isinstance(result, dict):
+        return None, "the result file must hold a JSON object"
+    return result, None
+
+
+def _structured_result(done):
+    """(result, None) from the run's structured_output, else (None, why)."""
+    result = done.get("structured")
+    if result is None:
+        return None, "the run returned no structured result"
+    if not isinstance(result, dict):
+        return None, "the structured result must be a JSON object"
+    try:
+        size = len(json.dumps(result, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    except (ValueError, TypeError, RecursionError):
+        return None, "the structured result could not be measured as JSON"
+    if size > MAX_RESULT_BYTES:
+        return None, f"the structured result is over {MAX_RESULT_BYTES} bytes"
+    return result, None
 
 
 MAX_ROW_TEXT = 500      # lastError and parkedReason are committed with the row
@@ -882,25 +937,34 @@ def _settle(path, cfg, work, outcome, error, stage_result, now):
         state = dict(item.get("factory") or {})
         if state.get("stage") != stage:
             return outcome, error, None           # the operator moved it meanwhile
-        target = None
         if outcome == "ok":
             try:
-                target = work["handler"]["next"](item, stage_result)
+                # A copy: a handler that changed the row it was given would
+                # otherwise change what is saved.
+                answer = work["handler"]["next"](copy.deepcopy(item), stage_result)
             except Exception as e:
                 outcome, error = "invalid-result", f"next raised: {type(e).__name__}: {e}"
             else:
-                if target not in core.FACTORY_STAGES:
-                    outcome = "invalid-result"
-                    error = f"the handler named an unknown stage: {target!r}"
-                elif target == stage:
-                    outcome = "invalid-result"
-                    error = "next returned the item's own stage"
+                try:
+                    target, record, edits = _read_answer(answer, stage)
+                except _BadAnswer as e:
+                    outcome, error = "invalid-result", str(e)
         attempts = dict(state.get("attempts") or {})
         if outcome == "ok":
-            state = {"stage": target, "stageSince": store.iso(now), "attempts": attempts}
-            kind, extra = "stage-advanced", {"to": target}
-            line = f"factory: {item_id} {stage} -> {target}"
-        else:
+            # Applied to a copy, so that a change the core refuses writes nothing.
+            trial = copy.deepcopy(data)
+            try:
+                if edits:
+                    core.edit_item(trial, item_id, **edits)
+                core.set_factory(trial, item_id, _entered(state, target, record, now))
+            except core.BacklogError as e:
+                outcome = "invalid-result"
+                error = "the handler's result was refused: " + " ".join(str(e).split())
+            else:
+                data = trial
+                kind, extra = "stage-advanced", {"to": target}
+                line = f"factory: {item_id} {stage} -> {target}"
+        if outcome != "ok":
             why = _cap(error or outcome)
             attempts[stage] = attempts.get(stage, 0) + 1
             state["attempts"] = attempts
@@ -914,9 +978,70 @@ def _settle(path, cfg, work, outcome, error, stage_result, now):
             else:
                 kind, extra = "stage-failed", {"attempts": attempts[stage], "error": why}
                 line = f"factory: {item_id} {stage} failed, will retry"
-        core.set_factory(data, item_id, state)
+            core.set_factory(data, item_id, state)
         core.save(path, data)
     return outcome, error, (kind, extra, line)
+
+
+class _BadAnswer(Exception):
+    """What a handler's next returned cannot be applied."""
+
+
+def _read_answer(answer, stage):
+    """(target, record, edits) from what a handler's next returned: a stage
+    name, or {"stage", "factory", "edits"}. Raises _BadAnswer naming what is
+    wrong; the core judges the values themselves when they are written."""
+    record, edits = {}, {}
+    if isinstance(answer, dict):
+        unknown = [str(k) for k in answer if k not in ("stage", "factory", "edits")]
+        if unknown:
+            raise _BadAnswer("next returned unknown key(s): " + ", ".join(unknown))
+        record = answer.get("factory", {})
+        edits = answer.get("edits", {})
+        if not isinstance(record, dict):
+            raise _BadAnswer("next's factory must be an object")
+        refused = [str(k) for k in record if k not in HANDLER_KEYS]
+        if refused:
+            raise _BadAnswer("next may not set factory key(s): " + ", ".join(refused))
+        if not isinstance(edits, dict):
+            raise _BadAnswer("next's edits must be an object")
+        refused = [str(k) for k in edits if k not in HANDLER_EDITS]
+        if refused:
+            raise _BadAnswer("next may not edit: " + ", ".join(refused))
+        for key, value in edits.items():
+            wanted = list if key in ("dependencies", "artifacts") else str
+            if not isinstance(value, wanted):
+                raise _BadAnswer(f"next's edit of {key} must be a "
+                                 + ("list" if wanted is list else "string"))
+        try:    # also a copy, so the handler keeps no hold on what is written
+            record, edits = json.loads(json.dumps([record, edits], allow_nan=False))
+        except (TypeError, ValueError, RecursionError):
+            raise _BadAnswer("next returned data that is not plain JSON") from None
+        target = answer.get("stage")
+    else:
+        target = answer
+    if target not in core.FACTORY_STAGES:
+        raise _BadAnswer(f"the handler named an unknown stage: {target!r}")
+    if target == stage:
+        raise _BadAnswer("next returned the item's own stage")
+    return target, record, edits
+
+
+def _entered(state, target, record, now):
+    """The factory object after a successful move to `target`: the old one,
+    less what belonged to the stage left, with the target's attempt count
+    reset and the handler's record keys merged in (None removes one)."""
+    out = {k: v for k, v in state.items() if k not in STAGE_KEYS}
+    attempts = dict(out.get("attempts") or {})
+    if target in attempts:
+        attempts[target] = 0
+    out.update(stage=target, stageSince=store.iso(now), attempts=attempts)
+    for key, value in record.items():
+        if value is None:
+            out.pop(key, None)
+        else:
+            out[key] = value
+    return out
 
 
 def _announce(path, note, item_id, stage, now) -> None:
@@ -1135,13 +1260,17 @@ def _clear_operator_hold(path, by: str, now):
 
 def set_stage(backlog_path, item_id: str, stage: str, now: datetime | None = None) -> dict:
     """Put an item at a stage: entering the factory, moving it, or unparking
-    it. Attempt counts start again. Returns the item."""
+    it. Attempt counts start again. The record (what the stages found) is
+    kept; what belonged to the stage left, the review and the operator's
+    concern are cleared. Returns the item."""
     path = Path(backlog_path).resolve()
     now = now or store.now_utc()
     with core.write_lock(path):
         data = core.load(path)
-        item = core.set_factory(data, item_id, {
-            "stage": stage, "stageSince": store.iso(now), "attempts": {}})
+        old = core.get_item(data, item_id).get("factory") or {}
+        state = {k: v for k, v in old.items() if k not in STAGE_KEYS + ("concern",)}
+        state.update(stage=stage, stageSince=store.iso(now), attempts={})
+        item = core.set_factory(data, item_id, state)
         core.save(path, data)
     events.append(path, "stage-set", now=now, item=item_id, stage=stage)
     return item
@@ -1179,11 +1308,13 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         state = item.get("factory")
         if not state:
             continue
-        board.setdefault(state["stage"], []).append({
+        entry = {
             "id": item["id"], "name": item["name"], "priority": item["priority"],
             "stageSince": state["stageSince"], "attempts": state.get("attempts", {}),
             "lastError": state.get("lastError"), "parkedFrom": state.get("parkedFrom"),
-            "parkedReason": state.get("parkedReason")})
+            "parkedReason": state.get("parkedReason")}
+        entry.update({k: state[k] for k in core.FACTORY_RECORD_KEYS if k in state})
+        board.setdefault(state["stage"], []).append(entry)
     try:
         figures = governor.budget(path, cfg["governor"], machine.read_meter(), now)
     except (OSError, core.BacklogError):

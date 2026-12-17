@@ -603,7 +603,7 @@ def handler(target="triage", problems=None):
         "spec": lambda item, cfg, result_path: {
             "prompt": f"groom {item['id']} and write {result_path}", "model": "opus",
             "maxTurns": 40, "maxBudgetUsd": 5, "timeoutSeconds": 900},
-        "validate": lambda result: list(problems or []),
+        "validate": lambda result, item: list(problems or []),
         "next": lambda item, result: target,
     }
 
@@ -915,7 +915,9 @@ class HandlerFailureTest(Project):
                  ("maxBudgetUsd", lambda o: o.update(maxBudgetUsd=float("nan"))),
                  ("maxBudgetUsd", lambda o: o.update(maxBudgetUsd=float("inf"))),
                  ("maxBudgetUsd", lambda o: o.update(maxBudgetUsd=True)),
-                 ("maxBudgetUsd", lambda o: o.update(maxBudgetUsd=0)))
+                 ("maxBudgetUsd", lambda o: o.update(maxBudgetUsd=0)),
+                 ("jsonSchema", lambda o: o.update(jsonSchema='{"type": "object"}')),
+                 ("jsonSchema", lambda o: o.update(jsonSchema=None)))
         for n, (key, mutate) in enumerate(cases):
             with self.subTest(key=key, n=n):
                 data = core.load(self.path)
@@ -979,7 +981,7 @@ class HandlerFailureTest(Project):
 
     def bad_validate_for_a(self, answer):
         good_handler = handler()
-        return {"groom": dict(good_handler, validate=lambda r: answer)}
+        return {"groom": dict(good_handler, validate=lambda r, item: answer)}
 
     def test_validate_that_does_not_return_a_list_of_strings_is_invalid(self):
         for answer in (None, "looks fine", ("a",), [1], {"a": 1}, True):
@@ -1001,7 +1003,7 @@ class HandlerFailureTest(Project):
     def test_a_later_item_still_runs_after_one_that_keeps_failing_validation(self):
         b = self.add("B")
         good_handler = handler()
-        stages = {"groom": dict(good_handler, validate=lambda r: None)}
+        stages = {"groom": dict(good_handler, validate=lambda r, item: None)}
         self.tick(self.writes(), stages=stages)
         self.tick(self.writes(), stages=stages, now=NOW + timedelta(minutes=10))
         self.assertEqual(self.factory_of(self.a)["stage"], "parked")
@@ -1068,6 +1070,259 @@ class StageRecoverTest(Project):
         self.assertIsNone(self.state()["run"])
         self.assertEqual(self.types(), ["run-abandoned"])
         self.assertEqual(core.get_item(core.load(self.path), a)["factory"]["attempts"], {})
+
+
+GROOM = {"at": "2026-12-14T15:00:00Z", "run": "r-1", "verdict": "stands",
+         "summary": "Still valid."}
+TRIAGE = {"at": "2026-12-14T15:10:00Z", "run": "r-2", "route": "hands-off"}
+
+
+def answering(answer):
+    """A handler whose next returns `answer` (a stage name or a dict)."""
+    return dict(handler(), next=lambda item, result: answer)
+
+
+def structured(target="triage"):
+    """A handler that reports through --json-schema."""
+    return dict(handler(target), result="structured")
+
+
+class RecordTest(Project):
+    """A stage change keeps the record; a handler may return data and edits."""
+
+    def setUp(self):
+        Project.setUp(self)
+        self.configure(enabled=True, probe=NO_PROBE)
+        self.a = self.add("A")
+
+    add = StageTest.add
+    writes = StageTest.writes
+    factory_of = StageTest.factory_of
+
+    def put(self, item_id, factory_object):
+        data = core.load(self.path)
+        core.set_factory(data, item_id, factory_object)
+        core.save(self.path, data)
+
+    def item(self, item_id):
+        return core.get_item(core.load(self.path), item_id)
+
+    def test_a_record_set_at_groom_survives_two_transitions_and_a_failure(self):
+        stages = {"groom": answering({"stage": "triage", "factory": {"groom": GROOM}}),
+                  "triage": handler("build"), "build": handler("verify")}
+        self.assertEqual(self.tick(self.writes(), stages=stages)["result"], "ok")
+        self.assertEqual(self.tick(self.writes(), stages=stages,
+                                   now=NOW + timedelta(minutes=10))["result"], "ok")
+        failed = self.tick(stages=stages, now=NOW + timedelta(minutes=20))   # no result file
+        self.assertEqual(failed["result"], "invalid-result")
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["attempts"]), ("build", {"build": 1}))
+        self.assertEqual(state["groom"], GROOM)
+        self.assertEqual(core.load(self.path)["schemaVersion"], core.FRONT_HALF_SCHEMA_VERSION)
+
+    def test_leaving_a_stage_clears_its_keys_and_keeps_the_rest(self):
+        self.put(self.a, {"stage": "groom", "stageSince": "2026-12-14T00:00:00Z",
+                          "attempts": {"groom": 1}, "lastError": "e", "parkedFrom": "build",
+                          "parkedReason": "r", "review": {"since": "x", "reasons": ["why"]},
+                          "selectedAt": "2026-12-14T00:00:00Z", "concern": "check X",
+                          "sentBack": 1, "triage": TRIAGE})
+        self.tick(self.writes(), stages={"groom": handler()})
+        self.assertEqual(self.factory_of(self.a), {
+            "stage": "triage", "stageSince": "2026-12-14T15:00:00Z",
+            "attempts": {"groom": 1}, "selectedAt": "2026-12-14T00:00:00Z",
+            "concern": "check X", "sentBack": 1, "triage": TRIAGE})
+
+    def test_last_error_is_gone_after_a_success(self):
+        stages = {"groom": answering({"stage": "triage", "factory": {"groom": GROOM}})}
+        self.tick(stages=stages)                                    # one failure
+        self.assertIn("lastError", self.factory_of(self.a))
+        self.tick(self.writes(), stages=stages, now=NOW + timedelta(minutes=10))
+        state = self.factory_of(self.a)
+        self.assertNotIn("lastError", state)
+        self.assertEqual((state["stage"], state["groom"]), ("triage", GROOM))
+
+    def test_entering_a_stage_resets_its_attempt_count(self):
+        self.put(self.a, {"stage": "triage", "stageSince": "x",
+                          "attempts": {"groom": 1, "triage": 1}})
+        self.tick(self.writes(), stages={"triage": handler("groom")})
+        self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 0, "triage": 1})
+
+    def test_next_returning_a_dict_writes_the_keys_and_the_edits_in_one_save(self):
+        b = self.add("B", stage=None)
+        self.put(self.a, {"stage": "groom", "stageSince": "x", "attempts": {},
+                          "concern": "old note"})
+        answer = {"stage": "triage",
+                  "factory": {"groom": GROOM, "selectedAt": "2026-12-14T15:00:00Z",
+                              "concern": None},
+                  "edits": {"name": "A, renamed", "description": "Sharper.",
+                            "notes": "groomed", "dependencies": [b], "status": "pending",
+                            "artifacts": [{"label": "spec", "url": "docs/a.md"}]}}
+        real_save = core.save
+        saves = []
+
+        def save(path, data):
+            saves.append(path)
+            return real_save(path, data)
+
+        with mock.patch.object(factory.core, "save", save):
+            result = self.tick(self.writes(), stages={"groom": answering(answer)})
+        self.assertEqual(result["result"], "ok")
+        self.assertEqual(len(saves), 1)
+        item = self.item(self.a)
+        self.assertEqual((item["name"], item["description"], item["notes"],
+                          item["dependencies"], item["status"], item["artifacts"]),
+                         ("A, renamed", "Sharper.", "groomed", [b], "pending",
+                          [{"label": "spec", "url": "docs/a.md"}]))
+        self.assertEqual(item["factory"], {
+            "stage": "triage", "stageSince": "2026-12-14T15:00:00Z", "attempts": {},
+            "groom": GROOM, "selectedAt": "2026-12-14T15:00:00Z"})
+        self.assertEqual(self.types()[-1], "stage-advanced")
+
+    def test_an_edit_the_core_refuses_writes_nothing_and_costs_one_attempt(self):
+        before = self.item(self.a)
+        answer = {"stage": "triage", "factory": {"groom": GROOM},
+                  "edits": {"description": "Sharper.", "dependencies": ["BL-999"]}}
+        result = self.tick(self.writes(), stages={"groom": answering(answer)})
+        self.assertEqual(result["result"], "invalid-result")
+        item = self.item(self.a)
+        self.assertEqual((item["description"], item["dependencies"]),
+                         (before["description"], before["dependencies"]))
+        state = item["factory"]
+        self.assertEqual((state["stage"], state["attempts"]), ("groom", {"groom": 1}))
+        self.assertNotIn("groom", state)
+        self.assertIn("BL-999", state["lastError"])
+        self.assertNotIn("\n", state["lastError"])
+        self.assertEqual(self.types()[-1], "stage-failed")
+
+    def test_a_record_the_core_refuses_writes_nothing_and_costs_one_attempt(self):
+        answer = {"stage": "triage", "factory": {"groom": dict(GROOM, verdict="maybe")},
+                  "edits": {"description": "Sharper."}}
+        self.assertEqual(self.tick(self.writes(), stages={"groom": answering(answer)})["result"],
+                         "invalid-result")
+        item = self.item(self.a)
+        self.assertEqual(item["description"], "")
+        self.assertEqual((item["factory"]["stage"], item["factory"]["attempts"]),
+                         ("groom", {"groom": 1}))
+        self.assertIn("verdict", item["factory"]["lastError"])
+
+    def test_a_bad_answer_from_next_is_an_invalid_result(self):
+        cases = (
+            ({"stage": "triage", "factory": {"lastError": "x"}}, "lastError"),
+            ({"stage": "triage", "factory": {"stage": "build"}}, "stage"),
+            ({"stage": "triage", "factory": ["groom"]}, "factory"),
+            ({"stage": "triage", "edits": {"priority": "high"}}, "priority"),
+            ({"stage": "triage", "edits": {"factory": {}}}, "factory"),
+            ({"stage": "triage", "edits": {"name": 5}}, "name"),
+            ({"stage": "triage", "edits": {"dependencies": "BL-001"}}, "dependencies"),
+            ({"stage": "triage", "edits": {"status": None}}, "status"),
+            ({"stage": "triage", "edits": "rename"}, "edits"),
+            ({"stage": "triage", "verdict": "stands"}, "verdict"),
+            ({"factory": {"groom": GROOM}}, "unknown stage"),
+            ({"stage": "groom"}, "own stage"),
+        )
+        for n, (answer, named) in enumerate(cases):
+            with self.subTest(n=n):
+                self.put(self.a, {"stage": "groom", "stageSince": "x", "attempts": {}})
+                result = self.tick(self.writes(), stages={"groom": answering(answer)},
+                                   now=NOW + timedelta(minutes=10 * n))
+                self.assertEqual(result["result"], "invalid-result")
+                item = self.item(self.a)
+                self.assertEqual((item["name"], item["priority"]), ("A", "medium"))
+                state = item["factory"]
+                self.assertEqual((state["stage"], state["attempts"]), ("groom", {"groom": 1}))
+                self.assertIn(named, state["lastError"])
+
+    def test_data_that_is_not_plain_json_is_an_invalid_result_not_a_crash(self):
+        cases = ({"stage": "triage", "factory": {"groom": dict(GROOM, pending={"when": NOW})}},
+                 {"stage": "triage", "factory": {"groom": dict(GROOM, pending={"n": float("nan")})}},
+                 {"stage": "triage", "edits": {"notes": "x"}, "factory": {"sentBack": {1, 2}}})
+        for n, answer in enumerate(cases):
+            with self.subTest(n=n):
+                self.put(self.a, {"stage": "groom", "stageSince": "x", "attempts": {}})
+                result = self.tick(self.writes(), stages={"groom": answering(answer)},
+                                   now=NOW + timedelta(minutes=10 * n))
+                self.assertEqual(result["result"], "invalid-result")
+                item = self.item(self.a)
+                self.assertEqual(item["notes"], "")
+                self.assertEqual(item["factory"]["attempts"], {"groom": 1})
+                self.assertIn("not plain JSON", item["factory"]["lastError"])
+
+    def test_validate_receives_the_item(self):
+        seen = []
+
+        def validate(result, item):
+            seen.append((result, item))
+            return []
+
+        self.tick(self.writes(), stages={"groom": dict(handler(), validate=validate)})
+        result, item = seen[0]
+        self.assertEqual(result, {"verdict": "stands"})
+        self.assertEqual((item["id"], item["name"], item["factory"]["stage"]),
+                         (self.a, "A", "groom"))
+
+    def test_a_structured_handler_is_judged_from_the_structured_output(self):
+        seen = []
+        h = structured()
+        h["validate"] = lambda result, item: seen.append(("validate", result)) or []
+        h["next"] = lambda item, result: seen.append(("next", result)) or "triage"
+        result = self.tick(self.runner(good(structured={"verdict": "stands"})),
+                           stages={"groom": h})
+        self.assertEqual(result["result"], "ok")
+        self.assertEqual(seen, [("validate", {"verdict": "stands"}),
+                                ("next", {"verdict": "stands"})])
+        self.assertEqual(self.factory_of(self.a)["stage"], "triage")
+
+    def test_a_structured_handler_ignores_the_result_file(self):
+        result = self.tick(self.writes(), stages={"groom": structured()})
+        self.assertEqual(result["result"], "invalid-result")
+        self.assertEqual(self.factory_of(self.a)["lastError"],
+                         "the run returned no structured result")
+
+    def test_a_structured_result_that_is_not_an_object_or_too_large(self):
+        big = {"pad": "x" * factory.MAX_RESULT_BYTES}
+        cases = (([1], "the structured result must be a JSON object"),
+                 ("text", "the structured result must be a JSON object"),
+                 (big, f"the structured result is over {factory.MAX_RESULT_BYTES} bytes"))
+        for n, (value, why) in enumerate(cases):
+            with self.subTest(n=n):
+                self.put(self.a, {"stage": "groom", "stageSince": "x", "attempts": {}})
+                result = self.tick(self.runner(good(structured=value)),
+                                   stages={"groom": structured()},
+                                   now=NOW + timedelta(minutes=10 * n))
+                self.assertEqual(result["result"], "invalid-result")
+                self.assertEqual(self.factory_of(self.a)["lastError"], why)
+
+    def test_a_structured_result_just_under_the_limit_is_accepted(self):
+        pad = factory.MAX_RESULT_BYTES - len('{"pad":""}')
+        result = self.tick(self.runner(good(structured={"pad": "x" * pad})),
+                           stages={"groom": structured()})
+        self.assertEqual(result["result"], "ok")
+
+    def test_an_oversized_result_file_is_an_invalid_result(self):
+        result = self.tick(self.writes({"pad": "x" * factory.MAX_RESULT_BYTES}),
+                           stages={"groom": handler()})
+        self.assertEqual(result["result"], "invalid-result")
+        self.assertEqual(self.factory_of(self.a)["lastError"],
+                         f"the result file is over {factory.MAX_RESULT_BYTES} bytes")
+
+    def test_a_deeply_nested_result_file_is_an_invalid_result_not_a_crash(self):
+        # Deep enough to exhaust the parser's recursion on Python 3.14, yet
+        # under the size limit. A Python that parses it still refuses a list.
+        depth = factory.MAX_RESULT_BYTES // 2 - 72
+
+        def during(spec, on_start, on_heartbeat):
+            Path(spec["resultPath"]).write_text("[" * depth + "]" * depth)
+
+        result = self.tick(self.runner(during=during), stages={"groom": handler()})
+        self.assertEqual(result["result"], "invalid-result")
+        error = self.factory_of(self.a)["lastError"]
+        self.assertTrue(error.startswith("the result file could not be read as JSON")
+                        or error == "the result file must hold a JSON object", error)
+
+    def test_a_handler_naming_an_unknown_result_kind_is_an_invalid_result(self):
+        result = self.tick(self.writes(), stages={"groom": dict(handler(), result="email")})
+        self.assertEqual(result["result"], "invalid-result")
+        self.assertIn("result kind", self.factory_of(self.a)["lastError"])
 
 
 class StopRaceTest(Sleeper):

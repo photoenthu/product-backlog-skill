@@ -32,6 +32,9 @@ USAGE = {"claude-haiku-5-5": {"inputTokens": 3, "outputTokens": 1, "cacheReadInp
 SLEEPER = [sys.executable, "-c", "import time; time.sleep(60)"]
 SID = "3f2b8c1e-6a4d-4e0b-9c57-1d2e3f4a5b6c"
 OTHER_SID = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
+GROOM = {"at": "2026-12-14T15:00:00Z", "run": "r-1", "verdict": "stands",
+         "summary": "Still valid."}
+TRIAGE = {"at": "2026-12-14T15:10:00Z", "run": "r-2", "route": "hands-off"}
 
 
 class Project(unittest.TestCase):
@@ -220,6 +223,23 @@ class StageTest(Project):
             "stage": "groom", "stageSince": "2026-12-14T16:00:00Z", "attempts": {}})
         self.assertEqual(self.types(), ["stage-set", "stage-set"])
 
+    def test_set_stage_keeps_the_record_and_clears_the_review(self):
+        a = self.add("A")
+        data = core.load(self.path)
+        core.set_factory(data, a, {
+            "stage": "decide", "stageSince": "x", "attempts": {"groom": 1, "triage": 2},
+            "lastError": "e", "parkedFrom": "groom", "parkedReason": "r",
+            "selectedAt": "2026-12-14T00:00:00Z", "groom": GROOM, "triage": TRIAGE,
+            "sentBack": 1, "concern": "check X",
+            "review": {"since": "2026-12-14T00:00:00Z", "reasons": ["a one-way door"]}})
+        core.save(self.path, data)
+        item = factory.set_stage(self.path, a, "triage", NOW)
+        self.assertEqual(item["factory"], {
+            "stage": "triage", "stageSince": "2026-12-14T15:00:00Z", "attempts": {},
+            "selectedAt": "2026-12-14T00:00:00Z", "groom": GROOM, "triage": TRIAGE,
+            "sentBack": 1})
+        self.assertEqual(self.item(a)["factory"], item["factory"])
+
     def test_bad_requests_change_nothing(self):
         a = self.add("A")
         with self.assertRaises(core.BacklogError):
@@ -287,6 +307,23 @@ class StatusTest(Project):
         self.assertEqual([entry["id"] for entry in status["board"]["parked"]], [b])
         self.assertEqual(status["days"]["2026-12-14"]["runs"], 1)
         self.assertEqual(status["recent"][0]["type"], "run-finished")
+
+    def test_the_board_shows_the_record_keys_when_present(self):
+        a, b = self.add("A"), self.add("B")
+        record = {"selectedAt": "2026-12-14T00:00:00Z", "groom": GROOM, "triage": TRIAGE,
+                  "review": {"since": "2026-12-14T15:00:00Z", "reasons": ["why"]},
+                  "sentBack": 2, "concern": "check X"}
+        data = core.load(self.path)
+        core.set_factory(data, a, dict(record, stage="decide", stageSince="s", attempts={}))
+        core.set_factory(data, b, {"stage": "groom", "stageSince": "s", "attempts": {}})
+        core.save(self.path, data)
+        board = factory.status(self.path, NOW)["board"]
+        self.assertEqual(board["decide"], [dict(record, **{
+            "id": a, "name": "A", "priority": "medium", "stageSince": "s", "attempts": {},
+            "lastError": None, "parkedFrom": None, "parkedReason": None})])
+        self.assertEqual(sorted(board["groom"][0]), [
+            "attempts", "id", "lastError", "name", "parkedFrom", "parkedReason", "priority",
+            "stageSince"])
 
     def test_the_budget_follows_the_meter_and_survives_one_that_cannot_be_read(self):
         meter = copy.deepcopy(machine.EMPTY_METER)
