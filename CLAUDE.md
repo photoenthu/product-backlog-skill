@@ -191,7 +191,10 @@ sub-projects 3 to 6.
   `stopped`: it never advances its item and is not counted as a failed attempt.
 - **The row is settled before the run record is cleared.** A tick that dies in between
   leaves the record for the next tick's recovery, so an attempt is never lost (it can be
-  counted twice, which errs toward parking).
+  counted twice, which errs toward parking). The one exception is a suspect (below): its
+  row is left untouched and `state["suspect"]` is saved in the same write that clears the
+  run record, so the disk always holds one or the other. The `run-finished` event is
+  written before that save, for the same reason.
 - **Row writes go through `core.set_factory` inside `core.write_lock`.** The launcher and
   the editor are separate processes; `write_lock` (a `flock` on the backlog's directory)
   is what stops one overwriting the other. It is not re-entrant: take it once, outermost.
@@ -248,26 +251,49 @@ sub-projects 3 to 6.
 - **Refusals are logged when the reason changes**, not per tick, and a tick that ran
   nothing prints nothing. Both keep the event log and `launchd.log` small; keep it so.
 - **The plist points at the launcher, not at `backlog.py`.** The job runs
-  `~/.claude/product-backlog-factory/tick.py`, which picks the copy of `backlog.py`: the one it
+  `~/.claude/product-backlog-factory/tick-v<LAUNCHER_VERSION>.py` (`tick-v1.py`), which picks the copy of `backlog.py`: the one it
   was installed from if that is outside the plugin cache, else the highest version in the cache.
   A job installed by 0.13.0 points at `backlog.py` itself; `factory doctor` says to install it again.
+- **Every run is lean** (`factory_runner.py`). `build_argv` always passes
+  `--setting-sources project` and `--strict-mcp-config` with an empty MCP config, and
+  `scrubbed_env` sets `ENABLE_CLAUDEAI_MCP_SERVERS=false`. A stage that needs a plugin names
+  its folder in `pluginDirs`; one that needs an MCP server sets both `mcpConfig` (loads it)
+  and `mcpServers` (allows it). Never remove these flags to "make a skill available": a lean
+  probe is about 3.7k tokens, a full set-up about 77k.
+- **The runner's guards fail closed.** A run whose result arrived without an `init` line
+  carrying a string `apiKeySource` and a list `mcp_servers` is `unverified` (an operator
+  hold): if the CLI renames a field, the billing and connector checks would otherwise pass
+  by default. The size limit, the time limit and the heartbeat are checked on every pass of
+  the wait loop, before the reader catches up, and every read is bounded
+  (`FEED_BUDGET_BYTES`), so a fast writer cannot outrun them.
+- **`load_state(strict=True)` is the tick's own load, and only the tick's.** An unreadable
+  `state.json` fails the tick (overwriting it would lose a run record); a file that is not
+  JSON is set aside as `state.json.<stamp>.bad` with a `state-reset` event. Readers
+  (`status`, `resume`, `doctor`) keep the lenient load, which never raises.
 - **Headless facts were checked on 2026-12-14 and 2026-12-15 against Claude Code 2.1.327** and
   are written at the top of `factory_runner.py`, the stream's lines included. Re-check them
   there when the CLI changes.
 
 ### The governor (`factory_governor.py`)
 
-- **Every run is lean.** `build_argv` always passes `--setting-sources project` and
-  `--strict-mcp-config` with an empty MCP config, and `scrubbed_env` sets
-  `ENABLE_CLAUDEAI_MCP_SERVERS=false`. A stage that needs a plugin names its folder in
-  `pluginDirs`, and one that needs an MCP server names it in `mcpServers`. Never remove these
-  flags to "make a skill available": a lean probe is about 3.7k tokens, a full set-up about 77k.
 - **The runner kills a run on three findings:** API-key billing (`apiKeySource` not `none`),
   extra usage (`isUsingOverage`), and an MCP server it was not given. Those become the
-  `api-billing`, `overage` and `connectors` holds, which end only by `factory resume`.
+  `api-billing`, `overage` and `connectors` holds; with `unverified` they end only by
+  `factory resume`, which also clears a kind nothing knows (a hand edit nothing else would end).
 - **A failure that is not the item's fault is a hold, never an attempt.** `governor.classify`
-  is the one place that decides. An unrecognised failure stays the item's. A valid item result
-  still advances its item when its meter reading sets a hold; the hold applies to the next run.
+  is the one place that decides. An unrecognised failure stays the item's. A run that
+  succeeded never sets a hold (the `limit` rule needs a failed run); a window its reading
+  shows rejected is the reserve's business. Only a missing or non-executable binary is
+  `start` for an item run (`startError: "binary"`); a missing working directory is the item's.
+- **An unexplained failure waits for the probe** (`state["suspect"]`). An item run that failed
+  with no result, no time-out, no size limit and no start error could be the item or the
+  account; counting it would park good items during an outage, and holding on it would let a
+  broken item stop the factory. So the next tick probes first: a failing probe's hold explains
+  it (`attempt-dropped`), a passing probe counts it. With the probe off it counts at once, and
+  a suspect older than `SUSPECT_MAX_HOURS` (24) is counted by the tick.
+- **An item cannot hold the factory for ever** (`HELD_LIMIT` = 3, `state["heldItems"]`). The
+  third time the same item's runs raise the same probe-ended hold, with the probe passing in
+  between, the run is a failed attempt instead. Operator holds are not counted.
 - **Account facts live in the machine folder** (`meter.json`: windows, per-family readings,
   rate samples) and are written only through `machine.update_meter`, under the queue lock.
   `read_meter` cleans what it reads and drops what is malformed. Project facts stay beside
@@ -278,15 +304,17 @@ sub-projects 3 to 6.
 - **The probe is also the meter reading, and passes on any result object** (`probe_verdict`),
   whatever the reply says. While a probe hold is set the probe follows the hold's schedule
   (10, 20, 40 ... minutes, at most 6 hours), not the daily one. With the probe switched off, an
-  item run stands in for it once it would have been due (`_passes_hold`). `doctor --probe` is
-  absorbed the same way, so a failed one sets a `login` hold.
+  item run stands in for it once it would have been due (`_passes_hold`). A `limit` hold waits
+  for the window's reset (60 minutes if unknown). `doctor --probe` runs with the launchd job's
+  `PATH` and `HOME` (`job_env`), is in the ledger, and is absorbed the same way, so a failed one
+  sets the hold its failure names (usually `login`).
 - **The reserve check adds spend since the reading** (through the rate, when known), uses a stale
   reading as it stands, and passes when there is no reading. Freshness is the tick's business
   (`_probe_due`), not the check's. The share does nothing without a rate and starts in `report`.
-- **`tick.py` holds its own copy of `choose_copy` on purpose** (`LAUNCHER_SOURCE` in
+- **The launcher holds its own copy of `choose_copy` on purpose** (`LAUNCHER_SOURCE` in
   `factory_install.py`): the launcher cannot import the plugin it is finding. A test runs both
   on the same cases and keeps them in step. Bump `LAUNCHER_VERSION` whenever its text changes;
-  `doctor` compares it.
+  that renames the file, and `doctor` reports a job pointing at an older one.
 
 ## `gitsync.py`: commit by explicit path, only ever
 

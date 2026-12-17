@@ -385,7 +385,7 @@ def _budget(path, cfg, state, now, work):
         return _refuse(path, state, now, "share", "%s has used $%.2f of about $%.2f this week"
                        % (share["family"], share["usedUsd"], share["allowedUsd"]))
     reported = f"{share['family']}:{store.iso(end)}"
-    if state.get("shareReported") != reported:      # report mode: once per family and week
+    if state.get("shareReported") != reported:      # report mode: when the family or the week changes
         events.append(path, "share-would-refuse", now=now, family=share["family"],
                       usedUsd=share["usedUsd"], allowedUsd=share["allowedUsd"])
         state["shareReported"] = reported
@@ -973,7 +973,7 @@ def resume(backlog_path, by: str, now: datetime | None = None) -> dict:
 
 def _operator_clears(hold) -> bool:
     """Whether resume clears this hold: any kind a probe does not end. That is
-    api-billing, overage and connectors, and also a kind nothing knows (a hand
+    api-billing, overage, connectors and unverified, and also a kind nothing knows (a hand
     edit), which nothing else would ever clear."""
     return isinstance(hold, dict) and hold.get("kind") not in governor.PROBE_HOLDS
 
