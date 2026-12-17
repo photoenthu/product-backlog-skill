@@ -47,6 +47,36 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         self.assertEqual(SCHEMA["properties"]["schemaVersion"]["enum"],
                          list(core.SCHEMA_VERSIONS))
 
+    def test_record_shapes_match_core(self):
+        props = ITEM["properties"]["factory"]["properties"]
+        groom, triage = props["groom"], props["triage"]
+        self.assertEqual(set(props) - {"stage", "stageSince", "attempts", "lastError",
+                                       "parkedFrom", "parkedReason"},
+                         set(core.FACTORY_RECORD_KEYS))
+        self.assertEqual(groom["properties"]["verdict"]["enum"], list(core.GROOM_VERDICTS))
+        self.assertEqual(set(groom["required"]), {"at", "run", "verdict", "summary"})
+        self.assertEqual(set(groom["properties"]),
+                         {"at", "run", "verdict", "summary", "evidence", "applied",
+                          "pending", "basis"})
+        self.assertEqual(groom["properties"]["summary"]["maxLength"], core.GROOM_SUMMARY_MAX)
+        self.assertEqual(groom["properties"]["evidence"]["maxItems"], core.GROOM_EVIDENCE_MAX)
+        self.assertEqual(groom["properties"]["evidence"]["items"]["properties"]["kind"]["enum"],
+                         list(core.EVIDENCE_KINDS))
+        self.assertEqual([r for r in triage["properties"]["route"]["enum"] if r],
+                         list(core.ROUTES))
+        self.assertIn(None, triage["properties"]["route"]["enum"])
+        self.assertEqual(triage["properties"]["taskType"]["enum"], list(core.TASK_TYPES))
+        self.assertEqual(triage["properties"]["complexity"]["enum"], list(core.COMPLEXITIES))
+        self.assertEqual(set(triage["properties"]["scores"]["properties"]),
+                         set(core.TRIAGE_SCORE_KEYS))
+        self.assertEqual(triage["properties"]["questions"]["maxItems"],
+                         core.TRIAGE_QUESTIONS_MAX)
+        self.assertEqual(props["concern"]["maxLength"], core.CONCERN_MAX)
+        self.assertEqual(props["review"]["properties"]["reasons"]["maxItems"],
+                         core.REVIEW_REASONS_MAX)
+        for obj in (groom, triage, props["review"]):
+            self.assertIs(obj["additionalProperties"], False)
+
 
 if __name__ == "__main__":
     unittest.main()

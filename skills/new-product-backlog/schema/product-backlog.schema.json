@@ -6,7 +6,7 @@
   "additionalProperties": false,
   "required": ["schemaVersion", "items"],
   "properties": {
-    "schemaVersion": { "type": "integer", "enum": [1, 2] },
+    "schemaVersion": { "type": "integer", "enum": [1, 2, 3] },
     "items": {
       "type": "array",
       "items": { "$ref": "#/$defs/item" }
@@ -71,7 +71,99 @@
               "enum": ["groom", "triage", "questions", "decide", "build", "verify",
                        "review", "merge", "docs", "done", "parked"]
             },
-            "parkedReason": { "type": "string" }
+            "parkedReason": { "type": "string" },
+            "selectedAt": { "type": "string", "minLength": 1 },
+            "sentBack": { "type": "integer", "minimum": 0 },
+            "concern": { "type": "string", "maxLength": 500 },
+            "review": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["since", "reasons"],
+              "properties": {
+                "since": { "type": "string" },
+                "reasons": {
+                  "type": "array", "minItems": 1, "maxItems": 8,
+                  "items": { "type": "string" }
+                }
+              }
+            },
+            "groom": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["at", "run", "verdict", "summary"],
+              "properties": {
+                "at": { "type": "string" },
+                "run": { "type": "string" },
+                "verdict": { "type": "string",
+                             "enum": ["stands", "revise", "done", "retire", "split", "merge"] },
+                "summary": { "type": "string", "maxLength": 600 },
+                "evidence": {
+                  "type": "array", "maxItems": 12,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "ref", "note"],
+                    "properties": {
+                      "kind": { "type": "string", "enum": ["commit", "file", "item"] },
+                      "ref": { "type": "string" },
+                      "note": { "type": "string" }
+                    }
+                  }
+                },
+                "applied": { "type": "boolean" },
+                "pending": { "type": "object" },
+                "basis": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["item", "neighbours", "head", "paths"],
+                  "properties": {
+                    "item": { "type": "string" },
+                    "neighbours": { "type": "string" },
+                    "head": { "type": ["string", "null"] },
+                    "paths": { "type": "array", "items": { "type": "string" } }
+                  }
+                }
+              }
+            },
+            "triage": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["at", "run", "route"],
+              "properties": {
+                "at": { "type": "string" },
+                "run": { "type": "string" },
+                "route": { "enum": ["hands-off", "operator-merges", "needs-decisions", null] },
+                "door": {
+                  "type": ["object", "null"],
+                  "additionalProperties": false,
+                  "required": ["name", "matched"],
+                  "properties": {
+                    "name": { "type": "string" },
+                    "matched": { "type": "string" }
+                  }
+                },
+                "scores": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["selfContained", "narrow", "unambiguous", "checkable"],
+                  "properties": {
+                    "selfContained": { "type": "integer", "enum": [0, 1, 2] },
+                    "narrow": { "type": "integer", "enum": [0, 1, 2] },
+                    "unambiguous": { "type": "integer", "enum": [0, 1, 2] },
+                    "checkable": { "type": "integer", "enum": [0, 1, 2] }
+                  }
+                },
+                "reasons": { "type": "object", "additionalProperties": { "type": "string" } },
+                "taskType": { "type": "string",
+                              "enum": ["docs", "test", "chore", "bugfix", "feature",
+                                       "refactor", "performance", "ui"] },
+                "complexity": { "type": "string", "enum": ["simple", "moderate", "complex"] },
+                "evaluated": { "type": "boolean" },
+                "couldNotCheck": { "type": "array", "items": { "type": "string" } },
+                "questions": { "type": "array", "maxItems": 8, "items": { "type": "string" } },
+                "confirmedBy": { "type": ["string", "null"] }
+              }
+            }
           }
         }
       }

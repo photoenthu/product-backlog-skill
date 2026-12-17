@@ -1,4 +1,5 @@
 """factory_store: the files the factory keeps beside the backlog."""
+import copy
 import errno
 import json
 import math
@@ -118,6 +119,150 @@ class ConfigTest(_Project):
             store.load_config(self.path)
 
 
+class StagesConfigTest(_Project):
+    STAGES = {
+        "prioritize": {"mode": "off", "model": "opus", "maxTurns": 60,
+                       "maxBudgetUsd": 3.0, "timeoutSeconds": 1800},
+        "select": {"mode": "off", "perDay": 3, "limit": 5, "exclude": []},
+        "groom": {"mode": "off", "model": "opus", "maxTurns": 60, "maxBudgetUsd": 2.0,
+                  "timeoutSeconds": 1200, "regroomAfterDays": 3},
+        "triage": {"mode": "off", "model": "opus", "maxTurns": 40, "maxBudgetUsd": 1.0,
+                   "timeoutSeconds": 900},
+    }
+
+    def write(self, cfg):
+        store.ensure_dir(self.path)
+        store.config_path(self.path).write_text(json.dumps(cfg))
+
+    def stages(self, **change):
+        stages = copy.deepcopy(store.DEFAULT_CONFIG["stages"])
+        for name, values in change.items():
+            stages[name].update(values)
+        return dict(store.DEFAULT_CONFIG, stages=stages)
+
+    def test_the_defaults_are_exact_and_valid(self):
+        self.assertEqual(store.DEFAULT_CONFIG["stages"], self.STAGES)
+        self.assertEqual(store.DEFAULT_CONFIG["oneWayDoors"], [])
+        self.assertEqual(store.MODES, ("off", "report", "on"))
+        self.assertEqual(store.MODEL_ALIASES, ("fable", "opus", "sonnet", "haiku"))
+        self.assertEqual(store.validate_config(store.DEFAULT_CONFIG), [])
+
+    def test_a_config_written_by_0_14_0_loads_and_saves(self):
+        old = {k: v for k, v in copy.deepcopy(store.DEFAULT_CONFIG).items()
+               if k not in ("stages", "oneWayDoors")}
+        old["tickMinutes"] = 15
+        self.write(old)
+        cfg = store.load_config(self.path)
+        self.assertEqual(cfg["stages"], self.STAGES)
+        self.assertEqual(cfg["oneWayDoors"], [])
+        self.assertEqual(cfg["tickMinutes"], 15)
+        store.save_config(self.path, cfg)
+        self.assertEqual(store.load_config(self.path), cfg)
+
+    def test_a_missing_key_inside_a_stage_is_filled(self):
+        cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+        del cfg["stages"]["groom"]["regroomAfterDays"]
+        cfg["stages"]["groom"]["mode"] = "report"
+        del cfg["stages"]["triage"]
+        self.write(cfg)
+        loaded = store.load_config(self.path)
+        self.assertEqual(loaded["stages"]["groom"]["regroomAfterDays"], 3)
+        self.assertEqual(loaded["stages"]["groom"]["mode"], "report")
+        self.assertEqual(loaded["stages"]["triage"], self.STAGES["triage"])
+
+    def test_a_stage_with_an_unknown_key_is_refused(self):
+        cfg = self.stages(groom={"surprise": 1})
+        self.assertTrue(any("config.stages.groom" in p for p in store.validate_config(cfg)))
+        self.write(cfg)
+        with self.assertRaises(core.BacklogError):
+            store.load_config(self.path)
+
+    def test_stage_names_are_exactly_the_four(self):
+        for stages in ({}, dict(self.STAGES, extra=dict(self.STAGES["groom"])),
+                       {k: v for k, v in self.STAGES.items() if k != "select"}, [], "x"):
+            self.assertTrue(store.validate_config(dict(store.DEFAULT_CONFIG, stages=stages)),
+                            repr(stages))
+
+    def test_bad_values_are_refused_naming_the_key(self):
+        bad = [
+            ("prioritize", "mode", "maybe"), ("groom", "mode", True),
+            ("groom", "model", "claude-opus-4-1"), ("triage", "model", "opus-4"),
+            ("groom", "model", ""), ("groom", "model", None),
+            ("groom", "maxTurns", 0), ("groom", "maxTurns", 501), ("groom", "maxTurns", True),
+            ("groom", "maxTurns", 1.5),
+            ("groom", "maxBudgetUsd", 0), ("groom", "maxBudgetUsd", 100.5),
+            ("groom", "maxBudgetUsd", float("nan")), ("groom", "maxBudgetUsd", float("inf")),
+            ("groom", "maxBudgetUsd", True), ("groom", "maxBudgetUsd", "2"),
+            ("triage", "timeoutSeconds", 29), ("triage", "timeoutSeconds", 14401),
+            ("select", "perDay", -1), ("select", "perDay", 51),
+            ("select", "limit", 0), ("select", "limit", 201),
+            ("select", "exclude", "BL-001"), ("select", "exclude", ["x"]),
+            ("select", "exclude", ["BL-001", "BL-001"]), ("select", "exclude", [1]),
+            ("groom", "regroomAfterDays", -1), ("groom", "regroomAfterDays", 366),
+        ]
+        for stage, key, value in bad:
+            with self.subTest(stage=stage, key=key, value=value):
+                problems = store.validate_config(self.stages(**{stage: {key: value}}))
+                self.assertTrue(any(f"config.stages.{stage}.{key}" in p for p in problems),
+                                problems)
+                with self.assertRaises(core.BacklogError):
+                    store.save_config(self.path, self.stages(**{stage: {key: value}}))
+
+    def test_limits_are_inclusive(self):
+        ok = self.stages(
+            groom={"maxTurns": 500, "maxBudgetUsd": 100, "timeoutSeconds": 14400,
+                   "regroomAfterDays": 365, "model": "fable"},
+            triage={"maxTurns": 1, "maxBudgetUsd": 0.01, "timeoutSeconds": 30,
+                    "model": "haiku"},
+            prioritize={"model": "sonnet", "mode": "on"},
+            select={"perDay": 0, "limit": 200, "mode": "report",
+                    "exclude": ["BL-001", "BL-1000"]})
+        ok["stages"]["groom"]["regroomAfterDays"] = 0
+        self.assertEqual(store.validate_config(ok), [])
+
+    def test_one_way_doors(self):
+        door = {"name": "schema", "words": ["migration"], "paths": ["db/"]}
+        good = dict(store.DEFAULT_CONFIG, oneWayDoors=[door, dict(door, name="auth")])
+        self.assertEqual(store.validate_config(good), [])
+        bad = [
+            "x", {}, [door] * 2, [dict(door, extra=1)], [{"name": "a", "words": []}],
+            [dict(door, name="")], [dict(door, name=5)], [dict(door, words="x")],
+            [dict(door, words=[1])], [dict(door, paths=["x" * 201])],
+            [dict(door, words=["w"] * 101)],
+            [dict(door, name=f"d{i}") for i in range(51)],
+        ]
+        for doors in bad:
+            with self.subTest(doors=str(doors)[:60]):
+                problems = store.validate_config(dict(store.DEFAULT_CONFIG, oneWayDoors=doors))
+                self.assertTrue(any("config.oneWayDoors" in p for p in problems), problems)
+        edge = [dict(door, name=f"d{i}", words=["w" * 200] * 100, paths=["p"] * 100)
+                for i in range(50)]
+        self.assertEqual(store.validate_config(dict(store.DEFAULT_CONFIG, oneWayDoors=edge)), [])
+
+
+class GroomedFileTest(_Project):
+    def test_path_and_round_trip(self):
+        self.assertEqual(store.groomed_path(self.path), store.factory_dir(self.path) / "groomed.json")
+        self.assertEqual(store.load_groomed(self.path), {})
+        store.save_groomed(self.path, {"BL-001": {"item": "h"}})
+        self.assertEqual(store.load_groomed(self.path), {"BL-001": {"item": "h"}})
+        self.assertFalse(list(store.factory_dir(self.path).glob("*.tmp")))
+
+    def test_it_is_git_ignored_and_not_owned(self):
+        self.assertIn("groomed.json\n", store.GITIGNORE)
+        self.assertNotIn(store.groomed_path(self.path), store.owned_paths(self.path))
+
+    def test_unreadable_files_are_empty(self):
+        store.ensure_dir(self.path)
+        target = store.groomed_path(self.path)
+        for raw in (b"", b"{torn", b"[1]", b'"x"', b"\xff\xfe", b"null"):
+            target.write_bytes(raw)
+            self.assertEqual(store.load_groomed(self.path), {}, raw)
+        target.unlink()
+        target.mkdir()
+        self.assertEqual(store.load_groomed(self.path), {})
+
+
 class GovernorConfigTest(_Project):
     def test_default_validates_and_older_file_loads(self):
         self.assertEqual(store.validate_config(store.DEFAULT_CONFIG), [])
@@ -219,6 +364,23 @@ class GovernorConfigTest(_Project):
         store.ensure_dir(self.path)
         store.state_path(self.path).write_bytes(b"\xff\xfe")
         self.assertEqual(store.load_state(self.path), store.EMPTY_STATE)
+
+    def test_daily_and_prioritize_hash_are_sanitised(self):
+        self.assertIsNone(store.EMPTY_STATE["daily"])
+        self.assertIsNone(store.EMPTY_STATE["prioritizeHash"])
+        store.ensure_dir(self.path)
+        for bad in ("x", [], {}, {"day": 5}, {"day": None}, 5):
+            store.state_path(self.path).write_text(json.dumps({"daily": bad}))
+            self.assertIsNone(store.load_state(self.path)["daily"], bad)
+        daily = {"day": "2026-12-17", "prioritize": {"outcome": "ok"}, "selected": 2}
+        store.state_path(self.path).write_text(
+            json.dumps({"daily": daily, "prioritizeHash": "abc"}))
+        state = store.load_state(self.path)
+        self.assertEqual(state["daily"], daily)
+        self.assertEqual(state["prioritizeHash"], "abc")
+        for bad in (5, ["a"], {"a": 1}):
+            store.state_path(self.path).write_text(json.dumps({"prioritizeHash": bad}))
+            self.assertIsNone(store.load_state(self.path)["prioritizeHash"], bad)
 
     def test_a_pending_meter_reading_must_have_its_shape(self):
         self.assertIsNone(store.EMPTY_STATE["pendingMeter"])

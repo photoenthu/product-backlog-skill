@@ -23,7 +23,8 @@ except ImportError:           # not POSIX: no cross-process lock
 ET = ZoneInfo("America/New_York")
 SCHEMA_VERSION = 1            # what a new file is created with
 FACTORY_SCHEMA_VERSION = 2    # required once any item carries a factory object
-SCHEMA_VERSIONS = (SCHEMA_VERSION, FACTORY_SCHEMA_VERSION)
+FRONT_HALF_SCHEMA_VERSION = 3  # required once a factory object carries a record key
+SCHEMA_VERSIONS = (SCHEMA_VERSION, FACTORY_SCHEMA_VERSION, FRONT_HALF_SCHEMA_VERSION)
 STATUSES = ("new", "pending", "shipped", "discarded")
 PRIORITIES = ("critical", "high", "medium", "low")
 DEFAULT_STATUS = "new"
@@ -43,7 +44,21 @@ OPTIONAL_ITEM_KEYS = ("factory",)
 FACTORY_STAGES = ("groom", "triage", "questions", "decide", "build", "verify",
                   "review", "merge", "docs", "done", "parked")
 FACTORY_REQUIRED = ("stage", "stageSince", "attempts")
-FACTORY_OPTIONAL = ("lastError", "parkedFrom", "parkedReason")
+# The front half's records. Any of them on a row makes the file version 3.
+FACTORY_RECORD_KEYS = ("selectedAt", "groom", "triage", "review", "sentBack", "concern")
+FACTORY_OPTIONAL = ("lastError", "parkedFrom", "parkedReason") + FACTORY_RECORD_KEYS
+GROOM_VERDICTS = ("stands", "revise", "done", "retire", "split", "merge")
+ROUTES = ("hands-off", "operator-merges", "needs-decisions")
+TASK_TYPES = ("docs", "test", "chore", "bugfix", "feature", "refactor", "performance", "ui")
+COMPLEXITIES = ("simple", "moderate", "complex")
+FACTORY_MAX_BYTES = 64 * 1024
+CONCERN_MAX = 500
+GROOM_SUMMARY_MAX = 600
+GROOM_EVIDENCE_MAX = 12
+EVIDENCE_KINDS = ("commit", "file", "item")
+TRIAGE_SCORE_KEYS = ("selfContained", "narrow", "unambiguous", "checkable")
+TRIAGE_QUESTIONS_MAX = 8
+REVIEW_REASONS_MAX = 8
 
 
 class BacklogError(Exception):
@@ -234,6 +249,147 @@ def _validate_factory(factory: object, prefix: str) -> list[str]:
             problems.append(f"{p}.{k}: must be a string")
     if "parkedFrom" in factory and factory["parkedFrom"] not in FACTORY_STAGES:
         problems.append(f"{p}.parkedFrom: must be one of {', '.join(FACTORY_STAGES)}")
+    problems.extend(_validate_factory_records(factory, p))
+    return problems
+
+
+def _is_str(value) -> bool:
+    return isinstance(value, str)
+
+
+def _is_whole(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _is_str_list(value, most: int | None = None, least: int = 0) -> bool:
+    return (isinstance(value, list) and all(isinstance(v, str) for v in value)
+            and least <= len(value) and (most is None or len(value) <= most))
+
+
+def _object_problems(value, p: str, required: tuple, optional: tuple) -> list[str]:
+    """Shape of a record object: it is an object, has its required keys and no
+    key outside required and optional."""
+    if not isinstance(value, dict):
+        return [f"{p}: must be an object"]
+    problems = []
+    missing = [k for k in required if k not in value]
+    if missing:
+        problems.append(f"{p}: missing required field(s): {', '.join(missing)}")
+    extra = [k for k in value if k not in required and k not in optional]
+    if extra:
+        problems.append(f"{p}: unknown field(s): {', '.join(extra)}")
+    return problems
+
+
+def _validate_factory_records(factory: dict, p: str) -> list[str]:
+    problems: list[str] = []
+    if "selectedAt" in factory and not (_is_str(factory["selectedAt"]) and factory["selectedAt"]):
+        problems.append(f"{p}.selectedAt: must be a non-empty string")
+    if "sentBack" in factory and not _is_whole(factory["sentBack"]):
+        problems.append(f"{p}.sentBack: must be a whole number, 0 or more")
+    if "concern" in factory and not (
+            _is_str(factory["concern"]) and len(factory["concern"]) <= CONCERN_MAX):
+        problems.append(f"{p}.concern: must be a string of at most {CONCERN_MAX} characters")
+    if "review" in factory:
+        review = factory["review"]
+        found = _object_problems(review, f"{p}.review", ("since", "reasons"), ())
+        problems.extend(found)
+        if not found:
+            if not _is_str(review["since"]):
+                problems.append(f"{p}.review.since: must be a string")
+            if not _is_str_list(review["reasons"], REVIEW_REASONS_MAX, 1):
+                problems.append(f"{p}.review.reasons: must be a list of "
+                                f"1 to {REVIEW_REASONS_MAX} strings")
+    if "groom" in factory:
+        problems.extend(_validate_groom(factory["groom"], f"{p}.groom"))
+    if "triage" in factory:
+        problems.extend(_validate_triage(factory["triage"], f"{p}.triage"))
+    if not problems:
+        size = len(json.dumps(factory, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        if size > FACTORY_MAX_BYTES:
+            problems.append(f"{p}: is {size} bytes as JSON, at most {FACTORY_MAX_BYTES} allowed")
+    return problems
+
+
+def _validate_groom(groom: object, p: str) -> list[str]:
+    problems = _object_problems(groom, p, ("at", "run", "verdict", "summary"),
+                                ("evidence", "applied", "pending", "basis"))
+    if problems or not isinstance(groom, dict):
+        return problems
+    for k in ("at", "run"):
+        if not _is_str(groom[k]):
+            problems.append(f"{p}.{k}: must be a string")
+    if groom["verdict"] not in GROOM_VERDICTS:
+        problems.append(f"{p}.verdict: must be one of {', '.join(GROOM_VERDICTS)}")
+    if not (_is_str(groom["summary"]) and len(groom["summary"]) <= GROOM_SUMMARY_MAX):
+        problems.append(f"{p}.summary: must be a string of at most {GROOM_SUMMARY_MAX} characters")
+    if "evidence" in groom:
+        ev = groom["evidence"]
+        ok = (isinstance(ev, list) and len(ev) <= GROOM_EVIDENCE_MAX and all(
+            isinstance(e, dict) and set(e) == {"kind", "ref", "note"}
+            and e["kind"] in EVIDENCE_KINDS and _is_str(e["ref"]) and _is_str(e["note"])
+            for e in ev))
+        if not ok:
+            problems.append(f"{p}.evidence: must be a list of at most {GROOM_EVIDENCE_MAX} "
+                            "{kind, ref, note} objects, kind one of "
+                            + ", ".join(EVIDENCE_KINDS))
+    if "applied" in groom and not isinstance(groom["applied"], bool):
+        problems.append(f"{p}.applied: must be true or false")
+    if "pending" in groom and not isinstance(groom["pending"], dict):
+        problems.append(f"{p}.pending: must be an object")
+    if "basis" in groom:
+        b = groom["basis"]
+        ok = (isinstance(b, dict) and set(b) == {"item", "neighbours", "head", "paths"}
+              and _is_str(b["item"]) and _is_str(b["neighbours"])
+              and (b["head"] is None or _is_str(b["head"])) and _is_str_list(b["paths"]))
+        if not ok:
+            problems.append(f"{p}.basis: must be {{item, neighbours, head, paths}}: "
+                            "two strings, a string or null, a list of strings")
+    return problems
+
+
+def _validate_triage(triage: object, p: str) -> list[str]:
+    problems = _object_problems(
+        triage, p, ("at", "run", "route"),
+        ("door", "scores", "reasons", "taskType", "complexity", "evaluated",
+         "couldNotCheck", "questions", "confirmedBy"))
+    if problems or not isinstance(triage, dict):
+        return problems
+    for k in ("at", "run"):
+        if not _is_str(triage[k]):
+            problems.append(f"{p}.{k}: must be a string")
+    if triage["route"] is not None and triage["route"] not in ROUTES:
+        problems.append(f"{p}.route: must be null or one of {', '.join(ROUTES)}")
+    if "door" in triage:
+        d = triage["door"]
+        if not (d is None or (isinstance(d, dict) and set(d) == {"name", "matched"}
+                              and _is_str(d["name"]) and _is_str(d["matched"]))):
+            problems.append(f"{p}.door: must be null or {{name, matched}} strings")
+    if "scores" in triage:
+        sc = triage["scores"]
+        if not (isinstance(sc, dict) and set(sc) == set(TRIAGE_SCORE_KEYS)
+                and all(isinstance(v, int) and not isinstance(v, bool) and v in (0, 1, 2)
+                        for v in sc.values())):
+            problems.append(f"{p}.scores: must have exactly {', '.join(TRIAGE_SCORE_KEYS)}, "
+                            "each 0, 1 or 2")
+    if "reasons" in triage:
+        r = triage["reasons"]
+        if not (isinstance(r, dict) and all(_is_str(k) and _is_str(v) for k, v in r.items())):
+            problems.append(f"{p}.reasons: must be an object of strings")
+    if "taskType" in triage and triage["taskType"] not in TASK_TYPES:
+        problems.append(f"{p}.taskType: must be one of {', '.join(TASK_TYPES)}")
+    if "complexity" in triage and triage["complexity"] not in COMPLEXITIES:
+        problems.append(f"{p}.complexity: must be one of {', '.join(COMPLEXITIES)}")
+    if "evaluated" in triage and not isinstance(triage["evaluated"], bool):
+        problems.append(f"{p}.evaluated: must be true or false")
+    if "couldNotCheck" in triage and not _is_str_list(triage["couldNotCheck"]):
+        problems.append(f"{p}.couldNotCheck: must be a list of strings")
+    if "questions" in triage and not _is_str_list(triage["questions"], TRIAGE_QUESTIONS_MAX):
+        problems.append(f"{p}.questions: must be a list of at most "
+                        f"{TRIAGE_QUESTIONS_MAX} strings")
+    if "confirmedBy" in triage and not (
+            triage["confirmedBy"] is None or _is_str(triage["confirmedBy"])):
+        problems.append(f"{p}.confirmedBy: must be a string or null")
     return problems
 
 
@@ -248,7 +404,7 @@ def validate(data: object) -> list[str]:
         return ["top level: must be an object"]
     version = data.get("schemaVersion")
     if version not in SCHEMA_VERSIONS:
-        problems.append("schemaVersion: must be 1 or 2")
+        problems.append("schemaVersion: must be 1, 2 or 3")
     items = data.get("items")
     if not isinstance(items, list):
         return problems + ["items: must be an array"]
@@ -257,6 +413,11 @@ def validate(data: object) -> list[str]:
     if version == SCHEMA_VERSION and any(
             isinstance(it, dict) and "factory" in it for it in items):
         problems.append("schemaVersion: must be 2 when an item has a factory object")
+    if version in (SCHEMA_VERSION, FACTORY_SCHEMA_VERSION) and any(
+            isinstance(it, dict) and isinstance(it.get("factory"), dict)
+            and any(k in it["factory"] for k in FACTORY_RECORD_KEYS) for it in items):
+        problems.append("schemaVersion: must be 3 when a factory object has "
+                        "selectedAt, groom, triage, review, sentBack or concern")
     problems.extend(_validate_integrity(items))
     return problems
 
@@ -427,7 +588,8 @@ def discard_item(data: dict, item_id: str, notes: str | None = None, _now: str |
 def set_factory(data: dict, item_id: str, factory: dict | None,
                 _updated_at: str | None = None) -> dict:
     """Set an item's factory object, or remove it with None. Setting one makes
-    the file schema version 2. Raises (leaving `data` untouched) if the result
+    the file schema version 2, or 3 if the object carries a record key. A
+    version is never lowered. Raises (leaving `data` untouched) if the result
     would be invalid. Returns the item."""
     idx = _find_index(data, item_id)
     current = dict(data["items"][idx])
@@ -436,7 +598,11 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
         current.pop("factory", None)
     else:
         current["factory"] = factory
-        version = FACTORY_SCHEMA_VERSION
+        wanted = (FRONT_HALF_SCHEMA_VERSION
+                  if isinstance(factory, dict) and any(k in factory for k in FACTORY_RECORD_KEYS)
+                  else FACTORY_SCHEMA_VERSION)
+        if not isinstance(version, int) or version < wanted:
+            version = wanted
     current["updatedAt"] = _updated_at or now_iso()
 
     candidate_items = list(data["items"])

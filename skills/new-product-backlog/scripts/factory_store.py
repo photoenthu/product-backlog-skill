@@ -5,6 +5,7 @@ With D = the directory holding the backlog JSON:
   D/factory/config.json            the project's factory settings (committed)
   D/factory/.gitignore             ignores everything below (committed)
   D/factory/state.json             last tick, current run, last refusal, probe
+  D/factory/groomed.json           what the last groom of each item saw (git-ignored)
   D/factory/events-YYYY-MM.jsonl   the event log (factory_events.py)
   D/factory/summary.json           per-day totals of compressed months
   D/factory/tick.lock              the project's tick lock
@@ -33,10 +34,12 @@ except ImportError:           # not POSIX: the tick lock is not enforced
     fcntl = None
 
 VERSION = 1
+MODES = ("off", "report", "on")
+MODEL_ALIASES = ("fable", "opus", "sonnet", "haiku")
 USAGE_KEYS = ("inputTokens", "outputTokens", "cacheReadInputTokens",
               "cacheCreationInputTokens", "costUSD")
 GITIGNORE = ("state.json\nsummary.json\nlocal.json\nevents-*.jsonl\nevents-*.jsonl.gz\n"
-             "tick.lock\nstop\nlaunchd.log\nruns/\n*.tmp\n*.bad\n")
+             "tick.lock\nstop\nlaunchd.log\nruns/\ngroomed.json\n*.tmp\n*.bad\n")
 _ISO = "%Y-%m-%dT%H:%M:%SZ"
 
 DEFAULT_CONFIG = {
@@ -52,7 +55,23 @@ DEFAULT_CONFIG = {
     "governor": {"reserve": {"weekly": 80, "fiveHour": 90},
                  "share": {"mode": "report", "default": 20, "models": {}},
                  "ratePerPoint": {}, "meterMaxAgeMinutes": 30},
+    # The front half: each stage's mode and run limits. A missing key is filled
+    # from here on load, so a later release can add one.
+    "stages": {
+        "prioritize": {"mode": "off", "model": "opus", "maxTurns": 60,
+                       "maxBudgetUsd": 3.0, "timeoutSeconds": 1800},
+        "select": {"mode": "off", "perDay": 3, "limit": 5, "exclude": []},
+        "groom": {"mode": "off", "model": "opus", "maxTurns": 60,
+                  "maxBudgetUsd": 2.0, "timeoutSeconds": 1200, "regroomAfterDays": 3},
+        "triage": {"mode": "off", "model": "opus", "maxTurns": 40,
+                   "maxBudgetUsd": 1.0, "timeoutSeconds": 900},
+    },
+    # One-way doors: [{"name", "words", "paths"}]. Empty means the built-in list.
+    "oneWayDoors": [],
 }
+DOORS_MAX = 50
+DOOR_LIST_MAX = 100
+DOOR_TEXT_MAX = 200
 EMPTY_STATE = {
     "version": VERSION,
     "lastTick": None,          # when a tick last held the lock
@@ -67,6 +86,8 @@ EMPTY_STATE = {
     "heldItems": {},           # {item id: {"kind", "count"}}: holds an item's own runs raised
     "suspect": None,           # {"item", "stage", "error", "run", "at"}: a failure the probe judges
     "pendingMeter": None,      # {"reading", "model", "at"}: a reading the meter file did not take
+    "daily": None,             # {"day", ...}: what the day's front-half cycle has done
+    "prioritizeHash": None,    # the backlog hash the last prioritisation saw
 }
 RESET_NOTE = "setAside"        # load_state(strict=True): the name a damaged file was set aside as
 
@@ -133,6 +154,24 @@ def write_json(path: Path, obj) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, path)
+
+
+def groomed_path(backlog_path) -> Path:
+    return factory_dir(backlog_path) / "groomed.json"
+
+
+def load_groomed(backlog_path) -> dict:
+    """The groom memory. Never raises: anything unreadable is {}."""
+    try:
+        data = json.loads(groomed_path(backlog_path).read_bytes().decode("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_groomed(backlog_path, data: dict) -> None:
+    ensure_dir(backlog_path)
+    write_json(groomed_path(backlog_path), data)
 
 
 def ensure_dir(backlog_path) -> Path:
@@ -202,6 +241,78 @@ def validate_config(cfg: object) -> list[str]:
                 or not math.isfinite(budget) or budget <= 0):
             problems.append("config.probe.maxBudgetUsd: must be a finite number above 0")
     problems.extend(_validate_governor(cfg["governor"]))
+    problems.extend(_validate_stages(cfg["stages"]))
+    problems.extend(_validate_doors(cfg["oneWayDoors"]))
+    return problems
+
+
+def _number(value, high: float) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and 0 < value <= high)
+
+
+def _validate_stages(stages) -> list[str]:
+    defaults = DEFAULT_CONFIG["stages"]
+    if not isinstance(stages, dict) or set(stages) != set(defaults):
+        return ["config.stages: must have exactly " + ", ".join(defaults)]
+    problems: list[str] = []
+    for name, stage in stages.items():
+        p = f"config.stages.{name}"
+        keys = defaults[name]
+        if not isinstance(stage, dict) or set(stage) != set(keys):
+            problems.append(f"{p}: must have exactly " + ", ".join(keys))
+            continue
+        if stage["mode"] not in MODES:
+            problems.append(f"{p}.mode: must be off, report or on")
+        if "model" in keys and stage["model"] not in MODEL_ALIASES:
+            problems.append(f"{p}.model: must be one of {', '.join(MODEL_ALIASES)} "
+                            "(a bare alias, not a versioned id)")
+        if "maxTurns" in keys and not _whole(stage["maxTurns"], 1, 500):
+            problems.append(f"{p}.maxTurns: must be a whole number from 1 to 500")
+        if "maxBudgetUsd" in keys and not _number(stage["maxBudgetUsd"], 100):
+            problems.append(f"{p}.maxBudgetUsd: must be a finite number above 0, at most 100")
+        if "timeoutSeconds" in keys and not _whole(stage["timeoutSeconds"], 30, 14400):
+            problems.append(f"{p}.timeoutSeconds: must be a whole number from 30 to 14400")
+        if "perDay" in keys and not _whole(stage["perDay"], 0, 50):
+            problems.append(f"{p}.perDay: must be a whole number from 0 to 50")
+        if "limit" in keys and not _whole(stage["limit"], 1, 200):
+            problems.append(f"{p}.limit: must be a whole number from 1 to 200")
+        if "regroomAfterDays" in keys and not _whole(stage["regroomAfterDays"], 0, 365):
+            problems.append(f"{p}.regroomAfterDays: must be a whole number from 0 to 365")
+        if "exclude" in keys:
+            ex = stage["exclude"]
+            if not (isinstance(ex, list) and all(
+                    isinstance(i, str) and core.ID_RE.match(i) for i in ex)
+                    and len(set(ex)) == len(ex)):
+                problems.append(f"{p}.exclude: must be a list of item ids with no duplicates")
+    return problems
+
+
+def _door_strings(value) -> bool:
+    return (isinstance(value, list) and len(value) <= DOOR_LIST_MAX
+            and all(isinstance(v, str) and len(v) <= DOOR_TEXT_MAX for v in value))
+
+
+def _validate_doors(doors) -> list[str]:
+    if not isinstance(doors, list) or len(doors) > DOORS_MAX:
+        return [f"config.oneWayDoors: must be a list of at most {DOORS_MAX} doors"]
+    problems: list[str] = []
+    names: set = set()
+    for n, door in enumerate(doors):
+        p = f"config.oneWayDoors[{n}]"
+        if not (isinstance(door, dict) and set(door) == {"name", "words", "paths"}):
+            problems.append(f"{p}: must have exactly name, words and paths")
+            continue
+        if not (isinstance(door["name"], str) and door["name"].strip()):
+            problems.append(f"{p}.name: must be a non-empty string")
+        elif door["name"] in names:
+            problems.append(f"{p}.name: {door['name']!r} is used twice")
+        else:
+            names.add(door["name"])
+        for key in ("words", "paths"):
+            if not _door_strings(door[key]):
+                problems.append(f"{p}.{key}: must be a list of at most {DOOR_LIST_MAX} "
+                                f"strings of at most {DOOR_TEXT_MAX} characters")
     return problems
 
 
@@ -259,6 +370,13 @@ def load_config(backlog_path) -> dict:
     if isinstance(cfg, dict):
         for key, value in DEFAULT_CONFIG.items():
             cfg.setdefault(key, copy.deepcopy(value))
+        stages = cfg["stages"]
+        if isinstance(stages, dict):    # a stage or a key a later release added
+            for name, defaults in DEFAULT_CONFIG["stages"].items():
+                stage = stages.setdefault(name, copy.deepcopy(defaults))
+                if isinstance(stage, dict):
+                    for key, value in defaults.items():
+                        stage.setdefault(key, copy.deepcopy(value))
     problems = validate_config(cfg)
     if problems:
         raise core.BacklogError("the factory config is invalid:\n  - " + "\n  - ".join(problems))
@@ -327,6 +445,11 @@ def load_state(backlog_path, strict: bool = False) -> dict:
             and isinstance(reading.get("overage"), dict)
             and isinstance(pending.get("model"), str) and isinstance(pending.get("at"), str)):
         state["pendingMeter"] = None
+    daily = state["daily"]
+    if not (isinstance(daily, dict) and isinstance(daily.get("day"), str)):
+        state["daily"] = None
+    if not isinstance(state["prioritizeHash"], str):
+        state["prioritizeHash"] = None
     return state
 
 
