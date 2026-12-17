@@ -1067,6 +1067,13 @@ class GroomSchemaTest(unittest.TestCase):
         self.assertIn("input.json", text)
         self.assertNotIn("—", text)                # no em dash
 
+    def test_the_prompt_says_to_give_only_what_changes(self):
+        text = stages.prompt("groom")
+        for words in ("only the fields you are changing",
+                      "Leave out a field whose value stays the same",
+                      "the verdict is `stands`, not `revise`"):
+            self.assertIn(words, text)
+
     def test_the_prompt_asks_the_five_questions_in_order(self):
         text = stages.prompt("groom").lower()
         self.assertIn("## the five questions, in this order", text)
@@ -1303,7 +1310,7 @@ class GroomValidateTest(GroomRepo):
         problems = self.validate(dict(done, commit=aside))
         self.assertEqual(len(problems), 1, problems)
         self.assertTrue(problems[0].startswith("commit:"), problems)
-        self.assertIn("not part of the current branch", problems[0])
+        self.assertIn("not on the current branch", problems[0])
         # The same commit, once merged, passes.
         git(self.root, "merge", "-q", "--ff-only", "side")
         self.assertEqual(self.validate(dict(done, commit=aside)), [])
@@ -1311,6 +1318,32 @@ class GroomValidateTest(GroomRepo):
         git(self.root, "reset", "-q", "--hard", self.old)
         self.assertEqual(self.validate(stands(evidence=[{"kind": "commit", "ref": aside,
                                                          "note": "n"}])), [])
+
+    def test_a_commit_off_the_branch_is_not_a_failed_check(self):
+        done = {"verdict": "done", "summary": "Built.", "evidence": []}
+        git(self.root, "checkout", "-q", "-b", "side")
+        aside = self.commit("src/report.py", "x\n", "report, never merged")
+        git(self.root, "checkout", "-q", "main")
+        problems = self.validate(dict(done, commit=aside))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("not on the current branch", problems[0])
+        self.assertNotIn("could not be checked", problems[0])
+
+    def test_a_git_that_answers_neither_yes_nor_no_is_could_not_be_checked(self):
+        new = self.commit("src/report.py", "x\n", "report")
+        real = subprocess.run
+
+        def exit_128(args, **kw):
+            if "merge-base" in args:
+                return subprocess.CompletedProcess(args, 128, "", "fatal: bad object")
+            return real(args, **kw)
+
+        with mock.patch.object(stages.subprocess, "run", exit_128):
+            problems = self.validate({"verdict": "done", "summary": "Built.", "evidence": [],
+                                      "commit": new})
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("could not be checked", problems[0])
+        self.assertNotIn("not on the current branch", problems[0])
 
     def test_a_branch_check_git_cannot_run_is_a_problem(self):
         new = self.commit("src/report.py", "x\n", "report")
@@ -1365,7 +1398,8 @@ class GroomValidateTest(GroomRepo):
                                                              "removeDependencies": []})), [])
 
     def test_a_revise_that_changes_nothing_is_refused(self):
-        self.edit(self.a, description="Export the weekly report.")
+        self.d = self.add_at("Archive the data")
+        self.edit(self.a, description="Export the weekly report.", dependencies=[self.c])
         self.edit(self.b, dependencies=[self.a, self.c])
         block = stages.brief_block(BRIEF, DAY)
         cases = {   # item id, changes, the field named, words in the problem
@@ -1377,23 +1411,17 @@ class GroomValidateTest(GroomRepo):
                                   "empty"),
             "blank description": (self.a, {"description": " \n "}, "changes.description:",
                                   "empty"),
-            "same name": (self.a, {"name": "Export the report"}, "changes.name:",
-                          "the same as the current name"),
-            "same description": (self.a, {"description": "Export the weekly report.\n"},
-                                 "changes.description:", "the same as the current"),
-            "same outside the brief": (
-                self.a, {"description": "Export the weekly report.\n\n" + block},
-                "changes.description:", "the same as the current"),
-            "remove one it does not have": (self.a, {"removeDependencies": [self.c]},
-                                            "changes.removeDependencies:",
-                                            f"does not depend on {self.c}"),
-            "add one it has": (self.b, {"addDependencies": [self.c]},
-                               "changes.addDependencies:", f"already depends on {self.c}"),
-            "the same id twice": (self.a, {"addDependencies": [self.c, self.c]},
-                                  "changes.addDependencies:", f"{self.c} twice"),
-            "removed twice": (self.b, {"addDependencies": [],
-                                           "removeDependencies": [self.c, self.c]},
-                                  "changes.removeDependencies:", f"{self.c} twice"),
+            "empty name beside a real change": (
+                self.a, {"name": "", "description": "Export it as CSV."},
+                "changes.name:", "1 to"),
+            "empty description beside a real change": (
+                self.a, {"name": "Export CSV", "description": ""},
+                "changes.description:", "empty"),
+            "only no-ops": (self.a, {"name": "Export the report",
+                                     "description": "Export the weekly report.\n\n" + block,
+                                     "addDependencies": [self.c, self.c],
+                                     "removeDependencies": [self.d]},
+                            "changes:", "changes nothing"),
             "in both lists": (self.b, {"addDependencies": [self.c],
                                        "removeDependencies": [self.c]},
                               "changes:", f"{self.c} is both added and removed"),
@@ -1404,11 +1432,7 @@ class GroomValidateTest(GroomRepo):
                 self.assertTrue(problems, changes)
                 self.assertTrue(any(p.startswith(field) and words in p for p in problems),
                                 problems)
-        # A real change beside one that changes nothing is still refused for that one.
-        problems = self.validate(stands(verdict="revise", changes={
-            "name": "Export the report", "addDependencies": [self.c]}))
-        self.assertEqual(len(problems), 1, problems)
-        # And real changes pass.
+        # Real changes pass.
         for changes in ({"name": "Export the report as CSV"},
                         {"description": "Export the report as CSV."},
                         {"removeDependencies": [self.c]}):
@@ -1416,6 +1440,41 @@ class GroomValidateTest(GroomRepo):
                 item_id = self.b if "removeDependencies" in changes else self.a
                 self.assertEqual(
                     self.validate(stands(verdict="revise", changes=changes), item_id), [])
+
+    def test_a_field_that_changes_nothing_is_dropped_beside_a_real_change(self):
+        self.d = self.add_at("Archive the data")
+        self.edit(self.a, description="Export the weekly report.")
+        self.edit(self.b, dependencies=[self.a, self.c])
+        block = stages.brief_block(BRIEF, DAY)
+        real = {"description": "Export the report as CSV."}
+        cases = {   # item id, the no-op field(s) put beside the real change
+            "the current name": (self.a, {"name": "Export the report"}),
+            "the current name, padded": (self.a, {"name": " Export the report "}),
+            "the current description": (self.a, {"description": "Export the weekly report.\n"}),
+            "the current description with a brief": (
+                self.a, {"description": "Export the weekly report.\n\n" + block}),
+            "a dependency it has": (self.b, {"addDependencies": [self.c]}),
+            "a dependency it lacks": (self.a, {"removeDependencies": [self.c]}),
+            "a repeated id": (self.a, {"addDependencies": [self.d, self.d]}),
+            "empty lists": (self.a, {"addDependencies": [], "removeDependencies": []}),
+        }
+        for label, (item_id, extra) in cases.items():
+            with self.subTest(label):
+                changes = dict(real, **extra)
+                if "description" in extra:
+                    changes = dict(extra, name="Export the report as CSV")
+                self.assertEqual(
+                    self.validate(stands(verdict="revise", changes=changes), item_id), [])
+
+    def test_what_is_dropped_is_the_same_for_validate_and_next(self):
+        self.d = self.add_at("Archive the data")
+        item = {"name": "Export the report", "description": "Export the weekly report.",
+                "dependencies": [self.c]}
+        changes = {"name": "Export the report", "description": "Export it as CSV.",
+                   "addDependencies": [self.c, self.d, self.d], "removeDependencies": [self.b]}
+        self.assertEqual(stages.effective_changes(changes, item),
+                         {"description": "Export it as CSV.", "addDependencies": [self.d]})
+        self.assertEqual(stages.effective_changes({"name": "Export the report"}, item), {})
 
     def test_split_needs_its_parts(self):
         split = {"verdict": "split", "summary": "Two things.", "evidence": []}
@@ -1861,6 +1920,23 @@ class GroomNextTest(GroomRepo):
                 answer = self.next(stands(verdict="revise", changes=changes), mode=mode)
                 self.assertNotIn("changes", answer["factory"]["groom"]["pending"])
                 self.assertNotIn("dependencies", answer.get("edits", {}))
+
+    def test_a_real_change_is_applied_and_kept_whole_beside_dropped_fields(self):
+        self.d = self.add_at("Archive the data")
+        self.at_groom()
+        self.edit(self.a, dependencies=[self.c])
+        changes = {"name": "Export the report", "description": "Export it as CSV.",
+                   "addDependencies": [self.c, self.d, self.d], "removeDependencies": [self.b]}
+        for mode in ("on", "report"):
+            with self.subTest(mode=mode):
+                answer = self.next(stands(verdict="revise", changes=changes), mode=mode)
+                pending = answer["factory"]["groom"]["pending"]
+                if mode == "on":
+                    self.assertEqual(answer["edits"]["dependencies"], [self.c, self.d])
+                    self.assertEqual(pending["changes"], {"description": "Export it as CSV."})
+                else:
+                    self.assertEqual(pending["changes"], {
+                        "description": "Export it as CSV.", "addDependencies": [self.d]})
 
     def test_report_applies_nothing_and_keeps_everything_pending(self):
         self.at_groom(concern="Still needed?")

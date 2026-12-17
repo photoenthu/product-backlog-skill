@@ -84,7 +84,10 @@ Return one JSON object, and nothing else, with these fields:
   - `check`: how to tell it worked, in words, 300 characters at most. A command may be
     named, but nobody runs this text: a person and the next model read it.
   - `size`: `small`, `medium` or `large`.
-- `changes`: only for `revise`. Any of:
+- `changes`: only for `revise`. Include only the fields you are changing.
+  Leave out a field whose value stays the same: the current name, the current description,
+  an id the item already depends on, an id it does not depend on (for removal). Name an id
+  once. If nothing needs changing, the verdict is `stands`, not `revise`. Any of:
   - `name`: the new name, one line, 200 characters at most.
   - `description`: the new description in full, 4000 characters at most. Every fact in
     it is one you checked; anything else is worded as unknown.

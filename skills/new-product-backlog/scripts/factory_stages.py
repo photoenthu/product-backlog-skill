@@ -391,21 +391,31 @@ not ours."""
 
 # ---- git, run by code only
 
-def _git(root, *args, timeout=GIT_TIMEOUT) -> tuple:
-    """(True, stdout), (False, stderr) when git said no, or (None, why) when
-    git could not be run or took longer than `timeout` seconds. An argument
-    list, never a shell; a value from a model or the backlog goes after
-    --end-of-options or after --."""
+def _git_run(root, *args, timeout=GIT_TIMEOUT) -> tuple:
+    """(exit code, stdout, stderr), or (None, why, why) when git could not be
+    run or took longer than `timeout` seconds. An argument list, never a shell."""
     try:
         done = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True,
                               errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
-        return None, f"git took longer than {timeout:g} seconds"
+        why = f"git took longer than {timeout:g} seconds"
+        return None, why, why
     except (OSError, ValueError, subprocess.SubprocessError) as e:
-        return None, f"git could not be run: {e}"
-    if done.returncode != 0:
-        return False, done.stderr.strip()
-    return True, done.stdout
+        why = f"git could not be run: {e}"
+        return None, why, why
+    return done.returncode, done.stdout, done.stderr.strip()
+
+
+def _git(root, *args, timeout=GIT_TIMEOUT) -> tuple:
+    """(True, stdout), (False, stderr) when git said no, or (None, why) when
+    git could not be run or took longer than `timeout` seconds. A value from
+    a model or the backlog goes after --end-of-options or after --."""
+    code, out, err = _git_run(root, *args, timeout=timeout)
+    if code is None:
+        return None, out
+    if code != 0:
+        return False, err
+    return True, out
 
 
 def _head(root):
@@ -626,12 +636,12 @@ def _commit_problem(root, ref, label: str, newer_than=None):
 def _branch_problem(root, ref, label: str):
     """Why commit `ref`, already found, is not part of the current branch
     (reachable from HEAD), or None. A done ships only on such a commit."""
-    ok, out = _git(root, "merge-base", "--is-ancestor", "--end-of-options", ref, "HEAD")
-    if ok is None:
-        return f"{label}: whether commit {ref} is on the current branch could not be checked: {out}"
-    if not ok:
-        return f"{label}: commit {ref} is not part of the current branch (not reachable from HEAD)"
-    return None
+    code, _, err = _git_run(root, "merge-base", "--is-ancestor", "--end-of-options", ref, "HEAD")
+    if code == 0:
+        return None
+    if code == 1:
+        return f"{label}: commit {ref} is not on the current branch (not reachable from HEAD)"
+    return f"{label}: whether commit {ref} is on the current branch could not be checked: {err}"
 
 
 def _item_problem(ids, ref, label: str):
@@ -692,6 +702,29 @@ def _brief_problems(brief, root) -> list:
     return problems
 
 
+def effective_changes(changes, item) -> dict:
+    """`changes` without the fields that change nothing: a name or a
+    description (outside the brief) equal to the item's, a dependency added
+    that it has, one removed that it lacks, a repeated id, an empty list.
+    Pure. Both the validator and the handler use it, so what is judged is
+    what is applied. Call it on changes whose types passed validation."""
+    kept = {}
+    if "name" in changes and str(changes["name"]).strip() != str(item.get("name") or "").strip():
+        kept["name"] = changes["name"]
+    if "description" in changes and (without_brief(changes["description"]).strip()
+                                     != without_brief(item.get("description") or "").strip()):
+        kept["description"] = changes["description"]
+    current = list(item.get("dependencies") or [])
+    for key, wanted in (("addDependencies", False), ("removeDependencies", True)):
+        found = []
+        for ref in changes.get(key) or []:
+            if (ref in current) == wanted and ref not in found:
+                found.append(ref)
+        if found:
+            kept[key] = found
+    return kept
+
+
 def _changes_problems(changes, item, data, ids) -> list:
     if not isinstance(changes, dict):
         return ["changes: must be an object"]
@@ -703,17 +736,12 @@ def _changes_problems(changes, item, data, ids) -> list:
         name = changes["name"]
         if not (_is_text(name, NAME_MAX) and "\n" not in name):
             problems.append(f"changes.name: must be one line of 1 to {NAME_MAX} characters")
-        elif name.strip() == str(item.get("name") or "").strip():
-            problems.append("changes.name: is the same as the current name")
     if "description" in changes:
         text = changes["description"]
         if not (isinstance(text, str) and without_brief(text).strip()):
             problems.append("changes.description: must not be empty")
         elif len(text) > DESCRIPTION_MAX:
             problems.append(f"changes.description: must be at most {DESCRIPTION_MAX} characters")
-        elif without_brief(text).strip() == without_brief(item.get("description") or "").strip():
-            problems.append("changes.description: is the same as the current description "
-                            "(outside the factory brief)")
     lists = {}
     for key in ("addDependencies", "removeDependencies"):
         if key not in changes:
@@ -726,22 +754,17 @@ def _changes_problems(changes, item, data, ids) -> list:
         problems.extend(bad)
         if bad:
             continue
-        problems.extend(f"changes.{key}: names {ref} twice"
-                        for ref in sorted({ref for ref in found if found.count(ref) > 1}))
         lists[key] = set(found)
     adding = lists.get("addDependencies", set())
     removing = lists.get("removeDependencies", set())
-    current = set(item.get("dependencies") or [])
     problems.extend(f"changes: {ref} is both added and removed"
                     for ref in sorted(adding & removing))
-    problems.extend(f"changes.addDependencies: the item already depends on {ref}"
-                    for ref in sorted(adding & current))
-    problems.extend(f"changes.removeDependencies: the item does not depend on {ref}"
-                    for ref in sorted(removing - current))
-    if not problems and not ({"name", "description"} & set(changes) or adding or removing):
+    kept = effective_changes(changes, item) if not problems else {}
+    if not problems and not kept:
         problems.append("changes: changes nothing; a revise must change the name, the "
-                        "description or the dependencies")
-    added = changes.get("addDependencies")
+                        "description or the dependencies (leave out fields that stay the "
+                        "same; if nothing changes the verdict is stands)")
+    added = kept.get("addDependencies")
     if not problems and added:
         if item["id"] in added:
             problems.append("changes.addDependencies: the item cannot depend on itself")
@@ -1066,10 +1089,10 @@ def groom_next(item, result, ctx) -> dict:
     day = store.iso(now)[:10]
     verdict = result["verdict"]
     brief = result.get("brief") if verdict in ("stands", "revise") else None
-    changes = copy.deepcopy(result.get("changes") or {}) if verdict == "revise" else {}
-    # A change that changes nothing must not send the item to the operator.
-    changes = {key: value for key, value in changes.items()
-               if value != [] and value != item.get(key)}
+    changes = {}
+    if verdict == "revise":
+        # A field that changes nothing is dropped, as the validator judged it.
+        changes = copy.deepcopy(effective_changes(result.get("changes") or {}, item))
     line = notes_line(day, result["summary"])
     deps = list(item.get("dependencies") or [])
     edits, pending = {}, {}
@@ -1077,7 +1100,7 @@ def groom_next(item, result, ctx) -> dict:
         if brief:
             edits["description"] = with_brief(item.get("description") or "",
                                               brief_block(brief, day))
-        added = [d for d in changes.pop("addDependencies", []) if d not in deps]
+        added = changes.pop("addDependencies", [])
         if added:
             edits["dependencies"] = deps + added
         edits["notes"] = _with_note(item.get("notes"), line)
@@ -1104,7 +1127,8 @@ def groom_next(item, result, ctx) -> dict:
                  status=edits.get("status", item.get("status")))
     own = []
     if mode == "on" and verdict == "revise":
-        own = list((result.get("changes") or {}).get("addDependencies") or [])
+        own = list(effective_changes(result.get("changes") or {}, item)
+                   .get("addDependencies") or [])
     mine, near = _seen_basis(seen, own, ctx["data"])
     head = seen.get("head")
     record = {"at": store.iso(now), "run": ctx["run"], "verdict": verdict,
