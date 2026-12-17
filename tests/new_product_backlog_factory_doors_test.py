@@ -105,6 +105,26 @@ class DefaultsTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(match(item(), [path])["name"], "dependencies")
 
+    def test_ordinary_phrasings_of_a_schema_change_and_new_dependencies_are_caught(self):
+        cases = {
+            "schema": ["Drop the users table", "Alter the users table",
+                       "Add a new column for the due date", "Create a table for audit logs",
+                       "Drop the legacy column", "Rename the column to due_at",
+                       "Add a column", "Create the index on users"],
+            "dependencies": ["Add dependencies for charts", "Bump the dependencies",
+                             "Pin the dependencies", "Use third-party libraries",
+                             "Add a new dependency", "Upgrade the dependency on lxml",
+                             "Add the new packages"],
+            "data-deletion": ["Purged rows stay gone", "Remove the old data"],
+            "credentials": ["Authenticate the caller", "Authenticated users only"],
+        }
+        for name, texts in cases.items():
+            for text in texts:
+                with self.subTest(door=name, text=text):
+                    found = match(item(text))
+                    self.assertIsNotNone(found, text)
+                    self.assertEqual(found["name"], name, text)
+
     def test_the_new_words_still_need_whole_words(self):
         for text in ("Show the author", "Chronology view", "Secretary page",
                      "Databased cache", "Overwritable fields", "Pushpin icon",
@@ -162,6 +182,49 @@ class WordsTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIsNone(match(item(text), door_list=door_list), text)
         self.assertIsNone(match(item(description="Immigrations rules page.")))
+
+    def test_a_y_word_also_matches_with_ies(self):
+        door_list = [{"name": "d", "words": ["dependency", "key"], "paths": []}]
+        for text in ("dependencies", "Dependency", "keys"):
+            with self.subTest(text=text):
+                self.assertIsNotNone(match(item(text), door_list=door_list), text)
+        # Only a consonant plus y: "keies" is not a plural of "key".
+        for text in ("keies", "dependenciess", "dependenc"):
+            with self.subTest(text=text):
+                self.assertIsNone(match(item(text), door_list=door_list), text)
+
+    def test_a_phrase_allows_up_to_two_filler_words_inside_one_sentence(self):
+        door_list = [{"name": "d", "words": ["drop table"], "paths": []}]
+        hits = ["drop table", "Drop the table", "drop the users table", "DROP  the-users-table",
+                "drop the users tables, then more"]
+        for text in hits:
+            with self.subTest(text=text):
+                self.assertEqual(match(item(text), door_list=door_list),
+                                 {"name": "d", "matched": 'word "drop table" in the name'})
+        misses = ["drop the old users table", "drop. table", "drop the users.\nTable",
+                  "drop it;\ntable", "drop it; table", "dropping table",
+                  "drop tablet", "drop the immigration tablet", "drop the\ntable"]
+        for text in misses:
+            with self.subTest(text=text):
+                self.assertIsNone(match(item(text), door_list=door_list), text)
+
+    def test_a_phrase_split_across_two_sentences_does_not_match(self):
+        door_list = [{"name": "d", "words": ["add column"], "paths": []}]
+        for text in ("We add. Column widths grow", "add it, then a column? no",
+                     "add the thing: column", "add a new nice column"):
+            with self.subTest(text=text):
+                self.assertIsNone(match(item(text), door_list=door_list), text)
+        self.assertIsNotNone(match(item("add the new column"), door_list=door_list))
+
+    def test_config_words_are_escaped_and_never_slow_or_raising(self):
+        door_list = [{"name": "d", "words": ["a+b (c", "[x", "*", "x{2,}", "\\", "e.g. $"],
+                      "paths": []}]
+        self.assertIsNone(match(item("aab c plain text"), door_list=door_list))
+        self.assertIsNotNone(match(item("use a+b (c here"), door_list=door_list))
+        self.assertIsNotNone(match(item("a [x b"), door_list=door_list))
+        long_text = "drop " + "the " * 50000 + "table"
+        door_list = [{"name": "d", "words": ["drop table", "add new column"], "paths": []}]
+        self.assertIsNone(match(item(description=long_text), door_list=door_list))
 
     def test_the_factory_brief_block_is_not_searched(self):
         block = stages.brief_block({"acceptance": ["Run the migration."], "notInScope": [],

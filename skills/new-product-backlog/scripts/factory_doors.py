@@ -4,7 +4,11 @@ be taken back? Pure code, pure stdlib, no git and no model.
 
 A door is {"name", "words", "paths"}. A word or phrase matches a whole word
 in the item's name, description (without the factory brief) or notes, in
-any case, and also with s or es on its last word. A path pattern matches
+any case. Its last word also matches with s or es, and with ies when it
+ends in a consonant and y ("dependency", "dependencies"). Up to two other
+words may stand between the words of a phrase, inside one sentence, so
+"drop table" matches "drop the users table". Config doors use the same
+matcher, so these rules apply to a project's own words too. A path pattern matches
 one of the item's likely files, in any case, once the path is normalised.
 The first door in list order that matches wins.
 
@@ -24,20 +28,20 @@ import factory_stages as stages     # without_brief, at call time only
 DEFAULT_DOORS = [
     {"name": "schema",
      "words": ["schema", "database", "migrate", "migrated", "migrating", "migration",
-               "alter table", "create table", "drop table", "new table", "add a table",
-               "add column", "add a column", "drop column", "rename column", "create index",
-               "drop index", "foreign key", "backfill"],
+               "alter table", "create table", "drop table", "new table", "add table",
+               "add column", "alter column", "drop column", "rename column",
+               "create index", "drop index", "foreign key", "backfill"],
      "paths": ["**/migrations/**", "**/migration/**", "**/alembic/**", "*.sql",
                "**/schema.*", "*.schema.json"]},
     {"name": "data-deletion",
-     "words": ["delete", "deleted", "deleting", "deletion", "purge", "purging", "wipe",
-               "wiped", "wiping", "truncate", "truncated", "erase", "overwrite",
+     "words": ["delete", "deleted", "deleting", "deletion", "purge", "purged", "purging", "wipe",
+               "wiped", "wiping", "truncate", "truncated", "erase", "erased", "overwrite",
                "overwritten", "overwriting", "destroy", "destroyed", "hard delete",
                "remove data", "drop data", "retention", "rewrite history", "reset --hard"],
      "paths": []},
     {"name": "credentials",
-     "words": ["credential", "secret", "password", "auth", "oauth", "authentication",
-               "authorization", "api key", "access token", "auth token", "refresh token",
+     "words": ["credential", "secret", "password", "auth", "oauth", "authenticate",
+               "authenticated", "authentication", "authorization", "api key", "access token", "auth token", "refresh token",
                "bearer token", "api token", "session token", "private key", "ssh key",
                "env var", "environment variable", "login", "log in", "sign in", "keychain"],
      "paths": [".env", ".env.*", "*.pem", "*.key", "credentials*", "secrets*",
@@ -53,8 +57,8 @@ DEFAULT_DOORS = [
                "backwards compatible", "deprecate", "deprecated", "file format"],
      "paths": ["openapi.*", "swagger.*", "*.proto", "**/api/**"]},
     {"name": "deploy",
-     "words": ["deploy", "deployed", "deploying", "deployment", "release", "releasing",
-               "publish", "publishing", "ci", "continuous integration", "github actions",
+     "words": ["deploy", "deployed", "deploying", "deployment", "release", "released",
+               "releasing", "publish", "published", "publishing", "ci", "continuous integration", "github actions",
                "rollout", "rollback", "dockerfile", "kubernetes", "terraform", "git push",
                "force push", "force pushed", "push to main", "merge to main",
                "version bump", "cron", "cron job"],
@@ -63,12 +67,10 @@ DEFAULT_DOORS = [
                "**/k8s/**", "**/helm/**", "Procfile", "fly.toml", "vercel.json",
                "netlify.toml"]},
     {"name": "dependencies",
-     "words": ["new dependency", "new dependencies", "add a dependency", "add dependency",
-               "upgrade the dependency", "upgrade a dependency", "upgrade dependencies",
-               "upgrade the dependencies", "update the dependency", "update dependencies",
-               "update the dependencies", "bump the dependency", "bump the version of",
-               "pin the version of", "pin the dependency", "dependency upgrade",
-               "add a package", "new package", "third-party library", "third-party package",
+     "words": ["new dependency", "add dependency", "upgrade dependency",
+               "update dependency", "bump dependency", "bump version of",
+               "pin version of", "pin dependency", "dependency upgrade", "add package",
+               "new package", "third-party library", "third-party package",
                "npm install", "pip install", "pypi", "vendored", "lockfile", "lock file"],
      "paths": ["requirements*.txt", "pyproject.toml", "setup.py", "setup.cfg", "Pipfile",
                "Pipfile.lock", "poetry.lock", "uv.lock", "package.json",
@@ -84,11 +86,17 @@ DEFAULT_DOORS = [
 ]
 """The built-in doors, in the order they are checked. A config door of the
 same name replaces one; other config doors are checked after these. Each
-word also matches with s or es on its last word, so no plural is listed."""
+word matches as the module docstring says (plurals, and up to two words
+inside a phrase), so no plural and no article form is listed."""
 
 _ALNUM = r"[^\W_]"                  # a letter or a digit: what a word is made of
 _JOIN = r"[\s\-_/]+"                # what may stand between the words of a phrase
 _SPLIT = re.compile(r"[\s\-_/]+")
+_FILLER = r"[ \t\-_/]+[^\W_]+"     # one filler word: no newline, no punctuation
+_SAME_LINE = r"[ \t\-_/]+"
+# Adjacent words, or one or two fillers: bounded, so the pattern stays linear.
+_GLUE = "(?:" + _JOIN + "|(?:" + _FILLER + "){1,2}" + _SAME_LINE + ")"
+_CONSONANT_Y = re.compile(r"[^\W\d_aeiou]y\Z", re.IGNORECASE)
 
 
 def active(cfg: dict) -> list:
@@ -105,12 +113,20 @@ def active(cfg: dict) -> list:
 
 def _word_re(word: str):
     """A whole-word pattern for `word`, or None for a blank one. Spaces,
-    hyphens, underscores and slashes inside a phrase match any run of them.
-    The last word may end in s or es ("access tokens", "credit cards")."""
+    hyphens, underscores and slashes inside a phrase match any run of them,
+    and up to two filler words may sit between two words of the phrase, on
+    one line and with no punctuation. The last word may end in s or es
+    ("access tokens"), or in ies when it ends in a consonant and y. Every
+    part is escaped, so a word from a config is never a pattern."""
     parts = [p for p in _SPLIT.split(word.strip()) if p]
     if not parts:
         return None
-    body = _JOIN.join(re.escape(p) for p in parts) + "(?:e?s)?"
+    last = parts[-1]
+    if _CONSONANT_Y.search(last):
+        tail = re.escape(last[:-1]) + "(?:y(?:e?s)?|ies)"
+    else:
+        tail = re.escape(last) + "(?:e?s)?"
+    body = _GLUE.join([re.escape(p) for p in parts[:-1]] + [tail])
     return re.compile(f"(?<!{_ALNUM}){body}(?!{_ALNUM})", re.IGNORECASE)
 
 

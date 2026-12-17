@@ -350,7 +350,7 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     it, its records remembered and its id added once to
     stages.select.exclude. An item shipped or discarded by hand is only
     removed: nothing is remembered or excluded, and accept and send-back
-    refuse it (the next tick closes it).
+    refuse it (the next tick closes it, unless it is already at done).
 
     `since`, when given, is the item's stageSince as the operator saw it.
     If the item has moved since (it entered a stage again, perhaps with a
@@ -378,13 +378,16 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
         raise Changed(f"{item_id} changed since you looked (it is now at {obj.get('stage')} "
                       f"since {obj.get('stageSince')}); reload and decide again")
     closed = item.get("status") in CLOSED_STATUSES
+    if closed and action != "remove" and obj.get("stage") == "done":
+        raise core.BacklogError(f"{item_id} is already {item['status']} and at done: remove "
+                                "takes it out of the factory")
     if closed and action != "remove":
         raise core.BacklogError(f"{item_id} is already {item['status']}: the next tick closes "
                                 "it, or remove takes it out of the factory now")
     fields = dict(_proposed(obj), groomApplied=False, agreed=False)
     trial = copy.deepcopy(data)
     if action == "accept":
-        done = _accept(trial, item, cfg, now, by, route, groom)
+        done = _accept(trial, item, cfg, now, by, route, groom, stages.project_root(backlog_path))
         fields.update(groomVerdict=done["verdict"], groomApplied=groom,
                       routeProposed=done["proposed"], routeChosen=done["route"],
                       door=done["door"], agreed=groom and done["route"] == done["proposed"])
@@ -436,7 +439,7 @@ def _settled_event(path, now, fields) -> None:
         print(f"factory: the review-settled event was not written: {e}", file=sys.stderr)
 
 
-def _accept(data, item, cfg, now, by, route, groom) -> dict:
+def _accept(data, item, cfg, now, by, route, groom, root) -> dict:
     """Write an accepted review into `data`, a copy the caller saves.
     Returns {stage, route, proposed, door, verdict}. Raises BacklogError for
     anything that cannot be accepted; `data` is then not to be saved."""
@@ -468,7 +471,7 @@ def _accept(data, item, cfg, now, by, route, groom) -> dict:
             reasons = ", ".join(obj["review"].get("reasons") or [])
             raise core.BacklogError(f"{item_id} has no route to accept ({reasons}): choose one")
     before = stages.basis_hashes(item, data)
-    edits = _groom_edits(item, record) if groom else {}
+    edits = _groom_edits(item, record, root) if groom else {}
     if edits:
         try:
             core.edit_item(data, item_id, **edits)
@@ -518,7 +521,7 @@ def _accept(data, item, cfg, now, by, route, groom) -> dict:
     return result
 
 
-def _pending_problem(pending):
+def _pending_problem(pending, root):
     """What is wrong with a groom record's waiting changes, by hand or
     otherwise, as a short phrase; None when Accept can apply them."""
     changes = pending.get("changes")
@@ -537,6 +540,10 @@ def _pending_problem(pending):
         return "notes is not text"
     if pending.get("brief") is not None and not isinstance(pending["brief"], dict):
         return "brief is not an object"
+    if pending.get("brief") is not None:
+        found = stages._brief_problems(pending["brief"], root)
+        if found:
+            return found[0]
     status = pending.get("status")
     if status not in (None, "shipped", "discarded"):
         return "status is not shipped or discarded"
@@ -546,7 +553,7 @@ def _pending_problem(pending):
     return None
 
 
-def _groom_edits(item, record) -> dict:
+def _groom_edits(item, record, root) -> dict:
     """The edits that apply the record's waiting changes to the row as it is
     now, through the same code as the groom stage. A record damaged so that
     they cannot be built raises BacklogError naming the item and the way
@@ -554,7 +561,7 @@ def _groom_edits(item, record) -> dict:
     pending = record.get("pending")
     if not pending:
         return {}
-    problem = (_pending_problem(pending) if isinstance(pending, dict)
+    problem = (_pending_problem(pending, root) if isinstance(pending, dict)
                else "pending is not an object")
     edits = {}
     if problem is None:

@@ -819,6 +819,10 @@ class AcceptTest(Review):
             ({"brief": "short"}, "brief"),
             ({"brief": {"acceptance": ["x"]}}, "brief"),
             ({"status": "gone"}, "status"),
+            ({"brief": dict(BRIEF, acceptance="One long line")}, "brief.acceptance"),
+            ({"brief": dict(BRIEF, paths="src/app.py")}, "brief.paths"),
+            ({"brief": dict(BRIEF, notInScope="PDF export")}, "brief.notInScope"),
+            ({"brief": dict(BRIEF, size="huge")}, "brief.size"),
         ]
         for pending, what in routed:
             with self.subTest(pending=pending):
@@ -979,6 +983,16 @@ class ClosedByHandTest(Review):
                 self.refused(a, "send-back", message, note="Look again.")
                 item = self.item(a)
                 self.assertEqual((item["status"], item["factory"]["stage"]), (status, "decide"))
+
+    def test_an_item_closed_by_hand_and_already_at_done_does_not_wait_for_the_tick(self):
+        a = self.waiting(stage="done")
+        self.close(a, "shipped")
+        message = f"{a} is already shipped and at done: remove takes it out of the factory"
+        self.refused(a, "accept", message)
+        self.refused(a, "send-back", message, note="Look again.")
+        with self.assertRaises(core.BacklogError) as caught:
+            self.review(a, "accept")
+        self.assertNotIn("the next tick closes it", str(caught.exception))
 
     def test_remove_takes_a_closed_item_out_and_adds_nothing(self):
         for status in ("shipped", "discarded"):
