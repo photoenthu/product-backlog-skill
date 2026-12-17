@@ -693,6 +693,23 @@ class AcceptTest(Review):
         self.assertEqual(self.item(a)["factory"]["triage"]["route"], "operator-merges")
         self.assertEqual(self.settled()[0]["door"], "reports")
 
+    def test_a_door_on_the_row_holds_when_the_accepted_rewrite_drops_its_words(self):
+        # The row matches a door the triage record does not name (the door
+        # was added since). Accepting a rewrite without the words must not
+        # open it.
+        a = self.waiting(triage=triage_record(route="hands-off"),
+                         pending={"brief": copy.deepcopy(BRIEF), "notes": NOTE_LINE,
+                                  "changes": {"description": "Export the report every Monday."}})
+        self.cfg["oneWayDoors"] = [{"name": "reports", "words": ["weekly report"], "paths": []}]
+        store.save_config(self.path, self.cfg)
+        self.refused(a, "accept", f"{a} matched the one-way door reports", route="hands-off")
+        result = self.review(a, "accept")
+        item = self.item(a)
+        self.assertNotIn("weekly report", item["description"])
+        self.assertEqual((result["route"], result["stage"]), ("operator-merges", "build"))
+        self.assertEqual(item["factory"]["triage"]["route"], "operator-merges")
+        self.assertEqual(self.settled()[0]["door"], "reports")
+
     def test_a_done_verdict_is_shipped_with_its_commit(self):
         a = self.waiting(verdict="done", triage=None, reasons=("groom-done",), paths=(),
                          pending={"notes": NOTE_LINE, "status": "shipped", "commit": "abc1234"})

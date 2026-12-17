@@ -1212,7 +1212,7 @@ def groom_shortcut(item, cfg, data, now, backlog_path):
     placed = place_after_groom(item, cfg, now)
     days = max((now - store.parse_iso(groom["at"])).days, 0)
     fields = {"at": groom["at"], "days": days, "reason": why}
-    triage_on = (cfg.get("stages") or {}).get("triage", {}).get("mode", "on") != "off"
+    triage_on = (cfg.get("stages") or {}).get("triage", {}).get("mode", "off") != "off"
     if placed["stage"] == "triage" and triage_on and _triage_reusable(groom, obj.get("triage")):
         after = factory_triage.place_after_triage(item, cfg, now)
         if after is not None and after["stage"] != "groom":

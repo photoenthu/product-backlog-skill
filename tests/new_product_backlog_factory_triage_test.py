@@ -157,6 +157,21 @@ class SchemaTest(unittest.TestCase):
                 text = (SKILLS / other / "SKILL.md").read_text(encoding="utf-8")
                 self.assertEqual(_rows(text, keys), skill)
 
+    def test_the_prompt_quotes_the_skills_raise_one_level_sentence_exactly(self):
+        def raise_line(text):
+            found = [line.strip() for line in text.splitlines()
+                     if "raise the result one level" in line]
+            self.assertEqual(len(found), 1)
+            return found[0]
+
+        skill = raise_line((SKILLS / "pr-from-backlog" / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertIn("The unit's complexity is the highest of its parts.", skill)
+        self.assertEqual(raise_line(stages.prompt("triage")), skill)
+        for other in ("semiauto-backlog-execution", "no-research-backlog-execution"):
+            with self.subTest(skill=other):
+                text = (SKILLS / other / "SKILL.md").read_text(encoding="utf-8")
+                self.assertEqual(raise_line(text), skill)
+
     def test_the_prompt_says_what_evaluated_false_means_and_that_text_is_data(self):
         text = " ".join(stages.prompt("triage").split())
         self.assertIn("`evaluated`", text)
@@ -328,14 +343,15 @@ class ValidateTest(unittest.TestCase):
         for value in core.TASK_TYPES:
             self.assertEqual(self.problems(answer(taskType=value)), [])
 
-    def test_an_open_design_choice_or_outside_information_needs_a_question(self):
-        self.assertTrue(any("questions" in p for p in self.problems(answer(unambiguous=0))))
-        self.assertTrue(any("questions" in p for p in self.problems(answer(selfContained=0))))
-        self.assertEqual(self.problems(answer(unambiguous=0, questions=["Which?"])), [])
-        # A run that could not evaluate the item owes no question.
-        self.assertEqual(self.problems(answer(unambiguous=0, evaluated=False)), [])
-        # A one is settled by conventions or one small assumption: no question owed.
-        self.assertEqual(self.problems(answer(unambiguous=1, selfContained=1)), [])
+    def test_a_zero_with_no_question_is_a_valid_result(self):
+        # The spec asks for no question with a 0, and the schema cannot
+        # enforce one, so a result without one is not a failed attempt.
+        for result in (answer(unambiguous=0), answer(selfContained=0),
+                       answer(selfContained=0, unambiguous=0, narrow=0, checkable=0)):
+            with self.subTest(scores=result["scores"]):
+                self.assertEqual(self.problems(result), [])
+        self.assertEqual(triage.route(dict(TWOS, unambiguous=0), True, [], None, 0),
+                         ("route", "needs-decisions"))
 
 
 # ------------------------------------------------------------ a backlog ----
@@ -636,7 +652,19 @@ class NextTest(Backlog):
                 self.assertEqual(placed["stage"], "decide")
                 self.assertEqual(placed["factory"]["review"]["reasons"], reasons)
                 self.assertNotIn("sentBack", placed["factory"])
+                # The item waits for the operator: the route did not take effect.
+                self.assertFalse(placed["event"][1]["applied"])
                 self.apply(placed)
+
+    def test_the_event_says_applied_only_when_the_conclusion_took_effect(self):
+        cases = [(answer(), "build", True), (answer(narrow=0), "groom", True),
+                 (answer(evaluated=False), "decide", False)]
+        for result, stage, applied in cases:
+            with self.subTest(stage=stage):
+                self.at_triage()
+                placed = self.next(result)
+                self.assertEqual(placed["stage"], stage)
+                self.assertIs(placed["event"][1]["applied"], applied)
 
     def test_a_groom_in_report_mode_with_nothing_pending_still_waits(self):
         self.at_triage(groom=groom_record(applied=False, pending={}))
@@ -666,6 +694,77 @@ class NextTest(Backlog):
                 mock.patch("subprocess.run", side_effect=AssertionError("git")):
             placed = stages.STAGES["triage"]["next"](self.item(), answer(), ctx)
         self.assertEqual(placed["stage"], "build")
+
+
+class RewriteDoorTest(NextTest):
+    """The door check reads the row as it is and the item as groomed. A
+    groom's waiting rewrite can add a door, never take one away."""
+
+    def rewrite(self, row_name, row_description, changes):
+        self.edit(name=row_name, description=row_description)
+        self.at_triage(groom=groom_record(pending={"changes": changes}))
+
+    def test_a_waiting_rewrite_without_the_word_keeps_the_rows_door(self):
+        self.rewrite("Migrate the users table", "Write a migration that drops the legacy column.",
+                     {"name": "Tidy the users list", "description": "Tidy the users list."})
+        self.assertEqual(triage.item_door(self.item(), config()),
+                         {"name": "schema", "matched": 'word "migrate" in the name'})
+        placed = self.next(answer())
+        record = placed["factory"]["triage"]
+        self.assertEqual(record["door"],
+                         {"name": "schema", "matched": 'word "migrate" in the name'})
+        self.assertEqual(record["route"], "operator-merges")
+        self.assertEqual(placed["event"][1]["door"], "schema")
+        ctx = self.ctx()
+        for values in itertools.product((0, 1, 2), repeat=4):
+            result = answer(**dict(zip(TWOS, values)))
+            for evaluated, questions in itertools.product((True, False), ([], ["Which?"])):
+                result = dict(result, evaluated=evaluated, questions=questions)
+                found = stages.STAGES["triage"]["next"](self.item(), result, ctx)
+                self.assertNotEqual(found["factory"]["triage"]["route"], "hands-off", result)
+                self.assertEqual(found["factory"]["triage"]["door"]["name"], "schema")
+
+    def test_only_the_groomed_text_matches(self):
+        self.rewrite("Tidy the users list", "Tidy the users list.",
+                     {"name": "Migrate the users table"})
+        self.assertEqual(triage.item_door(self.item(), config()),
+                         {"name": "schema", "matched": 'word "migrate" in the groomed name'})
+        self.rewrite("Tidy the users list", "Tidy the users list.",
+                     {"description": "Write a migration for it."})
+        self.assertEqual(triage.item_door(self.item(), config()),
+                         {"name": "schema",
+                          "matched": 'word "migration" in the groomed description'})
+        record = self.next(answer())["factory"]["triage"]
+        self.assertEqual((record["door"]["name"], record["route"]), ("schema", "operator-merges"))
+
+    def test_the_first_door_in_list_order_wins_across_the_row_and_the_groomed_text(self):
+        # The row names a deploy, the rewrite a schema change: schema is checked first.
+        self.rewrite("Deploy the site", "Deploy it on Friday.",
+                     {"name": "Migrate the site", "description": "Migrate it."})
+        self.assertEqual(triage.item_door(self.item(), config()),
+                         {"name": "schema", "matched": 'word "migrate" in the groomed name'})
+
+    def test_the_likely_files_are_every_brief_and_the_basis(self):
+        applied = stages.brief_block(dict(BRIEF, paths=[".github/workflows/ci.yml"]),
+                                     "2026-12-19")
+        self.edit(description="Export the weekly report.\n\n" + applied)
+        self.at_triage(groom=groom_record(pending={"brief": copy.deepcopy(BRIEF), "notes": "n"},
+                                          paths=["src/report.py"]))
+        self.assertEqual(triage.item_door(self.item(), config()),
+                         {"name": "deploy", "matched": "path .github/workflows/ci.yml"})
+        self.edit(description="Export the weekly report.")
+        self.at_triage(groom=groom_record(pending={"brief": copy.deepcopy(BRIEF), "notes": "n"},
+                                          paths=["db/migrations/0001.sql"]))
+        self.assertEqual(triage.item_door(self.item(), config()),
+                         {"name": "schema", "matched": "path db/migrations/0001.sql"})
+
+    def test_a_door_on_the_triage_record_already_on_the_row_stays_in_force(self):
+        # A send-back keeps the last triage record; the next triage keeps its door.
+        door = {"name": "schema", "matched": 'word "migration" in the description'}
+        self.at_triage(triage=triage_record(door=door), sentBack=1)
+        self.assertIsNone(triage.item_door(self.item(), config()))
+        record = self.next(answer())["factory"]["triage"]
+        self.assertEqual((record["door"], record["route"]), (door, "operator-merges"))
 
 
 # ------------------------------------------------------- stored placement ----
@@ -701,6 +800,31 @@ class PlaceTest(Backlog):
                 self.at_triage(triage=stored)
                 self.assertEqual(triage.decision(self.item(), cfg),
                                  ("route", "operator-merges"))
+
+    def test_a_stored_door_holds_after_the_rows_words_are_gone(self):
+        door = {"name": "schema", "matched": 'word "migration" in the description'}
+        for record in (triage_record(door=door),
+                       triage_record(door=door, confirmed_by="operator")):
+            with self.subTest(confirmed=record["confirmedBy"]):
+                self.at_triage(triage=record)
+                self.assertIsNone(triage.item_door(self.item(), config()))
+                self.assertEqual(triage.decision(self.item(), config(triage="on")),
+                                 ("route", "operator-merges"))
+                self.assertEqual(self.place(record)["stage"], "build")
+
+    def test_a_confirmed_record_placed_while_groom_changes_wait_keeps_every_door(self):
+        cases = [("Migrate the users table", {"name": "Tidy the users list"}),
+                 ("Tidy the users list", {"name": "Migrate the users table"})]
+        for row, changes in cases:
+            with self.subTest(row=row):
+                self.edit(name=row)
+                record = triage_record(confirmed_by="operator")
+                self.at_triage(triage=record,
+                               groom=groom_record(pending={"changes": changes}))
+                self.assertEqual(triage.decision(self.item(), config(triage="on")),
+                                 ("route", "operator-merges"))
+                self.assertEqual(self.place(record, groom=groom_record(
+                    pending={"changes": changes})), {"stage": "build", "factory": {}})
 
     def test_a_minimal_record_is_placed_by_its_route_and_one_with_none_cannot_be(self):
         minimal = {"at": at(NOW), "run": "r", "route": "hands-off"}

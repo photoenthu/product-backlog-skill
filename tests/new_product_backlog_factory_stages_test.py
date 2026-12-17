@@ -1809,6 +1809,18 @@ class RegroomTest(GroomRepo):
                 self.groomed(when)
                 self.assertEqual(self.shortcut_reason(), words)
 
+    def test_a_config_with_no_triage_mode_reads_as_triage_off(self):
+        # The spec's default for a missing mode is off, so a stored triage
+        # record is not placed: the item waits at triage.
+        groom_at = GNOW - timedelta(days=1)
+        self.groomed(groom_at, triage={"at": at(groom_at + timedelta(hours=1)), "run": "r-2",
+                                       "route": "hands-off"})
+        cfg = config(groom="on")
+        del cfg["stages"]["triage"]["mode"]
+        placed = stages.groom_shortcut(self.item(), cfg, self.data(), GNOW, self.path)
+        self.assertEqual(placed["stage"], "triage")
+        self.assertNotIn("triageAt", placed["event"][1])
+
     def test_a_record_without_a_readable_time_or_basis_is_groomed_again(self):
         self.groomed(GNOW - timedelta(days=4))
         obj = self.item()["factory"]

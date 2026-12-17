@@ -138,10 +138,44 @@ def likely_paths(item: dict) -> list:
     return _str_list(basis.get("paths")) if isinstance(basis, dict) else []
 
 
+def _applied_brief_paths(description: str) -> list:
+    """The likely files listed in the brief blocks already in the row's
+    description. "- none" is what an empty list is written as."""
+    lines = description.split("\n")
+    found = []
+    for first, last in stages._brief_spans(lines):
+        listing = False
+        for line in lines[first + 1:last]:
+            text = line.strip()
+            if text == "Likely files:":
+                listing = True
+            elif listing and text.startswith("- "):
+                found.append(text[2:].strip())
+            else:
+                listing = False
+    return [path for path in found if path and path != "none"]
+
+
+def door_paths(item: dict) -> list:
+    """Every likely file the item names, for the door check: the waiting
+    brief's, those of the brief already in the description, and those the
+    groom record kept in its basis. No repeats."""
+    groom = _groom(item) or {}
+    brief = _pending(item).get("brief")
+    basis = groom.get("basis")
+    found = []
+    found += _str_list(brief.get("paths")) if isinstance(brief, dict) else []
+    found += _applied_brief_paths(str(item.get("description") or ""))
+    found += _str_list(basis.get("paths")) if isinstance(basis, dict) else []
+    return list(dict.fromkeys(found))
+
+
 def item_door(item: dict, cfg: dict):
-    """The door check on the item as groomed and its likely files, with
-    the doors in force under `cfg`."""
-    return doors.match(groomed_item(item), likely_paths(item), doors.active(cfg))
+    """The door check, with the doors in force under `cfg`, on the row as it
+    is and on the item as groomed, and on every likely file. A match in
+    either text counts, so a groom's waiting rewrite can add a door but
+    never take one away."""
+    return doors.match(item, door_paths(item), doors.active(cfg), groomed=groomed_item(item))
 
 
 # ---- the input
@@ -182,10 +216,7 @@ def _lines_ok(value) -> bool:
 
 def triage_validate(result) -> list:
     """Problems with a triage result: every field present and no other,
-    every enum and every length held, whatever the schema said. A score of
-    0 on selfContained or unambiguous (something outside is missing, or a
-    design choice is open) needs at least one question, unless the run says
-    it could not evaluate the item."""
+    every enum and every length held, whatever the schema said."""
     if not isinstance(result, dict):
         return ["the result must be an object"]
     props = TRIAGE_SCHEMA["properties"]
@@ -214,11 +245,6 @@ def triage_validate(result) -> list:
         problems.append("taskType: must be one of " + ", ".join(core.TASK_TYPES))
     if "complexity" in result and result["complexity"] not in core.COMPLEXITIES:
         problems.append("complexity: must be one of " + ", ".join(core.COMPLEXITIES))
-    if not problems and result["evaluated"] and not result["questions"]:
-        open_ = [key for key in ("selfContained", "unambiguous") if result["scores"][key] == 0]
-        if open_:
-            problems.append("questions: " + " and ".join(open_) + " is 0, so at least one "
-                            "open question must say what is missing or open")
     return problems
 
 
@@ -249,8 +275,11 @@ ROUTE_TABLE = (
      lambda f: True,
      ("route", "hands-off")),
 )
-"""The spec's route table, row by row. A one-way door can only make a route
-stricter: every row before the last that a door could reach comes first."""
+"""The spec's route table ("The route", under "Triage"), as data. Entry n
+is the spec's row n, in the spec's order, and holds the spec's condition
+in words, the same condition as code, and what happens. The first entry
+that applies wins. A door is named only in row 5, and row 5 comes before
+row 6, so an item that matched a door never reaches hands-off."""
 
 
 def _zero_reason(scores) -> str:
@@ -284,9 +313,10 @@ def _confirmed(record) -> bool:
 
 def decision(item: dict, cfg: dict):
     """What the item's triage record decides under `cfg`: route() over its
-    scores, the row's sentBack and its door (the record's, else the check
-    under today's doors), or its stored route when the operator confirmed it
-    or it carries no scores. None when the record decides nothing. A door
+    scores, the row's sentBack and its door, or its stored route when the
+    operator confirmed it or it carries no scores. None when the record
+    decides nothing. The door is the record's, else today's check on the row
+    and on the item as groomed: a door once recorded stays in force. A door
     never leaves the route at hands-off."""
     obj = item.get("factory") or {}
     record = obj.get("triage")
@@ -385,16 +415,25 @@ def _seen_door(ctx):
     return seen["door"]
 
 
+def _recorded_door(obj):
+    """The door on the triage record already on the row (a send-back keeps
+    it), or None."""
+    record = obj.get("triage")
+    door = record.get("door") if isinstance(record, dict) else None
+    return copy.deepcopy(door) if door and _door_ok(door) else None
+
+
 def triage_next(item, result, ctx) -> dict:
     """The triage record and the item's next stage, from a result that
     passed triage_validate. The door is checked again here from the row as
-    loaded for the write; the door the run was told about counts too. The
-    model's result has no say in it. Runs inside core.write_lock: no git, no
-    lock, no slow work."""
+    loaded for the write; the door the run was told about counts too, and
+    so does a door on the triage record this one replaces. The model's
+    result has no say in it. Runs inside core.write_lock: no git, no lock,
+    no slow work."""
     cfg, now = ctx["cfg"], ctx["now"]
     obj = item.get("factory") or {}
     seen = _seen_door(ctx)
-    door = item_door(item, cfg) or seen
+    door = item_door(item, cfg) or seen or _recorded_door(obj)
     found = route(result["scores"], result["evaluated"], result["questions"], door,
                   _count(obj.get("sentBack")))
     record = {"at": store.iso(now), "run": ctx["run"], "door": copy.deepcopy(door),
@@ -405,9 +444,11 @@ def triage_next(item, result, ctx) -> dict:
               "route": found[1] if found[0] == "route" else None, "confirmedBy": None}
     placed = place_after_triage(dict(item, factory=dict(obj, triage=record)), cfg, now)
     placed["factory"]["triage"] = record
+    # applied: the route or the send-back took effect. An item placed at
+    # decide waits for the operator, in either mode.
     placed["event"] = ["triaged", {"route": record["route"],
                                    "door": door["name"] if door else None,
-                                   "applied": cfg["stages"]["triage"]["mode"] == "on",
+                                   "applied": placed["stage"] != "decide",
                                    "run": ctx["run"]}]
     return placed
 

@@ -4,8 +4,9 @@ be taken back? Pure code, pure stdlib, no git and no model.
 
 A door is {"name", "words", "paths"}. A word or phrase matches a whole word
 in the item's name, description (without the factory brief) or notes, in
-any case. A path pattern matches one of the item's likely files. The first
-door in list order that matches wins.
+any case, and also with s or es on its last word. A path pattern matches
+one of the item's likely files, in any case, once the path is normalised.
+The first door in list order that matches wins.
 
 This check reads words. It flags some safe items and misses an item that
 never names the dangerous thing. The check on the finished diff (a later
@@ -15,68 +16,75 @@ from __future__ import annotations
 
 import copy
 import fnmatch
+import posixpath
 import re
 
 import factory_stages as stages     # without_brief, at call time only
 
 DEFAULT_DOORS = [
     {"name": "schema",
-     "words": ["schema", "schemas", "migrate", "migrates", "migrated", "migrating",
-               "migration", "migrations", "alter table", "drop table", "add column",
-               "drop column", "rename column", "foreign key", "backfill"],
+     "words": ["schema", "database", "migrate", "migrated", "migrating", "migration",
+               "alter table", "create table", "drop table", "new table", "add a table",
+               "add column", "add a column", "drop column", "rename column", "create index",
+               "drop index", "foreign key", "backfill"],
      "paths": ["**/migrations/**", "**/migration/**", "**/alembic/**", "*.sql",
                "**/schema.*", "*.schema.json"]},
     {"name": "data-deletion",
-     "words": ["delete", "deletes", "deleted", "deleting", "deletion", "purge", "purges",
-               "purging", "wipe", "wipes", "truncate", "erase", "hard delete",
-               "remove data", "drop data", "retention"],
+     "words": ["delete", "deleted", "deleting", "deletion", "purge", "purging", "wipe",
+               "wiped", "wiping", "truncate", "truncated", "erase", "overwrite",
+               "overwritten", "overwriting", "destroy", "destroyed", "hard delete",
+               "remove data", "drop data", "retention", "rewrite history", "reset --hard"],
      "paths": []},
     {"name": "credentials",
-     "words": ["credential", "credentials", "secret", "secrets", "password", "passwords",
-               "api key", "api keys", "access token", "auth token", "refresh token",
-               "private key", "ssh key", "oauth", "login", "log in", "sign in",
-               "authentication", "keychain"],
+     "words": ["credential", "secret", "password", "auth", "oauth", "authentication",
+               "authorization", "api key", "access token", "auth token", "refresh token",
+               "bearer token", "api token", "session token", "private key", "ssh key",
+               "env var", "environment variable", "login", "log in", "sign in", "keychain"],
      "paths": [".env", ".env.*", "*.pem", "*.key", "credentials*", "secrets*",
                "**/auth/**"]},
     {"name": "money",
-     "words": ["money", "billing", "invoice", "invoices", "payment", "payments", "pay",
-               "payout", "refund", "refunds", "subscription", "subscriptions", "pricing",
-               "price", "prices", "stripe", "paypal", "checkout", "credit card",
-               "purchase", "purchases"],
+     "words": ["money", "billing", "invoice", "payment", "pay", "payout", "refund",
+               "subscription", "pricing", "price", "stripe", "paypal", "checkout",
+               "credit card", "purchase"],
      "paths": ["**/billing/**", "**/payments/**"]},
     {"name": "public-interface",
-     "words": ["public api", "api", "apis", "endpoint", "endpoints", "cli", "command line",
-               "subcommand", "webhook", "webhooks", "sdk", "breaking change",
-               "backward compatible", "backwards compatible", "deprecate", "deprecated",
-               "file format"],
+     "words": ["public api", "api", "endpoint", "cli", "command line", "subcommand",
+               "webhook", "sdk", "breaking change", "backward compatible",
+               "backwards compatible", "deprecate", "deprecated", "file format"],
      "paths": ["openapi.*", "swagger.*", "*.proto", "**/api/**"]},
     {"name": "deploy",
-     "words": ["deploy", "deploys", "deployed", "deploying", "deployment", "deployments",
-               "release", "releases", "releasing", "publish", "publishing", "ci",
-               "continuous integration", "github actions", "rollout", "rollback",
-               "dockerfile", "kubernetes", "terraform"],
+     "words": ["deploy", "deployed", "deploying", "deployment", "release", "releasing",
+               "publish", "publishing", "ci", "continuous integration", "github actions",
+               "rollout", "rollback", "dockerfile", "kubernetes", "terraform", "git push",
+               "force push", "force pushed", "push to main", "merge to main",
+               "version bump", "cron", "cron job"],
      "paths": [".github/**", ".gitlab-ci.yml", ".circleci/**", "Jenkinsfile",
                "azure-pipelines.yml", "Dockerfile", "docker-compose*.yml", "*.tf",
                "**/k8s/**", "**/helm/**", "Procfile", "fly.toml", "vercel.json",
                "netlify.toml"]},
     {"name": "dependencies",
      "words": ["new dependency", "new dependencies", "add a dependency", "add dependency",
-               "third-party library", "third-party package", "npm install", "pip install",
-               "pypi", "vendored", "lockfile", "lock file"],
+               "upgrade the dependency", "upgrade a dependency", "upgrade dependencies",
+               "upgrade the dependencies", "update the dependency", "update dependencies",
+               "update the dependencies", "bump the dependency", "bump the version of",
+               "pin the version of", "pin the dependency", "dependency upgrade",
+               "add a package", "new package", "third-party library", "third-party package",
+               "npm install", "pip install", "pypi", "vendored", "lockfile", "lock file"],
      "paths": ["requirements*.txt", "pyproject.toml", "setup.py", "setup.cfg", "Pipfile",
                "Pipfile.lock", "poetry.lock", "uv.lock", "package.json",
                "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Gemfile",
                "Gemfile.lock", "go.mod", "go.sum", "Cargo.toml", "Cargo.lock", "pom.xml",
                "build.gradle"]},
     {"name": "agent-settings",
-     "words": ["claude.md", "agents.md", "hook", "hooks", "launchd", "launch agent",
-               "plist", "settings.json", "mcp", "mcp server", "permissions",
-               "agent settings", "crontab"],
+     "words": ["claude.md", "agents.md", "hook", "launchd", "launch agent", "plist",
+               "settings.json", "mcp", "mcp server", "permissions", "agent settings",
+               "crontab"],
      "paths": [".claude/**", "**/.claude/**", "CLAUDE.md", "AGENTS.md", ".mcp.json",
                "*.plist", "**/LaunchAgents/**", ".husky/**", ".pre-commit-config.yaml"]},
 ]
 """The built-in doors, in the order they are checked. A config door of the
-same name replaces one; other config doors are checked after these."""
+same name replaces one; other config doors are checked after these. Each
+word also matches with s or es on its last word, so no plural is listed."""
 
 _ALNUM = r"[^\W_]"                  # a letter or a digit: what a word is made of
 _JOIN = r"[\s\-_/]+"                # what may stand between the words of a phrase
@@ -97,11 +105,12 @@ def active(cfg: dict) -> list:
 
 def _word_re(word: str):
     """A whole-word pattern for `word`, or None for a blank one. Spaces,
-    hyphens, underscores and slashes inside a phrase match any run of them."""
+    hyphens, underscores and slashes inside a phrase match any run of them.
+    The last word may end in s or es ("access tokens", "credit cards")."""
     parts = [p for p in _SPLIT.split(word.strip()) if p]
     if not parts:
         return None
-    body = _JOIN.join(re.escape(p) for p in parts)
+    body = _JOIN.join(re.escape(p) for p in parts) + "(?:e?s)?"
     return re.compile(f"(?<!{_ALNUM}){body}(?!{_ALNUM})", re.IGNORECASE)
 
 
@@ -129,10 +138,12 @@ def _pattern_segments(pattern: str):
 
 def path_matches(pattern: str, path: str) -> bool:
     """Whether `path` (relative to the repository) matches `pattern`: fnmatch
-    per segment, case-sensitive, with ** for any number of folders. Never
-    raises: a pattern fnmatch cannot read matches nothing."""
-    pat = _pattern_segments(pattern) if isinstance(pattern, str) else None
-    parts = _segments(path) if isinstance(path, str) else []
+    per segment, in any case, with ** for any number of folders. The path is
+    normalised first, so src/../.github/x is .github/x. Never raises: a
+    pattern fnmatch cannot read matches nothing."""
+    pat = _pattern_segments(pattern.lower()) if isinstance(pattern, str) else None
+    parts = (_segments(posixpath.normpath(path).lower())
+             if isinstance(path, str) and path.strip() else [])
     if pat is None or not parts:
         return False
     seen = {}
@@ -155,14 +166,23 @@ def path_matches(pattern: str, path: str) -> bool:
     return walk(0, 0)
 
 
-def match(item: dict, paths: list, door_list: list):
+def _texts(item: dict, prefix: str) -> list:
+    return [(prefix + "name", str(item.get("name") or "")),
+            (prefix + "description",
+             stages.without_brief(str(item.get("description") or ""))),
+            (prefix + "notes", str(item.get("notes") or ""))]
+
+
+def match(item: dict, paths: list, door_list: list, groomed=None):
     """{"name", "matched"} for the first door in `door_list` that `item` or
     one of its likely files `paths` matches, else None. Within a door the
     words come first (name, description without the factory brief, notes),
-    then the paths."""
-    texts = [("name", str(item.get("name") or "")),
-             ("description", stages.without_brief(str(item.get("description") or ""))),
-             ("notes", str(item.get("notes") or ""))]
+    then the paths. `groomed`, the item with a groom's waiting changes, is
+    searched too, after the item itself: a rewrite can add a match, never
+    take one away."""
+    texts = _texts(item, "")
+    if groomed is not None:
+        texts += _texts(groomed, "groomed ")
     paths = [p for p in paths or [] if isinstance(p, str)]
     for door in door_list:
         if not isinstance(door, dict):

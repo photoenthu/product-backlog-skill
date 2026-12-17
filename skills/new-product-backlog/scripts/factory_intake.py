@@ -470,7 +470,10 @@ def _accept(data, item, cfg, now, by, route, groom) -> dict:
         placed = stages.place_after_groom(dict(after, factory=fresh), cfg, now)
     else:
         chosen = route or proposed
-        door = triage.get("door") or triage_stage.item_door(dict(after, factory=fresh), cfg)
+        # The row before the accept counts too: accepting a rewrite that
+        # drops a door's words must not open that door.
+        door = (triage.get("door") or triage_stage.item_door(item, cfg)
+                or triage_stage.item_door(dict(after, factory=fresh), cfg))
         if door and chosen == "hands-off":
             if route is not None:
                 raise core.BacklogError(

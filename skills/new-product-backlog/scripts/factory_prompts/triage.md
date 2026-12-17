@@ -69,9 +69,12 @@ build. Read the table top-down; the first row that matches wins.
 | `moderate` | crosses components or process boundaries, even along an existing pattern; needs a design judgment the spec leaves open; new self-contained logic; debugging a cause not yet known | `opus` |
 | `simple` | everything else: a reword, a flag, a rename, a contained refactor, an additive event, a mechanical edit the spec states exactly | `sonnet` |
 
-Then raise the result one level if the work touches a path in the profile's
-`verification.safety_critical_paths` (`simple` to `moderate`, `moderate` to `complex`).
-The `model` column is for the record. You choose no model.
+The skills go on, in their own words:
+
+Then **raise the result one level if the work touches a path in `verification.safety_critical_paths`** (`simple` → `moderate`, `moderate` → `complex`). The unit's complexity is the highest of its parts. `sonnet` is the lowest tier; trivial work goes there too.
+
+Here the unit is this item, and `verification.safety_critical_paths` is in the profile
+at `profilePath`. The `model` column is for the record. You choose no model.
 
 ## What to return
 

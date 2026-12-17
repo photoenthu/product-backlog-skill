@@ -46,7 +46,8 @@ class DefaultsTest(unittest.TestCase):
             "schema": ("Migrate users to the new table", "Immigration form copy"),
             "data-deletion": ("Purge the old exports", "Add an undelete button"),
             "credentials": ("Rotate the API key", "Show a passwordless hint"),
-            "money": ("Send the invoice by email", "Stripes on the chart"),
+            # "Stripes" is the plural of the word "stripe", so the near miss is "Striped".
+            "money": ("Send the invoice by email", "Striped lines on the chart"),
             "public-interface": ("Add a CLI subcommand for exports", "Climate chart colours"),
             "deploy": ("Deploy the site on Fridays", "Redeployable widgets"),
             "dependencies": ("Add a new dependency on requests", "Show the dependency graph"),
@@ -73,6 +74,43 @@ class DefaultsTest(unittest.TestCase):
                 self.assertEqual(match(item(), [path]),
                                  {"name": name, "matched": f"path {path}"})
         self.assertIsNone(match(item(), ["src/report.py", "README.md"]))
+
+    def test_the_plain_names_of_the_dangerous_things_are_caught(self):
+        cases = {
+            "schema": ["Move the sessions to a new database", "Add a column for the due date",
+                       "Create table audit_log", "Drop table old_exports",
+                       "Alter table users", "Add a new table for exports",
+                       "Drop index users_by_email", "Create index on users"],
+            "data-deletion": ["Overwrite the cache file", "Truncate the log table",
+                              "Wipe the uploads folder", "Destroy the old sessions",
+                              "Rewrite history on the branch", "Run git reset --hard"],
+            "credentials": ["Add auth to the editor", "Sign in with OAuth",
+                            "Rotate the API key", "Reset the password", "Store the secret",
+                            "Send the bearer token", "Read the env var",
+                            "Read an environment variable"],
+            "deploy": ["git push the tags", "Force push the branch",
+                       "Run the cleanup from cron", "Merge to main after review",
+                       "A version bump for the site"],
+            "dependencies": ["Upgrade the dependency on lxml", "Upgrade dependencies",
+                             "Bump the version of lxml", "Pin the version of lxml",
+                             "Update the dependencies", "Add a package for charts"],
+        }
+        for name, texts in cases.items():
+            for text in texts:
+                with self.subTest(door=name, text=text):
+                    found = match(item(text))
+                    self.assertIsNotNone(found, text)
+                    self.assertEqual(found["name"], name, text)
+        for path in ("package.json", "requirements.txt", "requirements-dev.txt"):
+            with self.subTest(path=path):
+                self.assertEqual(match(item(), [path])["name"], "dependencies")
+
+    def test_the_new_words_still_need_whole_words(self):
+        for text in ("Show the author", "Chronology view", "Secretary page",
+                     "Databased cache", "Overwritable fields", "Pushpin icon",
+                     "Upgraded dashboard", "Bumper sticker"):
+            with self.subTest(text=text):
+                self.assertIsNone(match(item(text)), text)
 
 
 class WordsTest(unittest.TestCase):
@@ -101,6 +139,29 @@ class WordsTest(unittest.TestCase):
                 self.assertEqual(found["name"], "credentials", text)
                 self.assertEqual(found["matched"], 'word "sign in" in the description')
         self.assertIsNone(match(item(description="Add a signing step")))
+
+    def test_a_plural_ending_on_the_last_word_matches(self):
+        cases = [("Rotate the access tokens", "credentials", "access token"),
+                 ("Rotate refresh tokens", "credentials", "refresh token"),
+                 ("Store credit cards", "money", "credit card"),
+                 ("Add two subcommands", "public-interface", "subcommand"),
+                 ("Stop the force pushes", "deploy", "force push"),
+                 ("Rename the foreign keys", "schema", "foreign key")]
+        for text, name, word in cases:
+            with self.subTest(text=text):
+                self.assertEqual(match(item(text)),
+                                 {"name": name, "matched": f'word "{word}" in the name'})
+
+    def test_the_plural_rule_still_needs_whole_words_and_only_ends_the_last_word(self):
+        door_list = [{"name": "d", "words": ["credit card", "token"], "paths": []}]
+        for text in ("credit cards", "Credit-Cards", "tokens", "token"):
+            with self.subTest(text=text):
+                self.assertIsNotNone(match(item(text), door_list=door_list), text)
+        for text in ("credits card", "credit cardinal", "tokenizer", "tokensmith",
+                     "tokenss", "detokens"):
+            with self.subTest(text=text):
+                self.assertIsNone(match(item(text), door_list=door_list), text)
+        self.assertIsNone(match(item(description="Immigrations rules page.")))
 
     def test_the_factory_brief_block_is_not_searched(self):
         block = stages.brief_block({"acceptance": ["Run the migration."], "notInScope": [],
@@ -147,6 +208,18 @@ class PathsTest(unittest.TestCase):
 
     def test_a_leading_dot_slash_on_a_path_is_ignored(self):
         self.assertTrue(self.hits(".github/**", "./.github/workflows/ci.yml"))
+
+    def test_a_path_is_normalised_before_it_is_matched(self):
+        self.assertTrue(self.hits(".github/**", "src/../.github/workflows/ci.yml"))
+        self.assertTrue(self.hits(".github/workflows/*.yml", "a/b/../../.github/workflows/x.yml"))
+        self.assertTrue(self.hits(".env", "./config/../.env"))
+        self.assertEqual(match(item(), ["src/../.github/workflows/ci.yml"])["name"], "deploy")
+
+    def test_paths_match_in_any_case(self):
+        self.assertTrue(self.hits(".github/**", ".GitHub/workflows/ci.yml"))
+        self.assertTrue(self.hits("Dockerfile", "deploy/dockerfile"))
+        self.assertTrue(self.hits("*.sql", "db/INIT.SQL"))
+        self.assertEqual(match(item(), ["Package.JSON"])["name"], "dependencies")
 
     def test_bad_patterns_and_blank_words_never_raise_and_never_match(self):
         door_list = [{"name": "bad", "words": ["", "   "],
