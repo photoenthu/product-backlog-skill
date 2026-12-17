@@ -305,17 +305,19 @@ sub-projects 3 to 6.
   run that stands in for the probe tests the hold and is never counted, or an outage would
   park every item; a stand-in on another model that clears the hold also clears the hold
   item's count (a model nobody tested must not feed it). Operator holds are not counted.
-- **A hold on one model always has a way to end.** With the probe on, a `login`, `start` or
-  `service` hold whose model is known and is not the configured probe model counts its failed
+- **A hold on one model always has a way to end.** With the probe on, a `login` or `start`
+  hold whose model is known and is not the configured probe model counts its failed
   probes on that model (`hold["failedOnModel"]`; a failed probe on another model resets it).
   At `HELD_LIMIT` the next probe is the cross-check, on the configured model
   (`_cross_check_due`, `work["crossCheck"]`). It passes: the hold ends and its item is
   charged one failed attempt at its stage through `_settle`, before the state is saved, as a
   suspect is (`cross-check-passed`); nothing is charged if the item left or moved, or the
-  stage is in `SKIP_STAGES`. It fails: an ordinary failed probe. Never for `limit`, never
-  from the doctor's probe, never with the probe off. A one-model outage longer than three
-  probes is charged the same way: that is the trade for the bound. `factory resume` ends any
-  hold on a model and drops its item's count. With the probe off an item whose model is
+  stage is in `SKIP_STAGES`. It fails: an ordinary failed probe. Never from the doctor's
+  probe, never with the probe off, and never for `limit` or `service` (`CROSS_CHECK_KINDS`):
+  a window resets and an outage ends by themselves, and an outage is never the item's fault,
+  so such a hold waits for its own model and stops the whole factory meanwhile. Do not add
+  `service` back: a stalled factory that recovers alone beats parked items the operator must
+  un-park. `factory resume` ends any hold on a model and drops its item's count. With the probe off an item whose model is
   refused is not bounded; the exits are `resume` and `leave` (carried forward: scope a hold
   to its model).
 - **A probe proves only the model it ran on.** A hold records the item run that raised it and

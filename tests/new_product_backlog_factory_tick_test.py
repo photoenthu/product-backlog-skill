@@ -2087,27 +2087,26 @@ class OutageTest(Governed):
                                               model="opus", sessionId=self.specs[-1]["sessionId"]))
         hold = self.state()["hold"]
         self.assertEqual((hold["kind"], hold["tries"], hold["model"]), ("service", 2, "opus"))
-        self.assertEqual(hold["failedOnModel"], 1)
 
-        for n in range(3, 6):                           # to 15:50: one more probe, at 15:30
+        for n in range(3, 24 * 6):                      # the rest of the day
             self.go(run, now=NOW + timedelta(minutes=10 * n))
         state = self.factory_of(self.a)
         self.assertEqual((state["stage"], state["attempts"]), ("groom", {}))
         probes = [s for s in self.specs if s["prompt"] == factory.PROBE_PROMPT]
-        self.assertEqual([s["model"] for s in probes], ["opus", "opus"])
+        self.assertEqual({s["model"] for s in probes}, {"opus"})
         self.assertEqual(len(self.specs) - len(probes), 1)     # the item ran once
+        self.assertGreater(self.state()["hold"]["tries"], 5)
+        self.assertGreater(self.state()["hold"]["failedOnModel"], factory.HELD_LIMIT)
 
-        # Opus recovers before the cross-check is due (after HELD_LIMIT failed
-        # probes on it; RefusedModelTest): its own probe ends the hold, free.
         self.recovered = True
-        healed = self.go(run, now=NOW + timedelta(minutes=70))
+        later = NOW + timedelta(days=1, hours=7)               # past the next probe's time
+        healed = self.go(run, now=later)
         self.assertEqual((healed["stage"], healed["result"]), ("probe", "ok"))
         self.assertEqual(self.specs[-1]["model"], "opus")
         self.assertIsNone(self.state()["hold"])
-        work = self.go(run, now=NOW + timedelta(minutes=80))
+        work = self.go(run, now=later + timedelta(minutes=10))
         self.assertEqual((work["item"], work["result"]), (self.a, "ok"))
         self.assertEqual(self.factory_of(self.a)["stage"], "triage")
-        self.assertEqual(self.factory_of(self.a)["attempts"], {})
 
     def test_a_probe_on_another_model_does_not_end_a_hold_on_the_items_model(self):
         self.put_hold("service", next_probe=NOW)
@@ -2511,14 +2510,20 @@ class RefusedModelTest(Governed):
         self.assertEqual((row["stage"], row["attempts"]), ("triage", {}))
         self.assertEqual(self.of_type("cross-check-passed"), [])
 
-    def test_a_limit_hold_on_a_model_is_never_cross_checked(self):
-        self.put_hold("limit", next_probe=NOW)
-        state = self.state()
-        state["hold"].update(model="fable", item=self.a, stage="groom", failedOnModel=5)
-        store.save_state(self.path, state)
-        probe = self.go(self.run_)
-        self.assertEqual(probe["stage"], "probe")
-        self.assertEqual(self.probes(), ["fable"])
+    def test_a_limit_or_service_hold_on_a_model_is_never_cross_checked(self):
+        # Both end by themselves (the window resets, the outage ends): they wait
+        # for the model, and are never charged to the item.
+        for n, kind in enumerate(("limit", "service")):
+            with self.subTest(kind=kind):
+                self.put_hold(kind, next_probe=NOW)
+                state = self.state()
+                state["hold"].update(model="fable", item=self.a, stage="groom",
+                                     failedOnModel=5)
+                store.save_state(self.path, state)
+                probe = self.go(self.run_)
+                self.assertEqual(probe["stage"], "probe")
+                self.assertEqual(self.probes()[n], "fable")
+                self.assertEqual(self.factory_of(self.a)["attempts"], {})
 
     def test_the_cross_check_after_the_item_left_charges_nothing(self):
         def out(n, now):

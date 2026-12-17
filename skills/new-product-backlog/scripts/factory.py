@@ -66,7 +66,9 @@ SKIP_STAGES = ("decide", "done", "parked")   # never run: waiting on the operato
 HELD_LIMIT = 3            # an item's own runs raise the same probe hold this often, a probe on
                           # its model passing in between: its failure. Also: a hold on a model
                           # fails this many probes on that model, then is cross-checked
-CROSS_CHECK_KINDS = ("login", "start", "service")   # never limit: that ends at the window's reset
+CROSS_CHECK_KINDS = ("login", "start")   # refusals that do not end by themselves. Never limit
+                                         # (the window resets) or service (an outage ends):
+                                         # those wait for the model and are never charged
 SUSPECT_MAX_HOURS = 24    # a failure the probe has not judged by then is counted anyway
 RESERVE_REPROBE_MINUTES = 240   # while refused by the reserve, the meter is re-read this seldom
 BUDGET_CHECKS = ("reserve", "share")
@@ -276,7 +278,7 @@ def hold_summary(hold: dict, cfg: dict) -> str:
 
 def _cross_check_due(cfg, hold) -> bool:
     """Whether the hold's next probe is the cross-check: on the configured
-    probe model, for a login, start or service hold on another model that has
+    probe model, for a login or start hold on another model that has
     failed HELD_LIMIT probes in a row on that model. Only with the probe on."""
     if not (cfg["probe"]["enabled"] and isinstance(hold, dict)
             and hold.get("kind") in CROSS_CHECK_KINDS):

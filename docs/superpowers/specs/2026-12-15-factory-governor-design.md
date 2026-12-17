@@ -272,15 +272,16 @@ ends a hold. The rules, as built in 0.14.0:
 - Three times: when the same item's runs raise the same probe hold three times in a row,
   a probe on the same model passing in between, the third is the item's failed attempt.
   Only a run that started with no hold in force counts.
-- The cross-check, with the probe on: a `login`, `start` or `service` hold whose model is
+- The cross-check, with the probe on: a `login` or `start` hold whose model is
   not the configured probe model counts its failed probes on that model. After three in a
   row, its next probe runs on the configured model, on the same schedule. If that passes,
   the account works and the model does not: the hold ends and its item is charged one
   failed attempt at its stage (`model M refused while the account works: ...`), unless the
   item has left the factory or moved. If it fails, it is an ordinary failed probe and the
-  count starts again. A `limit` hold is never cross-checked: it ends at the window's reset
-  and is not the item's fault. A one-model outage that outlasts three probes on that model
-  is charged the same way; that is the price of the bound.
+  count starts again. A `limit` or `service` hold is never cross-checked or charged: a
+  window resets and an outage ends by themselves, and neither is the item's fault. Such a
+  hold waits for its own model to answer, probed on that model, and stops the whole factory
+  meanwhile (`factory resume` ends it). Scoping a hold to its model is carried forward.
 - With the probe switched off there is no probe and no cross-check. An item run stands in
   for the probe when it would be due, and is never counted, so an outage does not park
   items. A stand-in on another model that answers clears the hold and the held count of
