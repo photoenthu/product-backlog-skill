@@ -268,12 +268,12 @@ The pending proposal lives in `docs/backlog/auto-prioritize/proposal.json`, whic
 
 The plan is a factory that works the backlog on a schedule and involves you only for real decisions. It is being built in stages; the design is in [`docs/superpowers/specs/2026-12-14-agentic-factory-design.md`](docs/superpowers/specs/2026-12-14-agentic-factory-design.md).
 
-**What 0.13.0 ships:** the launcher and the editor's **Factory** tab. It does not groom, build or merge anything yet.
+**What 0.14.0 ships:** the launcher, the editor's **Factory** tab, and the governor that keeps the factory inside your Claude plan. It does not groom, build or merge anything yet.
 
 - **A launcher in plain Python.** launchd runs `backlog.py factory tick <backlog>` every ten minutes by default (`tickMinutes`). It decides in code whether anything may start; a model is only ever started for one narrow job.
 - **Guards.** One run at a time per project, a stop switch (the tab, the CLI, or `touch docs/backlog/factory/stop`; an unreadable stop file counts as stopped), the editor only answers requests addressed to localhost and refuses cross-site writes, and blackout windows: days and hours, in a named timezone, when nothing starts and nothing would merge. A run is not started if it could still be going when a window opens.
 - **Several projects, one computer.** Each project has its own factory and launchd job, and only one of them runs a model at a time. They take turns, so a project with a long queue cannot shut the others out. The Factory tab shows "Waiting for its turn" and `factory status` says `waiting`. Blackout windows are per project: one project's window does not stop the others.
-- **A daily login check.** One tiny headless run on the cheapest model, to prove an unattended run can log in on your subscription. The tab shows the result and when the login expires.
+- **A login check.** One tiny headless run on the cheapest model, once a day, to prove an unattended run can log in on your subscription. It also reads the usage meter. The tab shows the result and when the login expires. Any result object passes it; the text of the reply is not examined.
 - **A log that looks after itself.** One event file per month, compressed after three months, deleted after twelve; daily totals are kept.
 - **Off until you switch it on.**
 
@@ -285,9 +285,74 @@ python3 skills/new-product-backlog/scripts/backlog.py factory enable "$F"       
 python3 skills/new-product-backlog/scripts/backlog.py factory status "$F"
 ```
 
-The launchd job points at the copy of `backlog.py` it was installed from. After a plugin upgrade, or a change to `tickMinutes`, run `factory launchd "$F" install` again; `factory doctor` says when that is needed.
+Factory runs never see `ANTHROPIC_API_KEY`, so they stay on your Claude subscription. Turn extra-usage credits off in your Claude account before leaving the factory unattended: a headless run can bill to them without asking, and the runner ends any run it sees doing so (see Holds below).
 
-Factory runs never see `ANTHROPIC_API_KEY`, so they stay on your Claude subscription. Turn extra-usage credits off in your Claude account before leaving the factory unattended: a headless run can bill to them without asking.
+### The governor
+
+An unattended factory must not use up the plan you work on, and must not park your queue because the login expired overnight. The governor does three things: it starts every run small, it reads the account's usage meter from every run, and it refuses to start a run when the account or this project has had its share. A failure that is not an item's fault pauses the factory instead of counting against the item.
+
+**Admission checks.** Before a run starts, a tick passes these in order. The first that fails refuses the tick, and the reason is logged once, when it changes, as a `tick-refused` event.
+
+| Check | Refuses when |
+|---|---|
+| Switched off | `enabled` is false. |
+| Stop switch | The stop file exists, or cannot be read. |
+| Hold | The factory is on hold (see below). Only the probe that can end a hold may run. |
+| Blackout | A window is open, or would open before the run's time limit. |
+| Account reserve | A window that governs the model is at or above its threshold (weekly 80%, five-hour 90% by default), or its status is `rejected`. Item runs only. |
+| Project share | This project's spend this week plus the run's cap would pass its share of the week for that model family. Item runs only. |
+| Machine slot | Another project's factory holds the computer's one run slot, or has waited longer. |
+
+The reserve counts what was spent after the meter was last read: the cost of runs since then, converted to points by the rate when one is known. A reading older than `meterMaxAgeMinutes` is refreshed by the login probe before an item runs; if the probe is off or cannot get a reading, the old reading is still used. A window whose reset time has passed is ignored. If no reading exists (an older CLI, a plan that reports none), the reserve check passes and the Budget panel says so.
+
+The meter's windows are whatever the CLI reports for your plan (such as `five_hour` and `seven_day`). The windows that govern a run are the ones the last reading for that model carried; failing that `seven_day`; failing that every window on file. The meter is an account fact, so it is kept in `~/.claude/product-backlog-factory/meter.json`, shared by every project on the computer. The file is cleaned when read: a malformed entry is dropped, never trusted.
+
+**The ledger and the rate.** What this project has spent is added up from its event log each time it is needed; nothing is stored. It is a cost-equivalent in dollars, by model family (`fable`, `opus`, `sonnet`, `haiku`: the first of these a model name contains). A run that returned no usage is charged its cap and shown as an estimate. The meter counts percent of a window, not dollars, so the governor learns what one point costs: each run that moved a window by at least 3 points records a sample, and once 5 samples exist the rate is their median (of the last 20). Until then, or until you set `ratePerPoint` by hand, the project share does nothing and the Budget panel says "share not known yet". The week is the window's own reset-to-reset week when the meter has one, else Monday to Monday UTC.
+
+**Holds.** A failure that is not the item's fault puts the factory on hold. The item keeps its stage and its attempt count, and no stage run starts until the hold ends. A failure the governor does not recognise stays the item's, as before. An item run whose result is valid still moves its item on, even if that run's meter reading sets a hold; the hold applies to the next run.
+
+| Hold | Set by | Ends |
+|---|---|---|
+| `limit` | A window rejected the run, the run reported `credits_required`, or its error text began "You've hit your". | A probe passes after the window's reset time (one hour later if no reset time is known). |
+| `login` | The service answered 401 or 403, or the login probe failed. | A probe passes. |
+| `start` | `claude` could not be found or started. | A probe passes. |
+| `service` | The service answered 429, or 500 and above, with no rejected window. | A probe passes. |
+| `api-billing` | The run's `apiKeySource` was not the subscription login. | You run `factory resume`. |
+| `overage` | The run was spending extra-usage credits. | You run `factory resume`. |
+| `connectors` | The run loaded an MCP server it was not given. | You run `factory resume`. |
+
+The runner ends a run at once when it sees the last three findings, rather than letting it finish. While a hold that a probe ends is set, the probe repeats after 10 minutes, then 20, 40, 80, 160, 320, and every 6 hours after that, replacing the daily schedule. With the probe switched off in the settings, one item run goes through when the next probe would have been due, and that run clears the hold or lengthens it. `factory resume` clears the stop switch and any hold that a probe does not end. A failed `factory doctor --probe` sets a `login` hold, as a tick's failed probe does. The tab shows the hold with the time of the next check, or with a Resume button for the three that wait for you.
+
+**Lean runs.** A factory run starts without your personal Claude Code set-up: only the project's settings load (`--setting-sources project`), no MCP servers beyond the ones the stage names, no claude.ai connectors, and no plugins or hooks of yours. The project's own `.claude/skills/` still load, so a stage can use the project's skills. A stage that needs a skill from a plugin lists the plugin's folder in its run spec. Measured on the login probe, a lean run used 3,705 tokens where the same run with one operator's whole set-up loaded used about 77,000. A run's environment is rebuilt from a short allow-list, so an API key or a project secret never reaches it.
+
+**Settings.** In the `governor` block of `docs/backlog/factory/config.json` (also editable in the tab's settings; a config without the block takes these defaults):
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `reserve.weekly` | Refuse item runs once a weekly window is at this percent. Whole number, 1 to 100. | 80 |
+| `reserve.fiveHour` | The same for the five-hour window. | 90 |
+| `share.mode` | `off`, `report` or `on`. In `report` the share logs a `share-would-refuse` event (once per family and week) and blocks nothing. | `report` |
+| `share.default` | The percent of the week this project may use, per model family. | 20 |
+| `share.models` | Per-family percent, for example `{"opus": 10}`; a family not listed takes `share.default`. | `{}` |
+| `ratePerPoint` | What one point of a window costs in dollars, by window name, for example `{"seven_day": 1.5}`. Overrides what is learned. | `{}` |
+| `meterMaxAgeMinutes` | How old a reading may be before the probe refreshes it. 1 to 1440. | 30 |
+
+The project share starts in report-only mode and, in any mode, does nothing until a rate is known (5 samples, or `ratePerPoint` set by hand). Watch the Budget panel for a week, then switch `share.mode` to `on` if the numbers look right.
+
+**What you see.** The Factory tab has a **Budget** panel between "Needs you" and the board: each account window with its percent used, reset time, the age of the reading and the reserve threshold, then this week's spend by model family, with its share where a rate is known. Everything in it is an estimate. Health reads "On hold" or "Waiting for budget" when those apply. `factory status` prints the same figures as `account:` and `this week:` lines, and its first line says `on hold (kind)`, with the time of the next check or the reminder to run `factory resume`.
+
+**The launchd job.** `factory launchd "$F" install` writes a small launcher to `~/.claude/product-backlog-factory/tick.py` and points the job at it, so the job no longer breaks when the plugin upgrades. The launcher runs the copy of `backlog.py` the job was installed from if it lies outside the plugin cache (a clone or a working tree stays pinned), and otherwise the highest version in the plugin cache. It prints the copy it chose when that changes. **A job installed by 0.13.0 must be installed again** with `factory launchd "$F" install`; `factory doctor` says so. Changing `tickMinutes` also needs a re-install.
+
+**`factory doctor`** runs six checks and prints each as ok or not:
+
+| Check | Looks at |
+|---|---|
+| `claude` | The command is found and answers `--version`. |
+| `api-key` | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `apiKeyHelper` set in `~/.claude/settings.json`, the project's `.claude/settings.json` or `.claude/settings.local.json` fails the check (a key in your shell is only noted: runs remove it). |
+| `config` | The factory's settings are valid. |
+| `launchd` | The job is installed by this version, loaded, pointing at the launcher and a usable `backlog.py`, with an interval equal to `tickMinutes`. |
+| `login` | The last probe's result and when the login expires. With `--probe` it starts one real run now, without waiting for the run slot, and records the result and the meter reading as a tick's probe does, unless a tick is running. |
+| `usage` | The meter's windows, and whether extra usage is off. |
 
 ## How it differs from `product-backlog`
 
@@ -344,7 +409,8 @@ product-backlog-skill/
 │       │   ├── factory_windows.py        # blackout windows
 │       │   ├── factory_runner.py         # one headless run
 │       │   ├── factory_install.py        # launchd job and doctor
-│       │   ├── factory_machine.py        # the run slot shared by every factory on the computer
+│       │   ├── factory_machine.py        # the run slot and usage meter shared by every factory on the computer
+│       │   ├── factory_governor.py       # the meter, ledger, rate, reserve and share checks, holds
 │       │   ├── mdview.py                 # markdown → read-only HTML for artifact links
 │       │   └── server.py                 # localhost HTTP API backing the editor
 │       └── templates/

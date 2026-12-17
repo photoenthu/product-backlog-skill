@@ -162,7 +162,9 @@ shape there and nowhere else, then update `AutoPrioritizeContractTest` and the t
 
 `factory*.py` is the launcher for the backlog factory (umbrella spec:
 `docs/superpowers/specs/2026-12-14-agentic-factory-design.md`). Sub-project 1 shipped the
-core loop; real stages arrive with sub-projects 3 to 6.
+core loop and sub-project 2 the governor (spec:
+`docs/superpowers/specs/2026-12-15-factory-governor-design.md`); real stages arrive with
+sub-projects 3 to 6.
 
 - **A model is started in exactly one place:** the one `Popen` of `claude` is in
   `factory_runner.run`, and it has exactly two callers: the tick (`factory._run`) and
@@ -214,7 +216,9 @@ core loop; real stages arrive with sub-projects 3 to 6.
   Anything that catches a tick's exception must still record it, or status goes back to
   saying "idle" while every tick fails.
 - **Stop and resume do not take the write lock** (server routes and CLI). `factory.stop`
-  can wait `KILL_GRACE_SECONDS` for a run to end, and neither writes the backlog.
+  can wait `KILL_GRACE_SECONDS` for a run to end, and neither writes the backlog. `resume`
+  takes the tick lock (briefly, and only when a hold needs clearing), because the hold is in
+  `state.json`, which a running tick writes back.
 - **`factory.SKIP_STAGES` (`decide`, `done`, `parked`) are never run**, whatever handlers
   exist. An item waiting on the operator must not be picked up by a handler by mistake.
 - **One run at a time across the machine** (`factory_machine.py`). A slot is taken while
@@ -243,10 +247,46 @@ core loop; real stages arrive with sub-projects 3 to 6.
   hides the rest.
 - **Refusals are logged when the reason changes**, not per tick, and a tick that ran
   nothing prints nothing. Both keep the event log and `launchd.log` small; keep it so.
-- **The plist points at this checkout's `backlog.py`.** A plugin upgrade can move it;
-  `factory doctor` reports that and `factory launchd <path> install` repairs it.
-- **Headless facts were checked on 2026-12-14 against Claude Code 2.1.327** and are
-  written at the top of `factory_runner.py`. Re-check them there when the CLI changes.
+- **The plist points at the launcher, not at `backlog.py`.** The job runs
+  `~/.claude/product-backlog-factory/tick.py`, which picks the copy of `backlog.py`: the one it
+  was installed from if that is outside the plugin cache, else the highest version in the cache.
+  A job installed by 0.13.0 points at `backlog.py` itself; `factory doctor` says to install it again.
+- **Headless facts were checked on 2026-12-14 and 2026-12-15 against Claude Code 2.1.327** and
+  are written at the top of `factory_runner.py`, the stream's lines included. Re-check them
+  there when the CLI changes.
+
+### The governor (`factory_governor.py`)
+
+- **Every run is lean.** `build_argv` always passes `--setting-sources project` and
+  `--strict-mcp-config` with an empty MCP config, and `scrubbed_env` sets
+  `ENABLE_CLAUDEAI_MCP_SERVERS=false`. A stage that needs a plugin names its folder in
+  `pluginDirs`, and one that needs an MCP server names it in `mcpServers`. Never remove these
+  flags to "make a skill available": a lean probe is about 3.7k tokens, a full set-up about 77k.
+- **The runner kills a run on three findings:** API-key billing (`apiKeySource` not `none`),
+  extra usage (`isUsingOverage`), and an MCP server it was not given. Those become the
+  `api-billing`, `overage` and `connectors` holds, which end only by `factory resume`.
+- **A failure that is not the item's fault is a hold, never an attempt.** `governor.classify`
+  is the one place that decides. An unrecognised failure stays the item's. A valid item result
+  still advances its item when its meter reading sets a hold; the hold applies to the next run.
+- **Account facts live in the machine folder** (`meter.json`: windows, per-family readings,
+  rate samples) and are written only through `machine.update_meter`, under the queue lock.
+  `read_meter` cleans what it reads and drops what is malformed. Project facts stay beside
+  the backlog. **The ledger is computed from the event log every time, never stored.**
+- **A bookkeeping failure in the governor never changes a run's outcome.** The meter write,
+  the events and the budget figures catch `OSError` (and `QueueBusy`) at the call site and
+  record an event or print to stderr; `factory.status` returns `budget: null` rather than fail.
+- **The probe is also the meter reading, and passes on any result object** (`probe_verdict`),
+  whatever the reply says. While a probe hold is set the probe follows the hold's schedule
+  (10, 20, 40 ... minutes, at most 6 hours), not the daily one. With the probe switched off, an
+  item run stands in for it once it would have been due (`_passes_hold`). `doctor --probe` is
+  absorbed the same way, so a failed one sets a `login` hold.
+- **The reserve check adds spend since the reading** (through the rate, when known), uses a stale
+  reading as it stands, and passes when there is no reading. Freshness is the tick's business
+  (`_probe_due`), not the check's. The share does nothing without a rate and starts in `report`.
+- **`tick.py` holds its own copy of `choose_copy` on purpose** (`LAUNCHER_SOURCE` in
+  `factory_install.py`): the launcher cannot import the plugin it is finding. A test runs both
+  on the same cases and keeps them in step. Bump `LAUNCHER_VERSION` whenever its text changes;
+  `doctor` compares it.
 
 ## `gitsync.py`: commit by explicit path, only ever
 
