@@ -529,7 +529,33 @@ assert.equal(onModel("login", "claude-fable-5-2", true, "BL-007"),
 assert.equal(onModel("login", "--no-such-flag"),
   "Unattended runs cannot log in: the login was refused (HTTP 403). The factory checks again at 2026-12-14T15:30:00Z.");
 
+// A model that does not exist waits for the operator: fix the stage's model, then Resume.
+const missingModel = withHold("model",
+  "the model opus-9 that the groom stage uses does not exist, or this account cannot use it");
+missingModel.state.hold.nextProbeAt = null;
+missingModel.state.hold.model = "opus-9";
+missingModel.state.hold.item = "BL-007";
+missingModel.state.hold.stage = "groom";
+assert.equal(factoryHealth(missingModel, T).detail,
+  "The model opus-9 that the groom stage uses does not exist, or this account cannot use it. " +
+  "Fix the model of the groom stage in the settings, then press Resume.");
+missingModel.state.hold.item = null;
+missingModel.state.hold.stage = "prioritize";
+assert.match(factoryHealth(missingModel, T).detail,
+  /Fix the model of the prioritize stage in the settings, then press Resume\.$/);
+// Raised by a probe on the configured model: the probe's model is the one to fix.
+const missingProbeModel = withHold("model",
+  "the probe's model haiku-0 does not exist, or this account cannot use it");
+missingProbeModel.state.hold.nextProbeAt = null;
+missingProbeModel.state.hold.stage = null;
+assert.equal(factoryHealth(missingProbeModel, T).detail,
+  "The probe's model haiku-0 does not exist, or this account cannot use it. " +
+  "Fix the probe's model in the settings, then press Resume.");
+assert.equal(factoryHealth(missingProbeModel, T).state, "hold");
+
 /* ---------- fxHoldResumable: when the tab offers Resume for a hold ---------- */
+assert.equal(fxHoldResumable({ kind: "model" }), true);
+assert.equal(fxHoldResumable({ kind: "model", model: "opus-9", stage: "groom" }), true);
 assert.equal(fxHoldResumable(null), false);
 assert.equal(fxHoldResumable(undefined), false);
 for (const kind of ["api-billing", "overage", "connectors", "unverified", "nonsense"]) {

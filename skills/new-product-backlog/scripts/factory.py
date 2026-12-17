@@ -138,7 +138,10 @@ def absorb(path, cfg, state, done, model, now, is_probe, item=None, stage=None):
     """Everything a finished run teaches the governor: the meter reading goes
     to the machine's meter file, and a failure that is not the item's sets a
     hold, which records the item run that raised it (`item`, `stage`; None
-    for a probe) and the model to probe it on (see _hold_origin). A passing
+    for a probe) and the model to probe it on (see _hold_origin). A `model`
+    hold records the model and the stage that uses it instead: the run's own,
+    or for a probe the stage of the hold or suspect it tests (_probed_for),
+    none for the configured probe model. A passing
     probe ends a hold a probe can end, if it ran on the hold's model: no probe
     on another model ends a hold on a model, and nothing is charged for one.
     With the probe switched off, an item run stands in for the probe and ends
@@ -155,7 +158,8 @@ def absorb(path, cfg, state, done, model, now, is_probe, item=None, stage=None):
     item an attempt. Mutates `state`; the caller saves it."""
     _take_reading(path, state, done, model, now)
     previous = state.get("hold")
-    found = governor.classify(done, is_probe)
+    for_item, for_stage = (item, stage) if not is_probe else _probed_for(cfg, state, model)
+    found = governor.classify(done, is_probe, model=model, stage=for_stage)
     if found:
         if (isinstance(previous, dict) and previous.get("kind") in governor.OPERATOR_HOLDS
                 and found["kind"] not in governor.OPERATOR_HOLDS):
@@ -164,8 +168,13 @@ def absorb(path, cfg, state, done, model, now, is_probe, item=None, stage=None):
                 and found["kind"] not in governor.OPERATOR_HOLDS
                 and _held_again(state, item, found["kind"]) >= HELD_LIMIT):
             return dict(found, bounded=True)
-        origin_item, origin_stage, held_model = _hold_origin(cfg, previous, found, model,
-                                                            is_probe, item, stage)
+        if found["kind"] == "model":
+            # The hold says what to fix: this model, and the stage that uses
+            # it (none: the configured probe's own model).
+            origin_item, origin_stage, held_model = for_item, for_stage, model
+        else:
+            origin_item, origin_stage, held_model = _hold_origin(cfg, previous, found, model,
+                                                                is_probe, item, stage)
         state["hold"] = governor.hold_after(previous, found, now)
         state["hold"].update(item=origin_item, stage=origin_stage, model=held_model)
         if not isinstance(previous, dict) or previous.get("kind") != found["kind"]:
@@ -212,6 +221,19 @@ def _known_model(value):
     return None
 
 
+def _probed_for(cfg, state, model):
+    """(item, stage) a probe on `model` stands for: the hold's or the
+    suspect's that it tests, when that is on this model. (None, None) for
+    the configured probe model, which no stage uses."""
+    if model == cfg["probe"]["model"]:
+        return None, None
+    for record in (state.get("hold"), state.get("suspect")):
+        if (isinstance(record, dict) and record.get("model") == model
+                and isinstance(record.get("stage"), str) and record["stage"] != "probe"):
+            return record.get("item"), record["stage"]
+    return None, None
+
+
 def _hold_origin(cfg, previous, found, model, is_probe, item, stage):
     """(item, stage, model) for a new or lengthened hold: the run that raised
     it and the model it is probed on. A hold that has a model keeps all three,
@@ -243,8 +265,13 @@ def hold_summary(hold: dict, cfg: dict) -> str:
     raised on and the item run that raised it, and how it ends. For a hold an
     item run raised on a model, `resume` alone only retries: the same item
     raises it again if its model never answers, so the exit names the item."""
-    model = held_model(hold)
     item, stage = hold.get("item"), hold.get("stage")
+    if hold.get("kind") == "model":     # the operator fixes the config, then resumes
+        where = (f"the model of the {stage} stage" if isinstance(stage, str) and stage
+                 else "the probe's model")
+        return (f"on hold (model): {hold.get('detail')}; fix {where} in the settings, "
+                'then run "factory resume"')
+    model = held_model(hold)
     by_item = bool(model) and isinstance(item, str) and bool(item)
     text = f"on hold ({hold.get('kind')}" + (f", model {model}" if model else "") + \
         f"): {hold.get('detail')}"
@@ -1236,9 +1263,10 @@ def resume(backlog_path, by: str, now: datetime | None = None) -> dict:
 
 def _operator_clears(hold) -> bool:
     """Whether resume clears this hold: any kind a probe does not end. That is
-    api-billing, overage, connectors and unverified, and also a kind nothing knows (a hand
-    edit), which nothing else would ever clear. Also a probe hold raised on a
-    model (held_model): a refused model may never answer its probe."""
+    api-billing, overage, connectors, unverified and model, and also a kind
+    nothing knows (a hand edit), which nothing else would ever clear. Also a
+    probe hold raised on a model (held_model): a refused model may never
+    answer its probe."""
     return isinstance(hold, dict) and (hold.get("kind") not in governor.PROBE_HOLDS
                                        or held_model(hold) is not None)
 

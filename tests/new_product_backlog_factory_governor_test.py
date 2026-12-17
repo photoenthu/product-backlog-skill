@@ -446,6 +446,134 @@ class ClassifyTest(unittest.TestCase):
                          "service")
 
 
+# The three failures measured on 2026-12-17 (Claude Code 2.1.327), as the
+# runner returns them: synthetic, built from the front-half spec's facts table.
+def no_login(**kw):
+    """A result object in 0.4 s; the assistant line before it named the error."""
+    return done(exitCode=1, error="run failed: exit 1", assistantError="authentication_failed",
+                apiRetries=0, apiRetryStatus=None,
+                result=dict({"type": "result", "subtype": "success", "is_error": True,
+                             "api_error_status": None, "terminal_reason": "api_error",
+                             "result": "Not logged in · Please run /login"}, **kw))
+
+
+def unknown_model(name="opus-9", **kw):
+    """A result object in 1.4 s with HTTP 404 not_found_error."""
+    return done(exitCode=1, error="run failed: exit 1", assistantError="model_not_found",
+                apiRetries=0, apiRetryStatus=None,
+                result=dict({"type": "result", "is_error": True, "api_error_status": 404,
+                             "api_error_type": "not_found_error", "terminal_reason": "api_error",
+                             "result": "There's an issue with the selected model (%s). It may "
+                                       "not exist or you may not have access to it." % name},
+                            **kw))
+
+
+def no_network(retries=10, status=None):
+    """No result object: api_retry lines until the runner's time limit ended it."""
+    return done(exitCode=-9, timedOut=True, error="timed out after 150s", result=None,
+                apiRetries=retries, apiRetryStatus=status, assistantError=None)
+
+
+class MeasuredClassifyTest(unittest.TestCase):
+    """classify reads the signals the CLI was measured to send."""
+    MODEL = "the model opus-9 that the groom stage uses does not exist, or this account cannot use it"
+
+    def test_not_logged_in_is_login_for_a_probe_an_item_and_a_job(self):
+        for is_probe, stage in ((True, None), (False, "groom"), (False, "prioritize")):
+            with self.subTest(is_probe=is_probe, stage=stage):
+                found = gov.classify(no_login(), is_probe, model="haiku", stage=stage)
+                self.assertEqual(found, {"kind": "login", "until": None,
+                                         "detail": "claude is not logged in: run claude and "
+                                                   "type /login"})
+
+    def test_either_login_signal_is_enough(self):
+        named = done(error="run failed: exit 1", assistantError="authentication_failed",
+                     result={"is_error": True, "api_error_status": None})
+        self.assertEqual(gov.classify(named, False)["kind"], "login")
+        said = no_login()
+        said["assistantError"] = None
+        self.assertEqual(gov.classify(said, False)["kind"], "login")
+        # The text counts only on an error result.
+        clean = {"is_error": False, "subtype": "success", "result": "Not logged in · ok"}
+        self.assertIsNone(gov.classify(done(result=clean), False))
+
+    def test_a_model_that_does_not_exist_names_the_model_and_the_stage(self):
+        found = gov.classify(unknown_model(), False, model="opus-9", stage="groom")
+        self.assertEqual(found, {"kind": "model", "until": None, "detail": self.MODEL})
+        job = gov.classify(unknown_model(), False, model="opus-9", stage="prioritize")
+        self.assertEqual(job["detail"], "the model opus-9 that the prioritize stage uses does "
+                                        "not exist, or this account cannot use it")
+
+    def test_a_probe_on_a_model_that_does_not_exist_names_the_probes_model(self):
+        found = gov.classify(unknown_model("haiku-0"), True, model="haiku-0")
+        self.assertEqual(found, {"kind": "model", "until": None,
+                                 "detail": "the probe's model haiku-0 does not exist, or this "
+                                           "account cannot use it"})
+
+    def test_either_model_signal_is_enough(self):
+        named = done(error="run failed: exit 1", assistantError="model_not_found",
+                     result={"is_error": True})
+        self.assertEqual(gov.classify(named, False, model="opus-9", stage="groom")["kind"],
+                         "model")
+        status = unknown_model()
+        status["assistantError"] = None
+        self.assertEqual(gov.classify(status, False, model="opus-9", stage="groom")["kind"],
+                         "model")
+        # A 404 of another type is not a missing model.
+        other = done(result={"is_error": True, "api_error_status": 404,
+                             "api_error_type": "other_error"})
+        self.assertIsNone(gov.classify(other, False, model="opus", stage="groom"))
+
+    def test_retries_with_no_result_are_service_for_a_probe_an_item_and_a_job(self):
+        for is_probe, stage in ((True, None), (False, "groom"), (False, "prioritize")):
+            with self.subTest(is_probe=is_probe, stage=stage):
+                found = gov.classify(no_network(), is_probe, model="opus", stage=stage)
+                self.assertEqual(found, {"kind": "service", "until": None,
+                                         "detail": "no result after 10 API retries, the last "
+                                                   "with no HTTP status (no network?)"})
+        found = gov.classify(no_network(3, 529), False, model="opus", stage="groom")
+        self.assertEqual(found["detail"], "no result after 3 API retries, the last with HTTP 529")
+        found = gov.classify(no_network(1, 503), False)
+        self.assertEqual(found["detail"], "no result after 1 API retry, the last with HTTP 503")
+
+    def test_a_probe_that_timed_out_with_retries_is_no_longer_login(self):
+        self.assertEqual(gov.classify(no_network(), True)["kind"], "service")
+        self.assertEqual(gov.classify(no_network(retries=0), True)["kind"], "login")
+
+    def test_retries_followed_by_a_result_are_read_from_the_result(self):
+        # A result object came: the retries ended, and the result says what happened.
+        clean = {"is_error": False, "subtype": "success", "result": "ok"}
+        self.assertIsNone(gov.classify(done(result=clean, apiRetries=4), False))
+        failed = done(error="run failed: exit 1", apiRetries=4,
+                      result={"is_error": True, "api_error_status": None})
+        self.assertIsNone(gov.classify(failed, False))      # still the item's
+        overloaded = done(error="run failed: exit 1", apiRetries=4, apiRetryStatus=None,
+                          result={"is_error": True, "api_error_status": 529})
+        self.assertEqual(gov.classify(overloaded, False)["detail"], "the service returned HTTP 529")
+
+    def test_a_run_that_succeeded_is_not_held_by_a_leftover_error_name(self):
+        clean = {"is_error": False, "subtype": "success", "result": "ok"}
+        for name in ("authentication_failed", "model_not_found"):
+            for is_probe in (False, True):
+                with self.subTest(name=name, is_probe=is_probe):
+                    self.assertIsNone(gov.classify(done(result=clean, assistantError=name),
+                                                   is_probe, model="opus", stage="groom"))
+
+    def test_a_run_without_the_new_keys_reads_as_before(self):
+        # An older runner's dict: no apiRetries, no assistantError.
+        self.assertEqual(gov.classify(done(timedOut=True), True)["kind"], "login")
+        self.assertIsNone(gov.classify(done(timedOut=True), False))
+        odd = done(timedOut=True, apiRetries="ten")
+        self.assertIsNone(gov.classify(odd, False))
+
+    def test_model_is_an_operator_hold_with_no_probe(self):
+        self.assertIn("model", gov.OPERATOR_HOLDS)
+        self.assertNotIn("model", gov.PROBE_HOLDS)
+        hold = gov.hold_after(None, {"kind": "model", "detail": "d", "until": None},
+                              utc(2026, 12, 17, 12, 0, 0))
+        self.assertIsNone(hold["nextProbeAt"])
+
+
 class HoldScheduleTest(unittest.TestCase):
     NOW = utc(2026, 12, 17, 12, 0, 0)
 

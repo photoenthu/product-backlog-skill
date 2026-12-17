@@ -29,7 +29,7 @@ SAMPLES_USED = 20
 SAMPLES_NEEDED = 5
 MAX_UTILIZATION = 10
 OPERATOR_HOLDS = ("api-billing", "overage", "connectors",   # end only by the operator
-                  "unverified")
+                  "unverified", "model")
 PROBE_HOLDS = ("limit", "login", "start", "service")        # end when a probe passes
 ONE_SCHEDULE = ("login", "start", "service")   # a change among these keeps the hold's schedule
 PROBE_WAITS = (10, 20, 40, 80, 160, 320)
@@ -248,7 +248,23 @@ def _limit_found(readings: list, result: dict):
     return (names, max(resets) if resets else None) if hit else None
 
 
-def classify(done: dict, is_probe: bool):
+def _model_detail(model, stage) -> str:
+    """What a `model` hold says: the model, and the stage that uses it (an
+    item's or a job's run), else the probe's."""
+    if stage:
+        return "the model %s that the %s stage uses does not exist, or this account " \
+            "cannot use it" % (model, stage)
+    return "the probe's model %s does not exist, or this account cannot use it" % model
+
+
+def _retry_detail(count, status) -> str:
+    known = isinstance(status, int) and not isinstance(status, bool)
+    last = "HTTP %d" % status if known else "no HTTP status (no network?)"
+    return "no result after %d API retr%s, the last with %s" % (
+        count, "y" if count == 1 else "ies", last)
+
+
+def classify(done: dict, is_probe: bool, model=None, stage=None):
     """What a finished run says about the factory itself, not the item:
     {"kind", "detail", "until"} or None (an item's failure, or no failure).
 
@@ -257,7 +273,14 @@ def classify(done: dict, is_probe: bool):
     reserve refuses what a rejected window governs. A run that could not start
     is the factory's only when the binary is missing or cannot be run
     (startError "binary"); a probe has no item to blame, so any start failure
-    of the probe counts."""
+    of the probe counts.
+
+    The signals measured on Claude Code 2.1.327 (the front-half spec's facts
+    table): `authentication_failed` or "Not logged in" is `login`;
+    `model_not_found`, or HTTP 404 with `not_found_error`, is `model`, an
+    operator hold whose detail names `model` and the `stage` that uses it
+    (None for the configured probe); API retries and no result object is
+    `service`."""
     result = done.get("result")
     result = result if isinstance(result, dict) else {}
     status = result.get("api_error_status")
@@ -278,6 +301,15 @@ def classify(done: dict, is_probe: bool):
     if status in (401, 403) and not isinstance(status, bool):
         return {"kind": "login", "until": None,
                 "detail": "the login was refused (HTTP %d)" % status}
+    named = done.get("assistantError")
+    text = str(result.get("result") or "").lstrip()
+    if named == "authentication_failed" or (result.get("is_error")
+                                            and text.startswith("Not logged in")):
+        return {"kind": "login", "until": None,
+                "detail": "claude is not logged in: run claude and type /login"}
+    if named == "model_not_found" or (status == 404 and not isinstance(status, bool)
+                                      and result.get("api_error_type") == "not_found_error"):
+        return {"kind": "model", "until": None, "detail": _model_detail(model, stage)}
     start = done.get("startError")
     if start == "binary" or (is_probe and start):
         return {"kind": "start", "detail": done.get("error") or "the run could not be started",
@@ -285,6 +317,12 @@ def classify(done: dict, is_probe: bool):
     if _number(status) and (status == 429 or status >= 500):
         return {"kind": "service", "until": None,
                 "detail": "the service returned HTTP %d" % status}
+    retries = done.get("apiRetries")
+    if not result and _number(retries) and math.isfinite(retries) and retries >= 1:
+        # The CLI was retrying the API when the run ended (no network, say):
+        # read before the probe's "no result" below, so an outage stays service.
+        return {"kind": "service", "until": None,
+                "detail": _retry_detail(int(retries), done.get("apiRetryStatus"))}
     if is_probe and (done.get("error") or done.get("timedOut") or not result):
         return {"kind": "login", "until": None,
                 "detail": "the probe failed: " + str(done.get("error") or "it timed out")}

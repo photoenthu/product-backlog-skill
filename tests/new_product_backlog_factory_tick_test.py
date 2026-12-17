@@ -2880,5 +2880,169 @@ class HoldOnModelTest(Governed):
         self.assertEqual(self.factory_of(self.a)["attempts"], {})    # nothing is charged
 
 
+# The three failures measured on 2026-12-17 (Claude Code 2.1.327), as the runner
+# returns them: synthetic, built from the front-half spec's facts table.
+def not_logged_in():
+    return bad("run failed: exit 1", assistantError="authentication_failed", apiRetries=0,
+               apiRetryStatus=None, result={
+                   "type": "result", "subtype": "success", "is_error": True,
+                   "api_error_status": None, "terminal_reason": "api_error",
+                   "result": "Not logged in · Please run /login", "total_cost_usd": 0})
+
+
+def model_not_found(name):
+    return bad("run failed: exit 1", assistantError="model_not_found", apiRetries=0,
+               apiRetryStatus=None, result={
+                   "type": "result", "is_error": True, "api_error_status": 404,
+                   "api_error_type": "not_found_error", "terminal_reason": "api_error",
+                   "result": f"There's an issue with the selected model ({name}). It may not "
+                             "exist or you may not have access to it.", "total_cost_usd": 0})
+
+
+def no_network(retries=10, status=None):
+    return bad("timed out after 150s", timed_out=True, exitCode=-9, apiRetries=retries,
+               apiRetryStatus=status, assistantError=None)
+
+
+class MeasuredSignalsTest(Governed):
+    """The governor reads what the CLI was measured to send: not logged in,
+    a model that does not exist, and API retries with no result."""
+
+    def test_an_item_run_that_is_not_logged_in_is_held_not_failed(self):
+        self.probed()
+        result = self.go(self.runner(not_logged_in()))
+        self.assertEqual((result["item"], result["result"]), (self.a, "held"))
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        hold = self.state()["hold"]
+        self.assertEqual((hold["kind"], hold["item"], hold["model"]), ("login", self.a, "opus"))
+        self.assertIsNone(self.state()["suspect"])
+        self.assertNotIn("stage-failed", self.types())
+
+    def test_a_probe_that_is_not_logged_in_holds_login(self):
+        result = self.go(self.runner(not_logged_in()))
+        self.assertEqual((result["stage"], result["result"]), ("probe", "failed"))
+        hold = self.state()["hold"]
+        self.assertEqual((hold["kind"], hold["detail"]),
+                         ("login", "claude is not logged in: run claude and type /login"))
+
+    def test_an_item_run_on_a_missing_model_waits_for_the_operator(self):
+        self.probed()
+        result = self.go(self.runner(model_not_found("opus")))
+        self.assertEqual((result["item"], result["result"]), (self.a, "held"))
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        self.assertEqual(self.factory_of(self.a)["stage"], "groom")
+        hold = self.state()["hold"]
+        self.assertEqual((hold["kind"], hold["nextProbeAt"], hold["item"], hold["stage"],
+                          hold["model"]), ("model", None, self.a, "groom", "opus"))
+        self.assertEqual(hold["detail"], "the model opus that the groom stage uses does not "
+                                         "exist, or this account cannot use it")
+        self.assertEqual(self.of_type("run-finished")[-1]["hold"], "model")
+        cfg = store.load_config(self.path)
+        self.assertEqual(factory.hold_summary(hold, cfg),
+                         "on hold (model): " + hold["detail"] + "; fix the model of the groom "
+                         'stage in the settings, then run "factory resume"')
+        # Neither the next tick nor the next day's probe runs under it.
+        for minutes in (10, 60, 24 * 60 + 10):
+            self.assertEqual(self.go(now=NOW + timedelta(minutes=minutes))["outcome"], "hold")
+        self.assertEqual(len(self.specs), 1)
+        # A passing probe (the doctor's, say) does not end it.
+        state = self.state()
+        self.assertIsNone(factory.absorb(self.path, cfg, state, good(), "haiku", NOW, True))
+        self.assertIsNone(factory.absorb(self.path, cfg, state, good(), "opus", NOW, True))
+        self.assertEqual(state["hold"]["kind"], "model")
+        store.save_state(self.path, state)
+        # resume ends it, and nothing was charged.
+        resumed = factory.resume(self.path, "cli", NOW + timedelta(days=1))
+        self.assertTrue(resumed["holdCleared"])
+        self.assertEqual(resumed["hold"]["kind"], "model")
+        self.assertIsNone(self.state()["hold"])
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        self.assertNotIn("stage-failed", self.types())
+
+    def test_a_probe_on_a_missing_model_names_the_probes_model(self):
+        self.configure(probe=dict(store.DEFAULT_CONFIG["probe"], model="haiku-0"))
+        result = self.go(self.runner(model_not_found("haiku-0")))
+        self.assertEqual((result["stage"], result["result"]), ("probe", "failed"))
+        hold = self.state()["hold"]
+        self.assertEqual((hold["kind"], hold["item"], hold["stage"], hold["model"]),
+                         ("model", None, None, "haiku-0"))
+        self.assertEqual(factory.hold_summary(hold, store.load_config(self.path)),
+                         "on hold (model): the probe's model haiku-0 does not exist, or this "
+                         "account cannot use it; fix the probe's model in the settings, then "
+                         'run "factory resume"')
+        self.assertEqual(self.go(now=NOW + timedelta(hours=1))["outcome"], "hold")
+
+    def test_a_probe_on_a_holds_model_names_the_stage_that_uses_it(self):
+        self.probed()
+        self.go(self.runner(login_refused()))            # a login hold on opus, raised by A
+        result = self.go(self.runner(model_not_found("opus")), now=NOW + timedelta(minutes=10))
+        self.assertEqual((result["stage"], result["result"]), ("probe", "failed"))
+        self.assertEqual(self.specs[-1]["model"], "opus")
+        hold = self.state()["hold"]
+        self.assertEqual((hold["kind"], hold["item"], hold["stage"], hold["model"]),
+                         ("model", self.a, "groom", "opus"))
+        self.assertIn("that the groom stage uses", hold["detail"])
+
+    def test_a_job_run_on_a_missing_model_names_its_stage(self):
+        # Jobs arrive with Task 4: a run that belongs to no item, at a stage.
+        cfg = store.load_config(self.path)
+        state = self.state()
+        hold = factory.absorb(self.path, cfg, state, model_not_found("opus"), "opus", NOW,
+                              False, item=None, stage="prioritize")
+        self.assertEqual((hold["kind"], hold["item"], hold["stage"], hold["model"]),
+                         ("model", None, "prioritize", "opus"))
+        self.assertIn("that the prioritize stage uses", hold["detail"])
+        self.assertTrue(factory.hold_summary(hold, cfg).endswith(
+            'fix the model of the prioritize stage in the settings, then run "factory resume"'))
+        state = self.state()
+        hold = factory.absorb(self.path, cfg, state, no_network(), "opus", NOW,
+                              False, item=None, stage="prioritize")
+        self.assertEqual(hold["kind"], "service")
+        self.assertEqual(state["heldItems"], {})
+
+    def test_an_item_run_that_timed_out_retrying_is_held_not_a_suspect(self):
+        self.probed()
+        result = self.go(self.runner(no_network()))
+        self.assertEqual((result["item"], result["result"]), (self.a, "held"))
+        state = self.state()
+        self.assertIsNone(state["suspect"])
+        self.assertEqual(state["hold"]["kind"], "service")
+        self.assertIn("10 API retries", state["hold"]["detail"])
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        self.assertNotIn("stage-failed", self.types())
+
+    def test_a_timed_out_item_run_without_retries_stays_the_items(self):
+        self.probed()
+        result = self.go(self.runner(no_network(retries=0)))
+        self.assertEqual(result["result"], "timeout")
+        self.assertIsNone(self.state()["hold"])
+
+    def test_an_outage_of_529s_and_retrying_time_outs_stays_service_on_one_schedule(self):
+        self.probed()
+        count = {"n": 0}
+
+        def run(spec, on_start=None, on_heartbeat=None):
+            self.specs.append(spec)
+            if spec["prompt"] == factory.PROBE_PROMPT:
+                count["n"] += 1
+                return no_network(status=None) if count["n"] % 2 else overloaded(529)
+            return overloaded(529)
+        holds = []
+        for n in range(24 * 6):
+            result = self.go(run, now=NOW + timedelta(minutes=10 * n))
+            if result["outcome"] == "ran":
+                holds.append(dict(self.state()["hold"]))
+        self.assertGreater(len(holds), 5)
+        self.assertEqual({h["kind"] for h in holds}, {"service"})
+        self.assertEqual([h["tries"] for h in holds], list(range(1, len(holds) + 1)))
+        self.assertEqual({h["since"] for h in holds}, {store.iso(NOW)})
+        details = {h["detail"] for h in holds}
+        self.assertIn("the service returned HTTP 529", details)
+        self.assertIn("no result after 10 API retries, the last with no HTTP status "
+                      "(no network?)", details)
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        self.assertNotIn("stage-failed", self.types())
+
+
 if __name__ == "__main__":
     unittest.main()

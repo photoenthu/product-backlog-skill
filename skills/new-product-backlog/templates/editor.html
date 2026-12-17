@@ -1634,6 +1634,12 @@ function factoryHealth(status, nowMs) {
     else if (hold.kind === "login") text = "Unattended runs cannot log in: " + why + "." + on + again + ends;
     else if (hold.kind === "start") text = "A run could not be started: " + why + "." + on + again + ends;
     else if (hold.kind === "service") text = "The service is failing: " + why + "." + on + again + ends;
+    else if (hold.kind === "model") {
+      // A model that does not exist: the stage's (or the probe's) model is fixed in the settings.
+      const where = typeof hold.stage === "string" && hold.stage
+        ? "the model of the " + hold.stage + " stage" : "the probe's model";
+      text = why.charAt(0).toUpperCase() + why.slice(1) + ". Fix " + where + " in the settings, then press Resume.";
+    }
     else text = why.charAt(0).toUpperCase() + why.slice(1) + ". Nothing runs until you fix it and press Resume.";
     return { state: "hold", label: "On hold", detail: text };
   }

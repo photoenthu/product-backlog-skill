@@ -765,6 +765,45 @@ class ProbeRecordingTest(DoctorBase):
         self.assertFalse(state["probe"]["ok"])
         self.assertEqual(state["hold"]["kind"], "login")
 
+    def test_the_measured_failures_set_the_same_holds_as_a_ticks_probe(self):
+        # Synthetic, from the front-half spec's facts table (Claude Code 2.1.327).
+        base = {"exitCode": 1, "timedOut": False, "durationMs": 1, "error": "run failed: exit 1",
+                "stderr": "", "meter": None, "firstMeter": None, "apiRetries": 0,
+                "apiRetryStatus": None}
+        cases = {
+            "login": dict(base, assistantError="authentication_failed", result={
+                "type": "result", "subtype": "success", "is_error": True,
+                "api_error_status": None, "result": "Not logged in · Please run /login"}),
+            "model": dict(base, assistantError="model_not_found", result={
+                "type": "result", "is_error": True, "api_error_status": 404,
+                "api_error_type": "not_found_error",
+                "result": "There's an issue with the selected model (haiku)."}),
+            "service": dict(base, exitCode=-9, timedOut=True, error="timed out after 120s",
+                            result=None, apiRetries=10, assistantError=None),
+        }
+        for kind, done in cases.items():
+            with self.subTest(kind=kind):
+                state = store.load_state(self.path)
+                state["hold"] = None
+                store.save_state(self.path, state)
+                check = self.doctor(probe=True, runner=lambda spec, on_start=None,
+                                    on_heartbeat=None, done=done: done)["login"]
+                self.assertFalse(check["ok"])
+                hold = store.load_state(self.path)["hold"]
+                self.assertEqual(hold["kind"], kind)
+        self.assertEqual(hold["detail"], "no result after 10 API retries, the last with no "
+                                         "HTTP status (no network?)")
+        state = store.load_state(self.path)
+        state["hold"] = None
+        store.save_state(self.path, state)
+        self.doctor(probe=True, runner=lambda spec, on_start=None, on_heartbeat=None:
+                    cases["model"])
+        hold = store.load_state(self.path)["hold"]
+        self.assertEqual((hold["detail"], hold["stage"]),
+                         ("the probe's model haiku does not exist, or this account cannot use "
+                          "it", None))
+        self.assertIn("fix the probe's model in the settings", self.doctor()["login"]["detail"])
+
     def test_a_config_that_cannot_be_loaded_skips_recording(self):
         store.ensure_dir(self.path)
         store.config_path(self.path).write_text("{not json")
