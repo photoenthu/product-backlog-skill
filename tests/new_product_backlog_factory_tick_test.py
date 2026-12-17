@@ -3189,6 +3189,9 @@ class ModeTest(Engine):
 
     def test_the_production_registries_live_in_the_stages_module(self):
         self.assertIs(factory.STAGES, factory_stages.STAGES)
+        # The real triage handler is registered too: off here, so the stand-in
+        # groom's item waits at triage and no real handler is asked.
+        self.set_modes(triage="off")
         # The real prioritize job is registered and on here: left out on purpose.
         with mock.patch.dict(factory_stages.STAGES, {"groom": handler()}), \
                 mock.patch.dict(factory_stages.JOBS, {}, clear=True):

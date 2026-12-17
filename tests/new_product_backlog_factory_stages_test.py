@@ -41,7 +41,7 @@ def config(**modes):
 
 class RegistryTest(unittest.TestCase):
     def test_the_prioritize_job_is_registered_and_factory_uses_the_registries(self):
-        self.assertEqual(list(stages.STAGES), ["groom"])
+        self.assertEqual(list(stages.STAGES), ["groom", "triage"])
         self.assertEqual(list(stages.JOBS), ["prioritize"])
         self.assertIs(factory.JOBS, stages.JOBS)
         self.assertIs(factory.STAGES, stages.STAGES)

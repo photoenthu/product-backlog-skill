@@ -4,7 +4,8 @@ of them are switched on, and the run settings they share. Pure stdlib.
 
 The prioritise job is registered here (JOBS["prioritize"]), and so is the
 groom stage (STAGES["groom"]) with its guard against grooming an item again
-for nothing; the triage handler is added by a later task. Each run's
+for nothing. The triage stage is factory_triage.py, loaded at the end of
+this module, which registers STAGES["triage"]. Each run's
 instructions are a prompt file in factory_prompts/ beside this module. This
 module must not import factory.py: factory.py imports it.
 """
@@ -1124,17 +1125,42 @@ def groom_next(item, result, ctx) -> dict:
     return placed
 
 
+def _triage_reusable(groom, triage) -> bool:
+    """Whether a triage record was made on this groom: its time is readable
+    and not older than the groom's."""
+    if not isinstance(triage, dict):
+        return False
+    try:
+        return store.parse_iso(triage.get("at")) >= store.parse_iso(groom.get("at"))
+    except (TypeError, ValueError):
+        return False
+
+
 def groom_shortcut(item, cfg, data, now, backlog_path):
     """Reuse the last groom when regroom_reason finds no reason to groom
     again: no run, the item placed where its records send it, and one
-    groom-reused event. None lets the run go ahead."""
+    groom-reused event. None lets the run go ahead.
+
+    When the item would go to triage and a triage record made on this groom
+    is on the row (both restored by the day's selection, say), the item is
+    placed by place_after_triage instead, with no triage run, unless triage
+    is off or the record decides nothing or sends the item back to groom:
+    then it goes to triage and waits or runs there."""
     reason, why = _regroom(item, cfg, data, project_root(backlog_path), now)
     if reason is not None:
         return None
-    groom = item["factory"]["groom"]
+    obj = item["factory"]
+    groom = obj["groom"]
     placed = place_after_groom(item, cfg, now)
     days = max((now - store.parse_iso(groom["at"])).days, 0)
-    placed["event"] = ["groom-reused", {"at": groom["at"], "days": days, "reason": why}]
+    fields = {"at": groom["at"], "days": days, "reason": why}
+    triage_on = (cfg.get("stages") or {}).get("triage", {}).get("mode", "on") != "off"
+    if placed["stage"] == "triage" and triage_on and _triage_reusable(groom, obj.get("triage")):
+        after = factory_triage.place_after_triage(item, cfg, now)
+        if after is not None and after["stage"] != "groom":
+            placed = after
+            fields["triageAt"] = obj["triage"]["at"]
+    placed["event"] = ["groom-reused", fields]
     return placed
 
 
@@ -1152,3 +1178,18 @@ STAGES["groom"] = {
     "validate": lambda result, item, ctx: groom_validate(result, item, ctx["data"], ctx["root"]),
     "next": groom_next,
 }
+
+
+# ----------------------------------------------------------- the triage stage ----
+# In its own module, which registers STAGES["triage"] when it loads. Its
+# public names are also reachable from here (factory_stages.route, say).
+
+import factory_triage  # noqa: E402
+
+TRIAGE_NAMES = ("TRIAGE_SCHEMA", "triage_input", "route", "place_after_triage")
+
+
+def __getattr__(name):
+    if name in TRIAGE_NAMES:
+        return getattr(factory_triage, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
