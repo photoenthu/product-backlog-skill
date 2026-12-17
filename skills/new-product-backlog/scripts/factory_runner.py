@@ -39,6 +39,12 @@ Checked on 2026-12-17, same version:
   a failing call's assistant line can carry a top-level error name:
     {"type": "assistant", "error": "authentication_failed", "message": {...}}
     ("model_not_found" for a model that does not exist)
+  a run started with --tools "Read,Grep,Glob" can read only its working
+    directory: a Read of a file outside it (a sibling folder, /etc/hosts) and a
+    Grep on a folder outside it each gave a line {"type": "system", "subtype":
+    "permission_denied", ...} and a tool result with is_error; the run went on
+    and ended "success", with the calls listed in the result line's
+    "permission_denials". A file inside the working directory was read.
 
 Three things here keep a run on the subscription and under control:
   - the environment is rebuilt from a short allow-list, so ANTHROPIC_API_KEY

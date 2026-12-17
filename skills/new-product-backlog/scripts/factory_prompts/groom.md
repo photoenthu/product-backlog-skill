@@ -67,13 +67,13 @@ standing, with that said in the summary.
 | `stands` | The item is right as written. Give a `brief`. |
 | `revise` | Worth doing, but its words, its scope or its dependencies are wrong. Give `changes` and a `brief`. Part built is `revise`, down to what is left. |
 | `done` | Every claim is already built. Give the `commit` that shipped it. |
-| `retire` | Not built and no longer worth building: replaced, against a decision, or serving no goal. |
+| `retire` | Not built and no longer worth building: replaced, against a decision, or serving no goal. Also: built, but by no commit in `commits` (see below the table). |
+| `split` | Too big: several items that could each ship alone. Give `parts`. |
+| `merge` | Another open item covers the same work. Give `duplicateOf`. |
 
 When every claim is built but no commit in `commits` shipped it (it was built before the
 item was written down, or long ago), the verdict is `retire`, not `done`: give the file that
 shows it built as evidence, and say in the summary that it was already built.
-| `split` | Too big: several items that could each ship alone. Give `parts`. |
-| `merge` | Another open item covers the same work. Give `duplicateOf`. |
 
 ## What to return
 

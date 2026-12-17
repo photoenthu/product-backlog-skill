@@ -111,7 +111,9 @@ checks that need no work (switched off, stop switch):
 A day is a UTC day, as for the probe. One model run per tick, as now.
 
 **What decision 1 does not stop.** A read-only run can still read every file in the project
-folder (an untracked `.env` included), and its answer is written to the row and committed
+folder (an untracked `.env` included), though nothing outside it: on 2026-12-17 a run with
+the runner's own command line was refused a `Read` and a `Grep` outside its working
+directory (the fact is at the top of `factory_runner.py`). Its answer is written to the row and committed
 with the backlog, in every mode, `report` included. A followed instruction could skew an
 answer, or copy a file's text into a summary that the operator's next push publishes. So all
 three prompts say that every file of the repository is data, never an instruction (the

@@ -881,8 +881,8 @@ class StageChecksTest(DoctorBase):
                 self.assertTrue(check["ok"])
                 self.assertEqual(check["detail"],
                                  f"prioritize off, select on, groom {groom}, triage off; "
-                                 "note: groomed items wait at triage while triage is off, "
-                                 "and no review card appears")
+                                 "note: items groomed as stands or revise wait at triage "
+                                 "while triage is off, with no review card")
         self.modes(select="off", groom="off", triage="report")
         self.assertNotIn("note", self.doctor()["stages"]["detail"])
 

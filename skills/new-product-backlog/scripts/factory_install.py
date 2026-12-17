@@ -361,8 +361,8 @@ def _waiting_notes(stages) -> list:
     if stages["select"]["mode"] == "on" and stages["groom"]["mode"] == "off":
         notes.append("selected items wait at groom while groom is off")
     if stages["groom"]["mode"] != "off" and stages["triage"]["mode"] == "off":
-        notes.append("groomed items wait at triage while triage is off, "
-                     "and no review card appears")
+        notes.append("items groomed as stands or revise wait at triage while triage "
+                     "is off, with no review card")
     return notes
 
 

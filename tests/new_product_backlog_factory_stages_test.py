@@ -2626,5 +2626,35 @@ class IdFullMatchTest(unittest.TestCase):
                 self.assertEqual(stages._item_problem({"BL-001", ref}, ref, "x"),
                                  f"x: {ref!r} is not in the backlog")
 
+
+class BacklogOnlyCommitInASubfolderTest(unittest.TestCase):
+    """The project folder may be a subfolder of the git repository. git
+    prints paths from the repository's top unless told otherwise, so the
+    check asks for them relative to the project folder."""
+
+    def test_a_backlog_only_commit_is_refused_when_the_project_is_a_subfolder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git(repo, "init", "-q")
+            git(repo, "config", "user.email", "factory@example.com")
+            git(repo, "config", "user.name", "Factory Test")
+            project = repo / "app"
+
+            def commit(rel, message):
+                target = project / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("x\n")
+                git(repo, "add", "--", str(target))
+                git(repo, "commit", "-q", "-m", message)
+                return git(repo, "rev-parse", "HEAD").strip()
+
+            ours = commit("docs/backlog/notes.txt", "chore(backlog): factory: selected")
+            self.assertIn("touches nothing outside docs/backlog",
+                          stages._backlog_only_problem(project, ours, "docs/backlog", "commit"))
+            built = commit("src/report.py", "report")
+            self.assertIsNone(
+                stages._backlog_only_problem(project, built, "docs/backlog", "commit"))
+
+
 if __name__ == "__main__":
     unittest.main()

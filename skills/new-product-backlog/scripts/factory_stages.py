@@ -762,8 +762,10 @@ def _backlog_only_problem(root, ref, folder, label: str):
     say: the other checks already ran git on this commit)."""
     if not folder:
         return None
+    # --relative: paths as seen from `root`, which may be a subfolder of the
+    # repository; a path outside it is left out.
     ok, out = _git(root, "diff-tree", "-r", "-m", "--root", "--no-commit-id", "--name-only",
-                   "--end-of-options", ref)
+                   "--relative", "--end-of-options", ref)
     if not ok:
         return None
     paths = [line for line in out.splitlines() if line.strip()]
