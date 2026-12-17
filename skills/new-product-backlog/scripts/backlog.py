@@ -142,8 +142,10 @@ def _factory_lines(status: dict) -> list:
     elif state.get("hold"):
         hold = state["hold"]
         head = f"on hold ({hold.get('kind')}): {hold.get('detail')}"
-        if hold.get("kind") in factory_governor.PROBE_HOLDS:
+        if hold.get("kind") in factory_governor.PROBE_HOLDS and cfg["probe"]["enabled"]:
             head += f"; next check at {hold.get('nextProbeAt')}"
+        elif hold.get("kind") in factory_governor.PROBE_HOLDS:     # nothing probes: an item run tests it
+            head += f"; an item run will test it after {hold.get('nextProbeAt')}"
         else:
             head += '; run "factory resume" when it is fixed'
     elif state.get("lastOutcome") == "error":
@@ -175,7 +177,10 @@ def _factory_lines(status: dict) -> list:
             lines.append(f"account: {window['name']} {window['percent']}% (resets "
                          f"{window['resetsAt']}, read "
                          f"{'at an unknown time' if age is None else f'{age} min ago'})")
-        if not figures["windows"]:
+        if probe and probe.get("ok") and probe.get("meter") is False:
+            lines.append("account: the last probe returned no usage reading; "
+                         "the reserve is not enforced")
+        elif not figures["windows"]:
             lines.append("account: no reading yet")
         for model in figures["models"]:
             runs = model["runs"]
@@ -221,7 +226,8 @@ def _factory(args, path: Path) -> int:
         result = factory.resume(path, by="cli")
         print("resumed" if result["cleared"] else "was not stopped")
         if result["holdCleared"]:
-            print("the hold is cleared")
+            hold = result["hold"]
+            print(f"the hold is cleared ({hold.get('kind')}): {hold.get('detail')}")
         elif result["busy"]:
             print("a tick is running, so a hold could not be checked; run resume again")
         return 0

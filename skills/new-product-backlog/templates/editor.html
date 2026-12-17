@@ -1611,7 +1611,10 @@ function factoryHealth(status, nowMs) {
   }
   if (st.hold && typeof st.hold === "object") {
     const hold = st.hold;
-    const again = " The factory checks again at " + hold.nextProbeAt + ".";
+    const probeOn = !(cfg.probe && cfg.probe.enabled === false);
+    const again = probeOn
+      ? " The factory checks again at " + hold.nextProbeAt + "."
+      : " An item run will test it after " + hold.nextProbeAt + ".";
     const why = hold.detail || "";
     let text;
     if (hold.kind === "limit") text = "The plan's usage limit was reached." + again;
@@ -1649,7 +1652,7 @@ function factoryHealth(status, nowMs) {
 // </factoryHealth>
 
 // <fxBudgetRows>
-function fxBudgetRows(budget, nowMs) {
+function fxBudgetRows(budget, nowMs, probe) {
   if (!budget) return { windows: [], models: [], notes: ["The budget could not be read."] };
   const maxAge = budget.meterMaxAgeMinutes;
   const windows = (budget.windows || []).map(function (w) {
@@ -1675,16 +1678,21 @@ function fxBudgetRows(budget, nowMs) {
       text += "; $" + Number(m.estimatedUsd).toFixed(2) + " of it is an estimate for runs that returned no usage";
     }
     if (m.rate && m.rate.source === "hand") text += "; rate set by hand";
+    else if (m.rate && m.rate.source === "learned") text += "; rate learned from " + m.rate.samples + " runs";
     return { family: m.family, text: text };
   });
   const notes = [];
-  if (!windows.length) notes.push("No usage reading yet. The next probe takes one.");
+  if (probe && probe.ok === true && probe.meter === false) {
+    notes.push("The last probe returned no usage reading. The account reserve is not being enforced.");
+  } else if (!windows.length) {
+    notes.push("No usage reading yet. The next probe takes one.");
+  }
   if (budget.shareMode === "report") {
     notes.push("The project share is in report-only mode: it logs what it would refuse and blocks nothing.");
   } else if (budget.shareMode === "off") {
     notes.push("The project share is switched off.");
   }
-  if (budget.overage) {
+  if (budget.overage && budget.overage.status != null) {     // null: not reported
     notes.push(budget.overage.status === "rejected"
       ? "Extra usage is off."
       : "Extra usage is ON. Switch it off in your Claude account.");
@@ -3037,7 +3045,16 @@ function fxHealthPanel(fx) {
     ["limit", "login", "start", "service"].indexOf(st.hold.kind) < 0;
   const stop = (fx.stopped || operatorHold)
     ? h("button", { class: "btn small primary", type: "button", id: "fx-resume",
-        onClick: function () { fxSend("POST", "/api/factory/resume", {}, "Resumed."); } }, "Resume")
+        onClick: function () {
+          fxSend("POST", "/api/factory/resume", {}, "Resumed.", false, function () {
+            const left = state.fx.state && state.fx.state.hold;
+            const stuck = left && ["limit", "login", "start", "service"].indexOf(left.kind) < 0;
+            if ((state.fx.resume && state.fx.resume.busy) || stuck) {
+              fxUI.notice = null;
+              fxUI.error = "A tick is running, so the hold could not be cleared. Try again.";
+            }
+          });
+        } }, "Resume")
     : h("button", { class: "btn small danger", type: "button", id: "fx-stop",
         onClick: function () {
           fxSend("POST", "/api/factory/stop", {}, "Stopped. Nothing runs until you resume.");
@@ -3073,7 +3090,7 @@ function fxNeedsYouPanel(fx) {
 }
 
 function fxBudgetPanel(fx) {
-  const rows = fxBudgetRows(fx.budget, Date.now());
+  const rows = fxBudgetRows(fx.budget, Date.now(), fx.state && fx.state.probe);
   const b = fx.budget;
   const body = [];
   if (rows.windows.length) {
@@ -3170,7 +3187,8 @@ function fxSettingsPanel(fx) {
       fxSend("PUT", "/api/factory/config", { config: cfg }, "Settings saved.", true);
     } }, "Save settings");
   return fxPanel("Settings",
-    "Blackout windows, the tick interval, log retention and the login check. " +
+    "Blackout windows, the tick interval, log retention, the login check and the governor " +
+    "(the account reserve, the project share, the rate per point, how old a usage reading may be). " +
     "Saved to docs/backlog/factory/config.json and committed. " +
     "A changed tickMinutes takes effect after " +
     "\"backlog.py factory launchd <path> install\" is run again.",

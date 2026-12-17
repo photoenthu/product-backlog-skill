@@ -2,8 +2,8 @@
 """Install the factory's launchd job for one project, and check the project
 is ready for it. Pure stdlib; macOS only (launchd).
 
-The job runs a small launcher file (`tick.py` in the machine folder) every
-`tickMinutes`; the launcher finds the right copy of `backlog.py` and runs
+The job runs a small launcher file (`tick-v<LAUNCHER_VERSION>.py` in the
+machine folder) every `tickMinutes`; the launcher finds the right copy of `backlog.py` and runs
 `factory tick <backlog>` with it. The plugin cache is versioned, so a plugin
 upgrade moves the copy: the launcher follows it, the job does not break.
 Changing `tickMinutes` needs a re-install.
@@ -25,6 +25,7 @@ from pathlib import Path
 
 import core
 import factory
+import factory_events as events
 import factory_machine as machine
 import factory_runner
 import factory_store as store
@@ -35,12 +36,13 @@ _SYSTEM_PATH = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin",
 
 
 LAUNCHER_VERSION = 1
-LAUNCHER_NAME = "tick.py"
+# Versioned, so that a later launcher never rewrites the one other projects' jobs run.
+LAUNCHER_NAME = f"tick-v{LAUNCHER_VERSION}.py"
 
 # The launcher is what finds the plugin, so it imports nothing from it and
 # carries its own copy of choose_copy(); a test runs both on the same cases.
 LAUNCHER_SOURCE = '''\
-"""The factory's launchd entry point. Run as: tick.py <backlog> <installed_from>.
+"""The factory's launchd entry point. Run as: tick-v1.py <backlog> <installed_from>.
 Finds the right backlog.py (it moves when the plugin upgrades) and runs
 `factory tick <backlog>` with it. Written by `factory launchd ... install`."""
 import hashlib
@@ -160,12 +162,17 @@ def plist_path(backlog_path, home=None) -> Path:
     return base / "Library" / "LaunchAgents" / (label(backlog_path) + ".plist")
 
 
+def job_env(claude=None) -> dict:
+    """The job's environment: PATH and HOME only. No API key, no login token
+    and no project secret reaches a tick."""
+    dirs = ([str(Path(claude).parent)] if claude else []) + list(_SYSTEM_PATH)
+    return {"PATH": ":".join(dict.fromkeys(dirs)), "HOME": str(Path.home())}
+
+
 def plist(backlog_path, tick_minutes: int = 10, script=None, python=None, claude=None) -> dict:
-    """The launchd job as a dict. The environment is PATH and HOME only: no
-    API key and no project secret reaches a tick."""
+    """The launchd job as a dict, with job_env() as its environment."""
     path = Path(backlog_path).resolve()
     script = script or str(Path(__file__).resolve().parent / "backlog.py")
-    dirs = ([str(Path(claude).parent)] if claude else []) + list(_SYSTEM_PATH)
     log = str(store.launchd_log_path(path))
     return {
         "Label": label(path),
@@ -173,8 +180,7 @@ def plist(backlog_path, tick_minutes: int = 10, script=None, python=None, claude
                              str(path), str(script)],
         "StartInterval": int(tick_minutes) * 60,
         "WorkingDirectory": str(path.parent),
-        "EnvironmentVariables": {"PATH": ":".join(dict.fromkeys(dirs)),
-                                 "HOME": str(Path.home())},
+        "EnvironmentVariables": job_env(claude),
         "StandardOutPath": log,
         "StandardErrorPath": log,
         "ProcessType": "Background",
@@ -269,12 +275,18 @@ def _check_job(add, run, path, cfg, target, home=None) -> None:
                 else "installed but not loaded; install it again")
 
 
+ELSEWHERE_KEYS = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+                  "CLAUDE_CODE_USE_FOUNDRY", "ANTHROPIC_BASE_URL")
+
+
 def _settings_problems(path, home) -> list:
-    """Settings that would bill a factory run to an API key instead of the
-    subscription: one message per key found, naming its file."""
+    """Settings that could take a factory run off the subscription: one message
+    per key found, naming its file. A lean run loads only the project's
+    settings.json (--setting-sources project); a key in the other two files
+    should not reach it, but fails the check all the same, worded so."""
     root = factory._project_root(path)
-    files = (Path(home) / ".claude" / "settings.json",
-             root / ".claude" / "settings.json",
+    project = root / ".claude" / "settings.json"
+    files = (Path(home) / ".claude" / "settings.json", project,
              root / ".claude" / "settings.local.json")
     problems = []
     for file in files:
@@ -289,48 +301,75 @@ def _settings_problems(path, home) -> list:
                 if isinstance(env.get(k), str)]
         if isinstance(data.get("apiKeyHelper"), str) and data["apiKeyHelper"]:
             keys.append("apiKeyHelper")
-        problems += [f"{file}: {key} is set; a factory run would be billed to it"
-                     for key in keys]
+        if file == project:
+            problems += [f"{file}: {key} is set; a factory run would be billed to it"
+                         for key in keys]
+            problems += [f"{file}: {key} is set; a factory run would not use the subscription"
+                         for key in ELSEWHERE_KEYS if env.get(key) not in (None, "")]
+        else:
+            problems += [f"{file}: {key} is set; a factory run should not load this file, "
+                         "but remove the doubt" for key in keys]
     return problems
 
 
-def _record_probe(path, cfg, done, model) -> str:
-    """Fold a probe's run into the project's state and the machine's meter,
-    like a tick's probe does. Returns text to append to the check's detail."""
-    with store.tick_lock(path) as held:
-        if not held:
-            return " (not recorded: a tick is running)"
-        now = store.now_utc()
-        state = store.load_state(path)
-        factory.absorb(path, cfg, state, done, model, now, True)
-        ok, error = factory.probe_verdict(done)
-        result = done.get("result") if isinstance(done.get("result"), dict) else {}
-        state["lastProbeDay"] = store.iso(now)[:10]
-        state["probe"] = {"at": store.iso(now), "ok": ok, "error": error,
-                          "credentialExpiresAt": result.get("credential_expires_at")}
-        store.save_state(path, state)
+def _record_probe(path, cfg, done, spec) -> str:
+    """Fold a probe's run into the ledger, the machine's meter and the
+    project's state, like a tick's probe does. Returns text to append to the
+    check's detail: the probe was paid for, so a failure to record it is a
+    note, never a traceback."""
+    now = store.now_utc()
+    ok, error = factory.probe_verdict(done)
+    result = done.get("result") if isinstance(done.get("result"), dict) else {}
+    started = not (done.get("exitCode") is None and not done.get("timedOut"))
+    try:
+        events.append(path, "run-finished", now=now, stage="probe", by="doctor",
+                      model=spec["model"], outcome="ok" if ok else (
+                          "timeout" if done.get("timedOut") else "failed"),
+                      error=error, durationMs=done.get("durationMs"),
+                      usage=factory_runner.usage(result) or None,
+                      costUsd=result.get("total_cost_usd"),
+                      capUsd=spec["maxBudgetUsd"] if started else None)
+        with store.tick_lock(path) as held:
+            if not held:
+                # The meter is the account's, and needs only the machine's queue lock.
+                factory._take_reading(path, None, done, spec["model"], now)
+                return " (state not recorded: a tick is running)"
+            state = store.load_state(path)
+            factory.absorb(path, cfg, state, done, spec["model"], now, True)
+            state["lastProbeDay"] = store.iso(now)[:10]
+            state["probe"] = factory.probe_record(done, now, error)
+            store.save_state(path, state)
+    except (OSError, core.BacklogError) as e:
+        return f" (not recorded: {e})"
     return ""
 
 
-def _usage_check(add) -> None:
+BLIND = "the last probe returned no usage reading: the account reserve is not being enforced"
+
+
+def _usage_check(add, last_probe) -> None:
     try:
         meter = machine.read_meter()
     except OSError:
         meter = {"windows": {}, "overage": None}
     windows = meter.get("windows") or {}
-    if not windows:
-        add("usage", True, "no reading yet; the next probe takes one")
-        return
+    blind = isinstance(last_probe, dict) and last_probe.get("ok") and last_probe.get("meter") is False
     parts = []
     for name, window in windows.items():
         try:
             parts.append(f"{name} {round(float(window['utilization']) * 100)}%")
         except (KeyError, TypeError, ValueError):
             continue
+    if blind:
+        add("usage", False, BLIND + ("; on file: " + ", ".join(parts) if parts else ""))
+        return
+    if not windows:
+        add("usage", True, "no reading yet; the next probe takes one")
+        return
     detail = ", ".join(parts)
     overage = meter.get("overage")
     ok = True
-    if isinstance(overage, dict):
+    if isinstance(overage, dict) and overage.get("status") is not None:   # None: not reported
         if overage.get("status") == "rejected":
             detail += "; extra usage is off"
         else:
@@ -343,8 +382,9 @@ def doctor(backlog_path, probe: bool = False, runner=None, home=None,
            run=subprocess.run, binary=None, environ=None) -> list:
     """Is this project ready for the factory? Six checks, each
     {"name", "ok", "detail"}. With `probe`, the login check starts one real
-    headless run now and records it like a tick's probe; without, it reports
-    the last daily probe."""
+    headless run now, in the launchd job's environment (job_env), and records
+    it like a tick's probe; without, it reports the last probe. The login
+    check fails while the factory is on hold."""
     path = Path(backlog_path).resolve()
     checks: list = []
     home_dir = Path(home) if home is not None else Path.home()
@@ -395,22 +435,30 @@ def doctor(backlog_path, probe: bool = False, runner=None, home=None,
     if probe:
         spec = factory.probe_spec(path, cfg)
         spec["sessionId"] = factory_runner.new_session_id()
+        # The job's environment, not this shell's: a login token or a config
+        # folder only the shell has must not make the probe pass.
+        spec["env"] = dict(job_env(binary), **{k: environ[k] for k in ("USER", "LOGNAME")
+                                               if k in environ})
         done = (runner or factory_runner.run)(spec)
         ok, error = factory.probe_verdict(done)
         detail = "a headless run answered" if ok else error
         if config_ok:
-            detail += _record_probe(path, cfg, done, spec["model"])
-        add("login", ok, detail)
+            detail += _record_probe(path, cfg, done, spec)
     else:
         last = store.load_state(path).get("probe")
+        ok = bool(last and last["ok"])
         if not last:
-            add("login", False, "no probe has run yet; run doctor with --probe")
+            detail = "no probe has run yet; run doctor with --probe"
         else:
             detail = f"last probe at {last['at']}: " + (
                 "ok" if last["ok"] else (last.get("error") or "failed"))
             if last.get("credentialExpiresAt"):
                 detail += f"; login valid until {last['credentialExpiresAt']}"
-            add("login", last["ok"], detail)
+    state = store.load_state(path)
+    hold = state.get("hold")
+    if hold:
+        ok, detail = False, f"on hold ({hold.get('kind')}): {hold.get('detail')}; " + detail
+    add("login", ok, detail)
 
-    _usage_check(add)
+    _usage_check(add, state.get("probe"))
     return checks

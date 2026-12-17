@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -19,6 +20,7 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
 import core  # noqa: E402
 import factory  # noqa: E402
+import factory_events as events  # noqa: E402
 import factory_install as install  # noqa: E402
 import factory_machine as machine  # noqa: E402
 import factory_store as store  # noqa: E402
@@ -99,7 +101,7 @@ class InstallTest(Project):
     def test_install_writes_the_launcher_and_a_four_entry_job(self):
         target = install.install(self.path, run=fake_run(self.calls), home=self.home)
         launcher = install.launcher_path()
-        self.assertEqual(launcher, self.machine / "tick.py")
+        self.assertEqual(launcher, self.machine / "tick-v1.py")
         self.assertEqual(launcher.read_text(encoding="utf-8"), install.LAUNCHER_SOURCE)
         self.assertEqual(launcher.stat().st_mode & 0o777, 0o644)
         args = plistlib.loads(target.read_bytes())["ProgramArguments"]
@@ -209,6 +211,17 @@ class DoctorTest(DoctorBase):
         job = plistlib.loads(target.read_bytes())
         job["ProgramArguments"] = [sys.executable, str(SCRIPTS / "backlog.py"),
                                    "factory", "tick", str(self.path)]
+        target.write_bytes(plistlib.dumps(job))
+        check = self.doctor()["launchd"]
+        self.assertFalse(check["ok"])
+        self.assertIn("older version", check["detail"])
+
+    def test_a_job_that_runs_the_unversioned_launcher_is_out_of_date(self):
+        target = self.installed()
+        old = self.machine / "tick.py"
+        old.write_text(install.LAUNCHER_SOURCE, encoding="utf-8")
+        job = plistlib.loads(target.read_bytes())
+        job["ProgramArguments"][1] = str(old)
         target.write_bytes(plistlib.dumps(job))
         check = self.doctor()["launchd"]
         self.assertFalse(check["ok"])
@@ -344,6 +357,20 @@ class DoctorTest(DoctorBase):
         check = self.doctor()["login"]
         self.assertFalse(check["ok"])
         self.assertIn("authentication_error", check["detail"])
+
+    def test_login_fails_while_the_factory_is_on_hold(self):
+        state = store.load_state(self.path)
+        state["probe"] = {"at": "2026-12-14T15:00:00Z", "ok": True, "error": None,
+                          "credentialExpiresAt": None}
+        state["hold"] = {"kind": "connectors", "since": "2026-12-14T15:00:00Z",
+                         "detail": "the run loaded gmail", "until": None,
+                         "nextProbeAt": None, "tries": 1}
+        store.save_state(self.path, state)
+        check = self.doctor()["login"]
+        self.assertFalse(check["ok"])
+        self.assertTrue(check["detail"].startswith("on hold (connectors): the run loaded gmail"),
+                        check["detail"])
+        self.assertIn("last probe at 2026-12-14T15:00:00Z: ok", check["detail"])
 
     def test_probe_now(self):
         specs = []
@@ -531,10 +558,22 @@ class ApiKeyCheckTest(DoctorBase):
                     check = self.doctor()["api-key"]
                     self.assertFalse(check["ok"], check)
                     key = next(iter(data["env"])) if "env" in data else "apiKeyHelper"
-                    self.assertEqual(
-                        check["detail"],
-                        f"{file}: {key} is set; a factory run would be billed to it")
+                    why = ("a factory run would be billed to it" if where == places[1] else
+                           "a factory run should not load this file, but remove the doubt")
+                    self.assertEqual(check["detail"], f"{file}: {key} is set; {why}")
                     file.unlink()
+
+    def test_a_project_setting_that_moves_billing_elsewhere_fails(self):
+        for key in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+                    "CLAUDE_CODE_USE_FOUNDRY", "ANTHROPIC_BASE_URL"):
+            with self.subTest(key=key):
+                file = self.put(("project", "settings.json"), {"env": {key: "1"}})
+                check = self.doctor()["api-key"]
+                self.assertFalse(check["ok"])
+                self.assertEqual(check["detail"],
+                                 f"{file}: {key} is set; a factory run would not use the "
+                                 "subscription")
+                file.unlink()
 
     def test_several_problems_are_joined(self):
         one = self.put(("home", "settings.json"), {"apiKeyHelper": "x"})
@@ -557,11 +596,11 @@ class ApiKeyCheckTest(DoctorBase):
 
 
 class ProbeRecordingTest(DoctorBase):
-    def answering(self, reply="OK", error=None, meter=None):
+    def answering(self, reply="OK", error=None, meter=None, usage=None):
         def runner(spec, on_start=None, on_heartbeat=None):
             done = {"exitCode": 0, "timedOut": False, "durationMs": 1, "error": error,
                     "stderr": "", "meter": meter, "firstMeter": None,
-                    "result": None if error else {"result": reply,
+                    "result": None if error else {"result": reply, "modelUsage": usage,
                                                   "credential_expires_at": "2027-01-08T12:00:00Z"}}
             return done
         return runner
@@ -597,9 +636,39 @@ class ProbeRecordingTest(DoctorBase):
             checks = self.doctor(probe=True, runner=self.answering(meter=self.METER))
         self.assertTrue(checks["login"]["ok"])
         self.assertTrue(checks["login"]["detail"].endswith(
-            " (not recorded: a tick is running)"), checks["login"]["detail"])
+            " (state not recorded: a tick is running)"), checks["login"]["detail"])
         self.assertEqual(store.load_state(self.path), before)
-        self.assertEqual(machine.read_meter()["windows"], {})
+        # The meter is an account fact: it needs only the machine's queue lock.
+        self.assertIn("five_hour", machine.read_meter()["windows"])
+
+    def test_a_state_that_cannot_be_saved_ends_in_a_note_not_a_traceback(self):
+        with mock.patch.object(store, "save_state", side_effect=OSError("disk full")):
+            check = self.doctor(probe=True, runner=self.answering())["login"]
+        self.assertTrue(check["ok"])
+        self.assertTrue(check["detail"].endswith(" (not recorded: disk full)"), check["detail"])
+
+    def test_the_doctors_probe_is_in_the_ledger(self):
+        self.doctor(probe=True, runner=self.answering(usage={"claude-haiku-5-5": {
+            "costUSD": 0.02}}))
+        finished = [e for e in events.recent(self.path, 10) if e["type"] == "run-finished"]
+        self.assertEqual(len(finished), 1)
+        self.assertEqual((finished[0]["stage"], finished[0]["by"], finished[0]["model"],
+                          finished[0]["outcome"]), ("probe", "doctor", "haiku", "ok"))
+        self.assertEqual(finished[0]["usage"]["claude-haiku-5-5"]["costUSD"], 0.02)
+
+    def test_the_probe_runs_with_the_jobs_environment(self):
+        specs = []
+
+        def runner(spec, on_start=None, on_heartbeat=None):
+            specs.append(spec)
+            return self.answering()(spec)
+        shell = {"HOME": "/elsewhere", "PATH": "/my/bin", "USER": "me", "LOGNAME": "me",
+                 "CLAUDE_CODE_OAUTH_TOKEN": "t", "CLAUDE_CONFIG_DIR": "/c"}
+        self.doctor(probe=True, runner=runner, environ=shell)
+        job = install.plist(self.path, claude=str(self.claude))["EnvironmentVariables"]
+        self.assertEqual(specs[0]["env"], dict(job, USER="me", LOGNAME="me"))
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", specs[0]["env"])
+        self.assertNotIn("CLAUDE_CONFIG_DIR", specs[0]["env"])
 
     def test_a_reply_that_is_not_ok_still_passes(self):
         check = self.doctor(probe=True, runner=self.answering("no thanks"))["login"]
@@ -660,6 +729,30 @@ class UsageCheckTest(DoctorBase):
         check = self.doctor()["usage"]
         self.assertTrue(check["ok"])
         self.assertEqual(check["detail"], "five_hour 42%, seven_day 10%")
+
+    def test_an_unreported_extra_usage_status_says_nothing_about_it(self):
+        self.write_meter(self.WINDOWS, {"status": None, "using": False,
+                                        "at": "2026-12-17T00:00:00Z"})
+        check = self.doctor()["usage"]
+        self.assertTrue(check["ok"])
+        self.assertEqual(check["detail"], "five_hour 42%, seven_day 10%")
+
+    def test_a_passing_probe_without_a_reading_means_the_reserve_is_blind(self):
+        for windows in ({}, self.WINDOWS):
+            with self.subTest(windows=bool(windows)):
+                self.write_meter(windows, None)
+                state = store.load_state(self.path)
+                state["probe"] = {"at": "2026-12-17T00:00:00Z", "ok": True, "error": None,
+                                  "credentialExpiresAt": None, "meter": False}
+                store.save_state(self.path, state)
+                check = self.doctor()["usage"]
+                self.assertFalse(check["ok"])
+                self.assertTrue(check["detail"].startswith(
+                    "the last probe returned no usage reading: the account reserve is not "
+                    "being enforced"), check["detail"])
+        state["probe"]["meter"] = True
+        store.save_state(self.path, state)
+        self.assertTrue(self.doctor()["usage"]["ok"])
 
     def test_a_usage_check_is_last_and_survives_a_bad_meter(self):
         machine.machine_dir().mkdir(parents=True, exist_ok=True)

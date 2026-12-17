@@ -654,6 +654,21 @@ class FactoryRoutesTest(_Served):
         self.assertIsNone(body["stopped"])
         self.assertEqual([e["type"] for e in body["recent"]], ["resumed", "stopped"])
 
+    def test_resume_clears_an_operator_hold_and_says_so(self):
+        state = factory_store.load_state(self.path)
+        state["hold"] = {"kind": "connectors", "since": "2026-12-14T15:00:00Z",
+                         "detail": "the run loaded gmail", "until": None,
+                         "nextProbeAt": None, "tries": 1}
+        factory_store.ensure_dir(self.path)
+        factory_store.save_state(self.path, state)
+        status, body = self.req("POST", "/api/factory/resume")
+        self.assertEqual(status, 200, body)
+        self.assertIsNone(body["state"]["hold"])
+        self.assertIsNone(factory_store.load_state(self.path)["hold"])
+        self.assertEqual((body["resume"]["holdCleared"], body["resume"]["busy"]), (True, False))
+        self.assertEqual(body["resume"]["hold"]["kind"], "connectors")
+        self.assertEqual(sorted(k for k in body if k != "resume"), STATUS_KEYS)
+
     def test_stop_does_not_wait_for_the_write_lock(self):
         with core.write_lock(self.path):
             r = urllib.request.Request(self.base + "/api/factory/stop", data=b"{}",

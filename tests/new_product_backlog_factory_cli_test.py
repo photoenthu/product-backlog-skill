@@ -140,6 +140,28 @@ class FactoryCliTest(unittest.TestCase):
                          "factory: on hold (limit): the plan's limit; "
                          "next check at 2026-12-14T16:00:00Z")
 
+    def test_status_head_on_hold_with_the_probe_switched_off(self):
+        cfg = json.loads(self.ok("config"))
+        cfg["probe"]["enabled"] = False
+        draft = self.root / "draft.json"
+        draft.write_text(json.dumps(cfg))
+        self.ok("config", "--set", str(draft))
+        hold = {"kind": "login", "since": "2026-12-14T15:00:00Z", "detail": "refused",
+                "until": None, "nextProbeAt": "2026-12-14T16:00:00Z", "tries": 1}
+        self.assertEqual(self.lines(state={"hold": hold})[0],
+                         "factory: on hold (login): refused; "
+                         "an item run will test it after 2026-12-14T16:00:00Z")
+
+    def test_status_says_when_the_last_probe_brought_no_reading(self):
+        probe = {"at": "2026-12-14T15:00:00Z", "ok": True, "error": None,
+                 "credentialExpiresAt": None, "meter": False}
+        lines = self.lines(state={"probe": probe})
+        self.assertIn("account: the last probe returned no usage reading; "
+                      "the reserve is not enforced", lines)
+        self.assertNotIn("account: no reading yet", lines)
+        probe["meter"] = True
+        self.assertIn("account: no reading yet", self.lines(state={"probe": probe}))
+
     def test_status_head_on_hold_by_an_operator_kind(self):
         hold = {"kind": "overage", "since": "2026-12-14T15:00:00Z", "detail": "overage is on",
                 "until": None, "nextProbeAt": None, "tries": 1}
@@ -288,7 +310,7 @@ class FactoryCliTest(unittest.TestCase):
     def test_resume_clears_an_operator_hold(self):
         self.put_hold("connectors")
         self.assertEqual(self.ok("resume").splitlines(),
-                         ["was not stopped", "the hold is cleared"])
+                         ["was not stopped", "the hold is cleared (connectors): d"])
         self.assertEqual(self.ok("resume").splitlines(), ["was not stopped"])
 
     def test_resume_while_a_tick_runs(self):

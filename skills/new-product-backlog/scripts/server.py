@@ -37,7 +37,9 @@ Routes:
                                    against the share; null when it cannot be read).
                                    state.hold is the hold record, or null
   POST   /api/factory/stop      -> set the stop switch, end the current run
-  POST   /api/factory/resume    -> clear the stop switch
+  POST   /api/factory/resume    -> clear the stop switch, and a hold only the
+                                   operator can end; the status, plus resume:
+                                   {cleared, holdCleared, busy, hold}
   PUT    /api/factory/config    -> validate and save settings (body: {config})
 
 Only requests addressed to localhost are answered (the Host header must be
@@ -367,8 +369,11 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 act = factory.stop if route.endswith("stop") else factory.resume
                 try:
                     self._read_body()
-                    act(path, by="editor")
-                    return self._send_json(200, factory.status(path))
+                    done = act(path, by="editor")
+                    status = factory.status(path)
+                    if act is factory.resume:
+                        status["resume"] = done     # busy: the hold is still there
+                    return self._send_json(200, status)
                 except (core.BacklogError, OSError) as e:
                     return self._send_json(400, {"error": str(e)})
             handlers = {

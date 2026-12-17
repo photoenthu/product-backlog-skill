@@ -136,6 +136,12 @@ class RecordGoverningTest(_Machine):
         self.assertEqual(meter["byModel"]["haiku"]["at"], "2026-12-17T01:00:00Z")
         self.assertTrue(meter["overage"]["using"])
 
+    def test_an_unreported_overage_status_is_kept_as_none(self):
+        meter = {"windows": {}, "byModel": {}, "overage": None, "samples": {}}
+        gov.record(meter, gov.normalise({"rateLimitType": "seven_day", "utilization": 0.1}),
+                   "opus", utc(2026, 12, 17, 2, 0, 0))
+        self.assertIsNone(meter["overage"]["status"])
+
     def test_fallbacks_and_dropped_names(self):
         meter = copy.deepcopy(machine.EMPTY_METER)
         meter["windows"] = {"five_hour": {}, "weekly": {}}

@@ -497,6 +497,13 @@ assert.equal(factoryHealth(withHold("limit", "x", { probe: { at: "x", ok: false,
 assert.equal(factoryHealth(withHold("limit", "x", { run: runningNow }), T).state, "running");
 assert.equal(factoryHealth(fx({ stopped: { by: "editor" }, state: withHold("limit", "x").state }), T).state, "stopped");
 assert.equal(factoryHealth(fx({ state: Object.assign({}, withHold("limit", "x").state, { hold: null }) }), T).state, "idle");
+// With the login check switched off nothing checks at that time: an item run tests it after it.
+const probeOff = withHold("login", "not logged in");
+probeOff.config = { enabled: true, tickMinutes: 10, probe: { enabled: false } };
+assert.equal(factoryHealth(probeOff, T).detail,
+  "Unattended runs cannot log in: not logged in. An item run will test it after 2026-12-14T15:30:00Z.");
+assert.equal(factoryHealth(withHold("unverified", "the run did not say how it is billed"), T).detail,
+  "The run did not say how it is billed. Nothing runs until you fix it and press Resume.");
 for (const check of ["reserve", "share"]) {
   const w = factoryHealth(fx({ state: { lastTick: TICK, run: null, refused: { check: check, at: TICK, detail: "the week is 90% used" } } }), T);
   assert.equal(w.state, "waiting");
@@ -549,6 +556,19 @@ assert.deepEqual(fxBudgetRows(bud({ overage: { status: "allowed", using: false, 
   ["Extra usage is ON. Switch it off in your Claude account.", LAST]);
 assert.deepEqual(fxBudgetRows(bud({ shareMode: "off", windows: [], overage: { status: "rejected" } }), T).notes,
   ["No usage reading yet. The next probe takes one.", "The project share is switched off.", "Extra usage is off.", LAST]);
-
+// An overage status that was not reported says nothing about extra usage.
+assert.deepEqual(fxBudgetRows(bud({ overage: { status: null, using: false, at: TICK } }), T).notes, [LAST]);
+// A learned rate says how many runs it was learned from.
+assert.match(fxBudgetRows(bud({ models: [mdl({ rate: { usdPerPoint: 1, source: "learned", samples: 7 } })] }), T).models[0].text,
+  /; rate learned from 7 runs$/);
+// A probe that passed without a reading: the reserve is blind, and the panel says so.
+const BLIND = "The last probe returned no usage reading. The account reserve is not being enforced.";
+assert.deepEqual(fxBudgetRows(bud({ windows: [] }), T, { at: TICK, ok: true, meter: false }).notes.slice(0, 1), [BLIND]);
+assert.deepEqual(fxBudgetRows(bud({}), T, { at: TICK, ok: true, meter: false }).notes, [BLIND, LAST]);
+for (const probe of [undefined, null, { at: TICK, ok: true, meter: true }, { at: TICK, ok: true },
+                     { at: TICK, ok: false, meter: false }]) {
+  assert.deepEqual(fxBudgetRows(bud({ windows: [] }), T, probe).notes.slice(0, 1),
+    ["No usage reading yet. The next probe takes one."]);
+}
 
 console.log("editor_prompts.test.mjs: all assertions passed");

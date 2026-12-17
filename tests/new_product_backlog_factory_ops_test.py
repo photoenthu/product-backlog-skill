@@ -79,10 +79,10 @@ class StopTest(Project):
                          {"at": "2026-12-14T15:00:00Z", "by": "editor"})
         self.assertEqual(factory.resume(self.path, "editor", NOW),
                          {"stopped": False, "cleared": True, "holdCleared": False,
-                          "busy": False})
+                          "busy": False, "hold": None})
         self.assertEqual(factory.resume(self.path, "editor", NOW),
                          {"stopped": False, "cleared": False, "holdCleared": False,
-                          "busy": False})
+                          "busy": False, "hold": None})
         self.assertIsNone(store.stopped(self.path))
         self.assertEqual(self.types(), ["stopped", "resumed"])
 
@@ -96,9 +96,10 @@ class StopTest(Project):
         for kind in ("api-billing", "overage", "connectors"):
             with self.subTest(kind=kind):
                 self.put_hold(kind)
+                hold = store.load_state(self.path)["hold"]
                 self.assertEqual(factory.resume(self.path, "editor", NOW),
                                  {"stopped": False, "cleared": False, "holdCleared": True,
-                                  "busy": False})
+                                  "busy": False, "hold": hold})
                 self.assertIsNone(store.load_state(self.path)["hold"])
         cleared = [e for e in events.recent(self.path, 50) if e["type"] == "hold-cleared"]
         self.assertEqual(sorted((e["kind"], e["by"]) for e in cleared),
@@ -119,7 +120,7 @@ class StopTest(Project):
                 self.assertTrue(held)
                 result = factory.resume(self.path, "editor", NOW)
         self.assertEqual(result, {"stopped": False, "cleared": True, "holdCleared": False,
-                                  "busy": True})
+                                  "busy": True, "hold": None})
         self.assertEqual(store.load_state(self.path)["hold"]["kind"], "connectors")
         self.assertIsNone(store.stopped(self.path))       # the stop switch is still cleared
 
@@ -150,7 +151,7 @@ class StopTest(Project):
     def test_resume_on_a_project_without_a_factory_creates_nothing(self):
         self.assertEqual(factory.resume(self.path, "editor", NOW),
                          {"stopped": False, "cleared": False, "holdCleared": False,
-                          "busy": False})
+                          "busy": False, "hold": None})
         self.assertFalse(store.factory_dir(self.path).exists())
 
     def test_stop_ends_the_current_run(self):

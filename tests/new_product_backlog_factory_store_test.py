@@ -192,6 +192,46 @@ class GovernorConfigTest(_Project):
         store.state_path(self.path).write_text(json.dumps({"hold": hold}))
         self.assertEqual(store.load_state(self.path)["hold"], hold)
 
+    def test_a_strict_load_fails_on_a_file_it_cannot_read(self):
+        store.ensure_dir(self.path)
+        store.state_path(self.path).mkdir()
+        self.assertEqual(store.load_state(self.path), store.EMPTY_STATE)    # readers: lenient
+        with self.assertRaises(core.BacklogError) as ctx:
+            store.load_state(self.path, strict=True)
+        self.assertIn("could not read the factory state", str(ctx.exception))
+
+    def test_a_strict_load_sets_a_damaged_file_aside(self):
+        store.ensure_dir(self.path)
+        for n, text in enumerate(("{torn", "[1, 2]", "\udcff")):
+            with self.subTest(text=text):
+                store.state_path(self.path).write_bytes(
+                    text.encode("utf-8", "surrogateescape"))
+                state = store.load_state(self.path, strict=True)
+                name = state.pop(store.RESET_NOTE)
+                self.assertEqual(state, store.EMPTY_STATE)
+                self.assertFalse(store.state_path(self.path).exists())
+                self.assertTrue((store.factory_dir(self.path) / name).is_file())
+                self.assertRegex(name, r"^state\.json\.\d{8}T\d{6}Z(-\d+)?\.bad$")
+        self.assertEqual(len(list(store.factory_dir(self.path).glob("*.bad"))), 3)
+        self.assertEqual(store.load_state(self.path, strict=True), store.EMPTY_STATE)  # missing
+
+    def test_a_lenient_load_of_bytes_that_are_not_utf8_is_a_fresh_state(self):
+        store.ensure_dir(self.path)
+        store.state_path(self.path).write_bytes(b"\xff\xfe")
+        self.assertEqual(store.load_state(self.path), store.EMPTY_STATE)
+
+    def test_a_pending_meter_reading_must_have_its_shape(self):
+        self.assertIsNone(store.EMPTY_STATE["pendingMeter"])
+        store.ensure_dir(self.path)
+        good = {"reading": {"windows": {}, "overage": {"status": None, "using": False},
+                            "errorCode": None}, "model": "haiku", "at": "2026-12-14T15:00:00Z"}
+        for bad in ("x", {}, dict(good, model=5), dict(good, at=None),
+                    dict(good, reading={"windows": []}), dict(good, reading="x")):
+            store.state_path(self.path).write_text(json.dumps({"pendingMeter": bad}))
+            self.assertIsNone(store.load_state(self.path)["pendingMeter"], bad)
+        store.state_path(self.path).write_text(json.dumps({"pendingMeter": good}))
+        self.assertEqual(store.load_state(self.path)["pendingMeter"], good)
+
     def test_held_items_keep_only_well_formed_entries(self):
         self.assertEqual(store.EMPTY_STATE["heldItems"], {})
         store.ensure_dir(self.path)

@@ -169,6 +169,29 @@ class AdmissionTest(Project):
         self.assertIsNone(self.state()["refused"])
 
 
+class StateFileTest(Project):
+    def test_a_state_file_that_cannot_be_read_fails_the_tick_and_changes_nothing(self):
+        self.configure(enabled=True)
+        store.state_path(self.path).mkdir()                 # read_text raises IsADirectoryError
+        with self.assertRaises(core.BacklogError) as ctx:
+            self.tick()
+        self.assertIn("could not read the factory state", str(ctx.exception))
+        self.assertTrue(store.state_path(self.path).is_dir())
+        self.assertEqual(self.specs, [])
+
+    def test_a_state_file_that_is_not_json_is_set_aside_and_said(self):
+        self.configure(enabled=True, probe=NO_PROBE)
+        store.state_path(self.path).write_text("{torn")
+        self.assertEqual(self.tick()["outcome"], "idle")
+        bad = list(store.factory_dir(self.path).glob("state.json.*.bad"))
+        self.assertEqual(len(bad), 1)
+        self.assertEqual(bad[0].read_text(), "{torn")
+        reset = [e for e in events.recent(self.path, 10) if e["type"] == "state-reset"]
+        self.assertEqual([e["file"] for e in reset], [bad[0].name])
+        self.assertEqual(self.state()["lastOutcome"], "idle")
+        self.assertNotIn(store.RESET_NOTE, json.loads(store.state_path(self.path).read_text()))
+
+
 class MissingBacklogTest(Project):
     def test_a_tick_on_a_backlog_that_is_gone_creates_nothing(self):
         gone = self.root / "elsewhere" / "docs" / "backlog" / "product-backlog.json"
@@ -196,7 +219,8 @@ class ProbeTest(Project):
         self.assertEqual(len(spec["sessionId"]), 36)
         state = self.state()
         self.assertEqual(state["probe"], {"at": "2026-12-14T15:00:00Z", "ok": True, "error": None,
-                                          "credentialExpiresAt": "2027-01-08T12:00:00Z"})
+                                          "credentialExpiresAt": "2027-01-08T12:00:00Z",
+                                          "meter": False})
         self.assertEqual(state["lastProbeDay"], "2026-12-14")
         self.assertIsNone(state["run"])
         self.assertEqual(self.types(), ["run-started", "run-finished"])
@@ -1344,6 +1368,50 @@ class MeterTest(Governed):
         read = self.of_type("meter-read")
         self.assertEqual([(e["model"], e["windows"]) for e in read],
                          [("haiku", {"seven_day": 0.12})])
+        self.assertIs(self.state()["probe"]["meter"], True)
+
+    def test_a_probe_without_a_reading_says_so(self):
+        self.tick(self.runner(good()))
+        self.assertIs(self.state()["probe"]["meter"], False)
+        self.tick(self.runner(good(meter={"rateLimitType": "seven_day", "utilization": 95})),
+                  now=NOW + timedelta(days=1))           # a percent, not a fraction: no window
+        self.assertIs(self.state()["probe"]["meter"], False)
+
+    def test_a_reading_that_could_not_be_written_is_written_by_the_next_tick(self):
+        with mock.patch.object(machine, "update_meter",
+                               side_effect=machine.QueueBusy("the machine's queue is busy")):
+            self.tick(self.runner(good(meter=info(0.85))))
+        pending = self.state()["pendingMeter"]
+        self.assertEqual((pending["model"], pending["at"]), ("haiku", "2026-12-14T15:00:00Z"))
+        self.assertEqual(pending["reading"]["windows"]["seven_day"]["utilization"], 0.85)
+        self.assertFalse((self.machine_dir / "meter.json").exists())
+        later = self.go(now=NOW + timedelta(minutes=10))
+        self.assertEqual(later["outcome"], "reserve")        # the reading counted after all
+        self.assertIsNone(self.state()["pendingMeter"])
+        window = self.meter()["windows"]["seven_day"]
+        self.assertEqual((window["utilization"], window["at"]), (0.85, "2026-12-14T15:00:00Z"))
+
+    def test_a_newer_reading_that_fails_too_replaces_the_pending_one(self):
+        self.probed()
+        busy = machine.QueueBusy("the machine's queue is busy")
+        with mock.patch.object(machine, "update_meter", side_effect=busy):
+            self.go(self.writes(done=good(meter=info(0.3))))
+            self.add("B")
+            self.go(self.writes(done=good(meter=info(0.4))), now=NOW + timedelta(minutes=1))
+        pending = self.state()["pendingMeter"]
+        self.assertEqual((pending["reading"]["windows"]["seven_day"]["utilization"],
+                          pending["at"], pending["model"]), (0.4, "2026-12-14T15:01:00Z", "opus"))
+
+    def test_a_pending_reading_that_is_damaged_is_dropped(self):
+        state = self.state()
+        state["pendingMeter"] = {"reading": {"windows": {"seven_day": {"x": 1}}, "overage": {}},
+                                 "model": "haiku", "at": store.iso(NOW)}
+        store.save_state(self.path, state)
+        self.configure(probe=NO_PROBE)
+        self.stages = {}
+        self.assertEqual(self.go()["outcome"], "idle")
+        self.assertIsNone(self.state()["pendingMeter"])
+        self.assertEqual(len(self.of_type("meter-failed")), 1)
 
     def test_a_meter_that_cannot_be_written_does_not_change_the_outcome(self):
         with mock.patch.object(machine, "update_meter",
@@ -1653,6 +1721,22 @@ class ReserveTest(Governed):
         self.probed()
         self.put_meter(0.5)
         self.assertEqual(self.go()["item"], self.a)
+
+    def test_while_waiting_for_budget_the_meter_is_probed_at_most_every_four_hours(self):
+        self.probed()
+        self.put_meter(0.85)
+        probes = 0
+        for n in range(144):                                # 24 hours of ticks
+            result = self.go(self.runner(good(meter=info(0.85))),
+                             now=NOW + timedelta(minutes=10 * n))
+            if result.get("stage") == "probe":
+                probes += 1
+            else:
+                self.assertEqual(result["outcome"], "reserve", n)
+        self.assertLessEqual(probes, 8)
+        self.assertGreaterEqual(probes, 4)                  # every 4 h, and the daily one
+        self.assertEqual(self.types().count("tick-refused"), 1)
+        self.assertEqual(self.state()["refused"]["check"], "reserve")
 
     def rate_and_reserve(self):
         """$0.50 a point of seven_day, so $5 is 10 points; the reserve at 80%."""

@@ -58,6 +58,8 @@ RESUME_LOCK_PAUSE = 0.1         # ...this many seconds apart
 SKIP_STAGES = ("decide", "done", "parked")   # never run: waiting on the operator, or finished
 HELD_LIMIT = 3            # an item's own runs raise the same probe hold this often: its failure
 SUSPECT_MAX_HOURS = 24    # a failure the probe has not judged by then is counted anyway
+RESERVE_REPROBE_MINUTES = 240   # while refused by the reserve, the meter is re-read this seldom
+BUDGET_CHECKS = ("reserve", "share")
 
 STAGES: dict = {}
 """Stage name -> handler. Empty in this release; each later sub-project
@@ -97,6 +99,17 @@ def probe_verdict(done: dict) -> tuple:
     return True, None
 
 
+def probe_record(done: dict, at, error) -> dict:
+    """state["probe"] after a probe: when, whether it passed, why not, how long
+    the login lasts, and whether it brought a usage reading (`meter`; False
+    means the account reserve is blind)."""
+    result = done.get("result") if isinstance(done.get("result"), dict) else {}
+    reading = governor.normalise(done.get("meter"))
+    return {"at": store.iso(at), "ok": probe_verdict(done)[0], "error": error,
+            "credentialExpiresAt": result.get("credential_expires_at"),
+            "meter": bool(reading and reading["windows"])}
+
+
 def absorb(path, cfg, state, done, model, now, is_probe, item=None, stage=None):
     """Everything a finished run teaches the governor: the meter reading goes
     to the machine's meter file, and a failure that is not the item's sets a
@@ -110,7 +123,7 @@ def absorb(path, cfg, state, done, model, now, is_probe, item=None, stage=None):
     passing in between), no hold is set and the return is that finding with
     "bounded": True, for the caller to count as the item's failed attempt.
     Mutates `state`; the caller saves it."""
-    _take_reading(path, done, model, now)
+    _take_reading(path, state, done, model, now)
     previous = state.get("hold")
     found = governor.classify(done, is_probe)
     if found:
@@ -147,9 +160,12 @@ def absorb(path, cfg, state, done, model, now, is_probe, item=None, stage=None):
     return None
 
 
-def _take_reading(path, done, model, now) -> bool:
+def _take_reading(path, state, done, model, now) -> bool:
     """Fold the run's last meter reading into the machine's meter file. True
-    when it was written. A failure is an event, never the run's outcome."""
+    when it was written. A failure is an event, never the run's outcome: the
+    reading waits in state["pendingMeter"] (when a state is given) for the
+    next tick to write. A reading that was written makes a pending one stale,
+    so it is dropped."""
     first = governor.normalise(done.get("firstMeter"))
     last = governor.normalise(done.get("meter"))
     if last is None:
@@ -164,10 +180,47 @@ def _take_reading(path, done, model, now) -> bool:
         machine.update_meter(change)
     except OSError as e:            # QueueBusy too: bookkeeping never decides a run
         _quiet_event(path, "meter-failed", now, error=str(e))
+        if state is not None:
+            state["pendingMeter"] = {"reading": last, "model": model, "at": store.iso(now)}
         return False
+    if state is not None:
+        state["pendingMeter"] = None
     _quiet_event(path, "meter-read", now, model=model,
                  windows={name: window["utilization"] for name, window in last["windows"].items()})
     return True
+
+
+def _write_pending_reading(path, state, now) -> None:
+    """Write the reading a run could not write (state["pendingMeter"]), stamped
+    with the time it was read. Still busy: it waits for the next tick. A
+    pending reading that cannot be folded in (a hand edit) is dropped."""
+    pending = state.get("pendingMeter")
+    if not pending:
+        return
+    def change(meter):
+        # Never over a newer figure another run wrote meanwhile.
+        newer = {name for name, window in meter["windows"].items()
+                 if str(window.get("at") or "") > pending["at"]}
+        reading = dict(pending["reading"], windows={
+            name: window for name, window in pending["reading"]["windows"].items()
+            if name not in newer})
+        overage = meter.get("overage")
+        governor.record(meter, reading, pending["model"], store.parse_iso(pending["at"]))
+        if isinstance(overage, dict) and str(overage.get("at") or "") > pending["at"]:
+            meter["overage"] = overage
+    try:
+        machine.update_meter(change)
+    except OSError:
+        return                      # still busy, say: kept for the next tick
+    except Exception as e:          # damaged: never worth a tick
+        state["pendingMeter"] = None
+        _quiet_event(path, "meter-failed", now, error=f"{type(e).__name__}: {e}",
+                     dropped=True)
+        return
+    state["pendingMeter"] = None
+    _quiet_event(path, "meter-read", now, model=pending["model"], pending=True,
+                 windows={name: window.get("utilization")
+                          for name, window in pending["reading"]["windows"].items()})
 
 
 def _held_again(state, item: str, kind: str) -> int:
@@ -207,7 +260,10 @@ def tick(backlog_path, runner=None, now: datetime | None = None,
         if not held:
             return {"outcome": "locked"}
         cfg = store.load_config(path)
-        state = store.load_state(path)
+        state = store.load_state(path, strict=True)     # unreadable: fail, overwrite nothing
+        set_aside = state.pop(store.RESET_NOTE, None)
+        if set_aside:
+            _quiet_event(path, "state-reset", clock(), file=set_aside)
         state["lastTick"] = store.iso(clock())
         result = {"outcome": "error"}
         try:
@@ -237,6 +293,7 @@ def _admit(path, cfg, state, runner, clock, stages) -> dict:
     _recover(path, cfg, state, now)
     _settle_stale_suspect(path, cfg, state, now)
     _upkeep(path, cfg, state, now)
+    _write_pending_reading(path, state, now)    # before the checks that read the meter
     now = clock()                       # recovery and upkeep can take a while
     if not cfg["enabled"]:
         return _refuse(path, state, now, "disabled", "the factory is switched off")
@@ -267,7 +324,10 @@ def _admit(path, cfg, state, runner, clock, stages) -> dict:
                       alive=_is_the_run) as turn:
         if not turn["held"]:
             return _refuse(path, state, now, "machine", turn["detail"])
-        state["refused"] = None
+        if work["kind"] == "item" or (state.get("refused") or {}).get("check") not in BUDGET_CHECKS:
+            # A probe passes the budget checks without meeting them: it leaves a
+            # budget refusal standing, so that one is logged once, not per probe.
+            state["refused"] = None
         return _run(path, cfg, state, runner, clock, work, now)
 
 
@@ -396,7 +456,11 @@ def _probe_due(cfg, state, now, item_work) -> bool:
         last = store.parse_iso((state.get("probe") or {})["at"])
     except (KeyError, TypeError, ValueError):
         return True
-    return now - last > timedelta(minutes=max_age)
+    gap = max_age
+    if (state.get("refused") or {}).get("check") == "reserve":
+        # Waiting for the reserve: the figure can only rise until its reset.
+        gap = max(max_age, RESERVE_REPROBE_MINUTES)
+    return now - last > timedelta(minutes=gap)
 
 
 def _next_item(path, cfg, now, stages, state=None):
@@ -539,9 +603,7 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
     verdict, dropped = None, None
     if work["kind"] == "probe" and outcome != "stopped":
         state["lastProbeDay"] = store.iso(now)[:10]
-        state["probe"] = {"at": store.iso(finished), "ok": probe_verdict(done)[0],
-                          "error": error,
-                          "credentialExpiresAt": result.get("credential_expires_at")}
+        state["probe"] = probe_record(done, finished, error)
         verdict, dropped = _judge_suspect(path, cfg, state, hold, finished)
     state["run"] = None
     started = not (done.get("exitCode") is None and not done.get("timedOut"))
@@ -887,24 +949,26 @@ def resume(backlog_path, by: str, now: datetime | None = None) -> dict:
     so it is cleared only under the tick lock. The lock is asked for only
     when the state, read first without it, holds such a hold. `busy: True`
     means a tick kept the lock throughout and the hold could not be cleared.
-    Never takes the backlog's write lock."""
+    `hold` is the hold that was cleared, else None. Never takes the backlog's
+    write lock."""
     path = Path(backlog_path).resolve()
     now = now or store.now_utc()
     cleared = store.clear_stop(path)
     if cleared:
         events.append(path, "resumed", now=now, by=by)
-    hold_cleared, busy = False, False
+    hold, busy = None, False
     if _operator_clears(store.load_state(path).get("hold")):    # reads only; creates nothing
         busy = True
         for attempt in range(RESUME_LOCK_TRIES):
             with store.tick_lock(path) as held:
                 if held:
                     busy = False
-                    hold_cleared = _clear_operator_hold(path, by, now)
+                    hold = _clear_operator_hold(path, by, now)
                     break
             if attempt < RESUME_LOCK_TRIES - 1:
                 time.sleep(RESUME_LOCK_PAUSE)
-    return {"stopped": False, "cleared": cleared, "holdCleared": hold_cleared, "busy": busy}
+    return {"stopped": False, "cleared": cleared, "holdCleared": hold is not None,
+            "busy": busy, "hold": hold}
 
 
 def _operator_clears(hold) -> bool:
@@ -914,17 +978,17 @@ def _operator_clears(hold) -> bool:
     return isinstance(hold, dict) and hold.get("kind") not in governor.PROBE_HOLDS
 
 
-def _clear_operator_hold(path, by: str, now) -> bool:
+def _clear_operator_hold(path, by: str, now):
     """Clear a hold that resume clears (_operator_clears), read again under
-    the tick lock, which the caller holds. True if one was cleared."""
+    the tick lock, which the caller holds. The hold that was cleared, else None."""
     state = store.load_state(path)
     hold = state.get("hold")
     if not _operator_clears(hold):
-        return False
+        return None
     state["hold"] = None
     store.save_state(path, state)
     events.append(path, "hold-cleared", now=now, kind=hold["kind"], by=by)
-    return True
+    return hold
 
 
 def set_stage(backlog_path, item_id: str, stage: str, now: datetime | None = None) -> dict:

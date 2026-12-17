@@ -59,14 +59,16 @@ EMPTY_STATE = {
     "lastOutcome": None,       # that tick's outcome
     "run": None,               # the run in progress, if any
     "refused": None,           # {"check", "at", "detail"} while ticks are refused
-    "probe": None,             # {"at", "ok", "error", "credentialExpiresAt"}
+    "probe": None,             # {"at", "ok", "error", "credentialExpiresAt", "meter"}
     "lastProbeDay": None,      # UTC date of the last probe
     "lastUpkeepDay": None,     # UTC date of the last log upkeep
     "hold": None,              # factory_governor hold record while the factory pauses itself
     "shareReported": None,     # the week a share overrun was last logged
     "heldItems": {},           # {item id: {"kind", "count"}}: holds an item's own runs raised
     "suspect": None,           # {"item", "stage", "error", "run", "at"}: a failure the probe judges
+    "pendingMeter": None,      # {"reading", "model", "at"}: a reading the meter file did not take
 }
+RESET_NOTE = "setAside"        # load_state(strict=True): the name a damaged file was set aside as
 
 
 # ---------------------------------------------------------------- paths ----
@@ -274,16 +276,35 @@ def save_config(backlog_path, cfg: dict) -> dict:
 
 # ---------------------------------------------------------------- state ----
 
-def load_state(backlog_path) -> dict:
-    """The volatile state. Missing or unreadable means a fresh one: nothing
-    in it is worth stopping the factory for."""
+def load_state(backlog_path, strict: bool = False) -> dict:
+    """The volatile state. A missing file means a fresh one.
+
+    Readers (status, resume, doctor) load leniently: a file that cannot be
+    read or decoded gives a fresh state. The tick loads strictly, because it
+    writes the state back and the state carries holds and run records: a file
+    it cannot read raises BacklogError (the tick fails, nothing is
+    overwritten), and a file that is not a JSON object is set aside as
+    state.json.<UTC stamp>.bad and a fresh state is used, with the set-aside
+    name under RESET_NOTE for the tick to report and remove."""
     state = copy.deepcopy(EMPTY_STATE)
+    path = state_path(backlog_path)
     try:
-        stored = json.loads(state_path(backlog_path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        raw = path.read_bytes()
+    except FileNotFoundError:
         return state
-    if isinstance(stored, dict):
-        state.update({k: v for k, v in stored.items() if k in EMPTY_STATE})
+    except OSError as e:
+        if strict:
+            raise core.BacklogError(f"could not read the factory state: {e}")
+        return state
+    try:
+        stored = json.loads(raw.decode("utf-8"))
+    except ValueError:              # not UTF-8, or not JSON
+        stored = None
+    if not isinstance(stored, dict):
+        if strict:
+            state[RESET_NOTE] = _set_aside(path)
+        return state
+    state.update({k: v for k, v in stored.items() if k in EMPTY_STATE})
     for key in ("refused", "run", "probe"):   # a bad hand edit must not fail every tick
         if not isinstance(state[key], dict):
             state[key] = None
@@ -300,7 +321,29 @@ def load_state(backlog_path) -> dict:
     if not (isinstance(suspect, dict) and isinstance(suspect.get("item"), str)
             and isinstance(suspect.get("stage"), str)):
         state["suspect"] = None
+    pending = state["pendingMeter"]
+    reading = pending.get("reading") if isinstance(pending, dict) else None
+    if not (isinstance(reading, dict) and isinstance(reading.get("windows"), dict)
+            and isinstance(reading.get("overage"), dict)
+            and isinstance(pending.get("model"), str) and isinstance(pending.get("at"), str)):
+        state["pendingMeter"] = None
     return state
+
+
+def _set_aside(path: Path) -> str:
+    """Rename a damaged state file to state.json.<UTC stamp>.bad, never over an
+    earlier one. Returns the new name; raises BacklogError if it cannot."""
+    stamp = now_utc().strftime("%Y%m%dT%H%M%SZ")
+    target = path.with_name(f"{path.name}.{stamp}.bad")
+    n = 1
+    while target.exists():
+        n += 1
+        target = path.with_name(f"{path.name}.{stamp}-{n}.bad")
+    try:
+        os.replace(path, target)
+    except OSError as e:
+        raise core.BacklogError(f"could not set the damaged factory state aside: {e}")
+    return target.name
 
 
 def _held_entry(item, entry) -> bool:
