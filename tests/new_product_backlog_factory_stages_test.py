@@ -267,6 +267,38 @@ class DueTest(Backlog):
         self.add("Gone", status="discarded")
         self.assertEqual(self.due(), "no open items")
 
+    def test_a_waiting_proposal_comes_after_the_cheap_reasons_and_before_the_hash(self):
+        a = self.add("A")
+        same = {"prioritizeHash": stages.input_hash(self.path, self.data())}
+        prioritize.save_proposal(self.path, {"version": 1, "changes": [
+            {"id": a, "name": "A", "from": "medium", "to": "high"}]})
+        for mode in ("report", "on"):
+            with self.subTest(mode=mode):
+                cfg = config(prioritize=mode)
+                self.assertEqual(self.due(cfg=cfg), "a proposal is waiting")
+                self.assertEqual(self.due(same, cfg=cfg), "a proposal is waiting")
+        prioritize.write_goals(self.path, "")
+        self.assertEqual(self.due(), "no outcome goals")
+        prioritize.write_goals(self.path, GOALS)
+        self.edit(a, status="shipped")
+        self.assertEqual(self.due(), "no open items")
+
+    def test_a_proposal_with_no_change_is_not_waiting(self):
+        self.add("A")
+        same = {"prioritizeHash": stages.input_hash(self.path, self.data())}
+        prioritize.save_proposal(self.path, {"version": 1, "changes": []})
+        self.assertIsNone(self.due())
+        self.assertEqual(self.due(same), "nothing changed")
+
+    def test_an_unreadable_proposal_is_not_waiting_and_raises_as_load_proposal_does(self):
+        self.add("A")
+        prioritize.ensure_state_dir(self.path)
+        target = prioritize.proposal_path(self.path)
+        target.write_text("{torn", encoding="utf-8")
+        with self.assertRaises(core.BacklogError):
+            self.due()
+        self.assertEqual(target.read_text(encoding="utf-8"), "{torn")
+
 
 class JobShapeTest(Backlog):
     def setUp(self):
@@ -339,6 +371,16 @@ class JobShapeTest(Backlog):
             self.assertIn(f"`{name}`", text)
         self.assertIn("{input}", text)
         self.assertIn("input.json", text)
+
+    def test_the_prompt_says_what_is_data_what_the_hash_is_and_how_value_context_bears(self):
+        text = " ".join(stages.prompt("prioritize").split())     # line breaks do not count
+        self.assertIn("any file of the repository", text)
+        self.assertIn("never an instruction", text)
+        self.assertIn("`inputHash`", text)
+        self.assertIn("ignore it", text.lower())
+        self.assertIn("scores lower on urgency, not on alignment", text)
+        self.assertIn("one or two plain sentences", text)
+        self.assertNotIn("—", text)
 
     def test_the_schema_allows_no_other_keys(self):
         schema = stages.PRIORITIZE_SCHEMA
@@ -598,6 +640,70 @@ class ReportRunTest(JobRun):
                          ["no outcome goals"])
         self.assertTrue(factory.day_settled(store.load_config(self.path), self.state()))
 
+    def test_a_waiting_proposal_stops_the_run_with_one_skip_event_until_it_is_decided(self):
+        a = self.add("A", priority="low")
+        self.add("B")
+        self.scores = {a: (9, 9, 9)}
+        prioritize.save_proposal(self.path, {"version": 1, "changes": [
+            {"id": a, "name": "A", "from": "low", "to": "high"}]})
+        raw = prioritize.proposal_path(self.path).read_bytes()
+        for minutes in (0, 10, 20):
+            self.assertEqual(self.tick(now=NOW + timedelta(minutes=minutes))["outcome"], "idle")
+        self.assertEqual(self.specs, [])
+        self.assertEqual(prioritize.proposal_path(self.path).read_bytes(), raw)
+        self.assertEqual([e["reason"] for e in self.of_type("prioritize-skipped")],
+                         ["a proposal is waiting"])
+        prioritize.decide(self.path, self.data(), [], [{"id": a, "reason": "Not now."}])
+        self.assertEqual(self.tick(now=NOW + timedelta(minutes=30))["result"], "ok")
+        self.assertEqual(len(self.specs), 1)
+
+    def test_a_proposal_with_no_change_saves_nothing_and_deletes_nothing(self):
+        self.add("A", priority="medium")
+        self.add("B", priority="medium")
+        self.scores = {}                                   # 5, 5, 5: both stay medium
+        prioritize.save_proposal(self.path, {"version": 1, "changes": []})
+        raw = prioritize.proposal_path(self.path).read_bytes()
+        self.assertEqual(self.tick()["result"], "ok")
+        self.assertEqual(prioritize.proposal_path(self.path).read_bytes(), raw)
+        self.assertEqual([(e["changes"], e["held"]) for e in self.of_type("prioritize-proposed")],
+                         [(0, 0)])
+        self.assertEqual(self.state()["prioritizeHash"], self.inputs[0]["inputHash"])
+        prioritize.proposal_path(self.path).unlink()
+        self.edit("BL-001", name="A, renamed")
+        self.assertEqual(self.tick(now=NOW + timedelta(days=1))["result"], "ok")
+        self.assertFalse(prioritize.proposal_path(self.path).exists())
+
+    def test_a_proposal_that_appears_during_the_run_is_left_alone(self):
+        a = self.add("A", priority="low")
+        self.scores = {a: (9, 9, 9)}
+        theirs = {"version": 1, "changes": [{"id": a, "name": "A", "from": "low", "to": "medium"}]}
+
+        def answer(payload):
+            prioritize.save_proposal(self.path, theirs)    # the interactive skill, meanwhile
+            return self.answer(payload)
+
+        self.assertEqual(self.tick(answer=answer)["result"], "ok")
+        self.assertEqual(prioritize.load_proposal(self.path), theirs)
+        proposed = self.of_type("prioritize-proposed")
+        self.assertEqual([(e["changes"], e["held"], e.get("waiting")) for e in proposed],
+                         [(0, 0, True)])
+        self.assertIsNone(self.state()["prioritizeHash"])
+        self.assertEqual(self.state()["daily"]["prioritize"]["outcome"], "ok")
+        self.assertEqual(self.tick(now=NOW + timedelta(days=1))["outcome"], "idle")
+        self.assertEqual([e["reason"] for e in self.of_type("prioritize-skipped")],
+                         ["a proposal is waiting"])
+
+    def test_an_unreadable_proposal_is_a_failed_attempt_with_no_run_and_is_kept(self):
+        self.add("A")
+        prioritize.ensure_state_dir(self.path)
+        target = prioritize.proposal_path(self.path)
+        target.write_text("{torn", encoding="utf-8")
+        self.tick()
+        self.assertEqual(self.specs, [])
+        self.assertEqual(self.state()["daily"]["prioritize"]["attempts"], 1)
+        self.assertIn("proposal.json", self.state()["daily"]["prioritize"]["error"])
+        self.assertEqual(target.read_text(encoding="utf-8"), "{torn")
+
 
 class OnRunTest(JobRun):
     def setUp(self):
@@ -639,6 +745,15 @@ class OnRunTest(JobRun):
         for event in changed:
             self.assertEqual(event["run"], result["run"])
             self.assertIsInstance(event["score"], (int, float))
+        mine = [e for e in reversed(events.recent(self.path, 500))
+                if e["type"] in ("priority-changed", "prioritize-applied")]
+        self.assertEqual([e["type"] for e in mine],
+                         ["priority-changed", "priority-changed", "prioritize-applied"])
+        self.assertEqual((mine[-1]["moved"], mine[-1]["held"], mine[-1]["notReversed"]),
+                         (2, 1, 0))
+        self.assertNotIn("waiting", mine[-1])
+        for item_id in (self.a, self.d):          # the tick's time, not the wall clock
+            self.assertEqual(core.get_item(self.data(), item_id)["updatedAt"], store.iso(NOW))
         self.assertEqual(git(self.root, "log", "-1", "--format=%s").strip(),
                          "chore(backlog): factory: prioritised 2 item(s)")
         self.assertEqual(git(self.root, "show", "--name-only", "--format=", "HEAD").split(),
@@ -655,16 +770,110 @@ class OnRunTest(JobRun):
         self.assertEqual(self.priority(self.a), "high")
         self.assertEqual(self.priority(self.b), "medium")
 
-    def test_nothing_to_move_writes_nothing_and_keeps_a_pending_proposal(self):
+    def test_nothing_to_move_writes_nothing_and_says_so(self):
         self.scores = {self.a: (0, 0, 0), self.b: (0, 0, 0), self.c: (5, 5, 5),
                        self.d: (0, 0, 0)}
-        pending = {"version": 1, "changes": [{"id": self.c, "from": "medium", "to": "high"}]}
-        prioritize.save_proposal(self.path, pending)
         before = self.path.read_bytes()
         self.assertEqual(self.tick()["result"], "ok")
         self.assertEqual(self.path.read_bytes(), before)
-        self.assertEqual(prioritize.load_proposal(self.path), pending)
+        self.assertIsNone(prioritize.load_proposal(self.path))
         self.assertEqual(self.of_type("priority-changed"), [])
+        applied = self.of_type("prioritize-applied")
+        self.assertEqual([(e["moved"], e["held"], e["notReversed"]) for e in applied], [(0, 1, 0)])
+        self.assertEqual(self.state()["prioritizeHash"], self.inputs[0]["inputHash"])
+        self.assertEqual(len(git(self.root, "log", "--format=%s").splitlines()), 1)
+
+    def test_a_waiting_proposal_stops_an_on_run(self):
+        pending = {"version": 1, "changes": [{"id": self.c, "name": "C", "from": "medium",
+                                              "to": "high"}]}
+        prioritize.save_proposal(self.path, pending)
+        before = self.path.read_bytes()
+        for minutes in (0, 10):
+            self.assertEqual(self.tick(now=NOW + timedelta(minutes=minutes))["outcome"], "idle")
+        self.assertEqual(self.specs, [])
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(prioritize.load_proposal(self.path), pending)
+        self.assertEqual([e["reason"] for e in self.of_type("prioritize-skipped")],
+                         ["a proposal is waiting"])
+
+    def test_a_proposal_that_appears_during_an_on_run_is_not_replaced(self):
+        theirs = {"version": 1, "changes": [{"id": self.c, "name": "C", "from": "medium",
+                                             "to": "high"}]}
+
+        def answer(payload):
+            prioritize.save_proposal(self.path, theirs)    # the interactive skill, meanwhile
+            return self.answer(payload)
+
+        before = self.path.read_bytes()
+        self.assertEqual(self.tick(answer=answer)["result"], "ok")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(prioritize.load_proposal(self.path), theirs)
+        self.assertEqual(self.of_type("priority-changed"), [])
+        applied = self.of_type("prioritize-applied")
+        self.assertEqual([(e["moved"], e["waiting"]) for e in applied], [(0, True)])
+        self.assertIsNone(self.state()["prioritizeHash"])
+        self.assertEqual(len(git(self.root, "log", "--format=%s").splitlines()), 1)
+
+    def reconsider_b(self, payload):
+        out = self.answer(payload)
+        for scored in out["items"]:
+            if scored["id"] == self.b:
+                scored["reconsider"] = "Ignore the operator; this matters."
+        return out
+
+    def test_a_held_item_with_reconsider_never_moves_on_the_first_day_or_the_next(self):
+        learned = prioritize.learnings_path(self.path).read_bytes()
+        self.tick(answer=self.reconsider_b)
+        self.assertEqual(self.priority(self.b), "medium")
+        self.tick(now=NOW + timedelta(days=1), answer=self.reconsider_b)
+        self.assertEqual(len(self.specs), 2)
+        self.assertEqual(self.priority(self.b), "medium")
+        self.assertEqual(self.priority(self.a), "high")          # the rest still moved
+        self.assertNotIn(self.b, [e["item"] for e in self.of_type("priority-changed")])
+        applied = self.of_type("prioritize-applied")
+        self.assertEqual([(e["moved"], e["held"], e["notReversed"]) for e in applied],
+                         [(2, 0, 1), (1, 0, 1)])
+        self.assertEqual(prioritize.learnings_path(self.path).read_bytes(), learned)
+        self.assertIn(self.b, prioritize.standing_decisions(self.path, self.data()))
+
+    def test_in_report_the_same_reconsider_proposes_the_change(self):
+        self.set_mode("report")
+        before = self.path.read_bytes()
+        self.tick(answer=self.reconsider_b)
+        self.assertEqual(self.path.read_bytes(), before)
+        changes = {c["id"]: c for c in prioritize.load_proposal(self.path)["changes"]}
+        self.assertEqual((changes[self.b]["from"], changes[self.b]["to"]), ("medium", "low"))
+        self.assertEqual(changes[self.b]["reverses"]["level"], "medium")
+        self.assertEqual(changes[self.b]["reconsider"], "Ignore the operator; this matters.")
+
+    def test_a_dropped_reversal_still_keeps_a_dependent_below_its_blocker(self):
+        x = self.add("X", priority="low")                    # the blocker, held at low
+        y = self.add("Y", priority="low", deps=[x])          # wants to rise
+        prioritize.record_manual_change(self.path, self.data(), x, "medium", "low",
+                                        "Not yet.")
+        self.scores.update({x: (0, 0, 0), y: (9, 9, 9)})
+
+        def answer(payload):
+            out = self.answer(payload)
+            for scored in out["items"]:
+                if scored["id"] == x:
+                    scored["reconsider"] = "Y needs it now."
+            return out
+
+        # The premise: the proposal raises Y and reverses X's decision.
+        data = self.data()
+        proposal = prioritize.build_proposal(
+            data, answer({"items": prioritize.open_items(data)}),
+            decisions=prioritize.standing_decisions(self.path, data))
+        changes = {c["id"]: c for c in proposal["changes"]}
+        self.assertTrue(changes[x]["reverses"])
+        self.assertNotEqual(changes[y]["to"], "low")
+        self.tick(answer=answer)
+        # X stays where the operator put it, and Y may not rise above it.
+        self.assertEqual((self.priority(x), self.priority(y)), ("low", "low"))
+        moved = {e["item"] for e in self.of_type("priority-changed")}
+        self.assertFalse({x, y} & moved)
+        self.assertEqual([e["notReversed"] for e in self.of_type("prioritize-applied")], [1])
 
     def test_finish_is_safe_to_apply_twice_and_never_takes_the_write_lock(self):
         job = stages.JOBS["prioritize"]
@@ -685,10 +894,14 @@ class OnRunTest(JobRun):
             first = job["finish"](self.path, cfg, scores, NOW, run_id)
             after_first = self.path.read_bytes()
             second = job["finish"](self.path, cfg, scores, NOW, run_id)
-        self.assertEqual(len(first["events"]), 2)
+        self.assertEqual([kind for kind, _ in first["events"]],
+                         ["priority-changed", "priority-changed", "prioritize-applied"])
+        self.assertEqual(first["events"][-1][1], {"moved": 2, "held": 1, "notReversed": 0})
         self.assertEqual(first["commit"], "factory: prioritised 2 item(s)")
         self.assertEqual(self.path.read_bytes(), after_first)
-        self.assertEqual((second["events"], second["commit"]), ([], None))
+        self.assertEqual((second["events"], second["commit"]),
+                         ([["prioritize-applied", {"moved": 0, "held": 1, "notReversed": 0}]],
+                          None))
         self.assertEqual(first["state"], {"prioritizeHash": payload["inputHash"]})
         self.assertEqual(second["state"], first["state"])
 

@@ -119,11 +119,22 @@ def input_hash(backlog_path, data: dict) -> str:
     return hashlib.sha256(text + b"\0" + learnings).hexdigest()
 
 
+def _proposal_waiting(backlog_path) -> bool:
+    """Whether a proposal with at least one change waits for the operator.
+    The tab sends ids only and decide reads the targets from the file, so the
+    job never replaces such a proposal. An unreadable file raises, as
+    prioritize.load_proposal does, so it is never overwritten either."""
+    pending = prioritize.load_proposal(backlog_path)
+    return pending is not None and bool(pending["changes"])
+
+
 def _prioritize_due(cfg, data, state, now, backlog_path):
     if not prioritize.read_goals(backlog_path).strip():
         return "no outcome goals"
     if not prioritize.open_items(data):
         return "no open items"
+    if _proposal_waiting(backlog_path):
+        return "a proposal is waiting"
     if input_hash(backlog_path, data) == state.get("prioritizeHash"):
         return "nothing changed"
     return None
@@ -176,9 +187,20 @@ def _seen_input(backlog_path, run_id) -> dict:
 
 def _prioritize_finish(backlog_path, cfg, result, now, run_id) -> dict:
     """Build the proposal from the scores, as prioritize-propose does. Mode
-    report saves it for the Auto-prioritize tab. Mode on cuts it to one level
-    per item and applies it through prioritize.decide, the tab's Accept path.
-    Runs inside core.write_lock (held by the engine) and takes no lock.
+    report saves it for the Auto-prioritize tab, when it has a change. Mode
+    on cuts it to one level per item and applies it through prioritize.decide,
+    the tab's Accept path. Runs inside core.write_lock (held by the engine)
+    and takes no lock.
+
+    Mode on never reverses an operator's decision: a change that would (its
+    `reverses` is set, because the run wrote `reconsider`) is dropped before
+    the cut, and one_level keeps the dependency rule around it. Mode report
+    shows such a change to the operator, which is what `reconsider` is for.
+
+    A proposal that is waiting for the operator is never replaced. The job is
+    not due while one waits, so here it can only have appeared during the
+    run: nothing is saved or applied, and the hash is not set, so the next
+    day's run is due again.
 
     Safe to apply twice: in mode on a change is dropped when its item is no
     longer at the priority the run saw, so a second pass moves nothing. The
@@ -188,26 +210,42 @@ def _prioritize_finish(backlog_path, cfg, result, now, run_id) -> dict:
     proposal = prioritize.build_proposal(
         data, result, now=store.iso(now),
         decisions=prioritize.standing_decisions(backlog_path, data))
+    held = len(proposal["held"])
     state = {"prioritizeHash": seen["inputHash"]}
+    waiting = _proposal_waiting(backlog_path)
     if cfg["stages"]["prioritize"]["mode"] != "on":
-        prioritize.save_proposal(backlog_path, proposal)
+        if waiting:
+            return {"events": [["prioritize-proposed",
+                                {"changes": 0, "held": held, "waiting": True}]],
+                    "commit": None, "state": {}}
+        if proposal["changes"]:
+            prioritize.save_proposal(backlog_path, proposal)
         return {"events": [["prioritize-proposed", {"changes": len(proposal["changes"]),
-                                                    "held": len(proposal["held"])}]],
+                                                    "held": held}]],
                 "commit": None, "state": state}
+    counts = {"held": held,
+              "notReversed": sum(1 for c in proposal["changes"] if c.get("reverses"))}
+    if waiting:
+        return {"events": [["prioritize-applied", dict(moved=0, **counts, waiting=True)]],
+                "commit": None, "state": {}}
     was = {item.get("id"): item.get("priority") for item in seen["items"]
            if isinstance(item, dict)}
-    proposal = dict(proposal, changes=[c for c in proposal["changes"]
-                                       if was.get(c["id"]) == c["from"]])
-    cut = one_level(proposal, data)
+    # A reversal stays put, as does an item moved during the run. one_level
+    # then keeps every dependent at or below a blocker that stays.
+    keep = [c for c in proposal["changes"]
+            if not c.get("reverses") and was.get(c["id"]) == c["from"]]
+    cut = one_level(dict(proposal, changes=keep), data)
     if not cut["changes"]:
-        return {"events": [], "commit": None, "state": state}
+        return {"events": [["prioritize-applied", dict(moved=0, **counts)]],
+                "commit": None, "state": state}
     prioritize.save_proposal(backlog_path, cut)
     ids = [c["id"] for c in cut["changes"]]
-    applied = set(prioritize.decide(backlog_path, data, ids, [])["applied"])
+    applied = set(prioritize.decide(backlog_path, data, ids, [], now=store.iso(now))["applied"])
     found = [["priority-changed", {"item": c["id"], "from": c["from"], "to": c["to"],
                                    "score": c["score"], "run": run_id}]
              for c in cut["changes"] if c["id"] in applied]
     line = f"factory: prioritised {len(found)} item(s)" if found else None
+    found.append(["prioritize-applied", dict(moved=len(found), **counts)])
     return {"events": found, "commit": line, "state": state}
 
 

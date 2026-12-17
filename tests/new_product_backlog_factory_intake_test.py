@@ -365,10 +365,22 @@ class MemoryTest(Backlog):
 
     def test_a_memory_that_cannot_be_written_is_not_an_error(self):
         a = self.add("A", stage="groom", groom=GROOM)
+        store.save_groomed(self.path, {})                     # readable; the write fails
+        raw = store.groomed_path(self.path).read_bytes()
+        with mock.patch.object(intake.store, "save_groomed",
+                               side_effect=OSError("disk full")) as save:
+            self.assertNotIn("factory", factory.leave(self.path, a, NOW))
+        save.assert_called_once()
+        self.assertNotIn("factory", self.item(a))
+        self.assertEqual(store.groomed_path(self.path).read_bytes(), raw)
+
+    def test_a_memory_that_cannot_be_read_is_not_an_error(self):
+        a = self.add("A", stage="groom", groom=GROOM)
         store.ensure_dir(self.path)
-        store.groomed_path(self.path).mkdir()                 # a folder: the write fails
+        store.groomed_path(self.path).mkdir()                 # a folder: the read fails
         self.assertNotIn("factory", factory.leave(self.path, a, NOW))
         self.assertNotIn("factory", self.item(a))
+        self.assertTrue(store.groomed_path(self.path).is_dir())
 
     def test_a_remembered_record_the_row_refuses_is_dropped(self):
         a = self.add("A")
