@@ -466,7 +466,7 @@ def doctor(backlog_path, probe: bool = False, runner=None, home=None,
     state = store.load_state(path)
     hold = state.get("hold")
     if hold:
-        ok, detail = False, f"on hold ({hold.get('kind')}): {hold.get('detail')}; " + detail
+        ok, detail = False, factory.hold_summary(hold, cfg) + "; " + detail
     add("login", ok, detail)
 
     _usage_check(add, state.get("probe"))

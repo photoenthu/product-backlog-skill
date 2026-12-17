@@ -663,6 +663,35 @@ class ProbeRecordingTest(DoctorBase):
         self.assertEqual(store.load_state(self.path)["hold"]["kind"], "service")
         self.assertFalse(check["ok"])
 
+    def test_the_login_check_names_the_holds_model_and_how_it_ends(self):
+        state = store.load_state(self.path)
+        state["hold"] = {"kind": "login", "since": "2026-12-16T00:00:00Z", "detail": "x",
+                         "until": None, "nextProbeAt": "2026-12-16T01:00:00Z", "tries": 2,
+                         "model": "claude-fable-5-2"}
+        store.save_state(self.path, state)
+        check = self.doctor()["login"]
+        self.assertFalse(check["ok"])
+        self.assertTrue(check["detail"].startswith(
+            'on hold (login, model claude-fable-5-2): x; next check at 2026-12-16T01:00:00Z; '
+            '"factory resume" ends it; '), check["detail"])
+
+    def test_a_failing_probe_keeps_the_holds_model(self):
+        # The scenario of exp_doctor.py: an opus hold, and the doctor's probe on
+        # the configured model times out (another kind).
+        state = store.load_state(self.path)
+        state["hold"] = {"kind": "service", "since": "2026-12-16T00:00:00Z", "detail": "x",
+                         "until": None, "nextProbeAt": "2026-12-16T01:00:00Z", "tries": 1,
+                         "model": "opus", "item": "BL-001", "stage": "groom"}
+        store.save_state(self.path, state)
+
+        def runner(spec, on_start=None, on_heartbeat=None):
+            return {"exitCode": None, "timedOut": True, "durationMs": 1,
+                    "error": "timed out after 120s", "stderr": "", "result": None,
+                    "meter": None, "firstMeter": None}
+        self.doctor(probe=True, runner=runner)
+        hold = store.load_state(self.path)["hold"]
+        self.assertEqual((hold["kind"], hold["model"], hold["item"]), ("login", "opus", "BL-001"))
+
     def test_a_damaged_state_is_set_aside_not_overwritten(self):
         store.ensure_dir(self.path)
         store.state_path(self.path).write_text("{not json")

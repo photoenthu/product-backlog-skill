@@ -130,7 +130,7 @@ def _add_common_flags(sp, require_name):
 def _factory_lines(status: dict) -> list:
     """`factory status` for a person: the head, the last tick, the probe, the
     account's windows, this week's spend and the items."""
-    import factory_governor
+    import factory
     cfg, state = status["config"], status["state"]
     run = state.get("run")
     if not cfg["enabled"]:
@@ -140,14 +140,7 @@ def _factory_lines(status: dict) -> list:
     elif run:
         head = f"running {run['stage']}" + (f" for {run['item']}" if run.get("item") else "")
     elif state.get("hold"):
-        hold = state["hold"]
-        head = f"on hold ({hold.get('kind')}): {hold.get('detail')}"
-        if hold.get("kind") in factory_governor.PROBE_HOLDS and cfg["probe"]["enabled"]:
-            head += f"; next check at {hold.get('nextProbeAt')}"
-        elif hold.get("kind") in factory_governor.PROBE_HOLDS:     # nothing probes: an item run tests it
-            head += f"; an item run will test it after {hold.get('nextProbeAt')}"
-        else:
-            head += '; run "factory resume" when it is fixed'
+        head = factory.hold_summary(state["hold"], cfg)
     elif state.get("lastOutcome") == "error":
         head = "error, the last tick failed (see factory/launchd.log)"
     elif status["blackout"]["active"]:

@@ -38,7 +38,8 @@ Routes:
                                    state.hold is the hold record, or null
   POST   /api/factory/stop      -> set the stop switch, end the current run
   POST   /api/factory/resume    -> clear the stop switch, and a hold only the
-                                   operator can end; the status, plus resume:
+                                   operator can end or one raised on a model;
+                                   the status, plus resume:
                                    {cleared, holdCleared, busy, hold}
   PUT    /api/factory/config    -> validate and save settings (body: {config})
 

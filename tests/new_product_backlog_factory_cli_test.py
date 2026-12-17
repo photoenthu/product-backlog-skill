@@ -152,6 +152,18 @@ class FactoryCliTest(unittest.TestCase):
                          "factory: on hold (login): refused; "
                          "an item run will test it after 2026-12-14T16:00:00Z")
 
+    def test_status_head_names_the_model_of_a_hold_and_how_it_ends(self):
+        hold = {"kind": "login", "since": "2026-12-14T15:00:00Z", "detail": "refused",
+                "until": None, "nextProbeAt": "2026-12-14T16:00:00Z", "tries": 1,
+                "model": "claude-fable-5-2", "item": "BL-001", "stage": "groom"}
+        self.assertEqual(self.lines(state={"hold": hold})[0],
+                         'factory: on hold (login, model claude-fable-5-2): refused; '
+                         'next check at 2026-12-14T16:00:00Z; "factory resume" ends it')
+        hold["model"] = "--no-such-flag"                 # a hand edit names no model
+        self.assertEqual(self.lines(state={"hold": hold})[0],
+                         "factory: on hold (login): refused; "
+                         "next check at 2026-12-14T16:00:00Z")
+
     def test_status_says_when_the_last_probe_brought_no_reading(self):
         probe = {"at": "2026-12-14T15:00:00Z", "ok": True, "error": None,
                  "credentialExpiresAt": None, "meter": False}
@@ -161,6 +173,19 @@ class FactoryCliTest(unittest.TestCase):
         self.assertNotIn("account: no reading yet", lines)
         probe["meter"] = True
         self.assertIn("account: no reading yet", self.lines(state={"probe": probe}))
+
+    def test_status_head_on_hold_on_a_model_with_the_probe_switched_off(self):
+        cfg = json.loads(self.ok("config"))
+        cfg["probe"]["enabled"] = False
+        draft = self.root / "draft.json"
+        draft.write_text(json.dumps(cfg))
+        self.ok("config", "--set", str(draft))
+        hold = {"kind": "service", "since": "2026-12-14T15:00:00Z", "detail": "HTTP 529",
+                "until": None, "nextProbeAt": "2026-12-14T16:00:00Z", "tries": 1,
+                "model": "opus"}
+        self.assertEqual(self.lines(state={"hold": hold})[0],
+                         'factory: on hold (service, model opus): HTTP 529; an item run will '
+                         'test it after 2026-12-14T16:00:00Z; "factory resume" ends it')
 
     def test_status_head_on_hold_by_an_operator_kind(self):
         hold = {"kind": "overage", "since": "2026-12-14T15:00:00Z", "detail": "overage is on",

@@ -86,10 +86,10 @@ class StopTest(Project):
         self.assertIsNone(store.stopped(self.path))
         self.assertEqual(self.types(), ["stopped", "resumed"])
 
-    def put_hold(self, kind):
+    def put_hold(self, kind, **extra):
         state = store.load_state(self.path)
-        state["hold"] = {"kind": kind, "since": store.iso(NOW), "detail": "d", "until": None,
-                         "nextProbeAt": None, "tries": 1}
+        state["hold"] = dict({"kind": kind, "since": store.iso(NOW), "detail": "d",
+                              "until": None, "nextProbeAt": None, "tries": 1}, **extra)
         store.save_state(self.path, state)
 
     def test_resume_clears_a_hold_only_the_operator_can_end(self):
@@ -111,6 +111,34 @@ class StopTest(Project):
         self.assertEqual(factory.resume(self.path, "editor", NOW)["holdCleared"], False)
         self.assertEqual(store.load_state(self.path)["hold"]["kind"], "login")
         self.assertNotIn("hold-cleared", self.types())
+
+    def test_resume_ends_a_probe_hold_that_carries_a_model(self):
+        for kind in ("limit", "login", "start", "service"):
+            with self.subTest(kind=kind):
+                self.put_hold(kind, model="claude-fable-5-2", item="BL-001", stage="groom",
+                              failedOnModel=2)
+                state = store.load_state(self.path)
+                state["heldItems"] = {"BL-001": {"kind": kind, "count": 2},
+                                      "BL-002": {"kind": "login", "count": 1}}
+                store.save_state(self.path, state)
+                result = factory.resume(self.path, "cli", NOW)
+                self.assertEqual((result["holdCleared"], result["hold"]["model"]),
+                                 (True, "claude-fable-5-2"))
+                state = store.load_state(self.path)
+                self.assertIsNone(state["hold"])
+                # Nothing is charged for a hold the operator ended.
+                self.assertEqual(state["heldItems"], {"BL-002": {"kind": "login", "count": 1}})
+        cleared = [(e["kind"], e["by"]) for e in events.recent(self.path, 50)
+                   if e["type"] == "hold-cleared"]
+        self.assertEqual(sorted(cleared), [("limit", "cli"), ("login", "cli"),
+                                           ("service", "cli"), ("start", "cli")])
+
+    def test_resume_leaves_a_probe_hold_whose_model_is_not_a_model(self):
+        for model in (None, "", "--no-such-flag"):
+            with self.subTest(model=model):
+                self.put_hold("login", model=model)
+                self.assertFalse(factory.resume(self.path, "editor", NOW)["holdCleared"])
+                self.assertEqual(store.load_state(self.path)["hold"]["kind"], "login")
 
     def test_resume_while_a_tick_holds_the_lock_is_busy(self):
         self.put_hold("connectors")

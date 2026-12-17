@@ -30,6 +30,7 @@ const projectedDistribution = extract("projectedDistribution");
 const factoryHealth = extract("factoryHealth");
 const fxDraftAfterToggle = extract("fxDraftAfterToggle");
 const fxBudgetRows = extract("fxBudgetRows");
+const fxHoldResumable = extract("fxHoldResumable");
 
 /* ---------- Whole-script parse guard ----------
  *
@@ -66,7 +67,8 @@ assert.doesNotThrow(
 // looks at the helper's own definition. `>=` rather than `=== 2` because a
 // helper legitimately gaining a second call site later must not fail this.
 for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBacklogIds",
-                    "prioritizePrompt", "proposalDecisions", "projectedDistribution", "factoryHealth", "fxDraftAfterToggle", "fxBudgetRows"]) {
+                    "prioritizePrompt", "proposalDecisions", "projectedDistribution", "factoryHealth", "fxDraftAfterToggle", "fxBudgetRows",
+                    "fxHoldResumable"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
   assert.ok(
     occurrences >= 2,
@@ -504,6 +506,35 @@ assert.equal(factoryHealth(probeOff, T).detail,
   "Unattended runs cannot log in: not logged in. An item run will test it after 2026-12-14T15:30:00Z.");
 assert.equal(factoryHealth(withHold("unverified", "the run did not say how it is billed"), T).detail,
   "The run did not say how it is billed. Nothing runs until you fix it and press Resume.");
+// A hold raised on a model names it and says that Resume ends it.
+const onModel = (kind, model, probeOn) => {
+  const status = withHold(kind, "the login was refused (HTTP 403)");
+  status.state.hold.model = model;
+  if (probeOn === false) status.config = { enabled: true, tickMinutes: 10, probe: { enabled: false } };
+  return factoryHealth(status, T).detail;
+};
+assert.equal(onModel("login", "claude-fable-5-2"),
+  "Unattended runs cannot log in: the login was refused (HTTP 403). It was raised on model " +
+  "claude-fable-5-2. The factory checks again at 2026-12-14T15:30:00Z. Press Resume to end it.");
+assert.equal(onModel("service", "opus", false),
+  "The service is failing: the login was refused (HTTP 403). It was raised on model opus. " +
+  "An item run will test it after 2026-12-14T15:30:00Z. Press Resume to end it.");
+// A model that names no family (a hand edit) is not a model.
+assert.equal(onModel("login", "--no-such-flag"),
+  "Unattended runs cannot log in: the login was refused (HTTP 403). The factory checks again at 2026-12-14T15:30:00Z.");
+
+/* ---------- fxHoldResumable: when the tab offers Resume for a hold ---------- */
+assert.equal(fxHoldResumable(null), false);
+assert.equal(fxHoldResumable(undefined), false);
+for (const kind of ["api-billing", "overage", "connectors", "unverified", "nonsense"]) {
+  assert.equal(fxHoldResumable({ kind: kind }), true, kind);
+}
+for (const kind of ["limit", "login", "start", "service"]) {
+  assert.equal(fxHoldResumable({ kind: kind }), false, kind);
+  assert.equal(fxHoldResumable({ kind: kind, model: null }), false, kind);
+  assert.equal(fxHoldResumable({ kind: kind, model: "--no-such-flag" }), false, kind);
+  assert.equal(fxHoldResumable({ kind: kind, model: "claude-Fable-5-2" }), true, kind);
+}
 for (const check of ["reserve", "share"]) {
   const w = factoryHealth(fx({ state: { lastTick: TICK, run: null, refused: { check: check, at: TICK, detail: "the week is 90% used" } } }), T);
   assert.equal(w.state, "waiting");

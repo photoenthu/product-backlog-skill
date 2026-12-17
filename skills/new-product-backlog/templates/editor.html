@@ -1616,11 +1616,17 @@ function factoryHealth(status, nowMs) {
       ? " The factory checks again at " + hold.nextProbeAt + "."
       : " An item run will test it after " + hold.nextProbeAt + ".";
     const why = hold.detail || "";
+    // A hold raised on a model (one naming a known family) may never answer
+    // its probe there: Resume ends it.
+    const model = typeof hold.model === "string" && hold.model.trim() &&
+      /fable|opus|sonnet|haiku/.test(hold.model.toLowerCase()) ? hold.model : null;
+    const on = model ? " It was raised on model " + model + "." : "";
+    const ends = model ? " Press Resume to end it." : "";
     let text;
-    if (hold.kind === "limit") text = "The plan's usage limit was reached." + again;
-    else if (hold.kind === "login") text = "Unattended runs cannot log in: " + why + "." + again;
-    else if (hold.kind === "start") text = "A run could not be started: " + why + "." + again;
-    else if (hold.kind === "service") text = "The service is failing: " + why + "." + again;
+    if (hold.kind === "limit") text = "The plan's usage limit was reached." + on + again + ends;
+    else if (hold.kind === "login") text = "Unattended runs cannot log in: " + why + "." + on + again + ends;
+    else if (hold.kind === "start") text = "A run could not be started: " + why + "." + on + again + ends;
+    else if (hold.kind === "service") text = "The service is failing: " + why + "." + on + again + ends;
     else text = why.charAt(0).toUpperCase() + why.slice(1) + ". Nothing runs until you fix it and press Resume.";
     return { state: "hold", label: "On hold", detail: text };
   }
@@ -1650,6 +1656,17 @@ function factoryHealth(status, nowMs) {
   return { state: "idle", label: "Idle", detail: "Nothing is ready to run." };
 }
 // </factoryHealth>
+
+// Whether Resume ends this hold (factory._operator_clears): any kind a probe
+// does not end, and a probe hold raised on a model (one naming a known family).
+// <fxHoldResumable>
+function fxHoldResumable(hold) {
+  if (!hold || typeof hold !== "object") return false;
+  if (["limit", "login", "start", "service"].indexOf(hold.kind) < 0) return true;
+  return typeof hold.model === "string" && hold.model.trim() !== "" &&
+    /fable|opus|sonnet|haiku/.test(hold.model.toLowerCase());
+}
+// </fxHoldResumable>
 
 // <fxBudgetRows>
 function fxBudgetRows(budget, nowMs, probe) {
@@ -3041,14 +3058,11 @@ function fxHealthPanel(fx) {
     lines.push(h("div", { class: "fx-detail" },
       "Next blackout window opens " + fxWhen(fx.blackout.next) + "."));
   }
-  const operatorHold = st.hold && typeof st.hold === "object" &&
-    ["limit", "login", "start", "service"].indexOf(st.hold.kind) < 0;
-  const stop = (fx.stopped || operatorHold)
+  const stop = (fx.stopped || fxHoldResumable(st.hold))
     ? h("button", { class: "btn small primary", type: "button", id: "fx-resume",
         onClick: function () {
           fxSend("POST", "/api/factory/resume", {}, "Resumed.", false, function () {
-            const left = state.fx.state && state.fx.state.hold;
-            const stuck = left && ["limit", "login", "start", "service"].indexOf(left.kind) < 0;
+            const stuck = fxHoldResumable(state.fx.state && state.fx.state.hold);
             if ((state.fx.resume && state.fx.resume.busy) || stuck) {
               fxUI.notice = null;
               fxUI.error = "A tick is running, so the hold could not be cleared. Try again.";
