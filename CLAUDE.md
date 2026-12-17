@@ -282,18 +282,30 @@ sub-projects 3 to 6.
   `factory resume`, which also clears a kind nothing knows (a hand edit nothing else would end).
 - **A failure that is not the item's fault is a hold, never an attempt.** `governor.classify`
   is the one place that decides. An unrecognised failure stays the item's. A run that
-  succeeded never sets a hold (the `limit` rule needs a failed run); a window its reading
-  shows rejected is the reserve's business. Only a missing or non-executable binary is
-  `start` for an item run (`startError: "binary"`); a missing working directory is the item's.
+  succeeded (no `error`, a result that is not `is_error`) is held only by a violation, never
+  by a status or a rejected window; a window its reading shows rejected is the reserve's
+  business. Only a missing or non-executable binary is `start` for an item run
+  (`startError: "binary"`); a missing working directory is the item's.
 - **An unexplained failure waits for the probe** (`state["suspect"]`). An item run that failed
-  with no result, no time-out, no size limit and no start error could be the item or the
-  account; counting it would park good items during an outage, and holding on it would let a
-  broken item stop the factory. So the next tick probes first: a failing probe's hold explains
-  it (`attempt-dropped`), a passing probe counts it. With the probe off it counts at once, and
-  a suspect older than `SUSPECT_MAX_HOURS` (24) is counted by the tick.
+  with no result, no time-out, no size limit and no `startError: "cwd"` (so a start failure
+  of kind `other` too) could be the item or the account; counting it would park good items
+  during an outage, and holding on it would let a broken item stop the factory. So the run is
+  `awaiting-probe` and the next tick probes first, on the suspect's model: a failing probe's
+  hold explains it (`attempt-dropped`), a passing probe counts it. With the probe off it
+  counts at once, and a suspect older than `SUSPECT_MAX_HOURS` (24) is counted by a tick of a
+  factory that is on and not stopped. `awaiting-probe` is an outcome; `unverified` is a hold.
 - **An item cannot hold the factory for ever** (`HELD_LIMIT` = 3, `state["heldItems"]`). The
-  third time the same item's runs raise the same probe-ended hold, with the probe passing in
-  between, the run is a failed attempt instead. Operator holds are not counted.
+  third time the same item's runs raise the same probe-ended hold, with a probe on the same
+  model passing in between, the run is a failed attempt instead. Only a run that started with
+  no hold in force is counted (`previous is None` in `absorb`): with the probe off, the item
+  run that stands in for the probe tests the hold and is never counted, or an outage would
+  park every item. Operator holds are not counted.
+- **A probe proves only the model it ran on.** A hold records the model of the item run that
+  raised it (`hold["model"]`, kept while its kind is unchanged; None when the configured
+  probe raised it), and `_probe_model` runs the hold's probe, and a suspect's, on that model
+  through `probe_spec(..., model)`: same prompt, one turn, no tools, the probe's budget and
+  timeout. A passing probe on another model (the doctor's) does not end such a hold. The
+  daily, meter-refresh and doctor probes use `cfg["probe"]["model"]`.
 - **Account facts live in the machine folder** (`meter.json`: windows, per-family readings,
   rate samples) and are written only through `machine.update_meter`, under the queue lock.
   `read_meter` cleans what it reads and drops what is malformed. Project facts stay beside
@@ -307,7 +319,8 @@ sub-projects 3 to 6.
   item run stands in for it once it would have been due (`_passes_hold`). A `limit` hold waits
   for the window's reset (60 minutes if unknown). `doctor --probe` runs with the launchd job's
   `PATH` and `HOME` (`job_env`), is in the ledger, and is absorbed the same way, so a failed one
-  sets the hold its failure names (usually `login`).
+  sets the hold its failure names (usually `login`). It loads the state strictly, as the tick
+  does, and a ledger line it cannot write does not stop it recording the meter and the state.
 - **The reserve check adds spend since the reading** (through the rate, when known), uses a stale
   reading as it stands, and passes when there is no reading. Freshness is the tick's business
   (`_probe_due`), not the check's. The share does nothing without a rate and starts in `report`.
