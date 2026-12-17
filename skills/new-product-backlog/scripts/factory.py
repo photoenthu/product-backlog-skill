@@ -8,8 +8,8 @@ code that a test can drive with a fake.
   2. close a run that a dead tick left behind; do the day's upkeep
   3. refuse if the factory is switched off or stopped
   4. find work: the login probe when it is due (daily, on a hold's schedule,
-     or to read a stale meter before an item runs), else the next item whose
-     stage has a handler
+     to read a stale meter before an item runs, or to judge an item run that
+     failed without saying why), else the next item whose stage has a handler
   5. refuse while the factory is on hold, except for the probe that can end
      the hold (with the probe switched off, an item run stands in for it
      once the probe would have been due)
@@ -19,7 +19,9 @@ code that a test can drive with a fake.
   8. take this machine's run slot, or leave: another project's factory is
      running, or has waited longer (factory_machine.py)
   9. start the run, wait for it, judge its result, tell the governor what it
-     saw (the meter, a hold), write what changed
+     saw (the meter, a hold), write what changed. An item run that failed
+     with no result object and no other explanation is not counted yet: it
+     waits in state["suspect"] for the probe's verdict
 
 Most ticks find nothing to do and use no tokens.
 """
@@ -54,6 +56,8 @@ KILL_GRACE_SECONDS = 5          # SIGTERM to SIGKILL, when ending an orphaned ru
 RESUME_LOCK_TRIES = 20          # resume() asks for the tick lock this many times...
 RESUME_LOCK_PAUSE = 0.1         # ...this many seconds apart
 SKIP_STAGES = ("decide", "done", "parked")   # never run: waiting on the operator, or finished
+HELD_LIMIT = 3            # an item's own runs raise the same probe hold this often: its failure
+SUSPECT_MAX_HOURS = 24    # a failure the probe has not judged by then is counted anyway
 
 STAGES: dict = {}
 """Stage name -> handler. Empty in this release; each later sub-project
@@ -93,36 +97,31 @@ def probe_verdict(done: dict) -> tuple:
     return True, None
 
 
-def absorb(path, cfg, state, done, model, now, is_probe):
+def absorb(path, cfg, state, done, model, now, is_probe, item=None, stage=None):
     """Everything a finished run teaches the governor: the meter reading goes
     to the machine's meter file, and a failure that is not the item's sets a
-    hold (a passing probe ends one a probe can end). Returns the hold this run
-    set or kept, else None. Mutates `state`; the caller saves it."""
-    first = governor.normalise(done.get("firstMeter"))
-    last = governor.normalise(done.get("meter"))
-    if last is not None:
-        result = done.get("result") if isinstance(done.get("result"), dict) else {}
-        cost = result.get("total_cost_usd")
+    hold, which records the item run that raised it (`item`, `stage`; None
+    for a probe). A passing probe ends a hold a probe can end; with the probe
+    switched off, an item run stands in for it and ends it, or lengthens it
+    when it brought nothing back.
 
-        def change(meter):
-            governor.record(meter, last, model, now)
-            governor.add_samples(meter, governor.samples_from_run(first, last, cost),
-                                 model, now)
-        try:
-            machine.update_meter(change)
-        except OSError as e:            # QueueBusy too: bookkeeping never decides a run
-            _quiet_event(path, "meter-failed", now, error=str(e))
-        else:
-            _quiet_event(path, "meter-read", now, model=model,
-                         windows={name: window["utilization"]
-                                  for name, window in last["windows"].items()})
+    Returns the hold this run set or kept, else None. When an item's own runs
+    have raised the same probe hold HELD_LIMIT times in a row (the probe
+    passing in between), no hold is set and the return is that finding with
+    "bounded": True, for the caller to count as the item's failed attempt.
+    Mutates `state`; the caller saves it."""
+    _take_reading(path, done, model, now)
     previous = state.get("hold")
     found = governor.classify(done, is_probe)
     if found:
         if (isinstance(previous, dict) and previous.get("kind") in governor.OPERATOR_HOLDS
                 and found["kind"] not in governor.OPERATOR_HOLDS):
             return previous         # only the operator ends it: a probe's hold must not replace it
+        if (not is_probe and item is not None and found["kind"] not in governor.OPERATOR_HOLDS
+                and _held_again(state, item, found["kind"]) >= HELD_LIMIT):
+            return dict(found, bounded=True)
         state["hold"] = governor.hold_after(previous, found, now)
+        state["hold"].update(item=item, stage=stage)
         if not isinstance(previous, dict) or previous.get("kind") != found["kind"]:
             _quiet_event(path, "hold-set", now, kind=found["kind"],
                          detail=state["hold"]["detail"], until=state["hold"]["until"])
@@ -138,7 +137,50 @@ def absorb(path, cfg, state, done, model, now, is_probe):
         # away, which is what the probe would have shown.
         state["hold"] = None
         _quiet_event(path, "hold-cleared", now, kind=previous["kind"], by="run")
+    elif not is_probe:
+        # The stand-in brought nothing back: as a failed probe would, it
+        # lengthens the hold. The run itself is settled by the caller.
+        again = {"kind": previous["kind"], "detail": previous.get("detail"),
+                 "until": previous.get("until")}
+        state["hold"] = governor.hold_after(previous, again, now)
+        state["hold"].update(item=previous.get("item"), stage=previous.get("stage"))
     return None
+
+
+def _take_reading(path, done, model, now) -> bool:
+    """Fold the run's last meter reading into the machine's meter file. True
+    when it was written. A failure is an event, never the run's outcome."""
+    first = governor.normalise(done.get("firstMeter"))
+    last = governor.normalise(done.get("meter"))
+    if last is None:
+        return False
+    result = done.get("result") if isinstance(done.get("result"), dict) else {}
+    cost = result.get("total_cost_usd")
+
+    def change(meter):
+        governor.record(meter, last, model, now)
+        governor.add_samples(meter, governor.samples_from_run(first, last, cost), model, now)
+    try:
+        machine.update_meter(change)
+    except OSError as e:            # QueueBusy too: bookkeeping never decides a run
+        _quiet_event(path, "meter-failed", now, error=str(e))
+        return False
+    _quiet_event(path, "meter-read", now, model=model,
+                 windows={name: window["utilization"] for name, window in last["windows"].items()})
+    return True
+
+
+def _held_again(state, item: str, kind: str) -> int:
+    """Count one more probe hold raised by `item`'s own run; returns the count.
+    A different kind starts again at 1. At HELD_LIMIT the entry is removed."""
+    held = state.setdefault("heldItems", {})
+    entry = held.get(item)
+    count = entry["count"] + 1 if isinstance(entry, dict) and entry.get("kind") == kind else 1
+    if count >= HELD_LIMIT:
+        held.pop(item, None)
+    else:
+        held[item] = {"kind": kind, "count": count}
+    return count
 
 
 def _quiet_event(path, type_: str, now, **fields) -> None:
@@ -193,6 +235,7 @@ def _admit(path, cfg, state, runner, clock, stages) -> dict:
     """Every check between a tick and a run, in order, then the run."""
     now = clock()
     _recover(path, cfg, state, now)
+    _settle_stale_suspect(path, cfg, state, now)
     _upkeep(path, cfg, state, now)
     now = clock()                       # recovery and upkeep can take a while
     if not cfg["enabled"]:
@@ -318,7 +361,7 @@ def _next_work(path, cfg, state, now, stages):
     """The probe when it is due; else the first item whose stage has a
     handler, highest priority first, then lowest id. Item work carries the
     meter it was judged by, read once here."""
-    item_work = _next_item(path, cfg, now, stages)
+    item_work = _next_item(path, cfg, now, stages, state)
     if item_work is not None:
         try:
             item_work["meter"] = machine.read_meter()
@@ -334,7 +377,10 @@ def _probe_due(cfg, state, now, item_work) -> bool:
     """Whether the probe runs now. A probe hold sets its own schedule, which
     replaces the daily one. Otherwise: once a day, and before an item whose
     governing readings are stale, unless a probe ran lately (a meter that
-    cannot be read must not keep the queue waiting)."""
+    cannot be read must not keep the queue waiting). An unexplained failure
+    waiting for its verdict (state["suspect"]) makes it due at once."""
+    if state.get("suspect"):
+        return True
     hold = state.get("hold")
     if isinstance(hold, dict) and hold.get("kind") in governor.PROBE_HOLDS:
         return _hold_probe_due(hold, now)
@@ -353,13 +399,15 @@ def _probe_due(cfg, state, now, item_work) -> bool:
     return now - last > timedelta(minutes=max_age)
 
 
-def _next_item(path, cfg, now, stages):
+def _next_item(path, cfg, now, stages, state=None):
     """The first item whose stage has a handler, with the run it asks for. A
-    handler whose spec fails is that item's failed attempt; the next is tried."""
+    handler whose spec fails is that item's failed attempt; the next is tried.
+    The item whose failure waits for the probe (state["suspect"]) is skipped."""
     if not stages:
         return None
+    waiting = ((state or {}).get("suspect") or {}).get("item")
     ready = [item for item in core.load(path)["items"]
-             if item.get("factory")
+             if item.get("factory") and item["id"] != waiting
              and item["factory"]["stage"] in stages
              and item["factory"]["stage"] not in SKIP_STAGES
              and item.get("status") not in ("shipped", "discarded")]
@@ -382,6 +430,13 @@ def _next_item(path, cfg, now, stages):
                            f"spec is missing or has a bad {bad}", None, now)[2]
             _announce(path, note, item["id"], stage, now)
             continue
+        cwd = spec.get("cwd")
+        if cwd is not None and not (isinstance(cwd, (str, os.PathLike)) and os.path.isdir(cwd)):
+            # A removed worktree, say: the item's failure, never a hold.
+            note = _settle(path, cfg, {"stage": stage, "item": item["id"]}, "invalid-result",
+                           "spec names a working directory that does not exist", None, now)[2]
+            _announce(path, note, item["id"], stage, now)
+            continue
         spec.setdefault("cwd", str(_project_root(path)))
         spec["resultPath"] = str(result_path)
         return {"kind": "item", "stage": stage, "item": item["id"], "runId": run_id,
@@ -395,6 +450,8 @@ def _bad_spec_key(spec: dict):
     for key in ("prompt", "model"):
         if not (isinstance(spec.get(key), str) and spec[key].strip()):
             return key
+    if governor.family(spec["model"]) not in governor.FAMILIES:
+        return "model"              # the share looks spend up by family
     seconds = spec.get("timeoutSeconds")
     if not (isinstance(seconds, int) and not isinstance(seconds, bool) and seconds > 0):
         return "timeoutSeconds"
@@ -446,36 +503,114 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
     finished = clock()
     outcome, error, stage_result = _judge(path, work, done)
     result = done.get("result") or {}
+    is_item = work["kind"] == "item"
     hold = None
     if outcome != "stopped":            # the stop switch wins: a stopped run teaches nothing
-        hold = absorb(path, cfg, state, done, spec["model"], finished, work["kind"] == "probe")
+        try:
+            hold = absorb(path, cfg, state, done, spec["model"], finished,
+                          work["kind"] == "probe", item=work["item"], stage=work["stage"])
+        except Exception as e:          # the governor must not decide a finished run
+            _quiet_event(path, "governor-failed", finished, error=f"{type(e).__name__}: {e}")
+    bounded = hold is not None and hold.get("bounded")
+    if bounded:
+        # The item's own runs raised this hold HELD_LIMIT times while the probe
+        # passed in between: the item is the cause, an ordinary failed attempt.
+        outcome = "failed"
+        error = f"held {HELD_LIMIT} times while the probe passes: {hold.get('detail')}"
+        hold = None
     note = None
-    if work["kind"] == "item" and hold is not None and outcome != "ok":
+    if is_item and hold is not None and outcome != "ok":
         # Not the item's fault: its row is left alone and no attempt is counted.
         outcome, error = "held", hold.get("detail")
-    elif work["kind"] == "item":
+    elif is_item and not bounded and cfg["probe"]["enabled"] and _unexplained(done, outcome):
+        # Not counted until the probe has spoken (the next tick's work): it
+        # passes, an ordinary failed attempt; it fails, its hold explains this.
+        # The suspect replaces the run record in one state write, so a tick
+        # that dies leaves one or the other, never neither.
+        state["suspect"] = {"item": work["item"], "stage": work["stage"], "error": error,
+                            "run": work["runId"], "at": store.iso(finished)}
+        outcome = "unverified"
+    elif is_item:
         # The run record stays in state until the row is written, so anything
         # that raises in here leaves it for the next tick's recovery to count.
         outcome, error, note = _settle(path, cfg, work, outcome, error, stage_result, finished)
-    state["run"] = None
+    if is_item and hold is None:
+        state["heldItems"].pop(work["item"], None)
+    verdict, dropped = None, None
     if work["kind"] == "probe" and outcome != "stopped":
         state["lastProbeDay"] = store.iso(now)[:10]
         state["probe"] = {"at": store.iso(finished), "ok": probe_verdict(done)[0],
                           "error": error,
                           "credentialExpiresAt": result.get("credential_expires_at")}
-    # What remains: a tick that dies between the row write above and this
-    # state write counts that failure twice on recovery. That errs toward
-    # parking, never toward running the item for ever.
+        verdict, dropped = _judge_suspect(path, cfg, state, hold, finished)
+    state["run"] = None
+    started = not (done.get("exitCode") is None and not done.get("timedOut"))
+    # Before the state write that clears the run record: a tick that dies in
+    # between leaves the record, and the recovery charges the run again. Both
+    # the ledger and the attempts err that way, never toward forgetting a run.
+    _quiet_event(path, "run-finished", finished, run=work["runId"], stage=work["stage"],
+                 item=work["item"], model=spec["model"], outcome=outcome, error=error,
+                 durationMs=done.get("durationMs"),
+                 usage=factory_runner.usage(result) or None,
+                 costUsd=result.get("total_cost_usd"),
+                 capUsd=spec["maxBudgetUsd"] if started else None,    # never started: no cost
+                 hold=hold["kind"] if hold else None)
     store.save_state(path, state)
-    events.append(path, "run-finished", now=finished, run=work["runId"], stage=work["stage"],
-                  item=work["item"], model=spec["model"], outcome=outcome, error=error,
-                  durationMs=done.get("durationMs"),
-                  usage=factory_runner.usage(result) or None,
-                  costUsd=result.get("total_cost_usd"), capUsd=spec["maxBudgetUsd"],
-                  hold=hold["kind"] if hold else None)
+    if dropped is not None:
+        _quiet_event(path, "attempt-dropped", finished, **dropped)
+    if verdict is not None:
+        _announce(path, verdict[0], verdict[1], verdict[2], finished)
     _announce(path, note, work["item"], work["stage"], finished)    # commit last: git is slow
     return {"outcome": "ran", "run": work["runId"], "stage": work["stage"],
             "item": work["item"], "result": outcome}
+
+
+def _unexplained(done, outcome) -> bool:
+    """A failed item run with nothing to say why: no result object, not a
+    timeout, not cut short for size, and it did start. An expired login can
+    look like this, and must not cost the item an attempt."""
+    result = done.get("result")
+    return (outcome == "failed" and not (isinstance(result, dict) and result)
+            and not done.get("timedOut") and not done.get("tooLarge")
+            and not done.get("startError"))
+
+
+def _judge_suspect(path, cfg, state, hold, now):
+    """After the probe: settle the failure waiting in state["suspect"]. The probe
+    passed: an ordinary failed attempt. It failed and set a hold: that explains
+    it, and nothing is counted. It failed and no hold came (the governor
+    failed): counted, the safe side. Returns (announce args or None, the
+    attempt-dropped fields or None). The caller saves the state."""
+    suspect = state.get("suspect")
+    if not suspect:
+        return None, None
+    if state["probe"]["ok"] or hold is None:
+        note = _settle(path, cfg, suspect, "failed", suspect.get("error") or "the run failed",
+                       None, now)[2]
+        state["heldItems"].pop(suspect["item"], None)
+        state["suspect"] = None
+        return (note, suspect["item"], suspect["stage"]), None
+    state["suspect"] = None
+    return None, {"item": suspect["item"], "stage": suspect["stage"], "hold": hold.get("kind")}
+
+
+def _settle_stale_suspect(path, cfg, state, now) -> None:
+    """A failure that waited SUSPECT_MAX_HOURS for the probe, or that waits
+    while the probe is switched off, is counted now."""
+    suspect = state.get("suspect")
+    if not suspect:
+        return
+    try:
+        age = now - store.parse_iso(suspect.get("at"))
+    except (TypeError, ValueError):
+        age = None
+    if cfg["probe"]["enabled"] and age is not None and age <= timedelta(hours=SUSPECT_MAX_HOURS):
+        return
+    note = _settle(path, cfg, suspect, "failed", suspect.get("error") or "the run failed",
+                   None, now)[2]
+    state["suspect"] = None
+    store.save_state(path, state)
+    _announce(path, note, suspect["item"], suspect["stage"], now)
 
 
 def _end_if_stopped(path, state, clock) -> None:
@@ -676,7 +811,8 @@ def _recover(path, cfg, state, now) -> None:
 
 def _upkeep(path, cfg, state, now) -> None:
     """Once a day: roll, compress and purge the event log, drop old run
-    folders, trim launchd's log."""
+    folders, trim launchd's log, forget held counts of items that left the
+    factory."""
     today = store.iso(now)[:10]
     if state.get("lastUpkeepDay") == today:
         return
@@ -706,6 +842,13 @@ def _upkeep(path, cfg, state, now) -> None:
         _trim(store.launchd_log_path(path))
     except OSError as e:
         events.append(path, "upkeep-failed", now=now, error=str(e))
+    if state.get("heldItems"):
+        try:
+            present = {item["id"] for item in core.load(path)["items"] if item.get("factory")}
+        except (core.BacklogError, OSError) as e:
+            events.append(path, "upkeep-failed", now=now, error=str(e))
+        else:
+            state["heldItems"] = {k: v for k, v in state["heldItems"].items() if k in present}
 
 
 def _trim(log_path: Path) -> None:

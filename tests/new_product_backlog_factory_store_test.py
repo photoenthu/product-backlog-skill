@@ -192,6 +192,31 @@ class GovernorConfigTest(_Project):
         store.state_path(self.path).write_text(json.dumps({"hold": hold}))
         self.assertEqual(store.load_state(self.path)["hold"], hold)
 
+    def test_held_items_keep_only_well_formed_entries(self):
+        self.assertEqual(store.EMPTY_STATE["heldItems"], {})
+        store.ensure_dir(self.path)
+        for bad in ("x", [], 5, None):
+            store.state_path(self.path).write_text(json.dumps({"heldItems": bad}))
+            self.assertEqual(store.load_state(self.path)["heldItems"], {}, bad)
+        good = {"BL-001": {"kind": "login", "count": 2}}
+        mixed = dict(good, **{"BL-002": {"kind": 5, "count": 1}, "BL-003": "x",
+                              "BL-004": {"kind": "login", "count": True},
+                              "BL-005": {"kind": "login", "count": 0}})
+        store.state_path(self.path).write_text(json.dumps({"heldItems": mixed}))
+        self.assertEqual(store.load_state(self.path)["heldItems"], good)
+
+    def test_a_suspect_needs_a_string_item_and_stage(self):
+        self.assertIsNone(store.EMPTY_STATE["suspect"])
+        store.ensure_dir(self.path)
+        for bad in ("x", {}, {"item": "BL-001"}, {"item": 5, "stage": "groom"},
+                    {"item": "BL-001", "stage": None}):
+            store.state_path(self.path).write_text(json.dumps({"suspect": bad}))
+            self.assertIsNone(store.load_state(self.path)["suspect"], bad)
+        suspect = {"item": "BL-001", "stage": "groom", "error": "e", "run": "r",
+                   "at": "2026-12-14T15:00:00Z"}
+        store.state_path(self.path).write_text(json.dumps({"suspect": suspect}))
+        self.assertEqual(store.load_state(self.path)["suspect"], suspect)
+
 
 class StateTest(_Project):
     def test_fresh_state(self):

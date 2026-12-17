@@ -363,10 +363,35 @@ class ClassifyTest(unittest.TestCase):
                                      "detail": "the login was refused (HTTP %d)" % status})
 
     def test_start(self):
-        found = gov.classify(done(exitCode=None, error="no such file"), False)
+        # Only a missing or unrunnable binary is the factory's fault.
+        found = gov.classify(done(exitCode=None, error="no such file", startError="binary"),
+                             False)
         self.assertEqual(found, {"kind": "start", "detail": "no such file", "until": None})
         self.assertIsNone(gov.classify(done(exitCode=None, timedOut=True, error="x"), False))
         self.assertIsNone(gov.classify(done(exitCode=None), False))
+
+    def test_an_items_own_failure_to_start_is_not_a_hold(self):
+        for why in ("cwd", "other"):
+            with self.subTest(why=why):
+                self.assertIsNone(gov.classify(done(exitCode=None, error="e", startError=why),
+                                               False))
+        # A run that did not say why (an older runner) is not blamed on the factory.
+        self.assertIsNone(gov.classify(done(exitCode=None, error="no such file"), False))
+
+    def test_a_probe_that_could_not_start_is_start_whatever_the_reason(self):
+        for why in ("binary", "cwd", "other"):
+            with self.subTest(why=why):
+                found = gov.classify(done(exitCode=None, error="e", startError=why), True)
+                self.assertEqual(found["kind"], "start")
+
+    def test_a_run_that_succeeded_never_sets_a_limit_hold(self):
+        clean = {"is_error": False, "subtype": "success", "result": "ok"}
+        self.assertIsNone(gov.classify(done(result=clean, meter=info()), False))
+        self.assertIsNone(gov.classify(done(result=clean, firstMeter=info()), True))
+        failed = gov.classify(done(result=dict(clean, is_error=True), meter=info()), False)
+        self.assertEqual(failed["kind"], "limit")
+        self.assertEqual(gov.classify(done(error="run failed: exit 1", result=clean,
+                                           meter=info()), False)["kind"], "limit")
 
     def test_service(self):
         for status in (429, 500, 503):
@@ -392,7 +417,7 @@ class ClassifyTest(unittest.TestCase):
     def test_precedence(self):
         both = done(violation={"kind": "overage", "detail": "o"}, meter=info())
         self.assertEqual(gov.classify(both, False)["kind"], "overage")
-        both = done(meter=info(), result={"api_error_status": 401})
+        both = done(meter=info(), result={"api_error_status": 401, "is_error": True})
         self.assertEqual(gov.classify(both, False)["kind"], "limit")
         self.assertEqual(gov.classify(done(result={"api_error_status": 429},
                                           meter=info(status="allowed")), False)["kind"],

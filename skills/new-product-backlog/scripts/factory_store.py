@@ -64,6 +64,8 @@ EMPTY_STATE = {
     "lastUpkeepDay": None,     # UTC date of the last log upkeep
     "hold": None,              # factory_governor hold record while the factory pauses itself
     "shareReported": None,     # the week a share overrun was last logged
+    "heldItems": {},           # {item id: {"kind", "count"}}: holds an item's own runs raised
+    "suspect": None,           # {"item", "stage", "error", "run", "at"}: a failure the probe judges
 }
 
 
@@ -291,7 +293,19 @@ def load_state(backlog_path) -> dict:
     state["hold"] = hold if isinstance(hold, dict) and isinstance(hold.get("kind"), str) else None
     if not isinstance(state["shareReported"], str):
         state["shareReported"] = None
+    held = state["heldItems"]
+    state["heldItems"] = {k: v for k, v in held.items() if _held_entry(k, v)} \
+        if isinstance(held, dict) else {}
+    suspect = state["suspect"]
+    if not (isinstance(suspect, dict) and isinstance(suspect.get("item"), str)
+            and isinstance(suspect.get("stage"), str)):
+        state["suspect"] = None
     return state
+
+
+def _held_entry(item, entry) -> bool:
+    return (isinstance(item, str) and isinstance(entry, dict)
+            and isinstance(entry.get("kind"), str) and _whole(entry.get("count"), 1, 10**6))
 
 
 def save_state(backlog_path, state: dict) -> None:

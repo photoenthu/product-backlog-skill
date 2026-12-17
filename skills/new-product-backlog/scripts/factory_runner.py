@@ -268,23 +268,41 @@ def _read_tail(f) -> str:
     return f.read().decode("utf-8", "replace")
 
 
+def _start_error(argv, env) -> str:
+    """Why Popen failed, for the governor: "binary" when the program is missing
+    or cannot be executed (the factory's fault), else "other" (an argument list
+    that is too long, say: the item's)."""
+    program = argv[0]
+    found = program if os.sep in program else shutil.which(program, path=env.get("PATH"))
+    return "binary" if not found or not os.access(found, os.X_OK) else "other"
+
+
 def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float = 30.0) -> dict:
     """Run one headless session to its end or its time limit. Never raises
     for a run that fails; the error is in the returned dict. An exception from
-    a callback (or Ctrl-C) ends the run's process group and then propagates."""
+    a callback (or Ctrl-C) ends the run's process group and then propagates.
+
+    `startError` says why a run never started: "cwd" (its working directory
+    does not exist), "binary" (claude is missing or cannot be executed) or
+    "other"; None once it has started."""
     if os.environ.get(NO_REAL_RUNS_ENV) and not spec.get("binary"):
         raise RuntimeError(f"refusing to start a real run: {NO_REAL_RUNS_ENV} is set")
     started = time.monotonic()
 
     reader = StreamReader()
 
-    def done(exit_code, timed_out, result, error, stderr, found=None, too_large=False):
+    def done(exit_code, timed_out, result, error, stderr, found=None, too_large=False,
+             start_error=None):
         return {"exitCode": exit_code, "timedOut": timed_out,
                 "durationMs": int((time.monotonic() - started) * 1000),
                 "result": result, "error": error, "stderr": _tail(stderr),
                 "meter": reader.meter, "firstMeter": reader.first_meter,
-                "violation": found, "tooLarge": too_large}
+                "violation": found, "tooLarge": too_large, "startError": start_error}
 
+    if not os.path.isdir(str(spec["cwd"])):
+        return done(None, False, None,
+                    f"the run's working directory does not exist: {spec['cwd']}", "",
+                    start_error="cwd")
     argv = build_argv(spec)
     env = scrubbed_env(spec.get("env"))
     too_big = "the run's output passed 200 MB"
@@ -298,7 +316,8 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
                 stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f,
                 start_new_session=True)   # its own group, so it can be ended whole
         except OSError as e:
-            return done(None, False, None, f"could not start claude: {e}", "")
+            return done(None, False, None, f"could not start claude: {e}", "",
+                        start_error=_start_error(argv, env))
         caught_up = True
         try:
             if on_start is not None:

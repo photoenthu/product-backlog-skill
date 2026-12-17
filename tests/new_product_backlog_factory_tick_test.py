@@ -909,6 +909,27 @@ class HandlerFailureTest(Project):
                 self.assertEqual(len(self.specs), before)       # A was never run
                 self.assertNotEqual(result["outcome"], "error")
 
+    def test_a_model_that_names_no_family_is_a_bad_spec(self):
+        # The share looks spend up by family: a model it cannot place would be blind to it.
+        b = self.add("B")
+        result = self.tick(self.writes(), stages=self.bad_spec_for_a(
+            lambda o: o.update(model="best")))
+        self.assertEqual((result["outcome"], result["item"]), ("ran", b))
+        state = self.factory_of(self.a)
+        self.assertEqual((state["attempts"], state["lastError"]),
+                         ({"groom": 1}, "spec is missing or has a bad model"))
+
+    def test_a_spec_whose_working_directory_is_gone_is_a_failed_attempt(self):
+        b = self.add("B")
+        gone = str(self.root / "removed-worktree")
+        result = self.tick(self.writes(), stages=self.bad_spec_for_a(
+            lambda o: o.update(cwd=gone)))
+        self.assertEqual((result["outcome"], result["item"]), ("ran", b))
+        state = self.factory_of(self.a)
+        self.assertEqual((state["attempts"], state["lastError"]),
+                         ({"groom": 1}, "spec names a working directory that does not exist"))
+        self.assertEqual(len(self.specs), 1)                # A was never run
+
     def test_a_bad_spec_does_not_block_a_later_item(self):
         b = self.add("B")
         result = self.tick(self.writes(), stages=self.bad_spec_for_a(
@@ -1513,13 +1534,31 @@ class HoldTest(Governed):
         self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
         self.assertIsNone(self.state()["hold"])
 
-    def test_a_good_item_run_whose_reading_hits_the_limit_still_advances(self):
+    def test_a_good_item_run_whose_reading_hits_the_limit_advances_and_sets_no_hold(self):
         self.probed()
+        self.add("B")
         result = self.go(self.writes(done=good(meter=info(1.0, "rejected"))))
         self.assertEqual(result["result"], "ok")
         self.assertEqual(self.factory_of(self.a)["stage"], "triage")
-        self.assertEqual(self.state()["hold"]["kind"], "limit")
-        self.assertEqual(self.of_type("run-finished")[-1]["hold"], "limit")
+        self.assertIsNone(self.state()["hold"])
+        self.assertNotIn("hold", self.of_type("run-finished")[-1])
+        # The reserve refuses what the rejected window governs.
+        later = self.go(now=NOW + timedelta(minutes=1))
+        self.assertEqual(later["outcome"], "reserve")
+        self.assertIn("seven_day is at its limit", later["detail"])
+
+    def test_with_the_probe_off_a_stand_in_run_that_brings_nothing_lengthens_the_hold(self):
+        self.configure(probe=NO_PROBE)
+        self.put_hold("login", next_probe=NOW + timedelta(minutes=10))
+        result = self.go(self.runner(bad("claude exited 1: boom")),
+                         now=NOW + timedelta(minutes=11))
+        self.assertEqual((result["item"], result["result"]), (self.a, "failed"))
+        self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})  # probe off: at once
+        hold = self.state()["hold"]
+        self.assertEqual((hold["kind"], hold["tries"], hold["nextProbeAt"]),
+                         ("login", 2, store.iso(NOW + timedelta(minutes=31))))
+        self.assertEqual(self.go(now=NOW + timedelta(minutes=20))["outcome"], "hold")
+        self.assertEqual(self.of_type("hold-cleared"), [])
 
     def test_with_the_probe_off_a_probe_hold_lets_an_item_run_at_its_time(self):
         self.configure(probe=NO_PROBE)
@@ -1764,11 +1803,255 @@ class GovernorRecordTest(Governed):
         spent = governor.ledger(self.path, NOW - timedelta(hours=1), NOW + timedelta(hours=1))
         self.assertEqual(spent["opus"], {"costUsd": 5.0, "estimatedUsd": 5.0, "runs": 1})
 
+    def test_a_run_that_never_started_is_not_charged(self):
+        self.configure(probe=NO_PROBE)
+        done = bad("could not start claude: [Errno 7] Argument list too long",
+                   exitCode=None, startError="other")
+        result = self.go(self.runner(done))
+        self.assertEqual((result["item"], result["result"]), (self.a, "failed"))
+        self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
+        finished = self.of_type("run-finished")[-1]
+        self.assertNotIn("capUsd", finished)
+        self.assertEqual(governor.ledger(self.path, NOW - timedelta(hours=1),
+                                         NOW + timedelta(hours=1)), {})
+
+    def test_a_timed_out_run_is_still_charged_its_cap(self):
+        self.configure(probe=NO_PROBE)
+        self.go(self.runner(bad("timed out after 900s", timed_out=True, exitCode=None)))
+        self.assertEqual(self.of_type("run-finished")[-1]["capUsd"], 5)
+
+    def test_a_governor_that_raises_does_not_change_the_run(self):
+        self.probed()
+        with mock.patch.object(governor, "classify", side_effect=ValueError("boom")):
+            result = self.go()
+        self.assertEqual((result["item"], result["result"]), (self.a, "ok"))
+        self.assertEqual(self.factory_of(self.a)["stage"], "triage")
+        self.assertIsNone(self.state()["run"])
+        self.assertEqual([e["error"] for e in self.of_type("governor-failed")],
+                         ["ValueError: boom"])
+
+    def test_the_run_is_in_the_ledger_even_if_the_tick_dies_before_its_state_is_saved(self):
+        self.probed()
+        real = store.save_state
+
+        def save(path, state):
+            if state.get("run") is None:
+                raise OSError("disk full")
+            return real(path, state)
+
+        with mock.patch.object(store, "save_state", save):
+            with self.assertRaises(OSError):
+                self.go()
+        self.assertEqual(len(self.of_type("run-finished")), 1)     # written before the save
+        self.assertIsNotNone(self.state()["run"])
+        self.go(self.runner(), now=NOW + timedelta(minutes=10))
+        self.assertEqual(len(self.of_type("run-abandoned")), 1)    # counted twice: the safe side
+
     def test_an_idle_tick_computes_no_ledger(self):
         self.configure(probe=NO_PROBE)
         self.stages = {}
         with mock.patch.object(governor, "ledger", side_effect=AssertionError("ledger")):
             self.assertEqual(self.go()["outcome"], "idle")
+
+
+def refused_403():
+    """An item run the API turned away with HTTP 403: a model this account cannot
+    use, say. It is the item's doing, but looks like a login failure."""
+    return bad("run failed: exit 1", result={
+        "type": "result", "subtype": "success", "is_error": True,
+        "result": "Forbidden", "api_error_status": 403, "total_cost_usd": 0})
+
+
+class ItemHoldBoundTest(Governed):
+    """A hold raised by one item's own runs, while the probe passes in between,
+    ends after HELD_LIMIT: that run becomes an ordinary failed attempt."""
+
+    def route(self, item_done):
+        """Probes pass; item A's runs return `item_done()`; others write a result."""
+        def run(spec, on_start=None, on_heartbeat=None):
+            self.specs.append(spec)
+            if spec["prompt"] == factory.PROBE_PROMPT:
+                return good()
+            if self.a in spec["prompt"]:
+                return item_done()
+            Path(spec["resultPath"]).write_text(json.dumps({"verdict": "stands"}))
+            return good()
+        return run
+
+    def test_an_item_that_keeps_raising_a_hold_fails_and_is_parked_and_the_queue_moves(self):
+        self.probed()
+        b = self.add("B", priority="low")
+        seen = []
+        for n in range(30):
+            result = self.go(self.route(refused_403), now=NOW + timedelta(minutes=10 * n))
+            if result["outcome"] == "ran":
+                seen.append((result["item"] or "probe", result["result"]))
+            if n == 0:
+                hold = self.state()["hold"]
+                self.assertEqual((hold["kind"], hold["item"], hold["stage"]),
+                                 ("login", self.a, "groom"))
+                self.assertEqual(self.state()["heldItems"],
+                                 {self.a: {"kind": "login", "count": 1}})
+            if result.get("item") == b:
+                break
+        a, p = self.a, "probe"
+        self.assertEqual(seen, [(a, "held"), (p, "ok"), (a, "held"), (p, "ok"), (a, "failed"),
+                                (a, "held"), (p, "ok"), (a, "held"), (p, "ok"), (a, "failed"),
+                                (b, "ok")])
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["attempts"]), ("parked", {"groom": 2}))
+        self.assertEqual(state["lastError"], "held 3 times while the probe passes: "
+                                             "the login was refused (HTTP 403)")
+        self.assertEqual(self.state()["heldItems"], {})
+        self.assertIsNone(self.state()["hold"])
+
+    def test_an_item_run_that_ends_without_a_hold_starts_its_count_again(self):
+        self.probed()
+        self.go(self.route(refused_403))
+        self.assertEqual(self.state()["heldItems"][self.a]["count"], 1)
+        self.go(self.route(refused_403), now=NOW + timedelta(minutes=10))     # the probe
+        self.go(self.route(good), now=NOW + timedelta(minutes=20))   # no result file: a failure
+        self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
+        self.assertEqual(self.state()["heldItems"], {})
+
+    def test_a_hold_of_another_kind_starts_the_count_again(self):
+        self.probed()
+        self.go(self.route(refused_403))
+        self.go(self.route(refused_403), now=NOW + timedelta(minutes=10))     # the probe
+        service = lambda: bad("run failed: exit 1", result={
+            "type": "result", "is_error": True, "api_error_status": 503})
+        self.go(self.route(service), now=NOW + timedelta(minutes=20))
+        self.assertEqual(self.state()["heldItems"], {self.a: {"kind": "service", "count": 1}})
+
+    def test_operator_holds_are_not_counted(self):
+        self.probed()
+        self.go(self.route(lambda: bad(CONNECTORS["detail"], violation=CONNECTORS)))
+        self.assertEqual(self.state()["hold"]["kind"], "connectors")
+        self.assertEqual(self.state()["heldItems"], {})
+
+    def test_the_days_upkeep_drops_items_that_left_the_factory(self):
+        state = self.state()
+        state["heldItems"] = {self.a: {"kind": "login", "count": 2},
+                              "BL-999": {"kind": "login", "count": 1}}
+        store.save_state(self.path, state)
+        self.stages = {}
+        self.configure(probe=NO_PROBE)
+        self.go()
+        self.assertEqual(self.state()["heldItems"], {self.a: {"kind": "login", "count": 2}})
+
+
+class SuspectTest(Governed):
+    """An item run that fails with no result object and no other explanation is
+    not counted until the probe has spoken."""
+
+    def silent(self):
+        return bad("claude exited 1: your login has expired")
+
+    def first(self):
+        self.probed()
+        result = self.go(self.runner(self.silent()))
+        self.assertEqual((result["item"], result["result"]), (self.a, "unverified"))
+        return result
+
+    def test_the_failure_is_held_back_and_the_probe_runs_next(self):
+        self.first()
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        state = self.state()
+        self.assertIsNone(state["run"])
+        self.assertEqual({k: state["suspect"][k] for k in ("item", "stage", "error", "at")},
+                         {"item": self.a, "stage": "groom",
+                          "error": "claude exited 1: your login has expired",
+                          "at": "2026-12-14T15:00:00Z"})
+        finished = self.of_type("run-finished")[-1]
+        self.assertEqual((finished["item"], finished["outcome"]), (self.a, "unverified"))
+        self.assertNotIn("stage-failed", self.types())
+
+    def test_a_failing_probe_explains_it_and_the_attempt_is_dropped(self):
+        self.first()
+        probe = self.go(self.runner(bad("run failed: authentication_error")),
+                        now=NOW + timedelta(minutes=1))
+        self.assertEqual((probe["stage"], probe["result"]), ("probe", "failed"))
+        state = self.state()
+        self.assertEqual(state["hold"]["kind"], "login")
+        self.assertIsNone(state["suspect"])
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        dropped = self.of_type("attempt-dropped")
+        self.assertEqual([(e["item"], e["stage"], e["hold"]) for e in dropped],
+                         [(self.a, "groom", "login")])
+
+    def test_a_passing_probe_makes_it_an_ordinary_failed_attempt(self):
+        self.first()
+        probe = self.go(self.runner(good()), now=NOW + timedelta(minutes=1))
+        self.assertEqual((probe["stage"], probe["result"]), ("probe", "ok"))
+        self.assertIsNone(self.state()["suspect"])
+        state = self.factory_of(self.a)
+        self.assertEqual((state["attempts"], state["lastError"]),
+                         ({"groom": 1}, "claude exited 1: your login has expired"))
+        self.assertEqual(self.types()[-1], "stage-failed")
+
+    def test_with_the_probe_disabled_it_counts_at_once(self):
+        self.configure(probe=NO_PROBE)
+        result = self.go(self.runner(self.silent()))
+        self.assertEqual(result["result"], "failed")
+        self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
+        self.assertIsNone(self.state()["suspect"])
+
+    def test_a_tick_that_dies_after_the_suspect_is_saved_leaves_it_for_the_next(self):
+        self.probed()
+        real = store.save_state
+        died = []
+
+        def save(path, state):
+            real(path, state)
+            if state.get("suspect") and not died:
+                died.append(1)
+                raise KeyboardInterrupt
+
+        with mock.patch.object(store, "save_state", save):
+            with self.assertRaises(KeyboardInterrupt):
+                self.go(self.runner(self.silent()))
+        state = self.state()
+        self.assertIsNone(state["run"])
+        self.assertEqual(state["suspect"]["item"], self.a)
+        self.go(self.runner(good()), now=NOW + timedelta(minutes=1))
+        self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
+        self.assertIsNone(self.state()["suspect"])
+
+    def test_explained_failures_are_settled_at_once(self):
+        cases = (bad("timed out after 900s", timed_out=True),
+                 bad("the run's output passed 200 MB", tooLarge=True),
+                 bad("could not start claude: [Errno 7]", exitCode=None, startError="other"),
+                 bad("run failed: error_max_turns", result={
+                     "type": "result", "subtype": "error_max_turns", "is_error": True}))
+        self.probed()
+        for n, done in enumerate(cases):
+            with self.subTest(n=n):
+                data = core.load(self.path)
+                core.set_factory(data, self.a, {"stage": "groom", "stageSince": "x",
+                                                "attempts": {}})
+                core.save(self.path, data)
+                self.go(self.runner(done), now=NOW + timedelta(minutes=n))
+                self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
+                self.assertIsNone(self.state()["suspect"])
+
+    def test_the_suspect_item_is_not_picked_as_work(self):
+        b = self.add("B", priority="low")
+        state = self.state()
+        state["suspect"] = {"item": self.a, "stage": "groom", "error": "e", "run": "r",
+                            "at": store.iso(NOW)}
+        work = factory._next_item(self.path, store.load_config(self.path), NOW, self.stages,
+                                  state)
+        self.assertEqual(work["item"], b)
+
+    def test_a_suspect_older_than_a_day_is_settled_without_the_probe(self):
+        state = self.state()
+        state["suspect"] = {"item": self.a, "stage": "groom", "error": "e", "run": "r",
+                            "at": store.iso(NOW - timedelta(hours=25))}
+        store.save_state(self.path, state)
+        self.go(self.runner(bad("run failed: authentication_error")))   # the probe fails too
+        self.assertIsNone(self.state()["suspect"])
+        self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
+        self.assertEqual(self.factory_of(self.a)["lastError"], "e")
 
 
 if __name__ == "__main__":

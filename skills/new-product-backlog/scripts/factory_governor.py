@@ -249,7 +249,12 @@ def _limit_found(readings: list, result: dict):
 
 def classify(done: dict, is_probe: bool):
     """What a finished run says about the factory itself, not the item:
-    {"kind", "detail", "until"} or None (an item's failure, or no failure)."""
+    {"kind", "detail", "until"} or None (an item's failure, or no failure).
+
+    A run that succeeded is never a limit: the reserve refuses what a rejected
+    window governs. A run that could not start is the factory's only when the
+    binary is missing or cannot be run (startError "binary"); a probe has no
+    item to blame, so any start failure of the probe counts."""
     result = done.get("result")
     result = result if isinstance(result, dict) else {}
     status = result.get("api_error_status")
@@ -258,7 +263,8 @@ def classify(done: dict, is_probe: bool):
     violation = done.get("violation")
     if isinstance(violation, dict) and violation.get("kind") in OPERATOR_HOLDS:
         return {"kind": violation["kind"], "detail": violation.get("detail"), "until": None}
-    limit = _limit_found(readings, result)
+    failed = bool(done.get("error")) or bool(result.get("is_error")) or not result
+    limit = _limit_found(readings, result) if failed else None
     if limit:
         names, until = limit
         detail = "the plan's usage limit was reached"
@@ -268,8 +274,10 @@ def classify(done: dict, is_probe: bool):
     if status in (401, 403) and not isinstance(status, bool):
         return {"kind": "login", "until": None,
                 "detail": "the login was refused (HTTP %d)" % status}
-    if done.get("exitCode") is None and not done.get("timedOut") and done.get("error"):
-        return {"kind": "start", "detail": done["error"], "until": None}
+    start = done.get("startError")
+    if start == "binary" or (is_probe and start):
+        return {"kind": "start", "detail": done.get("error") or "the run could not be started",
+                "until": None}
     if _number(status) and (status == 429 or status >= 500):
         return {"kind": "service", "until": None,
                 "detail": "the service returned HTTP %d" % status}

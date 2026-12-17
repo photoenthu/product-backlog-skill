@@ -422,6 +422,36 @@ class RunnerTest(unittest.TestCase):
         done = runner.run(self.spec(binary=str(self.dir / "nope")))
         self.assertIsNone(done["exitCode"])
         self.assertTrue(done["error"].startswith("could not start claude"))
+        self.assertEqual(done["startError"], "binary")
+
+    def test_a_binary_that_cannot_be_executed(self):
+        self.fake.chmod(0o644)
+        done = runner.run(self.spec())
+        self.assertIsNone(done["exitCode"])
+        self.assertEqual(done["startError"], "binary")
+
+    def test_a_working_directory_that_does_not_exist_starts_nothing(self):
+        gone = self.dir / "removed-worktree"
+        with mock.patch.object(runner.subprocess, "Popen") as popen:
+            done = runner.run(self.spec(cwd=str(gone)))
+        popen.assert_not_called()
+        self.assertIsNone(done["exitCode"])
+        self.assertFalse(done["timedOut"])
+        self.assertEqual(done["error"], f"the run's working directory does not exist: {gone}")
+        self.assertEqual(done["startError"], "cwd")
+
+    def test_any_other_failure_to_start_is_other(self):
+        # An argument list that is too long, say: the binary is there and runs.
+        with mock.patch.object(runner.subprocess, "Popen",
+                               side_effect=OSError(7, "Argument list too long")):
+            done = runner.run(self.spec())
+        self.assertIsNone(done["exitCode"])
+        self.assertIn("Argument list too long", done["error"])
+        self.assertEqual(done["startError"], "other")
+
+    def test_a_run_that_started_has_no_start_error(self):
+        self.assertIsNone(runner.run(self.spec())["startError"])
+        self.assertIsNone(runner.run(self.spec("sleep", timeoutSeconds=1))["startError"])
 
     def alive(self, pid):
         try:
