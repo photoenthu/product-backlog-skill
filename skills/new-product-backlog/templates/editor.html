@@ -671,6 +671,41 @@ table.fx-table { width: 100%; min-width: 0; border-collapse: collapse; font-size
   border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
 }
 .fx-config:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+/* Review cards: text a model wrote is shown whole, wrapped, never as markup. */
+.fx-cards { display: flex; flex-direction: column; gap: 14px; }
+.fx-card {
+  border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
+  background: var(--surface-2); font-size: 13px; min-width: 0;
+}
+.fx-card-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 12px; }
+.fx-card-title { font-size: 14px; overflow-wrap: anywhere; }
+.fx-tag {
+  font-size: 11.5px; font-weight: 700; padding: 1px 8px; border-radius: 999px;
+  border: 1px solid var(--border-2); color: var(--muted);
+}
+.fx-pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.fx-summary { margin: 8px 0 4px; }
+.fx-subhead {
+  margin: 12px 0 4px; font-size: 11.5px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: .04em; color: var(--muted);
+}
+.fx-changes { display: grid; grid-template-columns: minmax(120px, max-content) minmax(0, 1fr); gap: 4px 12px; margin: 0; }
+.fx-changes dt { color: var(--muted); font-weight: 600; }
+.fx-changes dd { margin: 0; min-width: 0; }
+.fx-scores .fx-score { font-family: ui-monospace, monospace; font-weight: 700; }
+.fx-door { color: var(--block); }
+.fx-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.fx-inline { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+.fx-route { font: inherit; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--border-2);
+  background: var(--surface); color: var(--text); }
+.fx-note {
+  flex: 1 1 260px; min-width: 0; font: inherit; font-size: 12.5px; padding: 6px 8px;
+  border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  resize: vertical;
+}
+.fx-card-error { margin: 10px 0 0; overflow-wrap: anywhere; }
+.fx-stale .btn { margin-left: 6px; }
+.fx-mono { font-family: ui-monospace, monospace; white-space: nowrap; }
 
 /* ---------- Auto-prioritize view ---------- */
 .pz {
@@ -1017,7 +1052,11 @@ async function api(method, url, body) {
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await res.json();
-  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  if (!res.ok) {
+    const err = new Error(data.error || ("HTTP " + res.status));
+    err.status = res.status;           // a 409 means "reload and decide again"
+    throw err;
+  }
   return data;
 }
 
@@ -1623,11 +1662,21 @@ function factoryHealth(status, nowMs) {
     // Raised by an item run, Resume alone only retries: the same item raises it
     // again if its model never answers, so name the item and the real exit.
     const item = model && typeof hold.item === "string" && hold.item ? hold.item : null;
+    // Raised by a job's run (no item, a stage that is neither the probe nor an
+    // item's stage): Resume alone only retries too, so the exit is the job's.
+    const itemStages = ["groom", "triage", "questions", "decide", "build", "verify",
+                        "review", "merge", "docs", "done", "parked"];
+    const job = model && !item && (hold.item === null || hold.item === undefined) &&
+      typeof hold.stage === "string" && hold.stage && hold.stage !== "probe" &&
+      itemStages.indexOf(hold.stage) < 0 ? hold.stage : null;
     const on = item
       ? " It was raised by " + item + " at " + hold.stage + " on model " + model + "."
+      : job ? " It was raised by the " + job + " job on model " + model + "."
       : model ? " It was raised on model " + model + "." : "";
     const ends = item
       ? " To end it, take " + item + " out of the factory or change the model its stage uses, then press Resume."
+      : job ? " To end it, switch the " + job + " job off (stages." + job + ".mode \"off\" in " +
+        "factory/config.json) or change its model, then press Resume."
       : model ? " Press Resume to end it." : "";
     let text;
     if (hold.kind === "limit") text = "The plan's usage limit was reached." + on + again + ends;
@@ -1731,6 +1780,245 @@ function fxBudgetRows(budget, nowMs, probe) {
   return { windows: windows, models: models, notes: notes };
 }
 // </fxBudgetRows>
+
+// <fxReviewCard>
+/* The texts of one review card, from a board entry at decide. null when the
+   entry carries no review (an older server sends none). Every string a model
+   wrote is returned as it is: the DOM code puts it in textContent only. */
+function fxReviewCard(entry) {
+  if (!entry || typeof entry !== "object") return null;
+  const review = entry.review;
+  if (!review || typeof review !== "object" || Array.isArray(review)) return null;
+  const isObj = function (v) { return !!v && typeof v === "object" && !Array.isArray(v); };
+  const isText = function (v) { return typeof v === "string" && v !== ""; };
+  const texts = function (v) { return Array.isArray(v) ? v.filter(isText) : []; };
+  const listed = function (v) {
+    const lines = texts(v);
+    return lines.length ? lines.map(function (l) { return "- " + l; }).join("\n") : "none";
+  };
+  const ROUTES = ["hands-off", "operator-merges", "needs-decisions"];
+  const REASONS = {
+    "groom-report": "The groom ran in report mode: its changes wait for you.",
+    "groom-pending": "The groom proposed changes that only you can make.",
+    "groom-done": "The groom found it already done.",
+    "groom-retire": "The groom proposes to retire it.",
+    "groom-split": "The groom proposes to split it.",
+    "groom-merge": "The groom found that it duplicates another item.",
+    "triage-report": "Triage ran in report mode: its route waits for you.",
+    "triage-not-evaluated": "Triage could not evaluate the item.",
+    "triage-send-back": "Triage would send it back to groom.",
+    "triage-sent-back-again": "Triage would send it back to groom a second time.",
+  };
+  const SCORES = [["selfContained", "Self-contained"], ["narrow", "Narrow"],
+                  ["unambiguous", "Unambiguous"], ["checkable", "Checkable"]];
+  const id = String(entry.id);
+  const groom = isObj(entry.groom) ? entry.groom : null;
+  const triage = isObj(entry.triage) ? entry.triage : null;
+  const verdict = groom && isText(groom.verdict) ? groom.verdict : null;
+  const pending = groom && isObj(groom.pending) ? groom.pending : {};
+  const changes = isObj(pending.changes) ? pending.changes : {};
+
+  const out = [];
+  if (verdict === "merge" && isText(pending.duplicateOf)) {
+    out.push({ label: "Duplicate of", text: pending.duplicateOf });
+  }
+  if (verdict === "done" && isText(pending.commit)) {
+    out.push({ label: "Marks it shipped, in commit", text: pending.commit });
+  }
+  if (verdict === "retire") {
+    out.push({ label: "Discards it, because", text: groom && isText(groom.summary) ? groom.summary : "no reason given" });
+  }
+  if (Array.isArray(pending.parts)) {
+    pending.parts.forEach(function (part, i) {
+      if (!isObj(part)) return;
+      out.push({ label: "Part " + (i + 1),
+        text: [part.name, part.description].filter(isText).join("\n") });
+    });
+  }
+  if (isText(changes.name)) out.push({ label: "New name", text: changes.name });
+  if (isText(changes.description)) out.push({ label: "New description", text: changes.description });
+  if (texts(changes.addDependencies).length) {
+    out.push({ label: "Adds dependencies", text: texts(changes.addDependencies).join(", ") });
+  }
+  if (texts(changes.removeDependencies).length) {
+    out.push({ label: "Removes dependencies", text: texts(changes.removeDependencies).join(", ") });
+  }
+  if (isObj(pending.brief)) {
+    const b = pending.brief;
+    out.push({ label: "Brief: acceptance", text: listed(b.acceptance) });
+    out.push({ label: "Brief: not in scope", text: listed(b.notInScope) });
+    out.push({ label: "Brief: likely files", text: listed(b.paths) });
+    out.push({ label: "Brief: how to check", text: isText(b.check) ? b.check : "not given" });
+    out.push({ label: "Brief: size", text: isText(b.size) ? b.size : "not given" });
+  }
+  if (isText(pending.notes)) out.push({ label: "Notes line", text: pending.notes });
+
+  const evidence = groom && Array.isArray(groom.evidence) ? groom.evidence.filter(isObj).map(function (e) {
+    return String(e.kind) + " " + String(e.ref) + ": " + String(e.note);
+  }) : [];
+
+  let scores = [];
+  const facts = [];
+  let door = null;
+  let doorFound = false;
+  if (triage) {
+    const s = isObj(triage.scores) ? triage.scores : null;
+    const r = isObj(triage.reasons) ? triage.reasons : {};
+    if (s) {
+      scores = SCORES.filter(function (k) { return typeof s[k[0]] === "number"; }).map(function (k) {
+        return { key: k[0], label: k[1], score: s[k[0]], reason: isText(r[k[0]]) ? r[k[0]] : "" };
+      });
+    }
+    if (isText(triage.taskType) || isText(triage.complexity)) {
+      facts.push("Task type: " + (triage.taskType || "not given") + ". Complexity: " +
+        (triage.complexity || "not given") + ".");
+    }
+    texts(triage.questions).forEach(function (q) { facts.push("Open question: " + q); });
+    texts(triage.couldNotCheck).forEach(function (c) { facts.push("Could not check: " + c); });
+    if (isObj(triage.door) && isText(triage.door.name)) {
+      doorFound = true;
+      door = "Matched the one-way door " + triage.door.name +
+        (isText(triage.door.matched) ? " (" + triage.door.matched + ")" : "") +
+        ", so it is never routed hands-off.";
+    }
+  }
+
+  const byHand = verdict === "split" || verdict === "merge";
+  const noRoute = verdict === "done" || verdict === "retire";
+  let acceptNote = null;
+  if (verdict === "split") {
+    acceptNote = "The groom proposes a split. Split " + id + " by hand in the Backlog tab, " +
+      "then Send back or Remove it here.";
+  } else if (verdict === "merge") {
+    acceptNote = "The groom proposes a merge. Merge " + id +
+      (isText(pending.duplicateOf) ? " into " + pending.duplicateOf : "") +
+      " by hand in the Backlog tab, then Send back or Remove it here.";
+  } else if (!groom) {
+    acceptNote = id + " has no groom record to accept. Send it back or remove it.";
+  } else if (!noRoute && !triage) {
+    acceptNote = id + " has no triage record to accept. Send it back or remove it.";
+  }
+  const accept = acceptNote === null;
+  const routed = accept && !noRoute;
+  let route = null;
+  if (routed) {
+    const options = ROUTES.filter(function (r) { return !(doorFound && r === "hands-off"); });
+    const proposed = ROUTES.indexOf(triage.route) >= 0 ? triage.route : null;
+    let selected = proposed && options.indexOf(proposed) >= 0 ? proposed : "";
+    if (proposed === "hands-off" && doorFound) selected = "operator-merges";
+    route = { proposed: proposed, selected: selected, options: options };
+  }
+  const hasPending = Object.keys(pending).length > 0;
+  return {
+    id: id,
+    since: entry.stageSince,
+    title: id + " " + String(entry.name == null ? "" : entry.name),
+    verdict: verdict,
+    verdictText: verdict ? "Groom verdict: " + verdict : "No groom verdict",
+    summary: groom && isText(groom.summary) ? groom.summary : "",
+    reasons: texts(review.reasons).map(function (r) {
+      return Object.prototype.hasOwnProperty.call(REASONS, r) ? REASONS[r] : r;
+    }),
+    changes: out,
+    evidence: evidence,
+    scores: scores,
+    facts: facts,
+    door: door,
+    route: route,
+    stale: isText(entry.stale) ? "May be out of date: " + entry.stale + "." : null,
+    acceptNote: acceptNote,
+    actions: { accept: accept, route: routed, withoutGroom: routed && hasPending && !byHand,
+               sendBack: true, remove: true },
+  };
+}
+// </fxReviewCard>
+
+// <fxReadyRows>
+/* The "Ready" list: items waiting at build, then at questions, with the
+   route triage recorded. A board without them (an older server) gives []. */
+function fxReadyRows(board) {
+  const rows = [];
+  ["build", "questions"].forEach(function (stage) {
+    const list = board && Array.isArray(board[stage]) ? board[stage] : [];
+    list.forEach(function (it) {
+      const route = it && it.triage && typeof it.triage.route === "string" && it.triage.route
+        ? it.triage.route : "no route recorded";
+      rows.push({ id: it.id, name: it.name, stage: stage, route: route });
+    });
+  });
+  return rows;
+}
+// </fxReadyRows>
+
+// <fxStaleRows>
+/* Items waiting at decide, questions or build whose groom may be out of date
+   (the entry's stale is the signal). An item with a review card shows the
+   signal there instead. note is what "Groom again" sends, cut to 500. */
+function fxStaleRows(board) {
+  const rows = [];
+  ["decide", "questions", "build"].forEach(function (stage) {
+    const list = board && Array.isArray(board[stage]) ? board[stage] : [];
+    list.forEach(function (it) {
+      if (!it || typeof it.stale !== "string" || !it.stale) return;
+      if (stage === "decide" && it.review && typeof it.review === "object") return;
+      rows.push({ id: it.id, name: it.name, stage: stage, since: it.stageSince,
+        signal: it.stale, note: ("Groom again: " + it.stale).slice(0, 500) });
+    });
+  });
+  return rows;
+}
+// </fxStaleRows>
+
+// <fxShareText>
+/* The two shares of settled reviews for the Record panel. [] when the status
+   has none (an older server). */
+function fxShareText(shares) {
+  if (!shares || typeof shares !== "object") return [];
+  const one = function (label, s) {
+    const total = s && typeof s.total === "number" ? s.total : 0;
+    const agreed = s && typeof s.agreed === "number" ? s.agreed : 0;
+    return label + ": " + (total > 0 ? agreed + " of " + total : "no reviews yet");
+  };
+  return [one("Groom verdicts accepted unchanged", shares.groom),
+          one("Routes accepted unchanged", shares.route)];
+}
+// </fxShareText>
+
+// <fxDailyText>
+/* The day's prioritisation and selection, for the Health panel. daily is the
+   status's daily ({day, selected, prioritize: {outcome, attempts, error}}) or
+   null; nowIso is the status's now (UTC), stages the config's stages. null
+   when the status has no daily key at all (an older server). */
+function fxDailyText(daily, nowIso, stages) {
+  if (daily === undefined) return null;
+  const mode = function (name) {
+    return stages && stages[name] && typeof stages[name] === "object" ? stages[name].mode : null;
+  };
+  const today = daily && typeof daily === "object" && typeof nowIso === "string" &&
+    daily.day === nowIso.slice(0, 10) ? daily : null;
+  const p = today && today.prioritize && typeof today.prioritize === "object" ? today.prioritize : null;
+  const why = function (text) {
+    return typeof text === "string" && text.trim() ? ": " + text.trim().replace(/[.]+$/, "") : "";
+  };
+  const attempts = p && typeof p.attempts === "number" ? p.attempts : 0;
+  let first;
+  if (mode("prioritize") === "off") first = "Prioritisation is switched off.";
+  else if (p && p.outcome === "ok") first = "Today's prioritisation is done.";
+  else if (p && p.outcome === "skipped") first = "Today's prioritisation was skipped" + why(p.error) + ".";
+  else if (p && p.outcome === "gave-up") {
+    first = "Today's prioritisation gave up after " + attempts +
+      (attempts === 1 ? " attempt" : " attempts") + why(p.error) + ".";
+  } else if (attempts > 0) {
+    first = "Today's prioritisation failed " + attempts + (attempts === 1 ? " time" : " times") +
+      " and will be tried again" + why(p.error) + ".";
+  } else first = "Today's prioritisation has not run yet.";
+  let second;
+  if (mode("select") === "off") second = "Selection is switched off.";
+  else if (today && today.selected === true) second = "Today's selection has happened.";
+  else second = "Today's selection has not happened yet.";
+  return first + " " + second;
+}
+// </fxDailyText>
 
 function legacyCopy(text) {
   try {
@@ -2962,7 +3250,8 @@ function initTheme() {
  *  switching to the tab, on window focus, and every 30 s while
  *  the tab is showing.
  * ============================================================= */
-const fxUI = { loadError: null, error: null, notice: null, configDraft: null };
+// cardError: {id, text}, a refusal kept across the reload a 409 asks for.
+const fxUI = { loadError: null, error: null, notice: null, configDraft: null, cardError: null };
 let fxTimer = null;
 const FX_STAGES = ["groom", "triage", "questions", "decide", "build", "verify",
                    "review", "merge", "docs", "done", "parked"];
@@ -2984,7 +3273,7 @@ function syncFactoryTimer() {
   if (showing && !fxTimer) fxTimer = setInterval(loadFactory, 30000);
   if (!showing && fxTimer) { clearInterval(fxTimer); fxTimer = null; }
 }
-async function loadFactory() {
+async function loadFactory(force) {
   try {
     state.fx = await api("GET", "/api/factory");
     fxUI.loadError = null;
@@ -2992,9 +3281,10 @@ async function loadFactory() {
   } catch (e) {
     fxUI.loadError = e.message;
   }
-  // Don't rebuild the settings box under the operator's cursor.
-  const typing = document.activeElement && document.activeElement.id === "fx-config";
-  if (state.view === "factory" && !typing) renderFactory();
+  // Don't rebuild the settings box, or a review card, under the operator's cursor.
+  const active = document.activeElement;
+  const typing = !!active && (active.id === "fx-config" || !!(active.closest && active.closest(".fx-card, .fx-stale")));
+  if (state.view === "factory" && (force === true || !typing)) renderFactory();
 }
 // <fxDraftAfterToggle>
 /* The settings box holds the whole config, "enabled" included. After the on/off
@@ -3047,8 +3337,12 @@ function renderFactory() {
   if (fxUI.loadError) root.append(h("div", { class: "band error" }, "Could not refresh. " + fxUI.loadError));
   if (fxUI.error) root.append(h("div", { class: "band error" }, fxUI.error));
   if (fxUI.notice) root.append(h("div", { class: "band ok" }, fxUI.notice));
+  // A refusal for an item that no longer has a card or a row to show it in.
+  if (fxUI.cardError && fxActionIds(fx).indexOf(fxUI.cardError.id) < 0) {
+    root.append(h("div", { class: "band error" }, fxUI.cardError.text));
+  }
   root.append(h("div", { class: "fx" },
-    fxHealthPanel(fx), fxNeedsYouPanel(fx), fxBudgetPanel(fx), fxBoardPanel(fx),
+    fxHealthPanel(fx), fxNeedsYouPanel(fx), fxReadyPanel(fx), fxBudgetPanel(fx), fxBoardPanel(fx),
     fxRecordPanel(fx), fxEventsPanel(fx), fxSettingsPanel(fx)));
 }
 
@@ -3067,6 +3361,8 @@ function fxHealthPanel(fx) {
         " at " + fxWhen(probe.at) + "." +
         (probe.credentialExpiresAt ? " Login valid until " + fxWhen(probe.credentialExpiresAt) + "." : "")),
   ];
+  const daily = fxDailyText(fx.daily, fx.now, cfg.stages);
+  if (daily) lines.push(h("div", { class: "fx-detail", id: "fx-daily" }, daily));
   if (fx.blackout.next) {
     lines.push(h("div", { class: "fx-detail" },
       "Next blackout window opens " + fxWhen(fx.blackout.next) + "."));
@@ -3105,15 +3401,239 @@ function fxHealthPanel(fx) {
     lines]);
 }
 
+/* Ids that have a card or a row with actions in "Needs you": a refusal for
+   one of them is shown there, any other in a band at the top. */
+function fxActionIds(fx) {
+  const ids = [];
+  ((fx.board && fx.board.decide) || []).forEach(function (it) {
+    if (fxReviewCard(it)) ids.push(String(it.id));
+  });
+  fxStaleRows(fx.board).forEach(function (r) { ids.push(String(r.id)); });
+  return ids;
+}
+
+function fxSettledText(settled, id) {
+  if (!settled || typeof settled !== "object") return id + ": done.";
+  const who = settled.item || id;
+  if (settled.action === "accept") {
+    return who + ": accepted" + (settled.route ? ", route " + settled.route : "") +
+      (settled.stage ? ", now at " + settled.stage : ", left the factory") + ".";
+  }
+  if (settled.action === "send-back") return who + ": sent back to groom.";
+  return who + ": removed from the factory. It is not selected again.";
+}
+
+/* One review action. On success the status it returns is the tab's new data.
+   A 409 means the item moved since the card was drawn: the server's message
+   is kept for the card and the tab reloads, so the operator decides again. */
+async function fxReview(body, say) {
+  fxUI.cardError = null;
+  fxUI.error = null;
+  fxUI.notice = null;
+  let data;
+  try {
+    data = await api("POST", "/api/factory/review", body);
+  } catch (e) {
+    if (e.status === 409) {
+      fxUI.cardError = { id: String(body.id), text: e.message };
+      await loadFactory(true);
+      return;
+    }
+    say(e.message);
+    return;
+  }
+  state.fx = data;
+  fxUI.notice = fxSettledText(data.settled, body.id);
+  renderFactory();
+  refreshGit();
+  // An accept can rename, rewrite, ship or discard the item: the Backlog tab follows.
+  api("GET", "/api/backlog").then(function (b) {
+    state.items = b.items || [];
+    refresh();
+  }, function () {});
+}
+
+function fxNoteField(id, label) {
+  return h("textarea", { class: "fx-note", rows: "2", id: "fx-note-" + id.replace(/[^\w-]/g, "_"),
+    "aria-label": label, placeholder: "What should the next groom look at? (1 to 500 characters)" });
+}
+
+/* Remove asks once more in the button itself: the second click acts. */
+function fxRemoveButton(id, onConfirm) {
+  let armed = false;
+  const btn = h("button", { class: "btn small danger", type: "button", "data-action": "remove" }, "Remove");
+  btn.addEventListener("click", function () {
+    if (!armed) {
+      armed = true;
+      btn.textContent = "Click again to remove: " + id + " leaves the factory and is not selected again";
+      return;
+    }
+    btn.disabled = true;
+    onConfirm();
+  });
+  return btn;
+}
+
+function fxCardError(id) {
+  const box = h("div", { class: "band error fx-card-error", role: "alert", hidden: true });
+  const say = function (text) {
+    box.hidden = !text;
+    box.textContent = text || "";
+  };
+  if (fxUI.cardError && fxUI.cardError.id === String(id)) say(fxUI.cardError.text);
+  return { box: box, say: say };
+}
+
+function fxReviewCardEl(card) {
+  const err = fxCardError(card.id);
+  const say = err.say;
+  const kids = [h("div", { class: "fx-card-head" },
+    h("strong", { class: "fx-card-title" }, card.title),
+    h("span", { class: "fx-tag" }, card.verdictText))];
+  if (card.summary) kids.push(h("p", { class: "fx-pre fx-summary" }, card.summary));
+  if (card.reasons.length) {
+    kids.push(h("ul", { class: "fx-list fx-reasons" },
+      card.reasons.map(function (r) { return h("li", null, r); })));
+  }
+  if (card.stale) kids.push(h("div", { class: "fx-detail fx-tone-warn" }, card.stale));
+  if (card.changes.length) {
+    kids.push(h("div", { class: "fx-subhead" },
+      card.actions.accept ? "What Accept would write" : "What the groom proposes"));
+    kids.push(h("dl", { class: "fx-changes" }, card.changes.map(function (c) {
+      return [h("dt", null, c.label), h("dd", { class: "fx-pre" }, c.text)];
+    })));
+  }
+  if (card.evidence.length) {
+    kids.push(h("div", { class: "fx-subhead" }, "Evidence"));
+    kids.push(h("ul", { class: "fx-list fx-pre" },
+      card.evidence.map(function (e) { return h("li", null, e); })));
+  }
+  if (card.scores.length) {
+    kids.push(h("div", { class: "fx-subhead" }, "Triage scores (0 to 2)"));
+    kids.push(h("table", { class: "fx-table fx-scores" }, h("tbody", null,
+      card.scores.map(function (s) {
+        return h("tr", { "data-score": s.key }, h("th", { scope: "row" }, s.label),
+          h("td", { class: "fx-score" }, String(s.score)), h("td", { class: "fx-pre" }, s.reason));
+      }))));
+  }
+  if (card.facts.length) {
+    kids.push(h("ul", { class: "fx-list fx-pre" },
+      card.facts.map(function (f) { return h("li", null, f); })));
+  }
+  if (card.door) kids.push(h("div", { class: "fx-detail fx-door fx-pre" }, card.door));
+
+  // Accept, with the route and the "without the groom changes" box.
+  const accept = [];
+  if (card.actions.accept) {
+    let sel = null;
+    let box = null;
+    if (card.actions.route) {
+      sel = h("select", { class: "fx-route", "aria-label": "Route for " + card.id },
+        card.route.selected ? null : h("option", { value: "" }, "Choose a route"),
+        card.route.options.map(function (r) {
+          return h("option", { value: r }, r + (r === card.route.proposed ? " (proposed)" : ""));
+        }));
+      sel.value = card.route.selected;
+      accept.push(h("label", { class: "fx-inline" }, "Route ", sel));
+    }
+    if (card.actions.withoutGroom) {
+      box = h("input", { type: "checkbox", class: "fx-nogroom" });
+      accept.push(h("label", { class: "fx-inline" }, box, " Without the groom changes"));
+    }
+    accept.push(h("button", { class: "btn small primary", type: "button", "data-action": "accept",
+      onClick: function () {
+        const body = { id: card.id, action: "accept", since: card.since };
+        if (sel) {
+          if (!sel.value) { say("Choose a route first."); return; }
+          // The proposed route is left to the server, which may lower it at a door.
+          if (sel.value !== card.route.proposed) body.route = sel.value;
+        }
+        if (box && box.checked) body.groom = false;
+        fxReview(body, say);
+      } }, "Accept"));
+  } else if (card.acceptNote) {
+    accept.push(h("div", { class: "fx-detail fx-accept-note" }, card.acceptNote));
+  }
+
+  const note = fxNoteField(card.id, "Note for sending " + card.id + " back");
+  const sendBack = h("button", { class: "btn small", type: "button", "data-action": "send-back",
+    onClick: function () {
+      const text = note.value.trim();
+      if (!text || text.length > 500) {
+        say("Send back needs a note of 1 to 500 characters" +
+          (text ? " (this one has " + text.length + ")" : "") + ": what the next groom should look at.");
+        return;
+      }
+      fxReview({ id: card.id, action: "send-back", since: card.since, note: text }, say);
+    } }, "Send back");
+  const remove = fxRemoveButton(card.id, function () {
+    fxReview({ id: card.id, action: "remove", since: card.since }, say);
+  });
+
+  kids.push(h("div", { class: "fx-card-actions" }, accept));
+  kids.push(h("div", { class: "fx-card-actions" }, note, sendBack, remove));
+  kids.push(err.box);
+  return h("div", { class: "fx-card", "data-id": card.id }, kids);
+}
+
+function fxStaleRowEl(row) {
+  const err = fxCardError(row.id);
+  const again = h("button", { class: "btn small", type: "button", "data-action": "groom-again",
+    onClick: function () {
+      fxReview({ id: row.id, action: "send-back", since: row.since, note: row.note }, err.say);
+    } }, "Groom again");
+  return h("li", { class: "fx-stale", "data-id": row.id },
+    h("span", { class: "ts" }, row.id),
+    row.name + " (at " + row.stage + ") may be out of date: " + row.signal + ". ",
+    again, err.box);
+}
+
 function fxNeedsYouPanel(fx) {
-  const parked = fx.board.parked || [];
-  const body = parked.length
-    ? h("ul", { class: "fx-list" }, parked.map(function (it) {
-        return h("li", null, h("span", { class: "ts" }, it.id),
-          it.name + ": " + (it.parkedReason || "parked"));
-      }))
-    : h("div", { class: "fx-detail" }, "Nothing is waiting on you.");
+  const board = fx.board || {};
+  const cards = (board.decide || []).map(fxReviewCard).filter(function (c) { return c; });
+  const stale = fxStaleRows(board);
+  const parked = board.parked || [];
+  const body = [];
+  if (cards.length) {
+    body.push(h("div", { class: "fx-cards", id: "fx-reviews" }, cards.map(fxReviewCardEl)));
+  }
+  if (stale.length) {
+    body.push(h("div", { class: "fx-subhead" }, "May be out of date"));
+    body.push(h("ul", { class: "fx-list", id: "fx-stale" }, stale.map(fxStaleRowEl)));
+  }
+  if (parked.length) {
+    if (cards.length || stale.length) body.push(h("div", { class: "fx-subhead" }, "Parked"));
+    body.push(h("ul", { class: "fx-list", id: "fx-parked" }, parked.map(function (it) {
+      return h("li", null, h("span", { class: "ts" }, it.id),
+        it.name + ": " + (it.parkedReason || "parked"));
+    })));
+  }
+  if (!body.length) body.push(h("div", { class: "fx-detail" }, "Nothing is waiting on you."));
   return fxPanel("Needs you", "Items the factory could not finish on its own.", null, body);
+}
+
+function fxReadyPanel(fx) {
+  const rows = fxReadyRows(fx.board);
+  // An older server sends no review shares: show the panel only when it has rows.
+  if (!rows.length && fx.review === undefined) return null;
+  const body = rows.length
+    ? h("table", { class: "fx-table", id: "fx-ready" },
+        h("thead", null, h("tr", null, h("th", null, "Item"), h("th", null, "Name"),
+          h("th", null, "Route"), h("th", null, ""))),
+        h("tbody", null, rows.map(function (r) {
+          const btn = h("button", { class: "btn small", type: "button", "data-action": "copy" }, "Copy prompt");
+          btn.addEventListener("click", function () {
+            copyToClipboard(implementPrompt([r.id])).then(function (ok) {
+              btn.textContent = ok ? "Copied" : "Copy failed";
+              setTimeout(function () { btn.textContent = "Copy prompt"; }, 1400);
+            });
+          });
+          return h("tr", { "data-id": r.id }, h("td", { class: "fx-mono" }, r.id),
+            h("td", { class: "fx-pre" }, r.name), h("td", null, r.route), h("td", null, btn));
+        })))
+    : h("div", { class: "fx-detail", id: "fx-ready" }, "Nothing is waiting at build or questions.");
+  return fxPanel("Ready", "Items waiting at build or questions. The button copies the Implement prompt.",
+    null, body);
 }
 
 function fxBudgetPanel(fx) {
@@ -3160,7 +3680,14 @@ function fxBoardPanel(fx) {
 function fxRecordPanel(fx) {
   const days = Object.keys(fx.days).sort().reverse();
   const sub = "Runs in the last 14 days. Cost is the list-price equivalent of the tokens used, not a charge.";
-  if (!days.length) return fxPanel("Record", sub, null, h("div", { class: "fx-detail" }, "No runs yet."));
+  const shareLines = fxShareText(fx.review);
+  const shares = shareLines.length
+    ? h("ul", { class: "fx-list fx-shares", id: "fx-shares" },
+        shareLines.map(function (t) { return h("li", null, t); }))
+    : null;
+  if (!days.length) {
+    return fxPanel("Record", sub, null, [shares, h("div", { class: "fx-detail" }, "No runs yet.")]);
+  }
   const rows = days.map(function (day) {
     const d = fx.days[day];
     let cost = 0;
@@ -3171,10 +3698,10 @@ function fxRecordPanel(fx) {
     return h("tr", null, h("td", null, day), h("td", null, String(d.runs)),
       h("td", null, outcomes), h("td", null, "$" + cost.toFixed(2)));
   });
-  return fxPanel("Record", sub, null, h("table", { class: "fx-table" },
+  return fxPanel("Record", sub, null, [shares, h("table", { class: "fx-table" },
     h("thead", null, h("tr", null, h("th", null, "Day (UTC)"), h("th", null, "Runs"),
       h("th", null, "Outcomes"), h("th", null, "Cost-equivalent"))),
-    h("tbody", null, rows)));
+    h("tbody", null, rows))]);
 }
 
 function fxEventsPanel(fx) {

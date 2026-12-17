@@ -31,6 +31,11 @@ const factoryHealth = extract("factoryHealth");
 const fxDraftAfterToggle = extract("fxDraftAfterToggle");
 const fxBudgetRows = extract("fxBudgetRows");
 const fxHoldResumable = extract("fxHoldResumable");
+const fxReviewCard = extract("fxReviewCard");
+const fxReadyRows = extract("fxReadyRows");
+const fxStaleRows = extract("fxStaleRows");
+const fxShareText = extract("fxShareText");
+const fxDailyText = extract("fxDailyText");
 
 /* ---------- Whole-script parse guard ----------
  *
@@ -68,7 +73,8 @@ assert.doesNotThrow(
 // helper legitimately gaining a second call site later must not fail this.
 for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBacklogIds",
                     "prioritizePrompt", "proposalDecisions", "projectedDistribution", "factoryHealth", "fxDraftAfterToggle", "fxBudgetRows",
-                    "fxHoldResumable"]) {
+                    "fxHoldResumable", "fxReviewCard", "fxReadyRows", "fxStaleRows", "fxShareText",
+                    "fxDailyText"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
   assert.ok(
     occurrences >= 2,
@@ -633,5 +639,299 @@ for (const probe of [undefined, null, { at: TICK, ok: true, meter: true }, { at:
   assert.deepEqual(fxBudgetRows(bud({ windows: [] }), T, probe).notes.slice(0, 1),
     ["No usage reading yet. The next probe takes one."]);
 }
+
+/* ---------- factoryHealth: a hold raised by a job's run ---------- */
+// A job (no item, a stage that is not an item's) raised it: Resume alone only
+// retries, so the exit is switching the job off, as factory.hold_summary says.
+const jobHold = (model, stage, item, probeOn) => {
+  const status = withHold("login", "the login was refused (HTTP 403)");
+  status.state.hold.model = model;
+  status.state.hold.item = item === undefined ? null : item;
+  status.state.hold.stage = stage;
+  if (probeOn === false) status.config = { enabled: true, tickMinutes: 10, probe: { enabled: false } };
+  return factoryHealth(status, T).detail;
+};
+assert.equal(jobHold("opus", "prioritize"),
+  "Unattended runs cannot log in: the login was refused (HTTP 403). It was raised by the " +
+  "prioritize job on model opus. The factory checks again at 2026-12-14T15:30:00Z. To end it, " +
+  "switch the prioritize job off (stages.prioritize.mode \"off\" in factory/config.json) or " +
+  "change its model, then press Resume.");
+assert.equal(jobHold("opus", "prioritize", null, false),
+  "Unattended runs cannot log in: the login was refused (HTTP 403). It was raised by the " +
+  "prioritize job on model opus. An item run will test it after 2026-12-14T15:30:00Z. To end it, " +
+  "switch the prioritize job off (stages.prioritize.mode \"off\" in factory/config.json) or " +
+  "change its model, then press Resume.");
+// The probe, or an item's stage with no item (a hand edit), is no job: Resume ends it.
+for (const stage of ["probe", "groom", "build", "", null]) {
+  assert.equal(jobHold("opus", stage),
+    "Unattended runs cannot log in: the login was refused (HTTP 403). It was raised on model opus. " +
+    "The factory checks again at 2026-12-14T15:30:00Z. Press Resume to end it.", String(stage));
+}
+// No known model: no job is named, as hold_summary does.
+assert.equal(jobHold("--no-such-flag", "prioritize"),
+  "Unattended runs cannot log in: the login was refused (HTTP 403). The factory checks again at 2026-12-14T15:30:00Z.");
+// An item run still wins over the stage name.
+assert.match(jobHold("opus", "groom", "BL-007"), /It was raised by BL-007 at groom on model opus\./);
+
+/* ---------- fxReviewCard: one review in the "Needs you" panel ---------- */
+const IMG = "<img src=x onerror=alert(1)>";
+const reviewEntry = (over) => Object.assign({
+  id: "BL-007", name: "Frobnicate the widget", priority: "high",
+  stageSince: "2026-12-17T09:00:00Z", attempts: {}, lastError: null, parkedFrom: null,
+  parkedReason: null, stale: null,
+  groom: {
+    at: "2026-12-17T08:00:00Z", run: "r1", verdict: "revise", applied: false,
+    summary: "The item is right but vague.",
+    evidence: [{ kind: "commit", ref: "abc1234", note: "added the widget" },
+               { kind: "file", ref: "src/widget.py", note: "where it lives" }],
+    pending: {
+      brief: { acceptance: ["a widget frobnicates", "the test passes"], notInScope: ["gizmos"],
+               paths: ["src/widget.py"], check: "run the widget test", size: "small" },
+      notes: "Groomed by the factory on 2026-12-17: The item is right but vague.",
+      changes: { name: "Frobnicate the widget quickly", description: "New text " + IMG,
+                 addDependencies: ["BL-002"], removeDependencies: ["BL-003", "BL-004"] },
+    },
+  },
+  triage: {
+    at: "2026-12-17T08:30:00Z", run: "r2",
+    door: { name: "database", matched: "word \"migration\" in the description" },
+    scores: { selfContained: 2, narrow: 1, unambiguous: 2, checkable: 0 },
+    reasons: { selfContained: "All in src/widget.py.", narrow: "Two components.",
+               unambiguous: "The issue says how.", checkable: "Only a person can judge it." },
+    taskType: "feature", complexity: "simple", evaluated: true,
+    couldNotCheck: ["the CI config"], questions: ["Which widget?"],
+    route: "operator-merges", confirmedBy: null,
+  },
+  review: { since: "2026-12-17T09:00:00Z", reasons: ["groom-report", "triage-report"] },
+}, over);
+
+const full = fxReviewCard(reviewEntry({}));
+assert.equal(full.id, "BL-007");
+assert.equal(full.since, "2026-12-17T09:00:00Z");      // the entry's stageSince, sent back as is
+assert.equal(full.title, "BL-007 Frobnicate the widget");
+assert.equal(full.verdict, "revise");
+assert.equal(full.verdictText, "Groom verdict: revise");
+assert.equal(full.summary, "The item is right but vague.");
+assert.deepEqual(full.reasons, [
+  "The groom ran in report mode: its changes wait for you.",
+  "Triage ran in report mode: its route waits for you.",
+]);
+assert.deepEqual(full.changes, [
+  { label: "New name", text: "Frobnicate the widget quickly" },
+  { label: "New description", text: "New text " + IMG },     // the model's text, untouched
+  { label: "Adds dependencies", text: "BL-002" },
+  { label: "Removes dependencies", text: "BL-003, BL-004" },
+  { label: "Brief: acceptance", text: "- a widget frobnicates\n- the test passes" },
+  { label: "Brief: not in scope", text: "- gizmos" },
+  { label: "Brief: likely files", text: "- src/widget.py" },
+  { label: "Brief: how to check", text: "run the widget test" },
+  { label: "Brief: size", text: "small" },
+  { label: "Notes line", text: "Groomed by the factory on 2026-12-17: The item is right but vague." },
+]);
+assert.deepEqual(full.evidence, ["commit abc1234: added the widget", "file src/widget.py: where it lives"]);
+assert.deepEqual(full.scores, [
+  { key: "selfContained", label: "Self-contained", score: 2, reason: "All in src/widget.py." },
+  { key: "narrow", label: "Narrow", score: 1, reason: "Two components." },
+  { key: "unambiguous", label: "Unambiguous", score: 2, reason: "The issue says how." },
+  { key: "checkable", label: "Checkable", score: 0, reason: "Only a person can judge it." },
+]);
+assert.deepEqual(full.facts, ["Task type: feature. Complexity: simple.",
+  "Open question: Which widget?", "Could not check: the CI config"]);
+assert.equal(full.door, "Matched the one-way door database (word \"migration\" in the description), " +
+  "so it is never routed hands-off.");
+assert.deepEqual(full.route, { proposed: "operator-merges", selected: "operator-merges",
+  options: ["operator-merges", "needs-decisions"] });
+assert.deepEqual(full.actions, { accept: true, route: true, withoutGroom: true, sendBack: true, remove: true });
+assert.equal(full.acceptNote, null);
+assert.equal(full.stale, null);
+
+// No door: all three routes, starting at the one triage proposed.
+const open = fxReviewCard(reviewEntry({ triage: Object.assign({}, reviewEntry({}).triage,
+  { door: null, route: "hands-off" }) }));
+assert.equal(open.door, null);
+assert.deepEqual(open.route, { proposed: "hands-off", selected: "hands-off",
+  options: ["hands-off", "operator-merges", "needs-decisions"] });
+// Triage proposed no route (a review row of the route table): the operator must choose.
+const noRoute = fxReviewCard(reviewEntry({ triage: Object.assign({}, reviewEntry({}).triage,
+  { door: null, route: null }), review: { since: "x", reasons: ["triage-sent-back-again"] } }));
+assert.deepEqual(noRoute.route, { proposed: null, selected: "",
+  options: ["hands-off", "operator-merges", "needs-decisions"] });
+assert.equal(noRoute.actions.accept, true);
+assert.deepEqual(noRoute.reasons, ["Triage would send it back to groom a second time."]);
+// A stored hands-off with a door (a hand edit): the server lowers it, so does the select.
+const lowered = fxReviewCard(reviewEntry({ triage: Object.assign({}, reviewEntry({}).triage,
+  { route: "hands-off" }) }));
+assert.equal(lowered.route.selected, "operator-merges");
+assert.equal(lowered.route.options.indexOf("hands-off"), -1);
+// Nothing pending: no "without the groom changes" box.
+const applied = fxReviewCard(reviewEntry({ groom: Object.assign({}, reviewEntry({}).groom,
+  { applied: true, pending: {} }) }));
+assert.equal(applied.actions.withoutGroom, false);
+assert.deepEqual(applied.changes, []);
+// The signal of an item that may be out of date is on its card.
+assert.equal(fxReviewCard(reviewEntry({ stale: "a commit touched src/widget.py" })).stale,
+  "May be out of date: a commit touched src/widget.py.");
+
+// A split: no Accept, the parts are shown, the operator splits by hand.
+const split = fxReviewCard(reviewEntry({ id: "BL-008", name: "Do two things", triage: undefined,
+  groom: { at: "2026-12-17T08:00:00Z", run: "r3", verdict: "split", applied: false,
+    summary: "Two behaviours.", evidence: [],
+    pending: { notes: "Groomed: two behaviours.",
+      parts: [{ name: "Thing one", description: "The first." }, { name: "Thing two", description: "The second." }] } },
+  review: { since: "x", reasons: ["groom-split"] } }));
+assert.equal(split.verdict, "split");
+assert.deepEqual(split.actions, { accept: false, route: false, withoutGroom: false, sendBack: true, remove: true });
+assert.equal(split.acceptNote, "The groom proposes a split. Split BL-008 by hand in the Backlog tab, " +
+  "then Send back or Remove it here.");
+assert.deepEqual(split.changes, [
+  { label: "Part 1", text: "Thing one\nThe first." },
+  { label: "Part 2", text: "Thing two\nThe second." },
+  { label: "Notes line", text: "Groomed: two behaviours." },
+]);
+assert.deepEqual(split.scores, []);
+assert.equal(split.route, null);
+assert.deepEqual(split.reasons, ["The groom proposes to split it."]);
+// A merge: the duplicate is named, no Accept.
+const merge = fxReviewCard(reviewEntry({ triage: undefined,
+  groom: { verdict: "merge", summary: "Same as BL-002.", evidence: [], applied: false,
+    pending: { notes: "n", duplicateOf: "BL-002" } }, review: { since: "x", reasons: ["groom-merge"] } }));
+assert.equal(merge.actions.accept, false);
+assert.equal(merge.acceptNote, "The groom proposes a merge. Merge BL-007 into BL-002 by hand in the " +
+  "Backlog tab, then Send back or Remove it here.");
+assert.deepEqual(merge.changes[0], { label: "Duplicate of", text: "BL-002" });
+// A done: Accept with no route and no box; the commit is shown.
+const done = fxReviewCard(reviewEntry({ triage: undefined,
+  groom: { verdict: "done", summary: "Shipped already.", evidence: [], applied: false,
+    pending: { notes: "n", status: "shipped", commit: "abc1234" } }, review: { since: "x", reasons: ["groom-done"] } }));
+assert.deepEqual(done.actions, { accept: true, route: false, withoutGroom: false, sendBack: true, remove: true });
+assert.deepEqual(done.changes[0], { label: "Marks it shipped, in commit", text: "abc1234" });
+assert.equal(done.route, null);
+// A retire: the reason is the groom's summary.
+const retire = fxReviewCard(reviewEntry({ triage: undefined,
+  groom: { verdict: "retire", summary: "Nobody needs it now.", evidence: [], applied: false,
+    pending: { notes: "n", status: "discarded" } }, review: { since: "x", reasons: ["groom-retire"] } }));
+assert.deepEqual(retire.actions, { accept: true, route: false, withoutGroom: false, sendBack: true, remove: true });
+assert.deepEqual(retire.changes[0], { label: "Discards it, because", text: "Nobody needs it now." });
+// Stands with no triage record: nothing to route, so no Accept.
+const noTriage = fxReviewCard(reviewEntry({ triage: undefined }));
+assert.equal(noTriage.actions.accept, false);
+assert.equal(noTriage.acceptNote, "BL-007 has no triage record to accept. Send it back or remove it.");
+// No groom record at all: no Accept either.
+const noGroom = fxReviewCard(reviewEntry({ groom: undefined }));
+assert.equal(noGroom.actions.accept, false);
+assert.equal(noGroom.verdict, null);
+assert.equal(noGroom.acceptNote, "BL-007 has no groom record to accept. Send it back or remove it.");
+// An unknown reason is shown as it is; damaged parts never throw.
+assert.deepEqual(fxReviewCard(reviewEntry({ review: { since: "x", reasons: ["something-new"] } })).reasons,
+  ["something-new"]);
+const damaged = fxReviewCard(reviewEntry({ groom: { verdict: "revise", summary: 7, evidence: "x",
+  pending: { brief: "x", changes: [1], notes: 3 } }, triage: { scores: "x", reasons: null, route: "nonsense" } }));
+assert.deepEqual(damaged.changes, []);
+assert.deepEqual(damaged.evidence, []);
+assert.deepEqual(damaged.scores, []);
+assert.equal(damaged.summary, "");
+assert.equal(damaged.route.selected, "");
+// Not a review: no card.
+for (const notReview of [null, undefined, {}, { id: "BL-1", review: null }, { id: "BL-1", review: "x" },
+                         { id: "BL-1", name: "n", stageSince: "t" }]) {
+  assert.equal(fxReviewCard(notReview), null);
+}
+
+/* ---------- fxReadyRows: the items waiting at build and questions ---------- */
+assert.deepEqual(fxReadyRows({
+  build: [{ id: "BL-010", name: "A", triage: { route: "hands-off" } }, { id: "BL-011", name: "B" }],
+  questions: [{ id: "BL-012", name: "C", triage: { route: "needs-decisions" } }],
+  decide: [reviewEntry({})], parked: [{ id: "BL-013", name: "D" }],
+}), [
+  { id: "BL-010", name: "A", stage: "build", route: "hands-off" },
+  { id: "BL-011", name: "B", stage: "build", route: "no route recorded" },
+  { id: "BL-012", name: "C", stage: "questions", route: "needs-decisions" },
+]);
+assert.deepEqual(fxReadyRows({}), []);
+assert.deepEqual(fxReadyRows(undefined), []);
+assert.deepEqual(fxReadyRows({ build: [{ id: "BL-1", name: "x", triage: { route: 7 } }] })[0].route,
+  "no route recorded");
+
+/* ---------- fxStaleRows: items marked out of date ---------- */
+const longSignal = "a commit touched " + "x".repeat(600);
+assert.deepEqual(fxStaleRows({
+  build: [{ id: "BL-010", name: "A", stageSince: "s1", stale: "the item changed" },
+          { id: "BL-011", name: "B", stageSince: "s2", stale: null }],
+  questions: [{ id: "BL-012", name: "C", stageSince: "s3", stale: longSignal }],
+  decide: [reviewEntry({ stale: "an adjacent item changed" }),        // on its review card instead
+           { id: "BL-014", name: "E", stageSince: "s4", stale: "the history changed" }],
+  groom: [{ id: "BL-015", name: "F", stageSince: "s5", stale: "the item changed" }],
+}), [
+  { id: "BL-014", name: "E", stage: "decide", since: "s4", signal: "the history changed",
+    note: "Groom again: the history changed" },
+  { id: "BL-012", name: "C", stage: "questions", since: "s3", signal: longSignal,
+    note: ("Groom again: " + longSignal).slice(0, 500) },
+  { id: "BL-010", name: "A", stage: "build", since: "s1", signal: "the item changed",
+    note: "Groom again: the item changed" },
+]);
+assert.equal(fxStaleRows({ questions: [{ id: "BL-1", name: "n", stageSince: "s", stale: longSignal }] })[0].note.length, 500);
+assert.deepEqual(fxStaleRows(undefined), []);
+assert.deepEqual(fxStaleRows({ build: [{ id: "BL-1", name: "n", stageSince: "s" }] }), []);
+
+/* ---------- fxShareText: the two shares in the Record panel ---------- */
+assert.deepEqual(fxShareText({ groom: { agreed: 7, total: 9 }, route: { agreed: 3, total: 4 } }), [
+  "Groom verdicts accepted unchanged: 7 of 9", "Routes accepted unchanged: 3 of 4"]);
+assert.deepEqual(fxShareText({ groom: { agreed: 0, total: 0 }, route: { agreed: 0, total: 0 } }), [
+  "Groom verdicts accepted unchanged: no reviews yet", "Routes accepted unchanged: no reviews yet"]);
+assert.deepEqual(fxShareText({ groom: { agreed: 0, total: 2 } }), [
+  "Groom verdicts accepted unchanged: 0 of 2", "Routes accepted unchanged: no reviews yet"]);
+assert.deepEqual(fxShareText(undefined), []);
+assert.deepEqual(fxShareText(null), []);
+
+/* ---------- fxDailyText: the day's prioritisation in the Health panel ---------- */
+const NOW = "2026-12-17T10:00:00Z";
+const ON = { prioritize: { mode: "on" }, select: { mode: "on" } };
+const day = (p, selected) => ({ day: "2026-12-17", selected: !!selected, prioritize: p });
+assert.equal(fxDailyText(day({ outcome: "ok", attempts: 1, error: null }, true), NOW, ON),
+  "Today's prioritisation is done. Today's selection has happened.");
+assert.equal(fxDailyText(day({ outcome: "skipped", attempts: 0, error: "no outcome goals" }), NOW, ON),
+  "Today's prioritisation was skipped: no outcome goals. Today's selection has not happened yet.");
+assert.equal(fxDailyText(day({ outcome: "gave-up", attempts: 3, error: "the run timed out." }), NOW, ON),
+  "Today's prioritisation gave up after 3 attempts: the run timed out. Today's selection has not happened yet.");
+assert.equal(fxDailyText(day({ outcome: null, attempts: 1, error: "HTTP 529" }), NOW, ON),
+  "Today's prioritisation failed 1 time and will be tried again: HTTP 529. Today's selection has not happened yet.");
+assert.equal(fxDailyText(day({ outcome: null, attempts: 0, error: null }), NOW, ON),
+  "Today's prioritisation has not run yet. Today's selection has not happened yet.");
+assert.equal(fxDailyText({ day: "2026-12-17", selected: false }, NOW, ON),
+  "Today's prioritisation has not run yet. Today's selection has not happened yet.");
+// None yet today: a record from another day, or none at all.
+assert.equal(fxDailyText(null, NOW, ON),
+  "Today's prioritisation has not run yet. Today's selection has not happened yet.");
+assert.equal(fxDailyText({ day: "2026-12-16", selected: true, prioritize: { outcome: "ok", attempts: 1 } }, NOW, ON),
+  "Today's prioritisation has not run yet. Today's selection has not happened yet.");
+// Switched off is said as such.
+assert.equal(fxDailyText(null, NOW, { prioritize: { mode: "off" }, select: { mode: "off" } }),
+  "Prioritisation is switched off. Selection is switched off.");
+// A skip with no reason, and a status from an older server (no daily key): no sentence.
+assert.equal(fxDailyText(day({ outcome: "skipped", attempts: 0, error: null }), NOW, undefined),
+  "Today's prioritisation was skipped. Today's selection has not happened yet.");
+assert.equal(fxDailyText(undefined, NOW, ON), null);
+
+/* ---------- An older server's status: no card, no broken panel, no throw ---------- */
+const oldStatus = {
+  now: "2026-12-14T15:00:00Z",
+  config: { enabled: true, tickMinutes: 10, probe: { enabled: true } },
+  state: { lastTick: "2026-12-14T14:55:00Z", run: null },
+  stopped: null, blackout: { active: false, until: null, next: null },
+  board: {
+    decide: [{ id: "BL-001", name: "Old", priority: "high", stageSince: "t", attempts: {},
+               lastError: null, parkedFrom: null, parkedReason: null }],
+    build: [{ id: "BL-002", name: "Old build", priority: "low", stageSince: "t", attempts: {} }],
+    parked: [{ id: "BL-003", name: "Parked", stageSince: "t", attempts: {}, parkedReason: "x" }],
+  },
+  recent: [], days: {},
+};
+assert.equal(factoryHealth(oldStatus, T).state, "idle");
+assert.deepEqual(oldStatus.board.decide.map(fxReviewCard), [null]);
+assert.deepEqual(fxStaleRows(oldStatus.board), []);
+assert.deepEqual(fxReadyRows(oldStatus.board), [
+  { id: "BL-002", name: "Old build", stage: "build", route: "no route recorded" }]);
+assert.deepEqual(fxShareText(oldStatus.review), []);
+assert.equal(fxDailyText(oldStatus.daily, oldStatus.now, oldStatus.config.stages), null);
 
 console.log("editor_prompts.test.mjs: all assertions passed");
