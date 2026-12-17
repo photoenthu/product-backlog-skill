@@ -233,12 +233,24 @@ class SelectTest(Backlog):
         self.assertEqual(self.path.read_bytes(), before)
         self.assertTrue(self.state["daily"]["selected"])
 
-    def test_off_does_nothing_but_marks_the_day(self):
+    def test_off_does_nothing_and_leaves_the_day_unselected(self):
         self.add("A")
         before = self.path.read_bytes()
         self.assertIsNone(self.select())
         self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse(self.state["daily"]["selected"])
+
+    def test_switching_select_on_during_the_day_takes_effect_on_the_next_call(self):
+        a = self.add("A")
+        self.assertIsNone(self.select())
+        self.assertNotIn("factory", self.item(a))
+        self.select_cfg(mode="report")
+        self.assertEqual(self.select(now=NOW + timedelta(hours=1))["ids"], [a])
         self.assertTrue(self.state["daily"]["selected"])
+        self.state["daily"]["selected"] = False
+        self.select_cfg(mode="on")
+        self.assertEqual(self.select(now=NOW + timedelta(hours=2))["ids"], [a])
+        self.assertEqual(self.item(a)["factory"]["stage"], "groom")
 
     def test_nothing_to_take_writes_nothing(self):
         self.select_cfg(mode="on")
@@ -316,13 +328,40 @@ class MemoryTest(Backlog):
         a = self.add("A", stage="groom", groom=GROOM)
         store.ensure_dir(self.path)
         store.groomed_path(self.path).write_text("{torn")
-        factory.leave(self.path, a, NOW)                      # remembered over the damage
-        self.assertEqual(store.load_groomed(self.path)[a]["groom"], GROOM)
-        store.groomed_path(self.path).write_text("{torn")
+        self.assertNotIn("factory", factory.leave(self.path, a, NOW))
+        self.assertEqual(store.groomed_path(self.path).read_text(), "{torn")
         self.assertEqual(intake.remembered(self.path, self.item(a)), {})
         self.select_cfg(mode="on")
         self.assertEqual(intake.select(self.path, self.cfg, {}, NOW, TODAY, jobs={})["ids"], [a])
         self.assertNotIn("groom", self.item(a)["factory"])
+
+    def test_a_memory_that_cannot_be_read_is_never_overwritten(self):
+        other = {"createdAt": "x", "groom": GROOM, "triage": None, "at": "x"}
+        store.ensure_dir(self.path)
+        target = store.groomed_path(self.path)
+        for raw in (b"{torn", b"[1]", b"\xff\xfe", b"null", b""):
+            with self.subTest(raw=raw):
+                a = self.add("A", stage="groom", groom=GROOM)
+                target.write_bytes(raw)
+                with mock.patch.object(intake.store, "save_groomed") as save:
+                    intake.remember(self.path, self.item(a), NOW)
+                save.assert_not_called()
+                self.assertEqual(target.read_bytes(), raw)
+        target.unlink()
+        target.mkdir()                                        # unreadable: a folder
+        with mock.patch.object(intake.store, "save_groomed") as save:
+            intake.remember(self.path, self.item(a), NOW)
+        save.assert_not_called()
+        target.rmdir()
+        store.save_groomed(self.path, {"BL-099": other})      # a good file keeps its entries
+        intake.remember(self.path, self.item(a), NOW)
+        self.assertEqual(sorted(store.load_groomed(self.path)), sorted(["BL-099", a]))
+
+    def test_a_missing_memory_is_created(self):
+        a = self.add("A", stage="groom", groom=GROOM)
+        self.assertFalse(store.groomed_path(self.path).exists())
+        intake.remember(self.path, self.item(a), NOW)
+        self.assertEqual(store.load_groomed(self.path)[a]["groom"], GROOM)
 
     def test_a_memory_that_cannot_be_written_is_not_an_error(self):
         a = self.add("A", stage="groom", groom=GROOM)

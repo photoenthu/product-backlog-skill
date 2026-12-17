@@ -99,13 +99,14 @@ def empty_reason(data: dict, cfg: dict, today, day=None) -> str:
 def select(backlog_path, cfg: dict, state: dict, now, today, jobs=None):
     """The day's selection. Runs at most once per UTC day (state["daily"]
     ["selected"]), and only once the day's jobs are settled (`jobs` as for
-    factory_jobs.day_settled). Whatever the mode, the day is then marked
-    selected.
+    factory_jobs.day_settled).
 
     Mode on: every item taken gets {"stage": "groom", "stageSince",
     "attempts": {}, "selectedAt"} plus the records remembered() returns,
-    in one save under core.write_lock. Mode report: no write. Mode off:
-    nothing.
+    in one save under core.write_lock. Mode report: no write. Both mark the
+    day selected, also when nothing was taken. Mode off: nothing at all, and
+    the day stays unselected, so a switch to on or report during the day
+    takes effect on the next tick.
 
     Returns None when nothing was taken (or nothing ran), else {"mode": "on"
     or "report", "ids": [taken ids], "event": (type, fields), "line": the
@@ -115,6 +116,8 @@ def select(backlog_path, cfg: dict, state: dict, now, today, jobs=None):
     if daily.get("selected") or not factory_jobs.day_settled(cfg, state, jobs):
         return None
     mode = cfg["stages"]["select"]["mode"]
+    if mode == "off":
+        return None
     day = store.iso(now)[:10]
     ids = []
     if mode == "report":
@@ -196,11 +199,16 @@ def closed_line(found: list) -> str:
 def remember(backlog_path, item: dict, now=None) -> None:
     """Keep `item`'s groom and triage records in groomed.json, under its id,
     before its factory object is removed. An item with neither is not
-    stored. A file that cannot be written is not an error."""
+    stored. A file that cannot be written is not an error. A file that
+    exists but cannot be read is left alone, so the other items' memory is
+    not wiped; this item is simply groomed afresh."""
     obj = item.get("factory") or {}
     if not any(obj.get(key) for key in MEMORY_RECORDS):
         return
-    memory = store.load_groomed(backlog_path)
+    try:
+        memory = store.load_groomed(backlog_path, strict=True)
+    except core.BacklogError:
+        return                          # unreadable: never overwritten
     memory[item["id"]] = {"createdAt": item.get("createdAt"),
                           "groom": obj.get("groom"), "triage": obj.get("triage"),
                           "at": store.iso(now or store.now_utc())}

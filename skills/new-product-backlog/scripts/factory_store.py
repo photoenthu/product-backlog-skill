@@ -160,13 +160,23 @@ def groomed_path(backlog_path) -> Path:
     return factory_dir(backlog_path) / "groomed.json"
 
 
-def load_groomed(backlog_path) -> dict:
-    """The groom memory. Never raises: anything unreadable is {}."""
+def load_groomed(backlog_path, strict: bool = False) -> dict:
+    """The groom memory. A missing file is {}. Anything else unreadable is {}
+    too, unless `strict`: then it raises BacklogError, so a writer can leave
+    a file it could not read alone."""
     try:
         data = json.loads(groomed_path(backlog_path).read_bytes().decode("utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
-    return data if isinstance(data, dict) else {}
+    except (OSError, ValueError) as e:
+        if strict:
+            raise core.BacklogError(f"could not read the groom memory: {e}")
+        return {}
+    if not isinstance(data, dict):
+        if strict:
+            raise core.BacklogError("the groom memory is not a JSON object")
+        return {}
+    return data
 
 
 def save_groomed(backlog_path, data: dict) -> None:

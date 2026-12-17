@@ -262,6 +262,22 @@ class GroomedFileTest(_Project):
         target.mkdir()
         self.assertEqual(store.load_groomed(self.path), {})
 
+    def test_strict_tells_missing_from_unreadable(self):
+        self.assertEqual(store.load_groomed(self.path, strict=True), {})
+        store.ensure_dir(self.path)
+        target = store.groomed_path(self.path)
+        for raw in (b"", b"{torn", b"[1]", b'"x"', b"\xff\xfe", b"null"):
+            target.write_bytes(raw)
+            with self.assertRaises(core.BacklogError, msg=raw):
+                store.load_groomed(self.path, strict=True)
+        target.unlink()
+        target.mkdir()
+        with self.assertRaises(core.BacklogError):
+            store.load_groomed(self.path, strict=True)
+        target.rmdir()
+        store.save_groomed(self.path, {"BL-001": {"item": "h"}})
+        self.assertEqual(store.load_groomed(self.path, strict=True), {"BL-001": {"item": "h"}})
+
 
 class GovernorConfigTest(_Project):
     def test_default_validates_and_older_file_loads(self):

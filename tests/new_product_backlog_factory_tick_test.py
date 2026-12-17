@@ -3847,10 +3847,6 @@ class JobCommitTest(Engine):
         self.assertEqual((changed["item"], changed["to"]), (self.a, "high"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 GROOMED = {"at": "2026-12-10T10:00:00Z", "run": "r-groom", "verdict": "stands",
            "summary": "It stands."}
 
@@ -3926,6 +3922,17 @@ class IntakeTickTest(Engine):
         self.assertEqual(self.of_type("selection-reported")[0]["items"], [b])
         self.tick(now=NOW + timedelta(hours=1))
         self.assertEqual(len(self.of_type("selection-reported")), 1)
+
+    def test_select_switched_on_during_the_day_selects_on_the_next_tick(self):
+        b = self.add("B", stage=None)
+        self.tick()
+        self.assertIsNone(self.factory_of(b))
+        self.assertFalse(self.state()["daily"]["selected"])
+        self.set_modes(select="on")
+        self.tick(now=NOW + timedelta(hours=1))
+        self.assertEqual(self.factory_of(b)["stage"], "groom")
+        self.assertTrue(self.state()["daily"]["selected"])
+        self.assertEqual([e["items"] for e in self.of_type("selected")], [[b]])
 
     def test_a_tick_with_nothing_to_close_or_select_writes_nothing(self):
         self.set_modes(select="on")
@@ -4161,3 +4168,7 @@ class JobHoldBoundTest(Engine):
         self.tick(self.writes(), now=self.START)
         self.assertEqual(self.state()["heldItems"],
                          {"job:prioritize": {"kind": "login", "count": 2}})
+
+
+if __name__ == "__main__":
+    unittest.main()
