@@ -61,6 +61,14 @@ def prompt(name: str) -> str:
     return (PROMPTS_DIR / f"{name}.md").read_text(encoding="utf-8")
 
 
+def project_root(path) -> Path:
+    """<root> when the backlog is at <root>/docs/backlog/, else its folder."""
+    folder = Path(path).parent
+    if folder.name == "backlog" and folder.parent.name == "docs":
+        return folder.parent.parent
+    return folder
+
+
 # ------------------------------------------------------- the prioritise job ----
 
 SCORE = {"type": "integer", "minimum": 0, "maximum": 10}

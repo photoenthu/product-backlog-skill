@@ -1,6 +1,7 @@
 """factory.tick: admission, the daily probe, recovery, upkeep and the stage
 engine. No real run is ever started: every test hands tick a fake runner."""
 import contextlib
+import copy
 import io
 import json
 import os
@@ -3509,6 +3510,69 @@ class ShortcutTest(Engine):
         self.assertEqual(asked, [])
         self.assertEqual(self.factory_of(self.a)["stage"], "groom")
         self.assertFalse({"stage-advanced", "stage-failed"} & set(self.types()))
+
+
+class ContextTest(Engine):
+    """A handler with "context": True gets the tick's context as one more,
+    last argument to input, validate and next. One without it does not."""
+
+    CONTEXT_KEYS = {"cfg", "data", "backlog_path", "root", "now", "run"}
+
+    def test_input_validate_and_next_each_receive_the_context(self):
+        seen = {}
+
+        def make_input(item, cfg, data, ctx):
+            seen["input"] = copy.deepcopy(ctx)
+            ctx["data"]["items"].clear()        # a copy: validate must not see this
+            return {"id": item["id"]}
+
+        def validate(result, item, ctx):
+            seen["validate"] = copy.deepcopy(ctx)
+            return []
+
+        def next_(item, result, ctx):
+            seen["next"] = copy.deepcopy(ctx)
+            return "triage"
+
+        def during(spec, on_start, on_heartbeat):
+            data = core.load(self.path)         # an edit while the run is going
+            core.edit_item(data, self.a, notes="edited during the run")
+            core.save(self.path, data)
+            Path(spec["resultPath"]).write_text("{}")
+
+        h = dict(handler(), context=True, input=make_input, validate=validate, next=next_)
+        result = self.tick(self.runner(during=during), stages={"groom": h})
+        self.assertEqual((result["item"], result["result"]), (self.a, "ok"))
+        cfg = store.load_config(self.path)
+        for name in ("input", "validate", "next"):
+            with self.subTest(name):
+                ctx = seen[name]
+                self.assertEqual(set(ctx), self.CONTEXT_KEYS)
+                self.assertEqual(ctx["backlog_path"], self.path)
+                self.assertEqual(ctx["root"], self.root)
+                self.assertEqual(ctx["now"], NOW)
+                self.assertEqual(ctx["run"], result["run"])
+                self.assertEqual(ctx["cfg"], cfg)
+                self.assertEqual([i["id"] for i in ctx["data"]["items"]], [self.a])
+        # input and validate see the backlog the run was chosen from; next
+        # sees it as loaded for the write.
+        notes = {name: seen[name]["data"]["items"][0]["notes"] for name in seen}
+        self.assertEqual(notes, {"input": "", "validate": "", "next": "edited during the run"})
+
+    def test_a_handler_without_the_key_gets_the_arguments_it_always_had(self):
+        counts = {}
+
+        def counting(name, answer):
+            def fn(*args):
+                counts[name] = len(args)
+                return answer
+            return fn
+
+        h = dict(handler(), input=counting("input", {}), validate=counting("validate", []),
+                 next=counting("next", "triage"))
+        result = self.tick(self.writes(), stages={"groom": h})
+        self.assertEqual(result["result"], "ok")
+        self.assertEqual(counts, {"input": 3, "validate": 2, "next": 2})
 
 
 class JobTest(Engine):

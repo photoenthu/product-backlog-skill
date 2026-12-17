@@ -123,8 +123,16 @@ A handler is a dict of three callables and three optional keys:
               budget checks (it settles items under a hold or in a blackout
               window), but never while the factory is switched off or
               stopped.
+  "context":  optional. True: input, validate and next each get one more,
+              last argument, ctx = {"cfg", "data", "backlog_path", "root",
+              "now", "run"}. "data" is a deep copy of the backlog as the
+              engine holds it then (as the run was chosen, for input and
+              validate; as loaded for the write, for next), "root" is the
+              project root and "run" the run id (for input, of the run about
+              to start). next runs inside core.write_lock: it must not take
+              the lock, run git or do slow work.
 """
-JOBS: dict = factory_stages.JOBS        # see factory_jobs for a job's shape
+JOBS: dict = factory_stages.JOBS       # see factory_jobs for a job's shape
 JOB_STATE_KEYS = factory_jobs.JOB_STATE_KEYS
 stage_spec = factory_stages.stage_spec
 day_settled = factory_jobs.day_settled
@@ -640,12 +648,20 @@ def _run_id(now: datetime, stage: str, item) -> str:
     return "-".join(part for part in (stamp, stage, item) if part)
 
 
-def _project_root(path: Path) -> Path:
-    """<root> when the backlog is at <root>/docs/backlog/, else its folder."""
-    folder = path.parent
-    if folder.name == "backlog" and folder.parent.name == "docs":
-        return folder.parent.parent
-    return folder
+_project_root = factory_stages.project_root
+
+
+def _context(path, cfg, data, now, run) -> dict:
+    """The last argument of a handler that asks for it ("context": True)."""
+    return {"cfg": copy.deepcopy(cfg), "data": copy.deepcopy(data), "backlog_path": path,
+            "root": _project_root(path), "now": now, "run": run}
+
+
+def _with_context(handler, args, path, cfg, data, now, run) -> tuple:
+    """`args`, with the context added when the handler asks for it."""
+    if handler.get("context") is True:
+        return args + (_context(path, cfg, data, now, run),)
+    return args
 
 
 def _next_work(path, cfg, state, now, stages, jobs):
@@ -842,7 +858,7 @@ def _checked_spec(make, handler):
     return spec, None
 
 
-def _prepared_input(path, cfg, work):
+def _prepared_input(path, cfg, work, now):
     """(payload, None) for the input.json of an admitted item or job run,
     else (None, why): its input raised, or returned something that is not
     an object plain JSON can carry. (None, None) when it has no input."""
@@ -853,7 +869,9 @@ def _prepared_input(path, cfg, work):
         if work["kind"] == "job":
             payload = make(cfg, copy.deepcopy(work["row"]), path)
         else:
-            payload = make(copy.deepcopy(work["row"]), cfg, copy.deepcopy(work["data"]))
+            payload = make(*_with_context(
+                work["handler"], (copy.deepcopy(work["row"]), cfg, copy.deepcopy(work["data"])),
+                path, cfg, work["data"], now, work["runId"]))
     except Exception as e:
         return None, f"input raised: {type(e).__name__}: {e}"
     if not isinstance(payload, dict):
@@ -902,7 +920,7 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
         # stays cheap. Before the folder and the run record: an input that
         # fails is the item's (or the job's) failed attempt, with no run and
         # nothing left behind, and the tick ends here.
-        payload, why = _prepared_input(path, cfg, work)
+        payload, why = _prepared_input(path, cfg, work, now)
         if why is not None:
             if is_job:
                 _job_failed(path, cfg, state, work["stage"], why, now)
@@ -946,7 +964,7 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
     finally:
         state["run"]["pid"] = None      # the runner has ended and reaped the group
     finished = clock()
-    outcome, error, stage_result = _judge(path, work, done)
+    outcome, error, stage_result = _judge(path, work, done, cfg, finished)
     result = done.get("result") or {}
     hold = None
     if outcome != "stopped":            # the stop switch wins: a stopped run teaches nothing
@@ -1102,7 +1120,7 @@ def _end_if_stopped(path, state, clock) -> None:
         _kill_run(state["run"], clock())
 
 
-def _judge(path, work, done):
+def _judge(path, work, done, cfg=None, now=None):
     """(outcome, error, stage_result) for a finished run. The outcome is one
     of ok, failed, timeout, stopped, invalid-result. The model's own claim of
     success counts for nothing: only what it produced is checked. A run that
@@ -1127,7 +1145,11 @@ def _judge(path, work, done):
     if why is not None:
         return "invalid-result", why, None
     try:
-        problems = work["handler"]["validate"](stage_result, work["row"])
+        args = (stage_result, work["row"])
+        if work["kind"] == "item":
+            args = _with_context(work["handler"], args, path, cfg, work["data"], now,
+                                 work["runId"])
+        problems = work["handler"]["validate"](*args)
     except Exception as e:
         return "invalid-result", f"validate raised: {type(e).__name__}: {e}", None
     if not (isinstance(problems, list) and all(isinstance(p, str) for p in problems)):
@@ -1210,7 +1232,9 @@ def _settle(path, cfg, work, outcome, error, stage_result, now):
             try:
                 # A copy: a handler that changed the row it was given would
                 # otherwise change what is saved.
-                answer = work["handler"]["next"](copy.deepcopy(item), stage_result)
+                answer = work["handler"]["next"](*_with_context(
+                    work["handler"], (copy.deepcopy(item), stage_result),
+                    path, cfg, data, now, work.get("runId")))
             except Exception as e:
                 outcome, error = "invalid-result", f"next raised: {type(e).__name__}: {e}"
             else:
