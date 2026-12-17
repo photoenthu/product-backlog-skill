@@ -530,6 +530,11 @@ class MeasuredClassifyTest(unittest.TestCase):
         self.assertNotIn("None", found["detail"])
         self.assertIn("the model this run asked for", found["detail"])
 
+    def test_a_missing_model_with_only_a_stage_reads_sensibly(self):
+        found = gov.classify(unknown_model(), False, stage="groom")
+        self.assertEqual(found["detail"], "the model the groom stage uses does not exist, or "
+                                          "this account cannot use it")
+
     def test_a_model_that_does_not_exist_names_the_model_and_the_stage(self):
         found = gov.classify(unknown_model(), False, model="opus-9", stage="groom")
         self.assertEqual(found, {"kind": "model", "until": None, "detail": self.MODEL})

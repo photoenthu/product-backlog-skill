@@ -251,13 +251,15 @@ def _limit_found(readings: list, result: dict):
 def _model_detail(model, stage) -> str:
     """What a `model` hold says: the model, and the stage that uses it (an
     item's or a job's run), else the probe's."""
-    model = model or "the model this run asked for"
-    if stage:
-        return "the model %s that the %s stage uses does not exist, or this account " \
-            "cannot use it" % (model, stage)
-    if model == "the model this run asked for":
-        return "the model this run asked for does not exist, or this account cannot use it"
-    return "the probe's model %s does not exist, or this account cannot use it" % model
+    if model and stage:
+        which = "the model %s that the %s stage uses" % (model, stage)
+    elif stage:
+        which = "the model the %s stage uses" % stage
+    elif model:
+        which = "the probe's model %s" % model
+    else:
+        which = "the model this run asked for"
+    return which + " does not exist, or this account cannot use it"
 
 
 def _retry_detail(count, status) -> str:

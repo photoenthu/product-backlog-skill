@@ -23,7 +23,9 @@ import core  # noqa: E402
 import factory  # noqa: E402
 import factory_events as events  # noqa: E402
 import factory_governor as governor  # noqa: E402
+import factory_jobs  # noqa: E402
 import factory_machine as machine  # noqa: E402
+import factory_runner  # noqa: E402
 import factory_stages  # noqa: E402
 import factory_store as store  # noqa: E402
 
@@ -3057,7 +3059,8 @@ class MeasuredSignalsTest(Governed):
         hold = factory.absorb(self.path, cfg, state, no_network(), "opus", NOW,
                               False, item=None, stage="prioritize")
         self.assertEqual(hold["kind"], "service")
-        self.assertEqual(state["heldItems"], {})
+        # A job's own holds are counted under a key no item id can take.
+        self.assertEqual(state["heldItems"], {"job:prioritize": {"kind": "service", "count": 1}})
 
     def test_an_item_run_that_timed_out_retrying_is_held_not_a_suspect(self):
         self.probed()
@@ -3214,32 +3217,101 @@ class InputTest(Engine):
         called = []
         h = dict(handler(), input=lambda item, cfg, data: called.append(1) or {"x": 1})
         self.assertEqual(self.tick(self.writes(), stages={"groom": h})["outcome"], "blackout")
-        self.assertEqual(called, [])
-        self.assertEqual(list(store.runs_dir(self.path).glob("*/input.json")), [])
+        # input is asked with the spec, when the item is chosen; only the
+        # file waits for admission.
+        self.assertEqual(called, [1])
+        self.assertFalse(store.runs_dir(self.path).exists())
 
-    def test_an_input_that_raises_fails_the_tick_and_costs_no_attempt(self):
+    def test_an_input_that_raises_is_a_failed_attempt_and_the_next_item_runs(self):
+        b = self.add("B", priority="low")
+
         def boom(item, cfg, data):
-            raise ValueError("the goals file is unreadable")
+            if item["id"] == self.a:
+                raise ValueError("the goals file is unreadable")
+            return {"id": item["id"]}
 
-        with self.assertRaises(core.BacklogError) as ctx:
-            self.tick(self.writes(), stages={"groom": dict(handler(), input=boom)})
-        self.assertIn("the goals file is unreadable", str(ctx.exception))
-        self.assertEqual(self.specs, [])
-        state = self.state()
-        self.assertEqual((state["lastOutcome"], state["run"]), ("error", None))
-        self.assertEqual(self.factory_of(self.a)["attempts"], {})
-        self.assertNotIn("run-started", self.types())
+        result = self.tick(self.writes(), stages={"groom": dict(handler(), input=boom)})
+        self.assertEqual((result["outcome"], result["item"], result["result"]), ("ran", b, "ok"))
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["attempts"], state["lastError"]),
+                         ("groom", {"groom": 1},
+                          "input raised: ValueError: the goals file is unreadable"))
+        self.assertEqual([b in spec["prompt"] for spec in self.specs], [True])
+        self.assertEqual(self.state()["lastOutcome"], "ran")
+        self.assertEqual([e["item"] for e in self.of_type("run-started")], [b])
+        # No folder is left for the run that never started.
+        self.assertEqual([p.name for p in store.runs_dir(self.path).iterdir()],
+                         [f"20261214T150000Z-groom-{b}"])
 
-    def test_an_input_json_cannot_carry_fails_the_tick(self):
-        for minutes, value in enumerate(({"x": {1, 2}}, {"x": float("nan")}, ["a list"])):
+    def test_an_input_json_cannot_carry_is_a_failed_attempt(self):
+        self.configure(maxAttempts=10)
+        cases = [({"x": {1, 2}}, "input returned data that is not plain JSON"),
+                 ({"x": float("nan")}, "input returned data that is not plain JSON"),
+                 (["a list"], "input must return an object")]
+        for n, (value, error) in enumerate(cases):
             with self.subTest(value=value):
                 h = dict(handler(), input=lambda item, cfg, data, v=value: v)
-                with self.assertRaises(core.BacklogError):
-                    self.tick(self.writes(), stages={"groom": h},
-                              now=NOW + timedelta(minutes=minutes))
-                self.assertEqual(self.state()["lastOutcome"], "error")
+                result = self.tick(self.writes(), stages={"groom": h},
+                                   now=NOW + timedelta(minutes=n))
+                self.assertEqual(result["outcome"], "idle")
+                self.assertEqual(self.state()["lastOutcome"], "idle")
+                state = self.factory_of(self.a)
+                self.assertEqual((state["attempts"], state["lastError"]), ({"groom": n + 1}, error))
         self.assertEqual(self.specs, [])
-        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        self.assertFalse(store.runs_dir(self.path).exists())
+        self.assertNotIn("run-started", self.types())
+
+    def test_an_item_whose_input_always_raises_is_parked_and_the_item_behind_it_runs(self):
+        import backlog
+        b = self.add("B", priority="low")
+
+        def boom(item, cfg, data):
+            raise ValueError("no goals")
+
+        h = dict(handler(), input=lambda item, cfg, data: (
+            boom(item, cfg, data) if item["id"] == self.a else {"id": item["id"]}))
+        seen = []
+        for n in range(3):
+            result = self.tick(self.writes(), stages={"groom": h},
+                               now=NOW + timedelta(minutes=10 * n))
+            seen.append((result["outcome"], result.get("item")))
+        self.assertEqual(seen, [("ran", b), ("idle", None), ("idle", None)])
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["parkedFrom"], state["attempts"]),
+                         ("parked", "groom", {"groom": 2}))
+        self.assertEqual(self.factory_of(b)["stage"], "triage")
+        # What launchd runs prints nothing: no error: line.
+        factory.set_stage(self.path, self.a, "groom")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(factory_stages.STAGES, {"groom": h}), \
+                mock.patch.object(factory_runner, "run", self.writes()), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = backlog.main(["factory", "tick", str(self.path)])
+        self.assertEqual((code, out.getvalue(), err.getvalue()), (0, "", ""))
+        self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
+
+    def test_a_job_whose_input_always_raises_gives_up_and_an_item_runs_the_same_day(self):
+        def boom(cfg, data, path):
+            raise OSError("the context could not be read")    # a raise, not a failed write
+
+        jobs = {"prioritize": a_job(input=boom)}
+        stages = {"groom": handler(), "triage": handler("build")}
+        seen = []
+        for n in range(3):
+            result = self.tick(self.writes(), stages=stages, jobs=jobs,
+                               now=NOW + timedelta(minutes=10 * n))
+            seen.append((result["outcome"], result.get("stage"), result.get("item")))
+            self.assertNotEqual(self.state()["lastOutcome"], "error")
+        # A failed attempt of the job never holds up the items: each tick
+        # goes on to the item, as after a job whose spec fails.
+        self.assertEqual(seen, [("ran", "groom", self.a), ("ran", "triage", self.a),
+                                ("idle", None, None)])
+        self.assertEqual(self.daily(), {
+            "outcome": "gave-up", "attempts": 2,
+            "error": "input raised: OSError: the context could not be read"})
+        self.assertEqual([e["job"] for e in self.of_type("job-gave-up")], ["prioritize"])
+        self.assertFalse([s for s in self.specs if is_job(s)])
+        self.assertEqual(list(store.runs_dir(self.path).glob("*prioritize*")), [])
 
     def test_an_input_file_that_cannot_be_written_fails_the_tick(self):
         folder = store.runs_dir(self.path) / f"20261214T150000Z-groom-{self.a}"
@@ -3363,6 +3435,58 @@ class ShortcutTest(Engine):
                 self.assertEqual((state["stage"], state["attempts"]), ("groom", {"groom": 1}))
                 factory.set_stage(self.path, item, "decide")    # out of the next case's way
         self.assertNotIn("groomed", self.types())
+
+    def test_an_event_of_a_type_the_engine_writes_is_a_failed_attempt(self):
+        self.configure(maxAttempts=10)
+        for n, type_ in enumerate(factory_jobs.ENGINE_EVENTS):
+            with self.subTest(type=type_):
+                h = dict(handler(), next=lambda i, r, t=type_: {
+                    "stage": "triage", "event": [t, {"run": "r-1", "costUsd": 9.0}]})
+                result = self.tick(self.writes(), stages={"groom": h},
+                                   now=NOW + timedelta(minutes=n))
+                self.assertEqual((result["item"], result["result"]), (self.a, "invalid-result"))
+                state = self.factory_of(self.a)
+                self.assertEqual((state["stage"], state["attempts"]), ("groom", {"groom": n + 1}))
+                self.assertIn("which the engine writes", state["lastError"])
+        # Only the engine's own lines were written, one run-finished per run.
+        self.assertEqual(set(self.types()), {"run-started", "run-finished", "stage-failed"})
+        self.assertEqual(len(self.of_type("run-finished")), len(factory_jobs.ENGINE_EVENTS))
+        for type_ in factory_jobs.ENGINE_EVENTS:      # finish is held to the same rule
+            with self.assertRaises(factory_jobs.BadFinish):
+                factory_jobs.read_finish({"events": [[type_, {}]]})
+
+    def test_a_shortcut_settles_items_in_a_blackout_and_under_an_operator_hold(self):
+        # A shortcut starts no run, so it runs before the hold, blackout and
+        # budget checks.
+        b = self.add("B", priority="low")
+        stages = {"groom": dict(handler(), shortcut=lambda item, *rest: (
+            "triage" if item["id"] in moving else None))}
+        self.configure(blackout=MARKET)                     # NOW is inside it
+        moving = {self.a}
+        self.assertEqual(self.tick(self.writes(), stages=stages)["outcome"], "blackout")
+        self.assertEqual((self.factory_of(self.a)["stage"], self.factory_of(b)["stage"]),
+                         ("triage", "groom"))
+        self.configure(blackout=[])
+        self.put_hold("api-billing")
+        moving = {b}
+        later = NOW + timedelta(minutes=10)
+        self.assertEqual(self.tick(self.writes(), stages=stages, now=later)["outcome"], "idle")
+        self.assertEqual(self.factory_of(b)["stage"], "triage")
+        self.assertEqual(self.state()["hold"]["kind"], "api-billing")
+        self.assertEqual(self.specs, [])
+
+    def test_no_shortcut_runs_while_the_factory_is_stopped_or_switched_off(self):
+        asked = []
+        stages = {"groom": dict(handler(), shortcut=lambda *args: asked.append(1) or "triage")}
+        store.set_stop(self.path, "test", NOW)
+        self.assertEqual(self.tick(self.writes(), stages=stages)["outcome"], "stopped")
+        store.clear_stop(self.path)
+        self.configure(enabled=False)
+        self.assertEqual(self.tick(self.writes(), stages=stages,
+                                   now=NOW + timedelta(minutes=10))["outcome"], "disabled")
+        self.assertEqual(asked, [])
+        self.assertEqual(self.factory_of(self.a)["stage"], "groom")
+        self.assertFalse({"stage-advanced", "stage-failed"} & set(self.types()))
 
 
 class JobTest(Engine):
@@ -3607,6 +3731,21 @@ class JobTest(Engine):
         self.assertIsNone(self.state()["run"])
         self.assertEqual(self.types(), ["run-abandoned"])
         self.assertEqual(self.factory_of(self.a)["attempts"], {})
+
+    def test_a_dead_job_run_from_an_earlier_day_counts_nothing(self):
+        state = self.state()
+        state["run"] = {"id": "20261213T235000Z-prioritize", "stage": "prioritize", "item": None,
+                        "job": "prioritize", "startedAt": "2026-12-13T23:50:00Z",
+                        "heartbeat": "2026-12-13T23:50:30Z", "pid": None,
+                        "timeoutSeconds": 600, "sessionId": "x", "model": "opus", "capUsd": 3.0}
+        store.save_state(self.path, state)
+        self.set_modes(prioritize="off")
+        self.tick(jobs=self.jobs())
+        self.assertNotIn("prioritize", self.state()["daily"])
+        self.assertIsNone(self.state()["run"])
+        self.assertEqual(self.types(), ["run-abandoned"])
+        self.assertEqual(self.of_type("run-abandoned")[0]["run"], "20261213T235000Z-prioritize")
+        self.assertEqual(self.of_type("job-gave-up"), [])
 
     def test_status_shows_the_day(self):
         self.tick(self.writes(), jobs=self.jobs())
@@ -3861,3 +4000,146 @@ class IntakeCommitTest(Engine):
         self.assertEqual(git(self.root, "log", "-1", "--format=%s").strip(),
                          f"chore(backlog): factory: closed {self.a} (shipped)")
         self.assert_untouched()
+
+
+def limited():
+    """A run turned away by the plan's usage limit, with no reading to say when it resets."""
+    return bad("run failed: exit 1", result={
+        "type": "result", "is_error": True, "result": "You've hit your limit",
+        "total_cost_usd": 0})
+
+
+class JobHoldBoundTest(Engine):
+    """A hold raised by the job's own runs, while the probe passes in between,
+    ends after HELD_LIMIT, as for an item: that run is one failed attempt of
+    the job, so the job gives up and the items run."""
+    START = datetime(2026, 12, 14, 1, 0, tzinfo=timezone.utc)    # the whole test in one UTC day
+    COUNT_1 = {"job:prioritize": {"kind": "service", "count": 1}}
+
+    def setUp(self):
+        super().setUp()
+        cfg = store.load_config(self.path)
+        cfg["probe"] = dict(store.DEFAULT_CONFIG["probe"])
+        cfg["governor"]["meterMaxAgeMinutes"] = 1440    # no probe for a stale meter here
+        store.save_config(self.path, cfg)
+        self.probed(at=self.START - timedelta(minutes=5))
+        self.stages = {"groom": handler()}
+        self.jobs = {"prioritize": a_job()}
+
+    def route(self, job_done):
+        """Probes pass; the job's runs return `job_done()`; item runs write a result."""
+        def run(spec, on_start=None, on_heartbeat=None):
+            self.specs.append(spec)
+            if spec["prompt"] == factory.PROBE_PROMPT:
+                return good()
+            if is_job(spec):
+                return job_done()
+            Path(spec["resultPath"]).write_text(json.dumps({"verdict": "stands"}))
+            return good()
+        return run
+
+    def ticks(self, run, count, step=30, first=0):
+        """(item or stage, result) of each tick that ran, until item A runs.
+        Tick n is at START + n * step minutes, from n = first."""
+        seen = []
+        for n in range(first, first + count):
+            result = self.tick(run, now=self.START + timedelta(minutes=step * n),
+                               stages=self.stages, jobs=self.jobs)
+            if result["outcome"] == "ran":
+                seen.append((result["item"] or result["stage"], result["result"]))
+            if result.get("item") == self.a:
+                break
+        return seen
+
+    def assert_bounded(self, job_done, kind, detail):
+        seen = self.ticks(self.route(job_done), 1)
+        hold = self.state()["hold"]
+        self.assertEqual((hold["kind"], hold["item"], hold["stage"], hold["model"]),
+                         (kind, None, "prioritize", "opus"))
+        self.assertEqual(self.state()["heldItems"],
+                         {"job:prioritize": {"kind": kind, "count": 1}})
+        seen += self.ticks(self.route(job_done), 29, first=1)      # 30 ticks in all
+        j, p = "prioritize", "probe"
+        self.assertEqual(seen, [(j, "held"), (p, "ok"), (j, "held"), (p, "ok"), (j, "failed"),
+                                (j, "held"), (p, "ok"), (j, "held"), (p, "ok"), (j, "failed"),
+                                (self.a, "ok")])
+        self.assertEqual({s["model"] for s in self.specs if s["prompt"] == factory.PROBE_PROMPT},
+                         {"opus"})
+        self.assertEqual(self.daily(), {
+            "outcome": "gave-up", "attempts": 2,
+            "error": f"held {factory.HELD_LIMIT} times while the probe passes: {detail}"})
+        self.assertEqual([e["job"] for e in self.of_type("job-gave-up")], ["prioritize"])
+        self.assertEqual(self.state()["heldItems"], {})
+        self.assertIsNone(self.state()["hold"])
+        self.assertEqual(self.factory_of(self.a)["stage"], "triage")
+
+    def test_a_job_that_keeps_raising_a_service_hold_gives_up_and_the_item_runs(self):
+        self.assert_bounded(overloaded, "service", "the service returned HTTP 503")
+
+    def test_a_job_that_keeps_raising_a_limit_hold_gives_up_and_the_item_runs(self):
+        self.assert_bounded(limited, "limit", "the plan's usage limit was reached")
+
+    def test_with_the_probe_off_a_stand_in_does_not_feed_the_count(self):
+        self.configure(probe=NO_PROBE)
+        seen = self.ticks(self.route(overloaded), 30, step=10)
+        self.assertGreater(len(seen), 3)
+        self.assertEqual(set(seen), {("prioritize", "held")})
+        self.assertEqual(self.state()["heldItems"], self.COUNT_1)
+        self.assertEqual(self.daily()["attempts"], 0)
+
+    def test_an_operator_hold_raised_by_a_job_is_not_counted(self):
+        seen = self.ticks(self.route(lambda: bad(CONNECTORS["detail"], violation=CONNECTORS)), 1)
+        self.assertEqual(seen, [("prioritize", "held")])
+        self.assertEqual(self.state()["hold"]["kind"], "connectors")
+        self.assertEqual(self.state()["heldItems"], {})
+
+    def test_a_job_run_that_ends_without_a_hold_starts_its_count_again(self):
+        self.ticks(self.route(overloaded), 1)
+        self.assertEqual(self.state()["heldItems"], self.COUNT_1)
+        seen = self.ticks(self.route(bad), 2, first=1)
+        self.assertEqual(seen, [("probe", "ok"), ("prioritize", "failed")])
+        self.assertEqual(self.daily()["attempts"], 1)
+        self.assertEqual(self.state()["heldItems"], {})
+
+    def test_resume_ends_a_jobs_hold_and_drops_its_count(self):
+        self.ticks(self.route(overloaded), 1)
+        self.assertEqual(self.state()["heldItems"], self.COUNT_1)
+        resumed = factory.resume(self.path, "cli", self.START + timedelta(minutes=1))
+        self.assertTrue(resumed["holdCleared"])
+        self.assertIsNone(self.state()["hold"])
+        self.assertEqual(self.state()["heldItems"], {})
+
+    def test_a_stand_in_on_another_model_that_clears_a_jobs_hold_clears_its_count(self):
+        self.configure(probe=NO_PROBE)
+        due = {"now": None}
+        self.jobs = {"prioritize": dict(a_job(), due=lambda *args: due["now"])}
+        on_sonnet = dict(handler(), spec=lambda item, cfg, result_path: {
+            "prompt": f"groom {item['id']} and write {result_path}", "model": "sonnet",
+            "maxTurns": 40, "maxBudgetUsd": 5, "timeoutSeconds": 900})
+        self.stages = {"groom": on_sonnet}
+        self.ticks(self.route(overloaded), 1)
+        self.assertEqual(self.state()["heldItems"], self.COUNT_1)
+        due["now"] = "nothing changed"
+        seen = self.ticks(self.route(overloaded), 1, step=10, first=1)
+        self.assertEqual(seen, [(self.a, "ok")])
+        self.assertIsNone(self.state()["hold"])
+        self.assertEqual(self.state()["heldItems"], {})
+
+    def test_the_hold_text_names_the_job_and_how_to_switch_it_off(self):
+        self.ticks(self.route(overloaded), 1)
+        hold = self.state()["hold"]
+        self.assertEqual(factory.hold_summary(hold, store.load_config(self.path)),
+                         'on hold (service, model opus): the service returned HTTP 503; raised '
+                         'by the prioritize job; next check at 2026-12-14T01:10:00Z; to end it, '
+                         'switch the prioritize job off (stages.prioritize.mode "off" in '
+                         'factory/config.json) or change its model, then run "factory resume"')
+
+    def test_the_days_upkeep_keeps_a_jobs_count(self):
+        state = self.state()
+        state["heldItems"] = {"job:prioritize": {"kind": "login", "count": 2},
+                              "BL-999": {"kind": "login", "count": 1}}
+        store.save_state(self.path, state)
+        self.configure(probe=NO_PROBE)
+        self.tick(self.writes(), now=self.START)
+        self.assertEqual(self.state()["heldItems"],
+                         {"job:prioritize": {"kind": "login", "count": 2}})

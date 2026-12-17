@@ -50,7 +50,7 @@ import signal
 import subprocess
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import core
@@ -72,8 +72,9 @@ KILL_GRACE_SECONDS = 5          # SIGTERM to SIGKILL, when ending an orphaned ru
 RESUME_LOCK_TRIES = 20          # resume() asks for the tick lock this many times...
 RESUME_LOCK_PAUSE = 0.1         # ...this many seconds apart
 SKIP_STAGES = ("decide", "done", "parked")   # never run: waiting on the operator, or finished
-HELD_LIMIT = 3            # an item's own runs raise the same probe hold this often, a probe on
-                          # its model passing in between: its failure
+HELD_LIMIT = 3            # an item's (or a job's) own runs raise the same probe hold this
+                          # often, a probe on its model passing in between: its failure
+JOB_KEY = "job:"          # heldItems key of a job's count: "job:<name>", never an item id
 SUSPECT_MAX_HOURS = 24    # a failure the probe has not judged by then is counted anyway
 RESERVE_REPROBE_MINUTES = 240   # while refused by the reserve, the meter is re-read this seldom
 BUDGET_CHECKS = ("reserve", "share")
@@ -107,14 +108,22 @@ A handler is a dict of three callables and three optional keys:
               written with the stage change, in one save. "event" is one more
               event, written after the save with the item's id added. Anything
               else is a failed attempt.
-  "input":    optional. (item, cfg, data) -> dict, written as input.json
-              beside result_path after admission and before the run starts.
-              A failure to prepare or write it fails the tick, never the item.
+  "input":    optional. (item, cfg, data) -> dict. Asked right after spec,
+              when the item is chosen; what it returns is written as
+              input.json beside result_path only after admission, before
+              the run starts. A raise, or a value that is not an object
+              plain JSON can carry, is a failed attempt, as a bad spec is,
+              and the tick goes on to the next item. A write that fails is
+              a failed tick.
   "shortcut": optional. (item, cfg, data, now, backlog_path) -> None or
               what next returns. Asked before spec; an answer settles the
               item at once with no run, exactly as a run's next would, and
               the tick goes on to the next item. At most once per item per
-              tick. A raise or a bad answer is a failed attempt.
+              tick. A raise or a bad answer is a failed attempt. A shortcut
+              starts no run, so it is asked before the hold, blackout and
+              budget checks (it settles items under a hold or in a blackout
+              window), but never while the factory is switched off or
+              stopped.
 """
 JOBS: dict = factory_stages.JOBS        # see factory_jobs for a job's shape
 JOB_STATE_KEYS = factory_jobs.JOB_STATE_KEYS
@@ -171,15 +180,17 @@ def absorb(path, cfg, state, done, model, now, is_probe, item=None, stage=None):
     With the probe switched off, an item run stands in for the probe and ends
     the hold, or lengthens it when it brought nothing back or failed the same
     way again. A stand-in on another model also clears the count of the
-    hold's item (heldItems): a model nobody tested must not feed it.
+    hold's item or job (heldItems): a model nobody tested must not feed it.
 
     Returns the hold this run set or kept, else None. When an item's own runs
     have raised the same probe hold HELD_LIMIT times in a row (a probe on the
     same model passing in between), no hold is set and the return is that
     finding with "bounded": True, for the caller to count as the item's failed
-    attempt. Only a run that started with no hold in force is counted: a
-    stand-in for the probe tests the hold, and an outage must not cost the
-    item an attempt. Mutates `state`; the caller saves it."""
+    attempt. A job's own runs (no item; `stage` is the job) are bounded the
+    same way, counted under JOB_KEY + name. Only a run that started with no
+    hold in force is counted: a stand-in for the probe tests the hold, and an
+    outage must not cost the item an attempt. Mutates `state`; the caller
+    saves it."""
     _take_reading(path, state, done, model, now)
     previous = state.get("hold")
     for_item, for_stage = (item, stage) if not is_probe else _probed_for(cfg, state, model)
@@ -188,9 +199,10 @@ def absorb(path, cfg, state, done, model, now, is_probe, item=None, stage=None):
         if (isinstance(previous, dict) and previous.get("kind") in governor.OPERATOR_HOLDS
                 and found["kind"] not in governor.OPERATOR_HOLDS):
             return previous         # only the operator ends it: a probe's hold must not replace it
-        if (not is_probe and item is not None and previous is None
+        counted = None if is_probe else _held_key(item, stage)
+        if (counted is not None and previous is None
                 and found["kind"] not in governor.OPERATOR_HOLDS
-                and _held_again(state, item, found["kind"]) >= HELD_LIMIT):
+                and _held_again(state, counted, found["kind"]) >= HELD_LIMIT):
             return dict(found, bounded=True)
         if found["kind"] == "model":
             # The hold says what to fix: this model, and the stage that uses
@@ -223,7 +235,7 @@ def absorb(path, cfg, state, done, model, now, is_probe, item=None, stage=None):
             # It answered on another model: the hold's model is still untested,
             # so the runs that raised the hold on it must not count toward
             # HELD_LIMIT (an outage on that model would park its items).
-            _forget_held(state, previous.get("item"))
+            _forget_held(state, _held_key(previous.get("item"), previous.get("stage")))
         _quiet_event(path, "hold-cleared", now, kind=previous["kind"], by="run")
     elif not is_probe:
         # The stand-in brought nothing back: as a failed probe would, it
@@ -288,7 +300,8 @@ def hold_summary(hold: dict, cfg: dict) -> str:
     """One line for `factory status` and `doctor`: the hold, the model it was
     raised on and the item run that raised it, and how it ends. For a hold an
     item run raised on a model, `resume` alone only retries: the same item
-    raises it again if its model never answers, so the exit names the item."""
+    raises it again if its model never answers, so the exit names the item.
+    For one a job's run raised, the exit is switching the job off."""
     item, stage = hold.get("item"), hold.get("stage")
     if hold.get("kind") == "model":     # the operator fixes the config, then resumes
         where = (f"the model of the {stage} stage" if isinstance(stage, str) and stage
@@ -297,12 +310,15 @@ def hold_summary(hold: dict, cfg: dict) -> str:
                 'then run "factory resume"')
     model = held_model(hold)
     by_item = bool(model) and isinstance(item, str) and bool(item)
+    job = _hold_job(hold) if model else None
     text = f"on hold ({hold.get('kind')}" + (f", model {model}" if model else "") + \
         f"): {hold.get('detail')}"
     if hold.get("kind") not in governor.PROBE_HOLDS:
         return text + '; run "factory resume" when it is fixed'
     if by_item:
         text += f"; raised by {item} at {stage}"
+    elif job:
+        text += f"; raised by the {job} job"
     if cfg["probe"]["enabled"]:
         text += f"; next check at {hold.get('nextProbeAt')}"
     else:                           # nothing probes: an item run tests it
@@ -310,6 +326,9 @@ def hold_summary(hold: dict, cfg: dict) -> str:
     if by_item:
         return text + (f'; to end it, take {item} out ("factory leave {item}") or change the '
                        'model its stage uses, then run "factory resume"')
+    if job:
+        return text + (f'; to end it, switch the {job} job off (stages.{job}.mode "off" in '
+                       'factory/config.json) or change its model, then run "factory resume"')
     return text + ('; "factory resume" ends it' if model else "")
 
 
@@ -387,10 +406,30 @@ def _write_pending_reading(path, state, now) -> None:
                           for name, window in pending["reading"]["windows"].items()})
 
 
+def _held_key(item, stage):
+    """The heldItems key of the run that raised a hold: the item's id, or for
+    a job's run (no item, and a stage that is neither the probe nor an item's
+    stage) JOB_KEY + the job's name. None for a probe, and for a hold that
+    names no item at an item's stage (a hand edit). Read from a run or from a
+    hold in the state file, which a hand can edit."""
+    if isinstance(item, str) and item:
+        return item
+    if (item is None and isinstance(stage, str) and stage and stage != "probe"
+            and stage not in core.FACTORY_STAGES):
+        return JOB_KEY + stage
+    return None
+
+
+def _hold_job(hold):
+    """The job whose own run raised this hold, else None."""
+    key = _held_key(hold.get("item"), hold.get("stage"))
+    return key[len(JOB_KEY):] if key is not None and key.startswith(JOB_KEY) else None
+
+
 def _held_again(state, item: str, kind: str) -> int:
-    """Count one more probe hold raised by `item`'s own run, started with no
-    hold in force; returns the count. A different kind starts again at 1. At
-    HELD_LIMIT the entry is removed."""
+    """Count one more probe hold raised by `item`'s own run (an item id, or a
+    job's JOB_KEY + name), started with no hold in force; returns the count.
+    A different kind starts again at 1. At HELD_LIMIT the entry is removed."""
     held = state.setdefault("heldItems", {})
     entry = held.get(item)
     count = entry["count"] + 1 if isinstance(entry, dict) and entry.get("kind") == kind else 1
@@ -679,8 +718,8 @@ def _select(path, cfg, state, now, jobs) -> None:
 def _next_job(path, cfg, state, now, jobs):
     """The first job that has not succeeded or given up today and is due,
     with the run it asks for. A job that is not due is recorded as skipped,
-    with its reason. A job whose due or spec fails has failed an attempt;
-    the next is tried. Rolls state["daily"] over to today first."""
+    with its reason. A job whose due, spec or input fails has failed an
+    attempt; the next is tried. Rolls state["daily"] over to today first."""
     factory_jobs.today(state, now)
     data = None
     for name, job in jobs.items():
@@ -702,13 +741,17 @@ def _next_job(path, cfg, state, now, jobs):
         run_id = _run_id(now, name, None)
         result_path = store.runs_dir(path) / run_id / "result.json"
         spec, why = _checked_spec(lambda: job["spec"](cfg, result_path), job)
+        if why is None:
+            payload, why = _prepared_input(job, lambda: job["input"](cfg, copy.deepcopy(data),
+                                                                    path))
         if why is not None:
             _job_failed(path, cfg, state, name, why, now)
             continue
         spec.setdefault("cwd", str(_project_root(path)))
         spec["resultPath"] = str(result_path)
         return {"kind": "job", "stage": name, "item": None, "runId": run_id,
-                "handler": job, "resultPath": str(result_path), "spec": spec, "row": data}
+                "handler": job, "resultPath": str(result_path), "spec": spec, "row": data,
+                "input": payload}
     return None
 
 
@@ -722,8 +765,8 @@ def _job_failed(path, cfg, state, name, error, now) -> None:
 def _next_item(path, cfg, now, stages, state=None):
     """The first item whose stage has a handler, with the run it asks for. A
     handler whose shortcut answers settles its item here, with no run; one
-    whose shortcut or spec fails is that item's failed attempt; either way
-    the next is tried. The item whose failure waits for the probe
+    whose shortcut, spec or input fails is that item's failed attempt;
+    either way the next is tried. The item whose failure waits for the probe
     (state["suspect"]) is skipped."""
     if not stages:
         return None
@@ -745,6 +788,9 @@ def _next_item(path, cfg, now, stages, state=None):
         run_id = _run_id(now, stage, item["id"])
         result_path = store.runs_dir(path) / run_id / "result.json"
         spec, why = _checked_spec(lambda: handler["spec"](item, cfg, result_path), handler)
+        if why is None:             # copies: the run's validate sees the data unchanged
+            payload, why = _prepared_input(handler, lambda: handler["input"](
+                copy.deepcopy(item), cfg, copy.deepcopy(data)))
         if why is not None:         # a handler is foreign code: its failure is the item's
             _item_failed(path, cfg, stage, item["id"], why, now)
             data = core.load(path)
@@ -753,7 +799,7 @@ def _next_item(path, cfg, now, stages, state=None):
         spec["resultPath"] = str(result_path)
         return {"kind": "item", "stage": stage, "item": item["id"], "runId": run_id,
                 "handler": handler, "resultPath": str(result_path), "spec": spec,
-                "row": item, "data": data}
+                "row": item, "data": data, "input": payload}
     return None
 
 
@@ -804,6 +850,25 @@ def _checked_spec(make, handler):
     return spec, None
 
 
+def _prepared_input(handler, make):
+    """(payload, None) for the input.json of the run a handler or a job asks
+    for, else (None, why): its input raised, or returned something that is
+    not an object plain JSON can carry. (None, None) when it has no input.
+    Nothing is written here: the file waits for admission (_run)."""
+    if handler.get("input") is None:
+        return None, None
+    try:
+        payload = make()
+    except Exception as e:
+        return None, f"input raised: {type(e).__name__}: {e}"
+    if not isinstance(payload, dict):
+        return None, "input must return an object"
+    try:                            # also a copy, so the handler keeps no hold on it
+        return json.loads(json.dumps(payload, allow_nan=False)), None
+    except (TypeError, ValueError, RecursionError):
+        return None, "input returned data that is not plain JSON"
+
+
 def _bad_spec_key(spec: dict):
     """The first required key of a handler's spec that is missing or the wrong
     type, else None."""
@@ -843,7 +908,8 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
         # an input that cannot be written fails the tick, not the item.
         folder = Path(work["resultPath"]).parent
         folder.mkdir(parents=True, exist_ok=True)
-        _write_input(path, cfg, work, folder)
+        if work.get("input") is not None:
+            store.write_json(folder / "input.json", work["input"])
     state["run"] = {"id": work["runId"], "stage": work["stage"], "item": work["item"],
                     "startedAt": store.iso(now), "heartbeat": store.iso(now), "pid": None,
                     "timeoutSeconds": spec["timeoutSeconds"], "sessionId": spec["sessionId"],
@@ -916,8 +982,8 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
         # day's record is saved with the state write that clears the run.
         outcome, error, job_note = factory_jobs.settle(path, cfg, state, work, outcome, error,
                                                        stage_result, finished)
-    if is_item and hold is None:
-        state["heldItems"].pop(work["item"], None)
+    if (is_item or is_job) and hold is None:
+        state["heldItems"].pop(_held_key(work["item"], work["stage"]), None)
     verdict, dropped = None, None
     if work["kind"] == "probe" and outcome != "stopped":
         state["lastProbeDay"] = store.iso(now)[:10]
@@ -944,28 +1010,6 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
     _announce_job(path, job_note, finished)
     return {"outcome": "ran", "run": work["runId"], "stage": work["stage"],
             "item": work["item"], "result": outcome}
-
-
-def _write_input(path, cfg, work, folder: Path) -> None:
-    """Write what the handler's or job's `input` returns as input.json in
-    the run's folder. Anything input raises, or a value JSON cannot carry,
-    is a BacklogError, and a write that fails an OSError: both end the tick
-    as a failed tick (lastOutcome "error"), never an attempt."""
-    make = work["handler"].get("input")
-    if make is None:
-        return
-    try:                            # copies: the run's validate sees the data unchanged
-        if work["kind"] == "job":
-            payload = make(cfg, copy.deepcopy(work["row"]), path)
-        else:
-            payload = make(copy.deepcopy(work["row"]), cfg, copy.deepcopy(work["data"]))
-        if not isinstance(payload, dict):
-            raise TypeError("input must return an object")
-        json.dumps(payload, allow_nan=False)
-    except Exception as e:
-        raise core.BacklogError(f"the input of {work['runId']} could not be prepared: "
-                                f"{type(e).__name__}: {e}") from None
-    store.write_json(folder / "input.json", payload)
 
 
 def _announce_job(path, note, now) -> None:
@@ -1342,7 +1386,8 @@ def _kill_run(run, now: datetime) -> bool:
 def _recover(path, cfg, state, now) -> None:
     """A run still recorded while a new tick holds the lock was left by a tick
     that died. End it and say so. An item's run is a failed attempt of the
-    item; a job's (state["run"]["job"]) one failed attempt of the job today."""
+    item; a job's (state["run"]["job"]) one failed attempt of the job today,
+    unless it started on an earlier UTC day: then nothing is counted."""
     run = state.get("run")
     if not run:
         state["run"] = None
@@ -1359,12 +1404,23 @@ def _recover(path, cfg, state, now) -> None:
         # the next tick tries again, so the attempt is never lost.
         note = _settle(path, cfg, {"stage": stage, "item": item},
                        "failed", "the launcher died during the run", None, now)[2]
-    elif isinstance(job, str) and job:
+    elif isinstance(job, str) and job and not _earlier_day(info.get("startedAt"), now):
+        # A run from an earlier UTC day is not today's attempt: dropped,
+        # with the run-abandoned event above.
         gave_up = factory_jobs.failed(cfg, state, job, "the launcher died during the run", now)
     state["run"] = None
     store.save_state(path, state)
     _announce(path, note, item, stage, now)
     _announce_job(path, ([gave_up] if gave_up else [], None), now)
+
+
+def _earlier_day(at, now) -> bool:
+    """True when the time `at` (a run record's startedAt) falls on a UTC day
+    before now's. A time that cannot be read is not earlier."""
+    try:
+        return store.parse_iso(at).date() < now.astimezone(timezone.utc).date()
+    except (TypeError, ValueError):
+        return False
 
 
 def _upkeep(path, cfg, state, now) -> None:
@@ -1406,7 +1462,9 @@ def _upkeep(path, cfg, state, now) -> None:
         except (core.BacklogError, OSError) as e:
             events.append(path, "upkeep-failed", now=now, error=str(e))
         else:
-            state["heldItems"] = {k: v for k, v in state["heldItems"].items() if k in present}
+            # A job's count (JOB_KEY) is no item's: kept.
+            state["heldItems"] = {k: v for k, v in state["heldItems"].items()
+                                  if k in present or k.startswith(JOB_KEY)}
     if store.groomed_path(path).exists():
         try:
             intake.forget_closed(path, core.load(path))
@@ -1492,7 +1550,7 @@ def _clear_operator_hold(path, by: str, now):
         return None
     state["hold"] = None
     # Nothing is charged for a hold the operator ended, and nothing counts toward it.
-    _forget_held(state, hold.get("item"))
+    _forget_held(state, _held_key(hold.get("item"), hold.get("stage")))
     store.save_state(path, state)
     events.append(path, "hold-cleared", now=now, kind=hold["kind"], by=by)
     return hold

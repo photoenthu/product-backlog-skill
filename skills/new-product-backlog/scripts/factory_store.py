@@ -83,7 +83,7 @@ EMPTY_STATE = {
     "lastUpkeepDay": None,     # UTC date of the last log upkeep
     "hold": None,              # factory_governor hold record while the factory pauses itself
     "shareReported": None,     # the week a share overrun was last logged
-    "heldItems": {},           # {item id: {"kind", "count"}}: holds an item's own runs raised
+    "heldItems": {},           # {item id or "job:<name>": {"kind", "count"}}: own runs' holds
     "suspect": None,           # {"item", "stage", "error", "run", "at"}: a failure the probe judges
     "pendingMeter": None,      # {"reading", "model", "at"}: a reading the meter file did not take
     "daily": None,             # {"day", ...}: what the day's front-half cycle has done

@@ -12,8 +12,10 @@ A job is a dict:
               until the job has succeeded or given up today.
   "spec":     (cfg, result_path) -> dict
               The run to start, as a stage handler's spec.
-  "input":    optional. (cfg, data, backlog_path) -> dict, written by the
-              engine as input.json beside result_path after admission.
+  "input":    optional. (cfg, data, backlog_path) -> dict. Asked right
+              after spec; the engine writes it as input.json beside
+              result_path after admission. A raise or a value plain JSON
+              cannot carry is a failed attempt of the job.
   "result":   optional, as for a stage handler: "structured" takes the
               run's structured_output (the spec sets jsonSchema).
   "validate": (result, data) -> list[str]
@@ -25,6 +27,9 @@ A job is a dict:
               fields]], "commit": line or None, "state": {...}}; the engine
               writes the events, commits the line and merges the state keys
               named in JOB_STATE_KEYS into the tick's state.
+              finish must be safe to apply twice: a tick that dies after
+              finish saved the backlog and before the state save runs the
+              job again.
 
 A job belongs to no item, so nothing is ever parked. Its failures are
 counted for the day in state["daily"]:
@@ -180,13 +185,21 @@ def read_finish(answer):
     return found, line, plain(updates, "finish")
 
 
+# Event types the engine writes itself, and the ledger or recovery reads.
+ENGINE_EVENTS = ("run-started", "run-finished", "run-abandoned", "attempt-dropped",
+                 "state-reset", "hold-set", "hold-cleared")
+
+
 def event_pair(value, who: str):
     """(type, fields) from [type, fields], checked so that writing it cannot
-    fail: a non-empty type, fields that are plain JSON and do not name a key
-    the event log owns. Raises BadFinish naming `who`."""
+    fail: a non-empty type that is not one of ENGINE_EVENTS, fields that are
+    plain JSON and do not name a key the event log owns. Raises BadFinish
+    naming `who`."""
     if not (isinstance(value, (list, tuple)) and len(value) == 2
             and isinstance(value[0], str) and value[0].strip() and isinstance(value[1], dict)):
         raise BadFinish(f"{who}'s event must be [type, fields]")
+    if value[0] in ENGINE_EVENTS:
+        raise BadFinish(f"{who}'s event may not be {value[0]}, which the engine writes")
     fields = plain(value[1], who)
     taken = [k for k in fields if k in RESERVED_FIELDS]
     if taken:
