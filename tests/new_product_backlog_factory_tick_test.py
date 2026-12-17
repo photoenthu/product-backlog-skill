@@ -20,6 +20,7 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 import core  # noqa: E402
 import factory  # noqa: E402
 import factory_events as events  # noqa: E402
+import factory_governor as governor  # noqa: E402
 import factory_machine as machine  # noqa: E402
 import factory_store as store  # noqa: E402
 
@@ -31,17 +32,33 @@ USAGE = {"claude-haiku-5-5": {"inputTokens": 3, "outputTokens": 1, "cacheReadInp
 NO_PROBE = dict(store.DEFAULT_CONFIG["probe"], enabled=False)
 
 
-def good(answer="OK"):
-    """What factory_runner.run returns for a run that worked."""
-    return {"exitCode": 0, "timedOut": False, "durationMs": 5, "error": None, "stderr": "",
+def good(answer="OK", **extra):
+    """What factory_runner.run returns for a run that worked. `extra` sets
+    meter, firstMeter, violation or tooLarge."""
+    done = {"exitCode": 0, "timedOut": False, "durationMs": 5, "error": None, "stderr": "",
             "result": {"type": "result", "subtype": "success", "is_error": False,
                        "result": answer, "total_cost_usd": 0.01,
-                       "credential_expires_at": "2027-01-08T12:00:00Z", "modelUsage": USAGE}}
+                       "credential_expires_at": "2027-01-08T12:00:00Z", "modelUsage": USAGE},
+            "meter": None, "firstMeter": None, "violation": None, "tooLarge": False}
+    done.update(extra)
+    return done
 
 
-def bad(error="run failed: error_max_turns", timed_out=False):
-    return {"exitCode": 1, "timedOut": timed_out, "durationMs": 5, "error": error,
-            "stderr": "", "result": None}
+def bad(error="run failed: error_max_turns", timed_out=False, **extra):
+    done = {"exitCode": 1, "timedOut": timed_out, "durationMs": 5, "error": error,
+            "stderr": "", "result": None,
+            "meter": None, "firstMeter": None, "violation": None, "tooLarge": False}
+    done.update(extra)
+    return done
+
+
+def info(util=0.12, status="allowed", window="seven_day", resets=None):
+    """A raw rate_limit_info, as the stream carries it."""
+    epoch = int((resets or NOW + timedelta(days=3)).timestamp())
+    return {"status": status, "rateLimitType": window, "resetsAt": epoch,
+            "isUsingOverage": False,
+            "unifiedWindows": {window: {"utilization": util, "resetsAt": epoch,
+                                        "status": status}}}
 
 
 class Project(unittest.TestCase):
@@ -192,7 +209,7 @@ class ProbeTest(Project):
         self.assertEqual(self.tick(now=NOW + timedelta(days=1))["outcome"], "ran")
         self.assertEqual(len(self.specs), 2)
 
-    def test_a_failed_probe_is_recorded_and_not_retried_that_day(self):
+    def test_a_failed_probe_is_recorded_and_not_retried_at_once(self):
         result = self.tick(self.runner(bad("run failed: authentication_error")))
         self.assertEqual(result["result"], "failed")
         probe = self.state()["probe"]
@@ -205,9 +222,11 @@ class ProbeTest(Project):
         self.assertEqual(result["result"], "timeout")
         self.assertFalse(self.state()["probe"]["ok"])
 
-    def test_a_wrong_answer_fails(self):
-        self.assertEqual(self.tick(self.runner(good("Sure! OK")))["result"], "failed")
-        self.assertEqual(self.state()["probe"]["error"], "the probe did not answer OK")
+    def test_any_answer_passes(self):
+        # The reply's text is not examined: a result object is the proof.
+        self.assertEqual(self.tick(self.runner(good("Sure! OK")))["result"], "ok")
+        probe = self.state()["probe"]
+        self.assertEqual((probe["ok"], probe["error"]), (True, None))
 
     def test_the_run_is_visible_while_it_is_going(self):
         seen = {}
@@ -1202,6 +1221,431 @@ class MachineRunTest(Sleeper):
             self.assertEqual(self.tick(now=NOW + timedelta(minutes=1))["outcome"], "disabled")
         failed = [e for e in events.recent(self.path, 50) if e["type"] == "machine-failed"]
         self.assertEqual([e["error"] for e in failed], ["disk full"])
+
+
+# ---------------------------------------------------------- the governor ----
+
+def login_refused():
+    """An item run the API turned away: HTTP 401."""
+    return bad("run failed: exit 1", result={
+        "type": "result", "subtype": "success", "is_error": True,
+        "result": "Invalid API key", "api_error_status": 401, "total_cost_usd": 0})
+
+
+CONNECTORS = {"kind": "connectors",
+              "detail": "the run loaded MCP server(s) it was not given: gmail"}
+
+
+class Governed(Project):
+    """A switched-on factory with the probe enabled, item A at groom, and
+    helpers that set the meter, the last probe and a hold by hand."""
+
+    add = StageTest.add
+    writes = StageTest.writes
+    factory_of = StageTest.factory_of
+
+    def setUp(self):
+        super().setUp()
+        self.configure(enabled=True)
+        self.a = self.add("A")
+        self.stages = {"groom": handler()}
+
+    def go(self, runner=None, now=NOW):
+        return self.tick(runner or self.writes(), now=now, stages=self.stages)
+
+    def probed(self, at=NOW - timedelta(minutes=5)):
+        state = self.state()
+        state["lastProbeDay"] = store.iso(at)[:10]
+        state["probe"] = {"at": store.iso(at), "ok": True, "error": None,
+                          "credentialExpiresAt": None}
+        store.save_state(self.path, state)
+
+    def put_meter(self, util=0.1, at=NOW - timedelta(minutes=1), status="allowed",
+                  resets=NOW + timedelta(days=3)):
+        self.machine_dir.mkdir(parents=True, exist_ok=True)
+        store.write_json(self.machine_dir / "meter.json", {
+            "version": 1, "byModel": {}, "overage": None, "samples": {},
+            "windows": {"seven_day": {"utilization": util, "resetsAt": store.iso(resets),
+                                      "status": status, "at": store.iso(at)}}})
+
+    def meter(self):
+        return json.loads((self.machine_dir / "meter.json").read_text())
+
+    def put_hold(self, kind, next_probe=None, detail="by hand"):
+        state = self.state()
+        state["hold"] = {"kind": kind, "since": store.iso(NOW), "detail": detail,
+                         "until": None, "tries": 1,
+                         "nextProbeAt": store.iso(next_probe) if next_probe else None}
+        store.save_state(self.path, state)
+
+    def configure_governor(self, **changes):
+        cfg = store.load_config(self.path)
+        for key, value in changes.items():
+            cfg["governor"][key] = value
+        store.save_config(self.path, cfg)
+
+    def of_type(self, kind):
+        return [e for e in reversed(events.recent(self.path, 500)) if e["type"] == kind]
+
+
+class ProbeVerdictTest(unittest.TestCase):
+    def test_a_result_with_any_text_passes(self):
+        for answer in ("OK", "Sure! OK", "", "no"):
+            self.assertEqual(factory.probe_verdict(good(answer)), (True, None), answer)
+
+    def test_an_error_a_timeout_and_no_result_fail(self):
+        self.assertEqual(factory.probe_verdict(bad("run failed: authentication_error")),
+                         (False, "run failed: authentication_error"))
+        self.assertEqual(factory.probe_verdict(bad(None, timed_out=True)),
+                         (False, "the probe timed out"))
+        self.assertEqual(factory.probe_verdict(bad(None)),
+                         (False, "the probe returned no result"))
+        self.assertEqual(factory.probe_verdict(good(result={})),
+                         (False, "the probe returned no result"))
+
+    def test_the_probe_starts_without_skills(self):
+        cfg = store.DEFAULT_CONFIG
+        with tempfile.TemporaryDirectory() as d:
+            spec = factory.probe_spec(Path(d) / "product-backlog.json", cfg)
+        self.assertIs(spec["noSkills"], True)
+
+
+class MeterTest(Governed):
+    def test_a_probe_writes_the_meter_and_says_so(self):
+        result = self.tick(self.runner(good(meter=info(0.12), firstMeter=info(0.12))))
+        self.assertEqual((result["stage"], result["result"]), ("probe", "ok"))
+        meter = self.meter()
+        self.assertEqual(meter["windows"]["seven_day"]["utilization"], 0.12)
+        self.assertEqual(meter["windows"]["seven_day"]["at"], "2026-12-14T15:00:00Z")
+        self.assertEqual(meter["byModel"]["haiku"]["windows"], ["seven_day"])
+        read = self.of_type("meter-read")
+        self.assertEqual([(e["model"], e["windows"]) for e in read],
+                         [("haiku", {"seven_day": 0.12})])
+
+    def test_a_meter_that_cannot_be_written_does_not_change_the_outcome(self):
+        with mock.patch.object(machine, "update_meter",
+                               side_effect=machine.QueueBusy("the machine's queue is busy")):
+            result = self.tick(self.runner(good(meter=info(0.12))))
+        self.assertEqual(result["result"], "ok")
+        self.assertTrue(self.state()["probe"]["ok"])
+        self.assertEqual([e["error"] for e in self.of_type("meter-failed")],
+                         ["the machine's queue is busy"])
+        self.assertEqual(self.of_type("meter-read"), [])
+
+    def test_a_run_with_no_reading_writes_no_meter(self):
+        self.tick(self.runner(good()))
+        self.assertFalse((self.machine_dir / "meter.json").exists())
+        self.assertEqual(self.of_type("meter-read"), [])
+
+
+class HoldTest(Governed):
+    def test_a_failed_probe_holds_until_a_later_probe_passes(self):
+        result = self.go(self.runner(bad("run failed: authentication_error")))
+        self.assertEqual((result["stage"], result["result"]), ("probe", "failed"))
+        hold = self.state()["hold"]
+        self.assertEqual((hold["kind"], hold["nextProbeAt"], hold["tries"]),
+                         ("login", "2026-12-14T15:10:00Z", 1))
+        self.assertEqual([e["kind"] for e in self.of_type("hold-set")], ["login"])
+
+        later = self.go(now=NOW + timedelta(minutes=5))
+        self.assertEqual(later["outcome"], "hold")
+        self.assertTrue(later["detail"].startswith("login: "))
+        self.assertEqual(len(self.specs), 1)
+
+        again = self.go(self.runner(good()), now=NOW + timedelta(minutes=11))
+        self.assertEqual((again["stage"], again["result"]), ("probe", "ok"))
+        self.assertIsNone(self.state()["hold"])
+        cleared = self.of_type("hold-cleared")
+        self.assertEqual([(e["kind"], e["by"]) for e in cleared], [("login", "probe")])
+
+        work = self.go(now=NOW + timedelta(minutes=12))
+        self.assertEqual((work["outcome"], work["item"]), ("ran", self.a))
+
+    def test_an_item_turned_away_by_the_login_is_held_not_failed(self):
+        self.probed()
+        result = self.go(self.runner(login_refused()))
+        self.assertEqual((result["item"], result["result"]), (self.a, "held"))
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        self.assertEqual(self.factory_of(self.a)["stage"], "groom")
+        self.assertEqual(self.state()["hold"]["kind"], "login")
+        self.assertIsNone(self.state()["run"])
+        finished = self.of_type("run-finished")[-1]
+        self.assertEqual((finished["outcome"], finished["hold"]), ("held", "login"))
+        self.assertEqual(finished["error"], "the login was refused (HTTP 401)")
+        self.assertNotIn("stage-failed", self.types())
+
+    def test_a_connectors_hold_waits_for_the_operator(self):
+        self.probed()
+        result = self.go(self.runner(bad(CONNECTORS["detail"], violation=CONNECTORS)))
+        self.assertEqual(result["result"], "held")
+        hold = self.state()["hold"]
+        self.assertEqual((hold["kind"], hold["nextProbeAt"]), ("connectors", None))
+        for minutes in (10, 60, 24 * 60, 48 * 60):          # the daily probe is refused too
+            self.assertEqual(self.go(now=NOW + timedelta(minutes=minutes))["outcome"], "hold")
+        self.assertEqual(len(self.specs), 1)
+        self.assertEqual(self.types().count("tick-refused"), 1)
+        resumed = factory.resume(self.path, "test", NOW + timedelta(days=2))
+        self.assertEqual(resumed["holdCleared"], True)
+        after = self.go(self.runner(good()), now=NOW + timedelta(days=2, minutes=10))
+        self.assertEqual((after["outcome"], after["stage"]), ("ran", "probe"))
+
+    def test_a_rejected_window_holds_until_it_resets_then_probes(self):
+        self.probed()
+        resets = NOW + timedelta(hours=2)
+        result = self.go(self.runner(bad("run failed: exit 1",
+                                         meter=info(1.0, "rejected", resets=resets))))
+        self.assertEqual(result["result"], "held")
+        hold = self.state()["hold"]
+        self.assertEqual((hold["kind"], hold["until"], hold["nextProbeAt"]),
+                         ("limit", store.iso(resets), store.iso(resets)))
+        self.assertEqual(self.go(now=NOW + timedelta(hours=1))["outcome"], "hold")
+        self.assertEqual(self.go(now=NOW + timedelta(hours=1, minutes=59))["outcome"], "hold")
+        self.assertEqual(len(self.specs), 1)
+        probe = self.go(self.runner(good()), now=NOW + timedelta(hours=2, minutes=1))
+        self.assertEqual((probe["stage"], probe["result"]), ("probe", "ok"))
+        self.assertIsNone(self.state()["hold"])
+        self.assertEqual(self.go(now=NOW + timedelta(hours=2, minutes=2))["item"], self.a)
+
+    def test_a_hold_that_lasts_past_midnight_does_not_probe_early(self):
+        self.probed()
+        resets = NOW + timedelta(days=2)
+        self.go(self.runner(bad("run failed: exit 1",
+                                meter=info(1.0, "rejected", resets=resets))))
+        self.assertEqual(self.go(now=NOW + timedelta(days=1))["outcome"], "hold")
+        self.assertEqual(len(self.specs), 1)
+
+    def test_a_stopped_run_sets_no_hold_and_writes_no_meter(self):
+        self.probed()
+
+        def during(spec, on_start, on_heartbeat):
+            store.set_stop(self.path, "test", NOW)
+
+        done = login_refused()
+        done["meter"] = info(1.0, "rejected")
+        result = self.go(self.runner(done, during=during))
+        self.assertEqual(result["result"], "stopped")
+        self.assertIsNone(self.state()["hold"])
+        self.assertFalse((self.machine_dir / "meter.json").exists())
+        self.assertEqual(self.of_type("meter-read") + self.of_type("hold-set"), [])
+
+    def test_an_event_log_that_fails_after_the_run_does_not_change_its_outcome(self):
+        self.probed()
+        real = events.append
+
+        def append(path, type_, now=None, **fields):
+            if type_ in ("meter-read", "hold-set"):
+                raise OSError("disk full")
+            return real(path, type_, now=now, **fields)
+
+        done = login_refused()
+        done["meter"] = info(0.3)
+        with mock.patch.object(events, "append", append):
+            result = self.go(self.runner(done))
+        self.assertEqual(result["result"], "held")
+        self.assertEqual(self.state()["hold"]["kind"], "login")
+        self.assertIsNone(self.state()["run"])
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+
+    def test_output_too_large_is_the_items_failure(self):
+        self.probed()
+        result = self.go(self.runner(bad("the run's output passed 200 MB", tooLarge=True)))
+        self.assertEqual(result["result"], "failed")
+        self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
+        self.assertIsNone(self.state()["hold"])
+
+    def test_a_good_item_run_whose_reading_hits_the_limit_still_advances(self):
+        self.probed()
+        result = self.go(self.writes(done=good(meter=info(1.0, "rejected"))))
+        self.assertEqual(result["result"], "ok")
+        self.assertEqual(self.factory_of(self.a)["stage"], "triage")
+        self.assertEqual(self.state()["hold"]["kind"], "limit")
+        self.assertEqual(self.of_type("run-finished")[-1]["hold"], "limit")
+
+    def test_with_the_probe_off_a_probe_hold_ends_at_its_time(self):
+        self.configure(probe=NO_PROBE)
+        self.put_hold("login", next_probe=NOW + timedelta(minutes=10))
+        self.assertEqual(self.go(now=NOW + timedelta(minutes=5))["outcome"], "hold")
+        self.assertEqual(self.go(now=NOW + timedelta(minutes=11))["item"], self.a)
+        cleared = self.of_type("hold-cleared")
+        self.assertEqual([(e["kind"], e["by"]) for e in cleared], [("login", "time")])
+
+    def test_with_the_probe_off_an_operator_hold_stays(self):
+        self.configure(probe=NO_PROBE)
+        self.put_hold("overage")
+        self.assertEqual(self.go(now=NOW + timedelta(days=3))["outcome"], "hold")
+        self.assertEqual(self.of_type("hold-cleared"), [])
+
+    def test_a_later_probe_failure_keeps_an_operator_hold(self):
+        self.put_hold("api-billing")
+        state = self.state()
+        hold = factory.absorb(self.path, store.load_config(self.path), state,
+                              bad("run failed: authentication_error"), "haiku", NOW, True)
+        self.assertEqual(hold["kind"], "api-billing")
+        self.assertEqual(state["hold"]["kind"], "api-billing")
+
+
+class FreshnessTest(Governed):
+    def test_a_stale_meter_is_read_by_a_probe_before_the_item(self):
+        self.probed(NOW - timedelta(minutes=40))
+        first = self.go(self.runner(good()))
+        self.assertEqual(first["stage"], "probe")
+        second = self.go(now=NOW + timedelta(minutes=1))
+        self.assertEqual(second["item"], self.a)       # no reading came, but a probe just ran
+
+    def test_after_a_recent_probe_the_item_runs_on_what_is_known(self):
+        self.probed(NOW - timedelta(minutes=5))
+        self.assertEqual(self.go()["item"], self.a)
+        self.assertEqual(len(self.specs), 1)
+
+    def test_a_fresh_meter_needs_no_probe(self):
+        self.probed(NOW - timedelta(hours=3))
+        self.put_meter(0.1, at=NOW - timedelta(minutes=10))
+        self.assertEqual(self.go()["item"], self.a)
+
+    def test_with_nothing_waiting_no_probe_is_run_for_the_meter(self):
+        self.probed(NOW - timedelta(hours=3))
+        self.stages = {}
+        self.assertEqual(self.go()["outcome"], "idle")
+
+
+class ReserveTest(Governed):
+    def test_a_fresh_reading_over_the_reserve_refuses_the_item(self):
+        self.probed()
+        self.put_meter(0.85)
+        result = self.go()
+        self.assertEqual(result["outcome"], "reserve")
+        self.assertIn("seven_day is at 85%", result["detail"])
+        self.assertEqual(self.specs, [])
+        self.assertEqual(self.state()["refused"]["check"], "reserve")
+
+    def test_the_probe_is_not_refused_by_the_reserve(self):
+        self.probed(NOW - timedelta(days=1))           # the daily probe is due
+        self.put_meter(0.85)
+        result = self.go(self.runner(good()))
+        self.assertEqual((result["outcome"], result["stage"]), ("ran", "probe"))
+
+    def test_under_the_reserve_the_item_runs(self):
+        self.probed()
+        self.put_meter(0.5)
+        self.assertEqual(self.go()["item"], self.a)
+
+
+class ShareTest(Governed):
+    def setUp(self):
+        super().setUp()
+        self.probed()
+        self.put_meter(0.1)
+        # This week: 8 dollars on opus already. The item's cap is 5.
+        events.append(self.path, "run-finished", now=NOW - timedelta(hours=1), stage="groom",
+                      model="opus", outcome="ok",
+                      usage={"claude-opus-5": {"costUSD": 8.0}})
+
+    def share(self, mode, rate=0.5):
+        self.configure_governor(share={"mode": mode, "default": 20, "models": {}},
+                                ratePerPoint={"seven_day": rate} if rate else {})
+
+    def test_mode_on_refuses_an_item_over_its_share(self):
+        self.share("on")                               # 20 points x $0.50 = $10
+        result = self.go()
+        self.assertEqual(result, {"outcome": "share",
+                                  "detail": "opus has used $8.00 of about $10.00 this week"})
+        self.assertEqual(self.specs, [])
+
+    def test_mode_report_runs_and_says_so_once_a_week(self):
+        self.share("report")                           # runs that write no result: A stays
+        self.assertEqual(self.go(self.runner())["item"], self.a)
+        self.assertEqual(self.go(self.runner(), now=NOW + timedelta(minutes=10))["item"], self.a)
+        said = self.of_type("share-would-refuse")
+        self.assertEqual([(e["family"], e["usedUsd"], e["allowedUsd"]) for e in said],
+                         [("opus", 8.0, 10.0)])
+        week_end = store.iso(NOW + timedelta(days=3))
+        self.assertEqual(self.state()["shareReported"], "opus:" + week_end)
+
+    def test_with_no_rate_nothing_is_refused(self):
+        for n, mode in enumerate(("on", "report")):
+            with self.subTest(mode=mode):
+                self.share(mode, rate=None)
+                result = self.go(self.runner(), now=NOW + timedelta(minutes=10 * n))
+                self.assertEqual((result["outcome"], result["item"]), ("ran", self.a))
+        self.assertEqual(self.of_type("share-would-refuse"), [])
+
+    def test_mode_off_never_looks(self):
+        self.share("off")
+        self.assertEqual(self.go()["item"], self.a)
+        self.assertEqual(self.of_type("share-would-refuse"), [])
+
+
+class GovernorOrderTest(Governed):
+    def other(self):
+        return self.root / "other" / "docs" / "backlog" / "product-backlog.json"
+
+    def test_switched_off_comes_before_a_hold(self):
+        self.configure(enabled=False)
+        self.put_hold("connectors")
+        self.assertEqual(self.go()["outcome"], "disabled")
+
+    def test_a_hold_comes_before_a_blackout_window(self):
+        self.configure(blackout=MARKET)
+        self.put_hold("connectors")
+        self.assertEqual(self.go()["outcome"], "hold")
+
+    def test_the_reserve_comes_before_the_machine_slot(self):
+        self.probed()
+        self.put_meter(0.85)
+        with machine.turn(self.other(), "other", NOW, 10) as turn:
+            self.assertTrue(turn["held"])
+            self.assertEqual(self.go()["outcome"], "reserve")
+        queue = json.loads((self.machine_dir / "queue.json").read_text())
+        self.assertNotIn(str(self.path), queue["waiting"])
+
+    def test_a_factory_refused_by_the_governor_leaves_the_machine_queue(self):
+        self.probed()
+        self.put_meter(0.5)
+        with machine.turn(self.other(), "other", NOW, 10):
+            self.assertEqual(self.go()["outcome"], "machine")
+        self.put_meter(0.85, at=NOW)
+        self.assertEqual(self.go(now=NOW + timedelta(minutes=10))["outcome"], "reserve")
+        queue = json.loads((self.machine_dir / "queue.json").read_text())
+        self.assertNotIn(str(self.path), queue["waiting"])
+
+
+class GovernorRecordTest(Governed):
+    def test_the_run_record_and_events_carry_the_model_and_cap(self):
+        self.probed()
+        seen = {}
+
+        def during(spec, on_start, on_heartbeat):
+            seen.update(store.load_state(self.path)["run"])
+            Path(spec["resultPath"]).write_text("{}")
+
+        self.go(self.runner(during=during))
+        self.assertEqual((seen["model"], seen["capUsd"]), ("opus", 5))
+        started = self.of_type("run-started")[-1]
+        finished = self.of_type("run-finished")[-1]
+        self.assertEqual((started["model"], started["capUsd"]), ("opus", 5))
+        self.assertEqual(finished["capUsd"], 5)
+        self.assertNotIn("hold", finished)
+
+    def test_an_abandoned_run_is_charged_its_cap(self):
+        self.configure(probe=NO_PROBE)
+        self.stages = {}
+        state = self.state()
+        state["run"] = {"id": "r", "stage": "groom", "item": self.a,
+                        "startedAt": "2026-12-14T14:00:00Z", "heartbeat": "2026-12-14T14:00:30Z",
+                        "pid": None, "timeoutSeconds": 900, "sessionId": "x",
+                        "model": "opus", "capUsd": 5}
+        store.save_state(self.path, state)
+        self.go()
+        abandoned = self.of_type("run-abandoned")[0]
+        self.assertEqual((abandoned["model"], abandoned["capUsd"]), ("opus", 5))
+        spent = governor.ledger(self.path, NOW - timedelta(hours=1), NOW + timedelta(hours=1))
+        self.assertEqual(spent["opus"], {"costUsd": 5.0, "estimatedUsd": 5.0, "runs": 1})
+
+    def test_an_idle_tick_computes_no_ledger(self):
+        self.configure(probe=NO_PROBE)
+        self.stages = {}
+        with mock.patch.object(governor, "ledger", side_effect=AssertionError("ledger")):
+            self.assertEqual(self.go()["outcome"], "idle")
 
 
 if __name__ == "__main__":

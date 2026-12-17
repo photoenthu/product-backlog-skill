@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -67,11 +68,56 @@ class StopTest(Project):
         self.assertEqual(store.stopped(self.path),
                          {"at": "2026-12-14T15:00:00Z", "by": "editor"})
         self.assertEqual(factory.resume(self.path, "editor", NOW),
-                         {"stopped": False, "cleared": True})
+                         {"stopped": False, "cleared": True, "holdCleared": False,
+                          "busy": False})
         self.assertEqual(factory.resume(self.path, "editor", NOW),
-                         {"stopped": False, "cleared": False})
+                         {"stopped": False, "cleared": False, "holdCleared": False,
+                          "busy": False})
         self.assertIsNone(store.stopped(self.path))
         self.assertEqual(self.types(), ["stopped", "resumed"])
+
+    def put_hold(self, kind):
+        state = store.load_state(self.path)
+        state["hold"] = {"kind": kind, "since": store.iso(NOW), "detail": "d", "until": None,
+                         "nextProbeAt": None, "tries": 1}
+        store.save_state(self.path, state)
+
+    def test_resume_clears_a_hold_only_the_operator_can_end(self):
+        for kind in ("api-billing", "overage", "connectors"):
+            with self.subTest(kind=kind):
+                self.put_hold(kind)
+                self.assertEqual(factory.resume(self.path, "editor", NOW),
+                                 {"stopped": False, "cleared": False, "holdCleared": True,
+                                  "busy": False})
+                self.assertIsNone(store.load_state(self.path)["hold"])
+        cleared = [e for e in events.recent(self.path, 50) if e["type"] == "hold-cleared"]
+        self.assertEqual(sorted((e["kind"], e["by"]) for e in cleared),
+                         [("api-billing", "editor"), ("connectors", "editor"),
+                          ("overage", "editor")])
+
+    def test_resume_leaves_a_hold_a_probe_ends(self):
+        self.put_hold("login")
+        self.assertEqual(factory.resume(self.path, "editor", NOW)["holdCleared"], False)
+        self.assertEqual(store.load_state(self.path)["hold"]["kind"], "login")
+        self.assertNotIn("hold-cleared", self.types())
+
+    def test_resume_while_a_tick_holds_the_lock_is_busy(self):
+        self.put_hold("connectors")
+        store.set_stop(self.path, "editor", NOW)
+        with mock.patch.object(factory, "RESUME_LOCK_PAUSE", 0):
+            with store.tick_lock(self.path) as held:
+                self.assertTrue(held)
+                result = factory.resume(self.path, "editor", NOW)
+        self.assertEqual(result, {"stopped": False, "cleared": True, "holdCleared": False,
+                                  "busy": True})
+        self.assertEqual(store.load_state(self.path)["hold"]["kind"], "connectors")
+        self.assertIsNone(store.stopped(self.path))       # the stop switch is still cleared
+
+    def test_resume_on_a_project_without_a_factory_creates_nothing(self):
+        self.assertEqual(factory.resume(self.path, "editor", NOW),
+                         {"stopped": False, "cleared": False, "holdCleared": False,
+                          "busy": False})
+        self.assertFalse(store.factory_dir(self.path).exists())
 
     def test_stop_ends_the_current_run(self):
         child = subprocess.Popen(SLEEPER + ["--session-id", SID], start_new_session=True)

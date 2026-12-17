@@ -188,7 +188,12 @@ def _factory(args, path: Path) -> int:
         return 0
 
     if action == "resume":
-        print("resumed" if factory.resume(path, by="cli")["cleared"] else "was not stopped")
+        result = factory.resume(path, by="cli")
+        print("resumed" if result["cleared"] else "was not stopped")
+        if result["holdCleared"]:
+            print("the hold is cleared")
+        elif result["busy"]:
+            print("a tick is running, so a hold could not be checked; run resume again")
         return 0
 
     if action in ("enable", "disable"):

@@ -12,6 +12,9 @@ SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backl
 CLI = SCRIPTS / "backlog.py"
 # A test process can never start the real claude: see factory_runner.NO_REAL_RUNS_ENV.
 os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
+sys.path.insert(0, str(SCRIPTS))
+
+import factory_store  # noqa: E402
 
 
 def _run(*args, env=None):
@@ -182,6 +185,27 @@ class FactoryCliTest(unittest.TestCase):
         self.assertEqual(self.ok("resume").strip(), "resumed")
         self.assertEqual(self.ok("resume").strip(), "was not stopped")
         self.assertEqual(self.ok("status").splitlines()[0], "factory: idle")
+
+    def put_hold(self, kind):
+        state = factory_store.load_state(self.path)
+        state["hold"] = {"kind": kind, "since": "2026-12-14T15:00:00Z", "detail": "d",
+                         "until": None, "nextProbeAt": None, "tries": 1}
+        factory_store.save_state(self.path, state)
+
+    def test_resume_clears_an_operator_hold(self):
+        self.put_hold("connectors")
+        self.assertEqual(self.ok("resume").splitlines(),
+                         ["was not stopped", "the hold is cleared"])
+        self.assertEqual(self.ok("resume").splitlines(), ["was not stopped"])
+
+    def test_resume_while_a_tick_runs(self):
+        self.put_hold("overage")
+        with factory_store.tick_lock(self.path) as held:
+            self.assertTrue(held)
+            lines = self.ok("resume").splitlines()
+        self.assertEqual(lines, ["was not stopped",
+                                 "a tick is running, so a hold could not be checked; "
+                                 "run resume again"])
 
     def test_a_missing_action_is_a_usage_error(self):
         self.assertEqual(_run("factory", env=self.env).returncode, 2)
