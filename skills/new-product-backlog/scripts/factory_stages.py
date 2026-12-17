@@ -418,9 +418,10 @@ def _git(root, *args, timeout=GIT_TIMEOUT) -> tuple:
     return True, out
 
 
-def _head(root):
-    """HEAD's commit hash, or None."""
-    ok, out = _git(root, "rev-parse", "--verify", "HEAD")
+def current_head(root, timeout=GIT_TIMEOUT):
+    """HEAD's commit hash, or None (git failed, or took longer than
+    `timeout` seconds)."""
+    ok, out = _git(root, "rev-parse", "--verify", "HEAD", timeout=timeout)
     out = out.strip() if ok else ""
     return out if HEX_RE.fullmatch(out) else None
 
@@ -562,7 +563,7 @@ def groom_input(item, cfg, data, backlog_path) -> dict:
                        for other in data["items"]
                        if item["id"] in (other.get("dependencies") or [])],
         "commits": _commits_since(root, item),
-        "head": _head(root),
+        "head": current_head(root),
         "profilePath": None,
         "goalsPath": None,
         "groomBasis": {"item": _item_hash(item), "neighbours": _near_hash(near), "near": near},
@@ -901,19 +902,33 @@ def groom_basis(item, data, root, paths=()) -> dict:
     """What a groom saw, as the groom record keeps it: two hashes (see
     basis_hashes), HEAD (None when git fails) and the brief's likely files."""
     mine, near = basis_hashes(item, data)
-    return {"item": mine, "neighbours": near, "head": _head(root), "paths": list(paths)}
+    return {"item": mine, "neighbours": near, "head": current_head(root), "paths": list(paths)}
 
 
-def _commit_signal(root, head, paths):
+def item_signal(item, data, basis):
+    """"the item changed" or "an adjacent item changed" when the item, or an
+    item it depends on or that depends on it, differs from what the groom
+    saw (`basis`, the groom record's), else None. In memory: no git."""
+    mine, near = basis_hashes(item, data)
+    if mine != basis.get("item"):
+        return "the item changed"
+    if near != basis.get("neighbours"):
+        return "an adjacent item changed"
+    return None
+
+
+def commit_signal(root, head, paths, deadline=None):
     """Why the project changed where the item lives since `head`, or None.
     "a commit touched <path>" names the first likely file a commit after
     `head` touched ("one of the likely files" when time ran out naming it);
     "the history changed" when `head` is no longer in the repository. None
     when there is no head or no path, or git fails for any other reason.
-    All within one GIT_TIMEOUT."""
+    All within one GIT_TIMEOUT, and before `deadline` (a time.monotonic()
+    value) when one is given."""
     if not (isinstance(head, str) and HEX_RE.fullmatch(head)) or not paths:
         return None
-    deadline = time.monotonic() + GIT_TIMEOUT
+    deadline = min(time.monotonic() + GIT_TIMEOUT,
+                   deadline if deadline is not None else float("inf"))
 
     def run(*args):
         left = deadline - time.monotonic()
@@ -983,13 +998,11 @@ def _regroom(item, cfg, data, root, now) -> tuple:
     basis = groom.get("basis")
     if not isinstance(basis, dict):
         return "the last groom kept no basis", None
-    mine, near = basis_hashes(item, data)
-    if mine != basis.get("item"):
-        return "the item changed", None
-    if near != basis.get("neighbours"):
-        return "an adjacent item changed", None
+    signal = item_signal(item, data, basis)
+    if signal is not None:
+        return signal, None
     paths = [p for p in basis.get("paths") or [] if isinstance(p, str)]
-    signal = _commit_signal(root, basis.get("head"), paths)
+    signal = commit_signal(root, basis.get("head"), paths)
     if signal is not None:
         return signal, None
     return None, f"nothing changed since {groom['at'][:10]}"
@@ -1024,13 +1037,38 @@ def place_after_groom(item, cfg, now=None) -> dict:
                                                       "reasons": [f"groom-{verdict}"]}}}
 
 
+GROOM_EDITED = ("name", "description", "dependencies", "notes")
+
+
+def groom_edits(item, changes, day: str) -> dict:
+    """The item edits that apply a groom's changes to `item` as it is now.
+    `changes` has the shape of the groom record's pending: the brief, the
+    notes line, the revised fields under "changes", and "status" (shipped
+    with its "commit", or discarded). The revised fields are applied as
+    factory_triage.groomed_item shows them: a model's description goes
+    through without_brief, and the brief (dated `day`) replaces the block.
+    A shipped status adds the commit as an artifact. Only fields that change
+    are returned. The groom stage in mode on and the operator's Accept both
+    apply through here. A brief that cannot be written raises BacklogError."""
+    if changes.get("brief") is not None:
+        try:
+            brief_block(changes["brief"], day)
+        except (KeyError, TypeError, AttributeError) as e:
+            raise core.BacklogError(f"the waiting brief is damaged: {e!r}")
+    view = dict(item, factory={"groom": {"at": day, "pending": changes}})
+    seen = factory_triage.groomed_item(view)
+    edits = {key: seen[key] for key in GROOM_EDITED if seen[key] != item.get(key)}
+    if changes.get("status") == "shipped":
+        edits["status"] = "shipped"
+        edits["artifacts"] = list(item.get("artifacts") or []) + [
+            {"label": "Shipped in", "url": changes["commit"]}]
+    elif changes.get("status") == "discarded":
+        edits["status"] = "discarded"
+    return edits
+
+
 def notes_line(day: str, summary: str) -> str:
     return f"Groomed by the factory on {day}: {_one_line(summary)}"
-
-
-def _with_note(notes: str, line: str) -> str:
-    notes = (notes or "").rstrip()
-    return notes + "\n" + line if notes else line
 
 
 DIGEST_RE = re.compile(r"[0-9a-f]{64}")
@@ -1097,17 +1135,13 @@ def groom_next(item, result, ctx) -> dict:
     deps = list(item.get("dependencies") or [])
     edits, pending = {}, {}
     if mode == "on":
+        additive = {"notes": line,
+                    "changes": {"addDependencies": changes.pop("addDependencies", [])}}
         if brief:
-            edits["description"] = with_brief(item.get("description") or "",
-                                              brief_block(brief, day))
-        added = changes.pop("addDependencies", [])
-        if added:
-            edits["dependencies"] = deps + added
-        edits["notes"] = _with_note(item.get("notes"), line)
+            additive["brief"] = brief
         if verdict == "done":
-            edits["status"] = "shipped"
-            edits["artifacts"] = list(item.get("artifacts") or []) + [
-                {"label": "Shipped in", "url": result["commit"]}]
+            additive.update(status="shipped", commit=result["commit"])
+        edits = groom_edits(item, additive, day)
     else:
         if brief:
             pending["brief"] = copy.deepcopy(brief)

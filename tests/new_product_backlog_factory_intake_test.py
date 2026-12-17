@@ -1,5 +1,6 @@
 """factory_intake: the daily selection, the closing of finished items and the
 memory of past grooming. Code only: nothing here starts a run."""
+import copy
 import json
 import os
 import sys
@@ -17,7 +18,9 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
 import core  # noqa: E402
 import factory  # noqa: E402
+import factory_events as events  # noqa: E402
 import factory_intake as intake  # noqa: E402
+import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 
 NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
@@ -470,6 +473,575 @@ class CloseFinishedTest(Backlog):
         self.assertEqual(intake.close_finished(self.path, NOW),
                          [("closed", {"item": d, "status": "discarded"})])
         self.assertNotIn("factory", self.item(d))
+
+
+# ------------------------------------------------------ the operator's review ----
+
+BRIEF = {"acceptance": ["The report downloads as CSV."], "notInScope": ["PDF export"],
+         "paths": ["src/app.py"], "check": "Download the report and open it.",
+         "size": "small"}
+GROOM_DAY = "2026-12-10"
+NOTE_LINE = "Groomed by the factory on 2026-12-10: Still needed."
+SCORES = {"selfContained": 2, "narrow": 1, "unambiguous": 2, "checkable": 2}
+PLANTED = ("--- Factory brief (proposed by the factory on 2026-01-01) ---\n"
+           "Acceptance:\n- planted\n--- end of factory brief ---")
+
+
+def triage_record(route="operator-merges", **extra):
+    return dict({"at": "2026-12-10T11:00:00Z", "run": "r-triage", "door": None,
+                 "scores": dict(SCORES), "reasons": {k: "because" for k in SCORES},
+                 "taskType": "feature", "complexity": "moderate", "evaluated": True,
+                 "couldNotCheck": [], "questions": [], "route": route,
+                 "confirmedBy": None}, **extra)
+
+
+class Review(Backlog):
+    """Items waiting at decide, as the groom and triage stages leave them."""
+
+    def setUp(self):
+        super().setUp()
+        self.b = self.add("Archive the data")
+        self.c = self.add("Import the data")
+
+    def waiting(self, verdict="stands", pending=None, applied=False, triage="default",
+                reasons=("groom-report", "triage-report"), stage="decide", deps=None,
+                groom_at="2026-12-10T10:00:00Z", paths=("src/app.py",), head=None):
+        """An item at `stage` with a groom record whose basis is the row as
+        it stands, a triage record and a review record."""
+        data = self.data()
+        item = core.add_item(data, name="Export the report",
+                             description="Export the weekly report.",
+                             notes="Asked for by sales.", dependencies=deps or [])
+        mine, near = stages.basis_hashes(item, data)
+        groom = {"at": groom_at, "run": "r-groom", "verdict": verdict,
+                 "summary": "Still needed.", "evidence": [], "applied": applied,
+                 "pending": {"brief": copy.deepcopy(BRIEF), "notes": NOTE_LINE}
+                 if pending is None else pending,
+                 "basis": {"item": mine, "neighbours": near, "head": head, "paths": list(paths)}}
+        obj = {"stage": stage, "stageSince": "2026-12-10T11:00:00Z",
+               "attempts": {"groom": 1, "triage": 1}, "selectedAt": "2026-12-10T09:00:00Z",
+               "groom": groom}
+        if triage == "default":
+            triage = triage_record()
+        if triage is not None:
+            obj["triage"] = triage
+        if stage == "decide":
+            obj["review"] = {"since": "2026-12-10T11:00:00Z", "reasons": list(reasons)}
+        core.set_factory(data, item["id"], obj)
+        core.save(self.path, data)
+        return item["id"]
+
+    def review(self, item_id, action, by="cli", **kw):
+        """intake.review as its callers make it: under the write lock."""
+        with core.write_lock(self.path):
+            return intake.review(self.path, item_id, action, NOW, by, **kw)
+
+    def refused(self, item_id, action, message, **kw):
+        before = self.path.read_bytes()
+        with self.assertRaises(core.BacklogError) as caught:
+            self.review(item_id, action, **kw)
+        self.assertIn(message, str(caught.exception))
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.settled(), [])
+
+    def settled(self):
+        return [e for e in events.recent(self.path, 50) if e["type"] == "review-settled"]
+
+
+class AcceptTest(Review):
+    def test_accept_applies_the_brief_and_the_notes_and_the_route_takes_effect(self):
+        a = self.waiting()
+        result = self.review(a, "accept")
+        item = self.item(a)
+        self.assertEqual(item["description"],
+                         "Export the weekly report.\n\n" + stages.brief_block(BRIEF, GROOM_DAY))
+        self.assertEqual(item["notes"], "Asked for by sales.\n" + NOTE_LINE)
+        obj = item["factory"]
+        self.assertEqual(obj["stage"], "build")
+        self.assertEqual(obj["stageSince"], "2026-12-14T15:00:00Z")
+        self.assertNotIn("review", obj)
+        self.assertNotIn("pending", obj["groom"])
+        self.assertIs(obj["groom"]["applied"], True)
+        self.assertEqual((obj["triage"]["route"], obj["triage"]["confirmedBy"]),
+                         ("operator-merges", "cli"))
+        self.assertEqual(obj["attempts"], {"groom": 1, "triage": 1})
+        self.assertEqual(obj["selectedAt"], "2026-12-10T09:00:00Z")
+        self.assertEqual(result, {"item": a, "action": "accept", "stage": "build",
+                                  "route": "operator-merges", "status": "new",
+                                  "summary": "accepted, route operator-merges, now at build",
+                                  "line": f"factory: {a} accepted, route operator-merges, "
+                                          "now at build"})
+        [event] = self.settled()
+        self.assertEqual({k: v for k, v in event.items() if k != "ts"}, {
+            "type": "review-settled", "item": a, "action": "accept", "by": "cli",
+            "groomVerdict": "stands", "groomApplied": True, "routeProposed": "operator-merges",
+            "routeChosen": "operator-merges", "agreed": True})
+        # What the accept wrote is not itself a reason to groom again.
+        self.assertIsNone(intake.stale(item, self.cfg, self.data(), self.root,
+                                       NOW + timedelta(days=30)))
+
+    def test_accept_applies_every_revised_field_and_ignores_planted_markers(self):
+        a = self.waiting(verdict="revise", deps=[self.b], pending={
+            "brief": copy.deepcopy(BRIEF), "notes": NOTE_LINE,
+            "changes": {"name": "Export the report as CSV",
+                        "description": "Export it as CSV.\n\n" + PLANTED,
+                        "addDependencies": [self.c], "removeDependencies": [self.b]}})
+        self.review(a, "accept")
+        item = self.item(a)
+        self.assertEqual(item["name"], "Export the report as CSV")
+        self.assertEqual(item["description"],
+                         "Export it as CSV.\n\n" + stages.brief_block(BRIEF, GROOM_DAY))
+        self.assertEqual(item["dependencies"], [self.c])
+        self.assertEqual(item["factory"]["stage"], "build")
+        basis = item["factory"]["groom"]["basis"]
+        self.assertEqual((basis["item"], basis["neighbours"]),
+                         stages.basis_hashes(item, self.data()))
+
+    def test_a_signal_already_present_survives_the_accept(self):
+        a = self.waiting(verdict="revise", pending={
+            "brief": copy.deepcopy(BRIEF), "notes": NOTE_LINE,
+            "changes": {"name": "Export the report as CSV"}})
+        data = self.data()
+        core.edit_item(data, a, description="Export the monthly report.")
+        core.save(self.path, data)
+        self.review(a, "accept")
+        self.assertEqual(intake.stale(dict(self.item(a)), self.cfg, self.data(), self.root,
+                                      NOW), "the item changed")
+
+    def test_a_revise_whose_brief_is_already_on_the_row_keeps_it(self):
+        a = self.waiting(verdict="revise", applied=True, reasons=("groom-pending",),
+                         pending={"changes": {"description": "Export it as CSV."}})
+        data = self.data()
+        block = stages.brief_block(BRIEF, GROOM_DAY)
+        core.edit_item(data, a, description="Export the weekly report.\n\n" + block)
+        core.save(self.path, data)
+        self.review(a, "accept")
+        self.assertEqual(self.item(a)["description"], "Export it as CSV.\n\n" + block)
+
+    def test_a_change_the_row_already_has_is_dropped(self):
+        a = self.waiting(verdict="revise", pending={
+            "brief": copy.deepcopy(BRIEF), "notes": NOTE_LINE,
+            "changes": {"addDependencies": [self.c]}})
+        data = self.data()
+        core.edit_item(data, a, dependencies=[self.c])
+        core.save(self.path, data)
+        self.review(a, "accept")
+        self.assertEqual(self.item(a)["dependencies"], [self.c])
+
+    def test_accept_with_another_route_records_that_it_was_not_agreed(self):
+        a = self.waiting()
+        result = self.review(a, "accept", route="needs-decisions")
+        obj = self.item(a)["factory"]
+        self.assertEqual(obj["stage"], "questions")
+        self.assertEqual(obj["triage"]["route"], "needs-decisions")
+        self.assertEqual(result["line"],
+                         f"factory: {a} accepted, route needs-decisions, now at questions")
+        [event] = self.settled()
+        self.assertEqual((event["routeProposed"], event["routeChosen"], event["agreed"]),
+                         ("operator-merges", "needs-decisions", False))
+
+    def test_accept_with_the_same_route_given_is_agreed(self):
+        a = self.waiting()
+        self.review(a, "accept", route="operator-merges")
+        self.assertIs(self.settled()[0]["agreed"], True)
+
+    def test_accept_without_the_groom_changes_leaves_the_item_alone(self):
+        a = self.waiting()
+        before = self.item(a)
+        self.review(a, "accept", groom=False)
+        item = self.item(a)
+        for key in ("name", "description", "notes", "dependencies"):
+            self.assertEqual(item[key], before[key], key)
+        self.assertNotIn("pending", item["factory"]["groom"])
+        self.assertIs(item["factory"]["groom"]["applied"], False)
+        self.assertEqual(item["factory"]["stage"], "build")
+        [event] = self.settled()
+        self.assertEqual((event["groomApplied"], event["agreed"]), (False, False))
+
+    def test_accept_by_the_editor_is_confirmed_by_the_editor(self):
+        a = self.waiting()
+        self.review(a, "accept", by="editor")
+        self.assertEqual(self.item(a)["factory"]["triage"]["confirmedBy"], "editor")
+        self.assertEqual(self.settled()[0]["by"], "editor")
+
+    def test_a_route_the_triage_did_not_give_must_be_chosen(self):
+        a = self.waiting(triage=triage_record(route=None, evaluated=False),
+                         reasons=("groom-report", "triage-report", "triage-not-evaluated"))
+        self.refused(a, "accept", f"{a} has no route to accept (groom-report, triage-report, "
+                                  "triage-not-evaluated): choose one")
+        self.review(a, "accept", route="hands-off")
+        obj = self.item(a)["factory"]
+        self.assertEqual((obj["stage"], obj["triage"]["route"]), ("build", "hands-off"))
+        [event] = self.settled()
+        self.assertNotIn("routeProposed", event)
+        self.assertEqual((event["routeChosen"], event["agreed"]), ("hands-off", False))
+
+    def test_a_one_way_door_is_never_routed_hands_off(self):
+        door = {"name": "money", "matched": "billing"}
+        a = self.waiting(triage=triage_record(door=door))
+        self.refused(a, "accept", f"{a} matched the one-way door money (billing): it is never "
+                                  "routed hands-off", route="hands-off")
+        self.review(a, "accept", route="operator-merges")
+        self.assertEqual(self.settled()[0]["door"], "money")
+
+    def test_a_door_matched_since_triage_lowers_a_stored_hands_off(self):
+        a = self.waiting(triage=triage_record(route="hands-off"))
+        self.cfg["oneWayDoors"] = [{"name": "reports", "words": ["report"], "paths": []}]
+        store.save_config(self.path, self.cfg)
+        result = self.review(a, "accept")
+        self.assertEqual(result["route"], "operator-merges")
+        self.assertEqual(self.item(a)["factory"]["triage"]["route"], "operator-merges")
+        self.assertEqual(self.settled()[0]["door"], "reports")
+
+    def test_a_done_verdict_is_shipped_with_its_commit(self):
+        a = self.waiting(verdict="done", triage=None, reasons=("groom-done",), paths=(),
+                         pending={"notes": NOTE_LINE, "status": "shipped", "commit": "abc1234"})
+        result = self.review(a, "accept")
+        item = self.item(a)
+        self.assertEqual(item["status"], "shipped")
+        self.assertEqual(item["artifacts"], [{"label": "Shipped in", "url": "abc1234"}])
+        self.assertEqual(item["notes"], "Asked for by sales.\n" + NOTE_LINE)
+        self.assertEqual(item["factory"]["stage"], "done")
+        self.assertEqual(result["line"], f"factory: {a} accepted, shipped, now at done")
+        [event] = self.settled()
+        self.assertEqual((event["groomVerdict"], event["agreed"]), ("done", True))
+        self.assertNotIn("routeChosen", event)
+
+    def test_a_retire_is_discarded_with_its_note_and_leaves_unremembered(self):
+        a = self.waiting(verdict="retire", triage=None, reasons=("groom-retire",), paths=(),
+                         pending={"notes": NOTE_LINE, "status": "discarded"})
+        result = self.review(a, "accept")
+        item = self.item(a)
+        self.assertEqual(item["status"], "discarded")
+        self.assertEqual(item["notes"], "Asked for by sales.\n" + NOTE_LINE)
+        self.assertNotIn("factory", item)
+        self.assertEqual(store.load_groomed(self.path), {})
+        self.assertEqual(result["stage"], None)
+        self.assertEqual(result["line"], f"factory: {a} accepted, discarded, left the factory")
+
+    def test_split_and_merge_are_carried_out_by_hand(self):
+        for verdict, extra in (("split", {"parts": [{"name": "A", "description": "a"},
+                                                    {"name": "B", "description": "b"}]}),
+                               ("merge", {"duplicateOf": "BL-002"})):
+            with self.subTest(verdict=verdict):
+                a = self.waiting(verdict=verdict, triage=None, paths=(),
+                                 reasons=(f"groom-{verdict}",),
+                                 pending=dict({"notes": NOTE_LINE}, **extra))
+                self.refused(a, "accept", f"{a}: a {verdict} proposal is carried out by hand; "
+                                          "send it back or remove it")
+
+    def test_a_done_or_retire_takes_no_route_and_needs_its_changes(self):
+        a = self.waiting(verdict="retire", triage=None, reasons=("groom-retire",), paths=(),
+                         pending={"notes": NOTE_LINE, "status": "discarded"})
+        self.refused(a, "accept", "a route does not apply to a retire verdict",
+                     route="hands-off")
+        self.refused(a, "accept", "without its groom changes a retire verdict leaves nothing "
+                                  "to accept", groom=False)
+
+    def test_accept_needs_an_item_waiting_for_review(self):
+        a = self.waiting(stage="build")
+        self.refused(a, "accept", f"{a} is not waiting for review (it is at build)")
+        d = self.add("D", stage="decide")
+        self.refused(d, "accept", f"{d} is not waiting for review (it is at decide)")
+
+    def test_a_stands_with_no_triage_record_is_refused(self):
+        a = self.waiting(triage=None, reasons=("groom-report",))
+        self.refused(a, "accept", f"{a} has no triage record")
+
+    def test_the_review_takes_no_lock_of_its_own_and_saves_once(self):
+        a = self.waiting()
+        saves, real = [], core.save
+
+        def save(path, data):
+            saves.append(fcntl_held(Path(path).parent))
+            real(path, data)
+
+        with core.write_lock(self.path), \
+                mock.patch.object(intake.core, "write_lock") as lock, \
+                mock.patch.object(intake.core, "save", save):
+            intake.review(self.path, a, "accept", NOW, "cli")
+        lock.assert_not_called()
+        self.assertEqual(saves, [True])
+
+    def test_the_review_works_while_the_factory_is_off_or_stopped(self):
+        a = self.waiting()
+        factory.stop(self.path, "cli", NOW)
+        self.review(a, "accept")
+        self.assertEqual(self.item(a)["factory"]["stage"], "build")
+
+
+class SendBackAndRemoveTest(Review):
+    def test_send_back_returns_the_item_to_groom_with_the_note(self):
+        a = self.waiting()
+        result = self.review(a, "send-back", note="  Check the CSV columns first.  ")
+        obj = self.item(a)["factory"]
+        self.assertEqual((obj["stage"], obj["concern"], obj["attempts"]),
+                         ("groom", "Check the CSV columns first.", {}))
+        self.assertNotIn("review", obj)
+        self.assertEqual(obj["groom"]["verdict"], "stands")        # the record is kept
+        self.assertEqual(result["line"], f"factory: {a} sent back to groom")
+        [event] = self.settled()
+        self.assertEqual({k: v for k, v in event.items() if k != "ts"}, {
+            "type": "review-settled", "item": a, "action": "send-back", "by": "cli",
+            "groomVerdict": "stands", "groomApplied": False, "routeProposed": "operator-merges",
+            "agreed": False})
+        # The next groom is a run, not a reuse.
+        self.assertEqual(stages.regroom_reason(self.item(a), self.cfg, self.data(), self.root,
+                                               NOW), "sent back: Check the CSV columns first.")
+
+    def test_send_back_works_on_any_item_in_the_factory(self):
+        a = self.waiting(stage="build")
+        self.review(a, "send-back", note="The commit touched src/app.py")
+        self.assertEqual(self.item(a)["factory"]["stage"], "groom")
+        [event] = self.settled()
+        self.assertNotIn("groomVerdict", event)          # not a review: no share counts it
+
+    def test_send_back_needs_a_note_of_at_most_500_characters(self):
+        a = self.waiting()
+        self.refused(a, "send-back", "a send-back needs a note")
+        self.refused(a, "send-back", "a send-back needs a note", note="   ")
+        self.refused(a, "send-back", "the note must be at most 500 characters",
+                     note="x" * 501)
+        self.review(a, "send-back", note="x" * 500)
+
+    def test_remove_takes_the_item_out_remembers_it_and_excludes_it(self):
+        a = self.waiting()
+        result = self.review(a, "remove")
+        self.assertNotIn("factory", self.item(a))
+        self.assertEqual(store.load_groomed(self.path)[a]["triage"]["route"], "operator-merges")
+        self.assertEqual(store.load_config(self.path)["stages"]["select"]["exclude"], [a])
+        self.assertEqual(result["line"], f"factory: {a} removed and excluded from selection")
+        [event] = self.settled()
+        self.assertEqual((event["action"], event["agreed"], event["groomVerdict"]),
+                         ("remove", False, "stands"))
+        factory.set_stage(self.path, a, "build", NOW)
+        self.review(a, "remove")
+        self.assertEqual(store.load_config(self.path)["stages"]["select"]["exclude"], [a])
+
+    def test_a_shipped_item_is_removed_without_being_remembered(self):
+        a = self.waiting(stage="done")
+        data = self.data()
+        core.edit_item(data, a, status="shipped")
+        core.save(self.path, data)
+        self.review(a, "remove")
+        self.assertEqual(store.load_groomed(self.path), {})
+
+    def test_a_config_that_cannot_be_saved_says_what_was_done(self):
+        a = self.waiting()
+        with mock.patch.object(intake.store, "save_config", side_effect=OSError("read-only")):
+            with self.assertRaises(intake.PartlyDone) as caught:
+                self.review(a, "remove")
+        message = str(caught.exception)
+        self.assertIn(f"{a} left the factory, but it could not be added to "
+                      "stages.select.exclude (read-only)", message)
+        self.assertIn("it may be selected again", message)
+        self.assertEqual(caught.exception.line, f"factory: {a} removed")
+        self.assertNotIn("factory", self.item(a))
+        self.assertEqual(store.load_config(self.path)["stages"]["select"]["exclude"], [])
+        self.assertEqual(len(self.settled()), 1)
+
+    def test_every_refusal_names_its_reason(self):
+        a = self.waiting()
+        out = self.add("Out")
+        cases = [
+            (a, "approve", {}, "action must be accept, send-back or remove"),
+            (out, "remove", {}, f"{out} is not in the factory"),
+            ("BL-999", "remove", {}, "BL-999"),
+            (a, "accept", {"route": "fast"}, "route must be one of hands-off, operator-merges, "
+                                             "needs-decisions"),
+            (a, "send-back", {"route": "hands-off", "note": "x"},
+             "a route and groom=false go only with accept"),
+            (a, "remove", {"groom": False}, "a route and groom=false go only with accept"),
+            (a, "accept", {"note": "x"}, "a note goes only with send-back"),
+        ]
+        for item_id, action, kw, message in cases:
+            with self.subTest(action=action, kw=kw):
+                self.refused(item_id, action, message, **kw)
+
+
+class StaleTest(Review):
+    def test_a_change_to_the_item_after_the_limit_is_a_signal(self):
+        a = self.waiting(stage="build")
+        data = self.data()
+        core.edit_item(data, a, name="Export the report again")
+        core.save(self.path, data)
+        self.assertEqual(intake.stale(self.item(a), self.cfg, self.data(), self.root, NOW),
+                         "the item changed")
+        young = store.parse_iso("2026-12-10T10:00:00Z") + timedelta(days=2)
+        self.assertIsNone(intake.stale(self.item(a), self.cfg, self.data(), self.root, young))
+
+    def test_an_adjacent_change_is_a_signal(self):
+        a = self.waiting(stage="questions", deps=[self.b])
+        data = self.data()
+        core.edit_item(data, self.b, status="shipped")
+        core.save(self.path, data)
+        self.assertEqual(intake.stale(self.item(a), self.cfg, self.data(), self.root, NOW),
+                         "an adjacent item changed")
+
+    def test_only_waiting_stages_are_checked(self):
+        for stage in ("groom", "triage", "parked", "done"):
+            with self.subTest(stage=stage):
+                a = self.waiting(stage=stage)
+                data = self.data()
+                core.edit_item(data, a, name="Changed " + stage)
+                core.save(self.path, data)
+                self.assertIsNone(intake.stale(self.item(a), self.cfg, self.data(),
+                                               self.root, NOW))
+
+    def test_nothing_changed_and_no_record_are_no_signal(self):
+        a = self.waiting()
+        self.assertIsNone(intake.stale(self.item(a), self.cfg, self.data(), self.root, NOW))
+        d = self.add("D", stage="decide")
+        self.assertIsNone(intake.stale(self.item(d), self.cfg, self.data(), self.root, NOW))
+        obj = self.item(a)["factory"]
+        for broken in ({"basis": None}, {"at": "yesterday"}):
+            item = dict(self.item(a), factory=dict(obj, groom=dict(obj["groom"], **broken)))
+            self.assertIsNone(intake.stale(item, self.cfg, self.data(), self.root, NOW))
+
+
+def git(root, *args):
+    import subprocess
+    done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    if done.returncode:
+        raise AssertionError(done.stderr)
+    return done.stdout
+
+
+class StaleGitTest(Review):
+    """The commit signal, in a repository."""
+
+    def setUp(self):
+        super().setUp()
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "config", "user.email", "factory@example.com")
+        git(self.root, "config", "user.name", "Factory Test")
+        git(self.root, "config", "commit.gpgsign", "false")
+        git(self.root, "config", "core.hooksPath", str(self.root / ".git" / "hooks"))
+        self.head = self.commit("src/app.py", "print(1)\n", "add the app")
+        self._machine = os.environ.get("BACKLOG_FACTORY_MACHINE_DIR")
+        os.environ["BACKLOG_FACTORY_MACHINE_DIR"] = str(self.root / "machine")
+
+    def tearDown(self):
+        if self._machine is None:
+            os.environ.pop("BACKLOG_FACTORY_MACHINE_DIR", None)
+        else:
+            os.environ["BACKLOG_FACTORY_MACHINE_DIR"] = self._machine
+        super().tearDown()
+
+    def commit(self, rel, text, message):
+        target = self.root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+        git(self.root, "add", "--", rel)
+        git(self.root, "commit", "-q", "-m", message)
+        return git(self.root, "rev-parse", "HEAD").strip()
+
+    def spy(self):
+        calls, real = [], stages._git_run
+
+        def run(root, *args, **kw):
+            calls.append(args)
+            return real(root, *args, **kw)
+
+        return calls, mock.patch.object(stages, "_git_run", run)
+
+    def test_a_commit_on_a_likely_file_is_a_signal(self):
+        a = self.waiting(stage="build", head=self.head)
+        self.commit("src/app.py", "print(2)\n", "change the app")
+        self.assertEqual(intake.stale(self.item(a), self.cfg, self.data(), self.root, NOW),
+                         "a commit touched src/app.py")
+
+    def test_an_unmoved_head_runs_one_rev_parse_for_the_whole_board(self):
+        for _ in range(3):
+            self.waiting(head=self.head)
+        calls, patch = self.spy()
+        with patch:
+            status = factory.status(self.path, NOW)
+        self.assertEqual([entry["stale"] for entry in status["board"]["decide"]],
+                         [None, None, None])
+        self.assertEqual(len(calls), 1)
+        self.assertIn("rev-parse", calls[0])
+
+    def test_a_moved_head_is_checked_under_one_deadline(self):
+        for _ in range(2):
+            self.waiting(head=self.head)
+        self.commit("src/app.py", "print(2)\n", "change the app")
+        calls, patch = self.spy()
+        with patch:
+            status = factory.status(self.path, NOW)
+        self.assertEqual([entry["stale"] for entry in status["board"]["decide"]],
+                         ["a commit touched src/app.py"] * 2)
+        self.assertEqual(sum(1 for args in calls if "rev-parse" in args and "HEAD" in args), 1)
+
+    def test_past_the_deadline_there_is_no_commit_signal(self):
+        a = self.waiting(stage="build", head=self.head)
+        self.commit("src/app.py", "print(2)\n", "change the app")
+        view = intake.StaleGit(self.root, seconds=0)
+        calls, patch = self.spy()
+        with patch:
+            self.assertIsNone(intake.stale(self.item(a), self.cfg, self.data(), self.root, NOW,
+                                           git=view))
+        self.assertEqual(calls, [])
+
+    def test_a_git_that_fails_is_no_signal(self):
+        a = self.waiting(stage="build", head=self.head)
+        self.commit("src/app.py", "print(2)\n", "change the app")
+        with mock.patch.object(stages, "_git_run", return_value=(None, "no git", "no git")):
+            self.assertIsNone(intake.stale(self.item(a), self.cfg, self.data(), self.root, NOW))
+
+
+class SharesTest(Review):
+    def setUp(self):
+        super().setUp()
+        self._machine = os.environ.get("BACKLOG_FACTORY_MACHINE_DIR")
+        os.environ["BACKLOG_FACTORY_MACHINE_DIR"] = str(self.root / "machine")
+
+    def tearDown(self):
+        if self._machine is None:
+            os.environ.pop("BACKLOG_FACTORY_MACHINE_DIR", None)
+        else:
+            os.environ["BACKLOG_FACTORY_MACHINE_DIR"] = self._machine
+        super().tearDown()
+
+    def test_shares_count_the_settled_reviews(self):
+        found = [
+            {"type": "review-settled", "action": "accept", "groomVerdict": "stands",
+             "groomApplied": True, "routeProposed": "hands-off", "routeChosen": "hands-off"},
+            {"type": "review-settled", "action": "accept", "groomVerdict": "revise",
+             "groomApplied": False, "routeProposed": "hands-off",
+             "routeChosen": "operator-merges"},
+            {"type": "review-settled", "action": "accept", "groomVerdict": "done",
+             "groomApplied": True},
+            {"type": "review-settled", "action": "send-back", "groomVerdict": "stands",
+             "groomApplied": False, "routeProposed": "needs-decisions"},
+            {"type": "review-settled", "action": "remove", "groomVerdict": "split",
+             "groomApplied": False},
+            {"type": "review-settled", "action": "send-back"},           # not a review
+            {"type": "groomed", "verdict": "stands"},
+            "not an event", {"type": "review-settled", "groomVerdict": 3},
+        ]
+        self.assertEqual(intake.shares(found), {"groom": {"agreed": 2, "total": 5},
+                                                "route": {"agreed": 1, "total": 3}})
+        self.assertEqual(intake.shares([]), {"groom": {"agreed": 0, "total": 0},
+                                             "route": {"agreed": 0, "total": 0}})
+
+    def test_the_status_carries_the_shares_and_the_stale_signal(self):
+        a = self.waiting(stage="build")
+        b = self.waiting()
+        self.review(b, "accept", route="needs-decisions")
+        data = self.data()
+        core.edit_item(data, a, name="Export the report again")
+        core.save(self.path, data)
+        status = factory.status(self.path, NOW)
+        self.assertEqual(status["review"], {"groom": {"agreed": 1, "total": 1},
+                                            "route": {"agreed": 0, "total": 1}})
+        entries = {e["id"]: e for stage in status["board"].values() for e in stage}
+        self.assertEqual(entries[a]["stale"], "the item changed")
+        self.assertIsNone(entries[b]["stale"])
+
+    def test_a_status_with_no_log_has_empty_shares(self):
+        self.assertEqual(factory.status(self.path, NOW)["review"],
+                         {"groom": {"agreed": 0, "total": 0}, "route": {"agreed": 0, "total": 0}})
 
 
 if __name__ == "__main__":

@@ -32,6 +32,8 @@ Subcommands:
   factory config <path> [--set FILE]   (print the settings, or replace them)
   factory set-stage <path> <id> <stage> | factory leave <path> <id>
   factory select <path> --report       (what today's selection would take; writes nothing)
+  factory review <path> <id> --accept [--route R] [--no-groom] | --send-back NOTE | --remove
+                                       (the operator's answer to an item waiting at decide)
   factory doctor <path> [--probe]      (is this project ready? --probe starts one real run)
   factory launchd <path> install|uninstall|print
   --version
@@ -47,7 +49,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import core  # noqa: E402
 
-__version__ = "1.2"
+__version__ = "1.3"
 
 
 def default_backlog_path(root: str | Path | None = None) -> Path:
@@ -272,6 +274,23 @@ def _factory(args, path: Path) -> int:
             print("nothing to select: " + factory_intake.empty_reason(data, cfg, today, day))
         return 0
 
+    if action == "review":
+        import factory_intake
+        act = "accept" if args.accept else "remove" if args.remove else "send-back"
+        if act != "accept" and (args.route is not None or args.no_groom):
+            raise core.BacklogError("--route and --no-groom go only with --accept")
+        try:
+            with core.write_lock(path):         # taken once: review takes none itself
+                result = factory_intake.review(path, args.id, act, factory_store.now_utc(), "cli",
+                                               route=args.route, groom=not args.no_groom,
+                                               note=args.send_back)
+        except factory_intake.PartlyDone as e:
+            factory._commit(path.resolve(), [e.line])   # the row was saved: commit it
+            raise
+        factory._commit(path.resolve(), [result["line"]])
+        print(f"{args.id}: {result['summary']}")
+        return 0
+
     if action == "doctor":
         import factory_install
         checks = factory_install.doctor(path, probe=args.probe)
@@ -350,6 +369,17 @@ def build_parser() -> argparse.ArgumentParser:
     fp = fsub.add_parser("select"); fp.add_argument("path")
     fp.add_argument("--report", action="store_true", required=True,
                     help="print what today's selection would take (required in this release)")
+    fp = fsub.add_parser("review"); fp.add_argument("path"); fp.add_argument("id")
+    act = fp.add_mutually_exclusive_group(required=True)
+    act.add_argument("--accept", action="store_true",
+                     help="apply the waiting groom changes and let the route take effect")
+    act.add_argument("--send-back", dest="send_back", metavar="NOTE",
+                     help="groom the item again, with this note (at most 500 characters)")
+    act.add_argument("--remove", action="store_true",
+                     help="take the item out and exclude it from selection")
+    fp.add_argument("--route", choices=core.ROUTES, help="with --accept: the route to take")
+    fp.add_argument("--no-groom", action="store_true",
+                    help="with --accept: leave the item as it is, without the groom changes")
     fp = fsub.add_parser("doctor"); fp.add_argument("path")
     fp.add_argument("--probe", action="store_true",
                     help="start one real headless run now to check the login")

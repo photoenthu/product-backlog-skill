@@ -606,7 +606,7 @@ class ServerCommitTest(_Served):
 
 
 STATUS_KEYS = ["blackout", "board", "budget", "config", "daily", "days", "now", "recent",
-               "state", "stopped"]
+               "review", "state", "stopped"]
 MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
            "tz": "America/New_York"}]
 
@@ -932,6 +932,149 @@ class FactoryCommitTest(_Served):
         self.assertEqual(sorted(self.git("show", "--name-only", "--format=", "HEAD").split()),
                          ["docs/backlog/factory/.gitignore", "docs/backlog/factory/config.json"])
         self.assertEqual(self.git("status", "--porcelain").strip(), "")
+
+
+class FactoryReviewRouteTest(_Served):
+    """POST /api/factory/review: the operator's answer to a waiting item."""
+
+    def prepare(self):
+        self.committer = _NotingCommitter()
+
+    def waiting(self):
+        item_id = self.add(name="Export the report")
+        data = core.load(self.path)
+        core.set_factory(data, item_id, {
+            "stage": "decide", "stageSince": "2026-12-10T11:00:00Z", "attempts": {},
+            "groom": {"at": "2026-12-10T10:00:00Z", "run": "r-g", "verdict": "stands",
+                      "summary": "Still needed.", "applied": False,
+                      "pending": {"notes": "Groomed by the factory on 2026-12-10: Still needed."}},
+            "triage": {"at": "2026-12-10T11:00:00Z", "run": "r-t", "route": "operator-merges",
+                       "confirmedBy": None},
+            "review": {"since": "2026-12-10T11:00:00Z", "reasons": ["groom-report"]}})
+        core.save(self.path, data)
+        self.committer.lines.clear()            # only what the review notes is checked
+        return item_id
+
+    def raw(self, body, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=5)
+        try:
+            data = body if isinstance(body, bytes) else json.dumps(body).encode()
+            conn.request("POST", "/api/factory/review", body=data,
+                         headers=dict({"Content-Type": "application/json"}, **(headers or {})))
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read().decode() or "null")
+        finally:
+            conn.close()
+
+    def row(self, item_id):
+        return core.get_item(core.load(self.path), item_id)
+
+    def test_accept_returns_the_status_and_notes_the_commit(self):
+        a = self.waiting()
+        status, body = self.raw({"id": a, "action": "accept"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(sorted(k for k in body if k != "settled"), STATUS_KEYS)
+        self.assertEqual(body["settled"], {"item": a, "action": "accept", "stage": "build",
+                                           "route": "operator-merges", "status": "new"})
+        self.assertEqual(body["board"]["build"][0]["id"], a)
+        self.assertEqual(body["review"]["route"], {"agreed": 1, "total": 1})
+        obj = self.row(a)["factory"]
+        self.assertEqual((obj["stage"], obj["triage"]["confirmedBy"]), ("build", "editor"))
+        self.assertEqual(self.committer.lines,
+                         [f"factory: {a} accepted, route operator-merges, now at build"])
+
+    def test_every_action_and_option(self):
+        a, b, c = self.waiting(), self.waiting(), self.waiting()
+        self.assertEqual(self.raw({"id": a, "action": "accept", "route": "needs-decisions",
+                                   "groom": False})[0], 200)
+        self.assertEqual(self.row(a)["factory"]["stage"], "questions")
+        self.assertEqual(self.row(a)["notes"], "")
+        self.assertEqual(self.raw({"id": b, "action": "send-back", "note": "Check it."})[0], 200)
+        self.assertEqual(self.row(b)["factory"]["concern"], "Check it.")
+        self.assertEqual(self.raw({"id": c, "action": "remove"})[0], 200)
+        self.assertNotIn("factory", self.row(c))
+        self.assertEqual(factory_store.load_config(self.path)["stages"]["select"]["exclude"],
+                         [c])
+        self.assertEqual(len(self.committer.lines), 3)
+
+    def test_a_bad_body_is_a_400_that_takes_no_lock(self):
+        a = self.waiting()
+        before = self.path.read_bytes()
+        cases = [
+            (b"not json", "not valid JSON"),
+            ({"action": "accept"}, "id must be"),
+            ({"id": 7, "action": "accept"}, "id must be"),
+            ({"id": a, "action": "approve"}, "action must be accept, send-back or remove"),
+            ({"id": a}, "action must be accept, send-back or remove"),
+            ({"id": a, "action": "accept", "route": "fast"}, "route must be one of"),
+            ({"id": a, "action": "accept", "groom": "no"}, "groom must be true or false"),
+            ({"id": a, "action": "send-back", "note": 5}, "note must be a string"),
+            ({"id": a, "action": "send-back", "note": "x" * 501},
+             "the note must be at most 500 characters"),
+        ]
+        with core.write_lock(self.path):            # a bad body never waits for it
+            for body, message in cases:
+                with self.subTest(body=body):
+                    status, answer = self.raw(body)
+                    self.assertEqual(status, 400)
+                    self.assertIn(message, answer["error"])
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.committer.lines, [])
+
+    def test_a_refusal_from_the_review_is_a_400(self):
+        a = self.waiting()
+        status, body = self.raw({"id": a, "action": "send-back"})
+        self.assertEqual(status, 400)
+        self.assertIn("a send-back needs a note", body["error"])
+        status, body = self.raw({"id": "BL-999", "action": "remove"})
+        self.assertEqual(status, 400)
+        self.assertEqual(self.committer.lines, [])
+
+    def test_a_cross_site_origin_is_refused(self):
+        a = self.waiting()
+        before = self.path.read_bytes()
+        status, body = self.raw({"id": a, "action": "remove"}, {"Origin": "http://evil.example"})
+        self.assertEqual(status, 403)
+        self.assertEqual(body, {"error": "cross-site request refused"})
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_the_write_lock_is_taken_once(self):
+        a = self.waiting()
+        taken, real = [], core.write_lock
+
+        def counting(path):
+            taken.append(path)
+            return real(path)
+
+        with mock.patch.object(core, "write_lock", counting):
+            status, body = self.raw({"id": a, "action": "accept"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(len(taken), 1)
+
+    def test_the_route_waits_for_another_process_holding_the_lock(self):
+        a = self.waiting()
+        result = {}
+
+        def post():
+            result["r"] = self.raw({"id": a, "action": "accept"})
+
+        with core.write_lock(self.path):
+            worker = threading.Thread(target=post, daemon=True)
+            worker.start()
+            worker.join(0.5)
+            self.assertTrue(worker.is_alive(), "the review did not wait for the write lock")
+            self.assertEqual(self.row(a)["factory"]["stage"], "decide")
+        worker.join(10)
+        self.assertEqual(result["r"][0], 200)
+
+    def test_a_config_that_cannot_be_saved_is_a_400_and_the_row_is_still_noted(self):
+        a = self.waiting()
+        with mock.patch.object(factory_store, "write_json", side_effect=OSError("read-only")):
+            status, body = self.raw({"id": a, "action": "remove"})
+        self.assertEqual(status, 400)
+        self.assertIn("could not be added to stages.select.exclude", body["error"])
+        self.assertNotIn("factory", self.row(a))
+        self.assertEqual(self.committer.lines, [f"factory: {a} removed"])
 
 
 if __name__ == "__main__":

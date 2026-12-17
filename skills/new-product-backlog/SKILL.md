@@ -304,7 +304,7 @@ Server routes behind the tab (localhost only, for reference — automation uses 
 
 ## The factory launcher
 
-`backlog.py factory ...` (CLI 1.2) is the start of an unattended factory that works backlog items on a schedule. This release ships the launcher, its status tab and the governor that keeps it inside the Claude plan; it does not yet groom or build anything.
+`backlog.py factory ...` (CLI 1.3) is the start of an unattended factory that works backlog items on a schedule. This release ships the launcher, its status tab and the governor that keeps it inside the Claude plan; it does not yet groom or build anything.
 
 - `factory tick <path>` is one launcher pass, and is what launchd runs every ten minutes by default (`tickMinutes`). It takes the project's lock and refuses, in this order, if the factory is switched off, stopped, on hold, in a blackout window, past the account reserve or past the project's share (the last two for item runs only); then it waits its turn if another project's factory on the same computer is running, and otherwise starts at most one headless `claude -p` run. Today the only run is the login probe on the cheapest model (daily, and when a reading is stale). It prints nothing unless a run happened.
 - `factory status <path> [--json]`, `factory stop`, `factory resume`, `factory enable`, `factory disable`, `factory config <path> [--set FILE]`.
@@ -356,7 +356,7 @@ python3 <skill-dir>/scripts/backlog.py default-path --root /path/to/some/project
 - `find <path> [--name-contains STR] [--status S] [--priority P] [--artifact-url STR] [--depends-on BL-NNN]` returns items matching **all** of the given filters (AND-composed; omitted filters are ignored) as a JSON array — this is the query a consumer uses to check "does an item like this already exist" before deciding whether to `add` or `edit`.
 - `prioritize-context` always prints JSON; `prioritize-propose` prints `ok: N proposed change(s) across M open items` followed by the spread before and after, the limits in whole items, the proposal's path, and any `held:` and `reverses:` lines; `prioritize-learn` prints the new principle's id (e.g. `P-003`). They exist since CLI version 1.1.
 - Exit codes are consistent everywhere: `0` success, `1` a `BacklogError` (validation failure, referential-integrity violation, file not found), `2` a usage error (bad flags, missing required argument) — a consumer can branch on `$?` without parsing stderr.
-- `--version` (top-level flag) prints `new-product-backlog 1.2` — the CLI's own interface version, independent of the plugin/marketplace version — for a consumer that wants to guard against calling flags that don't exist yet in an older install.
+- `--version` (top-level flag) prints `new-product-backlog 1.3` — the CLI's own interface version, independent of the plugin/marketplace version — for a consumer that wants to guard against calling flags that don't exist yet in an older install.
 
 A concrete add-or-update flow, e.g. a `pr-from-backlog`-style skill that upserts an item by title:
 

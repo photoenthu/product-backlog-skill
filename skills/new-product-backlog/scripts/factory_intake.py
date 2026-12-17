@@ -10,17 +10,31 @@
   time, so a later selection puts them back (remember, remembered,
   forget_closed). The file is git-ignored. A failure to read or write it is
   never an error for the caller: the item is simply groomed afresh.
+- The operator's review of an item waiting at decide: accept, send back,
+  remove (review), the "may be out of date" signal on a waiting item
+  (stale), and the two shares of settled reviews (shares).
 
 The tick (factory.py) calls close_finished on every tick after the stop
 switch, and select once a day after the job. It writes their events and
-commits their lines. This module must not import factory.py at load:
-factory.py imports it.
+commits their lines. The CLI and the server call review under the write
+lock and commit or note the line it returns; factory.status calls stale and
+shares. This module must not import factory.py at load: factory.py imports
+it.
 """
 from __future__ import annotations
 
+import copy
+import sys
+import time
+from datetime import timedelta
+from pathlib import Path
+
 import core
+import factory_events as events
 import factory_jobs
+import factory_stages as stages
 import factory_store as store
+import factory_triage as triage_stage
 
 OPEN_STATUSES = ("new", "pending")
 CLOSED_STATUSES = ("shipped", "discarded")
@@ -246,3 +260,339 @@ def forget_closed(backlog_path, data: dict) -> list:
         store.save_groomed(backlog_path,
                            {k: v for k, v in memory.items() if k not in dropped})
     return dropped
+
+
+# ------------------------------------------------------ the operator's review ----
+
+REVIEW_ACTIONS = ("accept", "send-back", "remove")
+BY_HAND = ("split", "merge")        # groom verdicts the operator carries out by hand
+NO_ROUTE = ("done", "retire")       # groom verdicts that end the item's way, with no route
+
+
+class PartlyDone(core.BacklogError):
+    """The review saved the row, but a later step failed. The message says
+    what was and was not done; `line` is the commit line for what was saved."""
+
+    def __init__(self, message: str, line: str):
+        super().__init__(message)
+        self.line = line
+
+
+def _checked_note(action, route, groom, note):
+    """Refuse a wrong combination of arguments. The note, stripped."""
+    if action not in REVIEW_ACTIONS:
+        raise core.BacklogError("action must be accept, send-back or remove")
+    if not isinstance(groom, bool):
+        raise core.BacklogError("groom must be true or false")
+    if action != "accept" and (route is not None or not groom):
+        raise core.BacklogError("a route and groom=false go only with accept")
+    if action != "send-back" and note is not None:
+        raise core.BacklogError("a note goes only with send-back")
+    if route is not None and route not in core.ROUTES:
+        raise core.BacklogError("route must be one of " + ", ".join(core.ROUTES))
+    if action != "send-back":
+        return None
+    if not (isinstance(note, str) and note.strip()):
+        raise core.BacklogError("a send-back needs a note: what the next groom should look at")
+    note = note.strip()
+    if len(note) > core.CONCERN_MAX:
+        raise core.BacklogError(f"the note must be at most {core.CONCERN_MAX} characters")
+    return note
+
+
+def _waiting(obj: dict) -> bool:
+    """Whether the item waits for the operator's review."""
+    return obj.get("stage") == "decide" and isinstance(obj.get("review"), dict)
+
+
+def _proposed(obj: dict) -> dict:
+    """What the factory concluded about an item waiting for review: the
+    groom's verdict and the route triage proposed (none for a verdict that
+    takes no route). {} for an item that is not waiting for review, so the
+    shares count only answers to a review."""
+    if not _waiting(obj):
+        return {}
+    groom = obj.get("groom") if isinstance(obj.get("groom"), dict) else {}
+    triage = obj.get("triage") if isinstance(obj.get("triage"), dict) else {}
+    verdict = groom.get("verdict")
+    route = triage.get("route")
+    if verdict in NO_ROUTE + BY_HAND or route not in core.ROUTES:
+        route = None
+    return {"groomVerdict": verdict, "routeProposed": route}
+
+
+def review(backlog_path, item_id: str, action: str, now, by: str, route=None, groom=True,
+           note=None) -> dict:
+    """The operator's answer to what the factory concluded about an item.
+
+    accept: only for an item waiting at decide with a review. With `groom`,
+    the groom's waiting changes are applied to the row as it is now (the
+    brief, the revised fields, done as shipped with its commit, retire as
+    discarded with its notes line), the record's pending is removed and
+    applied set. The route is `route`, else the triage record's; it is
+    written to the triage record with confirmedBy `by`, and the item goes
+    where it leads (questions or build). A done goes to done; a retire
+    leaves the factory. Split and merge are refused: they are done by hand.
+    An item that matched a one-way door is never routed hands-off.
+
+    send-back: any item in the factory goes to groom, with `note` as its
+    concern and its review removed. remove: any item in the factory leaves
+    it (its records remembered, unless it is closed) and its id is added
+    once to stages.select.exclude.
+
+    The caller holds core.write_lock, as for every row write the server makes
+    inside writing(): this function takes no lock. One save of the row, then
+    the config (remove), then one review-settled event. Returns {item,
+    action, stage (None once it left), route, status, summary, line}: the
+    caller commits or notes `line`. A wrong state or argument raises
+    BacklogError, and nothing is written. A config that cannot be saved
+    after the row was raises PartlyDone. Starts no run, and works whatever
+    the factory's switch, stop file, hold or blackout window."""
+    path = Path(backlog_path).resolve()
+    note = _checked_note(action, route, groom, note)
+    cfg = store.load_config(path)
+    data = core.load(path)
+    item = core.get_item(data, item_id)
+    obj = item.get("factory")
+    if not obj:
+        raise core.BacklogError(f"{item_id} is not in the factory")
+    fields = dict(_proposed(obj), groomApplied=False, agreed=False)
+    trial = copy.deepcopy(data)
+    if action == "accept":
+        done = _accept(trial, item, cfg, now, by, route, groom)
+        fields.update(groomVerdict=done["verdict"], groomApplied=groom,
+                      routeProposed=done["proposed"], routeChosen=done["route"],
+                      door=done["door"], agreed=groom and done["route"] == done["proposed"])
+        if done["stage"] is None:
+            summary = "accepted, discarded, left the factory"
+        elif done["route"] is None:
+            summary = f"accepted, shipped, now at {done['stage']}"
+        else:
+            summary = f"accepted, route {done['route']}, now at {done['stage']}"
+        stage, chosen = done["stage"], done["route"]
+    elif action == "send-back":
+        from factory import _staged     # here: factory.py imports this module
+        core.set_factory(trial, item_id, dict(_staged(obj, "groom", now), concern=note))
+        stage, chosen, summary = "groom", None, "sent back to groom"
+    else:
+        if item.get("status") not in CLOSED_STATUSES:
+            remember(path, item, now)
+        core.set_factory(trial, item_id, None)
+        stage, chosen, summary = None, None, "removed and excluded from selection"
+    core.save(path, trial)
+    failed = None
+    if action == "remove":
+        exclude = cfg["stages"]["select"]["exclude"]
+        if item_id not in exclude:
+            exclude.append(item_id)
+            try:
+                store.save_config(path, cfg)
+            except (OSError, core.BacklogError) as e:
+                failed = e
+    _settled_event(path, now, dict(fields, item=item_id, action=action, by=by))
+    if failed is not None:
+        raise PartlyDone(f"{item_id} left the factory, but it could not be added to "
+                         f"stages.select.exclude ({failed}); it may be selected again: add "
+                         "it to the exclude list in the factory settings",
+                         f"factory: {item_id} removed")
+    return {"item": item_id, "action": action, "stage": stage, "route": chosen,
+            "status": core.get_item(trial, item_id)["status"], "summary": summary,
+            "line": f"factory: {item_id} {summary}"}
+
+
+def _settled_event(path, now, fields) -> None:
+    """The review-settled event. A log that cannot be written does not undo
+    a saved review: it is said on stderr."""
+    try:
+        events.append(path, "review-settled", now=now, **fields)
+    except OSError as e:
+        print(f"factory: the review-settled event was not written: {e}", file=sys.stderr)
+
+
+def _accept(data, item, cfg, now, by, route, groom) -> dict:
+    """Write an accepted review into `data`, a copy the caller saves.
+    Returns {stage, route, proposed, door, verdict}. Raises BacklogError for
+    anything that cannot be accepted; `data` is then not to be saved."""
+    item_id, obj = item["id"], item["factory"]
+    if not _waiting(obj):
+        raise core.BacklogError(f"{item_id} is not waiting for review (it is at "
+                                f"{obj.get('stage')})")
+    record = obj.get("groom")
+    if not isinstance(record, dict):
+        raise core.BacklogError(f"{item_id} has no groom record to accept; send it back or "
+                                "remove it")
+    verdict = record["verdict"]
+    if verdict in BY_HAND:
+        raise core.BacklogError(f"{item_id}: a {verdict} proposal is carried out by hand; "
+                                "send it back or remove it")
+    triage = obj.get("triage")
+    proposed = None
+    if verdict in NO_ROUTE:
+        if route is not None:
+            raise core.BacklogError(f"{item_id}: a route does not apply to a {verdict} verdict")
+        if not groom:
+            raise core.BacklogError(f"{item_id}: without its groom changes a {verdict} verdict "
+                                    "leaves nothing to accept; send it back or remove it")
+    else:
+        if not isinstance(triage, dict):
+            raise core.BacklogError(f"{item_id} has no triage record; send it back or remove it")
+        proposed = triage.get("route") if triage.get("route") in core.ROUTES else None
+        if route is None and proposed is None:
+            reasons = ", ".join(obj["review"].get("reasons") or [])
+            raise core.BacklogError(f"{item_id} has no route to accept ({reasons}): choose one")
+    before = stages.basis_hashes(item, data)
+    edits = {}
+    pending = record.get("pending") if isinstance(record.get("pending"), dict) else {}
+    if groom and pending:
+        changes = pending.get("changes")
+        changes = stages.effective_changes(changes, item) if isinstance(changes, dict) else {}
+        edits = stages.groom_edits(item, dict(pending, changes=changes), str(record["at"])[:10])
+    if edits:
+        try:
+            core.edit_item(data, item_id, **edits)
+        except core.BacklogError as e:
+            raise core.BacklogError(f"{item_id}: the groom changes cannot be applied ("
+                                    + " ".join(str(e).split()) + "); accept without them, "
+                                    "send it back or remove it")
+    after = core.get_item(data, item_id)
+    settled = {k: v for k, v in record.items() if k != "pending"}
+    if groom:
+        settled["applied"] = True
+    if edits:
+        _refresh_basis(settled, item, after, data, before)
+    result = {"stage": None, "route": None, "proposed": proposed, "door": None,
+              "verdict": verdict}
+    if verdict == "retire":
+        core.set_factory(data, item_id, None)   # discarded: nothing to remember
+        return result
+    fresh = dict(obj, groom=settled)
+    if verdict == "done":
+        placed = stages.place_after_groom(dict(after, factory=fresh), cfg, now)
+    else:
+        chosen = route or proposed
+        door = triage.get("door") or triage_stage.item_door(dict(after, factory=fresh), cfg)
+        if door and chosen == "hands-off":
+            if route is not None:
+                raise core.BacklogError(
+                    f"{item_id} matched the one-way door {door['name']} ({door['matched']}): it "
+                    "is never routed hands-off; choose operator-merges or needs-decisions")
+            chosen = "operator-merges"
+        fresh["triage"] = dict(triage, route=chosen, confirmedBy=by)
+        placed = triage_stage.place_after_triage(dict(after, factory=fresh), cfg, now)
+        result.update(route=chosen, door=door["name"] if door else None)
+    if placed is None or placed["stage"] not in ("questions", "build", "done"):
+        raise core.BacklogError(f"{item_id}: its records do not lead anywhere an accept can "
+                                "put it; send it back or remove it")
+    from factory import _entered        # here: factory.py imports this module
+    core.set_factory(data, item_id, _entered(fresh, placed["stage"], placed["factory"], now))
+    result["stage"] = placed["stage"]
+    return result
+
+
+def _refresh_basis(record, before_item, after_item, data, before) -> None:
+    """Move the groom's basis past the changes an accept applied, so they do
+    not read as "the item changed" later. A hash that already differed from
+    the basis (a change the groom never saw) is left as it was: that signal
+    stays. The neighbours are hashed again only when the dependencies
+    changed."""
+    basis = record.get("basis")
+    if not isinstance(basis, dict):
+        return
+    basis = record["basis"] = dict(basis)
+    mine, near = stages.basis_hashes(after_item, data)
+    if basis.get("item") == before[0]:
+        basis["item"] = mine
+    if (after_item.get("dependencies") != before_item.get("dependencies")
+            and basis.get("neighbours") == before[1]):
+        basis["neighbours"] = near
+
+
+# --------------------------------------------------------- out of date ----
+
+WAITING_STAGES = ("decide", "questions", "build")
+STALE_GIT_SECONDS = 2.0     # all the git one status() call may spend
+
+
+class StaleGit:
+    """The git stale() needs for a whole board: HEAD, read at most once and
+    only when an item asks, and one deadline every git call keeps to."""
+
+    def __init__(self, root, seconds: float = STALE_GIT_SECONDS):
+        self.root = root
+        self.deadline = time.monotonic() + seconds
+        self._head = None
+        self._read = False
+
+    def left(self) -> float:
+        return self.deadline - time.monotonic()
+
+    def head(self):
+        """HEAD's commit hash, or None when git fails or time is up."""
+        if not self._read:
+            self._read = True
+            if self.left() > 0:
+                self._head = stages.current_head(self.root, timeout=self.left())
+        return self._head
+
+
+def stale(item, cfg, data, root, now, git=None):
+    """Why the groom of an item waiting at decide, questions or build may be
+    out of date, or None. The signal regroom_reason would give once the
+    groom is at least regroomAfterDays old: the item changed, an adjacent
+    item changed, or a commit touched one of the brief's likely files (or
+    the commit the groom saw is gone). The item is never groomed again by
+    itself; the operator decides.
+
+    Cheap, and never raises: the hashes are in memory, and the commit signal
+    runs git only when HEAD (read once through `git`, a StaleGit shared by a
+    whole board) differs from the commit the groom saw, and only before its
+    deadline. Any git failure is no signal."""
+    try:
+        obj = item.get("factory") or {}
+        if obj.get("stage") not in WAITING_STAGES:
+            return None
+        groom = obj.get("groom")
+        basis = groom.get("basis") if isinstance(groom, dict) else None
+        if not isinstance(basis, dict):
+            return None
+        groomed_at = store.parse_iso(groom.get("at"))
+        if now - groomed_at < timedelta(days=cfg["stages"]["groom"]["regroomAfterDays"]):
+            return None
+        signal = stages.item_signal(item, data, basis)
+        if signal is not None:
+            return signal
+        paths = [p for p in basis.get("paths") or [] if isinstance(p, str)]
+        seen = basis.get("head")
+        if not paths or not (isinstance(seen, str) and stages.HEX_RE.fullmatch(seen)):
+            return None
+        git = git or StaleGit(root)
+        head = git.head()
+        if head is None or head == seen or git.left() <= 0:
+            return None
+        return stages.commit_signal(root, seen, paths, deadline=git.deadline)
+    except (TypeError, ValueError, AttributeError, KeyError, OSError):
+        return None
+
+
+# ----------------------------------------------------------- the shares ----
+
+def shares(found) -> dict:
+    """The two shares of settled reviews, from review-settled events: groom
+    verdicts whose changes were accepted as proposed, and routes accepted as
+    proposed. A send-back or a remove counts in the totals as not agreed.
+    Anything else in `found` is skipped."""
+    out = {"groom": {"agreed": 0, "total": 0}, "route": {"agreed": 0, "total": 0}}
+    for event in found:
+        if not (isinstance(event, dict) and event.get("type") == "review-settled"):
+            continue
+        accepted = event.get("action") == "accept"
+        if isinstance(event.get("groomVerdict"), str):
+            out["groom"]["total"] += 1
+            if accepted and event.get("groomApplied") is True:
+                out["groom"]["agreed"] += 1
+        proposed = event.get("routeProposed")
+        if isinstance(proposed, str):
+            out["route"]["total"] += 1
+            if accepted and event.get("routeChosen") == proposed:
+                out["route"]["agreed"] += 1
+    return out

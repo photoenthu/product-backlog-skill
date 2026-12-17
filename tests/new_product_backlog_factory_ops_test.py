@@ -273,7 +273,8 @@ class StatusTest(Project):
     def test_a_fresh_project(self):
         status = factory.status(self.path, NOW)
         self.assertEqual(sorted(status), ["blackout", "board", "budget", "config", "daily",
-                                          "days", "now", "recent", "state", "stopped"])
+                                          "days", "now", "recent", "review", "state",
+                                          "stopped"])
         self.assertIsNone(status["daily"])
         self.assertEqual(status["budget"]["windows"], [])
         self.assertEqual(status["budget"]["models"], [])
@@ -321,7 +322,7 @@ class StatusTest(Project):
         board = factory.status(self.path, NOW)["board"]
         self.assertEqual(board["decide"], [dict(record, **{
             "id": a, "name": "A", "priority": "medium", "stageSince": "s", "attempts": {},
-            "lastError": None, "parkedFrom": None, "parkedReason": None})])
+            "lastError": None, "parkedFrom": None, "parkedReason": None, "stale": None})])
         self.assertEqual(sorted(board["groom"][0]), [
             "attempts", "id", "lastError", "name", "parkedFrom", "parkedReason", "priority",
             "stageSince"])

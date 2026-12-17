@@ -1595,12 +1595,20 @@ def set_stage(backlog_path, item_id: str, stage: str, now: datetime | None = Non
     with core.write_lock(path):
         data = core.load(path)
         old = core.get_item(data, item_id).get("factory") or {}
-        state = {k: v for k, v in old.items() if k not in STAGE_KEYS + ("concern",)}
-        state.update(stage=stage, stageSince=store.iso(now), attempts={})
-        item = core.set_factory(data, item_id, state)
+        item = core.set_factory(data, item_id, _staged(old, stage, now))
         core.save(path, data)
     events.append(path, "stage-set", now=now, item=item_id, stage=stage)
     return item
+
+
+def _staged(old: dict, stage: str, now) -> dict:
+    """The factory object of an item the operator puts at `stage`: the
+    record kept, what belonged to the stage left, the review and the concern
+    cleared, every attempt count started again. set_stage and the review's
+    send-back both use it."""
+    state = {k: v for k, v in old.items() if k not in STAGE_KEYS + ("concern",)}
+    state.update(stage=stage, stageSince=store.iso(now), attempts={})
+    return state
 
 
 def leave(backlog_path, item_id: str, now: datetime | None = None) -> dict:
@@ -1622,19 +1630,30 @@ def leave(backlog_path, item_id: str, now: datetime | None = None) -> dict:
 
 # ------------------------------------------------------------- status ----
 
+STATUS_LOG_START = datetime(1970, 1, 1, tzinfo=timezone.utc)   # the shares read every live
+STATUS_LOG_END = datetime(9999, 1, 1, tzinfo=timezone.utc)     # month of the event log
+
+
 def status(backlog_path, now: datetime | None = None) -> dict:
-    """Everything the Factory tab and `factory status` show. Reads only."""
+    """Everything the Factory tab and `factory status` show. Reads only.
+
+    A board entry at decide, questions or build carries `stale`: the reason
+    its groom may be out of date (intake.stale), or None. The git this needs
+    is at most one HEAD read for the whole board, under one short deadline.
+    `review` is the two shares of settled reviews (intake.shares)."""
     path = Path(backlog_path).resolve()
     now = now or store.now_utc()
     cfg = store.load_config(path)
     hit = windows.active(cfg["blackout"], now)
     upcoming = windows.next_start(cfg["blackout"], now)
     try:
-        items = core.load(path)["items"]
+        data = core.load(path)
     except core.BacklogError:
-        items = []
+        data = {"items": []}
+    root = factory_stages.project_root(path)
+    git = intake.StaleGit(root)
     board: dict = {}
-    for item in items:
+    for item in data["items"]:
         state = item.get("factory")
         if not state:
             continue
@@ -1644,7 +1663,13 @@ def status(backlog_path, now: datetime | None = None) -> dict:
             "lastError": state.get("lastError"), "parkedFrom": state.get("parkedFrom"),
             "parkedReason": state.get("parkedReason")}
         entry.update({k: state[k] for k in core.FACTORY_RECORD_KEYS if k in state})
+        if state["stage"] in intake.WAITING_STAGES:
+            entry["stale"] = intake.stale(item, cfg, data, root, now, git=git)
         board.setdefault(state["stage"], []).append(entry)
+    try:
+        shares = intake.shares(events.span(path, STATUS_LOG_START, STATUS_LOG_END))
+    except OSError:
+        shares = intake.shares([])  # the status is for looking: it must still be returned
     try:
         figures = governor.budget(path, cfg["governor"], machine.read_meter(), now)
     except (OSError, core.BacklogError):
@@ -1661,6 +1686,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
                      "until": store.iso(hit[1]) if hit else None,
                      "next": store.iso(upcoming) if upcoming else None},
         "board": board,
+        "review": shares,
         "recent": events.recent(path, 50),
         "days": events.days(path, 14, now=now),
     }

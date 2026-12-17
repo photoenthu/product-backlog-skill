@@ -42,6 +42,10 @@ Routes:
                                    the status, plus resume:
                                    {cleared, holdCleared, busy, hold}
   PUT    /api/factory/config    -> validate and save settings (body: {config})
+  POST   /api/factory/review    -> the operator's answer to an item waiting at
+                                   decide (body: {id, action: accept|send-back|
+                                   remove, route?, groom?, note?}); the status,
+                                   plus settled: {item, action, stage, route, status}
 
 Only requests addressed to localhost are answered (the Host header must be
 127.0.0.1, localhost or [::1]), and a write that carries an Origin header must
@@ -71,6 +75,7 @@ from urllib.parse import urlparse, parse_qs
 import core
 import factory
 import factory_events
+import factory_intake
 import factory_store
 import prioritize
 
@@ -115,6 +120,29 @@ def project_root(backlog_path: Path) -> Path:
     if d.name == "backlog" and d.parent.name == "docs":
         return d.parent.parent
     return d
+
+
+def review_args(body: dict) -> dict:
+    """The keyword arguments for factory_intake.review from a request body,
+    with every type checked, so a bad body is refused before any lock."""
+    item_id = body.get("id")
+    if not (isinstance(item_id, str) and item_id):
+        raise core.BacklogError("id must be a non-empty string")
+    action = body.get("action")
+    if not (isinstance(action, str) and action in factory_intake.REVIEW_ACTIONS):
+        raise core.BacklogError("action must be accept, send-back or remove")
+    route = body.get("route")
+    if route is not None and not (isinstance(route, str) and route in core.ROUTES):
+        raise core.BacklogError("route must be one of " + ", ".join(core.ROUTES))
+    groom = body.get("groom", True)
+    if not isinstance(groom, bool):
+        raise core.BacklogError("groom must be true or false")
+    note = body.get("note")
+    if note is not None and not isinstance(note, str):
+        raise core.BacklogError("note must be a string")
+    if note is not None and len(note) > core.CONCERN_MAX:
+        raise core.BacklogError(f"the note must be at most {core.CONCERN_MAX} characters")
+    return {"item_id": item_id, "action": action, "route": route, "groom": groom, "note": note}
 
 
 _EDIT_VALUE_FIELDS = ("status", "priority")
@@ -377,6 +405,8 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                     return self._send_json(200, status)
                 except (core.BacklogError, OSError) as e:
                     return self._send_json(400, {"error": str(e)})
+            if route == "/api/factory/review":
+                return self._post_factory_review()
             handlers = {
                 "/api/items": self._post_item,
                 "/api/prioritize/decide": self._post_decide,
@@ -447,6 +477,24 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                     except OSError:
                         pass            # the log is not worth failing a saved setting for
                     self._send_json(200, factory.status(path))
+            except (core.BacklogError, OSError) as e:
+                self._send_json(400, {"error": str(e)})
+
+        def _post_factory_review(self):
+            try:
+                args = review_args(self._read_body())   # before the lock
+                with writing():
+                    try:
+                        result = factory_intake.review(path, now=factory_store.now_utc(),
+                                                       by="editor", **args)
+                    except factory_intake.PartlyDone as e:
+                        self._note(e.line)              # the row was saved: note it
+                        raise
+                    self._note(result["line"])
+                    status = factory.status(path)
+                    status["settled"] = {k: result[k]
+                                         for k in ("item", "action", "stage", "route", "status")}
+                    self._send_json(200, status)
             except (core.BacklogError, OSError) as e:
                 self._send_json(400, {"error": str(e)})
 

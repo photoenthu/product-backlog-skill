@@ -17,7 +17,9 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 sys.path.insert(0, str(SCRIPTS))
 
 import backlog  # noqa: E402
+import core  # noqa: E402
 import factory  # noqa: E402
+import factory_stages  # noqa: E402
 import factory_events  # noqa: E402
 import factory_machine  # noqa: E402
 import factory_store  # noqa: E402
@@ -28,7 +30,7 @@ def _run(*args, env=None):
                           env=env)
 
 
-class FactoryCliTest(unittest.TestCase):
+class _Cli(unittest.TestCase):
     def setUp(self):
         self._dir = tempfile.TemporaryDirectory()
         self.root = Path(self._dir.name).resolve()
@@ -51,6 +53,9 @@ class FactoryCliTest(unittest.TestCase):
 
     def status(self):
         return json.loads(self.ok("status", "--json"))
+
+
+class FactoryCliTest(_Cli):
 
     def test_status_on_a_fresh_project(self):
         self.assertEqual(self.ok("status").splitlines(), [
@@ -387,6 +392,135 @@ class FactoryCliTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("--report", r.stderr)
         self.assertFalse((self.path.parent / "factory").exists())
+
+
+REVIEW_BRIEF = {"acceptance": ["It downloads."], "notInScope": [], "paths": ["src/app.py"],
+                "check": "Download it.", "size": "small"}
+
+
+class FactoryReviewCliTest(_Cli):
+    """`factory review <backlog> <id> --accept | --send-back NOTE | --remove`."""
+
+    def waiting(self, route="operator-merges"):
+        item_id = self.add("Export the report")
+        data = core.load(self.path)
+        item = core.get_item(data, item_id)
+        mine, near = factory_stages.basis_hashes(item, data)
+        triage = {"at": "2026-12-10T11:00:00Z", "run": "r-t", "route": route,
+                  "confirmedBy": None, "evaluated": True, "questions": [],
+                  "scores": {"selfContained": 2, "narrow": 1, "unambiguous": 2, "checkable": 2}}
+        core.set_factory(data, item_id, {
+            "stage": "decide", "stageSince": "2026-12-10T11:00:00Z", "attempts": {},
+            "groom": {"at": "2026-12-10T10:00:00Z", "run": "r-g", "verdict": "stands",
+                      "summary": "Still needed.", "applied": False,
+                      "pending": {"brief": REVIEW_BRIEF,
+                                  "notes": "Groomed by the factory on 2026-12-10: Still needed."},
+                      "basis": {"item": mine, "neighbours": near, "head": None,
+                                "paths": ["src/app.py"]}},
+            "triage": triage,
+            "review": {"since": "2026-12-10T11:00:00Z", "reasons": ["groom-report"]}})
+        core.save(self.path, data)
+        return item_id
+
+    def add(self, name):
+        r = _run("add", str(self.path), "--name", name, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def row(self, item_id):
+        return core.get_item(core.load(self.path), item_id)
+
+    def test_accept(self):
+        a = self.waiting()
+        self.assertEqual(self.ok("review", a, "--accept").strip(),
+                         f"{a}: accepted, route operator-merges, now at build")
+        obj = self.row(a)["factory"]
+        self.assertEqual((obj["stage"], obj["triage"]["confirmedBy"]), ("build", "cli"))
+        self.assertIn("--- end of factory brief ---", self.row(a)["description"])
+
+    def test_accept_with_a_route_and_without_the_groom_changes(self):
+        a = self.waiting()
+        out = self.ok("review", a, "--accept", "--route", "needs-decisions", "--no-groom")
+        self.assertEqual(out.strip(), f"{a}: accepted, route needs-decisions, now at questions")
+        self.assertEqual(self.row(a)["description"], "")
+        event = self.status()["recent"][0]
+        self.assertEqual((event["type"], event["by"], event["agreed"]),
+                         ("review-settled", "cli", False))
+
+    def test_send_back(self):
+        a = self.waiting()
+        self.assertEqual(self.ok("review", a, "--send-back", "Check the columns.").strip(),
+                         f"{a}: sent back to groom")
+        obj = self.row(a)["factory"]
+        self.assertEqual((obj["stage"], obj["concern"]), ("groom", "Check the columns."))
+
+    def test_remove(self):
+        a = self.waiting()
+        self.assertEqual(self.ok("review", a, "--remove").strip(),
+                         f"{a}: removed and excluded from selection")
+        self.assertNotIn("factory", self.row(a))
+        self.assertEqual(json.loads(self.ok("config"))["stages"]["select"]["exclude"], [a])
+
+    def test_exactly_one_action(self):
+        a = self.waiting()
+        before = self.path.read_bytes()
+        for args in ((), ("--accept", "--remove"), ("--accept", "--send-back", "x"),
+                     ("--accept", "--route", "fast")):
+            with self.subTest(args=args):
+                self.assertEqual(self.factory("review", a, *args).returncode, 2)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_a_refusal_is_one_error_line(self):
+        a = self.waiting()
+        before = self.path.read_bytes()
+        for args, message in (
+                (("--remove", "--route", "hands-off"),
+                 "--route and --no-groom go only with --accept"),
+                (("--send-back", "x", "--no-groom"),
+                 "--route and --no-groom go only with --accept"),
+                (("--send-back", "x" * 501), "the note must be at most 500 characters")):
+            with self.subTest(args=args):
+                r = self.factory("review", a, *args)
+                self.assertEqual(r.returncode, 1)
+                self.assertEqual(r.stdout, "")
+                lines = r.stderr.strip().splitlines()
+                self.assertTrue(lines[0].startswith("error: "), r.stderr)
+                self.assertIn(message, r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(self.path.read_bytes(), before)
+        r = self.factory("review", "BL-999", "--remove")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("BL-999", r.stderr)
+
+    def test_the_write_lock_is_taken_once_and_the_line_committed(self):
+        a = self.waiting()
+        taken, real = [], backlog.core.write_lock
+
+        def counting(path):
+            taken.append(path)
+            return real(path)
+
+        with mock.patch.object(backlog.core, "write_lock", counting), \
+                mock.patch.object(factory, "_commit") as commit, \
+                mock.patch("sys.stdout"):
+            code = backlog.main(["factory", "review", str(self.path), a, "--accept"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(taken), 1)
+        commit.assert_called_once()
+        self.assertEqual(commit.call_args[0][1],
+                         [f"factory: {a} accepted, route operator-merges, now at build"])
+
+    def test_a_config_that_cannot_be_saved_is_an_error_after_the_row(self):
+        a = self.waiting()
+        with mock.patch.object(factory_store, "save_config", side_effect=OSError("read-only")), \
+                mock.patch.object(factory, "_commit") as commit, \
+                mock.patch("sys.stdout"), mock.patch("sys.stderr") as err:
+            code = backlog.main(["factory", "review", str(self.path), a, "--remove"])
+        self.assertEqual(code, 1)
+        self.assertNotIn("factory", self.row(a))
+        commit.assert_called_once()
+        self.assertIn("could not be added to stages.select.exclude",
+                      "".join(str(c[0][0]) for c in err.write.call_args_list))
 
 
 if __name__ == "__main__":
