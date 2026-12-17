@@ -427,6 +427,12 @@ class RunnerTest(unittest.TestCase):
                                 '"required":["verdict"]}')
         self.assertEqual(json.loads(value), schema)
 
+    def test_a_json_schema_that_json_cannot_carry_is_refused_not_emitted(self):
+        base = {"prompt": "p", "model": "m", "maxTurns": 1, "maxBudgetUsd": 1,
+                "sessionId": "s", "binary": "claude"}
+        with self.assertRaises(ValueError):
+            runner.build_argv(dict(base, jsonSchema={"maximum": float("nan")}))
+
     def test_a_run_past_its_time_limit_is_killed(self):
         beats = []
         started = time.time()

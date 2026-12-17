@@ -137,7 +137,7 @@ def build_argv(spec: dict) -> list:
     if spec.get("settings"):
         argv += ["--settings", str(spec["settings"])]
     if "jsonSchema" in spec:
-        argv += ["--json-schema", json.dumps(spec["jsonSchema"], separators=(",", ":"))]
+        argv += ["--json-schema", json.dumps(spec["jsonSchema"], separators=(",", ":"), allow_nan=False)]
     return argv
 
 

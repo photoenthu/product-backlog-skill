@@ -652,6 +652,11 @@ def _next_item(path, cfg, now, stages, state=None):
                            f"spec is missing or has a bad {bad}", None, now)[2]
             _announce(path, note, item["id"], stage, now)
             continue
+        if stages[stage].get("result") == "structured" and "jsonSchema" not in spec:
+            note = _settle(path, cfg, {"stage": stage, "item": item["id"]}, "invalid-result",
+                           "a structured stage needs a jsonSchema in its spec", None, now)[2]
+            _announce(path, note, item["id"], stage, now)
+            continue
         cwd = spec.get("cwd")
         if cwd is not None and not (isinstance(cwd, (str, os.PathLike)) and os.path.isdir(cwd)):
             # A removed worktree, say: the item's failure, never a hold.
@@ -685,8 +690,14 @@ def _bad_spec_key(spec: dict):
     if not (isinstance(budget, (int, float)) and not isinstance(budget, bool)
             and math.isfinite(budget) and budget > 0):
         return "maxBudgetUsd"
-    if "jsonSchema" in spec and not isinstance(spec["jsonSchema"], dict):
-        return "jsonSchema"
+    if "jsonSchema" in spec:
+        schema = spec["jsonSchema"]
+        if not isinstance(schema, dict):
+            return "jsonSchema"
+        try:                        # build_argv serialises it: a set or a NaN would fail there
+            json.dumps(schema, allow_nan=False)
+        except (TypeError, ValueError, RecursionError):
+            return "jsonSchema"
     return None
 
 
@@ -908,7 +919,7 @@ def _result_file(result_path):
     except FileNotFoundError:
         return None, "the run wrote no result file"
     except OSError as e:
-        return None, f"the result file could not be read as JSON: {e}"
+        return None, f"the result file could not be read: {e}"
     if len(raw) > MAX_RESULT_BYTES:
         return None, f"the result file is over {MAX_RESULT_BYTES} bytes"
     try:

@@ -935,6 +935,38 @@ class HandlerFailureTest(Project):
                 self.assertEqual(len(self.specs), before)       # A was never run
                 self.assertNotEqual(result["outcome"], "error")
 
+    def test_a_schema_json_cannot_carry_is_a_failed_attempt_not_a_failed_tick(self):
+        b = self.add("B")
+        for n, (label, schema) in enumerate((("set", {"enum": {1, 2}}),
+                                             ("nan", {"maximum": float("nan")}))):
+            with self.subTest(label):
+                data = core.load(self.path)
+                core.set_factory(data, self.a, {"stage": "groom", "stageSince": "x",
+                                                "attempts": {}})
+                core.set_factory(data, b, {"stage": "groom", "stageSince": "x",
+                                           "attempts": {}})
+                core.save(self.path, data)
+                before = len(self.specs)
+                result = self.tick(self.writes(), stages=self.bad_spec_for_a(
+                    lambda o: o.update(jsonSchema=schema)),
+                    now=NOW + timedelta(minutes=10 * n))
+                state = self.factory_of(self.a)
+                self.assertEqual((state["stage"], state["attempts"]), ("groom", {"groom": 1}))
+                self.assertEqual(state["lastError"], "spec is missing or has a bad jsonSchema")
+                self.assertNotEqual(result["outcome"], "error")
+                self.assertEqual((result["outcome"], result["item"]), ("ran", b))
+                self.assertEqual(len(self.specs), before + 1)   # only B ran
+
+    def test_a_structured_stage_without_a_schema_is_refused_before_the_run(self):
+        stages = {"groom": dict(handler(), result="structured")}
+        result = self.tick(self.writes(), stages=stages)
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["attempts"]), ("groom", {"groom": 1}))
+        self.assertEqual(state["lastError"],
+                         "a structured stage needs a jsonSchema in its spec")
+        self.assertNotEqual(result["outcome"], "error")
+        self.assertEqual(len(self.specs), 0)                    # A was never run
+
     def test_a_model_that_names_no_family_is_a_bad_spec(self):
         # The share looks spend up by family: a model it cannot place would be blind to it.
         b = self.add("B")
@@ -1084,7 +1116,13 @@ def answering(answer):
 
 def structured(target="triage"):
     """A handler that reports through --json-schema."""
-    return dict(handler(target), result="structured")
+    plain = handler(target)
+
+    def spec(item, cfg, result_path):
+        return dict(plain["spec"](item, cfg, result_path),
+                    jsonSchema={"type": "object"})
+
+    return dict(plain, spec=spec, result="structured")
 
 
 class RecordTest(Project):
@@ -1318,6 +1356,16 @@ class RecordTest(Project):
         error = self.factory_of(self.a)["lastError"]
         self.assertTrue(error.startswith("the result file could not be read as JSON")
                         or error == "the result file must hold a JSON object", error)
+
+    def test_an_unreadable_result_file_says_so(self):
+        def during(spec, on_start, on_heartbeat):
+            Path(spec["resultPath"]).mkdir()            # reading a directory raises OSError
+
+        result = self.tick(self.runner(during=during), stages={"groom": handler()})
+        self.assertEqual(result["result"], "invalid-result")
+        self.assertTrue(self.factory_of(self.a)["lastError"]
+                        .startswith("the result file could not be read: "),
+                        self.factory_of(self.a)["lastError"])
 
     def test_a_handler_naming_an_unknown_result_kind_is_an_invalid_result(self):
         result = self.tick(self.writes(), stages={"groom": dict(handler(), result="email")})
