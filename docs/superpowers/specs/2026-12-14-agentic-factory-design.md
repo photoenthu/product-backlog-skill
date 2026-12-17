@@ -486,6 +486,7 @@ sub-project's first handler ships.
 | `doctor` looks for an API key only in the shell, not in Claude Code's own settings (`env.ANTHROPIC_API_KEY`, `apiKeyHelper`). | 2 (done in 0.14.0) |
 | `_settle` and `set_stage` replace the whole `factory` object on a stage change, which would wipe the triage verdict, decisions, branch and PR link. `next` can only return a stage name, `validate` does not receive the item, there is no shape for the code stages (`verify`, `merge`), and 0.13.0 rejects unknown `factory` keys. | 3 |
 | What the real CLI prints for an expired login, a reached limit and no network (result object or not, `api_error_status`, `apiKeySource` for the cloud providers) is still unmeasured; the holds recognise several signals and fail safe. Observe them on the pilot. | 3 |
+| A hold stops the whole factory even when only one model is refused or at its limit. Scope a hold to the model it was raised on, so items on other models keep running (this also bounds the probe-off case); needs each stage's model to be known before its run. | 3 |
 | The file names for `local.json` and the precedents file are not fixed yet. | 4 |
 | Parked items in the tab's "Needs you" panel are plain text, not links. | 4 |
 | The launcher's own commit can fail silently (a busy `.git/index.lock`, a commit hook that needs a tool outside the job's short `PATH`): the row advances, the file stays modified, and no event says so. | 5 |
