@@ -1,6 +1,8 @@
 # The backlog factory, sub-project 3: the front half
 
-**Status:** draft for the maintainer's review, 2026-12-17.
+**Status:** approved by the maintainer on 2026-12-17, with Opus as the stage model, a guard
+against unnecessary re-grooming (decision 12) and the execution skills' model rules kept in
+view (decision 13).
 **Umbrella spec:** `2026-12-14-agentic-factory-design.md` (row 3 of its sub-project table).
 **Builds on:** 0.14.0 (core loop and governor).
 
@@ -63,6 +65,8 @@ and for a model the plan does not include.
 | 9 | Retire, split and merge | **Always wait for the operator, in every mode.** Retire can be applied with one click. Split and merge are shown as a proposal and carried out by hand. | The decisions queue with deadlines and defaults is sub-project 4. A button that creates or merges items is more than this sub-project needs. |
 | 10 | Is a hold scoped to one model here? | **No.** It stays as in 0.14.0. | All three stages use the same model by default, so scoping would change nothing. It moves to sub-project 6, where the first stage with a cheaper default model arrives. |
 | 11 | Does the probe move to an empty folder? | **No.** | In the project folder it tests the project's own settings, which is what an item run will meet. It costs under one cent a day. |
+| 12 | When is an item groomed again? | **Only when someone asked, or when at least three days have passed and something relevant changed.** Otherwise the last groom is reused and no run starts. | The maintainer's requirement. A groom run is the dearest run of the front half, and a second one that reads the same item, the same neighbours and the same code can only repeat the first. |
+| 13 | Which model names are allowed? | **Bare aliases only: `fable`, `opus`, `sonnet`, `haiku`.** The config refuses a versioned id. The three stages default to `opus`. Triage also records the item's complexity on the execution skills' own scale. | The copy-in execution skills already rule this way: three tiers (`sonnet` simple, `opus` moderate, `fable` complex, one level up on a safety-critical path), aliases only so a run follows the newest release. Judgement work is their `moderate` tier or above, which is Opus. The factory must not hold a second, different rule. |
 
 ## Modes
 
@@ -73,7 +77,8 @@ A new top-level config key, `stages`. A missing key takes these defaults, so an 
 "stages": {
   "prioritize": {"mode": "off", "model": "opus", "maxTurns": 60, "maxBudgetUsd": 3.0, "timeoutSeconds": 1800},
   "select":     {"mode": "off", "perDay": 3, "limit": 5, "exclude": []},
-  "groom":      {"mode": "off", "model": "opus", "maxTurns": 60, "maxBudgetUsd": 2.0, "timeoutSeconds": 1200},
+  "groom":      {"mode": "off", "model": "opus", "maxTurns": 60, "maxBudgetUsd": 2.0, "timeoutSeconds": 1200,
+                 "regroomAfterDays": 3},
   "triage":     {"mode": "off", "model": "opus", "maxTurns": 40, "maxBudgetUsd": 1.0, "timeoutSeconds": 900}
 }
 ```
@@ -228,6 +233,39 @@ what the item says or whether it exists, and waits for the operator in every mod
 review (or, for a verified `done` in `on` mode, straight to `done`). `stands` and
 `revise` go to `triage`.
 
+### When an item is groomed again
+
+Code decides, before any run starts. An item that arrives at `groom` is groomed when one
+of these is true:
+
+1. It has never been groomed.
+2. The operator asked: a Send back, a "Groom again", or `factory set-stage <id> groom`.
+3. Triage sent it back (which it does at most once).
+4. Its last groom is at least `regroomAfterDays` old (default 3) **and** something
+   relevant has changed since.
+
+In every other case the last groom is reused. No run starts, the stored groom and triage
+records are put back on the row, and code places the item where those records send it
+under today's modes. One event, `groom-reused`, gives the reason ("groomed 1 day ago",
+"nothing changed since 2026-12-12").
+
+"Something relevant has changed" is checked in code against what the groom saw, which
+the groom record keeps as its `basis`:
+
+| Signal | How it is detected |
+|---|---|
+| The item changed | Its name, its description outside the factory brief, its dependencies or its do-not-build-before date differ. A priority change is not a signal. |
+| An adjacent item changed | An item it depends on, or one that depends on it, was added, removed, changed status or changed its text. |
+| The project changed where the item lives | A commit made since the groom touches one of the brief's likely files. |
+
+An item that has left the factory keeps its records in a git-ignored file,
+`factory/groomed.json`, keyed by its id and creation time, so a later selection finds
+them. An entry is dropped when its item is closed or deleted.
+
+An item that is waiting at `decide`, `questions` or `build` is never groomed again by
+itself. When its groom is older than the limit and a signal is present, the tab marks it
+"may be out of date" with the signal and a "Groom again" button. The operator decides.
+
 ## Triage
 
 ### The one-way-door check (code)
@@ -267,9 +305,13 @@ Each score is 0, 1 or 2, with one sentence of reason that cites the item or a fi
 
 Also: `evaluated` (false when the run could not find the code the item is about, or could
 not understand the item), `couldNotCheck` (what it did not verify), `questions` (up to
-eight open design questions), and `taskType` (`docs`, `test`, `chore`, `bugfix`,
-`feature`, `refactor`, `performance`, `ui`). The task type decides nothing here; it is
-recorded for the merge rule of sub-project 5 and for the record by category.
+eight open design questions), `taskType` (`docs`, `test`, `chore`, `bugfix`,
+`feature`, `refactor`, `performance`, `ui`) and `complexity` (`simple`, `moderate`,
+`complex`). Neither of the last two decides anything here. The task type is recorded for
+the merge rule of sub-project 5 and for the record by category. The complexity uses the
+execution skills' own definitions, which the prompt quotes, so that sub-project 5 can
+budget a build run before it starts; the execution skill still rates each of its tasks
+itself and picks its sub-agents' models by its own table.
 
 The first three scores are the ones a study of 3,180 agent pull requests found to go
 with a merge (self-contained, narrow, a familiar kind of task); the fourth follows from
@@ -305,7 +347,7 @@ command (`factory review <backlog> <id> ...`):
 | Action | What it does |
 |---|---|
 | **Accept** | Applies the waiting groom changes that code can apply (the brief, the revised fields, shipped, retired) and lets the route take effect. The route can be changed first. "Without the groom changes" is a tick box. |
-| **Send back** | The item returns to `groom`. A note of up to 500 characters is given to the next groom run as the operator's concern, as data. |
+| **Send back** | The item returns to `groom` and is groomed again. A note of up to 500 characters is given to that run as the operator's concern, as data. "Groom again" on an item marked out of date is the same action with the signal as the note. |
 | **Remove** | The item leaves the factory and its id is added to `stages.select.exclude`, so it is not selected again tomorrow. |
 
 Split and merge proposals offer Send back and Remove only: the operator carries them out
@@ -331,8 +373,8 @@ unsupported version, not a damaged file.
 | Key | Shape |
 |---|---|
 | `selectedAt` | time |
-| `groom` | `{at, run, verdict, summary, evidence, applied, pending}`; `pending` holds the changes that wait for the operator, the brief included, and is removed when they are settled |
-| `triage` | `{at, run, door, scores, reasons, taskType, evaluated, couldNotCheck, questions, route, confirmedBy}` |
+| `groom` | `{at, run, verdict, summary, evidence, applied, pending, basis}`; `pending` holds the changes that wait for the operator, the brief included, and is removed when they are settled; `basis` is what the groom saw (`{item, neighbours, head, paths}`: two hashes, the commit and the brief's likely files) |
+| `triage` | `{at, run, door, scores, reasons, taskType, complexity, evaluated, couldNotCheck, questions, route, confirmedBy}` |
 | `review` | `{since, reasons}`, present only while the item waits for the operator |
 | `sentBack` | how many times triage returned it to groom |
 | `concern` | the operator's note for the next groom run |
@@ -342,10 +384,11 @@ unsupported version, not a damaged file.
 - **State file:** `daily` (`{day, prioritize: {outcome, attempts, error}, selected}`) and
   `prioritizeHash`.
 - **Run folder:** `input.json` beside the run's other files; pruned after seven days as now.
+- **Groom memory:** `factory/groomed.json`, git-ignored, as described under Groom.
 - **Config:** `stages` and `oneWayDoors`.
 - **Events:** `selected`, `selection-reported`, `prioritize-proposed`,
-  `priority-changed`, `prioritize-skipped`, `job-gave-up`, `groomed`, `triaged`,
-  `review-settled`, `closed`.
+  `priority-changed`, `prioritize-skipped`, `job-gave-up`, `groomed`, `groom-reused`,
+  `triaged`, `review-settled`, `closed`.
 
 No new committed file. `owned_paths()` does not change.
 
@@ -454,14 +497,12 @@ New for later sub-projects:
 | The brief's text reaches the build agent. It is proposed by a model that read backlog text, so the build stage must treat the item as data, as it must anyway | 5 |
 | The one-way-door check on the finished diff, against `oneWayDoors.paths` | 5 |
 | The intake count becomes "waiting on the operator" (decisions, PRs to merge, parked) once items can move past triage unattended | 5 |
+| A build run spends on up to three model families, because the execution skill picks `sonnet`, `opus` or `fable` for each sub-agent. The reserve and share checks look only at the run's own model, and a hold records only that one. Budget a build from triage's `complexity`, and check every family it may use | 5 |
 
-## Questions for the maintainer
+## Settled with the maintainer on 2026-12-17
 
-1. **The default model.** The umbrella spec says the strongest model for the judgement
-   stages. This draft defaults all three to `opus`, because Fable draws on its own weekly
-   window, which your own sessions also use. The model is one setting per stage. Opus by
-   default, or Fable?
-2. **The nibmate pilot.** Approving this spec approves switching the front half on for
-   nibmate in the modes above, and the hand trial with its real runs.
-3. **Decision 3.** The stage prompts live in the plugin and the copy-in skills are not
-   touched, which departs from the umbrella's wording.
+1. **The stage model is Opus** for all three stages.
+2. **The nibmate pilot and the hand trial are approved** with the spec.
+3. **The stage prompts live in the plugin**; the copy-in skills are not touched.
+4. **Re-grooming is guarded** (decision 12).
+5. **Model names follow the execution skills' rule** (decision 13).
