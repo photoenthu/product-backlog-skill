@@ -704,7 +704,7 @@ table.fx-table { width: 100%; min-width: 0; border-collapse: collapse; font-size
   resize: vertical;
 }
 .fx-card-error { margin: 10px 0 0; overflow-wrap: anywhere; }
-.fx-stale .btn { margin-left: 6px; }
+.fx-stale .btn, .fx-stale-signal .btn, .fx-dismiss { margin-left: 6px; }
 .fx-mono { font-family: ui-monospace, monospace; white-space: nowrap; }
 
 /* ---------- Auto-prioritize view ---------- */
@@ -1620,7 +1620,9 @@ function projectedDistribution(before, changes, acceptedIds) {
 // </projectedDistribution>
 
 // <factoryHealth>
-function factoryHealth(status, nowMs) {
+/* itemStages is the list of an item's stages (the tab's FX_STAGES). Without it
+   no hold is put down to a job. */
+function factoryHealth(status, nowMs, itemStages) {
   const cfg = status.config || {};
   const st = status.state || {};
   const run = st.run || null;
@@ -1664,11 +1666,9 @@ function factoryHealth(status, nowMs) {
     const item = model && typeof hold.item === "string" && hold.item ? hold.item : null;
     // Raised by a job's run (no item, a stage that is neither the probe nor an
     // item's stage): Resume alone only retries too, so the exit is the job's.
-    const itemStages = ["groom", "triage", "questions", "decide", "build", "verify",
-                        "review", "merge", "docs", "done", "parked"];
     const job = model && !item && (hold.item === null || hold.item === undefined) &&
-      typeof hold.stage === "string" && hold.stage && hold.stage !== "probe" &&
-      itemStages.indexOf(hold.stage) < 0 ? hold.stage : null;
+      Array.isArray(itemStages) && typeof hold.stage === "string" && hold.stage &&
+      hold.stage !== "probe" && itemStages.indexOf(hold.stage) < 0 ? hold.stage : null;
     const on = item
       ? " It was raised by " + item + " at " + hold.stage + " on model " + model + "."
       : job ? " It was raised by the " + job + " job on model " + model + "."
@@ -1792,6 +1792,10 @@ function fxReviewCard(entry) {
   const isObj = function (v) { return !!v && typeof v === "object" && !Array.isArray(v); };
   const isText = function (v) { return typeof v === "string" && v !== ""; };
   const texts = function (v) { return Array.isArray(v) ? v.filter(isText) : []; };
+  // A value as shown: a string or a number, anything else as nothing.
+  const shown = function (v) {
+    return typeof v === "string" ? v : typeof v === "number" && isFinite(v) ? String(v) : "";
+  };
   const listed = function (v) {
     const lines = texts(v);
     return lines.length ? lines.map(function (l) { return "- " + l; }).join("\n") : "none";
@@ -1853,9 +1857,12 @@ function fxReviewCard(entry) {
   }
   if (isText(pending.notes)) out.push({ label: "Notes line", text: pending.notes });
 
+  // "kind ref: note", a missing part left out.
   const evidence = groom && Array.isArray(groom.evidence) ? groom.evidence.filter(isObj).map(function (e) {
-    return String(e.kind) + " " + String(e.ref) + ": " + String(e.note);
-  }) : [];
+    const head = [shown(e.kind), shown(e.ref)].filter(Boolean).join(" ");
+    const note = shown(e.note);
+    return head && note ? head + ": " + note : head || note;
+  }).filter(Boolean) : [];
 
   let scores = [];
   const facts = [];
@@ -1869,10 +1876,9 @@ function fxReviewCard(entry) {
         return { key: k[0], label: k[1], score: s[k[0]], reason: isText(r[k[0]]) ? r[k[0]] : "" };
       });
     }
-    if (isText(triage.taskType) || isText(triage.complexity)) {
-      facts.push("Task type: " + (triage.taskType || "not given") + ". Complexity: " +
-        (triage.complexity || "not given") + ".");
-    }
+    const kind = [shown(triage.taskType) && "Task type: " + shown(triage.taskType) + ".",
+                  shown(triage.complexity) && "Complexity: " + shown(triage.complexity) + "."];
+    if (kind[0] || kind[1]) facts.push(kind.filter(Boolean).join(" "));
     texts(triage.questions).forEach(function (q) { facts.push("Open question: " + q); });
     texts(triage.couldNotCheck).forEach(function (c) { facts.push("Could not check: " + c); });
     if (isObj(triage.door) && isText(triage.door.name)) {
@@ -1909,10 +1915,11 @@ function fxReviewCard(entry) {
     route = { proposed: proposed, selected: selected, options: options };
   }
   const hasPending = Object.keys(pending).length > 0;
+  const stale = isText(entry.stale) ? entry.stale : null;
   return {
     id: id,
     since: entry.stageSince,
-    title: id + " " + String(entry.name == null ? "" : entry.name),
+    title: shown(entry.name) ? id + " " + shown(entry.name) : id,
     verdict: verdict,
     verdictText: verdict ? "Groom verdict: " + verdict : "No groom verdict",
     summary: groom && isText(groom.summary) ? groom.summary : "",
@@ -1925,10 +1932,12 @@ function fxReviewCard(entry) {
     facts: facts,
     door: door,
     route: route,
-    stale: isText(entry.stale) ? "May be out of date: " + entry.stale + "." : null,
+    stale: stale ? "May be out of date: " + stale + "." : null,
+    // What "Groom again" sends: the note a stale row sends for the same signal.
+    groomAgainNote: stale ? ("Groom again: " + stale).slice(0, 500) : null,
     acceptNote: acceptNote,
     actions: { accept: accept, route: routed, withoutGroom: routed && hasPending && !byHand,
-               sendBack: true, remove: true },
+               sendBack: true, remove: true, groomAgain: !!stale },
   };
 }
 // </fxReviewCard>
@@ -3250,9 +3259,16 @@ function initTheme() {
  *  switching to the tab, on window focus, and every 30 s while
  *  the tab is showing.
  * ============================================================= */
-// cardError: {id, text}, a refusal kept across the reload a 409 asks for.
-const fxUI = { loadError: null, error: null, notice: null, configDraft: null, cardError: null };
+// msgs: {id: {tone, text, at}}, the last word on each item's review action. at
+//   is where the item stood then (fxWhere): a reload that finds it elsewhere drops it.
+// busy: {id: true} while a review request for the item is out.
+// notes: {id: text}, a note typed into a card, kept across redraws.
+const fxUI = { loadError: null, error: null, notice: null, configDraft: null,
+               msgs: {}, busy: {}, notes: {} };
 let fxTimer = null;
+// Bumped when a review action's status becomes the tab's data: a GET sent
+// before then is older than it and is dropped.
+let fxGen = 0;
 const FX_STAGES = ["groom", "triage", "questions", "decide", "build", "verify",
                    "review", "merge", "docs", "done", "parked"];
 
@@ -3273,18 +3289,59 @@ function syncFactoryTimer() {
   if (showing && !fxTimer) fxTimer = setInterval(loadFactory, 30000);
   if (!showing && fxTimer) { clearInterval(fxTimer); fxTimer = null; }
 }
-async function loadFactory(force) {
+/* Fetch the status: "new" when it is the tab's data now, "old" when a review
+   action's newer status came in while it was out (it is dropped), or "error". */
+async function fxFetch() {
+  const gen = fxGen;
+  let data;
   try {
-    state.fx = await api("GET", "/api/factory");
-    fxUI.loadError = null;
-    fxUI.notice = null;
+    data = await api("GET", "/api/factory");
   } catch (e) {
     fxUI.loadError = e.message;
+    return "error";
   }
-  // Don't rebuild the settings box, or a review card, under the operator's cursor.
-  const active = document.activeElement;
-  const typing = !!active && (active.id === "fx-config" || !!(active.closest && active.closest(".fx-card, .fx-stale")));
-  if (state.view === "factory" && (force === true || !typing)) renderFactory();
+  if (gen !== fxGen) return "old";
+  state.fx = data;
+  fxUI.loadError = null;
+  fxUI.notice = null;
+  fxDropMovedMsgs(data);
+  return "new";
+}
+/* Whether the operator is typing: a note field with focus and text in it, or
+   the settings box. A focused button, select or empty field is not typing. */
+function fxTyping() {
+  const a = document.activeElement;
+  if (!a) return false;
+  if (a.id === "fx-config") return true;
+  return !!(a.classList && a.classList.contains("fx-note") && a.value !== "");
+}
+async function loadFactory() {
+  const got = await fxFetch();
+  if (state.view !== "factory" || got === "old") return;
+  // A review request that is out redraws the tab when it answers.
+  if (Object.keys(fxUI.busy).length || fxTyping()) return;
+  renderFactory();
+}
+/* Where an item stands on a status's board ("stage since"), "" when it is not on it. */
+function fxWhere(fx, id) {
+  const board = (fx && fx.board) || {};
+  let at = "";
+  Object.keys(board).forEach(function (stage) {
+    (Array.isArray(board[stage]) ? board[stage] : []).forEach(function (it) {
+      if (it && String(it.id) === id) at = stage + " " + it.stageSince;
+    });
+  });
+  return at;
+}
+function fxDropMovedMsgs(fx) {
+  Object.keys(fxUI.msgs).forEach(function (id) {
+    if (fxUI.msgs[id].at !== fxWhere(fx, id)) delete fxUI.msgs[id];
+  });
+}
+/* Keep the last word on an item's review action, in place of any earlier one. */
+function fxSay(id, tone, text, fx) {
+  delete fxUI.msgs[id];
+  fxUI.msgs[id] = { tone: tone, text: text, at: fxWhere(fx, id) };
 }
 // <fxDraftAfterToggle>
 /* The settings box holds the whole config, "enabled" included. After the on/off
@@ -3322,6 +3379,9 @@ async function fxSend(method, url, body, notice, fromSave, afterOk) {
 
 function renderFactory() {
   const root = document.getElementById("factory-root");
+  // A note field that had focus has it again in the redrawn card.
+  const focused = document.activeElement;
+  const noteId = focused && focused.classList && focused.classList.contains("fx-note") ? focused.id : null;
   root.textContent = "";
   if (!state.fx) {
     root.append(h("div", { class: "panel" }, h("div", { class: "empty" },
@@ -3337,17 +3397,27 @@ function renderFactory() {
   if (fxUI.loadError) root.append(h("div", { class: "band error" }, "Could not refresh. " + fxUI.loadError));
   if (fxUI.error) root.append(h("div", { class: "band error" }, fxUI.error));
   if (fxUI.notice) root.append(h("div", { class: "band ok" }, fxUI.notice));
-  // A refusal for an item that no longer has a card or a row to show it in.
-  if (fxUI.cardError && fxActionIds(fx).indexOf(fxUI.cardError.id) < 0) {
-    root.append(h("div", { class: "band error" }, fxUI.cardError.text));
-  }
+  // Each item's last word: a success here, a refusal in its card or row if it has one.
+  const actionIds = fxActionIds(fx);
+  Object.keys(fxUI.msgs).forEach(function (id) {
+    const m = fxUI.msgs[id];
+    if (m.tone === "error" && actionIds.indexOf(id) >= 0) return;
+    root.append(h("div", { class: "band " + (m.tone === "ok" ? "ok" : "error") + " fx-msg", "data-id": id },
+      h("span", null, m.text), fxDismissButton(id, function () { renderFactory(); })));
+  });
+  // A note is kept only while its item has a card to type it in.
+  Object.keys(fxUI.notes).forEach(function (id) {
+    if (actionIds.indexOf(id) < 0) delete fxUI.notes[id];
+  });
   root.append(h("div", { class: "fx" },
     fxHealthPanel(fx), fxNeedsYouPanel(fx), fxReadyPanel(fx), fxBudgetPanel(fx), fxBoardPanel(fx),
     fxRecordPanel(fx), fxEventsPanel(fx), fxSettingsPanel(fx)));
+  const again = noteId ? document.getElementById(noteId) : null;
+  if (again) again.focus();
 }
 
 function fxHealthPanel(fx) {
-  const health = factoryHealth(fx, Date.now());
+  const health = factoryHealth(fx, Date.now(), FX_STAGES);
   const cfg = fx.config;
   const st = fx.state;
   const probe = st.probe;
@@ -3423,28 +3493,42 @@ function fxSettledText(settled, id) {
   return who + ": removed from the factory. It is not selected again.";
 }
 
-/* One review action. On success the status it returns is the tab's new data.
-   A 409 means the item moved since the card was drawn: the server's message
-   is kept for the card and the tab reloads, so the operator decides again. */
-async function fxReview(body, say) {
-  fxUI.cardError = null;
-  fxUI.error = null;
-  fxUI.notice = null;
+/* One review action, one at a time per item. ui is the card's or row's handle
+   (fxActionUI): its controls are disabled while the request is out. On success
+   the status it returns is the tab's new data. A 409 means the item moved since
+   the card was drawn: the tab reloads and the server's message is kept for the
+   item, so the operator decides again. Any other refusal is said in the card,
+   whose controls work again. */
+async function fxReview(body, ui) {
+  const id = String(body.id);
+  if (fxUI.busy[id]) return;
+  fxUI.busy[id] = true;
+  ui.busy(true);
+  ui.say("");
   let data;
   try {
     data = await api("POST", "/api/factory/review", body);
   } catch (e) {
+    delete fxUI.busy[id];
+    ui.busy(false);
     if (e.status === 409) {
-      fxUI.cardError = { id: String(body.id), text: e.message };
-      await loadFactory(true);
+      await fxFetch();
+      fxSay(id, "error", e.message, state.fx);
+      if (state.view === "factory") renderFactory();
       return;
     }
-    say(e.message);
+    fxSay(id, "error", e.message, state.fx);
+    // Said in the card as drawn; one redrawn while the request was out is drawn again.
+    if (ui.el && ui.el.isConnected) ui.say(e.message);
+    else if (state.view === "factory") renderFactory();
     return;
   }
+  delete fxUI.busy[id];
+  fxGen += 1;
   state.fx = data;
-  fxUI.notice = fxSettledText(data.settled, body.id);
-  renderFactory();
+  delete fxUI.notes[id];
+  fxSay(id, "ok", fxSettledText(data.settled, id), data);
+  if (state.view === "factory") renderFactory();
   refreshGit();
   // An accept can rename, rewrite, ship or discard the item: the Backlog tab follows.
   api("GET", "/api/backlog").then(function (b) {
@@ -3453,40 +3537,88 @@ async function fxReview(body, say) {
   }, function () {});
 }
 
-function fxNoteField(id, label) {
-  return h("textarea", { class: "fx-note", rows: "2", id: "fx-note-" + id.replace(/[^\w-]/g, "_"),
-    "aria-label": label, placeholder: "What should the next groom look at? (1 to 500 characters)" });
+/* The handle fxReview acts on for one card or row. controls are its action
+   controls, disabled together while a request is out; onFree runs when they
+   are enabled again. el is set once the card is built. */
+function fxActionUI(say, controls, onFree) {
+  const ui = { el: null, say: say, controls: controls, busy: function (on) {
+    controls.forEach(function (c) { c.disabled = on; });
+    if (!on && onFree) onFree();
+  } };
+  return ui;
 }
 
-/* Remove asks once more in the button itself: the second click acts. */
+function fxDismissButton(id, after) {
+  return h("button", { class: "btn small ghost fx-dismiss", type: "button", "data-action": "dismiss",
+    "aria-label": "Dismiss the message about " + id,
+    onClick: function () {
+      delete fxUI.msgs[id];
+      after();
+    } }, "Dismiss");
+}
+
+function fxNoteField(id, label) {
+  const ta = h("textarea", { class: "fx-note", rows: "2", id: "fx-note-" + id.replace(/[^\w-]/g, "_"),
+    "aria-label": label, placeholder: "What should the next groom look at? (1 to 500 characters)" });
+  ta.value = fxUI.notes[id] || "";
+  ta.addEventListener("input", function () {
+    if (ta.value) fxUI.notes[id] = ta.value;
+    else delete fxUI.notes[id];
+  });
+  return ta;
+}
+
+/* Remove asks once more in the button itself: the second click acts, if it
+   comes at least 400 ms after the first (a double click must not do both). */
 function fxRemoveButton(id, onConfirm) {
-  let armed = false;
+  let armedAt = 0;
   const btn = h("button", { class: "btn small danger", type: "button", "data-action": "remove" }, "Remove");
   btn.addEventListener("click", function () {
-    if (!armed) {
-      armed = true;
+    if (!armedAt) {
+      armedAt = Date.now();
       btn.textContent = "Click again to remove: " + id + " leaves the factory and is not selected again";
       return;
     }
-    btn.disabled = true;
+    if (Date.now() - armedAt < 400) return;
     onConfirm();
   });
+  return { el: btn, reset: function () {
+    armedAt = 0;
+    btn.textContent = "Remove";
+  } };
+}
+
+/* "Groom again" sends the item back to groom with the stale signal as its note,
+   from a stale row and from a review card alike. */
+function fxGroomAgainButton(id, since, note, ui) {
+  const btn = h("button", { class: "btn small", type: "button", "data-action": "groom-again",
+    onClick: function () {
+      fxReview({ id: id, action: "send-back", since: since, note: note }, ui);
+    } }, "Groom again");
+  ui.controls.push(btn);
   return btn;
 }
 
 function fxCardError(id) {
-  const box = h("div", { class: "band error fx-card-error", role: "alert", hidden: true });
-  const say = function (text) {
-    box.hidden = !text;
-    box.textContent = text || "";
+  const text = h("span", null);
+  const box = h("div", { class: "band error fx-card-error", role: "alert", hidden: true }, text,
+    fxDismissButton(id, function () { say(""); }));
+  const say = function (t) {
+    box.hidden = !t;
+    text.textContent = t || "";
   };
-  if (fxUI.cardError && fxUI.cardError.id === String(id)) say(fxUI.cardError.text);
+  const m = fxUI.msgs[String(id)];
+  if (m && m.tone === "error") say(m.text);
   return { box: box, say: say };
 }
 
 function fxReviewCardEl(card) {
   const err = fxCardError(card.id);
   const say = err.say;
+  const remove = fxRemoveButton(card.id, function () {
+    fxReview({ id: card.id, action: "remove", since: card.since }, ui);
+  });
+  const ui = fxActionUI(say, [remove.el], remove.reset);
   const kids = [h("div", { class: "fx-card-head" },
     h("strong", { class: "fx-card-title" }, card.title),
     h("span", { class: "fx-tag" }, card.verdictText))];
@@ -3495,7 +3627,10 @@ function fxReviewCardEl(card) {
     kids.push(h("ul", { class: "fx-list fx-reasons" },
       card.reasons.map(function (r) { return h("li", null, r); })));
   }
-  if (card.stale) kids.push(h("div", { class: "fx-detail fx-tone-warn" }, card.stale));
+  if (card.stale) {
+    kids.push(h("div", { class: "fx-detail fx-tone-warn fx-stale-signal" }, card.stale,
+      card.actions.groomAgain ? fxGroomAgainButton(card.id, card.since, card.groomAgainNote, ui) : null));
+  }
   if (card.changes.length) {
     kids.push(h("div", { class: "fx-subhead" },
       card.actions.accept ? "What Accept would write" : "What the groom proposes"));
@@ -3534,13 +3669,15 @@ function fxReviewCardEl(card) {
           return h("option", { value: r }, r + (r === card.route.proposed ? " (proposed)" : ""));
         }));
       sel.value = card.route.selected;
+      ui.controls.push(sel);
       accept.push(h("label", { class: "fx-inline" }, "Route ", sel));
     }
     if (card.actions.withoutGroom) {
       box = h("input", { type: "checkbox", class: "fx-nogroom" });
+      ui.controls.push(box);
       accept.push(h("label", { class: "fx-inline" }, box, " Without the groom changes"));
     }
-    accept.push(h("button", { class: "btn small primary", type: "button", "data-action": "accept",
+    const acceptBtn = h("button", { class: "btn small primary", type: "button", "data-action": "accept",
       onClick: function () {
         const body = { id: card.id, action: "accept", since: card.since };
         if (sel) {
@@ -3549,8 +3686,10 @@ function fxReviewCardEl(card) {
           if (sel.value !== card.route.proposed) body.route = sel.value;
         }
         if (box && box.checked) body.groom = false;
-        fxReview(body, say);
-      } }, "Accept"));
+        fxReview(body, ui);
+      } }, "Accept");
+    ui.controls.push(acceptBtn);
+    accept.push(acceptBtn);
   } else if (card.acceptNote) {
     accept.push(h("div", { class: "fx-detail fx-accept-note" }, card.acceptNote));
   }
@@ -3564,28 +3703,28 @@ function fxReviewCardEl(card) {
           (text ? " (this one has " + text.length + ")" : "") + ": what the next groom should look at.");
         return;
       }
-      fxReview({ id: card.id, action: "send-back", since: card.since, note: text }, say);
+      fxReview({ id: card.id, action: "send-back", since: card.since, note: text }, ui);
     } }, "Send back");
-  const remove = fxRemoveButton(card.id, function () {
-    fxReview({ id: card.id, action: "remove", since: card.since }, say);
-  });
+  ui.controls.push(note, sendBack);
 
   kids.push(h("div", { class: "fx-card-actions" }, accept));
-  kids.push(h("div", { class: "fx-card-actions" }, note, sendBack, remove));
+  kids.push(h("div", { class: "fx-card-actions" }, note, sendBack, remove.el));
   kids.push(err.box);
-  return h("div", { class: "fx-card", "data-id": card.id }, kids);
+  ui.el = h("div", { class: "fx-card", "data-id": card.id }, kids);
+  if (fxUI.busy[card.id]) ui.busy(true);      // drawn again while its request is out
+  return ui.el;
 }
 
 function fxStaleRowEl(row) {
   const err = fxCardError(row.id);
-  const again = h("button", { class: "btn small", type: "button", "data-action": "groom-again",
-    onClick: function () {
-      fxReview({ id: row.id, action: "send-back", since: row.since, note: row.note }, err.say);
-    } }, "Groom again");
-  return h("li", { class: "fx-stale", "data-id": row.id },
+  const ui = fxActionUI(err.say, []);
+  const again = fxGroomAgainButton(row.id, row.since, row.note, ui);
+  ui.el = h("li", { class: "fx-stale", "data-id": row.id },
     h("span", { class: "ts" }, row.id),
     row.name + " (at " + row.stage + ") may be out of date: " + row.signal + ". ",
     again, err.box);
+  if (fxUI.busy[String(row.id)]) ui.busy(true);
+  return ui.el;
 }
 
 function fxNeedsYouPanel(fx) {
@@ -3741,8 +3880,11 @@ function fxSettingsPanel(fx) {
       fxSend("PUT", "/api/factory/config", { config: cfg }, "Settings saved.", true);
     } }, "Save settings");
   return fxPanel("Settings",
-    "Blackout windows, the tick interval, log retention, the login check and the governor " +
-    "(the account reserve, the project share, the rate per point, how old a usage reading may be). " +
+    "Blackout windows, the tick interval, log retention, the login check, the governor " +
+    "(the account reserve, the project share, the rate per point, how old a usage reading may be), " +
+    "the stage modes in \"stages\" (off, report or on for prioritize, select, groom and triage, " +
+    "with their models and limits) and the one-way doors in \"oneWayDoors\" (empty means the " +
+    "built-in list). " +
     "Saved to docs/backlog/factory/config.json and committed. " +
     "A changed tickMinutes takes effect after " +
     "\"backlog.py factory launchd <path> install\" is run again.",

@@ -643,14 +643,26 @@ for (const probe of [undefined, null, { at: TICK, ok: true, meter: true }, { at:
 /* ---------- factoryHealth: a hold raised by a job's run ---------- */
 // A job (no item, a stage that is not an item's) raised it: Resume alone only
 // retries, so the exit is switching the job off, as factory.hold_summary says.
-const jobHold = (model, stage, item, probeOn) => {
+// The item stages come from the tab's one list, FX_STAGES, which must be core.FACTORY_STAGES.
+const FX_STAGES = eval(html.match(/const FX_STAGES = (\[[\s\S]*?\]);/)[1]);
+const coreStages = [...readFileSync(
+  new URL("../skills/new-product-backlog/scripts/core.py", import.meta.url), "utf8",
+).match(/^FACTORY_STAGES = \(([\s\S]*?)\)/m)[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+assert.ok(coreStages.length > 5, "core.FACTORY_STAGES not found");
+assert.deepEqual(FX_STAGES, coreStages);
+// No second copy of the list in the script: a pure helper is given it.
+assert.equal(scriptSource.split('"groom", "triage", "questions"').length - 1, 1,
+  "the stage list is written more than once in editor.html");
+const holdWith = (model, stage, item, probeOn) => {
   const status = withHold("login", "the login was refused (HTTP 403)");
   status.state.hold.model = model;
   status.state.hold.item = item === undefined ? null : item;
   status.state.hold.stage = stage;
   if (probeOn === false) status.config = { enabled: true, tickMinutes: 10, probe: { enabled: false } };
-  return factoryHealth(status, T).detail;
+  return status;
 };
+const jobHold = (model, stage, item, probeOn) =>
+  factoryHealth(holdWith(model, stage, item, probeOn), T, FX_STAGES).detail;
 assert.equal(jobHold("opus", "prioritize"),
   "Unattended runs cannot log in: the login was refused (HTTP 403). It was raised by the " +
   "prioritize job on model opus. The factory checks again at 2026-12-14T15:30:00Z. To end it, " +
@@ -672,6 +684,11 @@ assert.equal(jobHold("--no-such-flag", "prioritize"),
   "Unattended runs cannot log in: the login was refused (HTTP 403). The factory checks again at 2026-12-14T15:30:00Z.");
 // An item run still wins over the stage name.
 assert.match(jobHold("opus", "groom", "BL-007"), /It was raised by BL-007 at groom on model opus\./);
+// The stage list is the caller's: a stage in it is no job, and with no list no job is named.
+const notAJob = "Unattended runs cannot log in: the login was refused (HTTP 403). It was raised on model opus. " +
+  "The factory checks again at 2026-12-14T15:30:00Z. Press Resume to end it.";
+assert.equal(factoryHealth(holdWith("opus", "prioritize"), T, ["prioritize"]).detail, notAJob);
+assert.equal(factoryHealth(holdWith("opus", "prioritize"), T).detail, notAJob);
 
 /* ---------- fxReviewCard: one review in the "Needs you" panel ---------- */
 const IMG = "<img src=x onerror=alert(1)>";
@@ -741,9 +758,11 @@ assert.equal(full.door, "Matched the one-way door database (word \"migration\" i
   "so it is never routed hands-off.");
 assert.deepEqual(full.route, { proposed: "operator-merges", selected: "operator-merges",
   options: ["operator-merges", "needs-decisions"] });
-assert.deepEqual(full.actions, { accept: true, route: true, withoutGroom: true, sendBack: true, remove: true });
+assert.deepEqual(full.actions, { accept: true, route: true, withoutGroom: true, sendBack: true, remove: true,
+  groomAgain: false });
 assert.equal(full.acceptNote, null);
 assert.equal(full.stale, null);
+assert.equal(full.groomAgainNote, null);
 
 // No door: all three routes, starting at the one triage proposed.
 const open = fxReviewCard(reviewEntry({ triage: Object.assign({}, reviewEntry({}).triage,
@@ -768,9 +787,30 @@ const applied = fxReviewCard(reviewEntry({ groom: Object.assign({}, reviewEntry(
   { applied: true, pending: {} }) }));
 assert.equal(applied.actions.withoutGroom, false);
 assert.deepEqual(applied.changes, []);
-// The signal of an item that may be out of date is on its card.
-assert.equal(fxReviewCard(reviewEntry({ stale: "a commit touched src/widget.py" })).stale,
-  "May be out of date: a commit touched src/widget.py.");
+// The signal of an item that may be out of date is on its card, with "Groom again"
+// beside it: the same send-back and note as a stale row's.
+const staleCard = fxReviewCard(reviewEntry({ stale: "a commit touched src/widget.py" }));
+assert.equal(staleCard.stale, "May be out of date: a commit touched src/widget.py.");
+assert.equal(staleCard.actions.groomAgain, true);
+assert.equal(staleCard.groomAgainNote, "Groom again: a commit touched src/widget.py");
+assert.equal(staleCard.actions.accept, true);                // the other actions stay
+const staleLong = fxReviewCard(reviewEntry({ stale: "a commit touched " + "y".repeat(600) }));
+assert.equal(staleLong.groomAgainNote, ("Groom again: a commit touched " + "y".repeat(600)).slice(0, 500));
+assert.equal(staleLong.groomAgainNote.length, 500);
+// Same note as the stale rows send for the same signal.
+assert.equal(staleLong.groomAgainNote,
+  fxStaleRows({ build: [{ id: "BL-1", name: "n", stageSince: "s", stale: "a commit touched " + "y".repeat(600) }] })[0].note);
+for (const notStale of [null, "", 7, { a: 1 }]) {
+  const c = fxReviewCard(reviewEntry({ stale: notStale }));
+  assert.equal(c.actions.groomAgain, false, String(notStale));
+  assert.equal(c.groomAgainNote, null);
+  assert.equal(c.stale, null);
+}
+// A split that is out of date gets it too (no Accept there).
+const staleSplit = fxReviewCard(reviewEntry({ triage: undefined, stale: "the item changed",
+  groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: [] } } }));
+assert.equal(staleSplit.actions.accept, false);
+assert.equal(staleSplit.actions.groomAgain, true);
 
 // A split: no Accept, the parts are shown, the operator splits by hand.
 const split = fxReviewCard(reviewEntry({ id: "BL-008", name: "Do two things", triage: undefined,
@@ -780,7 +820,8 @@ const split = fxReviewCard(reviewEntry({ id: "BL-008", name: "Do two things", tr
       parts: [{ name: "Thing one", description: "The first." }, { name: "Thing two", description: "The second." }] } },
   review: { since: "x", reasons: ["groom-split"] } }));
 assert.equal(split.verdict, "split");
-assert.deepEqual(split.actions, { accept: false, route: false, withoutGroom: false, sendBack: true, remove: true });
+assert.deepEqual(split.actions, { accept: false, route: false, withoutGroom: false, sendBack: true, remove: true,
+  groomAgain: false });
 assert.equal(split.acceptNote, "The groom proposes a split. Split BL-008 by hand in the Backlog tab, " +
   "then Send back or Remove it here.");
 assert.deepEqual(split.changes, [
@@ -803,14 +844,16 @@ assert.deepEqual(merge.changes[0], { label: "Duplicate of", text: "BL-002" });
 const done = fxReviewCard(reviewEntry({ triage: undefined,
   groom: { verdict: "done", summary: "Shipped already.", evidence: [], applied: false,
     pending: { notes: "n", status: "shipped", commit: "abc1234" } }, review: { since: "x", reasons: ["groom-done"] } }));
-assert.deepEqual(done.actions, { accept: true, route: false, withoutGroom: false, sendBack: true, remove: true });
+assert.deepEqual(done.actions, { accept: true, route: false, withoutGroom: false, sendBack: true, remove: true,
+  groomAgain: false });
 assert.deepEqual(done.changes[0], { label: "Marks it shipped, in commit", text: "abc1234" });
 assert.equal(done.route, null);
 // A retire: the reason is the groom's summary.
 const retire = fxReviewCard(reviewEntry({ triage: undefined,
   groom: { verdict: "retire", summary: "Nobody needs it now.", evidence: [], applied: false,
     pending: { notes: "n", status: "discarded" } }, review: { since: "x", reasons: ["groom-retire"] } }));
-assert.deepEqual(retire.actions, { accept: true, route: false, withoutGroom: false, sendBack: true, remove: true });
+assert.deepEqual(retire.actions, { accept: true, route: false, withoutGroom: false, sendBack: true, remove: true,
+  groomAgain: false });
 assert.deepEqual(retire.changes[0], { label: "Discards it, because", text: "Nobody needs it now." });
 // Stands with no triage record: nothing to route, so no Accept.
 const noTriage = fxReviewCard(reviewEntry({ triage: undefined }));
@@ -831,6 +874,24 @@ assert.deepEqual(damaged.evidence, []);
 assert.deepEqual(damaged.scores, []);
 assert.equal(damaged.summary, "");
 assert.equal(damaged.route.selected, "");
+// Evidence and facts with missing parts or wrong types: a missing part is left
+// out, a value that is not a string or a number is shown as nothing.
+const broken = fxReviewCard(reviewEntry({ name: { a: 1 },
+  groom: { verdict: "revise", summary: "s", pending: {},
+    evidence: [{ kind: "commit" }, { ref: "abc1234" }, { kind: { x: 1 }, ref: 7, note: ["a"] },
+               { note: "only a note" }, {}, { kind: "file", ref: "a.py" }, { kind: "commit", note: "n" },
+               { kind: null, ref: undefined, note: "" }, { kind: true, ref: "r", note: { n: 1 } }] },
+  triage: { taskType: { t: 1 }, complexity: "simple", scores: { selfContained: 2 },
+            reasons: { selfContained: { r: 1 } }, questions: [{ q: 1 }, "Why?"], route: "hands-off" } }));
+assert.deepEqual(broken.evidence, ["commit", "abc1234", "7", "only a note", "file a.py", "commit: n", "r"]);
+assert.deepEqual(broken.facts, ["Complexity: simple.", "Open question: Why?"]);
+assert.deepEqual(broken.scores, [{ key: "selfContained", label: "Self-contained", score: 2, reason: "" }]);
+assert.equal(broken.title, "BL-007");
+assert.doesNotMatch(JSON.stringify(broken), /undefined|\[object Object\]/);
+assert.deepEqual(fxReviewCard(reviewEntry({ triage: { taskType: 5, complexity: null, route: "hands-off" } })).facts,
+  ["Task type: 5."]);
+assert.deepEqual(fxReviewCard(reviewEntry({ triage: { taskType: [], complexity: {}, route: "hands-off" } })).facts, []);
+assert.equal(fxReviewCard(reviewEntry({ name: undefined })).title, "BL-007");
 // Not a review: no card.
 for (const notReview of [null, undefined, {}, { id: "BL-1", review: null }, { id: "BL-1", review: "x" },
                          { id: "BL-1", name: "n", stageSince: "t" }]) {
