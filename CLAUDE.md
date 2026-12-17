@@ -259,7 +259,9 @@ sub-projects 3 to 6.
   `scrubbed_env` sets `ENABLE_CLAUDEAI_MCP_SERVERS=false`. A stage that needs a plugin names
   its folder in `pluginDirs`; one that needs an MCP server sets both `mcpConfig` (loads it)
   and `mcpServers` (allows it). Never remove these flags to "make a skill available": a lean
-  probe is about 3.7k tokens, a full set-up about 77k.
+  probe is about 3.7k tokens in an empty folder, a full set-up about 77k. The project's own
+  `CLAUDE.md` and project skills still load: measured on 2026-12-17, the probe used 18k tokens
+  in this repo and 36k in nibmate.
 - **The runner's guards fail closed.** A run whose result arrived without an `init` line
   carrying a string `apiKeySource` and a list `mcp_servers` is `unverified` (an operator
   hold): if the CLI renames a field, the billing and connector checks would otherwise pass

@@ -489,6 +489,7 @@ sub-project's first handler ships.
 | A hold raised on one model (a refused model, an outage on it, its limit) stops the whole factory until that model answers or the operator runs `factory resume`. Scope a hold to the model it was raised on once a probe on the configured model shows the account works: items on other models keep running, a refused model holds only its own items, and nothing is charged. This needs each stage's model known before its run, and the real CLI output for a refused model, an expired login and a time-out measured first. | 3 |
 | The three-times bound can charge an item during a partial outage in which long item runs fail while the one-turn probe on the same model passes. | 3 |
 | An unexplained failure is counted when the outage that caused it is repaired before its probe runs (one tick; longer across a blackout). | 3 |
+| The probe loads the project's own `CLAUDE.md` and project skills: 18k tokens in this repo and 36k in nibmate (measured 2026-12-17), against 3.7k in an empty folder. Decide whether the probe runs from a neutral folder, and budget each stage's run knowing its fixed cost is the project's context. | 3 |
 | The file names for `local.json` and the precedents file are not fixed yet. | 4 |
 | Parked items in the tab's "Needs you" panel are plain text, not links. | 4 |
 | The launcher's own commit can fail silently (a busy `.git/index.lock`, a commit hook that needs a tool outside the job's short `PATH`): the row advances, the file stays modified, and no event says so. | 5 |

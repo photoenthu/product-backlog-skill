@@ -26,6 +26,9 @@ Checked against Claude Code 2.1.327 on 2026-12-14 and 2026-12-15:
   against 58,984 cached + 17,922 written tokens when the operator's whole set-up
   (67 tools, 85 skills, 39 plugins, a hook, three connectors) was loaded.
   --disable-slash-commands also removes the built-in skills.
+  That 3,705 was in an empty folder. The project's own CLAUDE.md and project
+  skills still load: on 2026-12-17 the probe used 18,381 tokens in this repo
+  and 35,878 in a project with a 65 KB CLAUDE.md.
 
 Three things here keep a run on the subscription and under control:
   - the environment is rebuilt from a short allow-list, so ANTHROPIC_API_KEY
