@@ -383,3 +383,45 @@ def share_state(meter: dict, gov_cfg: dict, ledger_now: dict, model: str, cap_us
     return {"family": fam, "mode": share["mode"], "sharePercent": percent,
             "window": window, "rate": found, "usedUsd": used, "allowedUsd": allowed,
             "over": allowed is not None and used + cap_usd > allowed}
+
+
+# ------------------------------------------------------------- the budget ----
+
+def _age_minutes(window: dict, now: datetime):
+    at = _read_at(window)
+    return max(0, int((now - at).total_seconds() // 60)) if at is not None else None
+
+
+def budget(backlog_path, gov_cfg: dict, meter: dict, now: datetime) -> dict:
+    """The figures the status shows: each window on file against its threshold,
+    and this week's spend by family against the project's share. Reads only."""
+    now = now.astimezone(timezone.utc)
+    on_file = {n: w for n, w in _dict(meter.get("windows")).items() if isinstance(w, dict)}
+    start, end = week(meter, [n for n in on_file if not n.startswith("five_hour")], now)
+    spent = ledger(backlog_path, start, end)
+    windows = []
+    for name in sorted(on_file):
+        window = on_file[name]
+        windows.append({
+            "name": name, "percent": round(window["utilization"] * 100),
+            "resetsAt": window.get("resetsAt"), "at": window.get("at"),
+            "ageMinutes": _age_minutes(window, now),
+            "threshold": threshold(gov_cfg, name), "status": window.get("status")})
+    models = []
+    for name in sorted(spent):
+        row = spent[name]
+        # the window and rate the share check uses, so the two cannot disagree
+        shared = share_state(meter, gov_cfg, spent, name, 0.0)
+        per_point = shared["rate"]["usdPerPoint"] if shared["rate"] else None
+        models.append({
+            "family": name, "costUsd": row["costUsd"], "estimatedUsd": row["estimatedUsd"],
+            "runs": row["runs"], "sharePercent": shared["sharePercent"],
+            "window": shared["window"],
+            "usedPercent": round(row["costUsd"] / per_point, 1) if per_point else None,
+            "rate": shared["rate"]})
+    overage = meter.get("overage")
+    return {"windows": windows, "models": models,
+            "overage": overage if isinstance(overage, dict) else None,
+            "shareMode": gov_cfg["share"]["mode"],
+            "week": {"start": store.iso(start), "end": store.iso(end)},
+            "meterMaxAgeMinutes": gov_cfg["meterMaxAgeMinutes"]}

@@ -1,4 +1,6 @@
 """factory: stop, resume, set_stage, leave and the status projection."""
+import copy
+import json
 import signal
 import subprocess
 import os
@@ -19,6 +21,7 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 import core  # noqa: E402
 import factory  # noqa: E402
 import factory_events as events  # noqa: E402
+import factory_machine as machine  # noqa: E402
 import factory_store as store  # noqa: E402
 
 NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)   # a Monday; 10:00 in New York
@@ -37,8 +40,15 @@ class Project(unittest.TestCase):
         self.root = Path(self._dir.name).resolve()
         self.path = self.root / "docs" / "backlog" / "product-backlog.json"
         core.init(self.path)
+        # status() reads the machine's meter: never the real folder.
+        self._machine_before = os.environ.get(machine.ENV)
+        os.environ[machine.ENV] = str(self.root / "machine")
 
     def tearDown(self):
+        if self._machine_before is None:
+            os.environ.pop(machine.ENV, None)
+        else:
+            os.environ[machine.ENV] = self._machine_before
         self._dir.cleanup()
 
     def add(self, name, priority="medium"):
@@ -214,8 +224,10 @@ class StageTest(Project):
 class StatusTest(Project):
     def test_a_fresh_project(self):
         status = factory.status(self.path, NOW)
-        self.assertEqual(sorted(status), ["blackout", "board", "config", "days", "now",
-                                          "recent", "state", "stopped"])
+        self.assertEqual(sorted(status), ["blackout", "board", "budget", "config", "days",
+                                          "now", "recent", "state", "stopped"])
+        self.assertEqual(status["budget"]["windows"], [])
+        self.assertEqual(status["budget"]["models"], [])
         self.assertEqual(status["now"], "2026-12-14T15:00:00Z")
         self.assertEqual(status["config"], store.DEFAULT_CONFIG)
         self.assertEqual(status["state"], store.EMPTY_STATE)
@@ -247,6 +259,20 @@ class StatusTest(Project):
         self.assertEqual([entry["id"] for entry in status["board"]["parked"]], [b])
         self.assertEqual(status["days"]["2026-12-14"]["runs"], 1)
         self.assertEqual(status["recent"][0]["type"], "run-finished")
+
+    def test_the_budget_follows_the_meter_and_survives_one_that_cannot_be_read(self):
+        meter = copy.deepcopy(machine.EMPTY_METER)
+        meter["windows"]["seven_day"] = {"utilization": 0.4, "resetsAt": "2026-12-20T06:00:00Z",
+                                         "status": "allowed", "at": "2026-12-14T14:50:00Z"}
+        machine.machine_dir().mkdir(parents=True)
+        (machine.machine_dir() / "meter.json").write_text(json.dumps(meter))
+        budget = factory.status(self.path, NOW)["budget"]
+        self.assertEqual((budget["windows"][0]["percent"], budget["windows"][0]["ageMinutes"]),
+                         (40, 10))
+        with mock.patch.object(machine, "read_meter", side_effect=OSError("denied")):
+            status = factory.status(self.path, NOW)
+        self.assertIsNone(status["budget"])
+        self.assertEqual(status["board"], {})
 
     def test_a_project_with_no_backlog_file(self):
         elsewhere = self.root / "other" / "product-backlog.json"

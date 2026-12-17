@@ -31,7 +31,11 @@ Routes:
 
   The backlog factory (formats owned by factory*.py):
   GET    /api/factory           -> status: config, state, stopped, blackout,
-                                   board, recent events, 14 days of totals
+                                   board, recent events, 14 days of totals, and
+                                   budget (the account's windows against their
+                                   reserve, this week's spend by model family
+                                   against the share; null when it cannot be read).
+                                   state.hold is the hold record, or null
   POST   /api/factory/stop      -> set the stop switch, end the current run
   POST   /api/factory/resume    -> clear the stop switch
   PUT    /api/factory/config    -> validate and save settings (body: {config})

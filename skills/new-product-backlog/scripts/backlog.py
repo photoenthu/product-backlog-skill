@@ -128,7 +128,9 @@ def _add_common_flags(sp, require_name):
 
 
 def _factory_lines(status: dict) -> list:
-    """`factory status` for a person: four lines."""
+    """`factory status` for a person: the head, the last tick, the probe, the
+    account's windows, this week's spend and the items."""
+    import factory_governor
     cfg, state = status["config"], status["state"]
     run = state.get("run")
     if not cfg["enabled"]:
@@ -137,6 +139,13 @@ def _factory_lines(status: dict) -> list:
         head = f"stopped by {status['stopped']['by']}"
     elif run:
         head = f"running {run['stage']}" + (f" for {run['item']}" if run.get("item") else "")
+    elif state.get("hold"):
+        hold = state["hold"]
+        head = f"on hold ({hold.get('kind')}): {hold.get('detail')}"
+        if hold.get("kind") in factory_governor.PROBE_HOLDS:
+            head += f"; next check at {hold.get('nextProbeAt')}"
+        else:
+            head += '; run "factory resume" when it is fixed'
     elif state.get("lastOutcome") == "error":
         head = "error, the last tick failed (see factory/launchd.log)"
     elif status["blackout"]["active"]:
@@ -144,6 +153,8 @@ def _factory_lines(status: dict) -> list:
     elif (state.get("refused") or {}).get("check") == "machine":
         detail = state["refused"].get("detail") or ""
         head = "waiting, " + detail if detail else "waiting"
+    elif (state.get("refused") or {}).get("check") in ("reserve", "share"):
+        head = "waiting for budget, " + (state["refused"].get("detail") or "")
     else:
         head = "idle"
     lines = [f"factory: {head}", f"last tick: {state.get('lastTick') or 'never'}"]
@@ -155,6 +166,25 @@ def _factory_lines(status: dict) -> list:
         until = (f", login valid until {probe['credentialExpiresAt']}"
                  if probe.get("credentialExpiresAt") else "")
         lines.append(f"login probe: {verdict} at {probe['at']}{until}")
+    figures = status.get("budget")
+    if figures is None:
+        lines.append("account: the budget could not be read")
+    else:
+        for window in figures["windows"]:
+            age = window.get("ageMinutes")
+            lines.append(f"account: {window['name']} {window['percent']}% (resets "
+                         f"{window['resetsAt']}, read "
+                         f"{'at an unknown time' if age is None else f'{age} min ago'})")
+        if not figures["windows"]:
+            lines.append("account: no reading yet")
+        for model in figures["models"]:
+            runs = model["runs"]
+            line = (f"this week: {model['family']} ${model['costUsd']:.2f} in {runs} "
+                    f"run{'' if runs == 1 else 's'}")
+            if model["usedPercent"] is not None:
+                line += (f", about {model['usedPercent']}% of the week "
+                         f"(share {model['sharePercent']}%)")
+            lines.append(line)
     counts = ", ".join(f"{stage} {len(items)}" for stage, items in status["board"].items())
     lines.append("items: " + (counts or "none in the factory"))
     return lines

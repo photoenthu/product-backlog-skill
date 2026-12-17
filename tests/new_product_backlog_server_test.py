@@ -334,6 +334,9 @@ class _Served(unittest.TestCase):
         self.root = Path(self.dir.name).resolve()
         self.path = self.root / "docs" / "backlog" / "product-backlog.json"
         core.init(self.path)
+        # the factory status reads the machine's meter: never the real folder
+        self._machine_before = os.environ.get("BACKLOG_FACTORY_MACHINE_DIR")
+        os.environ["BACKLOG_FACTORY_MACHINE_DIR"] = str(self.root / "machine")
         self.prepare()
         handler = server.make_handler(self.path, root=self.root, committer=self.committer)
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -349,6 +352,10 @@ class _Served(unittest.TestCase):
         self.httpd.server_close()
         if self.committer is not None:
             self.committer.close()
+        if self._machine_before is None:
+            os.environ.pop("BACKLOG_FACTORY_MACHINE_DIR", None)
+        else:
+            os.environ["BACKLOG_FACTORY_MACHINE_DIR"] = self._machine_before
         self.dir.cleanup()
 
     def req(self, method, route, body=None):
@@ -598,7 +605,8 @@ class ServerCommitTest(_Served):
         self.assertEqual(self.req("GET", "/api/git")[1]["pending"], 0)
 
 
-STATUS_KEYS = ["blackout", "board", "config", "days", "now", "recent", "state", "stopped"]
+STATUS_KEYS = ["blackout", "board", "budget", "config", "days", "now", "recent", "state",
+               "stopped"]
 MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
            "tz": "America/New_York"}]
 
@@ -615,6 +623,20 @@ class FactoryRoutesTest(_Served):
         self.assertEqual(sorted(body), STATUS_KEYS)
         self.assertIs(body["config"]["enabled"], False)
         self.assertEqual(body["board"], {})
+        self.assertEqual(body["budget"]["windows"], [])
+        self.assertIsNone(body["state"]["hold"])
+
+    def test_the_status_carries_a_hold_and_the_budget(self):
+        hold = {"kind": "login", "since": "2026-12-14T15:00:00Z", "detail": "refused",
+                "until": None, "nextProbeAt": "2026-12-14T15:10:00Z", "tries": 1}
+        state = factory_store.load_state(self.path)
+        state["hold"] = hold
+        factory_store.ensure_dir(self.path)
+        factory_store.save_state(self.path, state)
+        status, body = self.req("GET", "/api/factory")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["state"]["hold"], hold)
+        self.assertEqual(body["budget"]["shareMode"], "report")
 
     def test_the_board_shows_items_in_the_factory(self):
         a = self.add()
@@ -649,6 +671,24 @@ class FactoryRoutesTest(_Served):
         self.assertEqual(body["config"], cfg)
         self.assertEqual(factory_store.load_config(self.path), cfg)
         self.assertEqual(body["recent"][0]["type"], "config-changed")
+
+    def test_save_a_changed_governor_block(self):
+        cfg = self.config()
+        cfg["governor"]["reserve"]["weekly"] = 70
+        cfg["governor"]["share"] = {"mode": "on", "default": 10, "models": {"opus": 30}}
+        status, body = self.req("PUT", "/api/factory/config", {"config": cfg})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["config"]["governor"], cfg["governor"])
+        self.assertEqual(body["budget"]["shareMode"], "on")
+        self.assertEqual(factory_store.load_config(self.path)["governor"], cfg["governor"])
+
+    def test_a_bad_governor_block_is_a_400_with_the_validators_message(self):
+        cfg = self.config()
+        cfg["governor"]["share"]["mode"] = "sometimes"
+        status, body = self.req("PUT", "/api/factory/config", {"config": cfg})
+        self.assertEqual(status, 400)
+        self.assertIn("config.governor.share.mode: must be off, report or on", body["error"])
+        self.assertFalse(factory_store.config_path(self.path).exists())
 
     def test_an_invalid_config_is_a_400_and_writes_nothing(self):
         cfg = self.config()

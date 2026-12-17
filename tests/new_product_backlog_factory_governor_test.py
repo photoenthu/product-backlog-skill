@@ -626,5 +626,69 @@ class ShareTest(unittest.TestCase):
         self.assertIs(out["over"], False)
 
 
+class BudgetTest(_Machine):
+    def setUp(self):
+        super().setUp()
+        self.path = self.base / "docs" / "backlog" / "product-backlog.json"
+        core.init(self.path)
+
+    def meter(self):
+        meter = meter_of(seven_day=(0.5, "2026-12-20T06:00:00Z", "allowed"),
+                         five_hour=(0.25, "2026-12-17T15:00:00Z", "allowed"))
+        meter["windows"]["seven_day"]["at"] = "2026-12-17T11:40:00Z"
+        meter["byModel"]["haiku"] = {"at": "2026-12-17T11:40:00Z", "windows": ["seven_day"]}
+        meter["overage"] = {"status": "rejected", "using": False, "at": "2026-12-17T11:40:00Z"}
+        return meter
+
+    def test_empty_project_and_meter(self):
+        empty = {"windows": {}, "byModel": {}, "overage": None, "samples": {}}
+        out = gov.budget(self.path, CFG, empty, NOW)
+        self.assertEqual(out, {
+            "windows": [], "models": [], "overage": None, "shareMode": "report",
+            "week": {"start": "2026-12-14T00:00:00Z", "end": "2026-12-21T00:00:00Z"},
+            "meterMaxAgeMinutes": 30})
+
+    def test_windows_and_week(self):
+        out = gov.budget(self.path, CFG, self.meter(), NOW)
+        self.assertEqual([w["name"] for w in out["windows"]], ["five_hour", "seven_day"])
+        self.assertEqual(out["windows"][1], {
+            "name": "seven_day", "percent": 50, "resetsAt": "2026-12-20T06:00:00Z",
+            "at": "2026-12-17T11:40:00Z", "ageMinutes": 20, "threshold": 80,
+            "status": "allowed"})
+        self.assertEqual(out["windows"][0]["threshold"], 90)
+        self.assertEqual(out["week"], {"start": "2026-12-13T06:00:00Z",
+                                       "end": "2026-12-20T06:00:00Z"})
+        self.assertEqual(out["overage"]["status"], "rejected")
+
+    def test_models_with_a_rate_and_without(self):
+        events.append(self.path, "run-finished", now=utc(2026, 12, 15, 1),
+                      model="claude-haiku-5-5",
+                      usage={"claude-haiku-5-5": {"costUSD": 3.0}})
+        events.append(self.path, "run-abandoned", now=utc(2026, 12, 15, 2), model="opus",
+                      capUsd=4.0)
+        cfg = dict(CFG, ratePerPoint={"seven_day": 2.0})
+        out = gov.budget(self.path, cfg, self.meter(), NOW)
+        self.assertEqual([m["family"] for m in out["models"]], ["haiku", "opus"])
+        haiku, opus = out["models"]
+        self.assertEqual((haiku["costUsd"], haiku["runs"], haiku["sharePercent"],
+                          haiku["window"], haiku["usedPercent"]),
+                         (3.0, 1, 20, "seven_day", 1.5))
+        self.assertEqual(haiku["rate"], {"usdPerPoint": 2.0, "source": "hand", "samples": 0})
+        self.assertEqual((opus["estimatedUsd"], opus["costUsd"]), (4.0, 4.0))
+        self.assertEqual(opus["window"], "seven_day")      # no reading for opus: seven_day
+        out = gov.budget(self.path, CFG, self.meter(), NOW)
+        self.assertIsNone(out["models"][0]["usedPercent"])
+        self.assertIsNone(out["models"][0]["rate"]["usdPerPoint"])
+
+    def test_five_hour_only_has_no_window_or_rate(self):
+        events.append(self.path, "run-abandoned", now=utc(2026, 12, 15, 2), model="opus",
+                      capUsd=4.0)
+        meter = meter_of(five_hour=(0.1, RESET, "allowed"))
+        row = gov.budget(self.path, CFG, meter, NOW)["models"][0]
+        self.assertIsNone(row["window"])
+        self.assertIsNone(row["rate"])
+        self.assertIsNone(row["usedPercent"])
+
+
 if __name__ == "__main__":
     unittest.main()

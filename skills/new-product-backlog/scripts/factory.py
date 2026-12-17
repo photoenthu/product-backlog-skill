@@ -835,9 +835,14 @@ def status(backlog_path, now: datetime | None = None) -> dict:
             "stageSince": state["stageSince"], "attempts": state.get("attempts", {}),
             "lastError": state.get("lastError"), "parkedFrom": state.get("parkedFrom"),
             "parkedReason": state.get("parkedReason")})
+    try:
+        figures = governor.budget(path, cfg["governor"], machine.read_meter(), now)
+    except (OSError, core.BacklogError):
+        figures = None              # the status is for looking: it must still be returned
     return {
         "now": store.iso(now),
         "config": cfg,
+        "budget": figures,
         "state": store.load_state(path),
         "stopped": store.stopped(path),
         "blackout": {"active": hit is not None,

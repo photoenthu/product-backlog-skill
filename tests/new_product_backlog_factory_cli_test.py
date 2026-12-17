@@ -6,7 +6,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
 CLI = SCRIPTS / "backlog.py"
@@ -14,6 +16,10 @@ CLI = SCRIPTS / "backlog.py"
 os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 sys.path.insert(0, str(SCRIPTS))
 
+import backlog  # noqa: E402
+import factory  # noqa: E402
+import factory_events  # noqa: E402
+import factory_machine  # noqa: E402
 import factory_store  # noqa: E402
 
 
@@ -49,7 +55,7 @@ class FactoryCliTest(unittest.TestCase):
     def test_status_on_a_fresh_project(self):
         self.assertEqual(self.ok("status").splitlines(), [
             "factory: off", "last tick: never", "login probe: not run yet",
-            "items: none in the factory"])
+            "account: no reading yet", "items: none in the factory"])
         self.assertIs(self.status()["config"]["enabled"], False)
 
     def test_enable_and_disable(self):
@@ -108,6 +114,93 @@ class FactoryCliTest(unittest.TestCase):
         r = self.factory("status")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.splitlines()[0], "factory: waiting")
+
+    @staticmethod
+    def soon():
+        """A reset three days ahead, so that this week's ledger covers now."""
+        return factory_store.iso(factory_store.now_utc() + timedelta(days=3))
+
+    def lines(self, state=None, meter=None, events=()):
+        """`factory status` after writing a state file, a machine meter and event lines."""
+        self.ok("enable")
+        folder = self.path.parent / "factory"
+        if state is not None:
+            (folder / "state.json").write_text(json.dumps(state))
+        if meter is not None:
+            (self.root / "machine").mkdir(exist_ok=True)
+            (self.root / "machine" / "meter.json").write_text(json.dumps(meter))
+        for kind, fields in events:
+            factory_events.append(self.path, kind, **fields)
+        return self.ok("status").splitlines()
+
+    def test_status_head_on_hold_by_a_probe_kind(self):
+        hold = {"kind": "limit", "since": "2026-12-14T15:00:00Z", "detail": "the plan's limit",
+                "until": None, "nextProbeAt": "2026-12-14T16:00:00Z", "tries": 1}
+        self.assertEqual(self.lines(state={"hold": hold})[0],
+                         "factory: on hold (limit): the plan's limit; "
+                         "next check at 2026-12-14T16:00:00Z")
+
+    def test_status_head_on_hold_by_an_operator_kind(self):
+        hold = {"kind": "overage", "since": "2026-12-14T15:00:00Z", "detail": "overage is on",
+                "until": None, "nextProbeAt": None, "tries": 1}
+        self.assertEqual(self.lines(state={"hold": hold})[0],
+                         'factory: on hold (overage): overage is on; '
+                         'run "factory resume" when it is fixed')
+
+    def test_status_head_ranks_a_hold_below_running_and_above_an_error(self):
+        hold = {"kind": "login", "since": "x", "detail": "d", "until": None,
+                "nextProbeAt": "t", "tries": 1}
+        head = self.lines(state={"hold": hold, "lastOutcome": "error"})[0]
+        self.assertTrue(head.startswith("factory: on hold (login)"), head)
+        run = {"id": "r", "stage": "groom", "item": "BL-001"}
+        head = self.lines(state={"hold": hold, "run": run})[0]
+        self.assertEqual(head, "factory: running groom for BL-001")
+
+    def test_status_head_waiting_for_budget(self):
+        for check in ("reserve", "share"):
+            head = self.lines(state={"refused": {"check": check, "detail": "seven_day is at 85%"}})[0]
+            self.assertEqual(head, "factory: waiting for budget, seven_day is at 85%")
+        head = self.lines(state={"refused": {"check": "machine", "detail": "busy"}})[0]
+        self.assertEqual(head, "factory: waiting, busy")
+
+    def test_status_lines_for_the_account_and_this_week(self):
+        meter = {"version": 1, "byModel": {}, "overage": None, "samples": {},
+                 "windows": {"seven_day": {"utilization": 0.42,
+                                           "resetsAt": self.soon(),
+                                           "status": "allowed", "at": "2026-12-14T15:00:00Z"}}}
+        event = ("run-finished", {"model": "claude-haiku-5-5",
+                                  "usage": {"claude-haiku-5-5": {"costUSD": 1.5}}})
+        lines = self.lines(meter=meter, events=[event])
+        account = [x for x in lines if x.startswith("account:")]
+        self.assertEqual(len(account), 1)
+        self.assertRegex(account[0], r"^account: seven_day 42% \(resets \S+, "
+                                     r"read \d+ min ago\)$")
+        week = [x for x in lines if x.startswith("this week:")]
+        self.assertEqual(week, ["this week: haiku $1.50 in 1 run"])
+        self.assertEqual(lines.index(account[0]), lines.index(week[0]) - 1)
+        self.assertTrue(lines[-1].startswith("items:"))
+
+    def test_status_week_line_with_a_rate(self):
+        cfg = json.loads(self.ok("config"))
+        cfg["governor"]["ratePerPoint"] = {"seven_day": 0.5}
+        draft = self.root / "draft.json"
+        draft.write_text(json.dumps(cfg))
+        self.ok("config", "--set", str(draft))
+        meter = {"version": 1, "byModel": {}, "overage": None, "samples": {},
+                 "windows": {"seven_day": {"utilization": 0.1,
+                                           "resetsAt": self.soon(),
+                                           "status": "allowed", "at": "2026-12-14T15:00:00Z"}}}
+        events = [("run-finished", {"model": "haiku", "usage": {"haiku": {"costUSD": 1.0}}}),
+                  ("run-finished", {"model": "haiku", "usage": {"haiku": {"costUSD": 0.25}}})]
+        lines = self.lines(meter=meter, events=events)
+        self.assertIn("this week: haiku $1.25 in 2 runs, about 2.5% of the week (share 20%)",
+                      lines)
+
+    def test_status_says_when_the_budget_could_not_be_read(self):
+        with mock.patch.object(factory_machine, "read_meter", side_effect=OSError("denied")):
+            status = factory.status(self.path)
+        lines = backlog._factory_lines(status)
+        self.assertIn("account: the budget could not be read", lines)
 
     def test_a_tick_while_switched_off_starts_nothing_and_prints_nothing(self):
         self.assertEqual(self.ok("tick"), "")
