@@ -3692,3 +3692,172 @@ class JobCommitTest(Engine):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+GROOMED = {"at": "2026-12-10T10:00:00Z", "run": "r-groom", "verdict": "stands",
+           "summary": "It stands."}
+
+
+class IntakeTickTest(Engine):
+    """The daily cycle around the items: closed items first, then the job,
+    then the selection, then the items."""
+
+    def set_status(self, item_id, status):
+        data = core.load(self.path)
+        core.edit_item(data, item_id, status=status)
+        core.save(self.path, data)
+
+    def test_closed_items_are_settled_after_the_stop_switch(self):
+        self.set_status(self.a, "shipped")
+        store.set_stop(self.path, "test", NOW)
+        self.assertEqual(self.tick()["outcome"], "stopped")
+        self.assertEqual(self.factory_of(self.a)["stage"], "groom")
+        store.clear_stop(self.path)
+        self.assertEqual(self.tick(now=NOW + timedelta(minutes=10))["outcome"], "idle")
+        self.assertEqual(self.factory_of(self.a)["stage"], "done")
+        closed = self.of_type("closed")
+        self.assertEqual([(e["item"], e["status"]) for e in closed], [(self.a, "shipped")])
+
+    def test_a_switched_off_factory_closes_nothing(self):
+        self.set_status(self.a, "discarded")
+        self.configure(enabled=False)
+        self.tick()
+        self.assertEqual(self.factory_of(self.a)["stage"], "groom")
+        self.assertEqual(self.of_type("closed"), [])
+
+    def test_close_then_job_then_select_then_items(self):
+        self.set_status(self.a, "shipped")
+        b = self.add("B", stage=None)
+        self.set_modes(select="on")
+        stages, jobs = {"groom": handler()}, {"prioritize": a_job()}
+        first = self.tick(self.writes(), stages=stages, jobs=jobs)
+        self.assertEqual(first["stage"], "prioritize")
+        self.assertEqual(self.factory_of(self.a)["stage"], "done")
+        self.assertIsNone(self.factory_of(b))
+        self.assertFalse(self.state()["daily"]["selected"])
+        second = self.tick(self.writes(), stages=stages, jobs=jobs,
+                           now=NOW + timedelta(minutes=10))
+        self.assertEqual((second["stage"], second["item"]), ("groom", b))
+        self.assertTrue(self.state()["daily"]["selected"])
+        types = self.types()
+        self.assertLess(types.index("closed"), types.index("prioritize-proposed"))
+        self.assertLess(types.index("prioritize-proposed"), types.index("selected"))
+        self.assertEqual(types[types.index("selected") + 1], "run-started")
+        self.assertEqual(self.of_type("selected")[0]["items"], [b])
+        self.assertEqual(self.factory_of(b)["selectedAt"], "2026-12-14T15:10:00Z")
+
+    def test_select_runs_once_a_day_and_again_the_next_day(self):
+        b = self.add("B", stage=None)
+        c = self.add("C", stage=None)
+        self.configure(stages=dict(store.load_config(self.path)["stages"],
+                                   select={"mode": "on", "perDay": 1, "limit": 5,
+                                           "exclude": []}))
+        self.tick()
+        self.assertEqual(self.factory_of(b)["stage"], "groom")
+        self.tick(now=NOW + timedelta(hours=1))
+        self.assertIsNone(self.factory_of(c))
+        self.tick(now=NOW + timedelta(days=1))
+        self.assertEqual(self.factory_of(c)["stage"], "groom")
+        self.assertEqual([e["items"] for e in self.of_type("selected")], [[b], [c]])
+
+    def test_select_report_logs_what_it_would_take_and_writes_no_row(self):
+        b = self.add("B", stage=None)
+        self.set_modes(select="report")
+        before = self.path.read_bytes()
+        self.assertEqual(self.tick()["outcome"], "idle")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.of_type("selection-reported")[0]["items"], [b])
+        self.tick(now=NOW + timedelta(hours=1))
+        self.assertEqual(len(self.of_type("selection-reported")), 1)
+
+    def test_a_tick_with_nothing_to_close_or_select_writes_nothing(self):
+        self.set_modes(select="on")
+        before = self.path.read_bytes()
+        self.assertEqual(self.tick()["outcome"], "idle")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.types(), [])
+        self.assertTrue(self.state()["daily"]["selected"])
+
+    def test_a_selection_that_raises_fails_the_tick(self):
+        self.set_modes(select="on")
+        with mock.patch.object(factory.intake, "select", side_effect=ValueError("boom")):
+            with self.assertRaises(ValueError):
+                self.tick()
+        self.assertEqual(self.state()["lastOutcome"], "error")
+
+    def test_a_close_that_raises_fails_the_tick(self):
+        with mock.patch.object(factory.intake, "close_finished",
+                               side_effect=core.BacklogError("refused")):
+            with self.assertRaises(core.BacklogError):
+                self.tick()
+        self.assertEqual(self.state()["lastOutcome"], "error")
+
+    def test_the_upkeep_forgets_closed_items(self):
+        b = self.add("B", stage=None)
+        created = core.get_item(core.load(self.path), b)["createdAt"]
+        store.save_groomed(self.path, {b: {"createdAt": created, "groom": GROOMED,
+                                           "triage": None, "at": "x"}})
+        self.set_status(b, "shipped")
+        self.tick()
+        self.assertEqual(store.load_groomed(self.path), {})
+
+    def test_a_forget_that_fails_is_an_upkeep_failure(self):
+        store.save_groomed(self.path, {"BL-099": {"createdAt": "x", "groom": GROOMED,
+                                                  "triage": None, "at": "x"}})
+        with mock.patch.object(factory.intake.store, "save_groomed",
+                               side_effect=OSError("disk full")):
+            self.assertEqual(self.tick()["outcome"], "idle")
+        failed = self.of_type("upkeep-failed")
+        self.assertEqual(len(failed), 1)
+        self.assertIn("disk full", failed[0]["error"])
+
+
+class IntakeCommitTest(Engine):
+    """A selection and a close commit their row changes by explicit path; the
+    operator's staged, unstaged and untracked files come through untouched."""
+
+    def setUp(self):
+        super().setUp()
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "config", "user.email", "factory@example.com")
+        git(self.root, "config", "user.name", "Factory Test")
+        git(self.root, "config", "commit.gpgsign", "false")
+        git(self.root, "config", "core.hooksPath", str(self.root / ".git" / "hooks"))
+        (self.root / "src").mkdir()
+        (self.root / "src" / "a.py").write_text("one\n")
+        (self.root / "src" / "b.py").write_text("one\n")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "base")
+        (self.root / "src" / "a.py").write_text("two\n")              # unstaged
+        (self.root / "src" / "b.py").write_text("two\n")
+        git(self.root, "add", "src/b.py")                             # staged
+        (self.root / "notes.txt").write_text("mine\n")                # untracked
+
+    def assert_untouched(self):
+        self.assertEqual(git(self.root, "show", "--name-only", "--format=", "HEAD").split(),
+                         ["docs/backlog/product-backlog.json"])
+        self.assertEqual(sorted(git(self.root, "status", "--porcelain").splitlines()),
+                         sorted([" M src/a.py", "M  src/b.py", "?? notes.txt"]))
+
+    def test_a_selection_is_one_commit_line(self):
+        b = self.add("B", stage=None)
+        c = self.add("C", stage=None)
+        self.set_modes(select="on")
+        owned = ["docs/backlog/product-backlog.json", "docs/backlog/factory/config.json"]
+        git(self.root, "add", *owned)
+        git(self.root, "commit", "-q", "-m", "items", "--", *owned)
+        self.tick()
+        self.assertEqual(git(self.root, "log", "-1", "--format=%s").strip(),
+                         f"chore(backlog): factory: selected {b}, {c}")
+        self.assert_untouched()
+
+    def test_a_close_is_one_commit_line(self):
+        data = core.load(self.path)
+        core.edit_item(data, self.a, status="shipped")
+        core.save(self.path, data)
+        git(self.root, "add", "docs/backlog/product-backlog.json")
+        git(self.root, "commit", "-q", "-m", "shipped", "--", "docs/backlog/product-backlog.json")
+        self.tick()
+        self.assertEqual(git(self.root, "log", "-1", "--format=%s").strip(),
+                         f"chore(backlog): factory: closed {self.a} (shipped)")
+        self.assert_untouched()

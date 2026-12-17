@@ -31,6 +31,7 @@ Subcommands:
   factory enable <path> | factory disable <path>
   factory config <path> [--set FILE]   (print the settings, or replace them)
   factory set-stage <path> <id> <stage> | factory leave <path> <id>
+  factory select <path> --report       (what today's selection would take; writes nothing)
   factory doctor <path> [--probe]      (is this project ready? --probe starts one real run)
   factory launchd <path> install|uninstall|print
   --version
@@ -258,6 +259,19 @@ def _factory(args, path: Path) -> int:
         print(f"{args.id}: left the factory")
         return 0
 
+    if action == "select":           # --report only in this release: reads, writes nothing
+        import factory_intake
+        cfg = factory_store.load_config(path)
+        data = core.load(path)
+        now = factory_store.now_utc()
+        today, day = now.astimezone().date(), factory_store.iso(now)[:10]
+        items = factory_intake.take(data, cfg, today, day)
+        for item in items:
+            print(f"{item['id']}  {item['priority']}  {item['name']}")
+        if not items:
+            print("nothing to select: " + factory_intake.empty_reason(data, cfg, today, day))
+        return 0
+
     if action == "doctor":
         import factory_install
         checks = factory_install.doctor(path, probe=args.probe)
@@ -333,6 +347,9 @@ def build_parser() -> argparse.ArgumentParser:
     fp = fsub.add_parser("set-stage"); fp.add_argument("path"); fp.add_argument("id")
     fp.add_argument("stage", choices=core.FACTORY_STAGES)
     fp = fsub.add_parser("leave"); fp.add_argument("path"); fp.add_argument("id")
+    fp = fsub.add_parser("select"); fp.add_argument("path")
+    fp.add_argument("--report", action="store_true", required=True,
+                    help="print what today's selection would take (required in this release)")
     fp = fsub.add_parser("doctor"); fp.add_argument("path")
     fp.add_argument("--probe", action="store_true",
                     help="start one real headless run now to check the login")

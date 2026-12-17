@@ -6,13 +6,16 @@ code that a test can drive with a fake.
 `tick()` is one pass, started by launchd every few minutes:
   1. take the project's tick lock, or leave if another tick holds it
   2. close a run that a dead tick left behind; do the day's upkeep
-  3. refuse if the factory is switched off or stopped
+  3. refuse if the factory is switched off or stopped; then, in code, move
+     shipped items to done and let discarded ones leave (factory_intake.py)
   4. find work: the login probe when it is due (daily, on a hold's schedule,
      to read a stale meter before an item runs, or to judge an item run that
      failed without saying why), else a job that is due today (a run that
      belongs to no item, factory_jobs.py), else the next item whose stage has
-     a handler and is not switched off. An item a handler's shortcut can
-     settle in code is settled on the way, with no run.
+     a handler and is not switched off. Before the items, once a UTC day and
+     once the day's jobs are settled, the daily selection takes open items
+     into the factory at groom (factory_intake.py). An item a handler's
+     shortcut can settle in code is settled on the way, with no run.
      The probe for a hold an item run raised, or for that unexplained failure,
      runs on the item run's model, until that model answers; otherwise on
      the configured probe model
@@ -52,6 +55,7 @@ from pathlib import Path
 
 import core
 import factory_events as events
+import factory_intake as intake
 import factory_governor as governor
 import factory_machine as machine
 import factory_jobs
@@ -482,8 +486,13 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
     stop = store.stopped(path)
     if stop is not None:
         return _refuse(path, state, now, "stopped", f"stopped by {stop['by']}")
-    # Task 5: the intake step (closed items move to done or leave) goes here,
-    # on every tick, before any work is chosen.
+    # Every tick, before any work is chosen: shipped items move to done,
+    # discarded ones leave. Code, not a handler: a failure fails the tick.
+    closed = intake.close_finished(path, now)
+    if closed:
+        for type_, fields in closed:
+            events.append(path, type_, now=now, **fields)
+        _commit(path, [intake.closed_line(closed)])
     work = _next_work(path, cfg, state, now, *handlers)
     if work is None:
         state["refused"] = None
@@ -608,7 +617,7 @@ def _next_work(path, cfg, state, now, stages, jobs):
     once here."""
     work = _next_job(path, cfg, state, now, jobs)
     if work is None:
-        # Task 5: the daily selection goes here, after the job and before items.
+        _select(path, cfg, state, now, jobs)
         work = _next_item(path, cfg, now, stages, state)
     if work is not None:
         try:
@@ -650,6 +659,21 @@ def _probe_due(cfg, state, now, item_work) -> bool:
         # Waiting for the reserve: the figure can only rise until its reset.
         gap = max(max_age, RESERVE_REPROBE_MINUTES)
     return now - last > timedelta(minutes=gap)
+
+
+def _select(path, cfg, state, now, jobs) -> None:
+    """The day's selection (factory_intake.select), once the day's jobs are
+    settled. The state that marks the day selected is saved before the event
+    and the commit, as for a run. `today` for do-not-build-before dates is
+    the computer's local date."""
+    picked = intake.select(path, cfg, state, now, now.astimezone().date(), jobs)
+    if picked is None:
+        return
+    store.save_state(path, state)
+    type_, fields = picked["event"]
+    events.append(path, type_, now=now, **fields)
+    if picked["line"]:
+        _commit(path, [picked["line"]])
 
 
 def _next_job(path, cfg, state, now, jobs):
@@ -1346,7 +1370,7 @@ def _recover(path, cfg, state, now) -> None:
 def _upkeep(path, cfg, state, now) -> None:
     """Once a day: roll, compress and purge the event log, drop old run
     folders, trim launchd's log, forget held counts of items that left the
-    factory."""
+    factory, and forget the remembered grooms of closed or deleted items."""
     today = store.iso(now)[:10]
     if state.get("lastUpkeepDay") == today:
         return
@@ -1383,6 +1407,11 @@ def _upkeep(path, cfg, state, now) -> None:
             events.append(path, "upkeep-failed", now=now, error=str(e))
         else:
             state["heldItems"] = {k: v for k, v in state["heldItems"].items() if k in present}
+    if store.groomed_path(path).exists():
+        try:
+            intake.forget_closed(path, core.load(path))
+        except (core.BacklogError, OSError) as e:
+            events.append(path, "upkeep-failed", now=now, error=str(e))
 
 
 def _trim(log_path: Path) -> None:
@@ -1488,16 +1517,19 @@ def set_stage(backlog_path, item_id: str, stage: str, now: datetime | None = Non
 
 
 def leave(backlog_path, item_id: str, now: datetime | None = None) -> dict:
-    """Take an item out of the factory. Returns the item."""
+    """Take an item out of the factory. Its groom and triage records are
+    remembered first, so a later selection finds them. Returns the item."""
     path = Path(backlog_path).resolve()
+    now = now or store.now_utc()
     with core.write_lock(path):
         data = core.load(path)
         item = core.get_item(data, item_id)
         if not item.get("factory"):
             return item                 # not in the factory: nothing to change
+        intake.remember(path, item, now)
         item = core.set_factory(data, item_id, None)
         core.save(path, data)
-    events.append(path, "left", now=now or store.now_utc(), item=item_id)
+    events.append(path, "left", now=now, item=item_id)
     return item
 
 

@@ -356,6 +356,38 @@ class FactoryCliTest(unittest.TestCase):
     def test_a_missing_action_is_a_usage_error(self):
         self.assertEqual(_run("factory", env=self.env).returncode, 2)
 
+    def add(self, name, *flags):
+        r = _run("add", str(self.path), "--name", name, *flags, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_select_report_lists_what_would_be_taken_and_writes_nothing(self):
+        a = self.add("Alpha")
+        b = self.add("Beta", "--priority", "high")
+        c = self.add("Gamma", "--depends", a)
+        self.add("Delta", "--priority", "low")
+        self.add("Epsilon", "--priority", "low")
+        before = self.path.read_bytes()
+        out = self.ok("select", "--report")
+        self.assertEqual(out.splitlines(), [f"{b}  high  Beta", f"{a}  medium  Alpha",
+                                            "BL-004  low  Delta"])
+        self.assertNotIn(c, out)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse((self.path.parent / "factory").exists())
+
+    def test_select_report_says_why_nothing_would_be_taken(self):
+        self.assertEqual(self.ok("select", "--report").strip(),
+                         "nothing to select: no open item is ready")
+        self.add("Alpha", "--status", "shipped")
+        self.assertEqual(self.ok("select", "--report").strip(),
+                         "nothing to select: no open item is ready")
+
+    def test_select_without_report_is_a_usage_error(self):
+        r = self.factory("select")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--report", r.stderr)
+        self.assertFalse((self.path.parent / "factory").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
