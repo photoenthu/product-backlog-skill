@@ -232,7 +232,7 @@ class RunnerTest(unittest.TestCase):
         self.assertIsNone(done["error"])
         self.assertEqual(done["structured"], {"verdict": "stands"})
         self.assertEqual((done["apiRetries"], done["apiRetryStatus"], done["assistantError"]),
-                         (2, 529, "authentication_failed"))
+                         (0, None, "authentication_failed"))   # retries ended by the answer
         plain = runner.run(self.spec())
         self.assertEqual((plain["structured"], plain["apiRetries"], plain["apiRetryStatus"],
                           plain["assistantError"]), (None, 0, None, None))
@@ -696,7 +696,21 @@ class StreamReaderTest(unittest.TestCase):
                            "structured_output": {"a": 1}}))
         r.feed(self.f)
         self.assertEqual((r.structured, r.retries, r.retry_status, r.assistant_error),
-                         ({"a": 1}, 3, None, "model_not_found"))
+                         ({"a": 1}, 0, None, "model_not_found"))   # the answer ended the retries
+
+    def test_retries_count_only_while_the_run_is_still_retrying(self):
+        retry = {"type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 10,
+                 "retry_delay_ms": 569, "error_status": 529, "error": "unknown"}
+        r = runner.StreamReader()
+        self.write(line(retry) + line(retry))
+        r.feed(self.f)
+        self.assertEqual((r.retries, r.retry_status), (2, 529))      # no answer yet
+        self.write(line({"type": "assistant", "message": {}}))
+        r.feed(self.f)
+        self.assertEqual((r.retries, r.retry_status), (0, None))     # the API answered
+        self.write(line(dict(retry, error_status=None)) + line(retry) + line(retry))
+        r.feed(self.f)
+        self.assertEqual((r.retries, r.retry_status), (3, 529))      # retrying again at the end
 
     def test_only_objects_and_strings_are_kept(self):
         r = runner.StreamReader()

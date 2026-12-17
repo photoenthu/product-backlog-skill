@@ -474,6 +474,21 @@ def no_network(retries=10, status=None):
                 apiRetries=retries, apiRetryStatus=status, assistantError=None)
 
 
+class RetriesAtTheEndTest(unittest.TestCase):
+    """apiRetries means "still retrying when the run ended"."""
+
+    def test_the_measured_no_network_stream_is_service(self):
+        found = gov.classify(no_network(10), False)
+        self.assertEqual(found["kind"], "service")
+        self.assertIn("10 API retries", found["detail"])
+
+    def test_retries_that_ended_with_an_answer_leave_a_timeout_the_items(self):
+        self.assertIsNone(gov.classify(no_network(0, 529), False))
+
+    def test_retries_after_the_answer_are_service(self):
+        self.assertEqual(gov.classify(no_network(3, 529), False)["kind"], "service")
+
+
 class MeasuredClassifyTest(unittest.TestCase):
     """classify reads the signals the CLI was measured to send."""
     MODEL = "the model opus-9 that the groom stage uses does not exist, or this account cannot use it"
@@ -496,6 +511,24 @@ class MeasuredClassifyTest(unittest.TestCase):
         # The text counts only on an error result.
         clean = {"is_error": False, "subtype": "success", "result": "Not logged in · ok"}
         self.assertIsNone(gov.classify(done(result=clean), False))
+
+    def test_the_login_text_counts_only_on_an_api_error_result(self):
+        for terminal in ("completed", None):
+            with self.subTest(terminal=terminal):
+                said = no_login(terminal_reason=terminal)
+                said["assistantError"] = None
+                found = gov.classify(said, False)
+                self.assertNotEqual((found or {}).get("kind"), "login")
+        # The measured result has terminal_reason api_error and is still login.
+        said = no_login()
+        said["assistantError"] = None
+        self.assertEqual(gov.classify(said, False)["kind"], "login")
+
+    def test_a_missing_model_reads_sensibly(self):
+        found = gov.classify(unknown_model(), False)
+        self.assertEqual(found["kind"], "model")
+        self.assertNotIn("None", found["detail"])
+        self.assertIn("the model this run asked for", found["detail"])
 
     def test_a_model_that_does_not_exist_names_the_model_and_the_stage(self):
         found = gov.classify(unknown_model(), False, model="opus-9", stage="groom")

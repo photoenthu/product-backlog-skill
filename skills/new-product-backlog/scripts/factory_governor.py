@@ -251,9 +251,12 @@ def _limit_found(readings: list, result: dict):
 def _model_detail(model, stage) -> str:
     """What a `model` hold says: the model, and the stage that uses it (an
     item's or a job's run), else the probe's."""
+    model = model or "the model this run asked for"
     if stage:
         return "the model %s that the %s stage uses does not exist, or this account " \
             "cannot use it" % (model, stage)
+    if model == "the model this run asked for":
+        return "the model this run asked for does not exist, or this account cannot use it"
     return "the probe's model %s does not exist, or this account cannot use it" % model
 
 
@@ -303,8 +306,11 @@ def classify(done: dict, is_probe: bool, model=None, stage=None):
                 "detail": "the login was refused (HTTP %d)" % status}
     named = done.get("assistantError")
     text = str(result.get("result") or "").lstrip()
-    if named == "authentication_failed" or (result.get("is_error")
-                                            and text.startswith("Not logged in")):
+    # The text counts only beside terminal_reason "api_error": a model's own
+    # words never make a login hold.
+    if named == "authentication_failed" or (
+            result.get("is_error") and result.get("terminal_reason") == "api_error"
+            and text.startswith("Not logged in")):
         return {"kind": "login", "until": None,
                 "detail": "claude is not logged in: run claude and type /login"}
     if named == "model_not_found" or (status == 404 and not isinstance(status, bool)
@@ -319,7 +325,8 @@ def classify(done: dict, is_probe: bool, model=None, stage=None):
                 "detail": "the service returned HTTP %d" % status}
     retries = done.get("apiRetries")
     if not result and _number(retries) and math.isfinite(retries) and retries >= 1:
-        # The CLI was retrying the API when the run ended (no network, say):
+        # The CLI was still retrying the API when the run ended (no network, say;
+        # the reader counts only retries since the last answer):
         # read before the probe's "no result" below, so an outage stays service.
         return {"kind": "service", "until": None,
                 "detail": _retry_detail(int(retries), done.get("apiRetryStatus"))}

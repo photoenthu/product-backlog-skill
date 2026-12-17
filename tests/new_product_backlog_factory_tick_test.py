@@ -3065,6 +3065,14 @@ class MeasuredSignalsTest(Governed):
         self.assertEqual(result["result"], "timeout")
         self.assertIsNone(self.state()["hold"])
 
+    def test_a_time_out_after_recovered_retries_is_the_items_and_counted(self):
+        # The reader reset the count when the API answered: apiRetries is 0.
+        self.probed()
+        result = self.go(self.runner(no_network(retries=0, status=None)))
+        self.assertEqual(result["result"], "timeout")
+        self.assertIsNone(self.state()["hold"])
+        self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
+
     def test_an_outage_of_529s_and_retrying_time_outs_stays_service_on_one_schedule(self):
         self.probed()
         count = {"n": 0}

@@ -153,7 +153,7 @@ class StreamReader:
         self.meter = None
         self.result = None
         self.structured = None       # the result line's structured_output, when an object
-        self.retries = 0             # api_retry lines seen
+        self.retries = 0             # api_retry lines since the last assistant line
         self.retry_status = None     # the last api_retry line's error_status
         self.assistant_error = None  # the last assistant line's error name, if it had one
         self._offset = 0
@@ -219,6 +219,8 @@ class StreamReader:
             self.retries += 1
             self.retry_status = obj.get("error_status")
         elif kind == "assistant":
+            self.retries = 0             # the API answered: no longer retrying
+            self.retry_status = None
             error = obj.get("error")
             self.assistant_error = error if isinstance(error, str) else None
         elif kind == "result":
@@ -313,7 +315,8 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
     does not exist), "binary" (claude is missing or cannot be executed) or
     "other"; None once it has started. `structured` is the result line's
     structured_output (an object, else None); `apiRetries` counts the
-    api_retry lines, `apiRetryStatus` is the last one's error_status, and
+    api_retry lines since the last assistant line (still retrying at the end),
+    `apiRetryStatus` is the last one's error_status, and
     `assistantError` is the last assistant line's error name."""
     if os.environ.get(NO_REAL_RUNS_ENV) and not spec.get("binary"):
         raise RuntimeError(f"refusing to start a real run: {NO_REAL_RUNS_ENV} is set")
