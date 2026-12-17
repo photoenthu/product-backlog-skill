@@ -1120,7 +1120,7 @@ def _end_if_stopped(path, state, clock) -> None:
         _kill_run(state["run"], clock())
 
 
-def _judge(path, work, done, cfg=None, now=None):
+def _judge(path, work, done, cfg, now):
     """(outcome, error, stage_result) for a finished run. The outcome is one
     of ok, failed, timeout, stopped, invalid-result. The model's own claim of
     success counts for nothing: only what it produced is checked. A run that

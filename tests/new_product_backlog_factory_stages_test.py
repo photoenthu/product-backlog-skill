@@ -905,6 +905,61 @@ class OnRunTest(JobRun):
         self.assertEqual(first["state"], {"prioritizeHash": payload["inputHash"]})
         self.assertEqual(second["state"], first["state"])
 
+    def test_a_decide_that_fails_leaves_no_proposal_of_its_own_behind(self):
+        before = self.path.read_bytes()
+        with mock.patch.object(prioritize, "decide",
+                               side_effect=core.BacklogError("disk full")) as decide:
+            result = self.tick()
+        decide.assert_called_once()
+        self.assertEqual((result["stage"], result["result"]), ("prioritize", "invalid-result"))
+        self.assertFalse(prioritize.proposal_path(self.path).exists())
+        self.assertEqual(self.path.read_bytes(), before)
+        daily = self.state()["daily"]["prioritize"]
+        self.assertEqual((daily["outcome"], daily["attempts"]), (None, 1))
+        self.assertIn("disk full", daily["error"])
+        self.assertIsNone(self.state()["prioritizeHash"])
+        # The next tick runs again: no proposal of the factory's own is waiting.
+        self.assertEqual(self.tick(now=NOW + timedelta(minutes=10))["result"], "ok")
+        self.assertEqual(len(self.specs), 2)
+        self.assertNotIn("a proposal is waiting",
+                         [e["reason"] for e in self.of_type("prioritize-skipped")])
+        self.assertEqual(self.priority(self.a), "medium")
+
+    def test_a_proposal_that_cannot_be_removed_keeps_the_original_error(self):
+        job = stages.JOBS["prioritize"]
+        cfg = store.load_config(self.path)
+        run_id = "20261214T150000Z-prioritize"
+        folder = store.runs_dir(self.path) / run_id
+        folder.mkdir(parents=True)
+        payload = job["input"](cfg, self.data(), self.path)
+        store.write_json(folder / "input.json", payload)
+        target = prioritize.proposal_path(self.path)
+        real_unlink = Path.unlink
+
+        def unlink(path, *args, **kw):
+            if Path(path) == target:
+                raise PermissionError("read-only")
+            return real_unlink(path, *args, **kw)
+
+        with mock.patch.object(prioritize, "decide", side_effect=core.BacklogError("disk full")), \
+                mock.patch.object(Path, "unlink", unlink):
+            with self.assertRaises(core.BacklogError) as caught:
+                job["finish"](self.path, cfg, self.answer(payload), NOW, run_id)
+        self.assertEqual(str(caught.exception), "disk full")
+        self.assertTrue(target.exists())
+
+    def test_a_proposal_someone_else_wrote_meanwhile_is_not_removed(self):
+        theirs = {"version": 1, "changes": [{"id": self.c, "name": "C", "from": "medium",
+                                             "to": "high"}]}
+
+        def decide(*args, **kw):
+            prioritize.save_proposal(self.path, theirs)     # replaced before decide failed
+            raise core.BacklogError("disk full")
+
+        with mock.patch.object(prioritize, "decide", side_effect=decide):
+            self.assertEqual(self.tick()["result"], "invalid-result")
+        self.assertEqual(prioritize.load_proposal(self.path), theirs)
+
     def test_an_item_moved_during_the_run_is_left_where_it_was_put(self):
         def answer(payload):
             self.edit(self.a, priority="critical")
@@ -1041,6 +1096,8 @@ class GroomSchemaTest(unittest.TestCase):
         changes = p["changes"]["properties"]
         self.assertEqual((changes["description"]["maxLength"], changes["name"]["maxLength"]),
                          (4000, 200))
+        self.assertEqual((changes["description"]["minLength"], changes["name"]["minLength"]),
+                         (1, 1))
         part = p["parts"]["items"]["properties"]
         self.assertEqual((p["parts"]["minItems"], p["parts"]["maxItems"]), (2, 5))
         self.assertEqual((part["name"]["maxLength"], part["description"]["maxLength"]),
@@ -1238,6 +1295,39 @@ class GroomValidateTest(GroomRepo):
         self.assertEqual(self.validate(dict(done, commit=new)), [])
         self.assertEqual(self.validate(dict(done, commit=new[:10])), [])
 
+    def test_done_needs_a_commit_on_the_current_branch(self):
+        done = {"verdict": "done", "summary": "Built.", "evidence": []}
+        git(self.root, "checkout", "-q", "-b", "side")
+        aside = self.commit("src/report.py", "x\n", "report, never merged")
+        git(self.root, "checkout", "-q", "main")
+        problems = self.validate(dict(done, commit=aside))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(problems[0].startswith("commit:"), problems)
+        self.assertIn("not part of the current branch", problems[0])
+        # The same commit, once merged, passes.
+        git(self.root, "merge", "-q", "--ff-only", "side")
+        self.assertEqual(self.validate(dict(done, commit=aside)), [])
+        # Only done asks: the same commit as evidence for another verdict is fine.
+        git(self.root, "reset", "-q", "--hard", self.old)
+        self.assertEqual(self.validate(stands(evidence=[{"kind": "commit", "ref": aside,
+                                                         "note": "n"}])), [])
+
+    def test_a_branch_check_git_cannot_run_is_a_problem(self):
+        new = self.commit("src/report.py", "x\n", "report")
+        real = subprocess.run
+
+        def no_merge_base(args, **kw):
+            if "merge-base" in args:
+                raise subprocess.TimeoutExpired(args, 10)
+            return real(args, **kw)
+
+        with mock.patch.object(stages.subprocess, "run", no_merge_base):
+            problems = self.validate({"verdict": "done", "summary": "Built.", "evidence": [],
+                                      "commit": new})
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("could not be checked", problems[0])
+        self.assertTrue(problems[0].startswith("commit:"))
+
     def test_duplicate_of_must_be_another_open_item(self):
         merge = {"verdict": "merge", "summary": "Same as another.", "evidence": []}
         self.assertProblem(merge, "duplicateOf: required")
@@ -1274,6 +1364,59 @@ class GroomValidateTest(GroomRepo):
         self.assertEqual(self.validate(dict(revise, changes={"addDependencies": [self.c],
                                                              "removeDependencies": []})), [])
 
+    def test_a_revise_that_changes_nothing_is_refused(self):
+        self.edit(self.a, description="Export the weekly report.")
+        self.edit(self.b, dependencies=[self.a, self.c])
+        block = stages.brief_block(BRIEF, DAY)
+        cases = {   # item id, changes, the field named, words in the problem
+            "no change": (self.a, {}, "changes:", "changes nothing"),
+            "empty lists": (self.a, {"addDependencies": [], "removeDependencies": []},
+                            "changes:", "changes nothing"),
+            "empty name": (self.a, {"name": ""}, "changes.name:", "1 to"),
+            "empty description": (self.a, {"description": ""}, "changes.description:",
+                                  "empty"),
+            "blank description": (self.a, {"description": " \n "}, "changes.description:",
+                                  "empty"),
+            "same name": (self.a, {"name": "Export the report"}, "changes.name:",
+                          "the same as the current name"),
+            "same description": (self.a, {"description": "Export the weekly report.\n"},
+                                 "changes.description:", "the same as the current"),
+            "same outside the brief": (
+                self.a, {"description": "Export the weekly report.\n\n" + block},
+                "changes.description:", "the same as the current"),
+            "remove one it does not have": (self.a, {"removeDependencies": [self.c]},
+                                            "changes.removeDependencies:",
+                                            f"does not depend on {self.c}"),
+            "add one it has": (self.b, {"addDependencies": [self.c]},
+                               "changes.addDependencies:", f"already depends on {self.c}"),
+            "the same id twice": (self.a, {"addDependencies": [self.c, self.c]},
+                                  "changes.addDependencies:", f"{self.c} twice"),
+            "removed twice": (self.b, {"addDependencies": [],
+                                           "removeDependencies": [self.c, self.c]},
+                                  "changes.removeDependencies:", f"{self.c} twice"),
+            "in both lists": (self.b, {"addDependencies": [self.c],
+                                       "removeDependencies": [self.c]},
+                              "changes:", f"{self.c} is both added and removed"),
+        }
+        for label, (item_id, changes, field, words) in cases.items():
+            with self.subTest(label):
+                problems = self.validate(stands(verdict="revise", changes=changes), item_id)
+                self.assertTrue(problems, changes)
+                self.assertTrue(any(p.startswith(field) and words in p for p in problems),
+                                problems)
+        # A real change beside one that changes nothing is still refused for that one.
+        problems = self.validate(stands(verdict="revise", changes={
+            "name": "Export the report", "addDependencies": [self.c]}))
+        self.assertEqual(len(problems), 1, problems)
+        # And real changes pass.
+        for changes in ({"name": "Export the report as CSV"},
+                        {"description": "Export the report as CSV."},
+                        {"removeDependencies": [self.c]}):
+            with self.subTest(changes=changes):
+                item_id = self.b if "removeDependencies" in changes else self.a
+                self.assertEqual(
+                    self.validate(stands(verdict="revise", changes=changes), item_id), [])
+
     def test_split_needs_its_parts(self):
         split = {"verdict": "split", "summary": "Two things.", "evidence": []}
         self.assertProblem(split, "parts: required")
@@ -1284,41 +1427,52 @@ class GroomValidateTest(GroomRepo):
     def test_text_over_its_limit_and_shapes_the_schema_forbids(self):
         long = "x" * 5000
         part = {"name": "P", "description": "D."}
-        cases = {
-            "summary": stands(summary="x" * 601),
-            "empty summary": stands(summary="  "),
-            "verdict": stands(verdict="maybe"),
-            "unknown": stands(confidence=0.9),
-            "evidence count": stands(evidence=[{"kind": "item", "ref": self.b, "note": "n"}] * 13),
-            "evidence note": stands(evidence=[{"kind": "item", "ref": self.b, "note": "x" * 201}]),
-            "evidence kind": stands(evidence=[{"kind": "url", "ref": "x", "note": "n"}]),
-            "evidence keys": stands(evidence=[{"kind": "item", "ref": self.b}]),
-            "acceptance count": stands(brief=dict(BRIEF, acceptance=["a"] * 8)),
-            "acceptance empty": stands(brief=dict(BRIEF, acceptance=[])),
-            "acceptance line": stands(brief=dict(BRIEF, acceptance=["x" * 301])),
-            "not in scope": stands(brief=dict(BRIEF, notInScope=["n"] * 6)),
-            "paths": stands(brief=dict(BRIEF, paths=["src/app.py"] * 16)),
-            "check": stands(brief=dict(BRIEF, check="x" * 301)),
-            "size": stands(brief=dict(BRIEF, size="huge")),
-            "brief keys": stands(brief=dict(BRIEF, owner="me")),
-            "brief missing key": stands(brief={k: v for k, v in BRIEF.items() if k != "check"}),
-            "description": stands(verdict="revise", changes={"description": long}),
-            "name": stands(verdict="revise", changes={"name": "x" * 201}),
-            "blank name": stands(verdict="revise", changes={"name": " "}),
-            "change keys": stands(verdict="revise", changes={"priority": "high"}),
-            "parts few": {"verdict": "split", "summary": "s", "evidence": [], "parts": [part]},
-            "parts many": {"verdict": "split", "summary": "s", "evidence": [],
-                           "parts": [part] * 6},
-            "part name": {"verdict": "split", "summary": "s", "evidence": [],
-                          "parts": [part, dict(part, name="x" * 201)]},
-            "part description": {"verdict": "split", "summary": "s", "evidence": [],
-                                 "parts": [part, dict(part, description="x" * 2001)]},
-            "not an object": [],
+        split = {"verdict": "split", "summary": "s", "evidence": []}
+        cases = {   # the result, and the field every problem it gets must name
+            "summary": (stands(summary="x" * 601), "summary:"),
+            "empty summary": (stands(summary="  "), "summary:"),
+            "verdict": (stands(verdict="maybe"), "verdict:"),
+            "unknown": (stands(confidence=0.9), "unknown field(s): confidence"),
+            "evidence count": (stands(evidence=[{"kind": "item", "ref": self.b,
+                                                 "note": "n"}] * 13), "evidence:"),
+            "evidence note": (stands(evidence=[{"kind": "item", "ref": self.b,
+                                                "note": "x" * 201}]), "evidence[0].note:"),
+            "evidence kind": (stands(evidence=[{"kind": "url", "ref": "x", "note": "n"}]),
+                              "evidence[0].kind:"),
+            "evidence keys": (stands(evidence=[{"kind": "item", "ref": self.b}]),
+                              "evidence[0]:"),
+            "acceptance count": (stands(brief=dict(BRIEF, acceptance=["a"] * 8)),
+                                 "brief.acceptance:"),
+            "acceptance empty": (stands(brief=dict(BRIEF, acceptance=[])), "brief.acceptance:"),
+            "acceptance line": (stands(brief=dict(BRIEF, acceptance=["x" * 301])),
+                                "brief.acceptance:"),
+            "not in scope": (stands(brief=dict(BRIEF, notInScope=["n"] * 6)),
+                             "brief.notInScope:"),
+            "paths": (stands(brief=dict(BRIEF, paths=["src/app.py"] * 16)), "brief.paths:"),
+            "check": (stands(brief=dict(BRIEF, check="x" * 301)), "brief.check:"),
+            "size": (stands(brief=dict(BRIEF, size="huge")), "brief.size:"),
+            "brief keys": (stands(brief=dict(BRIEF, owner="me")), "brief:"),
+            "brief missing key": (stands(brief={k: v for k, v in BRIEF.items() if k != "check"}),
+                                  "brief:"),
+            "description": (stands(verdict="revise", changes={"description": long}),
+                            "changes.description:"),
+            "name": (stands(verdict="revise", changes={"name": "x" * 201}), "changes.name:"),
+            "blank name": (stands(verdict="revise", changes={"name": " "}), "changes.name:"),
+            "change keys": (stands(verdict="revise", changes={"priority": "high"}),
+                            "changes: unknown field(s): priority"),
+            "parts few": (dict(split, parts=[part]), "parts:"),
+            "parts many": (dict(split, parts=[part] * 6), "parts:"),
+            "part name": (dict(split, parts=[part, dict(part, name="x" * 201)]), "parts[1]:"),
+            "part description": (dict(split, parts=[part, dict(part, description="x" * 2001)]),
+                                 "parts[1]:"),
+            "not an object": ([], "the result must be an object"),
         }
-        for label, result in cases.items():
+        for label, (result, field) in cases.items():
             with self.subTest(label):
                 problems = self.validate(result)
-                self.assertTrue(problems and all(isinstance(p, str) for p in problems))
+                self.assertTrue(problems)
+                self.assertTrue(all(isinstance(p, str) and p.startswith(field)
+                                    for p in problems), problems)
 
 
 class GroomBasisTest(GroomRepo):
@@ -1529,6 +1683,73 @@ class RegroomTest(GroomRepo):
             self.assertIsNone(self.reason())
         run.assert_not_called()
 
+    def test_a_hit_found_before_the_limit_ran_out_is_kept(self):
+        self.groomed(GNOW - timedelta(days=4), paths=("src/report.py", "src/app.py"))
+        self.commit("src/app.py", "print(2)\n", "change the app")
+        clock = iter([0.0, 0.0])        # the deadline, then the call over every path
+
+        class Time:
+            @staticmethod
+            def monotonic():
+                return next(clock, 1000.0)          # then the limit has run out
+
+        calls, real = [], subprocess.run
+
+        def spy(args, **kw):
+            calls.append(args)
+            return real(args, **kw)
+
+        with mock.patch.object(stages, "time", Time), \
+                mock.patch.object(stages.subprocess, "run", spy):
+            self.assertEqual(self.reason(), "a commit touched one of the likely files")
+        self.assertEqual(len(calls), 1)
+
+    def test_a_head_that_is_gone_means_the_history_changed(self):
+        gone = "1234567890abcdef1234567890abcdef12345678"
+        self.groomed(GNOW - timedelta(days=4))
+        obj = self.item()["factory"]
+        obj["groom"]["basis"]["head"] = gone
+        self.put(self.a, obj)
+        self.assertEqual(self.reason(), "the history changed")
+        # A young record is reused whatever the history did.
+        obj["groom"]["at"] = at(GNOW - timedelta(days=1))
+        self.put(self.a, obj)
+        self.assertIsNone(self.reason())
+        # A git that fails for another reason is no signal.
+        obj["groom"]["at"] = at(GNOW - timedelta(days=4))
+        self.put(self.a, obj)
+        with mock.patch.object(stages.subprocess, "run",
+                               side_effect=subprocess.TimeoutExpired(["git"], 10)):
+            self.assertIsNone(self.reason())
+        elsewhere = tempfile.TemporaryDirectory()
+        self.addCleanup(elsewhere.cleanup)
+        self.assertIsNone(stages.regroom_reason(self.item(), config(groom="on"), self.data(),
+                                                Path(elsewhere.name), GNOW))
+
+    def test_history_rewritten_under_the_groom(self):
+        seen = self.commit("src/report.py", "x\n", "the commit the groom saw")
+        self.groomed(GNOW - timedelta(days=4))
+        self.assertEqual(self.item()["factory"]["groom"]["basis"]["head"], seen)
+        git(self.root, "reset", "-q", "--hard", self.old)
+        git(self.root, "reflog", "expire", "--expire=now", "--all")
+        git(self.root, "gc", "-q", "--prune=now")
+        self.commit("docs/other.md", "x\n", "a new history")
+        self.assertEqual(self.reason(), "the history changed")
+
+    def shortcut_reason(self):
+        return stages.groom_shortcut(self.item(), config(groom="on"), self.data(), GNOW,
+                                     self.path)["event"][1]["reason"]
+
+    def test_the_reuse_text_says_today_only_for_today(self):
+        cases = {GNOW - timedelta(hours=2): "groomed today",
+                 GNOW - timedelta(hours=19): "groomed on 2026-12-19",
+                 GNOW - timedelta(days=1): "groomed 1 day ago",
+                 GNOW - timedelta(days=2, hours=1): "groomed 2 days ago"}
+        for when, words in cases.items():
+            with self.subTest(words):
+                self.groomed(when)
+                self.assertEqual(self.shortcut_reason(), words)
+
     def test_a_record_without_a_readable_time_or_basis_is_groomed_again(self):
         self.groomed(GNOW - timedelta(days=4))
         obj = self.item()["factory"]
@@ -1548,11 +1769,14 @@ class GroomNextTest(GroomRepo):
     RUN = "20261220T150000Z-groom-BL-001"
 
     def ctx(self, mode="on", head="seen"):
+        """The run's input.json, written from the backlog as it is now, and
+        the context next gets."""
         cfg = config(groom=mode)
         folder = stages.input_path(self.path, self.RUN).parent
         folder.mkdir(parents=True, exist_ok=True)
-        stages.input_path(self.path, self.RUN).write_text(json.dumps(
-            {"head": self.old if head == "seen" else head}))
+        payload = stages.groom_input(self.item(), cfg, self.data(), self.path)
+        payload["head"] = self.old if head == "seen" else head
+        stages.input_path(self.path, self.RUN).write_text(json.dumps(payload))
         return {"cfg": cfg, "data": self.data(), "backlog_path": self.path, "root": self.root,
                 "now": GNOW, "run": self.RUN}
 
@@ -1669,6 +1893,8 @@ class GroomNextTest(GroomRepo):
         self.assertEqual(answer["edits"]["artifacts"], [{"label": "Shipped in", "url": new}])
         self.assertNotIn("review", answer["factory"])
         self.assertEqual(answer["factory"]["groom"]["pending"], {})
+        self.assertEqual(answer["event"], ["groomed", {"verdict": "done", "applied": True,
+                                                       "run": self.RUN, "commit": new}])
         item = self.apply(answer)
         self.assertEqual((item["status"], item["factory"]["stage"]), ("shipped", "done"))
 
@@ -1684,6 +1910,8 @@ class GroomNextTest(GroomRepo):
         self.assertEqual(answer["factory"]["groom"]["pending"], {
             "status": "shipped", "commit": new,
             "notes": "Groomed by the factory on 2026-12-20: Built."})
+        self.assertEqual(answer["event"], ["groomed", {"verdict": "done", "applied": False,
+                                                       "run": self.RUN, "commit": new}])
         self.assertEqual(self.apply(answer)["status"], "new")
 
     def test_each_verdict_is_placed(self):
@@ -1735,10 +1963,73 @@ class GroomNextTest(GroomRepo):
             with self.subTest(head=head):
                 answer = self.next(stands(), head=head)
                 self.assertIsNone(answer["factory"]["groom"]["basis"]["head"])
+
+    def test_a_missing_or_damaged_input_is_a_failure_not_a_guess(self):
+        self.at_groom()
+        target = stages.input_path(self.path, self.RUN)
+
+        def damaged(change):
+            payload = json.loads(target.read_text())
+            change(payload)
+            target.write_text(json.dumps(payload))
+
+        cases = {
+            "missing": lambda: target.unlink(),
+            "not JSON": lambda: target.write_text("{torn"),
+            "not an object": lambda: target.write_text("[]"),
+            "no basis": lambda: damaged(lambda p: p.pop("groomBasis")),
+            "no item": lambda: damaged(lambda p: p.pop("item")),
+            "a bad hash": lambda: damaged(lambda p: p["groomBasis"].update(item="x")),
+            "a bad neighbour": lambda: damaged(
+                lambda p: p["groomBasis"].update(near={self.b: 1})),
+        }
+        for label, spoil in cases.items():
+            with self.subTest(label):
+                ctx = self.ctx()
+                spoil()
+                with self.assertRaises(core.BacklogError) as caught:
+                    stages.STAGES["groom"]["next"](self.item(), stands(), ctx)
+                self.assertIn("input.json", str(caught.exception))
+
+    def test_the_basis_is_what_the_run_saw_not_the_backlog_after_it(self):
+        self.at_groom()
         ctx = self.ctx()
-        stages.input_path(self.path, self.RUN).unlink()
+        seen = json.loads(stages.input_path(self.path, self.RUN).read_text())["groomBasis"]
+        before = stages.basis_hashes(self.item(), self.data())
+        self.assertEqual((seen["item"], seen["neighbours"]), before)
+        # Edits made while the run was going: the item, and a neighbour.
+        self.edit(self.a, description="Rewritten during the run.")
+        self.edit(self.b, name="Mail the report")
+        ctx["data"] = self.data()                       # next gets the reloaded backlog
         answer = stages.STAGES["groom"]["next"](self.item(), stands(), ctx)
-        self.assertIsNone(answer["factory"]["groom"]["basis"]["head"])
+        basis = answer["factory"]["groom"]["basis"]
+        self.assertEqual((basis["item"], basis["neighbours"]), before)
+        item = self.apply(answer)
+        now = stages.basis_hashes(item, self.data())
+        self.assertNotEqual(now[0], basis["item"])
+        self.assertNotEqual(now[1], basis["neighbours"])
+
+    def test_the_groom_own_added_dependency_is_in_the_basis_and_nothing_else(self):
+        self.at_groom()
+        ctx = self.ctx()
+        self.edit(self.b, description="B, changed during the run.")
+        ctx["data"] = self.data()
+        answer = stages.STAGES["groom"]["next"](
+            self.item(), stands(verdict="revise", changes={"addDependencies": [self.c]}), ctx)
+        item = self.apply(answer)
+        self.assertEqual(item["dependencies"], [self.c])
+        basis = answer["factory"]["groom"]["basis"]
+        mine, near = stages.basis_hashes(item, self.data())
+        self.assertEqual(mine, basis["item"])           # its own edit is not a change
+        self.assertNotEqual(near, basis["neighbours"])  # B's edit during the run is
+        self.edit(self.b, description="")               # B back as the run saw it
+        self.assertEqual(stages.basis_hashes(self.item(), self.data())[1], basis["neighbours"])
+        # In report nothing is applied, so the added dependency is not in it.
+        self.at_groom()
+        answer = self.next(stands(verdict="revise", changes={"addDependencies": [self.c]}),
+                           mode="report")
+        self.assertEqual(answer["factory"]["groom"]["basis"]["item"],
+                         stages.basis_hashes(self.item(), self.data())[0])
 
     def test_next_runs_no_git_and_takes_no_lock(self):
         self.at_groom()
@@ -1779,6 +2070,16 @@ class GroomInputTest(GroomRepo):
         self.assertNotIn("concern", payload)
         json.dumps(payload, allow_nan=False)
 
+    def test_the_input_holds_the_basis_the_run_sees_for_next_only(self):
+        payload = stages.groom_input(self.item(), config(groom="on"), self.data(), self.path)
+        basis = payload["groomBasis"]
+        self.assertEqual(set(basis), {"item", "neighbours", "near"})
+        self.assertEqual((basis["item"], basis["neighbours"]),
+                         stages.basis_hashes(self.item(), self.data()))
+        self.assertEqual(sorted(basis["near"]), [self.b])           # its dependent
+        self.assertIn("`groomBasis`: a value for the launcher, not for you. Ignore it.",
+                      stages.prompt("groom"))
+
     def test_the_commits_are_the_newest_three_hundred(self):
         with mock.patch.object(stages, "GROOM_COMMITS", 2):
             for n in range(3):
@@ -1811,6 +2112,7 @@ class GroomTick(GroomRepo):
         git(self.root, "commit", "-q", "-m", "base")
         self.base = git(self.root, "rev-parse", "HEAD").strip()
         self.specs, self.inputs, self.answer = [], [], stands()
+        self.during = None          # called with the run's input.json path while it runs
 
     def tearDown(self):
         if self._machine_before is None:
@@ -1822,8 +2124,10 @@ class GroomTick(GroomRepo):
 
     def runner(self, spec, on_start=None, on_heartbeat=None):
         self.specs.append(spec)
-        self.inputs.append(json.loads(
-            (Path(spec["resultPath"]).parent / "input.json").read_text()))
+        seen = Path(spec["resultPath"]).parent / "input.json"
+        self.inputs.append(json.loads(seen.read_text()))
+        if self.during:
+            self.during(seen)
         return good(self.answer)
 
     def tick(self, now=GNOW):
@@ -1928,6 +2232,71 @@ class GroomTickTest(GroomTick):
         self.assertEqual((result["item"], result["result"]), (self.a, "ok"))
         self.assertEqual(self.of_type("groom-reused"), [])
         self.assertEqual(self.item()["factory"]["groom"]["run"], result["run"])
+
+
+class GroomSeenTickTest(GroomTick):
+    """The basis is what the run saw: an edit made while it ran is a reason
+    to groom again later; the groom's own edit is not."""
+
+    LATER = GNOW + timedelta(days=5)
+
+    def groom_once(self):
+        self.put(self.a, {"stage": "groom", "stageSince": at(GNOW), "attempts": {},
+                          "selectedAt": at(GNOW)})
+        result = self.tick()
+        self.assertEqual((result["item"], result["result"]), (self.a, "ok"))
+        return result
+
+    def select_again(self):
+        """Item A back at groom five days later, as a new selection puts it."""
+        obj = dict(self.item()["factory"], stage="groom", stageSince=at(self.LATER),
+                   selectedAt=at(self.LATER))
+        self.put(self.a, obj)
+
+    def reason_later(self):
+        self.select_again()
+        return stages.regroom_reason(self.item(), store.load_config(self.path), self.data(),
+                                     self.root, self.LATER)
+
+    def test_with_no_edit_during_the_run_the_groom_is_reused_later(self):
+        self.groom_once()
+        self.assertIsNone(self.reason_later())
+
+    def test_the_item_edited_during_the_run_is_a_reason_to_groom_again(self):
+        self.during = lambda seen: self.edit(
+            self.a, description="The operator rewrote the scope while the run was going.")
+        self.groom_once()
+        self.assertEqual(self.inputs[0]["item"]["description"], "")
+        self.assertEqual(self.reason_later(), "the item changed")
+        self.during = None
+        self.assertEqual(self.tick(self.LATER + timedelta(minutes=1))["result"], "ok")
+        self.assertEqual((len(self.specs), self.of_type("groom-reused")), (2, []))
+
+    def test_a_neighbour_edited_during_the_run_is_a_reason_to_groom_again(self):
+        self.during = lambda seen: self.edit(self.b, description="B changed meanwhile.")
+        self.groom_once()
+        self.assertEqual(self.reason_later(), "an adjacent item changed")
+
+    def test_the_groom_own_added_dependency_is_not_a_reason_to_groom_again(self):
+        self.answer = stands(verdict="revise", changes={"addDependencies": [self.c]})
+        self.groom_once()
+        self.assertEqual(self.item()["dependencies"], [self.c])
+        self.assertIsNone(self.reason_later())
+
+    def test_an_input_lost_before_next_is_one_failed_attempt(self):
+        for n, (label, spoil) in enumerate((("missing", lambda seen: seen.unlink()),
+                                            ("damaged", lambda seen: seen.write_text("{torn")))):
+            with self.subTest(label):
+                self.put(self.a, {"stage": "groom", "stageSince": at(GNOW), "attempts": {},
+                                  "selectedAt": at(GNOW)})
+                self.during = spoil
+                result = self.tick(GNOW + timedelta(minutes=n))
+                self.assertEqual(result["result"], "invalid-result")
+                obj = self.item()["factory"]
+                self.assertEqual((obj["stage"], obj["attempts"]), ("groom", {"groom": 1}))
+                self.assertIn("input.json", obj["lastError"])
+                self.assertNotIn("groom", obj)
+                self.assertNotIn(OPEN.format(DAY), self.item()["description"])
 
 if __name__ == "__main__":
     unittest.main()

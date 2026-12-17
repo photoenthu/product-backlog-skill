@@ -16,7 +16,7 @@ import json
 import re
 import subprocess
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import core
@@ -200,7 +200,8 @@ def _prioritize_finish(backlog_path, cfg, result, now, run_id) -> dict:
     A proposal that is waiting for the operator is never replaced. The job is
     not due while one waits, so here it can only have appeared during the
     run: nothing is saved or applied, and the hash is not set, so the next
-    day's run is due again.
+    day's run is due again. When decide fails in mode on, the proposal finish
+    saved for it is removed again and the failure raises: one failed attempt.
 
     Safe to apply twice: in mode on a change is dropped when its item is no
     longer at the priority the run saw, so a second pass moves nothing. The
@@ -240,13 +241,30 @@ def _prioritize_finish(backlog_path, cfg, result, now, run_id) -> dict:
                 "commit": None, "state": state}
     prioritize.save_proposal(backlog_path, cut)
     ids = [c["id"] for c in cut["changes"]]
-    applied = set(prioritize.decide(backlog_path, data, ids, [], now=store.iso(now))["applied"])
+    try:
+        applied = set(prioritize.decide(backlog_path, data, ids, [],
+                                        now=store.iso(now))["applied"])
+    except Exception:
+        _drop_own_proposal(backlog_path, cut)
+        raise
     found = [["priority-changed", {"item": c["id"], "from": c["from"], "to": c["to"],
                                    "score": c["score"], "run": run_id}]
              for c in cut["changes"] if c["id"] in applied]
     line = f"factory: prioritised {len(found)} item(s)" if found else None
     found.append(["prioritize-applied", dict(moved=len(found), **counts)])
     return {"events": found, "commit": line, "state": state}
+
+
+def _drop_own_proposal(backlog_path, proposal) -> None:
+    """Remove the proposal finish saved when decide failed to apply it, so
+    an unattended mode does not wait for ever on its own leftovers. Only
+    while the file still holds that proposal. A removal that fails is
+    ignored: the caller raises the original error."""
+    try:
+        if prioritize.load_proposal(backlog_path) == json.loads(json.dumps(proposal)):
+            prioritize.proposal_path(backlog_path).unlink()
+    except (OSError, ValueError, core.BacklogError):
+        pass
 
 
 def one_level(proposal: dict, data: dict) -> dict:
@@ -354,7 +372,7 @@ GROOM_SCHEMA = {
                 "size": {"type": "string", "enum": list(SIZES)}}},
         "changes": {
             "type": "object", "additionalProperties": False,
-            "properties": {"name": _text(NAME_MAX), "description": _text(DESCRIPTION_MAX, 0),
+            "properties": {"name": _text(NAME_MAX), "description": _text(DESCRIPTION_MAX),
                            "addDependencies": _IDS, "removeDependencies": _IDS}},
         "commit": {"type": "string", "pattern": r"^[0-9a-fA-F]{7,64}$"},
         "duplicateOf": _ID,
@@ -519,8 +537,12 @@ def groom_input(item, cfg, data, backlog_path) -> dict:
     """What the groom run reads, as input.json: the item, every other item's
     id, name, status and priority, the items that depend on it, the commits
     since it was created, HEAD, the profile and goals paths (None when
-    missing) and the operator's concern when the row has one."""
+    missing) and the operator's concern when the row has one.
+
+    Also `groomBasis`, for next and not for the model: the item hash, the
+    neighbours hash and each neighbour's own hash, as the run sees them."""
     root = project_root(backlog_path)
+    near = _near(item, data)
     payload = {
         "item": {key: item.get(key) for key in core.ITEM_KEYS},
         "items": [{key: other.get(key) for key in ("id", "name", "status", "priority")}
@@ -532,6 +554,7 @@ def groom_input(item, cfg, data, backlog_path) -> dict:
         "head": _head(root),
         "profilePath": None,
         "goalsPath": None,
+        "groomBasis": {"item": _item_hash(item), "neighbours": _near_hash(near), "near": near},
     }
     if (root / PROFILE).is_file():
         payload["profilePath"] = str(root / PROFILE)
@@ -596,6 +619,17 @@ def _commit_problem(root, ref, label: str, newer_than=None):
         return f"{label}: the date of commit {ref} could not be checked"
     if made <= newer_than.timestamp():
         return f"{label}: commit {ref} is not newer than the item"
+    return None
+
+
+def _branch_problem(root, ref, label: str):
+    """Why commit `ref`, already found, is not part of the current branch
+    (reachable from HEAD), or None. A done ships only on such a commit."""
+    ok, out = _git(root, "merge-base", "--is-ancestor", "--end-of-options", ref, "HEAD")
+    if ok is None:
+        return f"{label}: whether commit {ref} is on the current branch could not be checked: {out}"
+    if not ok:
+        return f"{label}: commit {ref} is not part of the current branch (not reachable from HEAD)"
     return None
 
 
@@ -664,11 +698,22 @@ def _changes_problems(changes, item, data, ids) -> list:
     if unknown:
         return ["changes: unknown field(s): " + ", ".join(unknown)]
     problems = []
-    if "name" in changes and not (_is_text(changes["name"], NAME_MAX)
-                                  and "\n" not in changes["name"]):
-        problems.append(f"changes.name: must be one line of 1 to {NAME_MAX} characters")
-    if "description" in changes and not _is_text(changes["description"], DESCRIPTION_MAX, 0):
-        problems.append(f"changes.description: must be at most {DESCRIPTION_MAX} characters")
+    if "name" in changes:
+        name = changes["name"]
+        if not (_is_text(name, NAME_MAX) and "\n" not in name):
+            problems.append(f"changes.name: must be one line of 1 to {NAME_MAX} characters")
+        elif name.strip() == str(item.get("name") or "").strip():
+            problems.append("changes.name: is the same as the current name")
+    if "description" in changes:
+        text = changes["description"]
+        if not (isinstance(text, str) and without_brief(text).strip()):
+            problems.append("changes.description: must not be empty")
+        elif len(text) > DESCRIPTION_MAX:
+            problems.append(f"changes.description: must be at most {DESCRIPTION_MAX} characters")
+        elif without_brief(text).strip() == without_brief(item.get("description") or "").strip():
+            problems.append("changes.description: is the same as the current description "
+                            "(outside the factory brief)")
+    lists = {}
     for key in ("addDependencies", "removeDependencies"):
         if key not in changes:
             continue
@@ -676,8 +721,25 @@ def _changes_problems(changes, item, data, ids) -> list:
         if not (isinstance(found, list) and len(found) <= DEPENDENCIES_MAX):
             problems.append(f"changes.{key}: must be a list of at most {DEPENDENCIES_MAX} ids")
             continue
-        problems.extend(p for p in (_item_problem(ids, ref, f"changes.{key}")
-                                    for ref in found) if p)
+        bad = [p for p in (_item_problem(ids, ref, f"changes.{key}") for ref in found) if p]
+        problems.extend(bad)
+        if bad:
+            continue
+        problems.extend(f"changes.{key}: names {ref} twice"
+                        for ref in sorted({ref for ref in found if found.count(ref) > 1}))
+        lists[key] = set(found)
+    adding = lists.get("addDependencies", set())
+    removing = lists.get("removeDependencies", set())
+    current = set(item.get("dependencies") or [])
+    problems.extend(f"changes: {ref} is both added and removed"
+                    for ref in sorted(adding & removing))
+    problems.extend(f"changes.addDependencies: the item already depends on {ref}"
+                    for ref in sorted(adding & current))
+    problems.extend(f"changes.removeDependencies: the item does not depend on {ref}"
+                    for ref in sorted(removing - current))
+    if not problems and not ({"name", "description"} & set(changes) or adding or removing):
+        problems.append("changes: changes nothing; a revise must change the name, the "
+                        "description or the dependencies")
     added = changes.get("addDependencies")
     if not problems and added:
         if item["id"] in added:
@@ -710,9 +772,10 @@ def _parts_problems(parts) -> list:
 def groom_validate(result, item, data, root) -> list:
     """Problems with a groom result, checked against the backlog and the
     repository at `root`. Every reference is checked (commits, files, item
-    ids) and every text is held to its limit, whatever the schema said. Git
-    is run with an argument list and a time limit; a git that fails makes a
-    problem, never a raise."""
+    ids) and every text is held to its limit, whatever the schema said. A
+    done's commit must be part of the current branch, and a revise must
+    change something. Git is run with an argument list and a time limit; a
+    git that fails makes a problem, never a raise."""
     if not isinstance(result, dict):
         return ["the result must be an object"]
     problems = []
@@ -743,6 +806,8 @@ def groom_validate(result, item, data, root) -> list:
                 problems.append("commit: the item's createdAt cannot be read, so the "
                                 "commit cannot be shown to be newer")
         found = _commit_problem(root, result["commit"], "commit", newer)
+        if found is None and verdict == "done":
+            found = _branch_problem(root, result["commit"], "commit")
         if found:
             problems.append(found)
     elif verdict == "done":
@@ -771,24 +836,41 @@ def _hash(value) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _item_hash(item, added=()) -> str:
+    """The item's name, its description outside the factory brief, its
+    dependencies (with `added`) and its do-not-build-before date."""
+    deps = sorted(set(item.get("dependencies") or []) | set(added))
+    return _hash([item.get("name"), without_brief(item.get("description") or "").strip(),
+                  deps, item.get("doNotBuildBefore")])
+
+
+def _row_hash(row) -> str:
+    """A neighbour's status, name and description outside its brief."""
+    return _hash([row.get("status"), row.get("name"),
+                  without_brief(row.get("description") or "").strip()])
+
+
+def _near(item, data) -> dict:
+    """id -> _row_hash of each item `item` depends on and each item that
+    depends on it."""
+    rows = {other.get("id"): other for other in data["items"]}
+    near = set(item.get("dependencies") or []) | {
+        other.get("id") for other in data["items"]
+        if other.get("id") != item["id"] and item["id"] in (other.get("dependencies") or [])}
+    return {near_id: _row_hash(rows.get(near_id) or {}) for near_id in near}
+
+
+def _near_hash(near: dict) -> str:
+    return _hash(sorted(([str(near_id), row] for near_id, row in near.items()),
+                        key=lambda pair: pair[0]))
+
+
 def basis_hashes(item, data) -> tuple:
     """(item hash, neighbours hash). The item: its name, its description
     outside the factory brief, its dependencies and its do-not-build-before
     date; never its priority or notes. The neighbours: each dependency's and
     each dependent's id, status, name and description (outside its brief)."""
-    deps = sorted(set(item.get("dependencies") or []))
-    mine = _hash([item.get("name"), without_brief(item.get("description") or "").strip(),
-                  deps, item.get("doNotBuildBefore")])
-    rows = {other.get("id"): other for other in data["items"]}
-    near = set(deps) | {other.get("id") for other in data["items"]
-                        if other.get("id") != item["id"]
-                        and item["id"] in (other.get("dependencies") or [])}
-    seen = []
-    for near_id in sorted(near, key=str):
-        other = rows.get(near_id) or {}
-        seen.append([near_id, other.get("status"), other.get("name"),
-                     without_brief(other.get("description") or "").strip()])
-    return mine, _hash(seen)
+    return _item_hash(item), _near_hash(_near(item, data))
 
 
 def groom_basis(item, data, root, paths=()) -> dict:
@@ -798,35 +880,55 @@ def groom_basis(item, data, root, paths=()) -> dict:
     return {"item": mine, "neighbours": near, "head": _head(root), "paths": list(paths)}
 
 
-def _touched(root, head, paths):
-    """The first likely file a commit after `head` touched, or None (also
-    when there is no head, no path, or git fails). All within one
-    GIT_TIMEOUT."""
+def _commit_signal(root, head, paths):
+    """Why the project changed where the item lives since `head`, or None.
+    "a commit touched <path>" names the first likely file a commit after
+    `head` touched ("one of the likely files" when time ran out naming it);
+    "the history changed" when `head` is no longer in the repository. None
+    when there is no head or no path, or git fails for any other reason.
+    All within one GIT_TIMEOUT."""
     if not (isinstance(head, str) and HEX_RE.fullmatch(head)) or not paths:
         return None
     deadline = time.monotonic() + GIT_TIMEOUT
 
-    def found(*pathspecs):
+    def run(*args):
         left = deadline - time.monotonic()
         if left <= 0:
-            return None
-        ok, out = _git(root, "--literal-pathspecs", "log", "--format=%H", "-n", "1",
-                       "--end-of-options", f"{head}..HEAD", "--", *pathspecs, timeout=left)
-        return bool(out.strip()) if ok else (None if ok is None else False)
+            return None, "out of time"
+        return _git(root, *args, timeout=left)
 
-    if not found(*paths):
+    def touched(*pathspecs):
+        return run("--literal-pathspecs", "log", "--format=%H", "-n", "1",
+                   "--end-of-options", f"{head}..HEAD", "--", *pathspecs)
+
+    ok, out = touched(*paths)
+    if ok is False:
+        # The history changed only if git works here and the head is gone.
+        if run("rev-parse", "--verify", "HEAD")[0] and \
+                run("cat-file", "-e", "--end-of-options", head + "^{commit}")[0] is False:
+            return "the history changed"
+        return None
+    if not (ok and out.strip()):
         return None
     for path in paths:          # which one, in the brief's own spelling
-        hit = found(path)
-        if hit is None:
-            return None
-        if hit:
-            return path
-    return None
+        ok, out = touched(path)
+        if not ok:
+            break
+        if out.strip():
+            return f"a commit touched {path}"
+    return "a commit touched one of the likely files"
 
 
-def _days(n: int) -> str:
-    return "today" if n == 0 else f"{n} day ago" if n == 1 else f"{n} days ago"
+def _groomed_when(groomed_at, now) -> str:
+    """The reuse text for a young groom. "today" only for the same UTC day;
+    a groom less than a day old made on an earlier UTC day gives its date."""
+    day = groomed_at.astimezone(timezone.utc).date()
+    if day == now.astimezone(timezone.utc).date():
+        return "groomed today"
+    days = max((now - groomed_at).days, 0)
+    if days == 0:
+        return f"groomed on {day.isoformat()}"
+    return f"groomed {days} day ago" if days == 1 else f"groomed {days} days ago"
 
 
 def _regroom(item, cfg, data, root, now) -> tuple:
@@ -853,7 +955,7 @@ def _regroom(item, cfg, data, root, now) -> tuple:
         return "sent back to groom", None
     age = now - groomed_at
     if age < timedelta(days=cfg["stages"]["groom"]["regroomAfterDays"]):
-        return None, f"groomed {_days(max(age.days, 0))}"
+        return None, _groomed_when(groomed_at, now)
     basis = groom.get("basis")
     if not isinstance(basis, dict):
         return "the last groom kept no basis", None
@@ -863,9 +965,9 @@ def _regroom(item, cfg, data, root, now) -> tuple:
     if near != basis.get("neighbours"):
         return "an adjacent item changed", None
     paths = [p for p in basis.get("paths") or [] if isinstance(p, str)]
-    path = _touched(root, basis.get("head"), paths)
-    if path is not None:
-        return f"a commit touched {path}", None
+    signal = _commit_signal(root, basis.get("head"), paths)
+    if signal is not None:
+        return signal, None
     return None, f"nothing changed since {groom['at'][:10]}"
 
 
@@ -875,7 +977,8 @@ def regroom_reason(item, cfg, data, root, now):
     on the row, or it is at groom by any way but the day's selection: triage
     or the operator put it back); or when its groom is at least
     regroomAfterDays old and something it saw changed: the item, an adjacent
-    item, or a commit on one of the brief's likely files."""
+    item, a commit on one of the brief's likely files, or the history (the
+    commit the groom saw is gone)."""
     return _regroom(item, cfg, data, root, now)[0]
 
 
@@ -906,14 +1009,44 @@ def _with_note(notes: str, line: str) -> str:
     return notes + "\n" + line if notes else line
 
 
-def _seen_head(ctx):
-    """The HEAD the run's input.json recorded, or None."""
+DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _is_digest(value) -> bool:
+    return isinstance(value, str) and DIGEST_RE.fullmatch(value) is not None
+
+
+def _groom_seen(ctx) -> dict:
+    """The run's input.json: the item, HEAD and the basis as the run saw
+    them. A missing or damaged file raises BacklogError, so next fails the
+    attempt rather than guess what the run saw."""
     try:
         seen = json.loads(input_path(ctx["backlog_path"], ctx["run"]).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    head = seen.get("head") if isinstance(seen, dict) else None
-    return head if isinstance(head, str) and HEX_RE.fullmatch(head) else None
+    except (OSError, ValueError, RecursionError) as e:
+        raise core.BacklogError(f"could not read the run's input.json: {e}")
+    basis = seen.get("groomBasis") if isinstance(seen, dict) else None
+    near = basis.get("near") if isinstance(basis, dict) else None
+    if not (isinstance(seen, dict) and isinstance(seen.get("item"), dict)
+            and isinstance(basis, dict) and _is_digest(basis.get("item"))
+            and _is_digest(basis.get("neighbours")) and isinstance(near, dict)
+            and all(_is_digest(row) for row in near.values())):
+        raise core.BacklogError("the run's input.json has no readable item and groomBasis")
+    return seen
+
+
+def _seen_basis(seen, own, data) -> tuple:
+    """(item hash, neighbours hash) of what the run saw. With the groom's
+    own added dependencies (`own`, mode on), the item is hashed as the run
+    saw it with them, and a dependency it adds joins the neighbours as it
+    stands in `data` (the backlog next got): the run saw no text of it."""
+    basis = seen["groomBasis"]
+    if not own:
+        return basis["item"], basis["neighbours"]
+    rows = {other.get("id"): other for other in data["items"]}
+    near = dict(basis["near"])
+    for dep in own:
+        near.setdefault(dep, _row_hash(rows.get(dep) or {}))
+    return _item_hash(seen["item"], own), _near_hash(near)
 
 
 def groom_next(item, result, ctx) -> dict:
@@ -922,7 +1055,12 @@ def groom_next(item, result, ctx) -> dict:
     description, added dependencies, one notes line, and for a done the
     shipped status with its commit); everything else waits in the record's
     pending. Mode report applies nothing. The concern is cleared. Runs inside
-    core.write_lock: no git, no lock, no slow work."""
+    core.write_lock: no git, no lock, no slow work.
+
+    The basis is what the run saw, read from its input.json, never the
+    backlog as it is now: an edit made while the run was going is a reason
+    to groom again later. Only the groom's own added dependencies join it."""
+    seen = _groom_seen(ctx)
     now, mode = ctx["now"], ctx["cfg"]["stages"]["groom"]["mode"]
     day = store.iso(now)[:10]
     verdict = result["verdict"]
@@ -963,10 +1101,15 @@ def groom_next(item, result, ctx) -> dict:
     after = dict(item, dependencies=edits.get("dependencies", deps),
                  description=edits.get("description", item.get("description")),
                  status=edits.get("status", item.get("status")))
-    mine, near = basis_hashes(after, ctx["data"])
+    own = []
+    if mode == "on" and verdict == "revise":
+        own = list((result.get("changes") or {}).get("addDependencies") or [])
+    mine, near = _seen_basis(seen, own, ctx["data"])
+    head = seen.get("head")
     record = {"at": store.iso(now), "run": ctx["run"], "verdict": verdict,
               "summary": result["summary"], "evidence": copy.deepcopy(result.get("evidence", [])),
-              "basis": {"item": mine, "neighbours": near, "head": _seen_head(ctx),
+              "basis": {"item": mine, "neighbours": near,
+                        "head": head if isinstance(head, str) and HEX_RE.fullmatch(head) else None,
                         "paths": list((brief or {}).get("paths", []))},
               "applied": mode == "on", "pending": pending}
     placed = place_after_groom(dict(after, factory=dict(item.get("factory") or {},
@@ -974,8 +1117,10 @@ def groom_next(item, result, ctx) -> dict:
     placed["factory"].update(groom=record, concern=None)
     if edits:
         placed["edits"] = edits
-    placed["event"] = ["groomed", {"verdict": verdict, "applied": mode == "on",
-                                   "run": ctx["run"]}]
+    fields = {"verdict": verdict, "applied": mode == "on", "run": ctx["run"]}
+    if verdict == "done":
+        fields["commit"] = result["commit"]
+    placed["event"] = ["groomed", fields]
     return placed
 
 
