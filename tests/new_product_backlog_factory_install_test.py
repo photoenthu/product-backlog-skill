@@ -177,6 +177,16 @@ class DoctorTest(DoctorBase):
         self.assertFalse(checks["login"]["ok"])
         self.assertIn("--probe", checks["login"]["detail"])
 
+    def test_a_launcher_commit_that_failed_fails_the_commit_line(self):
+        self.assertNotIn("commit", self.doctor())
+        state = store.load_state(self.path)
+        state["commitFailed"] = {"at": "2026-12-14T15:00:00Z", "reason": "lint: refused"}
+        store.save_state(self.path, state)
+        check = self.doctor()["commit"]
+        self.assertFalse(check["ok"])
+        self.assertIn("lint: refused", check["detail"])
+        self.assertIn("2026-12-14T15:00:00Z", check["detail"])
+
     def test_installed_and_loaded(self):
         self.installed()
         check = self.doctor()["launchd"]

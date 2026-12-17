@@ -186,6 +186,10 @@ def _factory_lines(status: dict) -> list:
                 line += (f", about {model['usedPercent']}% of the week "
                          f"(share {model['sharePercent']}%)")
             lines.append(line)
+    failed = state.get("commitFailed")
+    if failed:
+        lines.append(f"commit: FAILED at {failed.get('at')}: {failed['reason']} (the backlog's "
+                     "changes stay uncommitted until a launcher commit succeeds)")
     counts = ", ".join(f"{stage} {len(items)}" for stage, items in status["board"].items())
     lines.append("items: " + (counts or "none in the factory"))
     return lines

@@ -422,7 +422,8 @@ def doctor(backlog_path, probe: bool = False, runner=None, home=None,
     """Is this project ready for the factory? Six checks, each
     {"name", "ok", "detail"}, and with a valid config the front half's lines
     after the config check: `stages` always, `goals` and `git` only when they
-    fail (see _stage_checks). With `probe`, the login check starts one real
+    fail (see _stage_checks). After login, `commit` only when the launcher's
+    last commit was refused (state["commitFailed"]). With `probe`, the login check starts one real
     headless run now, in the launchd job's environment (job_env), and records
     it like a tick's probe; without, it reports the last probe. The login
     check fails while the factory is on hold."""
@@ -502,6 +503,13 @@ def doctor(backlog_path, probe: bool = False, runner=None, home=None,
     if hold:
         ok, detail = False, factory.hold_summary(hold, cfg) + "; " + detail
     add("login", ok, detail)
+
+    failed = state.get("commitFailed")
+    if failed:
+        add("commit", False,
+            f"the launcher's last commit was refused at {failed.get('at')}: {failed['reason']}; "
+            "the backlog's changes stay uncommitted until one succeeds (check the project's "
+            "git hooks and commit signing under launchd)")
 
     _usage_check(add, state.get("probe"))
     return checks

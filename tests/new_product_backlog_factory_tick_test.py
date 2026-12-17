@@ -820,6 +820,74 @@ class CommitTest(Project):
                          sorted([" M src/a.py", "M  src/b.py", "?? notes.txt"]))
 
 
+class CommitFailedTest(Project):
+    """A launcher commit that git refuses (a pre-commit hook that exits 1)
+    is visible: one commit-failed event when the reason changes, the last
+    failure in the state, cleared by the next commit that succeeds. It never
+    fails the tick or changes the run's outcome."""
+
+    def setUp(self):
+        super().setUp()
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "config", "user.email", "factory@example.com")
+        git(self.root, "config", "user.name", "Factory Test")
+        git(self.root, "config", "commit.gpgsign", "false")
+        git(self.root, "config", "core.hooksPath", str(self.root / ".git" / "hooks"))
+        self.configure(enabled=True, probe=NO_PROBE)
+        data = core.load(self.path)
+        self.a = core.add_item(data, name="A")["id"]
+        core.set_factory(data, self.a, {"stage": "groom", "stageSince": "x", "attempts": {}})
+        core.save(self.path, data)
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "base")
+        self.hook = self.root / ".git" / "hooks" / "pre-commit"
+        self.hook.parent.mkdir(parents=True, exist_ok=True)
+        self.hook.write_text("#!/bin/sh\necho 'lint: refused' >&2\nexit 1\n")
+        self.hook.chmod(0o755)
+
+    def move(self, target):
+        def during(spec, on_start, on_heartbeat):
+            Path(spec["resultPath"]).write_text("{}")
+        stage = core.get_item(core.load(self.path), self.a)["factory"]["stage"]
+        return self.tick(self.runner(during=during), stages={stage: handler(target)})
+
+    def test_a_refused_commit_is_an_event_and_a_state_fact_until_one_succeeds(self):
+        result = self.move("triage")
+        self.assertEqual((result["outcome"], result["result"]), ("ran", "ok"))
+        self.assertEqual(core.get_item(core.load(self.path), self.a)["factory"]["stage"], "triage")
+        self.assertEqual(git(self.root, "log", "-1", "--format=%s").strip(), "base")
+        failed = [e for e in events.recent(self.path, 50) if e["type"] == "commit-failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("lint: refused", failed[0]["reason"])
+        fact = self.state()["commitFailed"]
+        self.assertIn("lint: refused", fact["reason"])
+        self.assertEqual(fact["at"], store.iso(NOW))
+        self.assertEqual(self.state()["lastOutcome"], "ran")
+
+        self.move("build")              # the same reason again: no second event
+        self.assertEqual(self.types().count("commit-failed"), 1)
+        self.assertIsNotNone(self.state()["commitFailed"])
+
+        self.hook.unlink()
+        self.move("decide")
+        self.assertIsNone(self.state()["commitFailed"])
+        self.assertEqual(git(self.root, "log", "-1", "--format=%s").strip(),
+                         f"chore(backlog): factory: {self.a} build -> decide")
+
+    def test_factory_status_prints_the_last_failure(self):
+        import backlog
+        self.move("triage")
+        lines = backlog._factory_lines(factory.status(self.path, now=NOW))
+        self.assertTrue(any(line.startswith("commit: FAILED") and "lint: refused" in line
+                            for line in lines), lines)
+
+    def test_a_fact_the_state_cannot_hold_is_dropped(self):
+        state = store.load_state(self.path)
+        state["commitFailed"] = "garbage"
+        store.save_state(self.path, state)
+        self.assertIsNone(store.load_state(self.path)["commitFailed"])
+
+
 def raising(**fns):
     """A handler whose named parts raise."""
     h = handler()

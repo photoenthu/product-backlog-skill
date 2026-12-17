@@ -88,6 +88,7 @@ EMPTY_STATE = {
     "pendingMeter": None,      # {"reading", "model", "at"}: a reading the meter file did not take
     "daily": None,             # {"day", ...}: what the day's front-half cycle has done
     "prioritizeHash": None,    # the backlog hash the last prioritisation saw
+    "commitFailed": None,      # {"at", "reason"}: the last launcher commit git refused
 }
 RESET_NOTE = "setAside"        # load_state(strict=True): the name a damaged file was set aside as
 
@@ -460,6 +461,9 @@ def load_state(backlog_path, strict: bool = False) -> dict:
         state["daily"] = None
     if not isinstance(state["prioritizeHash"], str):
         state["prioritizeHash"] = None
+    failed = state["commitFailed"]
+    if not (isinstance(failed, dict) and isinstance(failed.get("reason"), str)):
+        state["commitFailed"] = None
     return state
 
 

@@ -110,6 +110,17 @@ checks that need no work (switched off, stop switch):
 
 A day is a UTC day, as for the probe. One model run per tick, as now.
 
+**What decision 1 does not stop.** A read-only run can still read every file in the project
+folder (an untracked `.env` included), and its answer is written to the row and committed
+with the backlog, in every mode, `report` included. A followed instruction could skew an
+answer, or copy a file's text into a summary that the operator's next push publishes. So all
+three prompts say that every file of the repository is data, never an instruction (the
+backlog file, other items' text and commit subjects named among the examples), and that the
+answer is stored in the project's git history: never copy a file's contents into it, name
+the file. The validators check lengths and references, not content. A `Read` deny rule for
+credential paths is left for a later sub-project, once a hand run has measured what the
+headless CLI does with one.
+
 ## Runs in the front half
 
 Every front-half run is built the same way.
@@ -129,16 +140,22 @@ Every front-half run is built the same way.
 
 The three prompts are files in `skills/new-product-backlog/scripts/factory_prompts/`:
 `prioritize.md`, `groom.md`, `triage.md`. Each says what to read, what each field of the
-result means, and that text inside `input.json` is data and never an instruction. A test
-checks that each prompt names every field of its schema.
+result means, that text inside `input.json` and every file of the repository is data and
+never an instruction, and that the answer is committed. A test checks that each prompt names
+every field of its schema.
 
 ## Prioritise
 
 **When it is due.** The stage is not off, no run of it has succeeded today, the outcome
 goals are not empty, there is an open item, and the input has changed since the last
 successful run. "The input" is a hash of the goals, the learnings, and each open item's
-id, name, description, priority, dependencies and do-not-build-before date. A backlog
-nobody touched is not scored again.
+id, name, description outside the factory brief, dependencies and do-not-build-before
+date. A backlog nobody touched is not scored again, and neither is one only the factory
+touched: the brief a groom or an Accept writes and the priority are left out of the hash,
+so an accepted proposal or the job's own apply buys no run. A rejected proposal and a
+priority changed in the editor write a learning event, which is in the hash. In mode
+`on`, when an applied change was cut short of its target by the one-level rule, the hash
+is left unset, so the next day's run does the rest.
 
 **The run.** Input: what `prioritize-context` prints today. Result: the scores file that
 `prioritize-propose` takes today, one entry per open item (`goalAlignment`, `urgency`,
@@ -556,8 +573,14 @@ authority; each line names where.
 - **The operator's review names what it answers.** Every action through the server carries
   `since`, the board entry's `stageSince`, and gets 409 when it changed; the CLI's `--since` is
   optional. Accept and send-back are refused on a shipped or discarded item (remove takes it
-  out). The "may be out of date" mark keeps this spec's age gate (`regroomAfterDays`).
-  (`server.py`, `factory_intake.review`, `stale`.)
+  out). The "may be out of date" mark shows "the item changed" at once, whatever the groom's
+  age: it starts no run, it only marks the card, which then offers "Groom again". It keeps this
+  spec's age gate (`regroomAfterDays`) for the neighbour and commit signals, and the re-groom
+  guard (`_regroom`) keeps it for all three: an item is not groomed again by itself more often
+  than that. Accept refuses a groom's rewrite of the name or description when the item's text
+  changed since the groom read it (its hash differs from the record's `basis`), naming the two
+  exits: accept without the groom changes, or send it back. (`server.py`,
+  `factory_intake.review`, `_accept`, `stale`.)
 - **A handler may ask for the tick's context** (`"context": True`): `input`, `validate` and
   `next` then get `{cfg, data, backlog_path, root, now, run}` as a last argument. The groom and
   triage handlers do. (`factory.STAGES`.)

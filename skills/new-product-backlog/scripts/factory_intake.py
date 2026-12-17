@@ -344,6 +344,10 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     before the accept or the row after it) is never routed hands-off, and
     the door is written into the triage record. A groom record damaged so
     that its changes cannot be applied is refused, naming the way past it.
+    So is a rewrite of the name or description when the item's text changed
+    since the groom read it (its hash differs from the record's basis): the
+    operator's change is never written over; accept without the groom
+    changes, or send it back.
 
     send-back: any item in the factory goes to groom, with `note` as its
     concern and its review removed. remove: any item in the factory leaves
@@ -471,6 +475,11 @@ def _accept(data, item, cfg, now, by, route, groom, root) -> dict:
             reasons = ", ".join(obj["review"].get("reasons") or [])
             raise core.BacklogError(f"{item_id} has no route to accept ({reasons}): choose one")
     before = stages.basis_hashes(item, data)
+    if groom and _rewrites(record, item) and (record.get("basis") or {}).get("item") != before[0]:
+        raise core.BacklogError(
+            f"{item_id}: the item's text changed since the groom read it, and the groom's "
+            "rewrite of the name or description would replace that change; accept without "
+            "the groom changes (--no-groom), or send it back to be groomed on the new text")
     edits = _groom_edits(item, record, root) if groom else {}
     if edits:
         try:
@@ -519,6 +528,20 @@ def _accept(data, item, cfg, now, by, route, groom, root) -> dict:
     core.set_factory(data, item_id, _entered(fresh, placed["stage"], placed["factory"], now))
     result["stage"] = placed["stage"]
     return result
+
+
+def _rewrites(record, item) -> bool:
+    """Whether the record's waiting changes would replace the item's name or
+    description (a change equal to the row's text replaces nothing). A
+    damaged record is not judged here: _groom_edits says what is wrong."""
+    pending = record.get("pending")
+    changes = pending.get("changes") if isinstance(pending, dict) else None
+    if not isinstance(changes, dict):
+        return False
+    try:
+        return bool({"name", "description"} & set(stages.effective_changes(changes, item)))
+    except (TypeError, AttributeError, ValueError):
+        return False
 
 
 def _pending_problem(pending, root):
@@ -656,11 +679,13 @@ def _commit_signal(root, head, item_id, seen, paths, git):
 
 def stale(item, cfg, data, root, now, git=None):
     """Why the groom of an item waiting at decide, questions or build may be
-    out of date, or None. The signal regroom_reason would give once the
-    groom is at least regroomAfterDays old: the item changed, an adjacent
-    item changed, or a commit touched one of the brief's likely files (or
-    the commit the groom saw is gone). The item is never groomed again by
-    itself; the operator decides.
+    out of date, or None. "the item changed" at once, whatever the groom's
+    age: it starts no run, it only marks the card, which then offers "Groom
+    again" (and Accept refuses a rewrite over the changed text). The other
+    signals regroom_reason gives wait until the groom is at least
+    regroomAfterDays old: an adjacent item changed, or a commit touched one
+    of the brief's likely files (or the commit the groom saw is gone). The
+    item is never groomed again by itself; the operator decides.
 
     Cheap, and never raises: the hashes are in memory, and the commit signal
     runs git only when HEAD (read once through `git`, a StaleGit shared by a
@@ -676,9 +701,11 @@ def stale(item, cfg, data, root, now, git=None):
         if not isinstance(basis, dict):
             return None
         groomed_at = store.parse_iso(groom.get("at"))
+        signal = stages.item_signal(item, data, basis)
+        if signal == "the item changed":
+            return signal               # at once: it marks the card and starts nothing
         if now - groomed_at < timedelta(days=cfg["stages"]["groom"]["regroomAfterDays"]):
             return None
-        signal = stages.item_signal(item, data, basis)
         if signal is not None:
             return signal
         paths = [p for p in basis.get("paths") or [] if isinstance(p, str)]

@@ -36,6 +36,7 @@ const fxReadyRows = extract("fxReadyRows");
 const fxStaleRows = extract("fxStaleRows");
 const fxShareText = extract("fxShareText");
 const fxDailyText = extract("fxDailyText");
+const fxParkedRows = extract("fxParkedRows");
 
 /* ---------- Whole-script parse guard ----------
  *
@@ -74,7 +75,7 @@ assert.doesNotThrow(
 for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBacklogIds",
                     "prioritizePrompt", "proposalDecisions", "projectedDistribution", "factoryHealth", "fxDraftAfterToggle", "fxBudgetRows",
                     "fxHoldResumable", "fxReviewCard", "fxReadyRows", "fxStaleRows", "fxShareText",
-                    "fxDailyText"]) {
+                    "fxDailyText", "fxParkedRows"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
   assert.ok(
     occurrences >= 2,
@@ -460,6 +461,24 @@ const refusedIdle = factoryHealth(fx({ state: { lastTick: "2026-12-14T14:55:00Z"
 assert.equal(refusedIdle.state, "idle");
 assert.equal(refusedIdle.label, "Idle");
 assert.equal(refusedIdle.detail, "Not starting work: a blackout window opens at 16:00.");
+
+/* ---------- factoryHealth: a launcher commit that git refused ---------- */
+const refusedCommit = { lastTick: "2026-12-14T14:55:00Z", run: null,
+  commitFailed: { at: "2026-12-14T14:50:00Z", reason: "lint: refused" } };
+const h3 = factoryHealth(fx({ state: refusedCommit }), T);
+assert.equal(h3.state, "error");
+assert.equal(h3.label, "The launcher could not commit");
+assert.match(h3.detail, /lint: refused/);
+assert.match(h3.detail, /2026-12-14T14:50:00Z/);
+assert.match(h3.detail, /uncommitted/);
+// A failed tick and a failed login come first; it outranks a blackout window.
+assert.equal(factoryHealth(fx({ state: Object.assign({}, refusedCommit, { lastOutcome: "error" }) }), T).label,
+  "The last tick failed");
+assert.equal(factoryHealth(fx({ state: Object.assign({}, refusedCommit, badLogin) }), T).label,
+  "The login check failed");
+assert.equal(factoryHealth(fx({ state: refusedCommit,
+  blackout: { active: true, until: "u", next: null } }), T).label, "The launcher could not commit");
+assert.equal(factoryHealth(fx({ state: Object.assign({}, refusedCommit, { commitFailed: null }) }), T).state, "idle");
 
 /* ---------- factoryHealth: a switched-off login check is not an error ---------- */
 assert.equal(factoryHealth(fx({
@@ -994,5 +1013,19 @@ assert.deepEqual(fxReadyRows(oldStatus.board), [
   { id: "BL-002", name: "Old build", stage: "build", route: "no route recorded" }]);
 assert.deepEqual(fxShareText(oldStatus.review), []);
 assert.equal(fxDailyText(oldStatus.daily, oldStatus.now, oldStatus.config.stages), null);
+
+/* ---------- fxParkedRows: what a parked row shows and what its actions send ---------- */
+assert.deepEqual(fxParkedRows({ parked: [
+  { id: "BL-007", name: "Weekly digest", stageSince: "2026-12-12T10:00:00Z", parkedFrom: "groom",
+    parkedReason: "groom failed 2 times: evidence[0].ref: src/x.py does not exist" },
+  { id: "BL-008", name: "No reason", stageSince: "2026-12-13T10:00:00Z" }] }), [
+  { id: "BL-007", name: "Weekly digest", since: "2026-12-12T10:00:00Z", from: "groom",
+    reason: "groom failed 2 times: evidence[0].ref: src/x.py does not exist" },
+  { id: "BL-008", name: "No reason", since: "2026-12-13T10:00:00Z", from: null, reason: "parked" }]);
+for (const none of [undefined, null, {}, { parked: "x" }, { parked: [null] }]) {
+  assert.deepEqual(fxParkedRows(none), [], JSON.stringify(none));
+}
+assert.deepEqual(fxParkedRows(oldStatus.board), [
+  { id: "BL-003", name: "Parked", since: "t", from: null, reason: "x" }]);
 
 console.log("editor_prompts.test.mjs: all assertions passed");

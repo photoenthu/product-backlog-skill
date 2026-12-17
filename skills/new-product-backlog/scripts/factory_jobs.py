@@ -187,7 +187,7 @@ def read_finish(answer):
 
 # Event types the engine writes itself, and the ledger or recovery reads.
 ENGINE_EVENTS = ("run-started", "run-finished", "run-abandoned", "attempt-dropped",
-                 "state-reset", "hold-set", "hold-cleared")
+                 "state-reset", "hold-set", "hold-cleared", "commit-failed")
 
 
 def event_pair(value, who: str):

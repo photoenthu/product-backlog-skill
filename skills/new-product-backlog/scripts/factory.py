@@ -538,7 +538,7 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
     if closed:
         for type_, fields in closed:
             events.append(path, type_, now=now, **fields)
-        _commit(path, [intake.closed_line(closed)])
+        _commit(path, [intake.closed_line(closed)], state, now)
     work = _next_work(path, cfg, state, now, *handlers)
     if work is None:
         state["refused"] = None
@@ -727,7 +727,7 @@ def _select(path, cfg, state, now, jobs) -> None:
     type_, fields = picked["event"]
     events.append(path, type_, now=now, **fields)
     if picked["line"]:
-        _commit(path, [picked["line"]])
+        _commit(path, [picked["line"]], state, now)
 
 
 def _next_job(path, cfg, state, now, jobs):
@@ -793,14 +793,14 @@ def _next_item(path, cfg, now, stages, state=None):
     for item in ready:
         stage = item["factory"]["stage"]
         handler = stages[stage]
-        if "shortcut" in handler and _shortcut(path, cfg, handler, item, data, now):
+        if "shortcut" in handler and _shortcut(path, cfg, handler, item, data, now, state):
             data = core.load(path)      # the row was written: later answers see it
             continue
         run_id = _run_id(now, stage, item["id"])
         result_path = store.runs_dir(path) / run_id / "result.json"
         spec, why = _checked_spec(lambda: handler["spec"](item, cfg, result_path), handler)
         if why is not None:         # a handler is foreign code: its failure is the item's
-            _item_failed(path, cfg, stage, item["id"], why, now)
+            _item_failed(path, cfg, stage, item["id"], why, now, state)
             data = core.load(path)
             continue
         spec.setdefault("cwd", str(_project_root(path)))
@@ -811,7 +811,7 @@ def _next_item(path, cfg, now, stages, state=None):
     return None
 
 
-def _shortcut(path, cfg, handler, item, data, now) -> bool:
+def _shortcut(path, cfg, handler, item, data, now, state=None) -> bool:
     """Ask the handler's shortcut whether `item` can be settled with no run.
     True when the item was settled (moved on, or a failed attempt); False
     when the shortcut declined and the item needs its run."""
@@ -820,22 +820,22 @@ def _shortcut(path, cfg, handler, item, data, now) -> bool:
         answer = handler["shortcut"](copy.deepcopy(item), cfg, copy.deepcopy(data), now, path)
     except Exception as e:
         _item_failed(path, cfg, stage, item_id,
-                     f"shortcut raised: {type(e).__name__}: {e}", now)
+                     f"shortcut raised: {type(e).__name__}: {e}", now, state)
         return True
     if answer is None:
         return False
     work = {"stage": stage, "item": item_id, "who": "shortcut",
             "handler": {"next": lambda row, result: answer}}
     note = _settle(path, cfg, work, "ok", None, None, now)[2]
-    _announce(path, note, item_id, stage, now)
+    _announce(path, note, item_id, stage, now, state)
     return True
 
 
-def _item_failed(path, cfg, stage, item_id, why, now) -> None:
+def _item_failed(path, cfg, stage, item_id, why, now, state=None) -> None:
     """A failed attempt of `item_id` at `stage` found before any run."""
     note = _settle(path, cfg, {"stage": stage, "item": item_id}, "invalid-result", why,
                    None, now)[2]
-    _announce(path, note, item_id, stage, now)
+    _announce(path, note, item_id, stage, now, state)
 
 
 def _checked_spec(make, handler):
@@ -925,7 +925,7 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
             if is_job:
                 _job_failed(path, cfg, state, work["stage"], why, now)
             else:
-                _item_failed(path, cfg, work["stage"], work["item"], why, now)
+                _item_failed(path, cfg, work["stage"], work["item"], why, now, state)
             return {"outcome": "idle"}
         # Made only now, so a refused tick leaves no empty folder and no
         # input behind. An input that cannot be written fails the tick.
@@ -1028,14 +1028,14 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
     if dropped is not None:
         _quiet_event(path, "attempt-dropped", finished, **dropped)
     if verdict is not None:
-        _announce(path, verdict[0], verdict[1], verdict[2], finished)
-    _announce(path, note, work["item"], work["stage"], finished)    # commit last: git is slow
-    _announce_job(path, job_note, finished)
+        _announce(path, verdict[0], verdict[1], verdict[2], finished, state)
+    _announce(path, note, work["item"], work["stage"], finished, state)  # commit last: git is slow
+    _announce_job(path, job_note, finished, state)
     return {"outcome": "ran", "run": work["runId"], "stage": work["stage"],
             "item": work["item"], "result": outcome}
 
 
-def _announce_job(path, note, now) -> None:
+def _announce_job(path, note, now, state=None) -> None:
     """The events and the commit of a job run, once the state is saved."""
     if note is None:
         return
@@ -1043,7 +1043,7 @@ def _announce_job(path, note, now) -> None:
     for type_, fields in found:
         events.append(path, type_, now=now, **fields)
     if line:
-        _commit(path, [line])
+        _commit(path, [line], state, now)
 
 
 def _unexplained(done, outcome) -> bool:
@@ -1109,7 +1109,7 @@ def _settle_stale_suspect(path, cfg, state, now) -> None:
                    None, now)[2]
     state["suspect"] = None
     store.save_state(path, state)
-    _announce(path, note, suspect["item"], suspect["stage"], now)
+    _announce(path, note, suspect["item"], suspect["stage"], now, state)
 
 
 def _end_if_stopped(path, state, clock) -> None:
@@ -1344,7 +1344,7 @@ def _entered(state, target, record, now):
     return out
 
 
-def _announce(path, note, item_id, stage, now) -> None:
+def _announce(path, note, item_id, stage, now, state=None) -> None:
     """The events and the commit for a row `_settle` has written: its own,
     then the handler's extra event, with the item's id added."""
     if note is None:
@@ -1353,19 +1353,43 @@ def _announce(path, note, item_id, stage, now) -> None:
     events.append(path, kind, now=now, item=item_id, stage=stage, **extra)
     for type_, fields in also:
         events.append(path, type_, now=now, **dict(fields, item=item_id))
-    _commit(path, [line])
+    _commit(path, [line], state, now)
 
 
-def _commit(path: Path, lines: list) -> None:
+def _commit(path: Path, lines: list, state=None, now=None) -> dict:
     """Commit the launcher's row changes the way the editor commits its own:
     by explicit path, only the owned files, never pushed. A no-op outside a
-    git work tree."""
+    git work tree. Returns the committer's status.
+
+    With the tick's `state`, a commit git refused (a hook that exits 1,
+    signing that needs a terminal, another git process) is recorded there as
+    commitFailed, for status, doctor and the tab, with one commit-failed
+    event when the reason changes; the next commit that succeeds clears it.
+    Neither ever fails the tick: the rows are right on disk either way."""
     import gitsync
     import prioritize
     committer = gitsync.Committer(path.parent, prioritize.owned_paths(path))
     for line in lines:
         committer.note(line)
     committer.close()
+    done = committer.status()
+    if state is not None:
+        _note_commit(path, state, done, now or store.now_utc())
+    return done
+
+
+def _note_commit(path, state, done, now) -> None:
+    """Record what a launcher commit came to in state["commitFailed"]."""
+    if done.get("state") == "clean":
+        state["commitFailed"] = None
+        return
+    if done.get("state") != "held":
+        return                          # off: not a git work tree, nothing to commit
+    reason = str(done.get("reason") or "git refused the commit")
+    previous = state.get("commitFailed") or {}
+    state["commitFailed"] = {"at": store.iso(now), "reason": reason}
+    if previous.get("reason") != reason:
+        _quiet_event(path, "commit-failed", now, reason=reason)
 
 
 def _is_the_run(pid, session_id) -> bool:
@@ -1439,8 +1463,8 @@ def _recover(path, cfg, state, now) -> None:
         gave_up = factory_jobs.failed(cfg, state, job, "the launcher died during the run", now)
     state["run"] = None
     store.save_state(path, state)
-    _announce(path, note, item, stage, now)
-    _announce_job(path, ([gave_up] if gave_up else [], None), now)
+    _announce(path, note, item, stage, now, state)
+    _announce_job(path, ([gave_up] if gave_up else [], None), now, state)
 
 
 def _earlier_day(at, now) -> bool:

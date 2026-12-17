@@ -1700,6 +1700,11 @@ function factoryHealth(status, nowMs, itemStages) {
     return { state: "error", label: "The login check failed",
       detail: (st.probe.error || "No detail was recorded") + ". Unattended runs cannot log in until this is fixed." };
   }
+  if (st.commitFailed && typeof st.commitFailed === "object") {
+    return { state: "error", label: "The launcher could not commit",
+      detail: "Git refused its last commit at " + st.commitFailed.at + ": " + st.commitFailed.reason +
+        ". The backlog's changes stay uncommitted until a commit succeeds. Check the project's git hooks and commit signing under launchd." };
+  }
   if (status.blackout && status.blackout.active) {
     return { state: "blackout", label: "In a blackout window",
       detail: "No run starts and nothing merges until " + status.blackout.until + "." };
@@ -1977,6 +1982,23 @@ function fxStaleRows(board) {
   return rows;
 }
 // </fxStaleRows>
+
+// <fxParkedRows>
+/* Items parked after failing a stage maxAttempts times. since is what their
+   Send back and Remove name (the board entry's stageSince); from is the stage
+   they failed at. A board without them gives []. */
+function fxParkedRows(board) {
+  const list = board && Array.isArray(board.parked) ? board.parked : [];
+  const rows = [];
+  list.forEach(function (it) {
+    if (!it || typeof it !== "object") return;
+    rows.push({ id: it.id, name: it.name, since: it.stageSince,
+      from: typeof it.parkedFrom === "string" && it.parkedFrom ? it.parkedFrom : null,
+      reason: typeof it.parkedReason === "string" && it.parkedReason ? it.parkedReason : "parked" });
+  });
+  return rows;
+}
+// </fxParkedRows>
 
 // <fxShareText>
 /* The two shares of settled reviews for the Record panel. [] when the status
@@ -3479,6 +3501,7 @@ function fxActionIds(fx) {
     if (fxReviewCard(it)) ids.push(String(it.id));
   });
   fxStaleRows(fx.board).forEach(function (r) { ids.push(String(r.id)); });
+  fxParkedRows(fx.board).forEach(function (r) { ids.push(String(r.id)); });
   return ids;
 }
 
@@ -3727,11 +3750,39 @@ function fxStaleRowEl(row) {
   return ui.el;
 }
 
+/* A parked row: Send back (with its note) and Remove, as a review card has them,
+   naming the board entry's stageSince. */
+function fxParkedRowEl(row) {
+  const err = fxCardError(row.id);
+  const remove = fxRemoveButton(row.id, function () {
+    fxReview({ id: row.id, action: "remove", since: row.since }, ui);
+  });
+  const ui = fxActionUI(err.say, [remove.el], remove.reset);
+  const note = fxNoteField(row.id, "Note for sending " + row.id + " back");
+  const sendBack = h("button", { class: "btn small", type: "button", "data-action": "send-back",
+    onClick: function () {
+      const text = note.value.trim();
+      if (!text || text.length > 500) {
+        err.say("Send back needs a note of 1 to 500 characters" +
+          (text ? " (this one has " + text.length + ")" : "") + ": what the next groom should look at.");
+        return;
+      }
+      fxReview({ id: row.id, action: "send-back", since: row.since, note: text }, ui);
+    } }, "Send back");
+  ui.controls.push(note, sendBack);
+  ui.el = h("li", { class: "fx-parked", "data-id": row.id },
+    h("span", { class: "ts" }, row.id),
+    row.name + ": " + row.reason,
+    h("div", { class: "fx-card-actions" }, note, sendBack, remove.el), err.box);
+  if (fxUI.busy[String(row.id)]) ui.busy(true);
+  return ui.el;
+}
+
 function fxNeedsYouPanel(fx) {
   const board = fx.board || {};
   const cards = (board.decide || []).map(fxReviewCard).filter(function (c) { return c; });
   const stale = fxStaleRows(board);
-  const parked = board.parked || [];
+  const parked = fxParkedRows(board);
   const body = [];
   if (cards.length) {
     body.push(h("div", { class: "fx-cards", id: "fx-reviews" }, cards.map(fxReviewCardEl)));
@@ -3742,10 +3793,9 @@ function fxNeedsYouPanel(fx) {
   }
   if (parked.length) {
     if (cards.length || stale.length) body.push(h("div", { class: "fx-subhead" }, "Parked"));
-    body.push(h("ul", { class: "fx-list", id: "fx-parked" }, parked.map(function (it) {
-      return h("li", null, h("span", { class: "ts" }, it.id),
-        it.name + ": " + (it.parkedReason || "parked"));
-    })));
+    body.push(h("div", { class: "fx-detail" }, "A parked item keeps its place against the " +
+      "selection limit until you send it back to groom (with a note for the next groom) or remove it."));
+    body.push(h("ul", { class: "fx-list", id: "fx-parked" }, parked.map(fxParkedRowEl)));
   }
   if (!body.length) body.push(h("div", { class: "fx-detail" }, "Nothing is waiting on you."));
   return fxPanel("Needs you", "Items the factory could not finish on its own.", null, body);

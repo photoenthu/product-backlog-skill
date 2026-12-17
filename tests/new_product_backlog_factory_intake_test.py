@@ -607,13 +607,88 @@ class AcceptTest(Review):
     def test_a_signal_already_present_survives_the_accept(self):
         a = self.waiting(verdict="revise", pending={
             "brief": copy.deepcopy(BRIEF), "notes": NOTE_LINE,
-            "changes": {"name": "Export the report as CSV"}})
+            "changes": {"addDependencies": [self.c]}})
         data = self.data()
         core.edit_item(data, a, description="Export the monthly report.")
         core.save(self.path, data)
         self.review(a, "accept")
-        self.assertEqual(intake.stale(dict(self.item(a)), self.cfg, self.data(), self.root,
+        item = self.item(a)
+        self.assertEqual(item["dependencies"], [self.c])     # additive: accepted
+        self.assertTrue(item["description"].startswith("Export the monthly report.\n\n"))
+        self.assertEqual(intake.stale(dict(item), self.cfg, self.data(), self.root,
                                       NOW), "the item changed")
+
+    def test_a_rewrite_over_text_changed_since_the_groom_is_refused(self):
+        for field, change in (("description", {"description": "Export it as CSV."}),
+                              ("name", {"name": "Export the report as CSV"})):
+            with self.subTest(field=field):
+                a = self.waiting(verdict="revise", pending={
+                    "brief": copy.deepcopy(BRIEF), "notes": NOTE_LINE, "changes": change})
+                data = self.data()
+                core.edit_item(data, a, description="Export the weekly report, and the "
+                                                    "monthly one too.")
+                core.save(self.path, data)
+                self.refused(a, "accept", f"{a}: the item's text changed since the groom "
+                                          "read it")
+                with self.assertRaises(core.BacklogError) as caught:
+                    self.review(a, "accept")
+                self.assertIn("accept without the groom changes", str(caught.exception))
+                self.assertIn("send it back", str(caught.exception))
+                # The two exits work.
+                self.review(a, "accept", groom=False)
+                item = self.item(a)
+                self.assertEqual(item["description"],
+                                 "Export the weekly report, and the monthly one too.")
+                self.assertEqual(item["factory"]["stage"], "build")
+                self.purge_settled()            # the next subtest starts with no event
+
+    def purge_settled(self):
+        for log in store.factory_dir(self.path).glob("events-*.jsonl"):
+            log.unlink()
+
+    def test_a_rewrite_can_be_sent_back_when_the_text_changed(self):
+        a = self.waiting(verdict="revise", pending={
+            "brief": copy.deepcopy(BRIEF), "notes": NOTE_LINE,
+            "changes": {"name": "Export the report as CSV"}})
+        data = self.data()
+        core.edit_item(data, a, name="Export the report, edited")
+        core.save(self.path, data)
+        self.review(a, "send-back", note="I renamed it; groom the new text.")
+        self.assertEqual(self.item(a)["factory"]["stage"], "groom")
+
+    def test_the_factorys_own_additive_edits_do_not_trip_the_refusal(self):
+        """The basis of a groom made in mode on is the row with its own added
+        dependencies; the brief, the notes line and the priority are outside
+        the item hash. A rewrite still waiting is accepted."""
+        data = self.data()
+        item = core.add_item(data, name="Export the report",
+                             description="Export the weekly report.", notes="Asked for.")
+        core.save(self.path, data)
+        a = item["id"]
+        mine = stages._item_hash(item, [self.c])          # as _seen_basis makes it
+        data = self.data()
+        near = stages.basis_hashes(dict(item, dependencies=[self.c]), data)[1]
+        block = stages.brief_block(BRIEF, GROOM_DAY)
+        core.edit_item(data, a, dependencies=[self.c], priority="high",
+                       description="Export the weekly report.\n\n" + block,
+                       notes="Asked for.\n" + NOTE_LINE)
+        core.set_factory(data, a, {
+            "stage": "decide", "stageSince": "2026-12-10T11:00:00Z", "attempts": {},
+            "selectedAt": "2026-12-10T09:00:00Z",
+            "groom": {"at": "2026-12-10T10:00:00Z", "run": "r-groom", "verdict": "revise",
+                      "summary": "Rename it.", "evidence": [], "applied": True,
+                      "pending": {"changes": {"name": "Export the report as CSV"}},
+                      "basis": {"item": mine, "neighbours": near, "head": None,
+                                "paths": ["src/app.py"]}},
+            "triage": triage_record(),
+            "review": {"since": "2026-12-10T11:00:00Z", "reasons": ["groom-pending"]}})
+        core.save(self.path, data)
+        self.assertIsNone(intake.stale(self.item(a), self.cfg, self.data(), self.root, NOW))
+        self.review(a, "accept")
+        after = self.item(a)
+        self.assertEqual(after["name"], "Export the report as CSV")
+        # The accepted rewrite moved the basis: no signal afterwards either.
+        self.assertIsNone(intake.stale(after, self.cfg, self.data(), self.root, NOW))
 
     def test_a_revise_whose_brief_is_already_on_the_row_keeps_it(self):
         a = self.waiting(verdict="revise", applied=True, reasons=("groom-pending",),
@@ -871,6 +946,35 @@ class AcceptTest(Review):
 
 
 class SendBackAndRemoveTest(Review):
+    def parked(self):
+        a = self.waiting(stage="groom", triage=None)
+        data = self.data()
+        obj = dict(core.get_item(data, a)["factory"], stage="parked",
+                   stageSince="2026-12-12T10:00:00Z", parkedFrom="triage",
+                   parkedReason="triage failed 2 times: the result was refused",
+                   lastError="the result was refused", attempts={"groom": 1, "triage": 2})
+        core.set_factory(data, a, obj)
+        core.save(self.path, data)
+        return a
+
+    def test_send_back_unparks_a_parked_item_and_starts_its_attempts_again(self):
+        a = self.parked()
+        self.review(a, "send-back", note="Look at the tests first.",
+                    since="2026-12-12T10:00:00Z")
+        obj = self.item(a)["factory"]
+        self.assertEqual((obj["stage"], obj["concern"], obj["attempts"]),
+                         ("groom", "Look at the tests first.", {}))
+        for key in ("parkedFrom", "parkedReason", "lastError"):
+            self.assertNotIn(key, obj)
+        self.assertEqual(obj["groom"]["verdict"], "stands")        # the record is kept
+
+    def test_remove_takes_a_parked_item_out_and_excludes_it(self):
+        a = self.parked()
+        self.review(a, "remove", since="2026-12-12T10:00:00Z")
+        self.assertNotIn("factory", self.item(a))
+        self.assertIn(a, store.load_config(self.path)["stages"]["select"]["exclude"])
+        self.assertEqual(intake.in_factory(self.data()), 0)
+
     def test_send_back_returns_the_item_to_groom_with_the_note(self):
         a = self.waiting()
         result = self.review(a, "send-back", note="  Check the CSV columns first.  ")
@@ -1051,23 +1155,27 @@ class SinceTest(Review):
 
 
 class StaleTest(Review):
-    def test_a_change_to_the_item_after_the_limit_is_a_signal(self):
+    def test_a_change_to_the_item_is_a_signal_at_once(self):
+        """It starts no run, only marks the card: no age gate."""
         a = self.waiting(stage="build")
         data = self.data()
         core.edit_item(data, a, name="Export the report again")
         core.save(self.path, data)
         self.assertEqual(intake.stale(self.item(a), self.cfg, self.data(), self.root, NOW),
                          "the item changed")
-        young = store.parse_iso("2026-12-10T10:00:00Z") + timedelta(days=2)
-        self.assertIsNone(intake.stale(self.item(a), self.cfg, self.data(), self.root, young))
+        young = store.parse_iso("2026-12-10T10:00:00Z") + timedelta(minutes=5)
+        self.assertEqual(intake.stale(self.item(a), self.cfg, self.data(), self.root, young),
+                         "the item changed")
 
-    def test_an_adjacent_change_is_a_signal(self):
+    def test_an_adjacent_change_is_a_signal_after_the_limit_only(self):
         a = self.waiting(stage="questions", deps=[self.b])
         data = self.data()
         core.edit_item(data, self.b, status="shipped")
         core.save(self.path, data)
         self.assertEqual(intake.stale(self.item(a), self.cfg, self.data(), self.root, NOW),
                          "an adjacent item changed")
+        young = store.parse_iso("2026-12-10T10:00:00Z") + timedelta(days=2)
+        self.assertIsNone(intake.stale(self.item(a), self.cfg, self.data(), self.root, young))
 
     def test_only_waiting_stages_are_checked(self):
         for stage in ("groom", "triage", "parked", "done"):

@@ -1056,6 +1056,22 @@ class FactoryReviewRouteTest(_Served):
         self.assertEqual(status, 400)
         self.assertEqual(self.committer.lines, [])
 
+    def test_a_rewrite_over_text_changed_since_the_groom_is_a_400_with_the_message(self):
+        a = self.waiting()
+        data = core.load(self.path)
+        obj = core.get_item(data, a)["factory"]
+        obj["groom"].update(verdict="revise", pending={"changes": {"name": "Export as CSV"}},
+                            basis={"item": "0" * 64, "neighbours": "0" * 64, "head": None,
+                                   "paths": []})
+        core.set_factory(data, a, obj)
+        core.save(self.path, data)
+        before = self.path.read_bytes()
+        status, body = self.raw({"id": a, "action": "accept", "since": SEEN})
+        self.assertEqual(status, 400)
+        self.assertIn("the item's text changed since the groom read it", body["error"])
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.committer.lines, [])
+
     def test_a_cross_site_origin_is_refused(self):
         a = self.waiting()
         before = self.path.read_bytes()

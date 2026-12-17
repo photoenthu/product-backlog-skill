@@ -99,18 +99,31 @@ PRIORITIZE_SCHEMA = {
 """The scores file prioritize-propose takes, as the run's --json-schema."""
 
 SCORE_KEYS = set(PRIORITIZE_SCHEMA["properties"]["items"]["items"]["properties"])
-HASHED_FIELDS = ("id", "name", "description", "priority", "dependencies", "doNotBuildBefore")
+HASHED_FIELDS = ("id", "name", "description", "dependencies", "doNotBuildBefore")
 
 
 def input_hash(backlog_path, data: dict) -> str:
     """sha256 over what a prioritisation reads: the outcome goals, the
-    learnings file's bytes, and each open item's id, name, description,
-    priority, dependencies and do-not-build-before date, in id order. A
-    factory object, a timestamp or a note does not change it."""
+    learnings file's bytes, and each open item's id, name, description
+    outside the factory brief, dependencies and do-not-build-before date, in
+    id order. A factory object, a timestamp or a note does not change it.
+
+    The factory's own work does not either, so it never buys the job a run
+    that can only confirm: the brief a groom or an Accept writes is left out
+    (without_brief), and so is the priority, which the job's own apply and
+    an accepted proposal change. A rejected proposal and a priority changed
+    in the editor write a learning event, and the learnings file is in the
+    hash, so the operator's own decisions still make the job due."""
     items = sorted(prioritize.open_items(data),
                    key=lambda item: int(core.ID_RE.match(item["id"]).group(1)))
+
+    def fact(item, key):
+        if key == "description":
+            return without_brief(item.get("description") or "")
+        return item.get(key)
+
     facts = {"goals": prioritize.read_goals(backlog_path),
-             "items": [[item.get(key) for key in HASHED_FIELDS] for item in items]}
+             "items": [[fact(item, key) for key in HASHED_FIELDS] for item in items]}
     try:
         learnings = prioritize.learnings_path(backlog_path).read_bytes()
     except FileNotFoundError:
@@ -206,7 +219,11 @@ def _prioritize_finish(backlog_path, cfg, result, now, run_id) -> dict:
 
     Safe to apply twice: in mode on a change is dropped when its item is no
     longer at the priority the run saw, so a second pass moves nothing. The
-    state carries the hash of the input the run saw, read from input.json."""
+    state carries the hash of the input the run saw, read from input.json,
+    except in mode on when an applied change was cut short of its target by
+    one_level: then prioritizeHash is unset, so the next day's run is due and
+    does the rest (the priority is not in the hash, so nothing else would
+    make it due)."""
     seen = _seen_input(backlog_path, run_id)
     data = core.load(backlog_path)
     proposal = prioritize.build_proposal(
@@ -253,6 +270,11 @@ def _prioritize_finish(backlog_path, cfg, result, now, run_id) -> dict:
              for c in cut["changes"] if c["id"] in applied]
     line = f"factory: prioritised {len(found)} item(s)" if found else None
     found.append(["prioritize-applied", dict(moved=len(found), **counts)])
+    target = {c["id"]: c["to"] for c in proposal["changes"]}
+    if any(c["to"] != target[c["id"]] for c in cut["changes"] if c["id"] in applied):
+        # Cut short of where the scores put it: the priority is not in the
+        # hash, so only an unset hash makes the next day's run do the rest.
+        state = {"prioritizeHash": None}
     return {"events": found, "commit": line, "state": state}
 
 
