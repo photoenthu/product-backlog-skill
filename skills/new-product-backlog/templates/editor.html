@@ -648,7 +648,9 @@ tr.detail-row > td.detail-cell { padding: 0; }
 }
 .fx-state.running, .fx-state.idle { --c: var(--st-shipped); }
 .fx-state.blackout, .fx-state.waiting, .fx-state.off { --c: var(--st-pending); }
-.fx-state.stopped, .fx-state.stale, .fx-state.error { --c: var(--block); }
+.fx-state.stopped, .fx-state.stale, .fx-state.error, .fx-state.hold { --c: var(--block); }
+.fx-tone-bad { color: var(--block); font-weight: 700; }
+.fx-tone-warn { color: var(--st-pending); font-weight: 600; }
 .fx-detail { color: var(--muted); font-size: 13px; margin-top: 6px; overflow-wrap: anywhere; }
 table.fx-table { width: 100%; min-width: 0; border-collapse: collapse; font-size: 13px; }
 .fx-table thead th { position: static; }
@@ -1607,6 +1609,18 @@ function factoryHealth(status, nowMs) {
       label: "Running " + run.stage + (run.item ? " for " + run.item : ""),
       detail: "Started " + minutes(Date.parse(run.startedAt || "") || nowMs) + " minutes ago." };
   }
+  if (st.hold && typeof st.hold === "object") {
+    const hold = st.hold;
+    const again = " The factory checks again at " + hold.nextProbeAt + ".";
+    const why = hold.detail || "";
+    let text;
+    if (hold.kind === "limit") text = "The plan's usage limit was reached." + again;
+    else if (hold.kind === "login") text = "Unattended runs cannot log in: " + why + "." + again;
+    else if (hold.kind === "start") text = "A run could not be started: " + why + "." + again;
+    else if (hold.kind === "service") text = "The service is failing: " + why + "." + again;
+    else text = why.charAt(0).toUpperCase() + why.slice(1) + ". Nothing runs until you fix it and press Resume.";
+    return { state: "hold", label: "On hold", detail: text };
+  }
   if (st.lastOutcome === "error") {
     return { state: "error", label: "The last tick failed",
       detail: "The launcher hit an error and started nothing. See docs/backlog/factory/launchd.log, or run \"backlog.py factory tick\" by hand to see it." };
@@ -1623,12 +1637,62 @@ function factoryHealth(status, nowMs) {
     return { state: "waiting", label: "Waiting for its turn",
       detail: "Another factory on this computer is running, or has waited longer. Only one runs at a time." };
   }
+  if (st.refused && (st.refused.check === "reserve" || st.refused.check === "share")) {
+    return { state: "waiting", label: "Waiting for budget",
+      detail: "Not starting work: " + st.refused.detail + "." };
+  }
   if (st.refused && st.refused.detail) {
     return { state: "idle", label: "Idle", detail: "Not starting work: " + st.refused.detail + "." };
   }
   return { state: "idle", label: "Idle", detail: "Nothing is ready to run." };
 }
 // </factoryHealth>
+
+// <fxBudgetRows>
+function fxBudgetRows(budget, nowMs) {
+  if (!budget) return { windows: [], models: [], notes: ["The budget could not be read."] };
+  const maxAge = budget.meterMaxAgeMinutes;
+  const windows = (budget.windows || []).map(function (w) {
+    const at = w.at ? Date.parse(w.at) : NaN;
+    const known = !isNaN(at);
+    const age = known ? Math.max(0, Math.round((nowMs - at) / 60000)) : null;
+    let tone = "ok";
+    if (w.status === "rejected" || w.percent >= w.threshold) tone = "bad";
+    else if (!known || age > maxAge) tone = "warn";
+    return { name: w.name, tone: tone,
+      text: w.percent + "% used, " + (w.resetsAt ? "resets " + w.resetsAt + ", " : "") +
+        (known ? "read " + age + " min ago" : "read at an unknown time") +
+        " (reserve at " + w.threshold + "%)" };
+  });
+  const models = (budget.models || []).map(function (m) {
+    let text = "$" + Number(m.costUsd).toFixed(2) + " in " + m.runs + (m.runs === 1 ? " run" : " runs");
+    if (m.usedPercent !== null && m.usedPercent !== undefined) {
+      text += ", about " + m.usedPercent + "% of the week (share " + m.sharePercent + "%)";
+    } else {
+      text += ", share not known yet (" + (m.rate ? m.rate.samples : 0) + " of 5 samples)";
+    }
+    if (m.estimatedUsd > 0) {
+      text += "; $" + Number(m.estimatedUsd).toFixed(2) + " of it is an estimate for runs that returned no usage";
+    }
+    if (m.rate && m.rate.source === "hand") text += "; rate set by hand";
+    return { family: m.family, text: text };
+  });
+  const notes = [];
+  if (!windows.length) notes.push("No usage reading yet. The next probe takes one.");
+  if (budget.shareMode === "report") {
+    notes.push("The project share is in report-only mode: it logs what it would refuse and blocks nothing.");
+  } else if (budget.shareMode === "off") {
+    notes.push("The project share is switched off.");
+  }
+  if (budget.overage) {
+    notes.push(budget.overage.status === "rejected"
+      ? "Extra usage is off."
+      : "Extra usage is ON. Switch it off in your Claude account.");
+  }
+  notes.push("All figures are estimates.");
+  return { windows: windows, models: models, notes: notes };
+}
+// </fxBudgetRows>
 
 function legacyCopy(text) {
   try {
@@ -2946,7 +3010,7 @@ function renderFactory() {
   if (fxUI.error) root.append(h("div", { class: "band error" }, fxUI.error));
   if (fxUI.notice) root.append(h("div", { class: "band ok" }, fxUI.notice));
   root.append(h("div", { class: "fx" },
-    fxHealthPanel(fx), fxNeedsYouPanel(fx), fxBoardPanel(fx),
+    fxHealthPanel(fx), fxNeedsYouPanel(fx), fxBudgetPanel(fx), fxBoardPanel(fx),
     fxRecordPanel(fx), fxEventsPanel(fx), fxSettingsPanel(fx)));
 }
 
@@ -2969,7 +3033,9 @@ function fxHealthPanel(fx) {
     lines.push(h("div", { class: "fx-detail" },
       "Next blackout window opens " + fxWhen(fx.blackout.next) + "."));
   }
-  const stop = fx.stopped
+  const operatorHold = st.hold && typeof st.hold === "object" &&
+    ["limit", "login", "start", "service"].indexOf(st.hold.kind) < 0;
+  const stop = (fx.stopped || operatorHold)
     ? h("button", { class: "btn small primary", type: "button", id: "fx-resume",
         onClick: function () { fxSend("POST", "/api/factory/resume", {}, "Resumed."); } }, "Resume")
     : h("button", { class: "btn small danger", type: "button", id: "fx-stop",
@@ -3004,6 +3070,31 @@ function fxNeedsYouPanel(fx) {
       }))
     : h("div", { class: "fx-detail" }, "Nothing is waiting on you.");
   return fxPanel("Needs you", "Items the factory could not finish on its own.", null, body);
+}
+
+function fxBudgetPanel(fx) {
+  const rows = fxBudgetRows(fx.budget, Date.now());
+  const b = fx.budget;
+  const body = [];
+  if (rows.windows.length) {
+    body.push(h("table", { class: "fx-table", id: "fx-budget-windows" }, h("tbody", null,
+      rows.windows.map(function (w) {
+        return h("tr", null, h("th", { scope: "row" }, w.name),
+          h("td", { class: "fx-tone-" + w.tone }, w.text));
+      }))));
+  }
+  if (rows.models.length) {
+    body.push(h("table", { class: "fx-table", id: "fx-budget-models" }, h("tbody", null,
+      rows.models.map(function (m) {
+        return h("tr", null, h("th", { scope: "row" }, m.family), h("td", null, m.text));
+      }))));
+  }
+  body.push(h("ul", { class: "fx-list", id: "fx-budget-notes" },
+    rows.notes.map(function (n) { return h("li", null, n); })));
+  const panel = fxPanel("Budget",
+    b && b.week ? "This account's week: " + b.week.start + " to " + b.week.end : null, null, body);
+  panel.id = "fx-budget";
+  return panel;
 }
 
 function fxBoardPanel(fx) {

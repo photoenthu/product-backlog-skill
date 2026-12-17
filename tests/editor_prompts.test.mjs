@@ -29,6 +29,7 @@ const proposalDecisions = extract("proposalDecisions");
 const projectedDistribution = extract("projectedDistribution");
 const factoryHealth = extract("factoryHealth");
 const fxDraftAfterToggle = extract("fxDraftAfterToggle");
+const fxBudgetRows = extract("fxBudgetRows");
 
 /* ---------- Whole-script parse guard ----------
  *
@@ -65,7 +66,7 @@ assert.doesNotThrow(
 // looks at the helper's own definition. `>=` rather than `=== 2` because a
 // helper legitimately gaining a second call site later must not fail this.
 for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBacklogIds",
-                    "prioritizePrompt", "proposalDecisions", "projectedDistribution", "factoryHealth", "fxDraftAfterToggle"]) {
+                    "prioritizePrompt", "proposalDecisions", "projectedDistribution", "factoryHealth", "fxDraftAfterToggle", "fxBudgetRows"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
   assert.ok(
     occurrences >= 2,
@@ -470,5 +471,84 @@ assert.equal(JSON.parse(fxDraftAfterToggle(JSON.stringify({ tickMinutes: 5 }), t
 for (const bad of ["{ not json", "[]", "null", "7", "\"x\"", ""]) {
   assert.equal(fxDraftAfterToggle(bad, false), bad);
 }
+
+/* ---------- factoryHealth: holds and the budget ---------- */
+const TICK = "2026-12-14T14:55:00Z";
+const withHold = (kind, detail, extra) => fx({ state: Object.assign({ lastTick: TICK, run: null,
+  hold: { kind: kind, since: TICK, detail: detail, until: null, nextProbeAt: "2026-12-14T15:30:00Z", tries: 1 } },
+  extra || {}) });
+const holdLimit = factoryHealth(withHold("limit", "x"), T);
+assert.equal(holdLimit.state, "hold");
+assert.equal(holdLimit.label, "On hold");
+assert.equal(holdLimit.detail, "The plan's usage limit was reached. The factory checks again at 2026-12-14T15:30:00Z.");
+assert.equal(factoryHealth(withHold("login", "not logged in"), T).detail,
+  "Unattended runs cannot log in: not logged in. The factory checks again at 2026-12-14T15:30:00Z.");
+assert.equal(factoryHealth(withHold("start", "no binary"), T).detail,
+  "A run could not be started: no binary. The factory checks again at 2026-12-14T15:30:00Z.");
+assert.equal(factoryHealth(withHold("service", "HTTP 529"), T).detail,
+  "The service is failing: HTTP 529. The factory checks again at 2026-12-14T15:30:00Z.");
+for (const kind of ["api-billing", "overage", "connectors"]) {
+  assert.equal(factoryHealth(withHold(kind, "the run used API billing"), T).detail,
+    "The run used API billing. Nothing runs until you fix it and press Resume.");
+}
+// A hold outranks a failed tick and suppresses the login-check error; running outranks a hold.
+assert.equal(factoryHealth(withHold("limit", "x", { lastOutcome: "error" }), T).state, "hold");
+assert.equal(factoryHealth(withHold("limit", "x", { probe: { at: "x", ok: false, error: "no" } }), T).state, "hold");
+assert.equal(factoryHealth(withHold("limit", "x", { run: runningNow }), T).state, "running");
+assert.equal(factoryHealth(fx({ stopped: { by: "editor" }, state: withHold("limit", "x").state }), T).state, "stopped");
+assert.equal(factoryHealth(fx({ state: Object.assign({}, withHold("limit", "x").state, { hold: null }) }), T).state, "idle");
+for (const check of ["reserve", "share"]) {
+  const w = factoryHealth(fx({ state: { lastTick: TICK, run: null, refused: { check: check, at: TICK, detail: "the week is 90% used" } } }), T);
+  assert.equal(w.state, "waiting");
+  assert.equal(w.label, "Waiting for budget");
+  assert.equal(w.detail, "Not starting work: the week is 90% used.");
+}
+
+/* ---------- fxBudgetRows ---------- */
+const unreadable = { windows: [], models: [], notes: ["The budget could not be read."] };
+assert.deepEqual(fxBudgetRows(null, T), unreadable);
+assert.deepEqual(fxBudgetRows(undefined, T), unreadable);
+const win = (over) => Object.assign({ name: "seven_day", percent: 40, resetsAt: "2026-12-18T00:00:00Z",
+  at: "2026-12-14T14:57:00Z", ageMinutes: 3, threshold: 80, status: "allowed" }, over);
+const bud = (over) => Object.assign({ windows: [win({})], models: [], overage: null, shareMode: "on",
+  week: { start: "2026-12-11T00:00:00Z", end: "2026-12-18T00:00:00Z" }, meterMaxAgeMinutes: 30 }, over);
+assert.deepEqual(fxBudgetRows(bud({ windows: [] }), T).notes.slice(0, 1), ["No usage reading yet. The next probe takes one."]);
+assert.deepEqual(fxBudgetRows(bud({}), T).windows, [{ name: "seven_day", tone: "ok",
+  text: "40% used, resets 2026-12-18T00:00:00Z, read 3 min ago (reserve at 80%)" }]);
+assert.equal(fxBudgetRows(bud({ windows: [win({ percent: 85 })] }), T).windows[0].tone, "bad");
+assert.equal(fxBudgetRows(bud({ windows: [win({ status: "rejected" })] }), T).windows[0].tone, "bad");
+// The age comes from `at` and now, not from ageMinutes; older than meterMaxAgeMinutes is a warning.
+const old = fxBudgetRows(bud({ windows: [win({ at: "2026-12-14T13:00:00Z", ageMinutes: 1 })] }), T).windows[0];
+assert.equal(old.tone, "warn");
+assert.match(old.text, /read 120 min ago/);
+assert.equal(fxBudgetRows(bud({ windows: [win({ percent: 90, at: "2026-12-14T13:00:00Z" })] }), T).windows[0].tone, "bad");
+const noAt = fxBudgetRows(bud({ windows: [win({ at: null, ageMinutes: null, resetsAt: null })] }), T).windows[0];
+assert.equal(noAt.tone, "warn");
+assert.equal(noAt.text, "40% used, read at an unknown time (reserve at 80%)");
+const mdl = (over) => Object.assign({ family: "opus", costUsd: 12.5, estimatedUsd: 0, runs: 3, sharePercent: 30,
+  window: "seven_day", usedPercent: 12.4, rate: { usdPerPoint: 1, source: "measured", samples: 5 } }, over);
+assert.deepEqual(fxBudgetRows(bud({ models: [mdl({})] }), T).models,
+  [{ family: "opus", text: "$12.50 in 3 runs, about 12.4% of the week (share 30%)" }]);
+assert.equal(fxBudgetRows(bud({ models: [mdl({ runs: 1 })] }), T).models[0].text.split(",")[0], "$12.50 in 1 run");
+assert.equal(fxBudgetRows(bud({ models: [mdl({ usedPercent: null, rate: { usdPerPoint: 1, source: "measured", samples: 2 } })] }), T).models[0].text,
+  "$12.50 in 3 runs, share not known yet (2 of 5 samples)");
+assert.equal(fxBudgetRows(bud({ models: [mdl({ usedPercent: null, rate: null })] }), T).models[0].text,
+  "$12.50 in 3 runs, share not known yet (0 of 5 samples)");
+assert.match(fxBudgetRows(bud({ models: [mdl({ estimatedUsd: 1.5 })] }), T).models[0].text,
+  /; \$1\.50 of it is an estimate for runs that returned no usage$/);
+assert.match(fxBudgetRows(bud({ models: [mdl({ rate: { usdPerPoint: 1, source: "hand", samples: 0 } })] }), T).models[0].text,
+  /; rate set by hand$/);
+const LAST = "All figures are estimates.";
+assert.deepEqual(fxBudgetRows(bud({}), T).notes, [LAST]);
+assert.deepEqual(fxBudgetRows(bud({ shareMode: "report" }), T).notes,
+  ["The project share is in report-only mode: it logs what it would refuse and blocks nothing.", LAST]);
+assert.deepEqual(fxBudgetRows(bud({ shareMode: "off" }), T).notes, ["The project share is switched off.", LAST]);
+assert.deepEqual(fxBudgetRows(bud({ overage: { status: "rejected", using: false, at: TICK } }), T).notes,
+  ["Extra usage is off.", LAST]);
+assert.deepEqual(fxBudgetRows(bud({ overage: { status: "allowed", using: false, at: TICK } }), T).notes,
+  ["Extra usage is ON. Switch it off in your Claude account.", LAST]);
+assert.deepEqual(fxBudgetRows(bud({ shareMode: "off", windows: [], overage: { status: "rejected" } }), T).notes,
+  ["No usage reading yet. The next probe takes one.", "The project share is switched off.", "Extra usage is off.", LAST]);
+
 
 console.log("editor_prompts.test.mjs: all assertions passed");
