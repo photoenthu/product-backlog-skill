@@ -272,8 +272,9 @@ class StageTest(Project):
 class StatusTest(Project):
     def test_a_fresh_project(self):
         status = factory.status(self.path, NOW)
-        self.assertEqual(sorted(status), ["blackout", "board", "budget", "config", "days",
-                                          "now", "recent", "state", "stopped"])
+        self.assertEqual(sorted(status), ["blackout", "board", "budget", "config", "daily",
+                                          "days", "now", "recent", "state", "stopped"])
+        self.assertIsNone(status["daily"])
         self.assertEqual(status["budget"]["windows"], [])
         self.assertEqual(status["budget"]["models"], [])
         self.assertEqual(status["now"], "2026-12-14T15:00:00Z")

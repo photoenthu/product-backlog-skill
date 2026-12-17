@@ -1,0 +1,207 @@
+# skills/new-product-backlog/scripts/factory_jobs.py
+"""Jobs: model runs that belong to no item (the daily prioritisation). Pure
+stdlib. The tick (factory.py) chooses, admits and runs a job exactly as it
+does an item run; this module keeps the day's record of each job and
+applies a job's result.
+
+A job is a dict:
+
+  "due":      (cfg, data, state, now, backlog_path) -> None | str
+              None when a run is due now, else a short reason it is not
+              ("no outcome goals", "nothing changed"). Asked on every tick
+              until the job has succeeded or given up today.
+  "spec":     (cfg, result_path) -> dict
+              The run to start, as a stage handler's spec.
+  "input":    optional. (cfg, data, backlog_path) -> dict, written by the
+              engine as input.json beside result_path after admission.
+  "result":   optional, as for a stage handler: "structured" takes the
+              run's structured_output (the spec sets jsonSchema).
+  "validate": (result, data) -> list[str]
+  "finish":   (backlog_path, cfg, result, now, run_id) -> dict
+              Applies an accepted result. Called inside core.write_lock,
+              which the engine holds: finish loads and saves the backlog
+              itself (core.load, core.save) and must not take the lock
+              again (it is not re-entrant). Returns {"events": [[type,
+              fields]], "commit": line or None, "state": {...}}; the engine
+              writes the events, commits the line and merges the state keys
+              named in JOB_STATE_KEYS into the tick's state.
+
+A job belongs to no item, so nothing is ever parked. Its failures are
+counted for the day in state["daily"]:
+
+  {"day": "YYYY-MM-DD", "selected": bool,
+   "<job>": {"outcome": None | "ok" | "skipped" | "gave-up",
+             "attempts": int, "error": str | None}}
+
+`error` is the last failure, or for `skipped` the reason. A job therefore
+may not be named "day" or "selected". The record is
+replaced when the UTC day changes; the tick does that before it asks any
+job whether it is due, so day_settled() reads today's record.
+"""
+from __future__ import annotations
+
+import json
+
+import core
+import factory_events as events
+import factory_stages
+import factory_store as store
+
+JOB_STATE_KEYS = ("prioritizeHash",)     # state keys a job's finish may set
+SETTLED = ("ok", "skipped", "gave-up")   # today's work for the job is over
+MAX_ERROR = 500                          # as factory.MAX_ROW_TEXT
+RESERVED_FIELDS = ("ts", "type", "now", "type_")   # events.append owns these
+
+
+class BadFinish(Exception):
+    """What a job's finish returned cannot be applied."""
+
+
+def today(state: dict, now) -> dict:
+    """state["daily"] for the UTC day of `now`, made afresh on a new day."""
+    day = store.iso(now)[:10]
+    daily = state.get("daily")
+    if not (isinstance(daily, dict) and daily.get("day") == day):
+        daily = {"day": day, "selected": False}
+        state["daily"] = daily
+    return daily
+
+
+def entry(state: dict, name: str, now) -> dict:
+    """Today's record of job `name`. One that a hand damaged starts again."""
+    daily = today(state, now)
+    record = daily.get(name)
+    attempts = record.get("attempts") if isinstance(record, dict) else None
+    if not (isinstance(record, dict) and record.get("outcome") in (None,) + SETTLED
+            and isinstance(attempts, int) and not isinstance(attempts, bool) and attempts >= 0):
+        record = {"outcome": None, "attempts": 0, "error": None}
+        daily[name] = record
+    return record
+
+
+def open_today(state: dict, name: str, now) -> bool:
+    """Whether `due` is asked: the job has not succeeded or given up today.
+    A skipped job is asked again, so goals written later in the day count."""
+    return entry(state, name, now)["outcome"] in (None, "skipped")
+
+
+def skipped(path, state: dict, name: str, reason: str, now) -> None:
+    """Record that `name` is not due today, and why. The event
+    `<name>-skipped` is written when the reason changes, not per tick."""
+    record = entry(state, name, now)
+    if not (record["outcome"] == "skipped" and record["error"] == reason):
+        events.append(path, f"{name}-skipped", now=now, reason=reason)
+    record.update(outcome="skipped", error=reason)
+
+
+def failed(cfg: dict, state: dict, name: str, error: str, now):
+    """Count one failed attempt of `name` today. At cfg["maxAttempts"] it
+    gives up until tomorrow: returns the job-gave-up event to write, else
+    None."""
+    record = entry(state, name, now)
+    record["attempts"] += 1
+    record["error"] = _cap(error)
+    if record["attempts"] >= cfg["maxAttempts"]:
+        record["outcome"] = "gave-up"
+        return ("job-gave-up", {"job": name, "attempts": record["attempts"],
+                                "error": record["error"]})
+    record["outcome"] = None
+    return None
+
+
+def day_settled(cfg: dict, state: dict, jobs: dict | None = None) -> bool:
+    """True when every job that is not off has an outcome today: it
+    succeeded, was not needed, or gave up. True when no job is on."""
+    jobs = factory_stages.JOBS if jobs is None else jobs
+    daily = state.get("daily") if isinstance(state.get("daily"), dict) else {}
+    for name in factory_stages.switched_on(cfg, jobs):
+        record = daily.get(name)
+        if not (isinstance(record, dict) and record.get("outcome") in SETTLED):
+            return False
+    return True
+
+
+def settle(path, cfg: dict, state: dict, work: dict, outcome, error, result, now):
+    """What a finished job run means for the day. ok: finish applies the
+    result, and the job is done for today. Anything else an item run would
+    count as an attempt (a finish that raises or returns something unusable
+    included): one failed attempt of the job. A stopped run changes nothing.
+    The caller has already handled a hold.
+
+    Returns (outcome, error, note): note is (events, commit line) to write
+    once the state is saved, or None. Mutates `state`; the caller saves it."""
+    if outcome == "stopped":
+        return outcome, error, None
+    name = work["stage"]
+    if outcome == "ok":
+        try:
+            found, line, updates = finish(path, cfg, work["handler"], result, now, work["runId"])
+        except BadFinish as e:
+            outcome, error = "invalid-result", str(e)
+        except Exception as e:      # a job is foreign code: its failure is the job's
+            outcome, error = "invalid-result", f"finish raised: {type(e).__name__}: {e}"
+        else:
+            record = entry(state, name, now)
+            record.update(outcome="ok", error=None)
+            state.update(updates)
+            return "ok", None, (found, line)
+    gave_up = failed(cfg, state, name, error or outcome, now)
+    return outcome, error, ([gave_up] if gave_up else [], None)
+
+
+def finish(path, cfg: dict, job: dict, result, now, run_id):
+    """Call the job's finish inside the backlog's write lock. Returns
+    (events, commit line, state updates). Raises BadFinish when what it
+    returned cannot be applied; anything finish raises goes through."""
+    with core.write_lock(path):
+        answer = job["finish"](path, cfg, result, now, run_id)
+    return read_finish(answer)
+
+
+def read_finish(answer):
+    """(events, commit line, state updates) from what finish returned. State
+    keys outside JOB_STATE_KEYS are left out."""
+    if not isinstance(answer, dict):
+        raise BadFinish("finish must return an object")
+    unknown = sorted(str(k) for k in answer if k not in ("events", "commit", "state"))
+    if unknown:
+        raise BadFinish("finish returned unknown key(s): " + ", ".join(unknown))
+    found = answer.get("events", [])
+    if not isinstance(found, list):
+        raise BadFinish("finish's events must be a list")
+    found = [event_pair(value, "finish") for value in found]
+    line = answer.get("commit")
+    if line is not None and not (isinstance(line, str) and line.strip()):
+        raise BadFinish("finish's commit must be a line of text or None")
+    updates = answer.get("state", {})
+    if not isinstance(updates, dict):
+        raise BadFinish("finish's state must be an object")
+    updates = {k: v for k, v in updates.items() if k in JOB_STATE_KEYS}
+    return found, line, plain(updates, "finish")
+
+
+def event_pair(value, who: str):
+    """(type, fields) from [type, fields], checked so that writing it cannot
+    fail: a non-empty type, fields that are plain JSON and do not name a key
+    the event log owns. Raises BadFinish naming `who`."""
+    if not (isinstance(value, (list, tuple)) and len(value) == 2
+            and isinstance(value[0], str) and value[0].strip() and isinstance(value[1], dict)):
+        raise BadFinish(f"{who}'s event must be [type, fields]")
+    fields = plain(value[1], who)
+    taken = [k for k in fields if k in RESERVED_FIELDS]
+    if taken:
+        raise BadFinish(f"{who}'s event may not set " + ", ".join(taken))
+    return value[0], fields
+
+
+def plain(value, who: str):
+    """A detached copy of `value` if it is plain JSON, else BadFinish."""
+    try:
+        return json.loads(json.dumps(value, allow_nan=False))
+    except (TypeError, ValueError, RecursionError):
+        raise BadFinish(f"{who} returned data that is not plain JSON") from None
+
+
+def _cap(text: str) -> str:
+    text = str(text)
+    return text if len(text) <= MAX_ERROR else text[:MAX_ERROR] + "..."
