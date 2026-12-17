@@ -7,5 +7,6 @@ tick.lock
 stop
 launchd.log
 runs/
+groomed.json
 *.tmp
 *.bad
