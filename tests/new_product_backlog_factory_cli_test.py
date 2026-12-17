@@ -158,6 +158,12 @@ class FactoryCliTest(unittest.TestCase):
                 "model": "claude-fable-5-2", "item": "BL-001", "stage": "groom"}
         self.assertEqual(self.lines(state={"hold": hold})[0],
                          'factory: on hold (login, model claude-fable-5-2): refused; '
+                         'raised by BL-001 at groom; next check at 2026-12-14T16:00:00Z; '
+                         'to end it, take BL-001 out ("factory leave BL-001") or change the '
+                         'model its stage uses, then run "factory resume"')
+        del hold["item"]                                 # raised by a probe: no item
+        self.assertEqual(self.lines(state={"hold": hold})[0],
+                         'factory: on hold (login, model claude-fable-5-2): refused; '
                          'next check at 2026-12-14T16:00:00Z; "factory resume" ends it')
         hold["model"] = "--no-such-flag"                 # a hand edit names no model
         self.assertEqual(self.lines(state={"hold": hold})[0],

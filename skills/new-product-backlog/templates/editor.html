@@ -1620,8 +1620,15 @@ function factoryHealth(status, nowMs) {
     // its probe there: Resume ends it.
     const model = typeof hold.model === "string" && hold.model.trim() &&
       /fable|opus|sonnet|haiku/.test(hold.model.toLowerCase()) ? hold.model : null;
-    const on = model ? " It was raised on model " + model + "." : "";
-    const ends = model ? " Press Resume to end it." : "";
+    // Raised by an item run, Resume alone only retries: the same item raises it
+    // again if its model never answers, so name the item and the real exit.
+    const item = model && typeof hold.item === "string" && hold.item ? hold.item : null;
+    const on = item
+      ? " It was raised by " + item + " at " + hold.stage + " on model " + model + "."
+      : model ? " It was raised on model " + model + "." : "";
+    const ends = item
+      ? " To end it, take " + item + " out of the factory or change the model its stage uses, then press Resume."
+      : model ? " Press Resume to end it." : "";
     let text;
     if (hold.kind === "limit") text = "The plan's usage limit was reached." + on + again + ends;
     else if (hold.kind === "login") text = "Unattended runs cannot log in: " + why + "." + on + again + ends;

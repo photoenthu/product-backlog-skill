@@ -506,10 +506,11 @@ assert.equal(factoryHealth(probeOff, T).detail,
   "Unattended runs cannot log in: not logged in. An item run will test it after 2026-12-14T15:30:00Z.");
 assert.equal(factoryHealth(withHold("unverified", "the run did not say how it is billed"), T).detail,
   "The run did not say how it is billed. Nothing runs until you fix it and press Resume.");
-// A hold raised on a model names it and says that Resume ends it.
-const onModel = (kind, model, probeOn) => {
+// A hold raised on a model (by a probe: no item) names it and says that Resume ends it.
+const onModel = (kind, model, probeOn, item) => {
   const status = withHold(kind, "the login was refused (HTTP 403)");
   status.state.hold.model = model;
+  if (item) { status.state.hold.item = item; status.state.hold.stage = "groom"; }
   if (probeOn === false) status.config = { enabled: true, tickMinutes: 10, probe: { enabled: false } };
   return factoryHealth(status, T).detail;
 };
@@ -519,6 +520,11 @@ assert.equal(onModel("login", "claude-fable-5-2"),
 assert.equal(onModel("service", "opus", false),
   "The service is failing: the login was refused (HTTP 403). It was raised on model opus. " +
   "An item run will test it after 2026-12-14T15:30:00Z. Press Resume to end it.");
+// Raised by an item run: it names the item and its stage, and the real exit.
+assert.equal(onModel("login", "claude-fable-5-2", true, "BL-007"),
+  "Unattended runs cannot log in: the login was refused (HTTP 403). It was raised by BL-007 " +
+  "at groom on model claude-fable-5-2. The factory checks again at 2026-12-14T15:30:00Z. To end " +
+  "it, take BL-007 out of the factory or change the model its stage uses, then press Resume.");
 // A model that names no family (a hand edit) is not a model.
 assert.equal(onModel("login", "--no-such-flag"),
   "Unattended runs cannot log in: the login was refused (HTTP 403). The factory checks again at 2026-12-14T15:30:00Z.");

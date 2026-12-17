@@ -472,11 +472,28 @@ class HoldScheduleTest(unittest.TestCase):
         self.assertEqual(hold["detail"], "d2")
         self.assertEqual(hold["nextProbeAt"], "2026-12-17T12:20:00Z")
 
-    def test_change_of_kind_resets(self):
-        prev = {"kind": "service", "since": "2026-12-17T11:00:00Z", "detail": "d",
-                "until": None, "nextProbeAt": "x", "tries": 4}
-        hold = gov.hold_after(prev, {"kind": "login", "detail": "d", "until": None}, self.NOW)
-        self.assertEqual((hold["since"], hold["tries"]), ("2026-12-17T12:00:00Z", 1))
+    def test_a_change_between_login_start_and_service_keeps_the_schedule(self):
+        # An outage whose probes alternate between 529 (service) and a time-out
+        # (login) must back off, not be probed every 10 minutes.
+        for before, after in (("service", "login"), ("login", "start"), ("start", "service")):
+            with self.subTest(before=before, after=after):
+                prev = {"kind": before, "since": "2026-12-17T11:00:00Z", "detail": "d",
+                        "until": None, "nextProbeAt": "x", "tries": 4}
+                hold = gov.hold_after(prev, {"kind": after, "detail": "d2", "until": None},
+                                      self.NOW)
+                self.assertEqual((hold["kind"], hold["detail"]), (after, "d2"))
+                self.assertEqual((hold["since"], hold["tries"]), ("2026-12-17T11:00:00Z", 5))
+                self.assertEqual(hold["nextProbeAt"], "2026-12-17T14:40:00Z")   # 160 minutes
+
+    def test_a_change_to_or_from_limit_or_an_operator_hold_resets(self):
+        for before, after in (("service", "limit"), ("limit", "login"),
+                              ("login", "overage"), ("connectors", "service")):
+            with self.subTest(before=before, after=after):
+                prev = {"kind": before, "since": "2026-12-17T11:00:00Z", "detail": "d",
+                        "until": None, "nextProbeAt": "x", "tries": 4}
+                hold = gov.hold_after(prev, {"kind": after, "detail": "d", "until": None},
+                                      self.NOW)
+                self.assertEqual((hold["since"], hold["tries"]), ("2026-12-17T12:00:00Z", 1))
 
     def test_operator_hold_has_no_probe(self):
         hold = gov.hold_after(None, {"kind": "overage", "detail": "d", "until": None}, self.NOW)

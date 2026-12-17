@@ -2134,6 +2134,28 @@ class OutageTest(Governed):
         self.assertEqual((state["hold"]["kind"], state["hold"]["model"]), ("login", "opus"))
         self.assertEqual((state["hold"]["item"], state["hold"]["stage"]), (self.a, "groom"))
 
+    def test_an_outage_that_flips_between_529_and_timeouts_backs_off(self):
+        # exp_flip_0140.py, 0.14.0 as shipped (no stages): the configured probe
+        # model's probes alternate between 529 and a time-out for a day.
+        self.stages = {}
+        count = {"n": 0}
+        at = []
+
+        def run(spec, on_start=None, on_heartbeat=None):
+            count["n"] += 1
+            at.append(self.now)
+            if count["n"] % 2 == 0:
+                return bad("the run timed out", timed_out=True, exitCode=None)
+            return overloaded(529)
+        for n in range(24 * 6):
+            self.now = NOW + timedelta(minutes=10 * n)
+            self.go(run, now=self.now)
+        gaps = [int((later - earlier).total_seconds() // 60) for earlier, later in zip(at, at[1:])]
+        self.assertEqual(gaps, [10, 20, 40, 80, 160, 320, 360, 360])
+        self.assertEqual(count["n"], 9)
+        hold = self.state()["hold"]
+        self.assertEqual((hold["since"], hold["tries"]), (store.iso(NOW), 9))
+
     def test_with_the_probe_off_a_stand_in_on_another_model_clears_the_count(self):
         # The scenario of exp_off_mixed2.py: opus returns HTTP 529 all day; items
         # on sonnet join the factory one at a time, so A gets turns in between.
@@ -2375,6 +2397,42 @@ class SuspectTest(Governed):
         self.assertEqual(self.factory_of(self.a)["attempts"], {})
         self.assertEqual([e["hold"] for e in self.of_type("attempt-dropped")], ["start"])
 
+    def doctor_fails_then_tick(self, own_model_done):
+        """exp_suspect_doctor.py: A on opus fails with no result (a suspect);
+        doctor --probe on haiku fails (a login hold with no model); the next
+        tick's probe runs on haiku and passes. Then the tick after probes opus
+        and gets `own_model_done`."""
+        import factory_install
+        self.first()
+        cfg = store.load_config(self.path)
+        with mock.patch.object(store, "now_utc", lambda: NOW + timedelta(minutes=3)):
+            factory_install._record_probe(self.path, cfg, bad("run failed: exit 1"),
+                                          factory.probe_spec(self.path, cfg))
+        self.assertEqual((self.state()["hold"]["kind"], self.state()["hold"]["model"]),
+                         ("login", None))
+        probe = self.go(self.runner(good()), now=NOW + timedelta(minutes=10))
+        self.assertEqual((probe["stage"], probe["result"]), ("probe", "ok"))
+        self.assertEqual(self.specs[-1]["model"], "haiku")
+        self.assertIsNone(self.state()["hold"])
+        # opus was never probed: the suspect waits, uncounted
+        self.assertEqual(self.state()["suspect"]["item"], self.a)
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        own = self.go(self.runner(own_model_done), now=NOW + timedelta(minutes=20))
+        self.assertEqual(own["stage"], "probe")
+        self.assertEqual(self.specs[-1]["model"], "opus")
+        self.assertIsNone(self.state()["suspect"])
+
+    def test_a_probe_on_another_model_does_not_count_a_suspect_and_its_own_passing_does(self):
+        self.doctor_fails_then_tick(good())
+        self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
+        self.assertEqual(self.types().count("stage-failed"), 1)
+
+    def test_a_probe_on_another_model_does_not_count_a_suspect_and_its_own_failing_drops_it(self):
+        self.doctor_fails_then_tick(bad("run failed: authentication_error"))
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        self.assertEqual([(e["item"], e["hold"]) for e in self.of_type("attempt-dropped")],
+                         [(self.a, "login")])
+
     def stale_suspect(self):
         state = self.state()
         state["suspect"] = {"item": self.a, "stage": "groom", "error": "e", "run": "r",
@@ -2473,7 +2531,10 @@ class HoldOnModelTest(Governed):
         self.assertEqual((hold["kind"], hold["model"], hold["item"]), ("login", "fable", self.a))
         status = factory.hold_summary(hold, store.load_config(self.path))
         self.assertTrue(status.startswith("on hold (login, model fable): "), status)
-        self.assertTrue(status.endswith('; "factory resume" ends it'), status)
+        self.assertIn(f"raised by {self.a} at groom", status)
+        self.assertTrue(status.endswith(f'to end it, take {self.a} out ("factory leave {self.a}") '
+                                        'or change the model its stage uses, then run '
+                                        '"factory resume"'), status)
         # The operator takes A out and resumes: the hold ends, and B runs.
         later = NOW + timedelta(days=1)
         factory.leave(self.path, self.a, now=later)
@@ -2535,6 +2596,18 @@ class HoldOnModelTest(Governed):
         self.assertEqual(self.state()["hold"], None)
         self.assertEqual(self.factory_of(self.a)["attempts"], {})
         self.assertNotIn("stage-failed", self.types())
+
+    def test_resume_alone_only_retries_a_model_that_never_answers(self):
+        run = self.route(lambda spec, now: refused_403() if spec["model"] == "fable" else None)
+        self.ticks(run, 2)
+        for n in range(3):
+            start = NOW + timedelta(hours=1 + n)
+            self.assertTrue(factory.resume(self.path, "cli", start)["holdCleared"])
+            seen = self.ticks(run, 3, start=start + timedelta(minutes=1))
+            self.assertIn((self.a, "held"), seen)           # the same item, the same hold
+            self.assertNotIn(self.b, [item for item, _ in seen])
+        self.assert_nothing_charged()
+        self.assertEqual(self.factory_of(self.b)["stage"], "groom")
 
     def test_resume_ends_a_hold_on_a_model(self):
         run = self.route(lambda spec, now: refused_403() if spec["model"] == "fable" else None)

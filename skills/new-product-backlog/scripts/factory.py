@@ -226,16 +226,25 @@ def held_model(hold):
 
 def hold_summary(hold: dict, cfg: dict) -> str:
     """One line for `factory status` and `doctor`: the hold, the model it was
-    raised on, and how it ends."""
+    raised on and the item run that raised it, and how it ends. For a hold an
+    item run raised on a model, `resume` alone only retries: the same item
+    raises it again if its model never answers, so the exit names the item."""
     model = held_model(hold)
+    item, stage = hold.get("item"), hold.get("stage")
+    by_item = bool(model) and isinstance(item, str) and bool(item)
     text = f"on hold ({hold.get('kind')}" + (f", model {model}" if model else "") + \
         f"): {hold.get('detail')}"
     if hold.get("kind") not in governor.PROBE_HOLDS:
         return text + '; run "factory resume" when it is fixed'
+    if by_item:
+        text += f"; raised by {item} at {stage}"
     if cfg["probe"]["enabled"]:
         text += f"; next check at {hold.get('nextProbeAt')}"
     else:                           # nothing probes: an item run tests it
         text += f"; an item run will test it after {hold.get('nextProbeAt')}"
+    if by_item:
+        return text + (f'; to end it, take {item} out ("factory leave {item}") or change the '
+                       'model its stage uses, then run "factory resume"')
     return text + ('; "factory resume" ends it' if model else "")
 
 
@@ -714,7 +723,7 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
     if work["kind"] == "probe" and outcome != "stopped":
         state["lastProbeDay"] = store.iso(now)[:10]
         state["probe"] = probe_record(done, finished, error)
-        verdict, dropped = _judge_suspect(path, cfg, state, hold, finished)
+        verdict, dropped = _judge_suspect(path, cfg, state, hold, finished, spec["model"])
     state["run"] = None
     started = not (done.get("exitCode") is None and not done.get("timedOut"))
     # Before the state write that clears the run record: a tick that dies in
@@ -750,14 +759,19 @@ def _unexplained(done, outcome) -> bool:
             and done.get("startError") != "cwd")
 
 
-def _judge_suspect(path, cfg, state, hold, now):
-    """After the probe: settle the failure waiting in state["suspect"]. The probe
-    passed: an ordinary failed attempt. It failed and set a hold: that explains
-    it, and nothing is counted. It failed and no hold came (the governor
-    failed): counted, the safe side. Returns (announce args or None, the
-    attempt-dropped fields or None). The caller saves the state."""
+def _judge_suspect(path, cfg, state, hold, now, model):
+    """After the probe on `model`: settle the failure waiting in
+    state["suspect"]. The probe passed on the suspect's own model: an ordinary
+    failed attempt. It passed on another model (the probe of a hold with no
+    model, say): the suspect's model is untested, so it keeps waiting, and the
+    next probe runs on its model. The probe failed and set a hold, on whichever
+    model: that explains it, and nothing is counted. It failed and no hold came
+    (the governor failed): counted, the safe side. Returns (announce args or
+    None, the attempt-dropped fields or None). The caller saves the state."""
     suspect = state.get("suspect")
     if not suspect:
+        return None, None
+    if state["probe"]["ok"] and _known_model(suspect.get("model")) not in (None, model):
         return None, None
     if state["probe"]["ok"] or hold is None:
         note = _settle(path, cfg, suspect, "failed", suspect.get("error") or "the run failed",

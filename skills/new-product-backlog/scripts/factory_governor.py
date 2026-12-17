@@ -31,6 +31,7 @@ MAX_UTILIZATION = 10
 OPERATOR_HOLDS = ("api-billing", "overage", "connectors",   # end only by the operator
                   "unverified")
 PROBE_HOLDS = ("limit", "login", "start", "service")        # end when a probe passes
+ONE_SCHEDULE = ("login", "start", "service")   # a change among these keeps the hold's schedule
 PROBE_WAITS = (10, 20, 40, 80, 160, 320)
 PROBE_WAIT_MAX = 360
 LIMIT_WAIT_MINUTES = 60
@@ -300,7 +301,11 @@ def hold_after(previous, found: dict, now: datetime) -> dict:
     """The hold record after a failure of kind found["kind"]."""
     now = now.astimezone(timezone.utc)
     kind = found["kind"]
-    same = isinstance(previous, dict) and previous.get("kind") == kind
+    before_kind = previous.get("kind") if isinstance(previous, dict) else None
+    # The same kind again, or a change among login, start and service (an outage
+    # whose probes alternate between 529 and a time-out, say), keeps the schedule
+    # lengthening. A change to or from limit or an operator hold starts afresh.
+    same = before_kind == kind or (before_kind in ONE_SCHEDULE and kind in ONE_SCHEDULE)
     before = previous.get("tries") if same else None
     tries = (int(before) if _number(before) and math.isfinite(before) else 0) + 1
     since = previous["since"] if same and previous.get("since") else store.iso(now)
