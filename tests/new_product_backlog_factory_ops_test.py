@@ -115,8 +115,7 @@ class StopTest(Project):
     def test_resume_ends_a_probe_hold_that_carries_a_model(self):
         for kind in ("limit", "login", "start", "service"):
             with self.subTest(kind=kind):
-                self.put_hold(kind, model="claude-fable-5-2", item="BL-001", stage="groom",
-                              failedOnModel=2)
+                self.put_hold(kind, model="claude-fable-5-2", item="BL-001", stage="groom")
                 state = store.load_state(self.path)
                 state["heldItems"] = {"BL-001": {"kind": kind, "count": 2},
                                       "BL-002": {"kind": "login", "count": 1}}

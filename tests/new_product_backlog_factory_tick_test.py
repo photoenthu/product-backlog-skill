@@ -2096,7 +2096,6 @@ class OutageTest(Governed):
         self.assertEqual({s["model"] for s in probes}, {"opus"})
         self.assertEqual(len(self.specs) - len(probes), 1)     # the item ran once
         self.assertGreater(self.state()["hold"]["tries"], 5)
-        self.assertGreater(self.state()["hold"]["failedOnModel"], factory.HELD_LIMIT)
 
         self.recovered = True
         later = NOW + timedelta(days=1, hours=7)               # past the next probe's time
@@ -2120,7 +2119,7 @@ class OutageTest(Governed):
         factory.absorb(self.path, store.load_config(self.path), state, good(), "opus", NOW, True)
         self.assertIsNone(state["hold"])
 
-    def test_a_hold_keeps_its_model_while_its_kind_is_unchanged(self):
+    def test_a_hold_keeps_its_model_whatever_its_kind(self):
         self.probed()
         run = self.model_down()
         self.go(run)
@@ -2134,15 +2133,6 @@ class OutageTest(Governed):
         # failing says nothing about whether opus answers.
         self.assertEqual((state["hold"]["kind"], state["hold"]["model"]), ("login", "opus"))
         self.assertEqual((state["hold"]["item"], state["hold"]["stage"]), (self.a, "groom"))
-
-    def test_a_doctors_probe_does_not_end_a_hold_whose_cross_check_is_due(self):
-        self.put_hold("login", next_probe=NOW)
-        state = self.state()
-        state["hold"].update(model="opus", item=self.a, stage="groom",
-                             failedOnModel=factory.HELD_LIMIT)
-        factory.absorb(self.path, store.load_config(self.path), state, good(), "haiku", NOW, True)
-        self.assertEqual(state["hold"]["kind"], "login")              # only the tick's cross-check
-        self.assertEqual(self.factory_of(self.a)["attempts"], {})
 
     def test_with_the_probe_off_a_stand_in_on_another_model_clears_the_count(self):
         # The scenario of exp_off_mixed2.py: opus returns HTTP 529 all day; items
@@ -2324,10 +2314,20 @@ class SuspectTest(Governed):
         self.assertEqual([(e["item"], e["hold"]) for e in self.of_type("attempt-dropped")],
                          [(self.a, "login")])
 
-    def test_a_suspect_older_than_a_day_is_counted_when_its_probe_cannot_run(self):
+    def test_a_stale_suspect_waits_while_an_operator_hold_is_in_force(self):
         self.stale_suspect()
-        self.put_hold("connectors")                 # an operator hold: the probe cannot run
+        self.put_hold("connectors")                 # the probe cannot run under it
         self.assertEqual(self.go(self.runner(good()))["outcome"], "hold")
+        self.assertEqual(self.state()["suspect"]["item"], self.a)
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        self.assertEqual(self.specs, [])
+
+    def test_a_suspect_older_than_a_day_is_counted_while_the_run_slot_is_busy(self):
+        self.stale_suspect()
+        other = self.root / "other" / "docs" / "backlog" / "product-backlog.json"
+        with machine.turn(other, "other", NOW, 10) as held:
+            self.assertTrue(held["held"])
+            self.assertEqual(self.go(self.runner(good()))["outcome"], "machine")
         self.assertIsNone(self.state()["suspect"])
         self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
         self.assertEqual(self.factory_of(self.a)["lastError"], "e")
@@ -2403,10 +2403,21 @@ class SuspectTest(Governed):
         self.assertEqual(self.factory_of(self.a)["attempts"], {})
 
 
-class RefusedModelTest(Governed):
-    """A hold must always be able to end. Item A's stage asks for a model the
-    account cannot use (every run on it, item and probe alike, is refused with
-    HTTP 403); the configured probe model works; item B is on another model."""
+def timed_out():
+    """A probe that used up its time limit: a CLI retrying an overloaded
+    model for longer than the probe's 120 s, say."""
+    return bad("the run timed out", timed_out=True, exitCode=None)
+
+
+def binary_missing():
+    return bad("claude not found", exitCode=None, startError="binary")
+
+
+class HoldOnModelTest(Governed):
+    """A hold raised on one model waits for that model: it is probed there on
+    the hold's schedule until it answers or the operator runs `factory resume`.
+    No probe on another model ends it, and nothing is ever charged for it.
+    Item A's stage runs on fable, item B's on sonnet; the probe model is haiku."""
 
     def setUp(self):
         super().setUp()
@@ -2415,66 +2426,121 @@ class RefusedModelTest(Governed):
         base = handler()
         self.stages = {"groom": dict(base, spec=lambda item, cfg, rp: dict(
             base["spec"](item, cfg, rp), model=models[item["id"]]))}
-        self.refused = {"fable"}
         self.probed()
 
-    def run_(self, spec, on_start=None, on_heartbeat=None):
-        self.specs.append(spec)
-        if spec["model"] in self.refused:
-            return refused_403()
-        if spec["prompt"] != factory.PROBE_PROMPT:
-            Path(spec["resultPath"]).write_text(json.dumps({"verdict": "stands"}))
-        return good()
+    def route(self, failure):
+        """A runner: `failure(spec, now)` returns a failed run or None (the
+        run works). Records every spec."""
+        def run(spec, on_start=None, on_heartbeat=None):
+            self.specs.append(spec)
+            done = failure(spec, self.now)
+            if done is not None:
+                return done
+            if spec["prompt"] != factory.PROBE_PROMPT:
+                Path(spec["resultPath"]).write_text(json.dumps({"verdict": "stands"}))
+            return good()
+        return run
 
     def probes(self):
         return [s["model"] for s in self.specs if s["prompt"] == factory.PROBE_PROMPT]
 
-    def ticks(self, count, start=NOW, until_item=None, every=None):
-        """Tick every 10 minutes; the (item or "probe", result) of each run."""
+    def ticks(self, run, count, start=NOW):
         seen = []
         for n in range(count):
-            now = start + timedelta(minutes=10 * n)
-            if every is not None:
-                every(n, now)
-            result = self.go(self.run_, now=now)
+            self.now = start + timedelta(minutes=10 * n)
+            result = self.go(run, now=self.now)
             if result["outcome"] == "ran":
                 seen.append((result["item"] or "probe", result["result"]))
-            if until_item is not None and result.get("item") == until_item:
-                break
         return seen
 
-    def test_the_cross_check_charges_the_item_and_the_queue_moves(self):
-        seen = self.ticks(24 * 6, until_item=self.b)
-        a, p = self.a, "probe"
-        cycle = [(a, "held"), (p, "failed"), (p, "failed"), (p, "failed"), (p, "ok")]
-        self.assertEqual(seen, cycle + cycle + [(self.b, "ok")])
-        self.assertEqual(self.probes(), ["fable"] * 3 + ["haiku"] + ["fable"] * 3 + ["haiku"])
-        cfg = store.load_config(self.path)
-        crossed = [s for s in self.specs if s["prompt"] == factory.PROBE_PROMPT
-                   and s["model"] == "haiku"]
-        for spec in crossed:                    # the same lean probe, on the configured model
-            self.assertEqual(spec, dict(factory.probe_spec(self.path, cfg),
-                                        sessionId=spec["sessionId"]))
-        row = self.factory_of(self.a)
-        self.assertEqual((row["stage"], row["attempts"]), ("parked", {"groom": 2}))
-        self.assertEqual(row["lastError"], "model fable refused while the account works: "
-                                           "the login was refused (HTTP 403)")
-        self.assertEqual([e["attempts"] for e in self.of_type("stage-failed")], [1])
-        self.assertEqual(len(self.of_type("item-parked")), 1)
-        passed = [(e["item"], e["stage"], e["kind"], e["model"], e["charged"])
-                  for e in self.of_type("cross-check-passed")]
-        self.assertEqual(passed, [(a, "groom", "login", "fable", True)] * 2)
-        self.assertEqual([e["by"] for e in self.of_type("hold-cleared")],
-                         ["cross-check", "cross-check"])
+    def assert_nothing_charged(self):
+        for item in (self.a, self.b):
+            self.assertEqual(self.factory_of(item)["attempts"], {}, item)
+        self.assertNotIn("stage-failed", self.types())
+        self.assertNotIn("item-parked", self.types())
+
+    def test_a_refused_model_holds_until_resume_and_nothing_is_charged(self):
+        # The reviewer's first scenario of round 2: every run on fable, item and
+        # probe alike, is refused with HTTP 403; haiku and sonnet work.
+        run = self.route(lambda spec, now: refused_403() if spec["model"] == "fable" else None)
+        seen = self.ticks(run, 24 * 6)
+        self.assertEqual(seen[0], (self.a, "held"))
+        self.assertTrue(all(r == ("probe", "failed") for r in seen[1:]), seen)
+        self.assertEqual(set(self.probes()), {"fable"})
+        self.assertGreater(len(self.probes()), 5)
+        self.assert_nothing_charged()
+        hold = self.state()["hold"]
+        self.assertEqual((hold["kind"], hold["model"], hold["item"]), ("login", "fable", self.a))
+        status = factory.hold_summary(hold, store.load_config(self.path))
+        self.assertTrue(status.startswith("on hold (login, model fable): "), status)
+        self.assertTrue(status.endswith('; "factory resume" ends it'), status)
+        # The operator takes A out and resumes: the hold ends, and B runs.
+        later = NOW + timedelta(days=1)
+        factory.leave(self.path, self.a, now=later)
+        self.assertTrue(factory.resume(self.path, "cli", later)["holdCleared"])
         self.assertIsNone(self.state()["hold"])
         self.assertEqual(self.state()["heldItems"], {})
-        self.assertEqual(self.factory_of(self.b)["stage"], "triage")
+        self.assertEqual([(e["kind"], e["by"]) for e in self.of_type("hold-cleared")],
+                         [("login", "cli")])
+        after = self.ticks(run, 2, start=later + timedelta(minutes=10))
+        self.assertEqual(after, [("probe", "ok"), (self.b, "ok")])   # the meter is read first
+        self.assertEqual(self.specs[-2]["model"], "haiku")
+
+    def test_an_outage_of_529s_and_probe_timeouts_on_one_model_is_never_charged(self):
+        # exp_outage_timeout.py: probes on fable alternate between 529 and a
+        # timeout (the hold flips between service and login); items get 529.
+        count = {"n": 0}
+
+        def failure(spec, now):
+            if spec["model"] != "fable":
+                return None
+            if spec["prompt"] == factory.PROBE_PROMPT:
+                count["n"] += 1
+                return timed_out() if count["n"] % 2 == 0 else overloaded(529)
+            return overloaded(529)
+        self.ticks(self.route(failure), 24 * 6)
+        self.assertEqual(set(self.probes()), {"fable"})
+        self.assertGreater(len(self.probes()), 5)
+        self.assert_nothing_charged()
+        self.assertEqual(self.state()["hold"]["model"], "fable")
+
+    def repaired(self, failing):
+        """Every model fails with `failing()` until two hours in (after three
+        failed probes on fable), then works."""
+        fixed = NOW + timedelta(hours=2)
+        return self.route(lambda spec, now: failing() if now < fixed else None)
+
+    def test_an_expired_login_repaired_after_some_hours_is_never_charged(self):
+        # exp_login_race.py: 401 on every model until the operator logs in again.
+        login_expired = lambda: bad("run failed: exit 1", result={
+            "type": "result", "is_error": True, "api_error_status": 401, "total_cost_usd": 0})
+        seen = self.ticks(self.repaired(login_expired), 18)
+        a, p = self.a, "probe"
+        self.assertEqual(seen, [(a, "held"), (p, "failed"), (p, "failed"), (p, "failed"),
+                                (p, "ok"), (a, "ok"), (self.b, "ok")])
+        self.assertEqual(self.probes(), ["fable"] * 4)       # the hold ends on its own model
+        self.assertEqual([e["by"] for e in self.of_type("hold-cleared")], ["probe"])
+        self.assertIsNone(self.state()["hold"])
+        self.assertEqual(self.factory_of(self.a), dict(self.factory_of(self.a), stage="triage",
+                                                       attempts={}))
+        self.assertNotIn("stage-failed", self.types())
+
+    def test_a_missing_binary_repaired_after_some_hours_is_never_charged(self):
+        # exp_start_race.py: claude is missing for every model until it is reinstalled.
+        seen = self.ticks(self.repaired(binary_missing), 18)
+        a, p = self.a, "probe"
+        self.assertEqual(seen, [(a, "held"), (p, "failed"), (p, "failed"), (p, "failed"),
+                                (p, "ok"), (a, "ok"), (self.b, "ok")])
+        self.assertEqual(self.probes(), ["fable"] * 4)
+        self.assertEqual(self.state()["hold"], None)
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        self.assertNotIn("stage-failed", self.types())
 
     def test_resume_ends_a_hold_on_a_model(self):
-        self.ticks(2)                           # A is held; the first probe on fable fails
+        run = self.route(lambda spec, now: refused_403() if spec["model"] == "fable" else None)
+        self.ticks(run, 2)                      # A is held; the first probe on fable fails
         hold = self.state()["hold"]
-        self.assertEqual((hold["model"], hold["failedOnModel"], hold["item"]),
-                         ("fable", 1, self.a))
+        self.assertEqual((hold["model"], hold["item"]), ("fable", self.a))
         self.assertEqual(self.state()["heldItems"], {self.a: {"kind": "login", "count": 1}})
         result = factory.resume(self.path, "editor", NOW + timedelta(minutes=11))
         self.assertTrue(result["holdCleared"])
@@ -2484,90 +2550,6 @@ class RefusedModelTest(Governed):
         self.assertEqual([(e["kind"], e["by"]) for e in self.of_type("hold-cleared")],
                          [("login", "editor")])
         self.assertEqual(self.factory_of(self.a)["attempts"], {})    # nothing is charged
-
-    def test_in_a_general_outage_the_cross_check_fails_and_nothing_is_charged(self):
-        self.refused = {"fable", "haiku", "sonnet"}
-        self.ticks(24 * 6)
-        self.assertEqual(self.probes()[:8],
-                         ["fable"] * 3 + ["haiku"] + ["fable"] * 3 + ["haiku"])
-        row = self.factory_of(self.a)
-        self.assertEqual((row["stage"], row["attempts"]), ("groom", {}))
-        hold = self.state()["hold"]
-        self.assertEqual((hold["kind"], hold["model"], hold["item"]), ("login", "fable", self.a))
-        self.assertEqual(self.of_type("cross-check-passed"), [])
-        self.assertNotIn("stage-failed", self.types())
-
-    def test_a_model_that_recovers_before_the_cross_check_ends_the_hold_free(self):
-        def heal(n, now):
-            if n == 4:                          # after two failed probes on fable
-                self.refused = set()
-        seen = self.ticks(9, every=heal)        # probes at 15:10, 15:30 and 16:10
-        a, p = self.a, "probe"
-        self.assertEqual(seen, [(a, "held"), (p, "failed"), (p, "failed"), (p, "ok"), (a, "ok")])
-        self.assertEqual(self.probes(), ["fable"] * 3)
-        self.assertIsNone(self.state()["hold"])
-        row = self.factory_of(self.a)
-        self.assertEqual((row["stage"], row["attempts"]), ("triage", {}))
-        self.assertEqual(self.of_type("cross-check-passed"), [])
-
-    def test_a_limit_or_service_hold_on_a_model_is_never_cross_checked(self):
-        # Both end by themselves (the window resets, the outage ends): they wait
-        # for the model, and are never charged to the item.
-        for n, kind in enumerate(("limit", "service")):
-            with self.subTest(kind=kind):
-                self.put_hold(kind, next_probe=NOW)
-                state = self.state()
-                state["hold"].update(model="fable", item=self.a, stage="groom",
-                                     failedOnModel=5)
-                store.save_state(self.path, state)
-                probe = self.go(self.run_)
-                self.assertEqual(probe["stage"], "probe")
-                self.assertEqual(self.probes()[n], "fable")
-                self.assertEqual(self.factory_of(self.a)["attempts"], {})
-
-    def test_the_cross_check_after_the_item_left_charges_nothing(self):
-        def out(n, now):
-            if n == 8:                          # after the third failed probe (16:10)
-                factory.leave(self.path, self.a, now=now)
-        seen = self.ticks(20, every=out)        # the cross-check is at 17:30
-        self.assertEqual(seen[:5], [(self.a, "held"), ("probe", "failed"), ("probe", "failed"),
-                                    ("probe", "failed"), ("probe", "ok")])
-        self.assertEqual(self.probes()[:4], ["fable"] * 3 + ["haiku"])
-        self.assertIsNone(self.state()["hold"])
-        self.assertIsNone(self.factory_of(self.a))
-        self.assertNotIn("stage-failed", self.types())
-        self.assertEqual([e["charged"] for e in self.of_type("cross-check-passed")], [False])
-        self.assertIn((self.b, "ok"), seen)
-
-    def test_a_stopped_cross_check_changes_nothing(self):
-        self.put_hold("login", next_probe=NOW)
-        state = self.state()
-        state["hold"].update(model="fable", item=self.a, stage="groom", failedOnModel=3)
-        store.save_state(self.path, state)
-        before = self.state()["hold"]
-
-        def run(spec, on_start=None, on_heartbeat=None):
-            store.set_stop(self.path, "test", NOW)
-            return self.run_(spec)
-        probe = self.go(run)
-        self.assertEqual((probe["stage"], probe["result"]), ("probe", "stopped"))
-        self.assertEqual(self.probes(), ["haiku"])
-        self.assertEqual(self.state()["hold"], before)
-        self.assertEqual(self.factory_of(self.a)["attempts"], {})
-
-    def test_a_suspects_failing_probe_leaves_a_hold_on_its_item(self):
-        silent = bad("claude exited 1: no such model")       # no result object
-
-        def run(spec, on_start=None, on_heartbeat=None):
-            self.specs.append(spec)
-            return silent if spec["model"] == "fable" else good()
-        first = self.go(run)
-        self.assertEqual((first["item"], first["result"]), (self.a, "awaiting-probe"))
-        probe = self.go(run, now=NOW + timedelta(minutes=10))
-        self.assertEqual((probe["stage"], probe["result"]), ("probe", "failed"))
-        hold = self.state()["hold"]
-        self.assertEqual((hold["model"], hold["item"], hold["stage"], hold["failedOnModel"]),
-                         ("fable", self.a, "groom", 1))
 
 
 if __name__ == "__main__":
