@@ -285,7 +285,10 @@ def load_state(backlog_path) -> dict:
     for key in ("refused", "run", "probe"):   # a bad hand edit must not fail every tick
         if not isinstance(state[key], dict):
             state[key] = None
-    state["hold"] = state["hold"] if isinstance(state["hold"], dict) else None
+    hold = state["hold"]
+    # A hold with no kind cannot be checked or cleared; an unknown kind is
+    # kept, for the operator's resume to clear.
+    state["hold"] = hold if isinstance(hold, dict) and isinstance(hold.get("kind"), str) else None
     if not isinstance(state["shareReported"], str):
         state["shareReported"] = None
     return state

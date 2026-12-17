@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import time
 from contextlib import contextmanager
@@ -123,22 +124,57 @@ EMPTY_METER = {"version": 1, "windows": {}, "byModel": {}, "overage": None, "sam
 
 def read_meter() -> dict:
     """meter.json from the machine folder: what the account's usage meter last
-    said (see factory_governor). A missing, unreadable or wrongly shaped file
-    gives an empty meter. Takes no lock: the file is replaced atomically."""
+    said (see factory_governor). A missing or unreadable file gives an empty
+    meter, and a damaged part of one is dropped (_clean_meter). Takes no
+    lock: the file is replaced atomically."""
     try:
         meter = json.loads((machine_dir() / "meter.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return copy.deepcopy(EMPTY_METER)
+    return _clean_meter(meter)
+
+
+def _finite_number(value) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def _text_or_none(value):
+    return value if isinstance(value, str) else None
+
+
+def _clean_meter(meter) -> dict:
+    """The meter with everything malformed dropped or mended, so that no
+    reader trusts a shape the file does not have. A hand edit or a torn
+    write must not cost an item a failed attempt."""
     if not isinstance(meter, dict):
         return copy.deepcopy(EMPTY_METER)
-    for key in ("windows", "byModel", "samples"):
-        if not isinstance(meter.get(key), dict):
-            return copy.deepcopy(EMPTY_METER)
-    if meter.get("overage") is not None and not isinstance(meter["overage"], dict):
-        return copy.deepcopy(EMPTY_METER)
-    meter.setdefault("version", 1)
-    meter.setdefault("overage", None)
-    return meter
+    windows = {}
+    for name, window in _dict(meter.get("windows")).items():
+        if not isinstance(window, dict) or not _finite_number(window.get("utilization")):
+            continue
+        status = window.get("status")
+        windows[name] = {"utilization": window["utilization"],
+                         "resetsAt": _text_or_none(window.get("resetsAt")),
+                         "status": status if isinstance(status, str) else "allowed",
+                         "at": _text_or_none(window.get("at"))}
+    by_model = {}
+    for name, entry in _dict(meter.get("byModel")).items():
+        names = entry.get("windows") if isinstance(entry, dict) else None
+        if isinstance(names, list) and all(isinstance(n, str) for n in names):
+            by_model[name] = entry
+    samples = {}
+    for name, kept in _dict(meter.get("samples")).items():
+        if isinstance(kept, list):
+            samples[name] = [s for s in kept if isinstance(s, dict)
+                             and _finite_number(s.get("usdPerPoint")) and s["usdPerPoint"] > 0]
+    overage = meter.get("overage")
+    return {"version": meter.get("version", 1), "windows": windows, "byModel": by_model,
+            "overage": overage if isinstance(overage, dict) else None, "samples": samples}
+
+
+def _dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
 
 
 def update_meter(change) -> dict:

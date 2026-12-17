@@ -183,6 +183,15 @@ class GovernorConfigTest(_Project):
         self.assertEqual(state["hold"], hold)
         self.assertEqual(state["shareReported"], "2026-12-17")
 
+    def test_a_hold_without_a_kind_is_reset_and_an_unknown_kind_kept(self):
+        store.ensure_dir(self.path)
+        for hold in ({}, {"detail": "x"}, {"kind": None}, {"kind": 5}, {"kind": ["login"]}):
+            store.state_path(self.path).write_text(json.dumps({"hold": hold}))
+            self.assertIsNone(store.load_state(self.path)["hold"], hold)
+        hold = {"kind": "nonsense", "detail": "by hand"}
+        store.state_path(self.path).write_text(json.dumps({"hold": hold}))
+        self.assertEqual(store.load_state(self.path)["hold"], hold)
+
 
 class StateTest(_Project):
     def test_fresh_state(self):

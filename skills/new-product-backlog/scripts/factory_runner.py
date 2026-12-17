@@ -159,7 +159,7 @@ class StreamReader:
     def _line(self, line: bytes) -> None:
         try:
             obj = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):    # deep nesting fits under the size limit
             return
         if not isinstance(obj, dict):
             return
@@ -188,7 +188,7 @@ def violation(reader, spec):
     for meter in (reader.meter, reader.first_meter):
         if meter is not None and meter.get("isUsingOverage") is True:
             return {"kind": "overage", "detail": "the run is spending extra-usage credits"}
-    allowed = spec.get("mcpServers", [])
+    allowed = spec.get("mcpServers") or []
     extra = [str(n) for n in reader.mcp_servers or [] if n not in allowed]
     if extra:
         return {"kind": "connectors",
@@ -279,8 +279,10 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     _kill(proc)
+                    reader.feed(out_f)          # what arrived since the last poll
                     return done(proc.returncode, True, None,
-                                f"timed out after {spec['timeoutSeconds']}s", _read_tail(err_f))
+                                f"timed out after {spec['timeoutSeconds']}s", _read_tail(err_f),
+                                violation(reader, spec))
                 try:
                     proc.wait(timeout=min(POLL_SECONDS, beat, remaining))
                     break
@@ -306,7 +308,6 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
             _killpg(proc, signal.SIGKILL)
             reader.feed(out_f)
             err = _read_tail(err_f)
-            too_large = os.fstat(out_f.fileno()).st_size > MAX_OUTPUT_BYTES
         except BaseException:
             _kill(proc)
             raise
@@ -323,4 +324,4 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
         error = f"run failed: {subtype if subtype != 'success' and subtype else 'exit ' + str(proc.returncode)}"
     if found is not None and error is None:
         error = found["detail"]
-    return done(proc.returncode, False, result, error, err, found, too_large)
+    return done(proc.returncode, False, result, error, err, found)   # tooLarge: only when killed

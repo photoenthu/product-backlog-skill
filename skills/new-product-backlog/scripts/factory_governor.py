@@ -15,6 +15,7 @@ The meter is the machine folder's meter.json (see factory_machine).
 """
 from __future__ import annotations
 
+import math
 import statistics
 from datetime import datetime, timedelta, timezone
 
@@ -107,11 +108,15 @@ def record(meter: dict, reading: dict, model: str, at: datetime) -> None:
     meter["overage"] = {"status": overage["status"], "using": overage["using"], "at": stamp}
 
 
+def _dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
 def governing(meter: dict, model: str) -> list:
     """The windows that govern a model: those its last reading carried, else
     seven_day if on file, else every window on file."""
-    on_file = meter.get("windows", {})
-    entry = meter.get("byModel", {}).get(family(model))
+    on_file = _dict(meter.get("windows"))
+    entry = _dict(meter.get("byModel")).get(family(model))
     names = entry.get("windows") if isinstance(entry, dict) else None
     if isinstance(names, list) and names:
         kept = [n for n in names if n in on_file]
@@ -205,7 +210,7 @@ def add_samples(meter: dict, samples: list, model: str, at: datetime) -> None:
 def rate(meter: dict, gov_cfg: dict, window: str) -> dict:
     """What a point of a window costs: the operator's figure, else the median
     of the last SAMPLES_USED samples (once there are SAMPLES_NEEDED), else None."""
-    samples = meter.get("samples", {}).get(window)
+    samples = _dict(meter.get("samples")).get(window)
     samples = samples if isinstance(samples, list) else []
     count = len(samples)
     by_hand = (gov_cfg or {}).get("ratePerPoint")
@@ -284,7 +289,8 @@ def hold_after(previous, found: dict, now: datetime) -> dict:
     now = now.astimezone(timezone.utc)
     kind = found["kind"]
     same = isinstance(previous, dict) and previous.get("kind") == kind
-    tries = previous["tries"] + 1 if same and _number(previous.get("tries")) else 1
+    before = previous.get("tries") if same else None
+    tries = (int(before) if _number(before) and math.isfinite(before) else 0) + 1
     since = previous["since"] if same and previous.get("since") else store.iso(now)
     until = found.get("until")
     next_probe = None
@@ -310,36 +316,50 @@ def threshold(gov_cfg: dict, window: str) -> int:
     return reserve["fiveHour"] if window.startswith("five_hour") else reserve["weekly"]
 
 
+def _read_at(window):
+    """When a window was read, or None when that is missing or unreadable (a
+    reading of unknown age is stale)."""
+    try:
+        return store.parse_iso(window["at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def fresh(meter: dict, names: list, now: datetime, max_age_minutes: int) -> bool:
     """True when names is not empty and every named window was read recently."""
     if not names:
         return False
     limit = timedelta(minutes=max_age_minutes)
+    windows = _dict(meter.get("windows"))
     for name in names:
-        try:
-            at = store.parse_iso(meter["windows"][name]["at"])
-        except (KeyError, TypeError, ValueError):
-            return False
-        if now - at > limit:
+        at = _read_at(windows.get(name))
+        if at is None or now - at > limit:
             return False
     return True
 
 
 def reserve_problem(meter: dict, gov_cfg: dict, model: str, now: datetime, spent_since=None):
     """Why the account reserve forbids a run of this model, or None. A stale
-    reading is still used; freshness is the caller's business."""
+    reading is still used; freshness is the caller's business. A reading of
+    unknown age is used as it stands: no spend is added to it, since there is
+    no time to count the spend from."""
+    windows = _dict(meter.get("windows"))
     for name in governing(meter, model):
-        window = meter["windows"][name]
+        window = windows.get(name)
+        if not isinstance(window, dict):
+            continue
         resets = window.get("resetsAt")
         try:
             if resets is not None and store.parse_iso(resets) <= now:
                 continue            # it has reset: the reading says nothing
-        except ValueError:
+        except (TypeError, ValueError):
             pass
         if window.get("status") == "rejected":
             return "%s is at its limit until %s" % (name, resets)
+        if not _number(window.get("utilization")):
+            continue
         percent = window["utilization"] * 100
-        if spent_since is not None:
+        if spent_since is not None and _read_at(window) is not None:
             usd_per_point = rate(meter, gov_cfg, name)["usdPerPoint"]
             if usd_per_point:
                 percent += spent_since(name, window["at"]) / usd_per_point

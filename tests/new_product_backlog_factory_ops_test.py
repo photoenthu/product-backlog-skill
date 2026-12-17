@@ -113,6 +113,30 @@ class StopTest(Project):
         self.assertEqual(store.load_state(self.path)["hold"]["kind"], "connectors")
         self.assertIsNone(store.stopped(self.path))       # the stop switch is still cleared
 
+    def test_resume_with_no_hold_to_clear_does_not_wait_for_a_running_tick(self):
+        store.set_stop(self.path, "editor", NOW)
+        for kind in (None, "login"):            # no hold; a hold only a probe ends
+            with self.subTest(kind=kind):
+                if kind:
+                    self.put_hold(kind)
+                with store.tick_lock(self.path) as held:
+                    self.assertTrue(held)
+                    started = time.monotonic()
+                    result = factory.resume(self.path, "editor", NOW)
+                    took = time.monotonic() - started
+                self.assertEqual((result["holdCleared"], result["busy"]), (False, False))
+                self.assertLess(took, 0.5)
+        self.assertIsNone(store.stopped(self.path))
+        self.assertEqual(store.load_state(self.path)["hold"]["kind"], "login")
+
+    def test_resume_clears_a_hold_of_an_unknown_kind(self):
+        self.put_hold("nonsense")           # a hand edit: nothing else would ever clear it
+        self.assertEqual(factory.resume(self.path, "editor", NOW)["holdCleared"], True)
+        self.assertIsNone(store.load_state(self.path)["hold"])
+        cleared = [(e["kind"], e["by"]) for e in events.recent(self.path, 50)
+                   if e["type"] == "hold-cleared"]
+        self.assertEqual(cleared, [("nonsense", "editor")])
+
     def test_resume_on_a_project_without_a_factory_creates_nothing(self):
         self.assertEqual(factory.resume(self.path, "editor", NOW),
                          {"stopped": False, "cleared": False, "holdCleared": False,

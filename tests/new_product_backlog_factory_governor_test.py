@@ -451,6 +451,16 @@ class HoldScheduleTest(unittest.TestCase):
         hold = gov.hold_after(None, found, self.NOW)
         self.assertEqual(hold["nextProbeAt"], "2026-12-17T12:10:00Z")
 
+    def test_tries_is_always_a_whole_number(self):
+        found = {"kind": "login", "detail": "d", "until": None}
+        for stored, tries in ((2.0, 3), (2.7, 3), ("3", 1), (True, 1), (None, 1),
+                              (float("nan"), 1), (float("inf"), 1)):
+            with self.subTest(stored=stored):
+                prev = {"kind": "login", "since": "2026-12-17T11:00:00Z", "tries": stored}
+                hold = gov.hold_after(prev, found, self.NOW)
+                self.assertEqual(hold["tries"], tries)
+                self.assertIs(type(hold["tries"]), int)
+
     def test_later_of_until_and_wait_for_other_kinds(self):
         found = {"kind": "service", "detail": "d", "until": "2026-12-17T14:00:00Z"}
         self.assertEqual(gov.hold_after(None, found, self.NOW)["nextProbeAt"],
@@ -482,6 +492,15 @@ class ThresholdFreshTest(unittest.TestCase):
         self.assertFalse(gov.fresh(meter, ["seven_day"], NOW, 4))
         self.assertFalse(gov.fresh(meter, [], NOW, 30))
         self.assertFalse(gov.fresh(meter, ["seven_day", "gone"], NOW, 30))
+
+    def test_a_window_without_a_usable_time_is_stale(self):
+        for at in (None, "yesterday", 5):
+            meter = meter_of(seven_day=(0.1, RESET, "allowed"))
+            meter["windows"]["seven_day"]["at"] = at
+            self.assertFalse(gov.fresh(meter, ["seven_day"], NOW, 30), at)
+        for meter in ({}, {"windows": None}, {"windows": {"seven_day": 5}},
+                      {"windows": {"seven_day": {"utilization": 0.1}}}):
+            self.assertFalse(gov.fresh(meter, ["seven_day"], NOW, 30), meter)
 
 
 class ReserveTest(unittest.TestCase):
@@ -529,6 +548,38 @@ class ReserveTest(unittest.TestCase):
 
     def test_empty_meter_passes(self):
         self.assertIsNone(gov.reserve_problem(meter_of(), CFG, "haiku", NOW))
+
+    def test_a_reading_without_a_usable_time_is_used_but_adds_no_spend(self):
+        cfg = dict(CFG, ratePerPoint={"seven_day": 2.0})
+
+        def spent(name, at):
+            raise AssertionError("the ledger was asked from an unknown time")
+
+        for at in (None, "yesterday", 5):
+            with self.subTest(at=at):
+                meter = meter_of(seven_day=(0.78, RESET, "allowed"))
+                meter["windows"]["seven_day"]["at"] = at
+                self.assertIsNone(gov.reserve_problem(meter, cfg, "haiku", NOW, spent))
+                meter["windows"]["seven_day"]["utilization"] = 0.85     # still read
+                self.assertIn("is at 85% ", gov.reserve_problem(meter, cfg, "haiku", NOW, spent))
+        meter = meter_of(seven_day=(0.85, RESET, "allowed"))
+        del meter["windows"]["seven_day"]["at"]
+        self.assertIn("is at 85% ", gov.reserve_problem(meter, cfg, "haiku", NOW, spent))
+
+    def test_missing_keys_never_raise(self):
+        for meter in ({}, {"windows": None, "byModel": None},
+                      {"windows": {"seven_day": 5}},
+                      {"windows": {"seven_day": {}}},
+                      {"windows": {"seven_day": {"utilization": "x"}}},
+                      {"windows": {"seven_day": {"utilization": 0.1}}, "byModel": {"haiku": 3}},
+                      {"windows": {"seven_day": {"utilization": 0.1}},
+                       "byModel": {"haiku": {"windows": "seven_day"}}},
+                      {"windows": {"seven_day": {"utilization": 0.1,
+                                                 "at": "2026-12-17T11:55:00Z"}},
+                       "samples": None}):
+            with self.subTest(meter=meter):
+                self.assertIsNone(gov.reserve_problem(meter, CFG, "haiku", NOW,
+                                                      lambda n, a: 0.0))
 
 
 class ShareTest(unittest.TestCase):

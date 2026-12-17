@@ -32,7 +32,8 @@ def _req(method, url, body=None):
         with urllib.request.urlopen(r) as resp:
             return resp.status, json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read().decode())
+        with e:                 # an HTTPError holds the response open until closed
+            return e.code, json.loads(e.read().decode())
 
 
 class ServerTest(unittest.TestCase):
@@ -49,6 +50,7 @@ class ServerTest(unittest.TestCase):
 
     def tearDown(self):
         self.httpd.shutdown()
+        self.httpd.server_close()
         self.dir.cleanup()
 
     def test_get_backlog_and_schema(self):
@@ -103,7 +105,8 @@ def _raw_get(url):
         with urllib.request.urlopen(url) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
+        with e:
+            return e.code, e.read()
 
 
 class FileServeTest(unittest.TestCase):
@@ -146,6 +149,7 @@ class FileServeTest(unittest.TestCase):
 
     def tearDown(self):
         self.httpd.shutdown()
+        self.httpd.server_close()
         self.dir.cleanup()
         self.outside.cleanup()
 
@@ -241,6 +245,7 @@ class FileServeTest(unittest.TestCase):
                 ctype = resp.headers.get("Content-Type", "")
                 nosniff = resp.headers.get("X-Content-Type-Options", "")
         except urllib.error.HTTPError as e:
+            e.close()
             self.fail(f"unexpected {e.code}")
         self.assertIn("text/plain", ctype)
         self.assertEqual(nosniff, "nosniff")

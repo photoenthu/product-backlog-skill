@@ -353,6 +353,15 @@ class UpkeepTest(_Project):
 
 
 class SpanTest(_Project):
+    def test_a_file_whose_name_is_not_a_monthly_log_is_skipped(self):
+        finished(self.path, utc(2026, 12, 2))
+        real = events._live_files(self.path)
+        odd = self.dir / "notes.txt"
+        odd.write_text("{}\n")
+        with mock.patch.object(events, "_live_files", return_value=[odd] + real):
+            got = events.span(self.path, utc(2026, 12, 1), utc(2026, 12, 3))
+        self.assertEqual([e["ts"] for e in got], ["2026-12-02T00:00:00Z"])
+
     def test_one_month(self):
         for day in (1, 5, 9):
             finished(self.path, utc(2026, 12, day, 6))

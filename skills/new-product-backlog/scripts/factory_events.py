@@ -130,7 +130,7 @@ def span(backlog_path, start: datetime, end: datetime) -> list:
     out: list = []
     for path in reversed(_live_files(backlog_path)):
         match = _LIVE.match(path.name)
-        if not first <= (int(match.group(1)), int(match.group(2))) <= last:
+        if match is None or not first <= (int(match.group(1)), int(match.group(2))) <= last:
             continue
         for event in _read(path):
             ts = event.get("ts")

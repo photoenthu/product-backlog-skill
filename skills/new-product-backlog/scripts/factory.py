@@ -11,7 +11,8 @@ code that a test can drive with a fake.
      or to read a stale meter before an item runs), else the next item whose
      stage has a handler
   5. refuse while the factory is on hold, except for the probe that can end
-     the hold
+     the hold (with the probe switched off, an item run stands in for it
+     once the probe would have been due)
   6. refuse if a blackout window is open, or would open during the run
   7. for an item: refuse if the account's reserve is reached, or the
      project's share of it is spent (factory_governor.py)
@@ -32,6 +33,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -125,21 +127,29 @@ def absorb(path, cfg, state, done, model, now, is_probe):
             _quiet_event(path, "hold-set", now, kind=found["kind"],
                          detail=state["hold"]["detail"], until=state["hold"]["until"])
         return state["hold"]
-    if (is_probe and probe_verdict(done)[0] and isinstance(previous, dict)
-            and previous.get("kind") in governor.PROBE_HOLDS):
+    if not (isinstance(previous, dict) and previous.get("kind") in governor.PROBE_HOLDS):
+        return None
+    if is_probe and probe_verdict(done)[0]:
         state["hold"] = None
         _quiet_event(path, "hold-cleared", now, kind=previous["kind"], by="probe")
+    elif not is_probe and isinstance(done.get("result"), dict) and done["result"]:
+        # Only with the probe switched off does an item run pass a probe hold
+        # (_passes_hold). It started, reached the service and was not turned
+        # away, which is what the probe would have shown.
+        state["hold"] = None
+        _quiet_event(path, "hold-cleared", now, kind=previous["kind"], by="run")
     return None
 
 
 def _quiet_event(path, type_: str, now, **fields) -> None:
     """An event from absorb(). It runs before the item's row is written, so a
     log that cannot be written must not end the tick there and turn the run
-    into a recovered failure; the state still carries the hold."""
+    into a recovered failure; the state still carries the hold. The failure
+    goes to stderr, which launchd keeps in launchd.log."""
     try:
         events.append(path, type_, now=now, **fields)
-    except OSError:
-        pass
+    except OSError as e:
+        print(f"factory: could not write the event log: {e}", file=sys.stderr)
 
 
 def tick(backlog_path, runner=None, now: datetime | None = None,
@@ -190,15 +200,12 @@ def _admit(path, cfg, state, runner, clock, stages) -> dict:
     stop = store.stopped(path)
     if stop is not None:
         return _refuse(path, state, now, "stopped", f"stopped by {stop['by']}")
-    _end_hold_by_time(path, cfg, state, now)
     work = _next_work(path, cfg, state, now, stages)
     if work is None:
         state["refused"] = None
         return {"outcome": "idle"}
     hold = state.get("hold")
-    if hold is not None and not (work["kind"] == "probe"
-                                 and hold.get("kind") in governor.PROBE_HOLDS):
-        # The probe is how a probe hold ends, so it alone goes on.
+    if hold is not None and not _passes_hold(cfg, hold, work, now):
         return _refuse(path, state, now, "hold", f"{hold.get('kind')}: {hold.get('detail')}")
     block = windows.blocks(cfg["blackout"], now, work["spec"]["timeoutSeconds"])
     if block is not None:
@@ -230,15 +237,18 @@ def _hold_probe_due(hold: dict, now) -> bool:
         return True
 
 
-def _end_hold_by_time(path, cfg, state, now) -> None:
-    """With the probe switched off nothing else can end a probe hold, so it
-    ends when its next probe would have been due."""
-    hold = state.get("hold")
-    if (cfg["probe"]["enabled"] or not isinstance(hold, dict)
-            or hold.get("kind") not in governor.PROBE_HOLDS or not _hold_probe_due(hold, now)):
-        return
-    state["hold"] = None
-    events.append(path, "hold-cleared", now=now, kind=hold["kind"], by="time")
+def _passes_hold(cfg, hold: dict, work: dict, now) -> bool:
+    """Whether this work goes on while the factory is on hold. Only a probe
+    hold is ever passed, by the run that can end it: the probe (it is work
+    only when the hold's schedule makes it due). With the probe switched off,
+    an item run stands in for the probe once the next probe would have been
+    due; absorb() then ends the hold, or a new failure of the same kind lengthens
+    it, exactly as for a probe."""
+    if hold.get("kind") not in governor.PROBE_HOLDS:
+        return False
+    if work["kind"] == "probe":
+        return True
+    return not cfg["probe"]["enabled"] and _hold_probe_due(hold, now)
 
 
 def _budget(path, cfg, state, now, work):
@@ -250,8 +260,10 @@ def _budget(path, cfg, state, now, work):
     fam = governor.family(model)
 
     def spent_since(name, at):
+        # From the second after the reading: absorb() stamps the reading with
+        # the second its run finished, so that run is already in it.
         try:
-            start = store.parse_iso(at)
+            start = store.parse_iso(at) + timedelta(seconds=1)
         except (TypeError, ValueError):
             return 0.0
         return governor.ledger(path, start, now).get(fam, {}).get("costUsd", 0.0)
@@ -729,16 +741,17 @@ def resume(backlog_path, by: str, now: datetime | None = None) -> dict:
     """Clear the stop switch, and a hold that only the operator can end.
 
     The hold is in the state, which a running tick writes back when it ends,
-    so it is cleared only under the tick lock. `busy: True` means a tick kept
-    the lock throughout and the hold could not be checked. Never takes the
-    backlog's write lock."""
+    so it is cleared only under the tick lock. The lock is asked for only
+    when the state, read first without it, holds such a hold. `busy: True`
+    means a tick kept the lock throughout and the hold could not be cleared.
+    Never takes the backlog's write lock."""
     path = Path(backlog_path).resolve()
     now = now or store.now_utc()
     cleared = store.clear_stop(path)
     if cleared:
         events.append(path, "resumed", now=now, by=by)
     hold_cleared, busy = False, False
-    if store.factory_dir(path).is_dir():     # no factory folder: no state, no hold
+    if _operator_clears(store.load_state(path).get("hold")):    # reads only; creates nothing
         busy = True
         for attempt in range(RESUME_LOCK_TRIES):
             with store.tick_lock(path) as held:
@@ -751,12 +764,19 @@ def resume(backlog_path, by: str, now: datetime | None = None) -> dict:
     return {"stopped": False, "cleared": cleared, "holdCleared": hold_cleared, "busy": busy}
 
 
+def _operator_clears(hold) -> bool:
+    """Whether resume clears this hold: any kind a probe does not end. That is
+    api-billing, overage and connectors, and also a kind nothing knows (a hand
+    edit), which nothing else would ever clear."""
+    return isinstance(hold, dict) and hold.get("kind") not in governor.PROBE_HOLDS
+
+
 def _clear_operator_hold(path, by: str, now) -> bool:
-    """Clear an api-billing, overage or connectors hold. The caller holds the
-    tick lock. True if one was cleared."""
+    """Clear a hold that resume clears (_operator_clears), read again under
+    the tick lock, which the caller holds. True if one was cleared."""
     state = store.load_state(path)
     hold = state.get("hold")
-    if not isinstance(hold, dict) or hold.get("kind") not in governor.OPERATOR_HOLDS:
+    if not _operator_clears(hold):
         return False
     state["hold"] = None
     store.save_state(path, state)

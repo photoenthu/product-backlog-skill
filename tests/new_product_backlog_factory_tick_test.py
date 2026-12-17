@@ -1,5 +1,7 @@
 """factory.tick: admission, the daily probe, recovery, upkeep and the stage
 engine. No real run is ever started: every test hands tick a fake runner."""
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -1337,6 +1339,38 @@ class MeterTest(Governed):
         self.assertFalse((self.machine_dir / "meter.json").exists())
         self.assertEqual(self.of_type("meter-read"), [])
 
+    def test_a_damaged_meter_file_costs_the_item_no_attempt(self):
+        self.probed()
+        self.machine_dir.mkdir(parents=True, exist_ok=True)
+        (self.machine_dir / "meter.json").write_text(json.dumps({
+            "version": 1, "byModel": {}, "overage": None,
+            "windows": {"seven_day": 5},
+            "samples": {"seven_day": ["junk", {"usdPerPoint": "x"}]}}))
+        result = self.go(self.writes(done=good(meter=info(0.3))))
+        self.assertEqual((result["outcome"], result["item"], result["result"]),
+                         ("ran", self.a, "ok"))
+        self.assertEqual(self.factory_of(self.a)["stage"], "triage")
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        meter = self.meter()
+        self.assertEqual(meter["windows"]["seven_day"]["utilization"], 0.3)
+        self.assertEqual(meter["samples"], {"seven_day": []})
+
+    def test_an_event_that_cannot_be_written_is_said_on_stderr(self):
+        self.probed()
+        real = events.append
+
+        def append(path, type_, now=None, **fields):
+            if type_ == "meter-read":
+                raise OSError("disk full")
+            return real(path, type_, now=now, **fields)
+
+        err = io.StringIO()
+        with mock.patch.object(events, "append", append), contextlib.redirect_stderr(err):
+            result = self.go(self.writes(done=good(meter=info(0.3))))
+        self.assertEqual((result["item"], result["result"]), (self.a, "ok"))
+        self.assertEqual(self.factory_of(self.a)["stage"], "triage")
+        self.assertEqual(err.getvalue(), "factory: could not write the event log: disk full\n")
+
 
 class HoldTest(Governed):
     def test_a_failed_probe_holds_until_a_later_probe_passes(self):
@@ -1439,8 +1473,11 @@ class HoldTest(Governed):
 
         done = login_refused()
         done["meter"] = info(0.3)
-        with mock.patch.object(events, "append", append):
+        err = io.StringIO()
+        with mock.patch.object(events, "append", append), contextlib.redirect_stderr(err):
             result = self.go(self.runner(done))
+        self.assertEqual(err.getvalue().splitlines(),
+                         ["factory: could not write the event log: disk full"] * 2)
         self.assertEqual(result["result"], "held")
         self.assertEqual(self.state()["hold"]["kind"], "login")
         self.assertIsNone(self.state()["run"])
@@ -1461,13 +1498,39 @@ class HoldTest(Governed):
         self.assertEqual(self.state()["hold"]["kind"], "limit")
         self.assertEqual(self.of_type("run-finished")[-1]["hold"], "limit")
 
-    def test_with_the_probe_off_a_probe_hold_ends_at_its_time(self):
+    def test_with_the_probe_off_a_probe_hold_lets_an_item_run_at_its_time(self):
         self.configure(probe=NO_PROBE)
         self.put_hold("login", next_probe=NOW + timedelta(minutes=10))
         self.assertEqual(self.go(now=NOW + timedelta(minutes=5))["outcome"], "hold")
         self.assertEqual(self.go(now=NOW + timedelta(minutes=11))["item"], self.a)
         cleared = self.of_type("hold-cleared")
-        self.assertEqual([(e["kind"], e["by"]) for e in cleared], [("login", "time")])
+        self.assertEqual([(e["kind"], e["by"]) for e in cleared], [("login", "run")])
+
+    def test_with_the_probe_off_the_wait_still_grows(self):
+        self.configure(probe=NO_PROBE)
+        first = self.go(self.runner(login_refused()))
+        self.assertEqual((first["item"], first["result"]), (self.a, "held"))
+        hold = self.state()["hold"]
+        self.assertEqual((hold["kind"], hold["tries"], hold["nextProbeAt"]),
+                         ("login", 1, store.iso(NOW + timedelta(minutes=10))))
+        self.assertEqual(self.go(now=NOW + timedelta(minutes=5))["outcome"], "hold")
+
+        second = self.go(self.runner(login_refused()), now=NOW + timedelta(minutes=11))
+        self.assertEqual((second["item"], second["result"]), (self.a, "held"))
+        hold = self.state()["hold"]
+        self.assertEqual((hold["kind"], hold["tries"], hold["nextProbeAt"]),
+                         ("login", 2, store.iso(NOW + timedelta(minutes=31))))
+        self.assertEqual(self.go(now=NOW + timedelta(minutes=25))["outcome"], "hold")
+        self.assertEqual(self.of_type("hold-cleared"), [])
+
+        third = self.go(now=NOW + timedelta(minutes=32))
+        self.assertEqual((third["item"], third["result"]), (self.a, "ok"))
+        self.assertIsNone(self.state()["hold"])
+        self.assertEqual(self.factory_of(self.a)["stage"], "triage")
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        cleared = self.of_type("hold-cleared")
+        self.assertEqual([(e["kind"], e["by"]) for e in cleared], [("login", "run")])
+        self.assertEqual(len(self.specs), 3)
 
     def test_with_the_probe_off_an_operator_hold_stays(self):
         self.configure(probe=NO_PROBE)
@@ -1528,6 +1591,43 @@ class ReserveTest(Governed):
         self.probed()
         self.put_meter(0.5)
         self.assertEqual(self.go()["item"], self.a)
+
+    def rate_and_reserve(self):
+        """$0.50 a point of seven_day, so $5 is 10 points; the reserve at 80%."""
+        self.configure_governor(ratePerPoint={"seven_day": 0.5},
+                                reserve={"weekly": 80, "fiveHour": 90})
+
+    @staticmethod
+    def opus_run(util, cost=5.0):
+        """An item run that spent `cost` dollars on opus and read `util`."""
+        return good(meter=info(util), result={
+            "type": "result", "subtype": "success", "is_error": False, "result": "OK",
+            "total_cost_usd": cost, "modelUsage": {"claude-opus-5": {"costUSD": cost}}})
+
+    def test_the_run_that_produced_the_reading_is_not_counted_again(self):
+        self.probed()
+        self.rate_and_reserve()
+        b = self.add("B")
+        first = self.go(self.writes(done=self.opus_run(0.72)))
+        self.assertEqual((first["item"], first["result"]), (self.a, "ok"))
+        self.assertEqual(self.meter()["windows"]["seven_day"]["at"], store.iso(NOW))
+        # 72% already includes that run's $5: it must not be added again (82%).
+        second = self.go(now=NOW + timedelta(minutes=1))
+        self.assertEqual((second["outcome"], second.get("item"), second.get("detail")),
+                         ("ran", b, None))
+
+    def test_a_run_that_finished_after_the_reading_is_added_to_it(self):
+        self.probed()
+        self.rate_and_reserve()
+        taken = NOW - timedelta(minutes=2)
+        self.put_meter(0.72, at=taken)
+        events.append(self.path, "run-finished", now=taken + timedelta(seconds=1),
+                      stage="groom", model="opus", outcome="ok",
+                      usage={"claude-opus-5": {"costUSD": 5.0}})
+        result = self.go()
+        self.assertEqual(result["outcome"], "reserve")
+        self.assertIn("seven_day is at 82%", result["detail"])
+        self.assertEqual(self.specs, [])
 
 
 class ShareTest(Governed):

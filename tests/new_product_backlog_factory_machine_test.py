@@ -80,15 +80,65 @@ class MeterTest(Machine):
             self.assertEqual(machine.read_meter(), machine.EMPTY_METER, text)
 
     def test_update_meter_writes_returns_and_accumulates(self):
+        window = {"utilization": 0.1, "resetsAt": "2026-12-20T06:00:00Z",
+                  "status": "allowed", "at": "2026-12-14T15:00:00Z"}
+
         def first(meter):
-            meter["windows"]["seven_day"] = {"utilization": 0.1}
+            meter["windows"]["seven_day"] = dict(window)
 
         got = machine.update_meter(first)
-        self.assertEqual(got["windows"], {"seven_day": {"utilization": 0.1}})
+        self.assertEqual(got["windows"], {"seven_day": window})
         self.assertEqual(json.loads((self.dir / "meter.json").read_text()), got)
         seen = []
         machine.update_meter(lambda meter: seen.append(dict(meter["windows"])))
-        self.assertEqual(seen, [{"seven_day": {"utilization": 0.1}}])
+        self.assertEqual(seen, [{"seven_day": window}])
+
+    def put(self, **parts):
+        meter = {"version": 1, "windows": {}, "byModel": {}, "overage": None, "samples": {}}
+        meter.update(parts)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / "meter.json").write_text(json.dumps(meter))
+
+    def test_malformed_windows_are_dropped_or_mended(self):
+        self.put(windows={
+            "a": 5, "b": {"utilization": "x"}, "c": {"utilization": True}, "d": {},
+            "e": {"utilization": 0.5, "resetsAt": 3, "status": None, "at": ["x"]},
+            "f": {"utilization": 1, "resetsAt": "R", "status": "rejected", "at": "T"}})
+        self.assertEqual(machine.read_meter()["windows"], {
+            "e": {"utilization": 0.5, "resetsAt": None, "status": "allowed", "at": None},
+            "f": {"utilization": 1, "resetsAt": "R", "status": "rejected", "at": "T"}})
+
+    def test_malformed_by_model_entries_are_dropped(self):
+        self.put(byModel={"a": 3, "b": {"windows": "seven_day"}, "c": {"windows": [1]},
+                          "d": {}, "e": {"at": "T", "windows": ["seven_day"]}})
+        self.assertEqual(machine.read_meter()["byModel"],
+                         {"e": {"at": "T", "windows": ["seven_day"]}})
+
+    def test_only_usable_samples_are_kept(self):
+        good = {"at": "T", "usdPerPoint": 0.5, "model": "opus"}
+        self.put(samples={"a": "junk", "b": ["junk", {"usdPerPoint": "x"}, {"usdPerPoint": 0},
+                                             {"usdPerPoint": -1}, {"usdPerPoint": True},
+                                             {}, good, {"usdPerPoint": 2}]})
+        self.assertEqual(machine.read_meter()["samples"],
+                         {"b": [good, {"usdPerPoint": 2}]})
+        (self.dir / "meter.json").write_text(
+            '{"samples": {"b": [{"usdPerPoint": NaN}, {"usdPerPoint": Infinity}]}}')
+        self.assertEqual(machine.read_meter()["samples"], {"b": []})
+
+    def test_an_overage_that_is_not_an_object_is_none(self):
+        for overage in (3, "x", [1], None):
+            self.put(overage=overage, windows={"a": {"utilization": 0.1}})
+            meter = machine.read_meter()
+            self.assertIsNone(meter["overage"], overage)
+            self.assertIn("a", meter["windows"])     # the rest is kept
+
+    def test_update_meter_hands_the_change_a_clean_meter(self):
+        self.put(windows={"a": 5}, samples={"b": ["junk"]})
+        seen = []
+        machine.update_meter(lambda meter: seen.append((dict(meter["windows"]),
+                                                        dict(meter["samples"]))))
+        self.assertEqual(seen, [({}, {"b": []})])
+        self.assertEqual(json.loads((self.dir / "meter.json").read_text())["samples"], {"b": []})
 
     def test_update_meter_raises_queue_busy_while_the_lock_is_held(self):
         self.dir.mkdir(parents=True)

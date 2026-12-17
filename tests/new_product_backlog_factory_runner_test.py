@@ -70,6 +70,18 @@ if prompt == "apikey-quick":
 if prompt == "noresult":
     emit(INIT)
     sys.exit(0)
+if prompt == "late-meter":
+    emit(INIT)
+    time.sleep(0.3)
+    emit(meter(0.40))
+    time.sleep(60)
+if prompt == "late-overage":
+    emit(INIT)
+    time.sleep(0.3)
+    emit(meter(0.40, overage=True))
+    time.sleep(60)
+if prompt == "slowish":
+    time.sleep(1.2)
 if prompt == "noresult-fails":
     emit(INIT)
     sys.stderr.write("boom")
@@ -226,6 +238,41 @@ class RunnerTest(unittest.TestCase):
         self.assertTrue(done["tooLarge"])
         self.assertEqual(done["error"], "the run's output passed 200 MB")
         self.assertFalse(done["timedOut"])
+
+    def test_too_large_only_when_killed_for_size(self):
+        with mock.patch.object(runner, "MAX_OUTPUT_BYTES", 10):
+            done = runner.run(self.spec())
+        self.assertIsNone(done["error"])
+        self.assertFalse(done["tooLarge"])
+
+    def test_a_timeout_reads_the_stream_one_last_time(self):
+        for prompt, util, kind in (("late-meter", 0.40, None),
+                                   ("late-overage", 0.40, "overage")):
+            with self.subTest(prompt=prompt):
+                slept = []
+
+                def slow_beat():
+                    if not slept:           # once: output arrives meanwhile, then time is up
+                        slept.append(1)
+                        time.sleep(1.5)
+
+                with mock.patch.object(runner, "POLL_SECONDS", 0.05):
+                    done = runner.run(self.spec(prompt, timeoutSeconds=1),
+                                      on_heartbeat=slow_beat, heartbeat_seconds=0.05)
+                self.assertTrue(done["timedOut"])
+                self.assertIn("timed out after 1s", done["error"])
+                self.assertEqual(done["meter"]["unifiedWindows"]["seven_day"]["utilization"],
+                                 util)
+                self.assertEqual((done["violation"] or {}).get("kind"), kind)
+
+    def test_on_heartbeat_once_per_heartbeat_not_once_per_poll(self):
+        beats = []
+        with mock.patch.object(runner, "POLL_SECONDS", 0.05):
+            done = runner.run(self.spec("slowish"), on_heartbeat=lambda: beats.append(1),
+                              heartbeat_seconds=0.5)
+        self.assertIsNone(done["error"])
+        self.assertGreaterEqual(len(beats), 1)
+        self.assertLessEqual(len(beats), 3)
 
     def test_no_result(self):
         done = runner.run(self.spec("noresult"))
@@ -449,6 +496,12 @@ class StreamReaderTest(unittest.TestCase):
         r.feed(self.f)
         self.assertEqual(r.result, RESULT)
 
+    def test_a_deeply_nested_line_is_skipped_and_the_result_after_it_found(self):
+        r = runner.StreamReader()
+        self.write(b"[" * 200000 + b"]" * 200000 + b"\n" + line(RESULT))
+        r.feed(self.f)
+        self.assertEqual(r.result, RESULT)
+
     def test_lines_that_are_not_objects_are_skipped(self):
         r = runner.StreamReader()
         self.write(b"not json\n[1, 2]\n" + line(RESULT))
@@ -505,6 +558,11 @@ class ViolationTest(unittest.TestCase):
         self.assertIsNone(runner.violation(self.reader(), {}))
         self.assertIsNone(runner.violation(self.reader(servers=["a"]), {"mcpServers": ["a"]}))
         self.assertIsNone(runner.violation(runner.StreamReader(), {}))
+
+    def test_a_null_server_list_in_the_spec_allows_none(self):
+        self.assertIsNone(runner.violation(self.reader(), {"mcpServers": None}))
+        v = runner.violation(self.reader(servers=["a"]), {"mcpServers": None})
+        self.assertEqual(v["kind"], "connectors")
 
 
 if __name__ == "__main__":
