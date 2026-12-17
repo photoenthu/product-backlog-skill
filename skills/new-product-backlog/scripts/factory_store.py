@@ -48,6 +48,10 @@ DEFAULT_CONFIG = {
     "log": {"compressAfterMonths": 3, "deleteAfterMonths": 12},
     "probe": {"enabled": True, "model": "haiku", "timeoutSeconds": 120,
               "maxBudgetUsd": 0.25},
+    # factory_governor: the account reserve, the project's share, what a point costs
+    "governor": {"reserve": {"weekly": 80, "fiveHour": 90},
+                 "share": {"mode": "report", "default": 20, "models": {}},
+                 "ratePerPoint": {}, "meterMaxAgeMinutes": 30},
 }
 EMPTY_STATE = {
     "version": VERSION,
@@ -58,6 +62,8 @@ EMPTY_STATE = {
     "probe": None,             # {"at", "ok", "error", "credentialExpiresAt"}
     "lastProbeDay": None,      # UTC date of the last probe
     "lastUpkeepDay": None,     # UTC date of the last log upkeep
+    "hold": None,              # factory_governor hold record while the factory pauses itself
+    "shareReported": None,     # the week a share overrun was last logged
 }
 
 
@@ -191,6 +197,45 @@ def validate_config(cfg: object) -> list[str]:
         if (isinstance(budget, bool) or not isinstance(budget, (int, float))
                 or not math.isfinite(budget) or budget <= 0):
             problems.append("config.probe.maxBudgetUsd: must be a finite number above 0")
+    problems.extend(_validate_governor(cfg["governor"]))
+    return problems
+
+
+def _validate_governor(gov) -> list[str]:
+    defaults = DEFAULT_CONFIG["governor"]
+    if not isinstance(gov, dict) or set(gov) != set(defaults):
+        return ["config.governor: must have exactly reserve, share, ratePerPoint "
+                "and meterMaxAgeMinutes"]
+    problems: list[str] = []
+    reserve = gov["reserve"]
+    if not isinstance(reserve, dict) or set(reserve) != set(defaults["reserve"]):
+        problems.append("config.governor.reserve: must have exactly weekly and fiveHour")
+    elif not (_whole(reserve["weekly"], 1, 100) and _whole(reserve["fiveHour"], 1, 100)):
+        problems.append("config.governor.reserve: weekly and fiveHour must be whole "
+                        "numbers from 1 to 100")
+    share = gov["share"]
+    if not isinstance(share, dict) or set(share) != set(defaults["share"]):
+        problems.append("config.governor.share: must have exactly mode, default and models")
+    else:
+        if share["mode"] not in ("off", "report", "on"):
+            problems.append("config.governor.share.mode: must be off, report or on")
+        if not _whole(share["default"], 0, 100):
+            problems.append("config.governor.share.default: must be a whole number "
+                            "from 0 to 100")
+        models = share["models"]
+        if not isinstance(models, dict) or not all(
+                isinstance(k, str) and _whole(v, 0, 100) for k, v in models.items()):
+            problems.append("config.governor.share.models: must map a model family "
+                            "to a whole number from 0 to 100")
+    rates = gov["ratePerPoint"]
+    if not isinstance(rates, dict) or not all(
+            isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)
+            and math.isfinite(v) and v > 0 for k, v in rates.items()):
+        problems.append("config.governor.ratePerPoint: must map a window name to a "
+                        "finite number above 0")
+    if not _whole(gov["meterMaxAgeMinutes"], 1, 1440):
+        problems.append("config.governor.meterMaxAgeMinutes: must be a whole number "
+                        "from 1 to 1440")
     return problems
 
 
@@ -240,6 +285,9 @@ def load_state(backlog_path) -> dict:
     for key in ("refused", "run", "probe"):   # a bad hand edit must not fail every tick
         if not isinstance(state[key], dict):
             state[key] = None
+    state["hold"] = state["hold"] if isinstance(state["hold"], dict) else None
+    if not isinstance(state["shareReported"], str):
+        state["shareReported"] = None
     return state
 
 

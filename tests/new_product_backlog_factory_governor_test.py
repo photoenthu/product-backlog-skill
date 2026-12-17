@@ -294,5 +294,286 @@ class RateTest(_Machine):
                                     "model": "haiku"})
 
 
+def done(**kw):
+    base = {"exitCode": 0, "timedOut": False, "result": None, "error": None,
+            "meter": None, "firstMeter": None, "violation": None}
+    base.update(kw)
+    return base
+
+
+def info(window="seven_day", status="rejected", resets=1797746400, **extra):
+    return dict({"status": status, "rateLimitType": window, "utilization": 1.0,
+                 "resetsAt": resets}, **extra)
+
+
+class ClassifyTest(unittest.TestCase):
+    def test_operator_violation(self):
+        found = gov.classify(done(violation={"kind": "api-billing", "detail": "key"}), False)
+        self.assertEqual(found, {"kind": "api-billing", "detail": "key", "until": None})
+        self.assertEqual(gov.classify(done(violation={"kind": "overage", "detail": "d"}),
+                                      False)["kind"], "overage")
+        self.assertEqual(gov.classify(done(violation={"kind": "connectors", "detail": "d"}),
+                                      False)["kind"], "connectors")
+
+    def test_unknown_violation_kind_is_not_an_operator_hold(self):
+        self.assertIsNone(gov.classify(done(violation={"kind": "other", "detail": "d"}), False))
+
+    def test_limit_from_rejected_window(self):
+        found = gov.classify(done(meter=info()), False)
+        self.assertEqual(found["kind"], "limit")
+        self.assertEqual(found["until"], "2026-12-20T06:00:00Z")
+        self.assertIn("seven_day", found["detail"])
+        self.assertTrue(found["detail"].startswith("the plan's usage limit was reached"))
+
+    def test_limit_from_first_meter_too(self):
+        self.assertEqual(gov.classify(done(firstMeter=info()), False)["kind"], "limit")
+
+    def test_limit_from_credits_required(self):
+        found = gov.classify(done(meter={"status": "allowed", "errorCode": "credits_required",
+                                         "rateLimitType": "seven_day", "utilization": 0.1,
+                                         "resetsAt": 1797746400}), False)
+        self.assertEqual(found["kind"], "limit")
+        self.assertIsNone(found["until"])
+        self.assertEqual(found["detail"], "the plan's usage limit was reached")
+
+    def test_limit_from_result_text(self):
+        result = {"is_error": True, "result": "  You've hit your limit"}
+        self.assertEqual(gov.classify(done(result=result), False)["kind"], "limit")
+        result = {"is_error": False, "result": "You've hit your limit"}
+        self.assertIsNone(gov.classify(done(result=result), False))
+
+    def test_until_is_latest_rejected_reset(self):
+        meter = {"status": "rejected", "rateLimitType": "five_hour", "utilization": 1.0,
+                 "resetsAt": 1797746400,
+                 "unifiedWindows": {
+                     "five_hour": {"utilization": 1.0, "resetsAt": 1797700000,
+                                   "status": "rejected"},
+                     "seven_day": {"utilization": 1.0, "resetsAt": 1797746400,
+                                   "status": "rejected"},
+                     "other": {"utilization": 0.1, "resetsAt": 1797999999,
+                               "status": "allowed"}}}
+        found = gov.classify(done(meter=meter), False)
+        self.assertEqual(found["until"], "2026-12-20T06:00:00Z")
+        self.assertIn("five_hour", found["detail"])
+
+    def test_login(self):
+        for status in (401, 403):
+            found = gov.classify(done(result={"api_error_status": status}), False)
+            self.assertEqual(found, {"kind": "login", "until": None,
+                                     "detail": "the login was refused (HTTP %d)" % status})
+
+    def test_start(self):
+        found = gov.classify(done(exitCode=None, error="no such file"), False)
+        self.assertEqual(found, {"kind": "start", "detail": "no such file", "until": None})
+        self.assertIsNone(gov.classify(done(exitCode=None, timedOut=True, error="x"), False))
+        self.assertIsNone(gov.classify(done(exitCode=None), False))
+
+    def test_service(self):
+        for status in (429, 500, 503):
+            found = gov.classify(done(result={"api_error_status": status}), False)
+            self.assertEqual(found["kind"], "service")
+            self.assertEqual(found["detail"], "the service returned HTTP %d" % status)
+        self.assertIsNone(gov.classify(done(result={"api_error_status": 404}), False))
+
+    def test_probe_failures_are_login(self):
+        found = gov.classify(done(error="boom"), True)
+        self.assertEqual(found["kind"], "login")
+        self.assertEqual(found["detail"], "the probe failed: boom")
+        found = gov.classify(done(timedOut=True), True)
+        self.assertEqual(found["detail"], "the probe failed: it timed out")
+        self.assertEqual(gov.classify(done(), True)["kind"], "login")   # no result object
+        self.assertIsNone(gov.classify(done(result={"is_error": False}), True))
+
+    def test_item_failures_and_clean_runs_are_none(self):
+        self.assertIsNone(gov.classify(done(timedOut=True), False))
+        self.assertIsNone(gov.classify(done(error="claude printed no result"), False))
+        self.assertIsNone(gov.classify(done(result={"is_error": False, "result": "ok"}), False))
+
+    def test_precedence(self):
+        both = done(violation={"kind": "overage", "detail": "o"}, meter=info())
+        self.assertEqual(gov.classify(both, False)["kind"], "overage")
+        both = done(meter=info(), result={"api_error_status": 401})
+        self.assertEqual(gov.classify(both, False)["kind"], "limit")
+        self.assertEqual(gov.classify(done(result={"api_error_status": 429},
+                                          meter=info(status="allowed")), False)["kind"],
+                         "service")
+
+
+class HoldScheduleTest(unittest.TestCase):
+    NOW = utc(2026, 12, 17, 12, 0, 0)
+
+    def test_probe_wait(self):
+        got = [gov.probe_wait_minutes(n) for n in range(1, 9)]
+        self.assertEqual(got, [10, 20, 40, 80, 160, 320, 360, 360])
+        self.assertEqual(gov.probe_wait_minutes(0), 10)
+        self.assertEqual(gov.probe_wait_minutes(-3), 10)
+
+    def test_first_hold(self):
+        found = {"kind": "login", "detail": "d", "until": None}
+        hold = gov.hold_after(None, found, self.NOW)
+        self.assertEqual(hold, {"kind": "login", "since": "2026-12-17T12:00:00Z",
+                                "detail": "d", "until": None,
+                                "nextProbeAt": "2026-12-17T12:10:00Z", "tries": 1})
+
+    def test_repeat_keeps_since(self):
+        found = {"kind": "login", "detail": "d2", "until": None}
+        prev = {"kind": "login", "since": "2026-12-17T11:00:00Z", "detail": "d",
+                "until": None, "nextProbeAt": "x", "tries": 1}
+        hold = gov.hold_after(prev, found, self.NOW)
+        self.assertEqual(hold["since"], "2026-12-17T11:00:00Z")
+        self.assertEqual(hold["tries"], 2)
+        self.assertEqual(hold["detail"], "d2")
+        self.assertEqual(hold["nextProbeAt"], "2026-12-17T12:20:00Z")
+
+    def test_change_of_kind_resets(self):
+        prev = {"kind": "service", "since": "2026-12-17T11:00:00Z", "detail": "d",
+                "until": None, "nextProbeAt": "x", "tries": 4}
+        hold = gov.hold_after(prev, {"kind": "login", "detail": "d", "until": None}, self.NOW)
+        self.assertEqual((hold["since"], hold["tries"]), ("2026-12-17T12:00:00Z", 1))
+
+    def test_operator_hold_has_no_probe(self):
+        hold = gov.hold_after(None, {"kind": "overage", "detail": "d", "until": None}, self.NOW)
+        self.assertIsNone(hold["nextProbeAt"])
+        self.assertEqual(hold["tries"], 1)
+
+    def test_limit_with_until(self):
+        until = "2026-12-17T15:00:00Z"
+        hold = gov.hold_after(None, {"kind": "limit", "detail": "d", "until": until}, self.NOW)
+        self.assertEqual(hold["nextProbeAt"], until)
+        self.assertEqual(hold["until"], until)
+
+    def test_limit_without_until(self):
+        hold = gov.hold_after(None, {"kind": "limit", "detail": "d", "until": None}, self.NOW)
+        self.assertEqual(hold["nextProbeAt"], "2026-12-17T13:00:00Z")
+
+    def test_limit_with_past_until_uses_the_wait(self):
+        found = {"kind": "limit", "detail": "d", "until": "2026-12-17T10:00:00Z"}
+        hold = gov.hold_after(None, found, self.NOW)
+        self.assertEqual(hold["nextProbeAt"], "2026-12-17T12:10:00Z")
+
+    def test_later_of_until_and_wait_for_other_kinds(self):
+        found = {"kind": "service", "detail": "d", "until": "2026-12-17T14:00:00Z"}
+        self.assertEqual(gov.hold_after(None, found, self.NOW)["nextProbeAt"],
+                         "2026-12-17T14:00:00Z")
+
+
+CFG = store.DEFAULT_CONFIG["governor"]
+NOW = utc(2026, 12, 17, 12, 0, 0)
+
+
+def meter_of(**windows):
+    """windows as name=(utilization, resetsAt, status)."""
+    meter = {"windows": {}, "byModel": {}, "overage": None, "samples": {}}
+    for name, (util, resets, status) in windows.items():
+        meter["windows"][name] = {"utilization": util, "resetsAt": resets,
+                                  "status": status, "at": "2026-12-17T11:55:00Z"}
+    return meter
+
+
+class ThresholdFreshTest(unittest.TestCase):
+    def test_threshold(self):
+        self.assertEqual(gov.threshold(CFG, "five_hour"), 90)
+        self.assertEqual(gov.threshold(CFG, "five_hour_x"), 90)
+        self.assertEqual(gov.threshold(CFG, "seven_day"), 80)
+
+    def test_fresh(self):
+        meter = meter_of(seven_day=(0.1, RESET, "allowed"))
+        self.assertTrue(gov.fresh(meter, ["seven_day"], NOW, 30))
+        self.assertFalse(gov.fresh(meter, ["seven_day"], NOW, 4))
+        self.assertFalse(gov.fresh(meter, [], NOW, 30))
+        self.assertFalse(gov.fresh(meter, ["seven_day", "gone"], NOW, 30))
+
+
+class ReserveTest(unittest.TestCase):
+    def test_below_and_at_the_reserve(self):
+        self.assertIsNone(gov.reserve_problem(
+            meter_of(seven_day=(0.79, RESET, "allowed")), CFG, "haiku", NOW))
+        problem = gov.reserve_problem(
+            meter_of(seven_day=(0.80, RESET, "allowed")), CFG, "haiku", NOW)
+        self.assertEqual(problem, "seven_day is at 80% of the account's allowance "
+                                  "(the reserve starts at 80%)")
+
+    def test_five_hour_uses_its_own_threshold(self):
+        meter = meter_of(five_hour_x=(0.85, RESET, "allowed"))
+        self.assertIsNone(gov.reserve_problem(meter, CFG, "haiku", NOW))
+        meter = meter_of(five_hour_x=(0.90, RESET, "allowed"))
+        self.assertIn("reserve starts at 90%", gov.reserve_problem(meter, CFG, "haiku", NOW))
+
+    def test_rejected_refuses_whatever_the_number(self):
+        meter = meter_of(seven_day=(0.1, RESET, "rejected"))
+        self.assertEqual(gov.reserve_problem(meter, CFG, "haiku", NOW),
+                         "seven_day is at its limit until " + RESET)
+
+    def test_a_reset_window_is_ignored(self):
+        meter = meter_of(seven_day=(0.99, "2026-12-17T11:00:00Z", "rejected"))
+        self.assertIsNone(gov.reserve_problem(meter, CFG, "haiku", NOW))
+        meter = meter_of(seven_day=(0.99, None, "allowed"))
+        self.assertIsNotNone(gov.reserve_problem(meter, CFG, "haiku", NOW))
+
+    def test_spent_since_pushes_over(self):
+        meter = meter_of(seven_day=(0.78, RESET, "allowed"))
+        cfg = dict(CFG, ratePerPoint={"seven_day": 2.0})
+        calls = []
+
+        def spent(name, at):
+            calls.append((name, at))
+            return 6.0          # 3 points
+
+        problem = gov.reserve_problem(meter, cfg, "haiku", NOW, spent)
+        self.assertIn("is at 81% ", problem)
+        self.assertEqual(calls, [("seven_day", "2026-12-17T11:55:00Z")])
+
+    def test_spent_since_without_a_rate_adds_nothing(self):
+        meter = meter_of(seven_day=(0.78, RESET, "allowed"))
+        self.assertIsNone(gov.reserve_problem(meter, CFG, "haiku", NOW, lambda n, a: 99.0))
+
+    def test_empty_meter_passes(self):
+        self.assertIsNone(gov.reserve_problem(meter_of(), CFG, "haiku", NOW))
+
+
+class ShareTest(unittest.TestCase):
+    def meter(self):
+        return meter_of(seven_day=(0.1, RESET, "allowed"))
+
+    def cfg(self, **share):
+        return dict(CFG, ratePerPoint={"seven_day": 2.0},
+                    share=dict(CFG["share"], **share))
+
+    def test_no_rate(self):
+        out = gov.share_state(self.meter(), CFG, {}, "haiku", 10.0)
+        self.assertIsNone(out["allowedUsd"])
+        self.assertIs(out["over"], False)
+        self.assertEqual((out["family"], out["mode"], out["sharePercent"], out["window"]),
+                         ("haiku", "report", 20, "seven_day"))
+        self.assertIsNone(out["rate"]["usdPerPoint"])
+        self.assertEqual(out["usedUsd"], 0.0)
+
+    def test_allowed_and_over(self):
+        cfg = self.cfg()
+        out = gov.share_state(self.meter(), cfg, {}, "haiku", 10.0)
+        self.assertEqual(out["allowedUsd"], 40.0)
+        self.assertEqual(out["rate"]["usdPerPoint"], 2.0)
+        self.assertIs(out["over"], False)
+        used = {"haiku": {"costUsd": 35.0}}
+        self.assertIs(gov.share_state(self.meter(), cfg, used, "haiku", 10.0)["over"], True)
+        used = {"haiku": {"costUsd": 25.0}}
+        out = gov.share_state(self.meter(), cfg, used, "claude-haiku-5", 10.0)
+        self.assertIs(out["over"], False)
+        self.assertEqual(out["usedUsd"], 25.0)
+
+    def test_family_override_and_mode(self):
+        cfg = self.cfg(models={"opus": 50}, mode="on")
+        out = gov.share_state(self.meter(), cfg, {}, "opus", 1.0)
+        self.assertEqual((out["sharePercent"], out["allowedUsd"], out["mode"]),
+                         (50, 100.0, "on"))
+
+    def test_five_hour_only_has_no_window(self):
+        meter = meter_of(five_hour=(0.1, RESET, "allowed"))
+        out = gov.share_state(meter, CFG, {}, "haiku", 1.0)
+        self.assertIsNone(out["window"])
+        self.assertIsNone(out["rate"])
+        self.assertIs(out["over"], False)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,7 +2,7 @@
 """The backlog factory's governor: every rule about spending, as functions that
 take their inputs. Pure stdlib.
 
-This module never starts a run and never writes the backlog. Part one (here):
+This module never starts a run and never writes the backlog. Part one:
 reading the account's usage meter, recording it in the machine's meter file,
 totting up a project's spend from its event log (the ledger) and learning what
 a point of the meter costs (the rate). The callers (the tick) own every write.
@@ -27,6 +27,11 @@ SAMPLES_KEPT = 50
 SAMPLES_USED = 20
 SAMPLES_NEEDED = 5
 MAX_UTILIZATION = 10
+OPERATOR_HOLDS = ("api-billing", "overage", "connectors")   # end only by the operator
+PROBE_HOLDS = ("limit", "login", "start", "service")        # end when a probe passes
+PROBE_WAITS = (10, 20, 40, 80, 160, 320)
+PROBE_WAIT_MAX = 360
+LIMIT_WAIT_MINUTES = 60
 
 
 def family(name: str) -> str:
@@ -212,3 +217,149 @@ def rate(meter: dict, gov_cfg: dict, window: str) -> dict:
     if count >= SAMPLES_NEEDED and len(values) >= SAMPLES_NEEDED:
         return {"usdPerPoint": statistics.median(values), "source": "learned", "samples": count}
     return {"usdPerPoint": None, "source": None, "samples": count}
+
+
+# ------------------------------------------------- failure classes, holds ----
+
+def _limit_found(readings: list, result: dict):
+    """(rejected window names, latest resetsAt) when the plan's limit was
+    reached, else None."""
+    names, resets, hit = [], [], False
+    for one in readings:
+        for name, window in one["windows"].items():
+            if window["status"] == "rejected":
+                hit = True
+                if name not in names:
+                    names.append(name)
+                if window["resetsAt"]:
+                    resets.append(window["resetsAt"])
+        if one["errorCode"] == "credits_required":
+            hit = True
+    text = str(result.get("result") or "").lstrip()
+    if result.get("is_error") and text.startswith("You've hit your"):
+        hit = True
+    return (names, max(resets) if resets else None) if hit else None
+
+
+def classify(done: dict, is_probe: bool):
+    """What a finished run says about the factory itself, not the item:
+    {"kind", "detail", "until"} or None (an item's failure, or no failure)."""
+    result = done.get("result")
+    result = result if isinstance(result, dict) else {}
+    status = result.get("api_error_status")
+    readings = [r for r in (normalise(done.get("meter")), normalise(done.get("firstMeter")))
+                if r]
+    violation = done.get("violation")
+    if isinstance(violation, dict) and violation.get("kind") in OPERATOR_HOLDS:
+        return {"kind": violation["kind"], "detail": violation.get("detail"), "until": None}
+    limit = _limit_found(readings, result)
+    if limit:
+        names, until = limit
+        detail = "the plan's usage limit was reached"
+        if names:
+            detail += " (" + ", ".join(names) + ")"
+        return {"kind": "limit", "detail": detail, "until": until}
+    if status in (401, 403) and not isinstance(status, bool):
+        return {"kind": "login", "until": None,
+                "detail": "the login was refused (HTTP %d)" % status}
+    if done.get("exitCode") is None and not done.get("timedOut") and done.get("error"):
+        return {"kind": "start", "detail": done["error"], "until": None}
+    if _number(status) and (status == 429 or status >= 500):
+        return {"kind": "service", "until": None,
+                "detail": "the service returned HTTP %d" % status}
+    if is_probe and (done.get("error") or done.get("timedOut") or not result):
+        return {"kind": "login", "until": None,
+                "detail": "the probe failed: " + str(done.get("error") or "it timed out")}
+    return None
+
+
+def probe_wait_minutes(tries: int) -> int:
+    """Minutes to wait before the next probe: 10, 20, 40, 80, 160, 320, then 360."""
+    tries = max(1, tries)
+    return PROBE_WAITS[tries - 1] if tries <= len(PROBE_WAITS) else PROBE_WAIT_MAX
+
+
+def hold_after(previous, found: dict, now: datetime) -> dict:
+    """The hold record after a failure of kind found["kind"]."""
+    now = now.astimezone(timezone.utc)
+    kind = found["kind"]
+    same = isinstance(previous, dict) and previous.get("kind") == kind
+    tries = previous["tries"] + 1 if same and _number(previous.get("tries")) else 1
+    since = previous["since"] if same and previous.get("since") else store.iso(now)
+    until = found.get("until")
+    next_probe = None
+    if kind not in OPERATOR_HOLDS:
+        until_at = store.parse_iso(until) if until else None
+        if kind == "limit" and until_at and until_at > now:
+            probe_at = until_at
+        elif kind == "limit" and not until_at:
+            probe_at = now + timedelta(minutes=LIMIT_WAIT_MINUTES)
+        else:
+            probe_at = now + timedelta(minutes=probe_wait_minutes(tries))
+            if until_at and until_at > probe_at:
+                probe_at = until_at
+        next_probe = store.iso(probe_at)
+    return {"kind": kind, "since": since, "detail": found.get("detail"), "until": until,
+            "nextProbeAt": next_probe, "tries": tries}
+
+
+# ------------------------------------------------------------- the checks ----
+
+def threshold(gov_cfg: dict, window: str) -> int:
+    reserve = gov_cfg["reserve"]
+    return reserve["fiveHour"] if window.startswith("five_hour") else reserve["weekly"]
+
+
+def fresh(meter: dict, names: list, now: datetime, max_age_minutes: int) -> bool:
+    """True when names is not empty and every named window was read recently."""
+    if not names:
+        return False
+    limit = timedelta(minutes=max_age_minutes)
+    for name in names:
+        try:
+            at = store.parse_iso(meter["windows"][name]["at"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        if now - at > limit:
+            return False
+    return True
+
+
+def reserve_problem(meter: dict, gov_cfg: dict, model: str, now: datetime, spent_since=None):
+    """Why the account reserve forbids a run of this model, or None. A stale
+    reading is still used; freshness is the caller's business."""
+    for name in governing(meter, model):
+        window = meter["windows"][name]
+        resets = window.get("resetsAt")
+        try:
+            if resets is not None and store.parse_iso(resets) <= now:
+                continue            # it has reset: the reading says nothing
+        except ValueError:
+            pass
+        if window.get("status") == "rejected":
+            return "%s is at its limit until %s" % (name, resets)
+        percent = window["utilization"] * 100
+        if spent_since is not None:
+            usd_per_point = rate(meter, gov_cfg, name)["usdPerPoint"]
+            if usd_per_point:
+                percent += spent_since(name, window["at"]) / usd_per_point
+        limit = threshold(gov_cfg, name)
+        if percent >= limit:
+            return ("%s is at %d%% of the account's allowance (the reserve starts at %d%%)"
+                    % (name, round(percent), limit))
+    return None
+
+
+def share_state(meter: dict, gov_cfg: dict, ledger_now: dict, model: str, cap_usd: float) -> dict:
+    """The project's share of the account for a model's family, this week."""
+    fam = family(model)
+    share = gov_cfg["share"]
+    percent = share["models"].get(fam, share["default"])
+    window = next((n for n in governing(meter, model) if not n.startswith("five_hour")), None)
+    found = rate(meter, gov_cfg, window) if window else None
+    used = ledger_now.get(fam, {}).get("costUsd", 0.0)
+    per_point = found["usdPerPoint"] if found else None
+    allowed = percent * per_point if per_point is not None else None
+    return {"family": fam, "mode": share["mode"], "sharePercent": percent,
+            "window": window, "rate": found, "usedUsd": used, "allowedUsd": allowed,
+            "over": allowed is not None and used + cap_usd > allowed}

@@ -118,6 +118,72 @@ class ConfigTest(_Project):
             store.load_config(self.path)
 
 
+class GovernorConfigTest(_Project):
+    def test_default_validates_and_older_file_loads(self):
+        self.assertEqual(store.validate_config(store.DEFAULT_CONFIG), [])
+        store.ensure_dir(self.path)
+        cfg = dict(store.DEFAULT_CONFIG)
+        del cfg["governor"]
+        store.config_path(self.path).write_text(json.dumps(cfg))
+        self.assertEqual(store.load_config(self.path)["governor"],
+                         store.DEFAULT_CONFIG["governor"])
+
+    def test_wrong_shapes_are_refused(self):
+        import copy
+        good = copy.deepcopy(store.DEFAULT_CONFIG["governor"])
+
+        def with_(*path, value):
+            gov = copy.deepcopy(good)
+            node = gov
+            for key in path[:-1]:
+                node = node[key]
+            node[path[-1]] = value
+            return gov
+
+        bad = [
+            "x", dict(good, extra=1), {k: v for k, v in good.items() if k != "share"},
+            with_("reserve", value={"weekly": 80}),
+            with_("reserve", "weekly", value=0),
+            with_("reserve", "weekly", value=101),
+            with_("reserve", "fiveHour", value=90.5),
+            with_("reserve", "fiveHour", value=True),
+            with_("share", value={"mode": "report", "default": 20}),
+            with_("share", "mode", value="loud"),
+            with_("share", "default", value=101),
+            with_("share", "default", value=-1),
+            with_("share", "models", value=[]),
+            with_("share", "models", value={"haiku": 101}),
+            with_("ratePerPoint", value=[]),
+            with_("ratePerPoint", value={"seven_day": 0}),
+            with_("ratePerPoint", value={"seven_day": float("inf")}),
+            with_("ratePerPoint", value={"seven_day": "1"}),
+            with_("meterMaxAgeMinutes", value=0),
+            with_("meterMaxAgeMinutes", value=1441),
+        ]
+        for gov in bad:
+            problems = store.validate_config(dict(store.DEFAULT_CONFIG, governor=gov))
+            self.assertTrue(problems, repr(gov))
+            self.assertTrue(all(p.startswith("config.governor") for p in problems), problems)
+        ok = with_("share", "models", value={"haiku": 0, "opus": 100})
+        ok["ratePerPoint"] = {"seven_day": 1.5}
+        self.assertEqual(store.validate_config(dict(store.DEFAULT_CONFIG, governor=ok)), [])
+
+    def test_state_holds_reset_when_bad(self):
+        self.assertIsNone(store.EMPTY_STATE["hold"])
+        self.assertIsNone(store.EMPTY_STATE["shareReported"])
+        store.ensure_dir(self.path)
+        store.state_path(self.path).write_text(json.dumps({"hold": "x", "shareReported": 5}))
+        state = store.load_state(self.path)
+        self.assertIsNone(state["hold"])
+        self.assertIsNone(state["shareReported"])
+        hold = {"kind": "login"}
+        store.state_path(self.path).write_text(
+            json.dumps({"hold": hold, "shareReported": "2026-12-17"}))
+        state = store.load_state(self.path)
+        self.assertEqual(state["hold"], hold)
+        self.assertEqual(state["shareReported"], "2026-12-17")
+
+
 class StateTest(_Project):
     def test_fresh_state(self):
         state = store.load_state(self.path)
