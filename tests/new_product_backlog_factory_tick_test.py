@@ -3188,7 +3188,9 @@ class ModeTest(Engine):
 
     def test_the_production_registries_live_in_the_stages_module(self):
         self.assertIs(factory.STAGES, factory_stages.STAGES)
-        with mock.patch.dict(factory_stages.STAGES, {"groom": handler()}):
+        # The real prioritize job is registered and on here: left out on purpose.
+        with mock.patch.dict(factory_stages.STAGES, {"groom": handler()}), \
+                mock.patch.dict(factory_stages.JOBS, {}, clear=True):
             result = factory.tick(self.path, runner=self.writes(), now=NOW)
         self.assertEqual((result["item"], result["result"]), (self.a, "ok"))
         with mock.patch.dict(factory_stages.JOBS, {"prioritize": a_job()}):
@@ -3301,7 +3303,9 @@ class InputTest(Engine):
         # What launchd runs prints nothing: no error: line.
         factory.set_stage(self.path, self.a, "groom")
         out, err = io.StringIO(), io.StringIO()
+        # The real prioritize job is registered and on here: left out on purpose.
         with mock.patch.dict(factory_stages.STAGES, {"groom": h}), \
+                mock.patch.dict(factory_stages.JOBS, {}, clear=True), \
                 mock.patch.object(factory_runner, "run", self.writes()), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = backlog.main(["factory", "tick", str(self.path)])
