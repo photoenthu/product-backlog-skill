@@ -287,39 +287,45 @@ sub-projects 3 to 6.
   by a status or a rejected window; a window its reading shows rejected is the reserve's
   business. Only a missing or non-executable binary is `start` for an item run
   (`startError: "binary"`); a missing working directory is the item's.
-- **An unexplained failure waits for the probe** (`state["suspect"]`). An item run that failed
-  with no result, no time-out, no size limit and no `startError: "cwd"` (so a start failure
-  of kind `other` too) could be the item or the account; counting it would park good items
-  during an outage, and holding on it would let a broken item stop the factory. So the run is
-  `awaiting-probe` and the next tick probes first, on the suspect's model: a failing probe's
-  hold explains it (`attempt-dropped`), a passing probe counts it, whatever the suspect's
-  age. With the probe off it counts at once, and a suspect older than `SUSPECT_MAX_HOURS`
-  (24) is counted by a tick that did not run the probe and was not switched off, stopped, in
-  a blackout window (`SUSPECT_WAITS`) or under an operator hold (`_operator_held`); checked
-  in `_tick`. `awaiting-probe` is an outcome; `unverified` is a hold.
-- **An item whose runs keep failing cannot hold the factory for ever** (`HELD_LIMIT` = 3,
-  `state["heldItems"]`). The third time the same item's runs raise the same probe-ended
-  hold, with a probe on the same model passing in between, the run is a failed attempt
-  instead. Only a run that started with
-  no hold in force is counted (`previous is None` in `absorb`): with the probe off, the item
-  run that stands in for the probe tests the hold and is never counted, or an outage would
-  park every item; a stand-in on another model that clears the hold also clears the hold
-  item's count (a model nobody tested must not feed it). Operator holds are not counted.
+- **An unexplained failure waits for the probe** (`state["suspect"]`). An item run that
+  failed with no result, no time-out, no size limit and no `startError: "cwd"` (so a start
+  failure of kind `other` too) could be the item or the account; counting it would park good
+  items during an outage, and holding on it would let a broken item stop the factory. So the
+  run is `awaiting-probe` and the next tick probes first, on the suspect's model: a failing
+  probe's hold explains it (`attempt-dropped`), whatever model it ran on; a passing probe
+  counts it only if it ran on the suspect's own model (`_judge_suspect(..., model)`),
+  whatever the suspect's age. A pass on another model (a hold's probe on the configured
+  model, after a failing `doctor --probe`) leaves it waiting for its own probe. With the
+  probe off it counts at once, and a suspect older than `SUSPECT_MAX_HOURS` (24) is counted
+  by a tick that did not run the probe and was not switched off, stopped, in a blackout
+  window (`SUSPECT_WAITS`) or under an operator hold (`_operator_held`); checked in `_tick`.
+  `awaiting-probe` is an outcome; `unverified` is a hold.
+- **An item whose runs keep failing cannot hold the factory for ever while its model
+  answers** (`HELD_LIMIT` = 3, `state["heldItems"]`). The third time the same item's runs
+  raise the same probe-ended hold, with a probe on the same model passing in between, the
+  run is a failed attempt instead. Only a run that started with no hold in force is counted
+  (`previous is None` in `absorb`): with the probe off, the item run that stands in for the
+  probe tests the hold and is never counted, or an outage would park every item; a stand-in
+  on another model that clears the hold also clears the hold item's count (a model nobody
+  tested must not feed it). Operator holds are not counted.
 - **A hold on one model waits for that model.** A hold whose model does not answer its own
   probe (a refused model, an outage on it, its limit) stops the whole factory until that
-  model answers or the operator runs `factory resume`, which ends any hold on a model and
-  drops its item's count. Nothing is charged to an item for it; status, the tab and
-  `doctor` name the model and that exit. Do not charge an item on the strength of a probe on
-  another model: two review rounds showed how that charges an outage or a repaired login to
-  a good item. The remedy is scoping the hold to its model, in sub-project 3.
-- **A probe proves only the model it ran on.** A hold records the item run that raised it and
-  its model (`hold["item"]`, `["stage"]`, `["model"]`; `_hold_origin`). A hold that has a
-  model keeps all three whatever kind it changes to and whichever model the failing probe
+  model answers or the operator acts. `factory resume` ends any hold on a model and drops
+  its item's count, but alone it only retries: the same item raises the same hold again. So
+  status, the tab and `doctor` (`hold_summary`, `factoryHealth`) name the model, the item
+  and its stage, and give the exit as `factory leave <id>` (or a change of the stage's
+  model), then `factory resume`. Nothing is charged to an item for it. Do not charge an item
+  on the strength of a probe on another model: two review rounds showed how that charges an
+  outage or a repaired login to a good item. The remedy is scoping the hold to its model, in
+  sub-project 3.
+- **A probe proves only the model it ran on.** A hold records the item run that raised it
+  and its model (`hold["item"]`, `["stage"]`, `["model"]`; `_hold_origin`). A hold that has
+  a model keeps all three whatever kind it changes to and whichever model the failing probe
   ran on; None when the configured probe raised it. `_probe_model` runs the hold's probe,
   and a suspect's, on that model through `probe_spec(..., model)`: same prompt, one turn, no
-  tools, the probe's budget and timeout. A passing probe on another model (the doctor's)
-  does not end such a hold. The daily, meter-refresh and doctor probes use
-  `cfg["probe"]["model"]`.
+  tools, the probe's budget and timeout. A suspect is counted only by a pass there. A
+  passing probe on another model (the doctor's) does not end such a hold. The daily,
+  meter-refresh and doctor probes use `cfg["probe"]["model"]`.
 - **Account facts live in the machine folder** (`meter.json`: windows, per-family readings,
   rate samples) and are written only through `machine.update_meter`, under the queue lock.
   `read_meter` cleans what it reads and drops what is malformed. Project facts stay beside

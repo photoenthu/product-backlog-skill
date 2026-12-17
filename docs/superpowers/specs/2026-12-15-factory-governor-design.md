@@ -243,13 +243,15 @@ factory is put on hold, and no stage run starts until the hold ends.
 
 - While a hold that "ends when a probe passes" is set, the probe is retried after 10
   minutes, then 20, doubling to a ceiling of 6 hours. A probe is never an item's attempt.
+  A hold that changes between `login`, `start` and `service` keeps its schedule and its
+  start time (an outage whose probes alternate between a 529 and a time-out backs off as
+  one hold); a change to or from `limit` or an operator hold starts afresh.
 - The text match for `limit` is a fallback and is expected to be wrong sometimes. A
   limit that is not recognised becomes a `service` hold or an item failure, both of
   which are safe: nothing is retried in a tight loop.
 - An unrecognised failure stays the item's fault, as in 0.13.0.
 - The hold is in `state.json` (`hold`: kind, since, detail, next probe time, tries, and
-  the item, stage and model of the run that raised it, with its count of failed probes on
-  that model).
+  the item, stage and model of the run that raised it).
   `hold-set` and `hold-cleared` events are written. `factory status` and the tab show it
   as the factory's state, ahead of "error".
 - `factory resume` clears the stop switch, as now, and also an `api-billing`, `overage`
@@ -266,22 +268,27 @@ built in 0.14.0:
 - A hold whose model does not answer its own probe (a refused model, an outage on it, its
   limit) stops the whole factory until that model answers or the operator runs `factory
   resume`. Nothing is charged to an item for it. `factory status`, `doctor` and the tab
-  name the model and that exit. Scoping a hold to its model is carried forward to
+  name the model, the item and the stage that raised it. If the model never answers,
+  `factory resume` alone only retries, because the same item raises the same hold, so the
+  exit they give is: take the item out (`factory leave <id>`) or change the model its stage
+  uses, then `factory resume`. Scoping a hold to its model is carried forward to
   sub-project 3.
 - An item run that failed with no result and no other explanation waits for the probe
   (`awaiting-probe`). The probe runs on its model: a failing probe's hold explains it and
-  the attempt is dropped; a passing probe counts it, however long it waited. A failure
+  the attempt is dropped; a passing probe on its own model counts it, however long it
+  waited. A probe that passes on another model leaves it waiting for its own. A failure
   left waiting 24 hours is counted by a tick that does not run the probe, but never while
   the factory is switched off, stopped, in a blackout window or under an operator hold.
-- Three times: when the same item's runs raise the same probe hold three times in a row,
-  a probe on the same model passing in between, the third is the item's failed attempt.
+- Three times (an item whose runs keep failing while its model answers): when the same
+  item's runs raise the same probe hold three times in a row, a probe on the same model
+  passing in between, the third is the item's failed attempt.
   Only a run that started with no hold in force counts. This bounds an item whose runs keep
   failing while its model answers; it does not bound a hold whose model does not answer.
 - With the probe switched off, an item run stands in for the probe when it would be due,
   and is never counted, so an outage does not park items. A stand-in on another model that
   answers clears the hold and the held count of the hold's item. An item whose model is
-  refused is retried on the hold's schedule: the exits are `factory resume` and `factory
-  leave`.
+  refused is retried on the hold's schedule, with the same exit: `factory leave` (or change
+  the stage's model), then `factory resume`.
 
 **The probe** (carried forward): it passes when a result object arrives that is not an
 error, whatever the text says. A probe that fails is retried on the hold's schedule, not
