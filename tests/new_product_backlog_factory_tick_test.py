@@ -1423,6 +1423,29 @@ class HoldTest(Governed):
         after = self.go(self.runner(good()), now=NOW + timedelta(days=2, minutes=10))
         self.assertEqual((after["outcome"], after["stage"]), ("ran", "probe"))
 
+    def unverified(self):
+        """What the runner returns when the stream had a result but no readable init."""
+        found = {"kind": "unverified", "detail": "the run did not say how it is billed"}
+        return good(error=found["detail"], violation=found)
+
+    def test_an_unverified_item_run_is_an_operator_hold(self):
+        self.probed()
+        result = self.go(self.runner(self.unverified()))
+        self.assertEqual((result["item"], result["result"]), (self.a, "held"))
+        hold = self.state()["hold"]
+        self.assertEqual((hold["kind"], hold["nextProbeAt"]), ("unverified", None))
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        for minutes in (10, 24 * 60 + 10):              # the daily probe is refused too
+            self.assertEqual(self.go(now=NOW + timedelta(minutes=minutes))["outcome"], "hold")
+        self.assertTrue(factory.resume(self.path, "test", NOW)["holdCleared"])
+
+    def test_an_unverified_probe_fails_and_holds(self):
+        result = self.go(self.runner(self.unverified()))
+        self.assertEqual((result["stage"], result["result"]), ("probe", "failed"))
+        state = self.state()
+        self.assertFalse(state["probe"]["ok"])
+        self.assertEqual(state["hold"]["kind"], "unverified")
+
     def test_a_rejected_window_holds_until_it_resets_then_probes(self):
         self.probed()
         resets = NOW + timedelta(hours=2)

@@ -36,6 +36,12 @@ Three things here keep a run on the subscription and under control:
   - --permission-prompts none: nothing waits for a person who is not there.
 A run also starts lean: only project settings, no MCP servers beyond the ones the
 spec names, optionally no skills and only the plugin directories the spec lists.
+
+The guards read the stream in the shape above, and fail closed when it changes:
+a run that ends with a result but without an init line carrying a string
+apiKeySource and a list mcp_servers is `unverified` (an operator hold). The
+output cap, the time limit and the heartbeat hold however far the reader is
+behind the writer: it reads at most FEED_BUDGET_BYTES between two checks.
 """
 from __future__ import annotations
 
@@ -60,8 +66,12 @@ ENV_KEEP = ("HOME", "PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CT
 NO_REAL_RUNS_ENV = "BACKLOG_FACTORY_NO_REAL_RUNS"
 MAX_OUTPUT_BYTES = 200 * 1024 * 1024   # a run whose output passes this is killed
 MAX_LINE_BYTES = 1024 * 1024           # a longer line is skipped, never held
+FEED_BUDGET_BYTES = 8 * 1024 * 1024    # read at most this much per pass of the wait loop
+READ_CHUNK = 256 * 1024
 POLL_SECONDS = 2.0                     # how often the stream is read
 KILL_GRACE = 10.0     # seconds between SIGTERM and SIGKILL
+UNVERIFIED_DETAIL = ("the run did not say how it is billed or which MCP servers it loaded; "
+                     "check the Claude Code version against factory_runner.py")
 _FALLBACK_BINARIES = (".local/bin/claude",)
 _SYSTEM_BINARIES = ("/opt/homebrew/bin/claude", "/usr/local/bin/claude")
 
@@ -123,6 +133,7 @@ class StreamReader:
     def __init__(self):
         self.api_key_source = None
         self.mcp_servers = None      # names, or None before the init line
+        self.init_verified = False   # the init line had a string apiKeySource and a server list
         self.first_meter = None
         self.meter = None
         self.result = None
@@ -130,31 +141,39 @@ class StreamReader:
         self._partial = b""
         self._skipping = False       # inside a line that passed MAX_LINE_BYTES
 
-    def feed(self, f) -> None:
-        """Read what has been appended to `f` since the last call. Complete
-        lines only; a partial last line waits for the next call."""
+    def feed(self, f, budget=None) -> bool:
+        """Read what has been appended to `f` since the last call, at most
+        `budget` bytes (FEED_BUDGET_BYTES by default), so that a writer that
+        stays ahead never keeps the caller from its deadline and heartbeat.
+        Complete lines only; a partial last line waits for the next call.
+        True when the end of the file was reached."""
+        budget = FEED_BUDGET_BYTES if budget is None else budget
         fd = f.fileno()
-        while True:
-            chunk = os.pread(fd, 256 * 1024, self._offset)
+        read = 0
+        while read < budget:
+            chunk = os.pread(fd, min(READ_CHUNK, budget - read), self._offset)
             if not chunk:
-                return
+                return True
             self._offset += len(chunk)
-            while chunk:
-                newline = chunk.find(b"\n")
-                if newline < 0:
-                    if not self._skipping:
-                        self._partial += chunk
-                        if len(self._partial) > MAX_LINE_BYTES:
-                            self._partial = b""
-                            self._skipping = True
-                    break
-                piece, chunk = chunk[:newline], chunk[newline + 1:]
-                if self._skipping:
-                    self._skipping = False
-                else:
-                    line, self._partial = self._partial + piece, b""
-                    if len(line) <= MAX_LINE_BYTES:
-                        self._line(line)
+            read += len(chunk)
+            self._take(chunk)
+        return False
+
+    def _take(self, chunk: bytes) -> None:
+        """Split one chunk into lines: every piece but the last ends a line."""
+        pieces = chunk.split(b"\n")
+        for piece in pieces[:-1]:
+            if self._skipping:
+                self._skipping = False          # the end of a line that was too long
+                continue
+            line, self._partial = self._partial + piece, b""
+            if len(line) <= MAX_LINE_BYTES:
+                self._line(line)
+        if not self._skipping:
+            self._partial += pieces[-1]
+            if len(self._partial) > MAX_LINE_BYTES:
+                self._partial = b""
+                self._skipping = True
 
     def _line(self, line: bytes) -> None:
         try:
@@ -166,9 +185,11 @@ class StreamReader:
         kind = obj.get("type")
         if kind == "system" and obj.get("subtype") == "init":
             if self.mcp_servers is None:
-                self.api_key_source = obj.get("apiKeySource")
-                self.mcp_servers = [s.get("name") for s in obj.get("mcp_servers") or []
-                                    if isinstance(s, dict)]
+                source, servers = obj.get("apiKeySource"), obj.get("mcp_servers")
+                self.init_verified = isinstance(source, str) and isinstance(servers, list)
+                self.api_key_source = source
+                self.mcp_servers = [s.get("name") for s in servers or []
+                                    if isinstance(s, dict)] if isinstance(servers, list) else []
         elif kind == "rate_limit_event":
             info = obj.get("rate_limit_info")
             if isinstance(info, dict):
@@ -179,8 +200,12 @@ class StreamReader:
             self.result = obj
 
 
-def violation(reader, spec):
-    """A reason this run must not go on, or None."""
+def violation(reader, spec, ended: bool = False):
+    """A reason this run must not go on, or None. With `ended` (the process has
+    finished on its own), a run that brought a result without a readable init
+    line is `unverified`: the stream's shape has changed, and the billing and
+    connector checks above cannot see. Fails closed. Never mid-run: the init
+    line may simply not have arrived yet."""
     source = reader.api_key_source
     if isinstance(source, str) and source != "none":
         return {"kind": "api-billing",
@@ -193,6 +218,8 @@ def violation(reader, spec):
     if extra:
         return {"kind": "connectors",
                 "detail": "the run loaded MCP server(s) it was not given: " + ", ".join(extra)}
+    if ended and reader.result is not None and not reader.init_verified:
+        return {"kind": "unverified", "detail": UNVERIFIED_DETAIL}
     return None
 
 
@@ -258,17 +285,21 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
                 "meter": reader.meter, "firstMeter": reader.first_meter,
                 "violation": found, "tooLarge": too_large}
 
+    argv = build_argv(spec)
+    env = scrubbed_env(spec.get("env"))
+    too_big = "the run's output passed 200 MB"
     # Files, not pipes: the run is over when the process is, whatever a
     # descendant that kept an inherited descriptor does afterwards. The reader
     # reads the same file by its own offset (pread), so the child's is untouched.
     with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
         try:
             proc = subprocess.Popen(
-                build_argv(spec), cwd=str(spec["cwd"]), env=scrubbed_env(spec.get("env")),
+                argv, cwd=str(spec["cwd"]), env=env,
                 stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f,
                 start_new_session=True)   # its own group, so it can be ended whole
         except OSError as e:
             return done(None, False, None, f"could not start claude: {e}", "")
+        caught_up = True
         try:
             if on_start is not None:
                 on_start(proc.pid)
@@ -276,29 +307,31 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
             beat = max(heartbeat_seconds, 0.1)
             next_beat = time.monotonic() + beat
             while True:
+                # Every pass checks the time, the size and the heartbeat, whether
+                # or not the reader has caught up with the writer.
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     _kill(proc)
-                    reader.feed(out_f)          # what arrived since the last poll
+                    reader.feed(out_f)          # what arrived since the last poll (bounded)
                     return done(proc.returncode, True, None,
                                 f"timed out after {spec['timeoutSeconds']}s", _read_tail(err_f),
                                 violation(reader, spec))
                 try:
-                    proc.wait(timeout=min(POLL_SECONDS, beat, remaining))
+                    # A reader that is behind does not sleep: it goes on reading.
+                    proc.wait(timeout=min(POLL_SECONDS, beat, remaining) if caught_up else 0)
                     break
                 except subprocess.TimeoutExpired:
                     pass
-                reader.feed(out_f)
+                if os.fstat(out_f.fileno()).st_size > MAX_OUTPUT_BYTES:
+                    _kill(proc)
+                    return done(proc.returncode, False, reader.result, too_big,
+                                _read_tail(err_f), too_large=True)
+                caught_up = reader.feed(out_f)
                 found = violation(reader, spec)
                 if found is not None:
                     _kill(proc)
                     return done(proc.returncode, False, reader.result, found["detail"],
                                 _read_tail(err_f), found)
-                if os.fstat(out_f.fileno()).st_size > MAX_OUTPUT_BYTES:
-                    _kill(proc)
-                    return done(proc.returncode, False, reader.result,
-                                "the run's output passed 200 MB", _read_tail(err_f),
-                                too_large=True)
                 if on_heartbeat is not None and time.monotonic() >= next_beat:
                     next_beat = time.monotonic() + beat
                     on_heartbeat()
@@ -306,14 +339,21 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
             # this signal; the window is microseconds and a group id outlives
             # its leader while any member remains, so it is accepted.
             _killpg(proc, signal.SIGKILL)
-            reader.feed(out_f)
+            # The rest of the output, but bounded: a descendant in a session of
+            # its own may still hold the file and write.
+            at_end = reader.feed(out_f)
+            while not at_end and reader._offset < MAX_OUTPUT_BYTES + FEED_BUDGET_BYTES:
+                at_end = reader.feed(out_f)
             err = _read_tail(err_f)
         except BaseException:
             _kill(proc)
             raise
 
+    if not at_end:
+        return done(proc.returncode, False, reader.result, too_big, err,
+                    violation(reader, spec), too_large=True)
     result = reader.result
-    found = violation(reader, spec)
+    found = violation(reader, spec, ended=True)
     error = None
     if result is None:
         error = "claude printed no result"
@@ -324,4 +364,4 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
         error = f"run failed: {subtype if subtype != 'success' and subtype else 'exit ' + str(proc.returncode)}"
     if found is not None and error is None:
         error = found["detail"]
-    return done(proc.returncode, False, result, error, err, found)   # tooLarge: only when killed
+    return done(proc.returncode, False, result, error, err, found)   # tooLarge: only when cut short

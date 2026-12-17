@@ -28,7 +28,8 @@ SAMPLES_KEPT = 50
 SAMPLES_USED = 20
 SAMPLES_NEEDED = 5
 MAX_UTILIZATION = 10
-OPERATOR_HOLDS = ("api-billing", "overage", "connectors")   # end only by the operator
+OPERATOR_HOLDS = ("api-billing", "overage", "connectors",   # end only by the operator
+                  "unverified")
 PROBE_HOLDS = ("limit", "login", "start", "service")        # end when a probe passes
 PROBE_WAITS = (10, 20, 40, 80, 160, 320)
 PROBE_WAIT_MAX = 360

@@ -92,6 +92,35 @@ if prompt == "grow":
         sys.stdout.write("x" * 1000 + "\\n")
         sys.stdout.flush()
         time.sleep(0.01)
+if prompt == "flood":
+    # Small JSON lines, as fast as a writer goes (in 26 KB writes), for a bounded
+    # time so that a reader that never catches up cannot fill the disk.
+    emit(INIT)
+    chunk = (json.dumps({"type": "x"}) + "\\n") * 2000
+    stop = time.time() + 6
+    while time.time() < stop:
+        sys.stdout.write(chunk)
+        sys.stdout.flush()
+        time.sleep(0.001)
+    sys.exit(0)
+RESULT = {"type": "result", "subtype": "success", "is_error": False, "result": "OK"}
+if prompt == "noinit":
+    emit(meter(0.10))
+    emit(RESULT)
+    sys.exit(0)
+if prompt == "renamed":
+    emit({"type": "system", "subtype": "init", "api_key_source": "none", "mcpServers": []})
+    emit(RESULT)
+    sys.exit(0)
+if prompt == "bulk":
+    emit(INIT)
+    sys.stdout.write((json.dumps({"type": "x"}) + "\\n") * 200000)     # about 2.6 MB
+    emit(RESULT)
+    sys.exit(0)
+if prompt == "nomcp":
+    emit({"type": "system", "subtype": "init", "apiKeySource": "none"})
+    emit(RESULT)
+    sys.exit(0)
 emit(INIT)
 emit(meter(0.10))
 if prompt == "twometers":
@@ -239,6 +268,34 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(done["error"], "the run's output passed 200 MB")
         self.assertFalse(done["timedOut"])
 
+    def test_a_fast_writer_is_still_killed_for_size(self):
+        # The reader falls behind a writer like this; the size check must not wait for it.
+        started = time.time()
+        with mock.patch.object(runner, "MAX_OUTPUT_BYTES", 1024 * 1024):
+            done = runner.run(self.spec("flood", timeoutSeconds=30))
+        self.assertLess(time.time() - started, 10)
+        self.assertTrue(done["tooLarge"])
+        self.assertFalse(done["timedOut"])
+
+    def test_a_fast_writer_is_still_killed_at_its_time_limit_with_heartbeats(self):
+        beats = []
+        started = time.time()
+        with mock.patch.object(runner, "MAX_OUTPUT_BYTES", 1024 * 1024 * 1024):
+            done = runner.run(self.spec("flood", timeoutSeconds=2),
+                              on_heartbeat=lambda: beats.append(1), heartbeat_seconds=0.5)
+        self.assertLess(time.time() - started, 10)
+        self.assertTrue(done["timedOut"])
+        self.assertFalse(done["tooLarge"])
+        self.assertGreaterEqual(len(beats), 1)
+
+    def test_the_last_read_after_the_run_ends_is_bounded(self):
+        with mock.patch.object(runner, "MAX_OUTPUT_BYTES", 1024 * 1024), \
+                mock.patch.object(runner, "FEED_BUDGET_BYTES", 64 * 1024):
+            done = runner.run(self.spec("bulk"))
+        self.assertTrue(done["tooLarge"])
+        self.assertIsNone(done["result"])            # the result line lies past the bound
+        self.assertEqual(done["error"], "the run's output passed 200 MB")
+
     def test_too_large_only_when_killed_for_size(self):
         with mock.patch.object(runner, "MAX_OUTPUT_BYTES", 10):
             done = runner.run(self.spec())
@@ -254,7 +311,7 @@ class RunnerTest(unittest.TestCase):
                 def slow_beat():
                     if not slept:           # once: output arrives meanwhile, then time is up
                         slept.append(1)
-                        time.sleep(1.5)
+                        time.sleep(3)
 
                 with mock.patch.object(runner, "POLL_SECONDS", 0.05):
                     done = runner.run(self.spec(prompt, timeoutSeconds=1),
@@ -272,7 +329,18 @@ class RunnerTest(unittest.TestCase):
                               heartbeat_seconds=0.5)
         self.assertIsNone(done["error"])
         self.assertGreaterEqual(len(beats), 1)
-        self.assertLessEqual(len(beats), 3)
+        self.assertLessEqual(len(beats), 5)
+
+    def test_a_result_without_a_readable_init_line_is_unverified(self):
+        # The stream changed shape (no init, renamed fields, no server list): the
+        # billing and connector guards cannot see, so the run is not trusted.
+        for prompt in ("noinit", "renamed", "nomcp"):
+            with self.subTest(prompt=prompt):
+                done = runner.run(self.spec(prompt))
+                self.assertEqual(done["violation"]["kind"], "unverified")
+                self.assertEqual(done["violation"]["detail"], runner.UNVERIFIED_DETAIL)
+                self.assertEqual(done["error"], runner.UNVERIFIED_DETAIL)
+                self.assertEqual(done["result"]["result"], "OK")
 
     def test_no_result(self):
         done = runner.run(self.spec("noresult"))
@@ -518,6 +586,28 @@ class StreamReaderTest(unittest.TestCase):
         self.assertEqual(r.meter, {"n": 2})
         self.assertEqual(r.result["n"], 2)
 
+    def test_feed_reads_at_most_its_budget_and_says_whether_it_reached_the_end(self):
+        r = runner.StreamReader()
+        self.write(line({"type": "x"}) * 1000 + line(RESULT))
+        size = os.fstat(self.f.fileno()).st_size
+        reached = []
+        while True:
+            before = r._offset
+            reached.append(r.feed(self.f, budget=4096))
+            self.assertLessEqual(r._offset - before, 4096)
+            if reached[-1]:
+                break
+        self.assertEqual(r._offset, size)
+        self.assertGreater(len(reached), 2)
+        self.assertEqual(r.result, RESULT)
+        self.assertTrue(r.feed(self.f))             # nothing new: at the end at once
+
+    def test_many_short_lines_in_one_chunk_are_all_read(self):
+        r = runner.StreamReader()
+        self.write(line({"type": "x"}) * 50000 + line({"type": "result", "n": 7}))
+        self.assertTrue(r.feed(self.f))
+        self.assertEqual(r.result, {"type": "result", "n": 7})
+
     def test_only_the_first_init_counts(self):
         r = runner.StreamReader()
         self.write(line({"type": "system", "subtype": "init", "apiKeySource": "none",
@@ -558,6 +648,27 @@ class ViolationTest(unittest.TestCase):
         self.assertIsNone(runner.violation(self.reader(), {}))
         self.assertIsNone(runner.violation(self.reader(servers=["a"]), {"mcpServers": ["a"]}))
         self.assertIsNone(runner.violation(runner.StreamReader(), {}))
+
+    def test_a_result_without_a_verified_init_is_unverified_once_the_run_has_ended(self):
+        r = runner.StreamReader()
+        r.result = {"type": "result"}
+        self.assertIsNone(runner.violation(r, {}))          # mid-run: the init may still come
+        self.assertEqual(runner.violation(r, {}, ended=True),
+                         {"kind": "unverified", "detail": runner.UNVERIFIED_DETAIL})
+        self.assertIsNone(runner.violation(runner.StreamReader(), {}, ended=True))   # no result
+        good = runner.StreamReader()
+        good._line(json.dumps({"type": "system", "subtype": "init", "apiKeySource": "none",
+                               "mcp_servers": []}).encode())
+        good.result = {"type": "result"}
+        self.assertIsNone(runner.violation(good, {}, ended=True))
+        for init in ({"type": "system", "subtype": "init", "apiKeySource": 5,
+                      "mcp_servers": []},
+                     {"type": "system", "subtype": "init", "apiKeySource": "none",
+                      "mcp_servers": "x"}):
+            odd = runner.StreamReader()
+            odd._line(json.dumps(init).encode())
+            odd.result = {"type": "result"}
+            self.assertEqual(runner.violation(odd, {}, ended=True)["kind"], "unverified")
 
     def test_a_null_server_list_in_the_spec_allows_none(self):
         self.assertIsNone(runner.violation(self.reader(), {"mcpServers": None}))
