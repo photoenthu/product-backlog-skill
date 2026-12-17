@@ -1,4 +1,5 @@
 """factory_runner against a fake `claude` executable. No real run is started."""
+import json
 import os
 import sys
 import tempfile
@@ -35,9 +36,57 @@ if prompt == "tree":
     time.sleep(60)
 if prompt == "lingering":
     open("pids", "w").write(str(child()))
+INIT = {"type": "system", "subtype": "init", "apiKeySource": "none", "mcp_servers": []}
+
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+
+def meter(util, overage=False):
+    return {"type": "rate_limit_event", "rate_limit_info": {
+        "status": "allowed", "isUsingOverage": overage,
+        "unifiedWindows": {"seven_day": {"utilization": util, "resetsAt": 1797746400,
+                                         "status": "allowed"}}}}
+
+
 if prompt == "garbage":
     print("this is not json")
     sys.exit(0)
+if prompt == "apikey":
+    emit(dict(INIT, apiKeySource="ANTHROPIC_API_KEY"))
+    time.sleep(60)
+if prompt == "overage":
+    emit(INIT)
+    emit(meter(0.5, overage=True))
+    time.sleep(60)
+if prompt == "connector":
+    emit(dict(INIT, mcp_servers=[{"name": "claude.ai Gmail", "status": "connected"}]))
+    time.sleep(60)
+if prompt == "apikey-quick":
+    emit(dict(INIT, apiKeySource="ANTHROPIC_API_KEY"))
+    emit({"type": "result", "subtype": "success", "is_error": False})
+    sys.exit(0)
+if prompt == "noresult":
+    emit(INIT)
+    sys.exit(0)
+if prompt == "noresult-fails":
+    emit(INIT)
+    sys.stderr.write("boom")
+    sys.exit(3)
+if prompt == "grow":
+    emit(INIT)
+    while True:
+        sys.stdout.write("x" * 1000 + "\\n")
+        sys.stdout.flush()
+        time.sleep(0.01)
+emit(INIT)
+emit(meter(0.10))
+if prompt == "twometers":
+    emit(meter(0.20))
+if prompt == "bigline":
+    sys.stdout.write("j" * (2 * 1024 * 1024) + "\\n")
+    sys.stdout.flush()
 out = {"type": "result", "subtype": "success", "is_error": False, "result": "OK",
        "total_cost_usd": 0.01, "num_turns": 1,
        "credential_expires_at": "2027-01-08T12:00:00Z",
@@ -51,9 +100,13 @@ if prompt == "maxturns":
     out.update(subtype="error_max_turns")
 if prompt == "fail":
     out.update(subtype="error_max_turns", is_error=True)
-    print(json.dumps(out))
+    emit(out)
     sys.exit(1)
-print(json.dumps(out))
+if prompt == "torn":
+    emit(out)
+    sys.stdout.write('{"type": "result", "subtype": "succ')
+    sys.exit(0)
+emit(out)
 """
 
 
@@ -110,7 +163,7 @@ class RunnerTest(unittest.TestCase):
         spec = self.spec(tools="", settings="/tmp/s.json", permissionMode="acceptEdits")
         argv = runner.run(spec)["result"]["argv"]
         self.assertEqual(argv[:2], ["-p", "hello"])
-        for flag, value in (("--output-format", "json"), ("--model", "haiku"),
+        for flag, value in (("--output-format", "stream-json"), ("--model", "haiku"),
                             ("--max-turns", "1"), ("--max-budget-usd", "0.25"),
                             ("--permission-mode", "acceptEdits"),
                             ("--permission-prompts", "none"),
@@ -122,6 +175,69 @@ class RunnerTest(unittest.TestCase):
         self.assertNotIn("--settings", plain)
         self.assertNotIn("--bare", plain)
         self.assertEqual(plain[plain.index("--permission-mode") + 1], "manual")
+
+    def test_a_normal_run_reports_its_meter(self):
+        done = runner.run(self.spec())
+        self.assertIsNone(done["violation"])
+        self.assertFalse(done["tooLarge"])
+        self.assertEqual(done["meter"]["unifiedWindows"]["seven_day"]["utilization"], 0.10)
+        self.assertEqual(done["firstMeter"], done["meter"])
+
+    def test_two_meters_give_the_first_and_the_last(self):
+        done = runner.run(self.spec("twometers"))
+        self.assertEqual(done["firstMeter"]["unifiedWindows"]["seven_day"]["utilization"], 0.10)
+        self.assertEqual(done["meter"]["unifiedWindows"]["seven_day"]["utilization"], 0.20)
+
+    def violating(self, prompt, kind, **spec):
+        with mock.patch.object(runner, "POLL_SECONDS", 0.1):
+            started = time.time()
+            done = runner.run(self.spec(prompt, timeoutSeconds=30, **spec))
+        self.assertLess(time.time() - started, 8)
+        self.assertEqual(done["violation"]["kind"], kind)
+        self.assertEqual(done["error"], done["violation"]["detail"])
+        self.assertFalse(done["timedOut"])
+        return done
+
+    def test_an_api_key_run_is_killed(self):
+        self.violating("apikey", "api-billing")
+
+    def test_a_run_using_overage_is_killed(self):
+        self.violating("overage", "overage")
+
+    def test_a_run_with_a_connector_is_killed(self):
+        done = self.violating("connector", "connectors")
+        self.assertIn("claude.ai Gmail", done["violation"]["detail"])
+
+    def test_a_listed_connector_is_not_a_violation(self):
+        done = runner.run(self.spec("connector", mcpServers=["claude.ai Gmail"],
+                                    timeoutSeconds=2))
+        self.assertIsNone(done["violation"])
+        self.assertTrue(done["timedOut"])
+
+    def test_a_short_run_with_a_violating_init_still_reports_it(self):
+        done = runner.run(self.spec("apikey-quick"))
+        self.assertEqual(done["violation"]["kind"], "api-billing")
+        self.assertEqual(done["error"], done["violation"]["detail"])
+
+    def test_output_that_grows_without_end_is_killed(self):
+        with mock.patch.object(runner, "POLL_SECONDS", 0.1), \
+                mock.patch.object(runner, "MAX_OUTPUT_BYTES", 50000):
+            done = runner.run(self.spec("grow", timeoutSeconds=30))
+        self.assertTrue(done["tooLarge"])
+        self.assertEqual(done["error"], "the run's output passed 200 MB")
+        self.assertFalse(done["timedOut"])
+
+    def test_no_result(self):
+        done = runner.run(self.spec("noresult"))
+        self.assertEqual(done["error"], "claude printed no result")
+        done = runner.run(self.spec("noresult-fails"))
+        self.assertEqual(done["error"], "claude exited 3: boom")
+
+    def test_a_torn_last_line_is_ignored_and_a_huge_line_skipped(self):
+        self.assertEqual(runner.run(self.spec("torn"))["result"]["result"], "OK")
+        done = runner.run(self.spec("bigline"))
+        self.assertEqual(done["result"]["result"], "OK")
+        self.assertIsNone(done["error"])
 
     def test_the_environment_is_scrubbed(self):
         env = dict(os.environ, ANTHROPIC_API_KEY="sk-x", MY_SECRET="s",
@@ -135,7 +251,29 @@ class RunnerTest(unittest.TestCase):
     def test_scrubbed_env_keeps_only_the_named_keys(self):
         self.assertEqual(
             runner.scrubbed_env({"HOME": "/h", "PATH": "/p", "X": "1", "ANTHROPIC_API_KEY": "k"}),
-            {"HOME": "/h", "PATH": "/p"})
+            {"HOME": "/h", "PATH": "/p", "ENABLE_CLAUDEAI_MCP_SERVERS": "false"})
+
+    def test_env_switches_connectors_off(self):
+        self.assertEqual(runner.scrubbed_env({"HOME": "/h", "ANTHROPIC_API_KEY": "k"}),
+                         {"HOME": "/h", "ENABLE_CLAUDEAI_MCP_SERVERS": "false"})
+
+    def test_argv_is_lean(self):
+        base = {"prompt": "p", "model": "m", "maxTurns": 1, "maxBudgetUsd": 1,
+                "sessionId": "s", "binary": "claude"}
+        argv = runner.build_argv(base)
+        for flag in ("--verbose", "--strict-mcp-config", "--setting-sources"):
+            self.assertIn(flag, argv)
+        self.assertEqual(argv[argv.index("--output-format") + 1], "stream-json")
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "project")
+        self.assertEqual(argv[argv.index("--mcp-config") + 1], '{"mcpServers":{}}')
+        self.assertNotIn("--disable-slash-commands", argv)
+        self.assertNotIn("--plugin-dir", argv)
+        argv = runner.build_argv(dict(base, noSkills=True, pluginDirs=["/a", "/b"],
+                                      mcpConfig="/x.json"))
+        self.assertIn("--disable-slash-commands", argv)
+        i = argv.index("--plugin-dir")
+        self.assertEqual(argv[i:i + 4], ["--plugin-dir", "/a", "--plugin-dir", "/b"])
+        self.assertEqual(argv[argv.index("--mcp-config") + 1], "/x.json")
 
     def test_a_run_past_its_time_limit_is_killed(self):
         beats = []
@@ -157,7 +295,7 @@ class RunnerTest(unittest.TestCase):
     def test_output_that_is_not_json(self):
         done = runner.run(self.spec("garbage"))
         self.assertIsNone(done["result"])
-        self.assertIn("not JSON", done["error"])
+        self.assertEqual(done["error"], "claude printed no result")
 
     def test_a_failed_run_keeps_its_result_for_the_usage(self):
         done = runner.run(self.spec("fail"))
@@ -257,6 +395,116 @@ class RunnerTest(unittest.TestCase):
             "cacheCreationInputTokens": 5, "costUSD": 0.01}})
         self.assertEqual(runner.usage(None), {})
         self.assertEqual(runner.usage({"modelUsage": None}), {})
+
+
+def line(obj):
+    return (json.dumps(obj) + "\n").encode()
+
+
+RESULT = {"type": "result", "subtype": "success"}
+
+
+class StreamReaderTest(unittest.TestCase):
+    def setUp(self):
+        self.f = tempfile.TemporaryFile()
+
+    def tearDown(self):
+        self.f.close()
+
+    def write(self, data):
+        self.f.seek(0, os.SEEK_END)
+        self.f.write(data)
+        self.f.flush()
+
+    def attrs(self, r):
+        return (r.api_key_source, r.mcp_servers, r.first_meter, r.meter, r.result)
+
+    def test_split_feeding_equals_whole_feeding(self):
+        data = (line({"type": "system", "subtype": "init", "apiKeySource": "none",
+                      "mcp_servers": [{"name": "a"}]})
+                + line({"type": "rate_limit_event", "rate_limit_info": {"x": 1}})
+                + line(RESULT))
+        whole = runner.StreamReader()
+        self.write(data)
+        whole.feed(self.f)
+        for cut in (1, 30, len(data) - 5):
+            with tempfile.TemporaryFile() as g:
+                part = runner.StreamReader()
+                g.write(data[:cut])
+                g.flush()
+                part.feed(g)
+                g.write(data[cut:])
+                g.flush()
+                part.feed(g)
+                self.assertEqual(self.attrs(part), self.attrs(whole))
+        self.assertEqual(whole.mcp_servers, ["a"])
+        self.assertEqual(whole.api_key_source, "none")
+
+    def test_a_huge_line_is_skipped_and_the_result_after_it_found(self):
+        r = runner.StreamReader()
+        self.write(b"j" * (2 * 1024 * 1024))
+        r.feed(self.f)
+        self.assertLessEqual(len(r._partial), runner.MAX_LINE_BYTES)
+        self.write(b"\n" + line(RESULT))
+        r.feed(self.f)
+        self.assertEqual(r.result, RESULT)
+
+    def test_lines_that_are_not_objects_are_skipped(self):
+        r = runner.StreamReader()
+        self.write(b"not json\n[1, 2]\n" + line(RESULT))
+        r.feed(self.f)
+        self.assertEqual(r.result, RESULT)
+
+    def test_meters_and_results(self):
+        r = runner.StreamReader()
+        self.write(line({"type": "rate_limit_event", "rate_limit_info": {"n": 1}})
+                   + line({"type": "rate_limit_event", "rate_limit_info": {"n": 2}})
+                   + line({"type": "result", "n": 1}) + line({"type": "result", "n": 2}))
+        r.feed(self.f)
+        self.assertEqual(r.first_meter, {"n": 1})
+        self.assertEqual(r.meter, {"n": 2})
+        self.assertEqual(r.result["n"], 2)
+
+    def test_only_the_first_init_counts(self):
+        r = runner.StreamReader()
+        self.write(line({"type": "system", "subtype": "init", "apiKeySource": "none",
+                         "mcp_servers": []})
+                   + line({"type": "system", "subtype": "init", "apiKeySource": "k",
+                           "mcp_servers": [{"name": "z"}]}))
+        r.feed(self.f)
+        self.assertEqual((r.api_key_source, r.mcp_servers), ("none", []))
+
+
+class ViolationTest(unittest.TestCase):
+    def reader(self, source="none", servers=(), overage=False):
+        r = runner.StreamReader()
+        r.api_key_source = source
+        r.mcp_servers = list(servers)
+        if overage:
+            r.meter = r.first_meter = {"isUsingOverage": True}
+        return r
+
+    def test_each_kind(self):
+        v = runner.violation(self.reader(source="ANTHROPIC_API_KEY"), {})
+        self.assertEqual(v, {"kind": "api-billing", "detail":
+                             "the run would be billed to an API key (apiKeySource: ANTHROPIC_API_KEY)"})
+        v = runner.violation(self.reader(overage=True), {})
+        self.assertEqual(v, {"kind": "overage",
+                             "detail": "the run is spending extra-usage credits"})
+        v = runner.violation(self.reader(servers=["a", "b"]), {})
+        self.assertEqual(v, {"kind": "connectors", "detail":
+                             "the run loaded MCP server(s) it was not given: a, b"})
+
+    def test_order(self):
+        r = self.reader(source="k", servers=["a"], overage=True)
+        self.assertEqual(runner.violation(r, {})["kind"], "api-billing")
+        r.api_key_source = "none"
+        self.assertEqual(runner.violation(r, {})["kind"], "overage")
+
+    def test_clean_allowed_and_no_init(self):
+        self.assertIsNone(runner.violation(self.reader(), {}))
+        self.assertIsNone(runner.violation(self.reader(servers=["a"]), {"mcpServers": ["a"]}))
+        self.assertIsNone(runner.violation(runner.StreamReader(), {}))
 
 
 if __name__ == "__main__":
