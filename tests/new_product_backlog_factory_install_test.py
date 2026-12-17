@@ -1,11 +1,14 @@
 """The launchd job and doctor. launchctl and claude are never really called:
 every test passes a fake `run`, a fake home and a fake binary."""
+import importlib.util
+import json
 import os
 import plistlib
 import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
@@ -17,6 +20,7 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 import core  # noqa: E402
 import factory  # noqa: E402
 import factory_install as install  # noqa: E402
+import factory_machine as machine  # noqa: E402
 import factory_store as store  # noqa: E402
 
 
@@ -39,8 +43,16 @@ class Project(unittest.TestCase):
         core.init(self.path)
         self.home = Path(self._dir.name).resolve() / "home"
         self.calls = []
+        # Never the real machine folder: install writes the launcher there.
+        self._saved_machine = os.environ.get("BACKLOG_FACTORY_MACHINE_DIR")
+        self.machine = Path(self._dir.name).resolve() / "machine"
+        os.environ["BACKLOG_FACTORY_MACHINE_DIR"] = str(self.machine)
 
     def tearDown(self):
+        if self._saved_machine is None:
+            os.environ.pop("BACKLOG_FACTORY_MACHINE_DIR", None)
+        else:
+            os.environ["BACKLOG_FACTORY_MACHINE_DIR"] = self._saved_machine
         self._dir.cleanup()
 
 
@@ -64,7 +76,7 @@ class PlistTest(Project):
                             python="/usr/bin/python3", claude="/opt/tools/claude")
         self.assertEqual(job["Label"], install.label(self.path))
         self.assertEqual(job["ProgramArguments"], [
-            "/usr/bin/python3", "/x/backlog.py", "factory", "tick", str(self.path)])
+            "/usr/bin/python3", str(install.launcher_path()), str(self.path), "/x/backlog.py"])
         self.assertEqual(job["StartInterval"], 300)
         self.assertTrue(job["EnvironmentVariables"]["PATH"].startswith("/opt/tools:"))
         self.assertNotIn("ANTHROPIC_API_KEY", job["EnvironmentVariables"])
@@ -75,12 +87,27 @@ class PlistTest(Project):
 
     def test_defaults_point_at_this_checkout(self):
         job = install.plist(self.path)
-        self.assertEqual(job["ProgramArguments"][0], sys.executable)
-        self.assertEqual(job["ProgramArguments"][1], str(SCRIPTS.resolve() / "backlog.py"))
+        python = job["ProgramArguments"][0]
+        self.assertEqual(os.path.realpath(python), os.path.realpath(sys.executable))
+        self.assertEqual(job["ProgramArguments"][1], str(install.launcher_path()))
+        self.assertEqual(job["ProgramArguments"][2], str(self.path))
+        self.assertEqual(job["ProgramArguments"][3], str(SCRIPTS.resolve() / "backlog.py"))
         self.assertEqual(job["StartInterval"], 600)
 
 
 class InstallTest(Project):
+    def test_install_writes_the_launcher_and_a_four_entry_job(self):
+        target = install.install(self.path, run=fake_run(self.calls), home=self.home)
+        launcher = install.launcher_path()
+        self.assertEqual(launcher, self.machine / "tick.py")
+        self.assertEqual(launcher.read_text(encoding="utf-8"), install.LAUNCHER_SOURCE)
+        self.assertEqual(launcher.stat().st_mode & 0o777, 0o644)
+        args = plistlib.loads(target.read_bytes())["ProgramArguments"]
+        self.assertEqual(len(args), 4)
+        self.assertEqual(args[1], str(launcher))
+        self.assertEqual(args[2], str(self.path))
+        self.assertEqual(args[3], str(SCRIPTS.resolve() / "backlog.py"))
+
     def test_install_writes_the_plist_and_loads_it(self):
         target = install.install(self.path, run=fake_run(self.calls), home=self.home)
         self.assertEqual(target, self.home / "Library" / "LaunchAgents"
@@ -117,7 +144,7 @@ class InstallTest(Project):
         self.assertFalse(install.uninstall(self.path, run=fake_run([]), home=self.home))
 
 
-class DoctorTest(Project):
+class DoctorBase(Project):
     def setUp(self):
         super().setUp()
         self.claude = self.root / "claude"
@@ -133,9 +160,11 @@ class DoctorTest(Project):
     def installed(self):
         return install.install(self.path, run=fake_run([]), home=self.home)
 
+
+class DoctorTest(DoctorBase):
     def test_a_project_with_nothing_installed(self):
         checks = self.doctor()
-        self.assertEqual(list(checks), ["claude", "api-key", "config", "launchd", "login"])
+        self.assertEqual(list(checks), ["claude", "api-key", "config", "launchd", "login", "usage"])
         self.assertTrue(checks["claude"]["ok"])
         self.assertIn("2.1.327", checks["claude"]["detail"])
         self.assertTrue(checks["api-key"]["ok"])
@@ -165,14 +194,53 @@ class DoctorTest(Project):
         self.assertFalse(check["ok"])
         self.assertIn("tickMinutes", check["detail"])
 
-    def test_the_script_the_job_points_at_is_gone(self):
+    def test_the_copy_the_job_remembers_is_gone(self):
         target = self.installed()
         job = plistlib.loads(target.read_bytes())
-        job["ProgramArguments"][1] = "/nope/backlog.py"
+        job["ProgramArguments"][3] = "/nope/backlog.py"
         target.write_bytes(plistlib.dumps(job))
         check = self.doctor()["launchd"]
         self.assertFalse(check["ok"])
-        self.assertIn("no longer exists", check["detail"])
+        self.assertEqual(check["detail"],
+                         "no copy of backlog.py can be found; install it again")
+
+    def test_a_job_from_before_the_launcher_existed(self):
+        target = self.installed()
+        job = plistlib.loads(target.read_bytes())
+        job["ProgramArguments"] = [sys.executable, str(SCRIPTS / "backlog.py"),
+                                   "factory", "tick", str(self.path)]
+        target.write_bytes(plistlib.dumps(job))
+        check = self.doctor()["launchd"]
+        self.assertFalse(check["ok"])
+        self.assertIn("older version", check["detail"])
+
+    def test_a_missing_or_outdated_launcher_file(self):
+        self.installed()
+        text = install.launcher_path().read_text(encoding="utf-8")
+        install.launcher_path().write_text(
+            text.replace("LAUNCHER_VERSION = 1", "LAUNCHER_VERSION = 0"), encoding="utf-8")
+        for step in ("outdated", "missing"):
+            if step == "missing":
+                install.launcher_path().unlink()
+            check = self.doctor()["launchd"]
+            self.assertFalse(check["ok"])
+            self.assertEqual(check["detail"],
+                             "the launcher file is missing or out of date; install it again")
+
+    def test_a_good_job_names_the_copy_it_runs(self):
+        self.installed()
+        check = self.doctor()["launchd"]
+        self.assertTrue(check["ok"], check)
+        self.assertEqual(check["detail"], f"loaded; runs {SCRIPTS.resolve() / 'backlog.py'}")
+
+    def test_a_job_with_too_few_arguments(self):
+        target = self.installed()
+        job = plistlib.loads(target.read_bytes())
+        job["ProgramArguments"] = job["ProgramArguments"][:3]
+        target.write_bytes(plistlib.dumps(job))
+        check = self.doctor()["launchd"]
+        self.assertFalse(check["ok"])
+        self.assertIn("install it again", check["detail"])
 
     def edit_job(self, **changes):
         target = self.installed()
@@ -204,21 +272,6 @@ class DoctorTest(Project):
                 self.assertFalse(check["ok"])
                 self.assertEqual(check["detail"],
                                  "the plist could not be read; install it again")
-
-    def test_a_job_that_runs_a_different_copy(self):
-        other = self.root / "elsewhere" / "backlog.py"
-        other.parent.mkdir()
-        other.write_text("")
-        job = plistlib.loads(self.installed().read_bytes())
-        job["ProgramArguments"][1] = str(other)
-        install.plist_path(self.path, self.home).write_bytes(plistlib.dumps(job))
-        check = self.doctor()["launchd"]
-        self.assertFalse(check["ok"])
-        here = SCRIPTS.resolve() / "backlog.py"
-        self.assertEqual(
-            check["detail"],
-            f"the job runs {other}, not this copy ({here}); run "
-            f'"factory launchd {self.path} install" from the copy you want')
 
     def test_a_job_whose_python_is_gone(self):
         job = plistlib.loads(self.installed().read_bytes())
@@ -306,11 +359,315 @@ class DoctorTest(Project):
         self.assertEqual(specs[0]["prompt"], factory.PROBE_PROMPT)
         self.assertEqual(specs[0]["tools"], "")
         self.assertEqual(len(specs[0]["sessionId"]), 36)
-        self.assertFalse(self.doctor(probe=True, runner=answering("no"))["login"]["ok"])
+        # A result proves the login works, whatever the model said.
+        self.assertTrue(self.doctor(probe=True, runner=answering("no"))["login"]["ok"])
         failed = self.doctor(probe=True, runner=answering(
             None, "run failed: authentication_error"))["login"]
         self.assertFalse(failed["ok"])
         self.assertIn("authentication_error", failed["detail"])
+
+
+VERSIONS = ("0.9.0", "0.13.0", "0.14.0")
+
+
+def make_cache(home, *versions):
+    """A fake plugin cache under `home`; returns {version: backlog.py path}."""
+    found = {}
+    for version in versions:
+        script = (home / ".claude" / "plugins" / "cache" / "product-backlog-skill"
+                  / "product-backlog" / version / "skills" / "new-product-backlog"
+                  / "scripts" / "backlog.py")
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("")
+        found[version] = str(script)
+    return found
+
+
+def load_launcher(directory):
+    target = Path(directory) / "tick.py"
+    target.write_text(install.LAUNCHER_SOURCE, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("factory_launcher_under_test", target)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module, target
+
+
+class ChooseCopyTest(unittest.TestCase):
+    """The rule exists twice (in factory_install and inside the launcher file,
+    which cannot import anything); every case runs against both."""
+
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.base = Path(self._dir.name).resolve()
+        self.home = self.base / "home"
+        self.launcher, _ = load_launcher(self.base)
+
+    def tearDown(self):
+        self._dir.cleanup()
+
+    def both(self, installed_from):
+        mine = install.choose_copy(str(installed_from), self.home)
+        theirs = self.launcher.choose_copy(str(installed_from), self.home)
+        self.assertEqual(mine, theirs)
+        return mine
+
+    def tree(self):
+        path = self.base / "checkout" / "backlog.py"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("")
+        return str(path)
+
+    def test_a_working_tree_stays_pinned_even_when_the_cache_has_versions(self):
+        make_cache(self.home, *VERSIONS)
+        tree = self.tree()
+        self.assertEqual(self.both(tree), tree)
+
+    def test_a_cache_path_that_still_exists_loses_to_a_higher_version(self):
+        found = make_cache(self.home, "0.13.0", "0.14.0")
+        self.assertEqual(self.both(found["0.13.0"]), found["0.14.0"])
+
+    def test_versions_compare_as_numbers(self):
+        found = make_cache(self.home, *VERSIONS)
+        self.assertEqual(self.both(found["0.9.0"]), found["0.14.0"])
+
+    def test_a_folder_that_is_not_a_version_is_ignored(self):
+        found = make_cache(self.home, "0.13.0", "latest", "1.0.0-beta")
+        self.assertEqual(self.both(found["0.13.0"]), found["0.13.0"])
+
+    def test_a_cache_path_that_is_gone_with_an_empty_cache(self):
+        gone = (self.home / ".claude" / "plugins" / "cache" / "product-backlog-skill"
+                / "product-backlog" / "0.1.0" / "skills" / "new-product-backlog"
+                / "scripts" / "backlog.py")
+        self.assertIsNone(self.both(gone))
+
+    def test_a_working_tree_that_is_gone_falls_back_to_the_cache(self):
+        found = make_cache(self.home, "0.13.0")
+        self.assertEqual(self.both(self.base / "gone" / "backlog.py"), found["0.13.0"])
+
+    def test_nothing_anywhere(self):
+        self.assertIsNone(self.both(self.base / "gone" / "backlog.py"))
+
+    def test_the_only_cache_copy_is_kept_when_it_is_the_newest(self):
+        found = make_cache(self.home, "0.14.0")
+        self.assertEqual(self.both(found["0.14.0"]), found["0.14.0"])
+
+
+class LauncherRunTest(unittest.TestCase):
+    """Executes the launcher file itself, against a fake backlog.py written
+    here. The real backlog.py is never run."""
+
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.base = Path(self._dir.name).resolve()
+        self.home = self.base / "home"
+        self.home.mkdir()
+        _, self.launcher = load_launcher(self.base)
+        self.fake = self.base / "fake" / "backlog.py"
+        self.fake.parent.mkdir()
+        self.out = self.base / "argv.json"
+        self.fake.write_text(
+            "import json, sys\njson.dump(sys.argv[1:], open(%r, 'w'))\n" % str(self.out))
+        self.backlog = str(self.base / "docs" / "backlog" / "product-backlog.json")
+
+    def tearDown(self):
+        self._dir.cleanup()
+
+    def launch(self, installed_from):
+        env = dict(os.environ, HOME=str(self.home))
+        return subprocess.run([sys.executable, str(self.launcher), self.backlog,
+                               str(installed_from)], capture_output=True, text=True, env=env)
+
+    def test_it_runs_the_chosen_copy_with_factory_tick(self):
+        r = self.launch(self.fake)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(self.out.read_text()), ["factory", "tick", self.backlog])
+
+    def test_it_says_what_it_runs_the_first_time_only(self):
+        first = self.launch(self.fake)
+        self.assertIn(f"factory launcher: running {self.fake}", first.stdout + first.stderr)
+        second = self.launch(self.fake)
+        self.assertNotIn("factory launcher: running", second.stdout + second.stderr)
+
+    def test_it_says_so_again_when_the_choice_changes(self):
+        self.launch(self.fake)
+        other = self.base / "other" / "backlog.py"
+        other.parent.mkdir()
+        other.write_text(self.fake.read_text())
+        third = self.launch(other)
+        self.assertIn(f"factory launcher: running {other}", third.stdout + third.stderr)
+
+    def test_with_nothing_to_choose_it_exits_1(self):
+        r = self.launch(self.base / "gone" / "backlog.py")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("factory launcher: no copy of backlog.py was found", r.stderr)
+        self.assertIn('factory launchd', r.stderr)
+        self.assertFalse(self.out.exists())
+
+    def test_the_launcher_is_small_and_imports_nothing_of_the_plugin(self):
+        lines = install.LAUNCHER_SOURCE.splitlines()
+        self.assertLess(len(lines), 60)
+        for plugin_module in ("import core", "import factory", "import backlog"):
+            self.assertNotIn(plugin_module, install.LAUNCHER_SOURCE)
+        self.assertIn("LAUNCHER_VERSION = 1", lines)
+        self.assertEqual(install.LAUNCHER_VERSION, 1)
+
+
+class ApiKeyCheckTest(DoctorBase):
+    def put(self, where, data, raw=None):
+        folder = {"home": self.home / ".claude", "project": self.root / ".claude"}[where[0]]
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / where[1]).write_text(raw if raw is not None else json.dumps(data))
+        return folder / where[1]
+
+    def test_each_key_in_each_file_fails_the_check_and_names_the_file(self):
+        places = (("home", "settings.json"), ("project", "settings.json"),
+                  ("project", "settings.local.json"))
+        for where in places:
+            for data in ({"env": {"ANTHROPIC_API_KEY": "k"}},
+                         {"env": {"ANTHROPIC_AUTH_TOKEN": "t"}},
+                         {"apiKeyHelper": "/bin/helper"}):
+                with self.subTest(where=where, data=data):
+                    file = self.put(where, data)
+                    check = self.doctor()["api-key"]
+                    self.assertFalse(check["ok"], check)
+                    key = next(iter(data["env"])) if "env" in data else "apiKeyHelper"
+                    self.assertEqual(
+                        check["detail"],
+                        f"{file}: {key} is set; a factory run would be billed to it")
+                    file.unlink()
+
+    def test_several_problems_are_joined(self):
+        one = self.put(("home", "settings.json"), {"apiKeyHelper": "x"})
+        two = self.put(("project", "settings.local.json"),
+                       {"env": {"ANTHROPIC_API_KEY": "k"}})
+        detail = self.doctor()["api-key"]["detail"]
+        self.assertIn(f"{one}: apiKeyHelper is set", detail)
+        self.assertIn(f"{two}: ANTHROPIC_API_KEY is set", detail)
+        self.assertIn("; ", detail)
+
+    def test_a_damaged_or_odd_settings_file_is_skipped(self):
+        self.put(("home", "settings.json"), None, raw="{not json")
+        self.put(("project", "settings.json"), None, raw="[1, 2]")
+        self.put(("project", "settings.local.json"), {"env": "nope", "apiKeyHelper": 5})
+        self.assertTrue(self.doctor()["api-key"]["ok"])
+
+    def test_a_key_only_in_the_shell_stays_ok(self):
+        check = self.doctor(environ={"ANTHROPIC_API_KEY": "k"})["api-key"]
+        self.assertTrue(check["ok"])
+
+
+class ProbeRecordingTest(DoctorBase):
+    def answering(self, reply="OK", error=None, meter=None):
+        def runner(spec, on_start=None, on_heartbeat=None):
+            done = {"exitCode": 0, "timedOut": False, "durationMs": 1, "error": error,
+                    "stderr": "", "meter": meter, "firstMeter": None,
+                    "result": None if error else {"result": reply,
+                                                  "credential_expires_at": "2027-01-08T12:00:00Z"}}
+            return done
+        return runner
+
+    METER = {"rateLimitType": "five_hour", "utilization": 0.25, "status": "allowed",
+             "overageStatus": "rejected"}
+
+    def test_a_passing_probe_is_recorded(self):
+        checks = self.doctor(probe=True, runner=self.answering(meter=self.METER))
+        self.assertTrue(checks["login"]["ok"], checks["login"])
+        state = store.load_state(self.path)
+        self.assertTrue(state["probe"]["ok"])
+        self.assertEqual(state["probe"]["credentialExpiresAt"], "2027-01-08T12:00:00Z")
+        self.assertEqual(state["lastProbeDay"], store.iso(datetime.now(timezone.utc))[:10])
+        self.assertIn("five_hour", machine.read_meter()["windows"])
+        later = self.doctor()
+        self.assertTrue(later["login"]["ok"])
+        self.assertIn("login valid until 2027-01-08", later["login"]["detail"])
+        self.assertIn("five_hour 25%", later["usage"]["detail"])
+
+    def test_a_passing_probe_clears_a_login_hold(self):
+        state = store.load_state(self.path)
+        state["hold"] = {"kind": "login", "since": "2026-12-16T00:00:00Z", "detail": "x",
+                         "until": None, "nextProbeAt": "2026-12-16T01:00:00Z", "tries": 2}
+        store.save_state(self.path, state)
+        self.doctor(probe=True, runner=self.answering())
+        self.assertIsNone(store.load_state(self.path)["hold"])
+
+    def test_a_held_tick_lock_means_not_recorded_and_state_untouched(self):
+        before = store.load_state(self.path)
+        with store.tick_lock(self.path) as held:
+            self.assertTrue(held)
+            checks = self.doctor(probe=True, runner=self.answering(meter=self.METER))
+        self.assertTrue(checks["login"]["ok"])
+        self.assertTrue(checks["login"]["detail"].endswith(
+            " (not recorded: a tick is running)"), checks["login"]["detail"])
+        self.assertEqual(store.load_state(self.path), before)
+        self.assertEqual(machine.read_meter()["windows"], {})
+
+    def test_a_reply_that_is_not_ok_still_passes(self):
+        check = self.doctor(probe=True, runner=self.answering("no thanks"))["login"]
+        self.assertTrue(check["ok"], check)
+        self.assertTrue(store.load_state(self.path)["probe"]["ok"])
+
+    def test_a_failed_probe_is_recorded_as_failed_and_holds(self):
+        check = self.doctor(probe=True, runner=self.answering(
+            error="run failed: authentication_error"))["login"]
+        self.assertFalse(check["ok"])
+        self.assertIn("authentication_error", check["detail"])
+        state = store.load_state(self.path)
+        self.assertFalse(state["probe"]["ok"])
+        self.assertEqual(state["hold"]["kind"], "login")
+
+    def test_a_config_that_cannot_be_loaded_skips_recording(self):
+        store.ensure_dir(self.path)
+        store.config_path(self.path).write_text("{not json")
+        before = store.load_state(self.path)
+        checks = self.doctor(probe=True, runner=self.answering())
+        self.assertFalse(checks["config"]["ok"])
+        self.assertEqual(store.load_state(self.path), before)
+
+
+class UsageCheckTest(DoctorBase):
+    def write_meter(self, windows, overage):
+        machine.update_meter(lambda m: (m["windows"].update(windows),
+                                        m.__setitem__("overage", overage)))
+
+    WINDOWS = {"five_hour": {"utilization": 0.42, "resetsAt": None, "status": "allowed",
+                             "at": "2026-12-17T00:00:00Z"},
+               "seven_day": {"utilization": 0.1, "resetsAt": None, "status": "allowed",
+                             "at": "2026-12-17T00:00:00Z"}}
+
+    def test_no_reading(self):
+        check = self.doctor()["usage"]
+        self.assertTrue(check["ok"])
+        self.assertEqual(check["detail"], "no reading yet; the next probe takes one")
+
+    def test_extra_usage_off(self):
+        self.write_meter(self.WINDOWS, {"status": "rejected", "using": False,
+                                        "at": "2026-12-17T00:00:00Z"})
+        check = self.doctor()["usage"]
+        self.assertTrue(check["ok"])
+        self.assertEqual(check["detail"],
+                         "five_hour 42%, seven_day 10%; extra usage is off")
+
+    def test_extra_usage_on_is_a_failure(self):
+        self.write_meter(self.WINDOWS, {"status": "allowed", "using": False,
+                                        "at": "2026-12-17T00:00:00Z"})
+        check = self.doctor()["usage"]
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["detail"], "five_hour 42%, seven_day 10%; extra usage is ON: "
+                         "switch it off in your Claude account")
+
+    def test_no_overage_record_says_nothing_about_it(self):
+        self.write_meter(self.WINDOWS, None)
+        check = self.doctor()["usage"]
+        self.assertTrue(check["ok"])
+        self.assertEqual(check["detail"], "five_hour 42%, seven_day 10%")
+
+    def test_a_usage_check_is_last_and_survives_a_bad_meter(self):
+        machine.machine_dir().mkdir(parents=True, exist_ok=True)
+        (machine.machine_dir() / "meter.json").write_text("{not json")
+        checks = install.doctor(self.path, run=fake_run([]), home=self.home,
+                                binary=str(self.claude), environ={})
+        self.assertEqual(checks[-1]["name"], "usage")
+        self.assertTrue(checks[-1]["ok"])
 
 
 if __name__ == "__main__":
