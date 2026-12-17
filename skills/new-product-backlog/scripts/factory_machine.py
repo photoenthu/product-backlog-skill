@@ -19,7 +19,8 @@ behind an absent one.
 
   <machine dir>/config.json   {"maxConcurrentRuns": 1}; optional, written by hand
   <machine dir>/queue.json    {"waiting": {...}, "running": {...}}
-  <machine dir>/queue.lock    held for milliseconds around queue.json
+  <machine dir>/queue.lock    held for milliseconds around queue.json and meter.json
+  <machine dir>/meter.json    the usage meter's last readings (factory_governor)
   <machine dir>/slot-N.lock   held for a whole run
 
 The folder is ~/.claude/product-backlog-factory, or $BACKLOG_FACTORY_MACHINE_DIR.
@@ -30,6 +31,7 @@ which sort as text; they are compared as text and never parsed.
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import time
@@ -86,10 +88,10 @@ class QueueBusy(OSError):
 
 
 @contextmanager
-def _queue(directory: Path):
-    """queue.json, read and written back under a lock held for milliseconds.
-    The lock is never waited for long: a process stopped inside it would
-    otherwise hang every factory's tick. Raises QueueBusy when it stays held."""
+def _locked(directory: Path):
+    """queue.lock, held for the block. It is never waited for long: a process
+    stopped inside it would otherwise hang every factory's tick. Raises
+    QueueBusy when it stays held for all of the retries."""
     directory.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(directory / "queue.lock"), os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -101,11 +103,53 @@ def _queue(directory: Path):
                 if attempt == QUEUE_LOCK_TRIES - 1:
                     raise QueueBusy("the machine's queue is busy")
                 time.sleep(QUEUE_LOCK_PAUSE)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _queue(directory: Path):
+    """queue.json, read and written back under a lock held for milliseconds.
+    Raises QueueBusy when the lock stays held."""
+    with _locked(directory):
         queue = _load_queue(directory)
         yield queue
         store.write_json(directory / "queue.json", queue)
-    finally:
-        os.close(fd)
+
+
+EMPTY_METER = {"version": 1, "windows": {}, "byModel": {}, "overage": None, "samples": {}}
+
+
+def read_meter() -> dict:
+    """meter.json from the machine folder: what the account's usage meter last
+    said (see factory_governor). A missing, unreadable or wrongly shaped file
+    gives an empty meter. Takes no lock: the file is replaced atomically."""
+    try:
+        meter = json.loads((machine_dir() / "meter.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return copy.deepcopy(EMPTY_METER)
+    if not isinstance(meter, dict):
+        return copy.deepcopy(EMPTY_METER)
+    for key in ("windows", "byModel", "samples"):
+        if not isinstance(meter.get(key), dict):
+            return copy.deepcopy(EMPTY_METER)
+    if meter.get("overage") is not None and not isinstance(meter["overage"], dict):
+        return copy.deepcopy(EMPTY_METER)
+    meter.setdefault("version", 1)
+    meter.setdefault("overage", None)
+    return meter
+
+
+def update_meter(change) -> dict:
+    """Read the meter, let `change(meter)` mutate it, write it back and return
+    it, all under the queue lock. Raises QueueBusy like _queue."""
+    directory = machine_dir()
+    with _locked(directory):
+        meter = read_meter()
+        change(meter)
+        store.write_json(directory / "meter.json", meter)
+    return meter
 
 
 def _lock_held(directory: Path, number) -> bool:

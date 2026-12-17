@@ -352,5 +352,33 @@ class UpkeepTest(_Project):
         self.assertEqual(events.upkeep(other, 3, 12), [])
 
 
+class SpanTest(_Project):
+    def test_one_month(self):
+        for day in (1, 5, 9):
+            finished(self.path, utc(2026, 12, day, 6))
+        got = events.span(self.path, utc(2026, 12, 5, 6), utc(2026, 12, 9, 6))
+        self.assertEqual([e["ts"] for e in got], ["2026-12-05T06:00:00Z"])   # end is exclusive
+
+    def test_two_months_in_order(self):
+        finished(self.path, utc(2026, 11, 29, 6))
+        finished(self.path, utc(2026, 12, 2, 6))
+        finished(self.path, utc(2026, 12, 20, 6))
+        finished(self.path, utc(2026, 10, 2, 6))
+        got = events.span(self.path, utc(2026, 11, 28), utc(2026, 12, 3))
+        self.assertEqual([e["ts"] for e in got],
+                         ["2026-11-29T06:00:00Z", "2026-12-02T06:00:00Z"])
+
+    def test_a_torn_line_is_skipped(self):
+        finished(self.path, utc(2026, 12, 2, 6))
+        with open(events.log_path(self.path, utc(2026, 12, 2)), "a", encoding="utf-8") as f:
+            f.write('{"ts": "2026-12-02T07:00:0')
+        finished(self.path, utc(2026, 12, 2, 8))
+        got = events.span(self.path, utc(2026, 12, 1), utc(2026, 12, 3))
+        self.assertEqual(len(got), 2)
+
+    def test_no_log_gives_nothing(self):
+        self.assertEqual(events.span(self.path, utc(2026, 12, 1), utc(2026, 12, 3)), [])
+
+
 if __name__ == "__main__":
     unittest.main()

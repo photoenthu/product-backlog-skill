@@ -63,6 +63,47 @@ class Machine(unittest.TestCase):
         return json.loads((self.dir / "queue.json").read_text())
 
 
+class MeterTest(Machine):
+    def test_read_meter_on_an_empty_folder(self):
+        self.assertEqual(machine.read_meter(), machine.EMPTY_METER)
+        self.assertFalse(self.dir.exists())
+
+    def test_read_meter_gives_a_copy(self):
+        machine.read_meter()["windows"]["x"] = 1
+        self.assertEqual(machine.EMPTY_METER["windows"], {})
+
+    def test_a_damaged_or_wrongly_shaped_file_is_empty(self):
+        self.dir.mkdir(parents=True)
+        for text in ("{not json", "[]", '{"windows": [], "byModel": {}, "samples": {}}',
+                     '{"windows": {}, "byModel": {}, "samples": {}, "overage": 3}'):
+            (self.dir / "meter.json").write_text(text)
+            self.assertEqual(machine.read_meter(), machine.EMPTY_METER, text)
+
+    def test_update_meter_writes_returns_and_accumulates(self):
+        def first(meter):
+            meter["windows"]["seven_day"] = {"utilization": 0.1}
+
+        got = machine.update_meter(first)
+        self.assertEqual(got["windows"], {"seven_day": {"utilization": 0.1}})
+        self.assertEqual(json.loads((self.dir / "meter.json").read_text()), got)
+        seen = []
+        machine.update_meter(lambda meter: seen.append(dict(meter["windows"])))
+        self.assertEqual(seen, [{"seven_day": {"utilization": 0.1}}])
+
+    def test_update_meter_raises_queue_busy_while_the_lock_is_held(self):
+        self.dir.mkdir(parents=True)
+        fd = os.open(str(self.dir / "queue.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with mock.patch.object(machine, "QUEUE_LOCK_TRIES", 2), \
+                    mock.patch.object(machine, "QUEUE_LOCK_PAUSE", 0):
+                with self.assertRaises(machine.QueueBusy):
+                    machine.update_meter(lambda meter: None)
+        finally:
+            os.close(fd)
+        self.assertFalse((self.dir / "meter.json").exists())
+
+
 class FolderTest(Machine):
     def test_the_folder(self):
         self.assertEqual(machine.machine_dir(), self.dir)

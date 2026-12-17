@@ -118,6 +118,27 @@ def recent(backlog_path, limit: int = 50) -> list:
     return out
 
 
+def span(backlog_path, start: datetime, end: datetime) -> list:
+    """Every event with start <= ts < end, from the live monthly files whose
+    month the span touches, in file order (oldest month first). A line that
+    cannot be read, or has no usable ts, is skipped."""
+    start = start.astimezone(timezone.utc)
+    end = end.astimezone(timezone.utc)
+    first = (start.year, start.month)
+    last = (end.year, end.month)
+    lo, hi = store.iso(start), store.iso(end)
+    out: list = []
+    for path in reversed(_live_files(backlog_path)):
+        match = _LIVE.match(path.name)
+        if not first <= (int(match.group(1)), int(match.group(2))) <= last:
+            continue
+        for event in _read(path):
+            ts = event.get("ts")
+            if isinstance(ts, str) and lo <= ts < hi:
+                out.append(event)
+    return out
+
+
 def add_to_days(days: dict, events: list) -> dict:
     """Fold run-finished events into per-day totals, in place."""
     for event in events:
