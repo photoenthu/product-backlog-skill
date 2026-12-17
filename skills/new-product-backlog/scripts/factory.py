@@ -533,7 +533,8 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
     if stop is not None:
         return _refuse(path, state, now, "stopped", f"stopped by {stop['by']}")
     # Every tick, before any work is chosen: shipped items move to done,
-    # discarded ones leave. Code, not a handler: a failure fails the tick.
+    # discarded ones leave, an item at done that is open again goes back to
+    # groom. Code, not a handler: a failure fails the tick.
     closed = intake.close_finished(path, now)
     if closed:
         for type_, fields in closed:
@@ -858,16 +859,25 @@ def _checked_spec(make, handler):
     return spec, None
 
 
-def _prepared_input(path, cfg, work, now):
+def _prepared_input(path, cfg, work, now, state=None):
     """(payload, None) for the input.json of an admitted item or job run,
     else (None, why): its input raised, or returned something that is not
-    an object plain JSON can carry. (None, None) when it has no input."""
+    an object plain JSON can carry. (None, None) when it has no input.
+
+    A job's retry gets previousProblem: today's last failure of the job, from
+    the tick's state (daily.<job>.error), so the run is told why the earlier
+    answer was thrown away. An item's handler adds the row's own."""
     make = work["handler"].get("input")
     if make is None:
         return None, None
     try:                            # copies: the run's validate sees the data unchanged
         if work["kind"] == "job":
             payload = make(cfg, copy.deepcopy(work["row"]), path)
+            record = ((state or {}).get("daily") or {}).get(work["stage"])
+            if (isinstance(payload, dict) and isinstance(record, dict)
+                    and record.get("outcome") is None and record.get("attempts")
+                    and isinstance(record.get("error"), str)):
+                payload = dict(payload, previousProblem=record["error"])
         else:
             payload = make(*_with_context(
                 work["handler"], (copy.deepcopy(work["row"]), cfg, copy.deepcopy(work["data"])),
@@ -920,7 +930,7 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
         # stays cheap. Before the folder and the run record: an input that
         # fails is the item's (or the job's) failed attempt, with no run and
         # nothing left behind, and the tick ends here.
-        payload, why = _prepared_input(path, cfg, work, now)
+        payload, why = _prepared_input(path, cfg, work, now, state)
         if why is not None:
             if is_job:
                 _job_failed(path, cfg, state, work["stage"], why, now)

@@ -130,9 +130,38 @@ def _add_common_flags(sp, require_name):
     sp.add_argument("--json", action="store_true", help="print the item as JSON")
 
 
+def _daily_lines(status: dict) -> list:
+    """One line per job that ran, was skipped or gave up today (UTC), from
+    the state's daily record. Nothing for a job that has not run today."""
+    import factory_stages
+    daily = status["state"].get("daily")
+    now = status.get("now")
+    if not (isinstance(daily, dict) and isinstance(now, str) and daily.get("day") == now[:10]):
+        return []
+    lines = []
+    for name in factory_stages.JOBS:
+        record = daily.get(name)
+        if not isinstance(record, dict):
+            continue
+        attempts = record.get("attempts") if isinstance(record.get("attempts"), int) else 0
+        why = f" ({record['error']})" if isinstance(record.get("error"), str) else ""
+        outcome = record.get("outcome")
+        if outcome == "ok":
+            lines.append(f"today: {name} ran")
+        elif outcome == "skipped":
+            lines.append(f"today: {name} skipped{why}")
+        elif outcome == "gave-up":
+            lines.append(f"today: {name} gave up after {attempts} "
+                         f"attempt{'' if attempts == 1 else 's'}{why}")
+        elif attempts > 0:
+            lines.append(f"today: {name} failed {attempts} time{'' if attempts == 1 else 's'}, "
+                         f"tried again later{why}")
+    return lines
+
+
 def _factory_lines(status: dict) -> list:
-    """`factory status` for a person: the head, the last tick, the probe, the
-    account's windows, this week's spend and the items."""
+    """`factory status` for a person: the head, the last tick, the day's
+    jobs, the probe, the account's windows, this week's spend and the items."""
     import factory
     cfg, state = status["config"], status["state"]
     run = state.get("run")
@@ -156,6 +185,7 @@ def _factory_lines(status: dict) -> list:
     else:
         head = "idle"
     lines = [f"factory: {head}", f"last tick: {state.get('lastTick') or 'never'}"]
+    lines += _daily_lines(status)
     probe = state.get("probe")
     if not probe:
         lines.append("login probe: not run yet")

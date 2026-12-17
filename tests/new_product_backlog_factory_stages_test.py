@@ -360,10 +360,20 @@ class JobShapeTest(Backlog):
 
     def test_the_input_is_the_context_plus_the_scales_and_its_hash(self):
         data = self.data()
+        core.set_factory(data, self.a, {"stage": "groom", "stageSince": "x", "attempts": {}})
+        core.save(self.path, data)
+        data = self.data()
         payload = self.job["input"](config(prioritize="report"), data, self.path)
         context = prioritize.context(self.path, data)
-        for key, value in context.items():
-            self.assertEqual(payload[key], value, key)
+        # Only what the prompt names: no factory object, no spread, no caps.
+        for key in ("distribution", "defaults", "closedCount", "pendingProposal"):
+            self.assertIn(key, context)          # the copy-in skill still gets them
+            self.assertNotIn(key, payload)
+        self.assertEqual(payload["items"],
+                         [{k: item.get(k) for k in core.ITEM_KEYS} for item in context["items"]])
+        self.assertNotIn("factory", payload["items"][0])
+        for key in ("goals", "goalsPath", "dependents", "learnings", "decisions"):
+            self.assertEqual(payload[key], context[key], key)
         self.assertEqual(payload["scales"], {"min": 0, "max": 10})
         self.assertEqual(payload["dimensions"], ["goalAlignment", "urgency", "leverage"])
         self.assertEqual(payload["inputHash"], stages.input_hash(self.path, data))
@@ -656,19 +666,41 @@ class ReportRunTest(JobRun):
         self.assertIsNone(prioritize.load_proposal(self.path))
         self.assertEqual(self.path.read_bytes(), before)
 
-    def test_an_item_added_during_the_run_fails_one_attempt_and_changes_nothing(self):
-        self.add("A")
+    def test_an_item_added_or_closed_during_the_run_does_not_throw_the_run_away(self):
+        a = self.add("A", priority="low")
+        b = self.add("B", priority="medium")
+        c = self.add("C", priority="medium")
+        self.scores = {a: (9, 9, 9), b: (5, 5, 5), c: (0, 0, 0)}
+        added = []
 
         def answer(payload):
-            self.add("Added while the run was going")
+            added.append(self.add("Added while the run was going"))
+            self.edit(b, status="shipped")
             return self.answer(payload)
 
         result = self.tick(answer=answer)
-        self.assertEqual(result["result"], "invalid-result")
-        self.assertEqual(self.state()["daily"]["prioritize"]["attempts"], 1)
-        self.assertIsNone(prioritize.load_proposal(self.path))
-        self.assertIsNone(self.state()["prioritizeHash"])
+        self.assertEqual(result["result"], "ok")
+        changes = prioritize.load_proposal(self.path)["changes"]
+        self.assertEqual({(ch["id"], ch["to"]) for ch in changes},
+                         {(a, "critical"), (c, "low")})
+        self.assertNotIn(added[0], [ch["id"] for ch in changes])
+        # The stored hash is the one the run saw: the new item is scored next time.
+        self.assertEqual(self.state()["prioritizeHash"], self.inputs[0]["inputHash"])
+        prioritize.proposal_path(self.path).unlink()
+        self.assertEqual(self.tick(now=NOW + timedelta(days=1))["result"], "ok")
+        self.assertIn(added[0], [item["id"] for item in self.inputs[1]["items"]])
+
+    def test_a_retry_is_told_why_the_first_answer_was_thrown_away(self):
+        a = self.add("A")
+        self.add("B")
+        self.tick(answer=lambda payload: {"items": [entry(a, 5, 5, 5)]})
+        self.assertNotIn("previousProblem", self.inputs[0])
         self.assertEqual(self.tick(now=NOW + timedelta(minutes=10))["result"], "ok")
+        self.assertIn("not scored: BL-002", self.inputs[1]["previousProblem"])
+        # A new day starts afresh.
+        self.edit(a, name="A, renamed")
+        self.tick(now=NOW + timedelta(days=1))
+        self.assertNotIn("previousProblem", self.inputs[2])
 
     def test_a_second_tick_the_same_day_does_nothing(self):
         self.add("A")
@@ -1031,6 +1063,27 @@ class OnRunTest(JobRun):
             self.assertEqual(self.tick()["result"], "invalid-result")
         self.assertEqual(prioritize.load_proposal(self.path), theirs)
 
+    def test_an_item_added_during_the_run_keeps_the_invariant_over_the_real_backlog(self):
+        """The proposal is built over what the run saw; one_level keeps every
+        dependent at or below its blocker over the backlog as it is now."""
+        added = []
+
+        def answer(payload):
+            # Depends on C, which the scores lower (medium to low).
+            added.append(self.add("Needs C", priority="medium", deps=[self.c]))
+            return self.answer(payload)
+
+        self.scores[self.c] = (0, 0, 0)
+        data = self.data()
+        planned = prioritize.build_proposal(data, self.answer({"items": prioritize.open_items(data)}),
+                                            decisions=prioritize.standing_decisions(self.path, data))
+        self.assertIn((self.c, "low"), [(ch["id"], ch["to"]) for ch in planned["changes"]])
+        self.assertEqual(self.tick(answer=answer)["result"], "ok")
+        data = self.data()
+        self.assertTrue(invariant_holds(data, graph_levels(data)))
+        self.assertEqual(self.priority(self.c), "medium")      # kept up by the new dependent
+        self.assertEqual(self.priority(added[0]), "medium")
+
     def test_an_item_moved_during_the_run_is_left_where_it_was_put(self):
         def answer(payload):
             self.edit(self.a, priority="critical")
@@ -1099,7 +1152,8 @@ class GroomRepo(Backlog):
         return core.get_item(self.data(), item_id or self.a)
 
     def validate(self, result, item_id=None):
-        return stages.groom_validate(result, self.item(item_id), self.data(), self.root)
+        return stages.groom_validate(result, self.item(item_id), self.data(), self.root,
+                                     backlog_path=self.path)
 
     def put(self, item_id, obj):
         data = self.data()
@@ -1144,6 +1198,14 @@ class GroomSchemaTest(unittest.TestCase):
         for example in ("the backlog file", "another item's text", "a commit subject"):
             self.assertIn(example, text)
         self.assertIn(STORED_SENTENCE, text)
+
+    def test_the_prompt_says_how_to_write_a_path_and_what_built_early_is(self):
+        text = " ".join(stages.prompt("groom").split())
+        self.assertEqual(text.count("no line number, no note, no quotes, one path per entry"), 2)
+        self.assertIn("no commit in `commits` shipped it", text)
+        self.assertIn("the verdict is `retire`, not `done`: give the file that shows it built "
+                      "as evidence, and say in the summary that it was already built", text)
+        self.assertIn("Skip this question when `goalsPath` is null", text)
 
     def test_the_prompt_says_to_give_only_what_changes(self):
         text = stages.prompt("groom")
@@ -1380,6 +1442,13 @@ class GroomValidateTest(GroomRepo):
         self.assertEqual(self.validate(dict(done, commit=new)), [])
         self.assertEqual(self.validate(dict(done, commit=new[:10])), [])
 
+    def test_done_refuses_a_commit_that_touches_only_the_backlog(self):
+        done = {"verdict": "done", "summary": "Built.", "evidence": []}
+        ours = self.commit("docs/backlog/notes.txt", "x\n", "chore(backlog): factory: selected")
+        self.assertProblem(dict(done, commit=ours), "touches nothing outside docs/backlog")
+        both = self.commit("src/report.py", "x\n", "report")
+        self.assertEqual(self.validate(dict(done, commit=both)), [])
+
     def test_done_needs_a_commit_on_the_current_branch(self):
         done = {"verdict": "done", "summary": "Built.", "evidence": []}
         git(self.root, "checkout", "-q", "-b", "side")
@@ -1463,6 +1532,45 @@ class GroomValidateTest(GroomRepo):
             with self.subTest(verdict=verdict):
                 self.assertProblem(stands(verdict=verdict, changes=changes), "changes:")
         self.assertEqual(self.validate(stands(verdict="revise", changes=changes)), [])
+
+    def test_changes_that_change_nothing_count_as_absent_for_every_verdict(self):
+        retire = {"verdict": "retire", "summary": "No longer wanted.", "evidence": []}
+        for changes in ({}, {"name": "Export the report"},
+                        {"addDependencies": [], "removeDependencies": []}):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.validate(stands(changes=changes)), [])
+                self.assertEqual(self.validate(dict(retire, changes=changes)), [])
+        self.assertProblem(stands(changes={"name": "A real rename"}),
+                           "changes: only a revise verdict may propose changes")
+        self.assertProblem(stands(changes={"rename": "x"}),
+                           "changes: only a revise verdict may propose changes")
+
+    def test_a_path_with_a_line_number_or_spaces_is_taken_as_the_path(self):
+        for ref in ("src/app.py:1", "src/app.py:3-9", "  src/app.py  "):
+            with self.subTest(ref=ref):
+                evidence = [{"kind": "file", "ref": ref, "note": "here"}]
+                self.assertEqual(self.validate(stands(evidence=evidence)), [])
+                brief = dict(BRIEF, paths=[ref, "src/new.py:12"])
+                self.assertEqual(self.validate(stands(brief=brief)), [])
+        self.assertProblem(stands(evidence=[{"kind": "file", "ref": "src/nope.py:4",
+                                             "note": "x"}]), "src/nope.py does not exist")
+
+    def test_a_decorated_path_is_refused(self):
+        for path in ("package.json (edit)", ".env (new)", "`pyproject.toml`",
+                     "requirements.txt, setup.py"):
+            with self.subTest(path=path):
+                self.assertProblem(stands(brief=dict(BRIEF, paths=[path])),
+                                   "brief.paths[0]: ")
+                self.assertTrue(any("the path only" in p
+                                    for p in self.validate(stands(brief=dict(BRIEF, paths=[path])))))
+                self.assertProblem(stands(evidence=[{"kind": "file", "ref": path, "note": "x"}]),
+                                   "evidence[0].ref: ")
+
+    def test_a_revise_with_no_changes_at_all_is_refused(self):
+        result = stands(verdict="revise")
+        self.assertNotIn("changes", result)
+        self.assertProblem(result, "changes:")
+        self.assertTrue(any("verdict is stands" in p for p in self.validate(result)))
 
     def test_dependency_ids_that_do_not_exist_or_would_make_a_cycle(self):
         revise = stands(verdict="revise")
@@ -1953,6 +2061,25 @@ class GroomNextTest(GroomRepo):
         core.save(self.path, data)
         return core.get_item(self.data(), self.a)
 
+    def test_the_stored_paths_are_the_clean_ones(self):
+        self.at_groom()
+        result = stands(evidence=[{"kind": "file", "ref": " src/app.py:12 ", "note": "here"},
+                                  {"kind": "commit", "ref": self.old, "note": "the app"}],
+                        brief=dict(BRIEF, paths=["src/app.py:3-9", "src/report.py"]))
+        self.assertEqual(self.validate(result), [])
+        for mode in ("on", "report"):
+            with self.subTest(mode=mode):
+                answer = self.next(result, mode=mode)
+                record = answer["factory"]["groom"]
+                self.assertEqual([e["ref"] for e in record["evidence"]], ["src/app.py", self.old])
+                self.assertEqual(record["basis"]["paths"], ["src/app.py", "src/report.py"])
+                if mode == "on":
+                    self.assertIn("- src/app.py\n- src/report.py",
+                                  answer["edits"]["description"])
+                else:
+                    self.assertEqual(record["pending"]["brief"]["paths"],
+                                     ["src/app.py", "src/report.py"])
+
     def test_on_applies_the_brief_and_the_notes_line_and_goes_to_triage(self):
         self.at_groom(concern="Is this still needed?")
         answer = self.next(stands())
@@ -2236,6 +2363,30 @@ class GroomInputTest(GroomRepo):
         self.assertNotIn("concern", payload)
         json.dumps(payload, allow_nan=False)
 
+    def test_a_retry_is_told_why_the_first_answer_was_thrown_away(self):
+        self.put(self.a, {"stage": "groom", "stageSince": at(GNOW), "attempts": {"groom": 1},
+                          "lastError": "evidence[0].ref: src/x.py does not exist"})
+        payload = stages.groom_input(self.item(), config(groom="on"), self.data(), self.path)
+        self.assertEqual(payload["previousProblem"], "evidence[0].ref: src/x.py does not exist")
+        self.put(self.a, {"stage": "groom", "stageSince": at(GNOW), "attempts": {}})
+        payload = stages.groom_input(self.item(), config(groom="on"), self.data(), self.path)
+        self.assertNotIn("previousProblem", payload)
+
+    def test_the_prompt_names_the_previous_problem_as_data(self):
+        for name in ("groom", "prioritize"):
+            with self.subTest(prompt=name):
+                text = " ".join(stages.prompt(name).split())
+                self.assertIn("`previousProblem`", text)
+                self.assertIn("thrown away", text)
+
+    def test_the_commits_leave_out_those_that_touch_only_the_backlog(self):
+        ours = self.commit("docs/backlog/notes.txt", "x\n", "chore(backlog): factory: selected")
+        mixed = self.commit("src/report.py", "x\n", "report")
+        payload = stages.groom_input(self.item(), config(groom="on"), self.data(), self.path)
+        hashes = [c["hash"] for c in payload["commits"]]
+        self.assertIn(mixed, hashes)
+        self.assertNotIn(ours, hashes)
+
     def test_the_input_holds_the_basis_the_run_sees_for_next_only(self):
         payload = stages.groom_input(self.item(), config(groom="on"), self.data(), self.path)
         basis = payload["groomBasis"]
@@ -2463,6 +2614,17 @@ class GroomSeenTickTest(GroomTick):
                 self.assertIn("input.json", obj["lastError"])
                 self.assertNotIn("groom", obj)
                 self.assertNotIn(OPEN.format(DAY), self.item()["description"])
+
+
+class IdFullMatchTest(unittest.TestCase):
+    """An id a model wrote is matched whole: a trailing newline is not an id."""
+
+    def test_a_trailing_newline_is_not_an_id(self):
+        self.assertIsNone(stages._item_problem({"BL-001"}, "BL-001", "x"))
+        for ref in ("BL-001\n", "BL-001\n\n"):
+            with self.subTest(ref=ref):
+                self.assertEqual(stages._item_problem({"BL-001", ref}, ref, "x"),
+                                 f"x: {ref!r} is not in the backlog")
 
 if __name__ == "__main__":
     unittest.main()

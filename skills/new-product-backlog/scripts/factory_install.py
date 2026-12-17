@@ -354,15 +354,30 @@ def _record_probe(path, cfg, done, spec) -> str:
     return note
 
 
+def _waiting_notes(stages) -> list:
+    """The mode combinations under which items wait without a word: a note
+    on the stages line, never a failure (the operator may want it so)."""
+    notes = []
+    if stages["select"]["mode"] == "on" and stages["groom"]["mode"] == "off":
+        notes.append("selected items wait at groom while groom is off")
+    if stages["groom"]["mode"] != "off" and stages["triage"]["mode"] == "off":
+        notes.append("groomed items wait at triage while triage is off, "
+                     "and no review card appears")
+    return notes
+
+
 def _stage_checks(add, path, cfg, binary) -> None:
-    """The front half's lines: one with every stage's mode, then two that
+    """The front half's lines: one with every stage's mode (and a note for
+    a combination under which items wait, _waiting_notes), then two that
     appear only when something is wrong. The outcome goals are read as the
     prioritise job's `due` reads them (prioritize.read_goals), and git is
     looked for on the PATH the launchd job gets (job_env). Neither starts a
     model or runs git."""
     stages = cfg["stages"]
-    add("stages", True, ", ".join(f"{name} {stages[name]['mode']}"
-                                  for name in store.DEFAULT_CONFIG["stages"]))
+    detail = ", ".join(f"{name} {stages[name]['mode']}"
+                       for name in store.DEFAULT_CONFIG["stages"])
+    notes = _waiting_notes(stages)
+    add("stages", True, detail + "".join("; note: " + note for note in notes))
     mode = stages["prioritize"]["mode"]
     if mode != "off":
         try:

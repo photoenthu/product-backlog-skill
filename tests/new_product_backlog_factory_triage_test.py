@@ -422,6 +422,21 @@ class InputTest(Backlog):
         payload = triage.triage_input(self.item(), config(triage="on"), self.data(), self.path)
         self.assertEqual(payload["profilePath"], str(profile))
 
+    def test_a_retry_is_told_why_the_first_answer_was_thrown_away(self):
+        self.at_triage(lastError="reasons.narrow: must be 1 to 200 characters",
+                       attempts={"triage": 1})
+        payload = triage.triage_input(self.item(), config(), self.data(), self.path)
+        self.assertEqual(payload["previousProblem"],
+                         "reasons.narrow: must be 1 to 200 characters")
+        self.at_triage()
+        self.assertNotIn("previousProblem",
+                         triage.triage_input(self.item(), config(), self.data(), self.path))
+
+    def test_the_prompt_names_the_previous_problem_as_data(self):
+        text = " ".join(stages.prompt("triage").split())
+        self.assertIn("`previousProblem`", text)
+        self.assertIn("thrown away", text)
+
     def test_the_door_is_found_in_the_item_and_in_the_likely_files(self):
         self.edit(description="Add a migration for the report table.")
         self.at_triage()

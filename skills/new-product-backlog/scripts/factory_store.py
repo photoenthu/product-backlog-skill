@@ -293,7 +293,7 @@ def _validate_stages(stages) -> list[str]:
         if "exclude" in keys:
             ex = stage["exclude"]
             if not (isinstance(ex, list) and all(
-                    isinstance(i, str) and core.ID_RE.match(i) for i in ex)
+                    isinstance(i, str) and core.ID_RE.fullmatch(i) for i in ex)
                     and len(set(ex)) == len(ex)):
                 problems.append(f"{p}.exclude: must be a list of item ids with no duplicates")
     return problems

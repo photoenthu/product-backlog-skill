@@ -198,6 +198,7 @@ class StagesConfigTest(_Project):
             ("select", "limit", 0), ("select", "limit", 201),
             ("select", "exclude", "BL-001"), ("select", "exclude", ["x"]),
             ("select", "exclude", ["BL-001", "BL-001"]), ("select", "exclude", [1]),
+            ("select", "exclude", ["BL-001\n"]),
             ("groom", "regroomAfterDays", -1), ("groom", "regroomAfterDays", 366),
         ]
         for stage, key, value in bad:

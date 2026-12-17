@@ -1130,7 +1130,7 @@ class FactoryReviewRouteTest(_Served):
                 self.assertEqual(status, 409, answer)
                 self.assertEqual(answer["error"],
                                  f"{a} changed since you looked (it is now at decide since "
-                                 f"{SEEN}); reload and decide again")
+                                 f"{SEEN}); look at it again before you decide")
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(self.committer.lines, [])
 

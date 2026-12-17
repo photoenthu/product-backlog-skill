@@ -467,6 +467,33 @@ class CloseFinishedTest(Backlog):
         save.assert_not_called()
         self.assertEqual(self.path.read_bytes(), before)
 
+    def test_an_item_at_done_that_is_open_again_goes_back_to_groom(self):
+        d = self.add("D", stage="done", groom=GROOM, triage=TRIAGE,
+                     attempts={"groom": 1}, selectedAt="2026-12-01T00:00:00Z")
+        self.ship(d, "shipped")
+        self.assertEqual(intake.close_finished(self.path, NOW), [])     # done, shipped: stays
+        self.ship(d, "pending")
+        found = intake.close_finished(self.path, NOW)
+        self.assertEqual(found, [("reopened", {"item": d, "status": "pending"})])
+        self.assertEqual(self.item(d)["factory"], {
+            "stage": "groom", "stageSince": "2026-12-14T15:00:00Z", "attempts": {},
+            "groom": GROOM, "triage": TRIAGE, "selectedAt": "2026-12-01T00:00:00Z",
+            "concern": intake.REOPENED_CONCERN})
+        self.assertEqual(intake.REOPENED_CONCERN,
+                         "Reopened after the factory closed it as done")
+        self.assertEqual(intake.closed_line(found), f"factory: reopened {d} (pending)")
+        self.assertEqual(intake.close_finished(self.path, NOW), [])     # settled once
+
+    def test_a_reopened_item_is_groomed_with_its_concern(self):
+        d = self.add("D", stage="done", groom=GROOM)
+        self.ship(d, "new")
+        intake.close_finished(self.path, NOW)
+        item, data = self.item(d), core.load(self.path)
+        self.assertEqual(stages.regroom_reason(item, self.cfg, data, self.root, NOW),
+                         "sent back: " + intake.REOPENED_CONCERN)
+        payload = stages.groom_input(item, self.cfg, data, self.path)
+        self.assertEqual(payload["concern"], intake.REOPENED_CONCERN)
+
     def test_a_discarded_item_at_done_leaves_too(self):
         d = self.add("D", stage="done")
         self.ship(d, "discarded")
@@ -1077,6 +1104,9 @@ class ClosedByHandTest(Review):
                                         "commit": "abc1234"})),
             ("discarded", dict(verdict="stands")),
         ]
+        cfg = store.load_config(self.path)
+        cfg["enabled"] = True           # a tick runs: the message may promise one
+        store.save_config(self.path, cfg)
         for status, waiting in cases:
             with self.subTest(status=status, verdict=waiting["verdict"]):
                 a = self.waiting(**waiting)
@@ -1087,6 +1117,20 @@ class ClosedByHandTest(Review):
                 self.refused(a, "send-back", message, note="Look again.")
                 item = self.item(a)
                 self.assertEqual((item["status"], item["factory"]["stage"]), (status, "decide"))
+
+    def test_while_no_tick_runs_the_refusal_does_not_promise_one(self):
+        a = self.waiting()
+        self.close(a, "discarded")
+        message = (f"{a} is already discarded: no tick closes it while the factory is switched "
+                   "off or stopped; remove takes it out of the factory now")
+        cfg = store.load_config(self.path)
+        cfg["enabled"] = False
+        store.save_config(self.path, cfg)
+        self.refused(a, "accept", message)
+        cfg["enabled"] = True
+        store.save_config(self.path, cfg)
+        store.set_stop(self.path, "cli")
+        self.refused(a, "send-back", message, note="Look again.")
 
     def test_an_item_closed_by_hand_and_already_at_done_does_not_wait_for_the_tick(self):
         a = self.waiting(stage="done")
@@ -1112,6 +1156,34 @@ class ClosedByHandTest(Review):
                 self.assertEqual(self.settled()[0]["action"], "remove")
 
 
+class ApplyFailureTest(Review):
+    """A groom record whose changes cannot be applied names only the ways
+    past it that exist for its verdict."""
+
+    def test_the_ways_past_it_fit_the_verdict(self):
+        cases = [
+            (dict(verdict="stands"), "accept without them, send it back or remove it"),
+            (dict(verdict="done", triage=None, reasons=("groom-done",), paths=(),
+                  pending={"notes": NOTE_LINE, "status": "shipped", "commit": "abc1234"}),
+             "send it back or remove it"),
+            (dict(verdict="retire", triage=None, reasons=("groom-retire",), paths=(),
+                  pending={"notes": NOTE_LINE, "status": "discarded"}),
+             "send it back or remove it"),
+        ]
+        for waiting, ways in cases:
+            with self.subTest(verdict=waiting["verdict"]):
+                a = self.waiting(**waiting)
+                with mock.patch.object(intake.core, "edit_item",
+                                       side_effect=core.BacklogError("bad")):
+                    with self.assertRaises(core.BacklogError) as caught:
+                        self.review(a, "accept")
+                text = str(caught.exception)
+                self.assertTrue(text.endswith(f"the groom changes cannot be applied (bad); {ways}"),
+                                text)
+                if waiting["verdict"] != "stands":
+                    self.assertNotIn("accept without them", text)
+
+
 class SinceTest(Review):
     """An action names the review it answers: the stageSince the operator saw."""
 
@@ -1125,7 +1197,7 @@ class SinceTest(Review):
     def test_a_stale_since_is_refused_for_every_action_and_writes_nothing(self):
         a = self.waiting()
         message = (f"{a} changed since you looked (it is now at decide since "
-                   f"{self.SINCE}); reload and decide again")
+                   f"{self.SINCE}); look at it again before you decide")
         for action, kw in (("accept", {}), ("send-back", {"note": "Look again."}),
                            ("remove", {})):
             with self.subTest(action=action):

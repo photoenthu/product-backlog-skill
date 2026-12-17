@@ -15,7 +15,8 @@ A job is a dict:
   "input":    optional. (cfg, data, backlog_path) -> dict, asked after
               admission and written by the engine as input.json beside
               result_path. A raise or a value plain JSON cannot carry is a
-              failed attempt of the job, with no run.
+              failed attempt of the job, with no run. On a retry the engine
+              adds previousProblem, today's last failure of the job.
   "result":   optional, as for a stage handler: "structured" takes the
               run's structured_output (the spec sets jsonSchema).
   "validate": (result, data) -> list[str]

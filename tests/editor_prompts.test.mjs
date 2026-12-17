@@ -37,6 +37,8 @@ const fxStaleRows = extract("fxStaleRows");
 const fxShareText = extract("fxShareText");
 const fxDailyText = extract("fxDailyText");
 const fxParkedRows = extract("fxParkedRows");
+const fxEventText = extract("fxEventText");
+const fxDraftAfterRemove = extract("fxDraftAfterRemove");
 
 /* ---------- Whole-script parse guard ----------
  *
@@ -75,7 +77,7 @@ assert.doesNotThrow(
 for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBacklogIds",
                     "prioritizePrompt", "proposalDecisions", "projectedDistribution", "factoryHealth", "fxDraftAfterToggle", "fxBudgetRows",
                     "fxHoldResumable", "fxReviewCard", "fxReadyRows", "fxStaleRows", "fxShareText",
-                    "fxDailyText", "fxParkedRows"]) {
+                    "fxDailyText", "fxParkedRows", "fxEventText", "fxDraftAfterRemove"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
   assert.ok(
     occurrences >= 2,
@@ -498,6 +500,39 @@ assert.equal(JSON.parse(fxDraftAfterToggle(JSON.stringify({ tickMinutes: 5 }), t
 for (const bad of ["{ not json", "[]", "null", "7", "\"x\"", ""]) {
   assert.equal(fxDraftAfterToggle(bad, false), bad);
 }
+
+/* ---------- fxDraftAfterRemove: a draft keeps a Remove's exclusion ---------- */
+const removeIn = JSON.stringify({ enabled: true, stages: { select: { mode: "on", exclude: [] },
+  groom: { mode: "report" } } }, null, 2);
+const removeOut = JSON.parse(fxDraftAfterRemove(removeIn, ["BL-003", "BL-007"]));
+assert.deepEqual(removeOut.stages.select.exclude, ["BL-003", "BL-007"]);
+assert.equal(removeOut.stages.select.mode, "on");
+assert.equal(removeOut.stages.groom.mode, "report");
+assert.equal(removeOut.enabled, true);
+for (const bad of ["{ not json", "[]", "null", "7", "", JSON.stringify({ tickMinutes: 5 }),
+                   JSON.stringify({ stages: [] }), JSON.stringify({ stages: { select: "on" } })]) {
+  assert.equal(fxDraftAfterRemove(bad, ["BL-003"]), bad);
+}
+assert.equal(fxDraftAfterRemove(removeIn, "BL-003"), removeIn);   // not a list: left alone
+
+/* ---------- fxEventText: what the Recent events panel says ---------- */
+assert.equal(fxEventText({ type: "selected", items: ["BL-001", "BL-002"] }),
+             "selected · items BL-001, BL-002");
+assert.equal(fxEventText({ type: "groomed", item: "BL-001", stage: "groom", verdict: "stands" }),
+             "groomed · item BL-001 · stage groom · verdict stands");
+assert.equal(fxEventText({ type: "triaged", item: "BL-001", route: "operator-merges" }),
+             "triaged · item BL-001 · route operator-merges");
+assert.equal(fxEventText({ type: "review-accepted", item: "BL-001", action: "accept", by: "editor" }),
+             "review-accepted · item BL-001 · action accept · by editor");
+assert.equal(fxEventText({ type: "prioritize-applied", moved: 0, held: 2, changes: 3 }),
+             "prioritize-applied · changes 3 · moved 0 · held 2");
+assert.equal(fxEventText({ type: "prioritize-skipped", reason: "the outcome goals are empty" }),
+             "prioritize-skipped · reason the outcome goals are empty");
+assert.equal(fxEventText({ type: "x", items: [], detail: "", error: null, ts: "t" }), "x");
+assert.equal(fxEventText({ type: "x", changes: { name: "<b>N</b>" }, waiting: true }),
+             'x · changes {"name":"<b>N</b>"}');
+assert.equal(fxEventText({ type: "x", items: [{ id: "BL-1" }, "BL-2"] }),
+             'x · items {"id":"BL-1"}, BL-2');
 
 /* ---------- factoryHealth: holds and the budget ---------- */
 const TICK = "2026-12-14T14:55:00Z";

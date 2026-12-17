@@ -866,6 +866,26 @@ class StageChecksTest(DoctorBase):
         self.assertEqual(check["detail"],
                          "prioritize report, select on, groom report, triage report")
 
+    def test_a_mode_combination_that_waits_silently_is_noted_without_failing(self):
+        self.git_beside_claude()
+        self.modes(select="on")
+        check = self.doctor()["stages"]
+        self.assertTrue(check["ok"])
+        self.assertEqual(check["detail"],
+                         "prioritize off, select on, groom off, triage off; "
+                         "note: selected items wait at groom while groom is off")
+        for groom in ("report", "on"):
+            with self.subTest(groom=groom):
+                self.modes(select="on", groom=groom, triage="off")
+                check = self.doctor()["stages"]
+                self.assertTrue(check["ok"])
+                self.assertEqual(check["detail"],
+                                 f"prioritize off, select on, groom {groom}, triage off; "
+                                 "note: groomed items wait at triage while triage is off, "
+                                 "and no review card appears")
+        self.modes(select="off", groom="off", triage="report")
+        self.assertNotIn("note", self.doctor()["stages"]["detail"])
+
     def test_all_stages_off_warns_about_nothing(self):
         checks = self.doctor()            # no goals and no git: neither matters while off
         self.assertNotIn("goals", checks)

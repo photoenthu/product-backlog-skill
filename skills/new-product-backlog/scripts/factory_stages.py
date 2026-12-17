@@ -154,10 +154,25 @@ def _prioritize_due(cfg, data, state, now, backlog_path):
     return None
 
 
+# prioritize.context keys a prioritise run is not given: the prompt names
+# none of them.
+DROPPED_CONTEXT_KEYS = ("distribution", "defaults", "closedCount", "pendingProposal")
+
+
 def _prioritize_input(cfg, data, backlog_path) -> dict:
-    """What prioritize-context prints, the scale, and the hash of all of it
-    as the run sees it (finish reads it back from input.json)."""
+    """What prioritize-context prints, cut to what the prompt names, the
+    scale, and the hash of all of it as the run sees it (finish reads it back
+    from input.json).
+
+    Each item is cut to `core.ITEM_KEYS`: the `factory` object is the
+    launcher's bookkeeping, not something to score. The spread, the defaults,
+    the closed count and the pending flag are the copy-in skill's business;
+    the prompt names none of them. `prioritize.context` itself is unchanged.
+    """
     payload = prioritize.context(backlog_path, data)
+    for key in DROPPED_CONTEXT_KEYS:
+        payload.pop(key, None)
+    payload["items"] = [{k: item.get(k) for k in core.ITEM_KEYS} for item in payload["items"]]
     payload.update(scales={"min": 0, "max": 10}, dimensions=list(prioritize.DIMENSIONS),
                    inputHash=input_hash(backlog_path, data))
     return payload
@@ -211,6 +226,12 @@ def _prioritize_finish(backlog_path, cfg, result, now, run_id) -> dict:
     the cut, and one_level keeps the dependency rule around it. Mode report
     shows such a change to the operator, which is what `reconsider` is for.
 
+    The proposal is built over the open items the run saw that are still
+    open (_as_seen): an item added, shipped or discarded during the run does
+    not throw the run away. The new item is scored on the next due run, since
+    the stored hash is the one the run saw. Mode on cuts and applies against
+    the backlog as it is, so the dependency rule holds around a new item too.
+
     A proposal that is waiting for the operator is never replaced. The job is
     not due while one waits, so here it can only have appeared during the
     run: nothing is saved or applied, and the hash is not set, so the next
@@ -226,9 +247,10 @@ def _prioritize_finish(backlog_path, cfg, result, now, run_id) -> dict:
     make it due)."""
     seen = _seen_input(backlog_path, run_id)
     data = core.load(backlog_path)
+    view, scores = _as_seen(seen, data, result)
     proposal = prioritize.build_proposal(
-        data, result, now=store.iso(now),
-        decisions=prioritize.standing_decisions(backlog_path, data))
+        view, scores, now=store.iso(now),
+        decisions=prioritize.standing_decisions(backlog_path, view))
     held = len(proposal["held"])
     state = {"prioritizeHash": seen["inputHash"]}
     waiting = _proposal_waiting(backlog_path)
@@ -276,6 +298,23 @@ def _prioritize_finish(backlog_path, cfg, result, now, run_id) -> dict:
         # hash, so only an unset hash makes the next day's run do the rest.
         state = {"prioritizeHash": None}
     return {"events": found, "commit": line, "state": state}
+
+
+def _as_seen(seen, data, result) -> tuple:
+    """(backlog view, scores) for build_proposal: the backlog without the open
+    items the run did not see (added, or reopened, during it), and the scores
+    without the items that are no longer open (closed or deleted during it).
+    Both are copies; prioritize.py itself is unchanged."""
+    seen_ids = {item.get("id") for item in seen["items"] if isinstance(item, dict)}
+    view = dict(data, items=[item for item in data["items"]
+                             if item.get("status") not in prioritize.OPEN_STATUSES
+                             or item.get("id") in seen_ids])
+    open_now = {item["id"] for item in prioritize.open_items(view)}
+    entries = result.get("items") if isinstance(result, dict) else None
+    if not isinstance(entries, list):
+        return view, result         # build_proposal says what is wrong
+    kept = [e for e in entries if not isinstance(e, dict) or e.get("id") in open_now]
+    return view, dict(result, items=kept)
 
 
 def _drop_own_proposal(backlog_path, proposal) -> None:
@@ -457,13 +496,32 @@ def _created(item):
     return when if when.tzinfo is not None else None
 
 
-def _commits_since(root, item) -> list:
+def backlog_folder(root, backlog_path):
+    """The backlog's folder relative to the project root (POSIX), or None
+    when it is the root itself or lies outside it."""
+    try:
+        rel = Path(backlog_path).resolve().parent.relative_to(Path(root).resolve())
+    except (OSError, ValueError):
+        return None
+    return rel.as_posix() if rel.parts else None
+
+
+def _outside(folder) -> list:
+    """The pathspec of everything but `folder` (taken literally), for git
+    log: a commit that touches only the backlog's folder is left out."""
+    return [".", f":(exclude,literal){folder}"] if folder else []
+
+
+def _commits_since(root, item, folder=None) -> list:
     """hash, date and subject of the newest GROOM_COMMITS commits made since
-    the item was created. [] when git fails."""
+    the item was created, leaving out those that touch nothing outside the
+    backlog's `folder` (the factory's own commits, and the editor's). [] when
+    git fails."""
     args = ["log", f"-n{GROOM_COMMITS}", "--format=%H%x09%cI%x09%s"]
     created = _created(item)
     if created is not None:
         args.append("--since=" + created.isoformat())
+    args += ["--end-of-options", "--", *_outside(folder)]
     ok, out = _git(root, *args)
     if not ok:
         return []
@@ -571,7 +629,8 @@ def groom_input(item, cfg, data, backlog_path) -> dict:
     """What the groom run reads, as input.json: the item, every other item's
     id, name, status and priority, the items that depend on it, the commits
     since it was created, HEAD, the profile and goals paths (None when
-    missing) and the operator's concern when the row has one.
+    missing), the operator's concern when the row has one, and on a retry
+    the previous problem (previous_problem).
 
     Also `groomBasis`, for next and not for the model: the item hash, the
     neighbours hash and each neighbour's own hash, as the run sees them."""
@@ -584,7 +643,7 @@ def groom_input(item, cfg, data, backlog_path) -> dict:
         "dependents": [{key: other.get(key) for key in ("id", "name", "status")}
                        for other in data["items"]
                        if item["id"] in (other.get("dependencies") or [])],
-        "commits": _commits_since(root, item),
+        "commits": _commits_since(root, item, backlog_folder(root, backlog_path)),
         "head": current_head(root),
         "profilePath": None,
         "goalsPath": None,
@@ -598,7 +657,15 @@ def groom_input(item, cfg, data, backlog_path) -> dict:
     concern = (item.get("factory") or {}).get("concern")
     if concern:
         payload["concern"] = concern
+    payload.update(previous_problem(item))
     return payload
+
+
+def previous_problem(item) -> dict:
+    """{"previousProblem": why the last answer at this stage was thrown away}
+    for a retry (the row's lastError, which a stage change clears), else {}."""
+    why = (item.get("factory") or {}).get("lastError")
+    return {"previousProblem": why} if isinstance(why, str) and why.strip() else {}
 
 
 # ---- the checks
@@ -607,13 +674,46 @@ def _is_text(value, most: int, least: int = 1) -> bool:
     return isinstance(value, str) and len(value) <= most and len(value.strip()) >= least
 
 
+_LINE_SUFFIX_RE = re.compile(r":\d+(?:-\d+)?$")
+
+
+def clean_path(path):
+    """A model's path as it is checked and stored: surrounding spaces and a
+    trailing line number (":12" or ":3-9") taken off. Anything that is not
+    text is returned as it is, for the check to refuse."""
+    if not isinstance(path, str):
+        return path
+    return _LINE_SUFFIX_RE.sub("", path.strip())
+
+
+def _clean_paths(result) -> dict:
+    """A copy of a groom result whose file evidence refs and likely files are
+    clean_path()ed, so the record, the brief, the door patterns and the commit
+    signal all see the path the validator checked."""
+    out = copy.deepcopy(result)
+    for entry in out.get("evidence") or []:
+        if isinstance(entry, dict) and entry.get("kind") == "file":
+            entry["ref"] = clean_path(entry.get("ref"))
+    brief = out.get("brief")
+    if isinstance(brief, dict) and isinstance(brief.get("paths"), list):
+        brief["paths"] = [clean_path(p) for p in brief["paths"]]
+    return out
+
+
 def _path_problem(root, path, label: str, must_exist: bool):
-    """Why `path` cannot be a file of this repository, or None. Existence
-    only: the file is never opened."""
+    """Why `path` cannot be a file of this repository, or None. Checked as
+    clean_path() leaves it; a path with a backquote, a comma or a note in
+    brackets is refused. Existence only: the file is never opened."""
     if not isinstance(path, str) or not path.strip():
         return f"{label}: must be a non-empty path"
     if len(path) > REF_MAX:
         return f"{label}: longer than {REF_MAX} characters"
+    path = clean_path(path)
+    if not path:
+        return f"{label}: must be a non-empty path"
+    if "`" in path or "," in path or " (" in path:
+        return (f"{label}: {path!r} is not a bare path; give the path only: no line number, "
+                "no note, no quotes, one path per entry")
     if "\0" in path:
         return f"{label}: must not hold a NUL"
     if "\n" in path or "\r" in path:
@@ -656,6 +756,22 @@ def _commit_problem(root, ref, label: str, newer_than=None):
     return None
 
 
+def _backlog_only_problem(root, ref, folder, label: str):
+    """Why commit `ref` cannot have shipped an item because it touches
+    nothing outside the backlog's `folder`, or None (also when git cannot
+    say: the other checks already ran git on this commit)."""
+    if not folder:
+        return None
+    ok, out = _git(root, "diff-tree", "-r", "-m", "--root", "--no-commit-id", "--name-only",
+                   "--end-of-options", ref)
+    if not ok:
+        return None
+    paths = [line for line in out.splitlines() if line.strip()]
+    if paths and all(p == folder or p.startswith(folder + "/") for p in paths):
+        return f"{label}: commit {ref} touches nothing outside {folder}, so it shipped no item"
+    return None
+
+
 def _branch_problem(root, ref, label: str):
     """Why commit `ref`, already found, is not part of the current branch
     (reachable from HEAD), or None. A done ships only on such a commit."""
@@ -668,7 +784,7 @@ def _branch_problem(root, ref, label: str):
 
 
 def _item_problem(ids, ref, label: str):
-    if not (isinstance(ref, str) and core.ID_RE.match(ref) and ref in ids):
+    if not (isinstance(ref, str) and core.ID_RE.fullmatch(ref) and ref in ids):
         return f"{label}: {ref!r} is not in the backlog"
     return None
 
@@ -803,6 +919,17 @@ def _changes_problems(changes, item, data, ids) -> list:
     return problems
 
 
+def _changes_something(changes, item) -> bool:
+    """Whether `changes` holds a field that would change the item. Anything
+    that is not a plain changes object counts as changing something."""
+    if not isinstance(changes, dict) or any(k not in CHANGE_KEYS for k in changes):
+        return True
+    try:
+        return bool(effective_changes(changes, item))
+    except (TypeError, AttributeError, ValueError):
+        return True
+
+
 def _parts_problems(parts) -> list:
     if not (isinstance(parts, list) and PARTS_MIN <= len(parts) <= PARTS_MAX):
         return [f"parts: must be {PARTS_MIN} to {PARTS_MAX} proposed items"]
@@ -816,12 +943,15 @@ def _parts_problems(parts) -> list:
     return problems
 
 
-def groom_validate(result, item, data, root) -> list:
+def groom_validate(result, item, data, root, backlog_path=None) -> list:
     """Problems with a groom result, checked against the backlog and the
     repository at `root`. Every reference is checked (commits, files, item
     ids) and every text is held to its limit, whatever the schema said. A
     done's commit must be part of the current branch, and a revise must
-    change something. Git is run with an argument list and a time limit; a
+    change something (a missing changes changes nothing). A changes that
+    changes nothing counts as absent for the other verdicts. Given the
+    backlog's path, a done's commit must touch something outside the
+    backlog's folder. Git is run with an argument list and a time limit; a
     git that fails makes a problem, never a raise."""
     if not isinstance(result, dict):
         return ["the result must be an object"]
@@ -840,11 +970,12 @@ def groom_validate(result, item, data, root) -> list:
         problems.extend(_brief_problems(result["brief"], root))
     elif verdict in ("stands", "revise"):
         problems.append("brief: required for a stands or revise verdict")
-    if "changes" in result:
-        if verdict != "revise":
-            problems.append("changes: only a revise verdict may propose changes")
-        else:
-            problems.extend(_changes_problems(result["changes"], item, data, ids))
+    if verdict == "revise":
+        # No changes at all is a revise that changes nothing: refused below.
+        problems.extend(_changes_problems(result.get("changes", {}), item, data, ids))
+    elif "changes" in result and _changes_something(result["changes"], item):
+        # A changes with no effective field counts as absent, for any verdict.
+        problems.append("changes: only a revise verdict may propose changes")
     if result.get("commit") is not None:
         newer = None
         if verdict == "done":
@@ -855,6 +986,9 @@ def groom_validate(result, item, data, root) -> list:
         found = _commit_problem(root, result["commit"], "commit", newer)
         if found is None and verdict == "done":
             found = _branch_problem(root, result["commit"], "commit")
+        if found is None and verdict == "done" and backlog_path is not None:
+            found = _backlog_only_problem(root, result["commit"],
+                                          backlog_folder(root, backlog_path), "commit")
         if found:
             problems.append(found)
     elif verdict == "done":
@@ -1145,6 +1279,7 @@ def groom_next(item, result, ctx) -> dict:
     backlog as it is now: an edit made while the run was going is a reason
     to groom again later. Only the groom's own added dependencies join it."""
     seen = _groom_seen(ctx)
+    result = _clean_paths(result)
     now, mode = ctx["now"], ctx["cfg"]["stages"]["groom"]["mode"]
     day = store.iso(now)[:10]
     verdict = result["verdict"]
@@ -1255,7 +1390,8 @@ STAGES["groom"] = {
     "input": lambda item, cfg, data, ctx: groom_input(item, cfg, data, ctx["backlog_path"]),
     "spec": _groom_spec,
     "result": "structured",
-    "validate": lambda result, item, ctx: groom_validate(result, item, ctx["data"], ctx["root"]),
+    "validate": lambda result, item, ctx: groom_validate(result, item, ctx["data"], ctx["root"],
+                                                         backlog_path=ctx["backlog_path"]),
     "next": groom_next,
 }
 

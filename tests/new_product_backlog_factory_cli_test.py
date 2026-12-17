@@ -254,6 +254,33 @@ class FactoryCliTest(_Cli):
         self.assertIn("this week: haiku $1.25 in 2 runs, about 2.5% of the week (share 20%)",
                       lines)
 
+    def test_status_prints_the_days_job_when_it_ran_was_skipped_or_gave_up(self):
+        def lines_with(record, day=None):
+            state = factory_store.load_state(self.path)
+            now = factory_store.now_utc()
+            state["daily"] = {"day": day or factory_store.iso(now)[:10], "selected": False}
+            if record is not None:
+                state["daily"]["prioritize"] = record
+            factory_store.save_state(self.path, state)
+            with mock.patch.object(factory_machine, "read_meter",
+                                   return_value={"windows": {}, "overage": None}):
+                status = factory.status(self.path, now=now)
+            return [x for x in backlog._factory_lines(status) if x.startswith("today:")]
+
+        self.assertEqual(lines_with(None), [])
+        self.assertEqual(lines_with({"outcome": None, "attempts": 0, "error": None}), [])
+        self.assertEqual(lines_with({"outcome": "ok", "attempts": 0, "error": None}),
+                         ["today: prioritize ran"])
+        self.assertEqual(lines_with({"outcome": "skipped", "attempts": 0,
+                                     "error": "the outcome goals are empty"}),
+                         ["today: prioritize skipped (the outcome goals are empty)"])
+        self.assertEqual(lines_with({"outcome": "gave-up", "attempts": 3, "error": "bad"}),
+                         ["today: prioritize gave up after 3 attempts (bad)"])
+        self.assertEqual(lines_with({"outcome": None, "attempts": 1, "error": "bad"}),
+                         ["today: prioritize failed 1 time, tried again later (bad)"])
+        self.assertEqual(lines_with({"outcome": "ok", "attempts": 0, "error": None},
+                                    day="2000-01-01"), [])        # not today: not shown
+
     def test_status_says_when_the_budget_could_not_be_read(self):
         with mock.patch.object(factory_machine, "read_meter", side_effect=OSError("denied")):
             status = factory.status(self.path)
@@ -468,7 +495,7 @@ class FactoryReviewCliTest(_Cli):
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stderr.strip(),
                          f"error: {a} changed since you looked (it is now at decide since "
-                         "2026-12-10T11:00:00Z); reload and decide again")
+                         "2026-12-10T11:00:00Z); look at it again before you decide")
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(self.ok("review", a, "--accept", "--since", "2026-12-10T11:00:00Z")
                          .strip(), f"{a}: accepted, route operator-merges, now at build")
@@ -485,8 +512,9 @@ class FactoryReviewCliTest(_Cli):
         r = self.factory("review", a, "--accept")
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stderr.strip(),
-                         f"error: {a} is already discarded: the next tick closes it, or remove "
-                         "takes it out of the factory now")
+                         f"error: {a} is already discarded: no tick closes it while the "
+                         "factory is switched off or stopped; remove takes it out of the "
+                         "factory now")
         self.assertEqual(self.ok("review", a, "--remove").strip(), f"{a}: removed")
 
     def test_exactly_one_action(self):

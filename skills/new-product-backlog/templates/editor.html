@@ -1054,7 +1054,7 @@ async function api(method, url, body) {
   const data = await res.json();
   if (!res.ok) {
     const err = new Error(data.error || ("HTTP " + res.status));
-    err.status = res.status;           // a 409 means "reload and decide again"
+    err.status = res.status;           // a 409 means the item changed since it was drawn
     throw err;
   }
   return data;
@@ -3382,6 +3382,25 @@ function fxDraftAfterToggle(draft, enabled) {
 }
 // </fxDraftAfterToggle>
 
+// <fxDraftAfterRemove>
+/* A Remove adds the item to stages.select.exclude on the server. Set the
+   server's list in an unsaved draft too, or the next Save would take the
+   exclusion away again. A draft without a stages.select object stays. */
+function fxDraftAfterRemove(draft, exclude) {
+  if (!Array.isArray(exclude)) return draft;
+  let obj;
+  try {
+    obj = JSON.parse(draft);
+  } catch (e) {
+    return draft;
+  }
+  const isObj = function (v) { return v !== null && typeof v === "object" && !Array.isArray(v); };
+  if (!isObj(obj) || !isObj(obj.stages) || !isObj(obj.stages.select)) return draft;
+  obj.stages.select.exclude = exclude.slice();
+  return JSON.stringify(obj, null, 2);
+}
+// </fxDraftAfterRemove>
+
 /* One operator action: send it, keep the status it returns, say what happened.
    afterOk, if given, runs once the request has succeeded, before the redraw. */
 async function fxSend(method, url, body, notice, fromSave, afterOk) {
@@ -3550,6 +3569,10 @@ async function fxReview(body, ui) {
   fxGen += 1;
   state.fx = data;
   delete fxUI.notes[id];
+  if (body.action === "remove" && fxUI.configDraft != null && data.config &&
+      data.config.stages && data.config.stages.select) {
+    fxUI.configDraft = fxDraftAfterRemove(fxUI.configDraft, data.config.stages.select.exclude);
+  }
   fxSay(id, "ok", fxSettledText(data.settled, id), data);
   if (state.view === "factory") renderFactory();
   refreshGit();
@@ -3893,15 +3916,34 @@ function fxRecordPanel(fx) {
     h("tbody", null, rows))]);
 }
 
+// <fxEventText>
+/* One event of the Recent events panel as one line of text: its type, then
+   each shown field that has a value. A list is joined with commas; an object
+   (or an object in a list) is shown as JSON. The caller puts it in textContent. */
+function fxEventText(e) {
+  const shown = ["item", "items", "stage", "outcome", "verdict", "route", "action", "check",
+                 "to", "by", "changes", "moved", "held", "detail", "error", "reason", "file"];
+  const one = function (v) {
+    return v !== null && typeof v === "object" ? JSON.stringify(v) : String(v);
+  };
+  const parts = [String(e.type)];
+  shown.forEach(function (k) {
+    const v = e[k];
+    if (v == null || v === "") return;
+    if (Array.isArray(v)) {
+      if (v.length) parts.push(k + " " + v.map(one).join(", "));
+      return;
+    }
+    parts.push(k + " " + one(v));
+  });
+  return parts.join(" · ");
+}
+// </fxEventText>
+
 function fxEventsPanel(fx) {
-  const shown = ["item", "stage", "outcome", "check", "to", "by", "detail", "error", "reason", "file"];
   const body = fx.recent.length
     ? h("ul", { class: "fx-list" }, fx.recent.map(function (e) {
-        const parts = [e.type];
-        shown.forEach(function (k) {
-          if (e[k] != null && e[k] !== "") parts.push(k + " " + e[k]);
-        });
-        return h("li", null, h("span", { class: "ts" }, fxWhen(e.ts)), parts.join(" · "));
+        return h("li", null, h("span", { class: "ts" }, fxWhen(e.ts)), fxEventText(e));
       }))
     : h("div", { class: "fx-detail" }, "Nothing has happened yet.");
   return fxPanel("Recent events", "The newest 50.", null, body);

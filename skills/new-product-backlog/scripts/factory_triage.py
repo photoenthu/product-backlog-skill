@@ -183,18 +183,19 @@ def item_door(item: dict, cfg: dict):
 def triage_input(item, cfg, data, backlog_path) -> dict:
     """What the triage run reads, as input.json: the item as groomed, its
     likely files, the groom's verdict and summary, the profile's path (None
-    when missing) and the door check's finding. Writes nothing."""
+    when missing), the door check's finding, and on a retry the previous
+    problem (stages.previous_problem). Writes nothing."""
     root = stages.project_root(backlog_path)
     groom = _groom(item)
     profile = root / stages.PROFILE
-    return {
+    return dict({
         "item": groomed_item(item),
         "paths": likely_paths(item),
         "groom": ({"verdict": groom.get("verdict"), "summary": groom.get("summary")}
                   if groom else None),
         "profilePath": str(profile) if profile.is_file() else None,
         "door": item_door(item, cfg),
-    }
+    }, **stages.previous_problem(item))
 
 
 # ---- the checks

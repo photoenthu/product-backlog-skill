@@ -3,8 +3,8 @@
 
 - The daily selection: which open items enter at groom (candidates,
   capacity, take, select).
-- The closing of finished items: shipped moves to done, discarded leaves
-  (close_finished).
+- The closing of finished items: shipped moves to done, discarded leaves,
+  an item at done that is open again goes back to groom (close_finished).
 - The memory of past grooming: an item that leaves keeps its groom and
   triage records in factory/groomed.json, keyed by its id and creation
   time, so a later selection puts them back (remember, remembered,
@@ -172,28 +172,43 @@ def _enter(backlog_path, data, item, now) -> None:
 
 # ------------------------------------------------------- closed items ----
 
+REOPENED_CONCERN = "Reopened after the factory closed it as done"
+
+
 def _finished(data: dict) -> list:
     return [item for item in data["items"] if item.get("factory") and (
         item.get("status") == "discarded"
-        or (item.get("status") == "shipped" and item["factory"].get("stage") != "done"))]
+        or (item.get("status") == "shipped" and item["factory"].get("stage") != "done")
+        or (item.get("status") in OPEN_STATUSES and item["factory"].get("stage") == "done"))]
 
 
 def close_finished(backlog_path, now) -> list:
     """Settle the items in the factory whose status closed them: a shipped
     item moves to done (its record kept), a discarded one leaves the factory
     (its groom and triage remembered first). Returns one ("closed", {"item",
-    "status"}) event per item, for the caller to write. All rows change in
-    one save under core.write_lock; with nothing to close, no lock is taken
-    and nothing is written."""
+    "status"}) event per item, for the caller to write.
+
+    An item at done whose status is open again (the operator undid the
+    factory's close) goes back to groom, its records kept, with the concern
+    REOPENED_CONCERN, so the next groom reads it again with that concern in
+    front of the model. Its event is ("reopened", {"item", "status"}).
+
+    All rows change in one save under core.write_lock; with nothing to
+    settle, no lock is taken and nothing is written."""
     if not _finished(core.load(backlog_path)):
         return []
-    from factory import _entered        # here: factory.py imports this module
+    from factory import _entered, _staged   # here: factory.py imports this module
     found = []
     with core.write_lock(backlog_path):
         data = core.load(backlog_path)
         for item in _finished(data):
             if item["status"] == "shipped":
                 core.set_factory(data, item["id"], _entered(item["factory"], "done", {}, now))
+            elif item["status"] in OPEN_STATUSES:
+                core.set_factory(data, item["id"], dict(
+                    _staged(item["factory"], "groom", now), concern=REOPENED_CONCERN))
+                found.append(("reopened", {"item": item["id"], "status": item["status"]}))
+                continue
             else:
                 remember(backlog_path, item, now)
                 core.set_factory(data, item["id"], None)
@@ -205,8 +220,13 @@ def close_finished(backlog_path, now) -> list:
 
 def closed_line(found: list) -> str:
     """The commit line for what close_finished returned."""
-    return "factory: closed " + ", ".join(
-        f"{fields['item']} ({fields['status']})" for _, fields in found)
+    parts = []
+    for kind in ("closed", "reopened"):
+        named = [f"{fields['item']} ({fields['status']})" for type_, fields in found
+                 if type_ == kind]
+        if named:
+            parts.append(kind + " " + ", ".join(named))
+    return "factory: " + "; ".join(parts)
 
 
 # --------------------------------------------------------- groom memory ----
@@ -354,7 +374,8 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     it, its records remembered and its id added once to
     stages.select.exclude. An item shipped or discarded by hand is only
     removed: nothing is remembered or excluded, and accept and send-back
-    refuse it (the next tick closes it, unless it is already at done).
+    refuse it (the next tick closes it, unless it is already at done or no
+    tick runs: the factory is switched off or stopped).
 
     `since`, when given, is the item's stageSince as the operator saw it.
     If the item has moved since (it entered a stage again, perhaps with a
@@ -380,14 +401,18 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
         raise core.BacklogError(f"{item_id} is not in the factory")
     if since is not None and since != obj.get("stageSince"):
         raise Changed(f"{item_id} changed since you looked (it is now at {obj.get('stage')} "
-                      f"since {obj.get('stageSince')}); reload and decide again")
+                      f"since {obj.get('stageSince')}); look at it again before you decide")
     closed = item.get("status") in CLOSED_STATUSES
     if closed and action != "remove" and obj.get("stage") == "done":
         raise core.BacklogError(f"{item_id} is already {item['status']} and at done: remove "
                                 "takes it out of the factory")
     if closed and action != "remove":
-        raise core.BacklogError(f"{item_id} is already {item['status']}: the next tick closes "
-                                "it, or remove takes it out of the factory now")
+        if cfg["enabled"] and store.stopped(path) is None:
+            raise core.BacklogError(f"{item_id} is already {item['status']}: the next tick "
+                                    "closes it, or remove takes it out of the factory now")
+        raise core.BacklogError(f"{item_id} is already {item['status']}: no tick closes it "
+                                "while the factory is switched off or stopped; remove takes "
+                                "it out of the factory now")
     fields = dict(_proposed(obj), groomApplied=False, agreed=False)
     trial = copy.deepcopy(data)
     if action == "accept":
@@ -485,9 +510,10 @@ def _accept(data, item, cfg, now, by, route, groom, root) -> dict:
         try:
             core.edit_item(data, item_id, **edits)
         except core.BacklogError as e:
+            ways = ("send it back or remove it" if verdict in NO_ROUTE
+                    else "accept without them, send it back or remove it")
             raise core.BacklogError(f"{item_id}: the groom changes cannot be applied ("
-                                    + " ".join(str(e).split()) + "); accept without them, "
-                                    "send it back or remove it")
+                                    + " ".join(str(e).split()) + "); " + ways)
     after = core.get_item(data, item_id)
     settled = {k: v for k, v in record.items() if k != "pending"}
     if groom:
