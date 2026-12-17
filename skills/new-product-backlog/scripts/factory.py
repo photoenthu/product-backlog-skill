@@ -108,13 +108,12 @@ A handler is a dict of three callables and three optional keys:
               written with the stage change, in one save. "event" is one more
               event, written after the save with the item's id added. Anything
               else is a failed attempt.
-  "input":    optional. (item, cfg, data) -> dict. Asked right after spec,
-              when the item is chosen; what it returns is written as
-              input.json beside result_path only after admission, before
-              the run starts. A raise, or a value that is not an object
-              plain JSON can carry, is a failed attempt, as a bad spec is,
-              and the tick goes on to the next item. A write that fails is
-              a failed tick.
+  "input":    optional. (item, cfg, data) -> dict, asked after admission
+              and written as input.json beside result_path before the run
+              starts; a refused tick never asks it. A raise, or a value
+              that is not an object plain JSON can carry, is a failed
+              attempt with no run, and the tick ends there. A write that
+              fails is a failed tick.
   "shortcut": optional. (item, cfg, data, now, backlog_path) -> None or
               what next returns. Asked before spec; an answer settles the
               item at once with no run, exactly as a run's next would, and
@@ -718,8 +717,8 @@ def _select(path, cfg, state, now, jobs) -> None:
 def _next_job(path, cfg, state, now, jobs):
     """The first job that has not succeeded or given up today and is due,
     with the run it asks for. A job that is not due is recorded as skipped,
-    with its reason. A job whose due, spec or input fails has failed an
-    attempt; the next is tried. Rolls state["daily"] over to today first."""
+    with its reason. A job whose due or spec fails has failed an attempt;
+    the next is tried. Rolls state["daily"] over to today first."""
     factory_jobs.today(state, now)
     data = None
     for name, job in jobs.items():
@@ -741,17 +740,13 @@ def _next_job(path, cfg, state, now, jobs):
         run_id = _run_id(now, name, None)
         result_path = store.runs_dir(path) / run_id / "result.json"
         spec, why = _checked_spec(lambda: job["spec"](cfg, result_path), job)
-        if why is None:
-            payload, why = _prepared_input(job, lambda: job["input"](cfg, copy.deepcopy(data),
-                                                                    path))
         if why is not None:
             _job_failed(path, cfg, state, name, why, now)
             continue
         spec.setdefault("cwd", str(_project_root(path)))
         spec["resultPath"] = str(result_path)
         return {"kind": "job", "stage": name, "item": None, "runId": run_id,
-                "handler": job, "resultPath": str(result_path), "spec": spec, "row": data,
-                "input": payload}
+                "handler": job, "resultPath": str(result_path), "spec": spec, "row": data}
     return None
 
 
@@ -765,8 +760,8 @@ def _job_failed(path, cfg, state, name, error, now) -> None:
 def _next_item(path, cfg, now, stages, state=None):
     """The first item whose stage has a handler, with the run it asks for. A
     handler whose shortcut answers settles its item here, with no run; one
-    whose shortcut, spec or input fails is that item's failed attempt;
-    either way the next is tried. The item whose failure waits for the probe
+    whose shortcut or spec fails is that item's failed attempt; either way
+    the next is tried. The item whose failure waits for the probe
     (state["suspect"]) is skipped."""
     if not stages:
         return None
@@ -788,9 +783,6 @@ def _next_item(path, cfg, now, stages, state=None):
         run_id = _run_id(now, stage, item["id"])
         result_path = store.runs_dir(path) / run_id / "result.json"
         spec, why = _checked_spec(lambda: handler["spec"](item, cfg, result_path), handler)
-        if why is None:             # copies: the run's validate sees the data unchanged
-            payload, why = _prepared_input(handler, lambda: handler["input"](
-                copy.deepcopy(item), cfg, copy.deepcopy(data)))
         if why is not None:         # a handler is foreign code: its failure is the item's
             _item_failed(path, cfg, stage, item["id"], why, now)
             data = core.load(path)
@@ -799,7 +791,7 @@ def _next_item(path, cfg, now, stages, state=None):
         spec["resultPath"] = str(result_path)
         return {"kind": "item", "stage": stage, "item": item["id"], "runId": run_id,
                 "handler": handler, "resultPath": str(result_path), "spec": spec,
-                "row": item, "data": data, "input": payload}
+                "row": item, "data": data}
     return None
 
 
@@ -850,15 +842,18 @@ def _checked_spec(make, handler):
     return spec, None
 
 
-def _prepared_input(handler, make):
-    """(payload, None) for the input.json of the run a handler or a job asks
-    for, else (None, why): its input raised, or returned something that is
-    not an object plain JSON can carry. (None, None) when it has no input.
-    Nothing is written here: the file waits for admission (_run)."""
-    if handler.get("input") is None:
+def _prepared_input(path, cfg, work):
+    """(payload, None) for the input.json of an admitted item or job run,
+    else (None, why): its input raised, or returned something that is not
+    an object plain JSON can carry. (None, None) when it has no input."""
+    make = work["handler"].get("input")
+    if make is None:
         return None, None
-    try:
-        payload = make()
+    try:                            # copies: the run's validate sees the data unchanged
+        if work["kind"] == "job":
+            payload = make(cfg, copy.deepcopy(work["row"]), path)
+        else:
+            payload = make(copy.deepcopy(work["row"]), cfg, copy.deepcopy(work["data"]))
     except Exception as e:
         return None, f"input raised: {type(e).__name__}: {e}"
     if not isinstance(payload, dict):
@@ -903,13 +898,23 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
     spec["sessionId"] = factory_runner.new_session_id()
     is_item, is_job = work["kind"] == "item", work["kind"] == "job"
     if is_item or is_job:
-        # Made only now, after every admission check, so a refused tick
-        # leaves no empty folder and no input behind. Before the run record:
-        # an input that cannot be written fails the tick, not the item.
+        # Asked only now, after every admission check, so a refused tick
+        # stays cheap. Before the folder and the run record: an input that
+        # fails is the item's (or the job's) failed attempt, with no run and
+        # nothing left behind, and the tick ends here.
+        payload, why = _prepared_input(path, cfg, work)
+        if why is not None:
+            if is_job:
+                _job_failed(path, cfg, state, work["stage"], why, now)
+            else:
+                _item_failed(path, cfg, work["stage"], work["item"], why, now)
+            return {"outcome": "idle"}
+        # Made only now, so a refused tick leaves no empty folder and no
+        # input behind. An input that cannot be written fails the tick.
         folder = Path(work["resultPath"]).parent
         folder.mkdir(parents=True, exist_ok=True)
-        if work.get("input") is not None:
-            store.write_json(folder / "input.json", work["input"])
+        if payload is not None:
+            store.write_json(folder / "input.json", payload)
     state["run"] = {"id": work["runId"], "stage": work["stage"], "item": work["item"],
                     "startedAt": store.iso(now), "heartbeat": store.iso(now), "pid": None,
                     "timeoutSeconds": spec["timeoutSeconds"], "sessionId": spec["sessionId"],

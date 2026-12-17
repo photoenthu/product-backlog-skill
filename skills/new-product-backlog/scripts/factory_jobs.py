@@ -12,10 +12,10 @@ A job is a dict:
               until the job has succeeded or given up today.
   "spec":     (cfg, result_path) -> dict
               The run to start, as a stage handler's spec.
-  "input":    optional. (cfg, data, backlog_path) -> dict. Asked right
-              after spec; the engine writes it as input.json beside
-              result_path after admission. A raise or a value plain JSON
-              cannot carry is a failed attempt of the job.
+  "input":    optional. (cfg, data, backlog_path) -> dict, asked after
+              admission and written by the engine as input.json beside
+              result_path. A raise or a value plain JSON cannot carry is a
+              failed attempt of the job, with no run.
   "result":   optional, as for a stage handler: "structured" takes the
               run's structured_output (the spec sets jsonSchema).
   "validate": (result, data) -> list[str]

@@ -3217,31 +3217,48 @@ class InputTest(Engine):
         called = []
         h = dict(handler(), input=lambda item, cfg, data: called.append(1) or {"x": 1})
         self.assertEqual(self.tick(self.writes(), stages={"groom": h})["outcome"], "blackout")
-        # input is asked with the spec, when the item is chosen; only the
-        # file waits for admission.
-        self.assertEqual(called, [1])
+        self.assertEqual(called, [])
+        self.assertEqual(list(store.runs_dir(self.path).glob("*/input.json")), [])
+
+    def test_no_input_is_asked_under_an_operator_hold(self):
+        self.put_hold("api-billing")
+        called = []
+        h = dict(handler(), input=lambda item, cfg, data: called.append(1) or {"x": 1})
+        self.assertEqual(self.tick(self.writes(), stages={"groom": h})["outcome"], "hold")
+        self.assertEqual(called, [])
         self.assertFalse(store.runs_dir(self.path).exists())
 
-    def test_an_input_that_raises_is_a_failed_attempt_and_the_next_item_runs(self):
+    def test_an_input_that_raises_is_a_failed_attempt_and_the_tick_ends_there(self):
         b = self.add("B", priority="low")
+        refused = {"check": "blackout", "at": "2026-12-14T14:00:00Z", "detail": "earlier"}
+        state = self.state()
+        state["refused"] = refused
+        store.save_state(self.path, state)
 
         def boom(item, cfg, data):
             if item["id"] == self.a:
                 raise ValueError("the goals file is unreadable")
             return {"id": item["id"]}
 
-        result = self.tick(self.writes(), stages={"groom": dict(handler(), input=boom)})
-        self.assertEqual((result["outcome"], result["item"], result["result"]), ("ran", b, "ok"))
+        stages = {"groom": dict(handler(), input=boom)}
+        result = self.tick(self.writes(), stages=stages)
+        self.assertEqual(result, {"outcome": "idle"})
         state = self.factory_of(self.a)
         self.assertEqual((state["stage"], state["attempts"], state["lastError"]),
                          ("groom", {"groom": 1},
                           "input raised: ValueError: the goals file is unreadable"))
-        self.assertEqual([b in spec["prompt"] for spec in self.specs], [True])
-        self.assertEqual(self.state()["lastOutcome"], "ran")
-        self.assertEqual([e["item"] for e in self.of_type("run-started")], [b])
-        # No folder is left for the run that never started.
-        self.assertEqual([p.name for p in store.runs_dir(self.path).iterdir()],
-                         [f"20261214T150000Z-groom-{b}"])
+        self.assertEqual(self.specs, [])
+        tick_state = self.state()
+        self.assertEqual((tick_state["lastOutcome"], tick_state["run"]), ("idle", None))
+        self.assertIsNone(tick_state["refused"])     # admitted, as any run would be
+        self.assertEqual(self.types(), ["stage-failed"])
+        self.assertFalse(store.runs_dir(self.path).exists())    # no folder left behind
+        self.assertEqual(self.factory_of(b)["stage"], "groom")  # it waits for the next tick
+        # The machine's slot was given back: the next tick runs at once.
+        self.configure(maxAttempts=5)
+        nxt = self.tick(self.writes(), stages={"groom": handler()},
+                        now=NOW + timedelta(minutes=10))
+        self.assertEqual((nxt["outcome"], nxt["item"]), ("ran", self.a))
 
     def test_an_input_json_cannot_carry_is_a_failed_attempt(self):
         self.configure(maxAttempts=10)
@@ -3271,11 +3288,12 @@ class InputTest(Engine):
         h = dict(handler(), input=lambda item, cfg, data: (
             boom(item, cfg, data) if item["id"] == self.a else {"id": item["id"]}))
         seen = []
-        for n in range(3):
+        for n in range(4):
             result = self.tick(self.writes(), stages={"groom": h},
                                now=NOW + timedelta(minutes=10 * n))
             seen.append((result["outcome"], result.get("item")))
-        self.assertEqual(seen, [("ran", b), ("idle", None), ("idle", None)])
+        # One tick per attempt: two attempts park A, then B runs.
+        self.assertEqual(seen, [("idle", None), ("idle", None), ("ran", b), ("idle", None)])
         state = self.factory_of(self.a)
         self.assertEqual((state["stage"], state["parkedFrom"], state["attempts"]),
                          ("parked", "groom", {"groom": 2}))
@@ -3295,23 +3313,23 @@ class InputTest(Engine):
             raise OSError("the context could not be read")    # a raise, not a failed write
 
         jobs = {"prioritize": a_job(input=boom)}
-        stages = {"groom": handler(), "triage": handler("build")}
         seen = []
-        for n in range(3):
-            result = self.tick(self.writes(), stages=stages, jobs=jobs,
+        for n in range(4):
+            result = self.tick(self.writes(), stages={"groom": handler()}, jobs=jobs,
                                now=NOW + timedelta(minutes=10 * n))
             seen.append((result["outcome"], result.get("stage"), result.get("item")))
             self.assertNotEqual(self.state()["lastOutcome"], "error")
-        # A failed attempt of the job never holds up the items: each tick
-        # goes on to the item, as after a job whose spec fails.
-        self.assertEqual(seen, [("ran", "groom", self.a), ("ran", "triage", self.a),
-                                ("idle", None, None)])
+        # One tick per attempt: the job gives up after two, then the item runs.
+        self.assertEqual(seen, [("idle", None, None), ("idle", None, None),
+                                ("ran", "groom", self.a), ("idle", None, None)])
         self.assertEqual(self.daily(), {
             "outcome": "gave-up", "attempts": 2,
             "error": "input raised: OSError: the context could not be read"})
         self.assertEqual([e["job"] for e in self.of_type("job-gave-up")], ["prioritize"])
         self.assertFalse([s for s in self.specs if is_job(s)])
         self.assertEqual(list(store.runs_dir(self.path).glob("*prioritize*")), [])
+        self.assertNotIn("run-started", [e["type"] for e in events.recent(self.path, 200)
+                                         if e.get("stage") == "prioritize"])
 
     def test_an_input_file_that_cannot_be_written_fails_the_tick(self):
         folder = store.runs_dir(self.path) / f"20261214T150000Z-groom-{self.a}"
