@@ -451,6 +451,68 @@ holds.
 22. **The door check also runs on the item as it is now** when triage recorded no door, so
     a door added to the config after triage still makes the item's decisions one-way.
 
+## Settled while building
+
+The reviews of each task changed or added these. Where one differs from a section above,
+this list is right.
+
+23. **A precedent id is reserved before it is used.** `precedents.reserve` raises the
+    counter in the file before the backlog is saved. A write that fails afterwards burns
+    the id; it is never handed out again. A changed answer retires a precedent only when
+    its item and its question are this decision's.
+24. **An answer names what it expects.** From the tab, an answer to a decision that
+    already has one is refused (409, `AlreadyAnswered`) unless it comes from the Change
+    box (`change: true`); a dispute carries the assumption's question and is refused when
+    the assumption at that place is another one. A Telegram press always expects an open
+    decision. The command line replaces by default.
+25. **One row the store refuses does not fail the tick.** The deadline step skips that
+    item, settles the others, and writes one `decision-skipped` event.
+26. **The operator's `/stop` is applied before anything else in a batch**, and its offset
+    is stored before its reply is sent. A press that cannot be saved is acknowledged
+    ("could not save") and passed over. Nothing read from Telegram can hold a stop up,
+    and a reply that fails cannot apply a stop again after a resume. On a heartbeat, the
+    read ends as soon as a stop was applied, so the run is ended first.
+27. **An offset that has not moved for 48 hours is not sent.** Telegram keeps updates for
+    at most 24 hours and picks a random next id after a week without updates, so an old
+    offset proves nothing and could hide every new update. `offsetAt` is stored beside the
+    offset; one more than five minutes in the future counts as old.
+28. **Every text that reaches the phone passes one function** (`factory_notify.plain`):
+    one line, no control or format character (the two joiners that scripts and emoji need
+    are kept), cut to its limit in UTF-16 units. A real absolute path (it starts at `/`,
+    `~/` or a drive letter and has a further segment) is written `…/<last segment>`; a
+    bare home folder is written `…`. Versions, dates, addresses and relative paths are
+    left as they are. No message sets `parse_mode`. The reader's acknowledgements and the
+    line it adds to an answered message go through the same function.
+29. **A send Telegram refuses is passed over, not waited on.** It is tried last on later
+    ticks (`notified.refused`); two refusals end a step. Every other failure ends the
+    step at once. A message already closed is edited again when its answer changes
+    (`answerAt`).
+30. **One alert per failure.** A commit the launcher could not make alerts once for as
+    long as the reason stays the same (`commitFailed.since`).
+31. **The digest is not lost behind quiet hours.** After a quiet window, the previous
+    local day's digest is due if that day had none. A late digest also stands for today
+    when today's time is less than 12 hours ahead. Only a key first seen inside a quiet
+    window is held back.
+32. **A replaced bot starts afresh.** The secret holds the bot's id; each project's
+    records hold the bot they belong to (`notified.bot`). When they differ, the records of
+    sent decisions and alerts are forgotten (event `notify-reset`) and everything still
+    open is sent again. No message of one bot is ever edited through another.
+33. **Set-up reads what is already waiting before it asks for a message**, so the
+    computer's clock plays no part in deciding which message is the operator's. Only a
+    private chat is accepted. The token has the shape `digits:30 or more characters` and
+    is checked before any call.
+34. **The reader job ends itself every 12 hours** and launchd starts it again, so its log
+    is trimmed and a new plugin version is picked up. Its launcher trims the log too. The
+    reader records the kind of its last read error (`readerError`); doctor fails on a
+    revoked token and on a job that keeps ending.
+35. **The machine's files refuse a test's stray write.** While
+    `BACKLOG_FACTORY_NO_REAL_RUNS` is set and no machine folder is named, the secret, the
+    reader's lock and the reader's state cannot be written, and the readers return
+    nothing without touching the disk.
+36. **The tab's own rules.** A decision whose `reversible` is missing counts as a one-way
+    door. An open decision on an item that is not at decide or build is shown read-only.
+    A closed box forgets what was typed in it.
+
 ## Carried forward
 
 | Finding | Settled here, or moved |
