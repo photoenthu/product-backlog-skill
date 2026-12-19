@@ -1283,6 +1283,56 @@ class ReaderTextTest(Sending):
         self.assertEqual(out.strip(), "False")
 
 
+class ThirdFixTest(Sending):
+    """A refused or partly-done answer's acknowledgement is cleaned too, and
+    the path rule sees a path behind a backtick, a star or an equals sign,
+    and never shows a home folder's account name."""
+
+    DIRTY = "could not save /Users/alice/proj/x.json \u202ehere"
+
+    def press_with(self, error):
+        d = decision(options=[{"key": "a", "label": "One", "leadsTo": "It does a."},
+                              {"key": "b", "label": "Other", "leadsTo": "It does b."}])
+        self.put(d)
+        self.step()
+        sent = self.fake.sent[0]
+        data = sent["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.fake.push_press(4242, 4242, sent["message_id"], data)
+        with mock.patch.object(decisions, "answer", side_effect=error):
+            self.assertEqual(telegram.read_once(NOW)["error"], None)
+        return self.fake.answers[0]["text"]
+
+    def test_a_refused_answer_is_acknowledged_clean(self):
+        ack = self.press_with(core.BacklogError(self.DIRTY + "\nsecond line"))
+        self.assertEqual(ack, f"could not save {ELLIPSIS}/x.json here")
+
+    def test_a_partly_done_answer_is_acknowledged_clean(self):
+        import factory_intake as intake
+        ack = self.press_with(intake.PartlyDone(self.DIRTY, "factory: saved"))
+        self.assertEqual(ack, f"Answered: One. could not save {ELLIPSIS}/x.json here")
+
+    def test_a_path_after_a_backtick_star_or_equals_is_cut(self):
+        cut = {"`/Users/alice/x.txt`": f"`{ELLIPSIS}/x.txt`",
+               "*/Users/alice/x*": f"*{ELLIPSIS}/x*",
+               "key=/Users/alice/x.txt": f"key={ELLIPSIS}/x.txt",
+               "--out=/Users/alice/x": f"--out={ELLIPSIS}/x",
+               'key="/Users/alice/x.txt",': f'key="{ELLIPSIS}/x.txt",'}
+        for text, shown in cut.items():
+            with self.subTest(text=text):
+                self.assertEqual(notify.plain(text, 200), shown)
+        for text in ("a=b/c/d", "https://x.example/s?q=/a/b/c", "`scripts/x.py`"):
+            with self.subTest(text=text):
+                self.assertEqual(notify.plain(text, 200), text)
+
+    def test_a_home_folder_shows_no_account_name(self):
+        cut = {"/Users/alice": ELLIPSIS, "/home/alice": ELLIPSIS,
+               "(/Users/alice/)": f"({ELLIPSIS})", "HOME=/home/alice.": f"HOME={ELLIPSIS}.",
+               "/Users/alice/x": f"{ELLIPSIS}/x"}
+        for text, shown in cut.items():
+            with self.subTest(text=text):
+                self.assertEqual(notify.plain(text, 200), shown)
+
+
 class SecondRoundSendTest(Sending):
     def test_two_refused_sends_end_the_step(self):
         for n in range(5):

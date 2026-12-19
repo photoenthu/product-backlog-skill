@@ -572,8 +572,11 @@ def _plain(text, limit: int) -> str:
 
 
 def _first_line(error, limit: int) -> str:
+    """The first line of an error's message, cleaned as the body is (it can
+    carry an OSError's path or a validator's echo of a value) and cut to
+    `limit` UTF-16 units."""
     lines = str(error).strip().splitlines()
-    return _clip(lines[0].strip() if lines else type(error).__name__, limit)
+    return _clip(_plain(lines[0] if lines else type(error).__name__, limit), limit)
 
 
 def _id_of(holder, key):

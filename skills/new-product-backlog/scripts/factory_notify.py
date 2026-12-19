@@ -102,10 +102,11 @@ def plain(text, limit: int) -> str:
     return text[:max(0, limit - 3)].rstrip() + "..."
 
 
-_LEADING = "(\"'[<"
-_TRAILING = ".,;:)!?\"']>"
+_LEADING = "(\"'[<`*"
+_TRAILING = ".,;:)!?\"']>`*"
 _DRIVE = re.compile(r"^[A-Za-z]:[/\\]")
 _SEPARATOR = re.compile(r"[/\\]")
+_HOMES = ("Users", "home")         # /Users/<name> and /home/<name> name an account
 ELLIPSIS = "\u2026"
 
 
@@ -122,23 +123,39 @@ def _root_length(path: str) -> int:
     return 3 if _DRIVE.match(path) else 0
 
 
+def _lead(word: str, start: int, end: int) -> int:
+    """`start` moved past the lead-in punctuation of word[start:end]."""
+    part = word[start:end]
+    return start + len(part) - len(part.lstrip(_LEADING))
+
+
 def _short_path(word: str) -> str:
     """`word` with a real absolute path in it written as an ellipsis, a slash
     and its last segment: the path starts at a root (_root_length) and holds
-    another separator after it. Punctuation around the word stays outside
-    the cut. Any other word is returned as it is: /stop, ~/x, a relative path
-    (scripts/x.py, a/b/c.py), versions (3.10/3.11), dates, fractions,
-    and/or, an address."""
-    body = word.lstrip(_LEADING).rstrip(_TRAILING)
+    another separator after it. A home folder and nothing more (/Users/<name>,
+    /home/<name>) is an ellipsis alone, so no account name is shown. The path
+    may follow lead-in punctuation, a backtick or a star, or an equals sign
+    (key=/a/b: everything up to the = stays). Punctuation around it stays
+    outside the cut. Any other word is returned as it is: /stop, ~/x, a
+    relative path (scripts/x.py, a/b/c.py, a=b/c/d), versions (3.10/3.11),
+    dates, fractions, and/or, an address."""
+    end = len(word.rstrip(_TRAILING))
+    start = _lead(word, 0, end)
+    body = word[start:end]
+    if "://" in body:
+        return word
+    if not _root_length(body) and "=" in body:
+        start = _lead(word, start + body.index("=") + 1, end)
+        body = word[start:end]
     root = _root_length(body) if body else 0
     if not root:
         return word
     rest = body[root:].rstrip("/\\")
     if not _SEPARATOR.search(rest):
         return word
-    start = word.index(body)
-    tail = _SEPARATOR.split(rest)[-1]
-    return word[:start] + ELLIPSIS + "/" + tail + word[start + len(body):]
+    parts = _SEPARATOR.split(rest)
+    home = len(parts) == 2 and parts[0] in _HOMES
+    return word[:start] + ELLIPSIS + ("" if home else "/" + parts[-1]) + word[end:]
 
 
 def _short_paths(text: str) -> str:
