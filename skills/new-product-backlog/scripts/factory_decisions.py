@@ -269,7 +269,9 @@ def open_ones(obj: dict) -> list:
     return [d for d in obj.get("decisions") or [] if isinstance(d, dict) and "answer" not in d]
 
 
-def _answer_text(decision: dict) -> str:
+def answer_text(decision: dict) -> str:
+    """The answer of a settled decision in words: the written answer, or the
+    chosen option as "<label>. <leadsTo>"."""
     answer = decision["answer"]
     if "text" in answer:
         return answer["text"]
@@ -279,10 +281,16 @@ def _answer_text(decision: dict) -> str:
     return str(answer.get("option"))
 
 
-def _who(answer: dict) -> str:
+def who(answer: dict) -> str:
+    """Who settled a decision, in words: "you", "the default at the
+    deadline" or "precedent D-NNN"."""
     if answer.get("by") == "precedent":
         return f"precedent {answer.get('precedent')}"
     return WHO.get(answer.get("by"), str(answer.get("by")))
+
+
+_answer_text = answer_text
+_who = who
 
 
 def _source_words(source) -> str:

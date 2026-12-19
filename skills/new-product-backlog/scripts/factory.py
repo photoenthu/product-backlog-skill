@@ -4,7 +4,9 @@ except through the `runner` it is handed, so every decision below is plain
 code that a test can drive with a fake.
 
 `tick()` is one pass, started by launchd every few minutes:
-  1. take the project's tick lock, or leave if another tick holds it
+  1. take the project's tick lock, or leave if another tick holds it; with
+     notify.telegram on, read Telegram once (factory_telegram.read_once:
+     answers and /stop; a run's heartbeat reads again at most once a minute)
   2. close a run that a dead tick left behind; do the day's upkeep
   3. refuse if the factory is switched off or stopped; then, in code, move
      shipped items to done and let discarded ones leave (factory_intake.py);
@@ -506,6 +508,9 @@ SUSPECT_WAITS = ("disabled", "stopped", "blackout")   # outcomes that never coun
 
 
 def _tick(path, cfg, state, runner, clock, handlers) -> dict:
+    # First: nothing of the backlog is loaded yet and the write lock is not
+    # held, and a press read here may save the backlog.
+    _telegram_read(path, cfg, state, clock())
     was_waiting = (state.get("refused") or {}).get("check") == "machine"
     result = _admit(path, cfg, state, runner, clock, handlers)
     if not (result["outcome"] in SUSPECT_WAITS or _operator_held(state)
@@ -976,10 +981,19 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
             pass
         _end_if_stopped(path, state, clock)
 
+    last_read = [now]                   # the tick read Telegram just before
+
     def on_heartbeat():
-        state["run"]["heartbeat"] = store.iso(clock())
+        beat = clock()
+        state["run"]["heartbeat"] = store.iso(beat)
+        if (beat - last_read[0]).total_seconds() >= TELEGRAM_READ_SECONDS:
+            last_read[0] = beat
+            try:                        # a heartbeat must never end a run
+                _telegram_read(path, cfg, state, beat)
+            except Exception as e:
+                print(f"factory: reading Telegram failed ({type(e).__name__})", file=sys.stderr)
         store.save_state(path, state)
-        _end_if_stopped(path, state, clock)
+        _end_if_stopped(path, state, clock)     # after the read: a /stop ends the run now
 
     try:
         done = runner(spec, on_start=on_start, on_heartbeat=on_heartbeat)
@@ -1387,6 +1401,42 @@ def _announce(path, note, item_id, stage, now, state=None) -> None:
     for type_, fields in also:
         events.append(path, type_, now=now, **dict(fields, item=item_id))
     _commit(path, [line], state, now)
+
+
+TELEGRAM_READ_SECONDS = 60         # a run's heartbeat reads Telegram at most this often
+TELEGRAM_QUIET = ("busy", "not-set-up")     # read results that are no failure
+
+
+def _telegram_read(path, cfg, state, now) -> None:
+    """Read Telegram once (factory_telegram.read_once) when notify.telegram
+    is on; with it off the client is neither imported nor called. Nothing of
+    the read reaches the tick's or the run's outcome. Another reader holding
+    the lock, or no bot set up, is silent; any other error is one
+    notify-failed event when the reason changes, kept in
+    state["notified"]["readError"] and cleared by a clean read. Never
+    raises. The caller holds no write lock: a press may save the backlog."""
+    if (cfg.get("notify") or {}).get("telegram") != "on":
+        return
+    try:
+        import factory_telegram
+        found = factory_telegram.read_once(now)
+    except Exception as e:              # a read never fails a tick; the text may hold anything
+        print(f"factory: reading Telegram failed ({type(e).__name__})", file=sys.stderr)
+        return
+    error = found.get("error") if isinstance(found, dict) else "other"
+    if error in TELEGRAM_QUIET:
+        return
+    notified = state.get("notified")
+    if error is None:
+        if isinstance(notified, dict) and notified.get("readError") is not None:
+            notified["readError"] = None
+        return
+    reason = f"reading Telegram: {error}"
+    if not isinstance(notified, dict):
+        notified = state["notified"] = {"decisions": {}, "alerts": {}}
+    if notified.get("readError") != reason:
+        notified["readError"] = reason
+        _quiet_event(path, "notify-failed", now, reason=reason)
 
 
 def _commit(path: Path, lines: list, state=None, now=None) -> dict:

@@ -16,6 +16,7 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # fake_telegram
 
 # A test process can never start the real claude: see factory_runner.NO_REAL_RUNS_ENV.
 os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
@@ -29,6 +30,8 @@ import factory_machine as machine  # noqa: E402
 import factory_runner  # noqa: E402
 import factory_stages  # noqa: E402
 import factory_store as store  # noqa: E402
+import factory_telegram as telegram  # noqa: E402
+from fake_telegram import FakeTelegram, TOKEN as TELEGRAM_TOKEN  # noqa: E402
 
 NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)   # a Monday; 10:00 in New York
 MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
@@ -4540,6 +4543,141 @@ class JobHoldBoundTest(Engine):
         self.tick(self.writes(), now=self.START)
         self.assertEqual(self.state()["heldItems"],
                          {"job:prioritize": {"kind": "login", "count": 2}})
+
+
+class TelegramReadTest(Project):
+    """With notify.telegram on, a tick reads Telegram once and a run's
+    heartbeat at most once a minute. Neither changes an outcome. With it off,
+    neither touches the client."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake = FakeTelegram()
+        self.addCleanup(self.fake.stop)
+        telegram.save_secret({"version": 1, "token": TELEGRAM_TOKEN, "senderId": 4242,
+                              "chatId": 4242, "botUsername": "factory_test_bot",
+                              "api": self.fake.api})
+        self.notify("on")
+
+    def notify(self, mode):
+        cfg = store.load_config(self.path)
+        cfg["notify"]["telegram"] = mode
+        store.save_config(self.path, cfg)
+
+    def moving(self, during, done=None):
+        """A tick whose clock the run moves: `during(current, on_heartbeat)`
+        sets current[0] before each heartbeat."""
+        current = [NOW]
+
+        def run(spec, on_start=None, on_heartbeat=None):
+            self.specs.append(spec)
+            during(current, on_heartbeat)
+            return done or good()
+
+        with mock.patch.object(store, "now_utc", side_effect=lambda: current[0]):
+            return factory.tick(self.path, runner=run, stages={}, jobs={})
+
+    def reads(self):
+        return mock.patch.object(telegram, "read_once", wraps=telegram.read_once)
+
+    def failed(self):
+        return [e for e in reversed(events.recent(self.path, 200))
+                if e["type"] == "notify-failed"]
+
+    def test_a_tick_with_notify_on_reads_once(self):
+        self.fake.push_message(4242, 4242, "/stop")
+        with self.reads() as read:
+            self.assertEqual(self.tick()["outcome"], "disabled")
+        self.assertEqual([c.args for c in read.call_args_list], [(NOW,)])
+        self.assertEqual(store.machine_stopped(), {"at": store.iso(NOW), "by": "telegram"})
+        self.assertEqual(len(self.fake.sent), 1)
+        self.assertEqual(self.failed(), [])
+
+    def test_a_tick_with_notify_off_never_touches_the_client(self):
+        self.notify("off")
+        self.configure(enabled=True)
+        self.fake.push_message(4242, 4242, "/stop")
+
+        def during(current, on_heartbeat):
+            for seconds in (61, 125, 300):
+                current[0] = NOW + timedelta(seconds=seconds)
+                on_heartbeat()
+
+        with mock.patch.object(telegram, "call", side_effect=AssertionError("called")), \
+                mock.patch.object(telegram, "read_once",
+                                  side_effect=AssertionError("read")):
+            result = self.moving(during)
+        self.assertEqual((result["outcome"], result["result"]), ("ran", "ok"))
+        self.assertIsNone(store.machine_stopped())
+
+    def test_a_heartbeat_reads_at_most_once_a_minute(self):
+        self.configure(enabled=True)
+
+        def during(current, on_heartbeat):
+            for seconds in (10, 30, 61, 90, 125):
+                current[0] = NOW + timedelta(seconds=seconds)
+                on_heartbeat()
+
+        with self.reads() as read:
+            result = self.moving(during)
+        self.assertEqual((result["outcome"], result["result"]), ("ran", "ok"))
+        self.assertEqual([c.args[0] for c in read.call_args_list],
+                         [NOW, NOW + timedelta(seconds=61), NOW + timedelta(seconds=125)])
+
+    def test_a_stop_read_on_a_heartbeat_ends_the_run(self):
+        self.configure(enabled=True)
+
+        def during(current, on_heartbeat):
+            self.fake.push_message(4242, 4242, "/stop")
+            current[0] = NOW + timedelta(seconds=61)
+            on_heartbeat()
+
+        result = self.moving(during, done=bad("claude exited -15: "))
+        self.assertEqual(result["result"], "stopped")
+        self.assertIsNotNone(store.machine_stopped())
+
+    def test_a_read_error_is_one_event_until_the_reason_changes(self):
+        self.fake.conflict = True
+        self.tick()
+        self.tick(now=NOW + timedelta(minutes=5))
+        self.assertEqual([e["reason"] for e in self.failed()], ["reading Telegram: conflict"])
+        self.assertEqual(self.state()["notified"]["readError"], "reading Telegram: conflict")
+        self.fake.conflict = False
+        self.tick(now=NOW + timedelta(minutes=10))
+        self.assertIsNone(self.state()["notified"]["readError"])
+        self.fake.conflict = True
+        self.tick(now=NOW + timedelta(minutes=15))
+        self.assertEqual(len(self.failed()), 2)
+        self.assertEqual(self.state()["lastOutcome"], "disabled")
+
+    def test_a_busy_lock_and_no_bot_are_silent(self):
+        self.fake.push_message(4242, 4242, "/stop")
+        with telegram.reader_lock() as held:
+            self.assertTrue(held)
+            self.assertEqual(self.tick()["outcome"], "disabled")
+        telegram.secret_path().unlink()
+        self.assertEqual(self.tick()["outcome"], "disabled")
+        self.assertEqual(self.failed(), [])
+        self.assertIsNone(store.machine_stopped())
+        self.assertIsNone(self.state()["notified"])
+
+    def test_a_failing_read_never_changes_an_outcome(self):
+        self.configure(enabled=True)
+
+        def during(current, on_heartbeat):
+            current[0] = NOW + timedelta(seconds=61)
+            on_heartbeat()
+
+        err = io.StringIO()
+        with mock.patch.object(telegram, "read_once",
+                               side_effect=ValueError(f"boom {TELEGRAM_TOKEN}")) as read, \
+                contextlib.redirect_stderr(err):
+            result = self.moving(during)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual((result["outcome"], result["result"]), ("ran", "ok"))
+        self.assertEqual(self.state()["lastOutcome"], "ran")
+        self.assertNotIn(TELEGRAM_TOKEN, err.getvalue())
+        self.assertIn("ValueError", err.getvalue())
 
 
 if __name__ == "__main__":

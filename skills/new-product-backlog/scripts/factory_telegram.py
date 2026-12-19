@@ -1,7 +1,8 @@
 # skills/new-product-backlog/scripts/factory_telegram.py
 """Telegram, the second way to hear about and answer the factory's
-decisions: the secret, a guarded client, the reader's lock and state, and
-the data a button carries. Pure stdlib (urllib).
+decisions: the secret, a guarded client, the reader's lock and state, the
+data a button carries, and the reader (handle, read_once, poll). Pure
+stdlib (urllib).
 
 Everything lives in the machine folder every factory on this computer
 shares (factory_store.machine_dir):
@@ -30,7 +31,11 @@ import json
 import os
 import re
 import secrets
+import signal
 import stat
+import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -473,3 +478,419 @@ def parse_button(data):
         return None
     return {"key": key, "item": item, "decision": decision, "option": option,
             "digest": digest}
+
+
+# --------------------------------------------------------------- the reader ----
+#
+# One read takes the reader's lock, asks getUpdates for what came after the
+# stored offset, handles each update and stores the offset past it. The
+# reader job calls it in a loop (poll); a tick calls it once, and a run's
+# heartbeat at most once a minute, only while the lock is free. Nothing
+# received is ever given to a model. Replies and edits are plain text.
+
+ALLOWED_UPDATES = ("message", "callback_query")
+SOCKET_SLACK = 10                  # the socket waits this much beyond the long poll
+ACK_MAX = 200                      # a press's acknowledgement is cut to this
+MESSAGE_MAX = 4096                 # Telegram's limit on a message's text
+# A failure of these kinds ends a read where it is: the update being handled
+# is not passed, and is handled again by a later read (harmlessly: an answer
+# given twice is "already answered").
+ENDS_A_READ = ("network", "flood", "conflict", "unauthorized")
+STOP_REPLY = "Stopped every factory on this computer. Resume on the Mac with: factory resume"
+NOT_HERE = "this project is not on this computer"
+REPLACED = "this question was replaced"
+ALREADY = "already answered"
+NOT_UNDERSTOOD = "this button is not understood"
+NOT_SAVED = "the answer could not be saved: answer in the Decisions tab"
+TEST_OK = "test ok"
+_TEST_RE = re.compile(r"^t:([A-Za-z0-9]{1,32}):([0-9]{1,2})$")
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def _first_line(error, limit: int) -> str:
+    lines = str(error).strip().splitlines()
+    return _clip(lines[0].strip() if lines else type(error).__name__, limit)
+
+
+def _id_of(holder, key):
+    """holder[key]["id"] when it is a whole number, else None."""
+    part = holder.get(key) if isinstance(holder, dict) else None
+    value = part.get("id") if isinstance(part, dict) else None
+    return value if _whole(value) else None
+
+
+def _pressed_by_operator(secret: dict, press: dict) -> bool:
+    if _id_of(press, "from") != secret.get("senderId"):
+        return False
+    if "message" in press:              # the chat the button was shown in
+        return _id_of(press.get("message"), "chat") == secret.get("chatId")
+    return True
+
+
+def _sent_by_operator(secret: dict, message: dict) -> bool:
+    return (_id_of(message, "from") == secret.get("senderId")
+            and _id_of(message, "chat") == secret.get("chatId"))
+
+
+def handle(secret: dict, update, now: datetime):
+    """Handle one update. A press or a message from anyone but the stored
+    sender, or (for a message, or a press that carries its message) in
+    another chat, is dropped with no reply: {"dropped": "stranger"}.
+
+    A press `d:<key>:<item>:<Qn>:<option>:<digest>` answers the decision
+    through decisions.answer, under that project's write lock, then commits
+    it by explicit path, acknowledges the press and edits the message to
+    show the answer with no buttons. A press `t:<nonce>:<n>` is the live
+    test's: recorded in the reader's state under `test`. The message `/stop`
+    (or `/stop@<bot>`) stops every factory on this computer. Any other
+    message does nothing (None).
+
+    Raises TelegramError of a kind in ENDS_A_READ and OSError; a refused
+    acknowledgement or edit (bad-request, other) is swallowed."""
+    if not isinstance(update, dict):
+        return {"dropped": "malformed"}
+    if "callback_query" in update:
+        press = update["callback_query"]
+        if not isinstance(press, dict):
+            return {"dropped": "malformed"}
+        if not _pressed_by_operator(secret, press):
+            return {"dropped": "stranger"}
+        return _press(secret, press, now)
+    if "message" in update:
+        message = update["message"]
+        if not isinstance(message, dict):
+            return {"dropped": "malformed"}
+        if not _sent_by_operator(secret, message):
+            return {"dropped": "stranger"}
+        return _message(secret, message, now)
+    return {"dropped": "other"}
+
+
+def _tell(secret: dict, method: str, params: dict) -> None:
+    """A reply, an acknowledgement or an edit. Telegram's refusal of it (an
+    expired press, "message is not modified") is not a failure of the read."""
+    try:
+        call(secret, method, params)
+    except TelegramError as e:
+        if e.kind in ENDS_A_READ:
+            raise
+
+
+def _acknowledge(secret: dict, press: dict, text: str) -> None:
+    if isinstance(press.get("id"), str):
+        _tell(secret, "answerCallbackQuery",
+              {"callback_query_id": press["id"], "text": _clip(text, ACK_MAX)})
+
+
+def _edit(secret: dict, press: dict, line: str) -> None:
+    """Show `line` under the pressed message's own text, with no buttons."""
+    message = press.get("message")
+    chat = _id_of(message, "chat")
+    message_id = message.get("message_id") if isinstance(message, dict) else None
+    if chat is None or not _whole(message_id):
+        return
+    original = message.get("text") if isinstance(message.get("text"), str) else ""
+    suffix = f"\n\n{line}" if original else line
+    text = (original[:max(0, MESSAGE_MAX - len(suffix))] + suffix)[:MESSAGE_MAX]
+    _tell(secret, "editMessageText", {"chat_id": chat, "message_id": message_id, "text": text})
+
+
+def _project(key: str, projects=None):
+    """The backlog registered under `key`, or None when there is none, its
+    file is gone, or its path no longer gives the key."""
+    if projects is None:
+        projects = load_reader_state()["projects"]
+    entry = projects.get(key)
+    if not isinstance(entry, dict):
+        return None
+    path = Path(entry["path"])
+    try:
+        if not path.is_file() or not store.project_key(path).startswith(key):
+            return None
+        return path.resolve()
+    except (OSError, ValueError):
+        return None
+
+
+def _press(secret: dict, press: dict, now: datetime) -> dict:
+    data = press.get("data")
+    test = _TEST_RE.fullmatch(data) if isinstance(data, str) else None
+    if test:
+        record = {"nonce": test.group(1), "button": int(test.group(2)), "at": store.iso(now)}
+        update_reader_state(lambda state: state.update(test=record))
+        _acknowledge(secret, press, TEST_OK)
+        return {"press": "test"}
+    button = parse_button(data)
+    if button is None:
+        _acknowledge(secret, press, NOT_UNDERSTOOD)
+        return {"press": "not-understood"}
+    path = _project(button["key"])
+    if path is None:
+        _acknowledge(secret, press, NOT_HERE)
+        return {"press": "unknown-project"}
+    try:
+        outcome, text, line = _answer(path, button, now)
+    except OSError:
+        raise                           # this computer's trouble: the press is handled again
+    except Exception as e:              # the acknowledgement is sent after any failure
+        print(f"factory telegram: a press on {button['item']} {button['decision']} could not "
+              f"be answered ({type(e).__name__})", file=sys.stderr)
+        outcome, text, line = "failed", NOT_SAVED, None
+    _acknowledge(secret, press, text)
+    if line is not None:
+        _edit(secret, press, line)
+    return {"press": outcome, "item": button["item"], "decision": button["decision"]}
+
+
+def _decision(path: Path, item_id: str, decision_id: str):
+    """The decision as it is on disk, or None when the item or it is gone."""
+    try:
+        item = core.get_item(core.load(path), item_id)
+    except core.BacklogError:
+        return None
+    for decision in (item.get("factory") or {}).get("decisions") or []:
+        if isinstance(decision, dict) and decision.get("id") == decision_id:
+            return decision
+    return None
+
+
+def _label(decision, key: str) -> str:
+    for option in (decision or {}).get("options") or []:
+        if isinstance(option, dict) and option.get("key") == key:
+            return str(option.get("label"))
+    return key
+
+
+def _answer(path: Path, button: dict, now: datetime) -> tuple:
+    """Settle the decision a press names. The project's write lock is taken
+    once, around decisions.answer only, and released before the commit and
+    any call to Telegram. Returns (outcome, the acknowledgement, the line the
+    message gains or None)."""
+    import factory_decisions as decisions    # here: they import most of the factory
+    import factory_intake as intake
+    item_id, decision_id, option = button["item"], button["decision"], button["option"]
+    decision, partly = None, None
+    try:
+        with core.write_lock(path):
+            decision = _decision(path, item_id, decision_id)
+            digest = button["digest"]
+            if decision is not None and decisions.digest(decision)[:len(digest)] == digest:
+                digest = decisions.digest(decision)    # the button carries its first eight
+            try:
+                result = decisions.answer(path, item_id, decision_id, now, "telegram",
+                                          option=option, digest=digest, expect_open=True)
+            except intake.PartlyDone as e:             # saved; the precedent was not kept
+                result, partly = {"line": e.line}, e
+    except intake.AlreadyAnswered:     # the message is repaired to show the standing answer
+        shown = None
+        if isinstance(decision, dict) and isinstance(decision.get("answer"), dict):
+            shown = f"Already answered: {decisions.answer_text(decision)}"
+        return "already", ALREADY, shown
+    except intake.Changed:
+        return "replaced", REPLACED, None
+    except core.BacklogError as e:
+        return "refused", _first_line(e, ACK_MAX), None
+    _commit(path, result["line"], now)
+    label = _label(decision, option)
+    text = f"Answered: {label}"
+    if partly is not None:
+        text += ". " + _first_line(partly, ACK_MAX)
+    return "answered", text, f"Answered: {label} (by you, on Telegram)"
+
+
+def _commit(path: Path, line: str, now: datetime) -> None:
+    """Commit the answer by explicit path, as `factory decide` does: the
+    reader has no tick state. A commit git refuses leaves the answer standing
+    and writes one commit-failed event in the project's log. Never raises."""
+    import factory                      # here: factory.py imports this module's callers
+    import factory_events as events
+    try:
+        done = factory._commit(path, [line])
+        if done.get("state") == "held":
+            events.append(path, "commit-failed", now=now,
+                          reason=str(done.get("reason") or "git refused the commit"))
+    except Exception as e:              # the answer is saved; the commit is bookkeeping
+        print(f"factory telegram: an answer in {path} was not committed "
+              f"({type(e).__name__})", file=sys.stderr)
+
+
+def _is_stop(text, username) -> bool:
+    if not isinstance(text, str):
+        return False
+    command = text.strip()
+    if command == "/stop":
+        return True
+    name = command[len("/stop@"):] if command.startswith("/stop@") else ""
+    return bool(name) and isinstance(username, str) and name.lower() == username.lower()
+
+
+def _message(secret: dict, message: dict, now: datetime):
+    if not _is_stop(message.get("text"), secret.get("botUsername")):
+        return None
+    import factory_events as events
+    # First, before any event or reply: a failure later cannot leave the
+    # factories running.
+    store.set_machine_stop("telegram", now)
+    projects = load_reader_state()["projects"]
+    for key in sorted(projects):
+        path = _project(key, projects)
+        if path is None or not store.factory_dir(path).is_dir():
+            continue                    # no folder is created for the event
+        try:
+            events.append(path, "telegram-stop", now=now)
+        except OSError as e:
+            print(f"factory telegram: the telegram-stop event was not written in "
+                  f"{store.factory_dir(path)}: {e.strerror or type(e).__name__}",
+                  file=sys.stderr)
+    _tell(secret, "sendMessage", {"chat_id": secret["chatId"], "text": STOP_REPLY})
+    return {"stopped": True}
+
+
+_WAITING = {"now": False}           # True while the reader sleeps or long-polls
+
+
+class _Ended(BaseException):
+    """Raised by poll's SIGTERM handler while the reader is waiting, so the
+    wait ends at once. Not an Exception: nothing on the way catches it."""
+
+
+@contextmanager
+def _interruptible():
+    _WAITING["now"] = True
+    try:
+        yield
+    finally:
+        _WAITING["now"] = False
+
+
+def _store_offset(offset: int) -> None:
+    def change(state):
+        state["offset"] = max(offset, state["offset"] or 0)
+    update_reader_state(change)
+
+
+def read_once(now: datetime, wait: int = 0) -> dict:
+    """One read: {"handled": n, "error": kind or None}, with "retryAfter"
+    for a flood that named its wait. "busy" when another process is the
+    reader, "not-set-up" when there is no secret, "io" for this computer's
+    trouble (OSError), else a TelegramError's kind. The offset is stored
+    past each update once it is handled, so a read that fails part way
+    handles the rest next time. One update whose handling raises anything
+    else is passed over with a line on stderr (its type, never its text):
+    it must never block the reader. A TelegramError or OSError is never
+    raised; under poll, its SIGTERM handler ends a long poll by raising
+    _Ended through here."""
+    handled = 0
+    try:
+        with reader_lock() as held:
+            if not held:
+                return {"handled": 0, "error": "busy"}
+            secret = load_secret()
+            if secret is None:
+                return {"handled": 0, "error": "not-set-up"}
+            params = {"timeout": wait, "allowed_updates": list(ALLOWED_UPDATES)}
+            offset = load_reader_state()["offset"]
+            if offset is not None:
+                params["offset"] = offset
+            with _interruptible():
+                updates = call(secret, "getUpdates", params, timeout=wait + SOCKET_SLACK)
+            if not isinstance(updates, list):
+                return {"handled": 0, "error": "other"}
+            for update in updates:
+                update_id = update.get("update_id") if isinstance(update, dict) else None
+                if not _whole(update_id) or update_id < 0:
+                    continue            # nothing to store an offset past
+                try:
+                    handle(secret, update, now)
+                except (TelegramError, OSError):
+                    raise
+                except Exception as e:
+                    print(f"factory telegram: update {update_id} was passed over "
+                          f"({type(e).__name__})", file=sys.stderr)
+                _store_offset(update_id + 1)
+                handled += 1
+    except TelegramError as e:
+        found = {"handled": handled, "error": e.kind}
+        if e.kind == "flood" and e.retry_after is not None:
+            found["retryAfter"] = e.retry_after
+        return found
+    except OSError:
+        return {"handled": handled, "error": "io"}
+    return {"handled": handled, "error": None}
+
+
+POLL_WAIT = 50                      # seconds getUpdates waits for something to arrive
+LOCK_RETRY = 5                      # another reader holds the lock
+NO_SECRET_WAIT = 60
+CONFLICT_WAIT = 30                  # another program reads this bot's updates
+FLOOD_WAIT = 30                     # when the service names no wait
+NETWORK_FIRST = 5                   # doubling to NETWORK_MAX
+NETWORK_MAX = 300
+UNAUTHORIZED_WAIT = 300
+OTHER_WAIT = 60
+WAITS = {"busy": LOCK_RETRY, "not-set-up": NO_SECRET_WAIT, "conflict": CONFLICT_WAIT,
+         "unauthorized": UNAUTHORIZED_WAIT}
+
+
+def _said(kind, seconds) -> str:
+    if kind is None:
+        return "factory telegram: reading again"
+    if kind == "busy":
+        return f"factory telegram: another reader holds the lock; trying every {seconds} seconds"
+    if kind == "not-set-up":
+        return f"factory telegram: no bot is set up; looking again every {seconds} seconds"
+    return f"factory telegram: reading Telegram failed ({kind}); trying again in {seconds} seconds"
+
+
+def poll(stop=None, sleep=time.sleep, clock=store.now_utc) -> None:
+    """The reader job's loop: read with a long poll (POLL_WAIT) and handle
+    what arrives, until SIGTERM or `stop()` is true. The reader's lock is
+    held only during each read. After a failure it waits: LOCK_RETRY while
+    another reader holds the lock, NO_SECRET_WAIT while no bot is set up,
+    CONFLICT_WAIT after a conflict, the service's retry_after after a flood,
+    NETWORK_FIRST doubling to NETWORK_MAX after network errors, and
+    UNAUTHORIZED_WAIT after unauthorized. A line goes to stderr when the
+    error changes.
+
+    In the main thread a SIGTERM handler is installed for the loop's life
+    (the previous one comes back after); it ends a sleep or a long poll at
+    once, and lets an update being handled finish first."""
+    ending = []
+    main = threading.current_thread() is threading.main_thread()
+    previous = None
+    if main:
+        def on_term(signum, frame):
+            ending.append(signum)
+            if _WAITING["now"]:
+                raise _Ended()
+
+        previous = signal.signal(signal.SIGTERM, on_term)
+    last, backoff = None, NETWORK_FIRST
+    try:
+        while not ending and not (stop is not None and stop()):
+            found = read_once(clock(), wait=POLL_WAIT)
+            kind = found.get("error")
+            seconds = None
+            if kind == "network":
+                seconds, backoff = backoff, min(backoff * 2, NETWORK_MAX)
+            else:
+                backoff = NETWORK_FIRST
+                if kind == "flood":
+                    retry = found.get("retryAfter")
+                    seconds = retry if _whole(retry) and retry >= 0 else FLOOD_WAIT
+                elif kind is not None:
+                    seconds = WAITS.get(kind, OTHER_WAIT)
+            if kind != last:
+                print(_said(kind, seconds), file=sys.stderr, flush=True)
+                last = kind
+            if seconds is not None:
+                with _interruptible():
+                    sleep(seconds)
+    except _Ended:
+        pass
+    finally:
+        if main:
+            signal.signal(signal.SIGTERM, previous if previous is not None else signal.SIG_DFL)
