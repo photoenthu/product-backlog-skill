@@ -1,0 +1,843 @@
+"""factory_notify: what is said on Telegram. The texts, the pure plan of what
+should have been said against what was said, quiet hours, the digest, and
+the tick's send step against the local fake of the Bot API. No test reaches
+Telegram and no test sleeps."""
+import copy
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+TESTS = Path(__file__).resolve().parent
+SCRIPTS = TESTS.parent / "skills" / "new-product-backlog" / "scripts"
+EDITOR = TESTS.parent / "skills" / "new-product-backlog" / "templates" / "editor.html"
+sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(TESTS))
+
+# A test process can never start the real claude or reach Telegram: see
+# factory_runner.NO_REAL_RUNS_ENV.
+os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
+
+import core  # noqa: E402
+import factory_decisions as decisions  # noqa: E402
+import factory_events as events  # noqa: E402
+import factory_notify as notify  # noqa: E402
+import factory_store as store  # noqa: E402
+import factory_telegram as telegram  # noqa: E402
+from fake_telegram import FakeTelegram, TOKEN  # noqa: E402
+
+NOW = datetime(2026, 12, 19, 15, 0, 0, tzinfo=timezone.utc)   # 10:00 in New York
+RAISED = store.iso(NOW - timedelta(hours=1))
+DEADLINE = NOW + timedelta(hours=47)
+SINCE = store.iso(NOW - timedelta(minutes=30))
+KEY = "0123abcd"
+
+
+def options(n=2):
+    return [{"key": k, "label": f"Option {k}", "leadsTo": f"The build does {k}."}
+            for k in core.OPTION_KEYS[:n]]
+
+
+def decision(n=1, reversible=True, answer=None, **over):
+    found = {"id": f"Q{n}", "question": f"Which format does export {n} use?",
+             "context": "SECRET CONTEXT that never leaves the computer.",
+             "options": options(), "recommended": "a", "reversible": reversible,
+             "door": None if reversible else "money", "raisedAt": RAISED,
+             "raisedBy": "factory", "deadline": store.iso(DEADLINE) if reversible else None}
+    if answer is not None:
+        found["answer"] = answer
+    found.update(over)
+    return found
+
+
+def item(item_id="BL-012", name="Export the report", stage="decide", decided=None, **obj):
+    factory = {"stage": stage, "stageSince": SINCE, "attempts": {}}
+    if decided is not None:
+        factory["decisions"] = decided
+    factory.update(obj)
+    return {"id": item_id, "name": name, "status": "new", "priority": "medium",
+            "factory": factory}
+
+
+def config(**notify_over):
+    cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+    cfg["enabled"] = True
+    cfg["stages"]["questions"]["mode"] = "report"
+    cfg["notify"]["telegram"] = "on"
+    cfg["notify"].update(notify_over)
+    return cfg
+
+
+def a_state(notified=None, **over):
+    state = copy.deepcopy(store.EMPTY_STATE)
+    state["notified"] = notified
+    state.update(over)
+    return state
+
+
+def entry(digest, message_id=1, closed=False):
+    return {"digest": digest, "messageId": message_id, "at": RAISED, "closed": closed}
+
+
+def by_do(actions, *dos):
+    return [a for a in actions if a["do"] in dos]
+
+
+# ------------------------------------------------------------------ texts ----
+
+class PlainTest(unittest.TestCase):
+    def test_one_line_no_control_no_fence_and_cut(self):
+        text = notify.plain("a\nb\tc\x1b[31m\u2028d\u2029e\x85f", 100)
+        self.assertNotRegex(text, "[\x00-\x1f\x7f\x85\u2028\u2029]")
+        self.assertEqual(text, "a b c [31m d e f")
+        self.assertNotIn("```", notify.plain("x ```` y ``````", 100))
+        self.assertEqual(notify.plain("x" * 50, 10), "xxxxxxx...")
+        self.assertEqual(notify.plain(None, 10), "")
+
+    def test_bidi_controls_and_lone_surrogates_are_dropped(self):
+        self.assertEqual(notify.plain("a\u202eb\ud800c", 10), "abc")
+
+
+class DecisionTextTest(unittest.TestCase):
+    def setUp(self):
+        self.item = item()
+
+    def text(self, d=None, mode="on", detail="full", tz="UTC", now=NOW, buttons=True,
+             project="proj"):
+        return notify.decision_text(project, self.item, d or decision(), mode, detail, tz,
+                                    now=now, buttons=buttons)
+
+    def test_full(self):
+        self.assertEqual(self.text(), "\n".join([
+            "proj: BL-012 Export the report",
+            "Which format does export 1 use?",
+            "A: Option a. The build does a.",
+            "B: Option b. The build does b.",
+            "Recommended: A.",
+            "If nobody answers by 2026-12-21 14:00 UTC, the factory uses Option a."]))
+
+    def test_the_context_is_not_sent(self):
+        self.assertNotIn("SECRET", self.text())
+
+    def test_the_deadline_in_the_configured_zone_and_each_mode(self):
+        self.assertTrue(self.text(tz="America/New_York").endswith(
+            "If nobody answers by 2026-12-21 09:00 EST, the factory uses Option a."))
+        self.assertTrue(self.text(tz="No/Such_Zone").endswith("14:00 UTC, the factory uses "
+                                                              "Option a."))
+        self.assertTrue(self.text(mode="report").endswith(
+            "Waits for your answer. In mode on the factory would use Option a at "
+            "2026-12-21 14:00 UTC."))
+        late = DEADLINE + timedelta(seconds=1)
+        self.assertTrue(self.text(now=late).endswith(
+            "The deadline passed: the factory uses Option a on its next tick."))
+        self.assertTrue(self.text(mode="report", now=late).endswith(
+            "The deadline passed: the factory would have used Option a."))
+        self.assertTrue(self.text(decision(recommended="z")).endswith("Waits for your answer."))
+
+    def test_a_one_way_door(self):
+        text = self.text(decision(reversible=False))
+        self.assertTrue(text.endswith("\nA one-way door: answer in the Decisions tab."))
+        self.assertNotIn("deadline", text)
+
+    def test_without_buttons_it_says_where_to_answer(self):
+        self.assertTrue(self.text(buttons=False).endswith("\nAnswer in the Decisions tab."))
+
+    def test_minimal(self):
+        self.assertEqual(self.text(detail="minimal"), "A decision is waiting on BL-012.")
+        self.assertEqual(self.text(decision(reversible=False), detail="minimal"),
+                         "A decision is waiting on BL-012.")
+
+    def test_four_options_at_their_limits_fit_and_nothing_is_cut_but_the_name(self):
+        self.item = item(name="N" * 200)
+        long = decision(question="Q" * core.QUESTION_MAX, options=[
+            {"key": k, "label": k.upper() * core.LABEL_MAX, "leadsTo": "L" * core.LEADS_TO_MAX}
+            for k in core.OPTION_KEYS])
+        text = self.text(long, project="P" * 300)
+        self.assertLessEqual(len(text), notify.MESSAGE_MAX)
+        self.assertIn("Q" * core.QUESTION_MAX, text)
+        for k in core.OPTION_KEYS:
+            self.assertIn(f"{k.upper()}: {k.upper() * core.LABEL_MAX}. {'L' * core.LEADS_TO_MAX}",
+                          text)
+        self.assertIn("N" * 77 + "...", text)
+        self.assertNotIn("N" * 78, text)
+
+    def test_over_the_limit_leads_to_goes_first_then_the_name(self):
+        with mock.patch.object(notify, "MESSAGE_MAX", 200):
+            text = self.text()
+        self.assertNotIn("The build does", text)
+        self.assertIn("Export the report", text)
+        with mock.patch.object(notify, "MESSAGE_MAX", 160):
+            text = self.text()
+        self.assertNotIn("Export the report", text)
+        self.assertIn("Which format does export 1 use?", text)
+        self.assertIn("A: Option a.", text)
+
+    def test_text_from_files_is_one_plain_line_and_holds_no_path(self):
+        self.item = item(name="Export\nthe ```report```\x1b[2J")
+        d = decision(question="Which\u2028format?")
+        text = self.text(d, project="my\nproj")
+        lines = text.split("\n")
+        self.assertEqual(lines[0], "my proj: BL-012 Export the ``report`` [2J")
+        self.assertNotIn("```", text)
+        self.assertNotRegex(text, "[\x00-\x09\x0b-\x1f\u2028\u2029]")
+        self.assertEqual(lines[1], "Which format?")
+        self.assertNotIn("/", text)
+
+
+class DeadlineWordingTest(unittest.TestCase):
+    """The deadline sentence has the Decisions tab's words."""
+
+    def test_each_fixed_phrase_is_in_dxDeadlineText(self):
+        html = EDITOR.read_text(encoding="utf-8")
+        block = html.split("// <dxDeadlineText>")[1].split("// </dxDeadlineText>")[0]
+        pieces = [p for template in notify.DEADLINE_TEXTS.values()
+                  for p in re.split(r"\{[a-z]+\}", template) if p]
+        self.assertGreater(len(pieces), 6)
+        for piece in pieces:
+            with self.subTest(piece=piece):
+                self.assertIn(piece, block)
+        self.assertIn(notify.DOOR_END.split(":")[0] + ":", block)
+
+
+class ButtonsTest(unittest.TestCase):
+    def test_one_row_per_option_in_the_decisions_order(self):
+        d = decision(options=options(3), recommended="b")
+        digest = decisions.digest(d)
+        self.assertEqual(notify.decision_buttons(KEY, "BL-012", d), [
+            [{"text": "A", "callback_data": f"d:{KEY}:BL-012:Q1:a:{digest}"}],
+            [{"text": "B (recommended)", "callback_data": f"d:{KEY}:BL-012:Q1:b:{digest}"}],
+            [{"text": "C", "callback_data": f"d:{KEY}:BL-012:Q1:c:{digest}"}]])
+
+    def test_none_for_a_one_way_door_for_minimal_and_over_64_bytes(self):
+        self.assertIsNone(notify.decision_buttons(KEY, "BL-012", decision(reversible=False)))
+        self.assertIsNone(notify.decision_buttons(KEY, "BL-012", decision(), detail="minimal"))
+        self.assertIsNone(notify.decision_buttons(KEY, "BL-" + "1" * 40, decision()))
+        self.assertIsNone(notify.decision_buttons(KEY, "BL-012", decision(options=[])))
+
+
+class SettledTextTest(unittest.TestCase):
+    def test_full_and_minimal(self):
+        d = decision(answer={"option": "b", "by": "operator", "via": "tab", "at": SINCE})
+        self.assertEqual(notify.settled_text("proj", item(), d, "full"), "\n".join([
+            "proj: BL-012 Export the report", "Which format does export 1 use?",
+            "Answered: Option b. The build does b. (you)"]))
+        self.assertEqual(notify.settled_text("proj", item(), d, "minimal"),
+                         "The decision on BL-012 is settled.")
+        by_default = decision(answer={"option": "a", "by": "default", "at": SINCE})
+        self.assertTrue(notify.settled_text("proj", item(), by_default, "full").endswith(
+            "(the default at the deadline)"))
+
+
+def board_like(items, state=None, cfg=None, project="proj"):
+    return notify.status_like({"items": items}, cfg or config(), state or a_state(), project)
+
+
+class AlertsTest(unittest.TestCase):
+    def test_a_parked_item(self):
+        parked = item("BL-007", "Import", stage="parked", parkedFrom="triage",
+                      parkedReason="triage failed 3 times: see /Users/me/proj/run/result.json")
+        found = notify.alerts(board_like([parked]))
+        self.assertEqual(found, {f"parked:BL-007:{SINCE}":
+                                 "proj: BL-007 Import is parked (it was at triage): triage "
+                                 "failed 3 times: see result.json."})
+
+    def test_an_operator_hold_and_not_a_probe_hold(self):
+        held = a_state(hold={"kind": "connectors", "since": SINCE,
+                             "detail": "the run had an MCP server it was not given"})
+        self.assertEqual(notify.alerts(board_like([], held)), {
+            f"hold:connectors:{SINCE}": "proj: the factory is held: connectors. The run had an "
+                                        "MCP server it was not given. Nothing runs until you "
+                                        "fix it and press Resume."})
+        probe = a_state(hold={"kind": "limit", "since": SINCE, "detail": "the limit"})
+        self.assertEqual(notify.alerts(board_like([], probe)), {})
+
+    def test_a_failed_commit(self):
+        failed = a_state(commitFailed={"at": SINCE, "reason": "hook /repo/.git/hooks/pre-commit "
+                                                              "exited 1"})
+        self.assertEqual(notify.alerts(board_like([], failed)), {
+            f"commit:{SINCE}": "proj: a commit failed: hook pre-commit exited 1."})
+
+    def test_minimal(self):
+        parked = item("BL-007", "Import", stage="parked", parkedFrom="triage")
+        state = a_state(hold={"kind": "model", "since": SINCE, "detail": "x"},
+                        commitFailed={"at": SINCE, "reason": "r"})
+        found = notify.alerts(board_like([parked], state, config(detail="minimal")))
+        self.assertEqual(sorted(found.values()), ["A commit failed.", "BL-007 is parked.",
+                                                  "The factory is held: model."])
+
+
+class QuietTest(unittest.TestCase):
+    NIGHT = [{"days": list(notify.windows.DAYS), "start": "22:00", "end": "07:00",
+              "tz": "America/New_York"}]
+
+    def test_the_end_of_the_window_now_is_in(self):
+        cfg = config(quiet=self.NIGHT)
+        night = datetime(2026, 12, 19, 4, 0, tzinfo=timezone.utc)      # 23:00 in New York
+        self.assertEqual(notify.quiet(cfg, night),
+                         datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc))
+        self.assertIsNone(notify.quiet(cfg, NOW))
+        self.assertIsNone(notify.quiet(config(), night))
+
+
+class DigestDueTest(unittest.TestCase):
+    def test_the_local_day_once_its_time_has_passed(self):
+        cfg = config(digest={"at": "08:00", "tz": "America/New_York"})
+        early = datetime(2026, 12, 19, 12, 59, tzinfo=timezone.utc)     # 07:59 in New York
+        self.assertIsNone(notify.digest_due(cfg, {}, early))
+        self.assertEqual(notify.digest_due(cfg, {}, NOW), "2026-12-19")
+        self.assertIsNone(notify.digest_due(cfg, {"digestDay": "2026-12-19"}, NOW))
+        self.assertEqual(notify.digest_due(cfg, {"digestDay": "2026-12-18"}, NOW), "2026-12-19")
+        late = datetime(2026, 12, 20, 2, 0, tzinfo=timezone.utc)        # still the 19th there
+        self.assertIsNone(notify.digest_due(cfg, {"digestDay": "2026-12-19"}, late))
+
+    def test_a_zone_that_cannot_be_loaded_is_utc(self):
+        cfg = config(digest={"at": "14:30", "tz": "No/Such_Zone"})
+        self.assertEqual(notify.digest_due(cfg, {}, NOW), "2026-12-19")
+        self.assertIsNone(notify.digest_due(cfg, {}, NOW - timedelta(hours=1)))
+
+
+def an_event(type_, ts=NOW - timedelta(hours=1), **fields):
+    return dict({"ts": store.iso(ts), "type": type_}, **fields)
+
+
+DAY_EVENTS = [
+    an_event("run-finished", stage="groom", item="BL-020", outcome="ok"),
+    an_event("run-finished", stage="probe", outcome="ok"),
+    an_event("run-finished", stage="triage", item="BL-020", outcome="ok"),
+    an_event("stage-advanced", item="BL-020", stage="groom", to="triage"),
+    an_event("closed", item="BL-010", status="shipped"),
+    an_event("closed", item="BL-011", status="discarded"),
+    an_event("questions-screened", item="BL-021", asked=1, assumed=3, answered=1, dropped=0),
+    an_event("decision-settled", item="BL-021", decision="Q2", by="default", option="a"),
+    an_event("decision-settled", item="BL-021", decision="Q3", by="precedent", option="b",
+             precedent="D-004"),
+    an_event("decision-settled", item="BL-021", decision="Q1", by="operator", option="b"),
+]
+
+
+class DigestTextTest(unittest.TestCase):
+    def setUp(self):
+        hold = {"kind": "overage", "since": SINCE, "detail": "extra usage"}
+        self.items = [
+            item("BL-012", "Export", decided=[decision(1), decision(2)]),
+            item("BL-013", "Continue me", decided=[],
+                 questions={"screenedAt": SINCE}),
+            item("BL-014", "Review me", review={"since": SINCE, "reasons": ["too-many-questions"]}),
+            item("BL-015", "Stuck", stage="parked", parkedFrom="groom"),
+            item("BL-016", "Busy", stage="groom")]
+        self.like = board_like(self.items, a_state(hold=hold))
+
+    def test_needs_you_then_done_then_assumed(self):
+        text = notify.digest_text("proj", self.like, DAY_EVENTS, "full")
+        self.assertEqual(text, "\n".join([
+            "proj: daily digest.",
+            "Needs you:",
+            "- BL-012 Export: 2 open decisions.",
+            "- BL-013 Continue me: waiting for Continue.",
+            "- BL-014 Review me: a review card waits.",
+            "- BL-015 Stuck: parked.",
+            "- The factory is held: overage.",
+            "Done in the last 24 hours:",
+            "- Runs: 2.",
+            "- BL-020: groom to triage.",
+            "- BL-010: shipped.",
+            "In place of asking:",
+            "- Assumed: 3. Settled by default or precedent: 2.",
+            "- BL-021 Q2: the default at the deadline.",
+            "- BL-021 Q3: precedent D-004."]))
+
+    def test_nothing_to_say(self):
+        text = notify.digest_text("proj", board_like([]), [], "full")
+        self.assertEqual(text, "\n".join([
+            "proj: daily digest.", "Needs you:", "- Nothing.",
+            "Done in the last 24 hours:", "- Runs: 0.",
+            "In place of asking:", "- Assumed: 0. Settled by default or precedent: 0."]))
+
+    def test_minimal_is_counts_only(self):
+        text = notify.digest_text("proj", self.like, DAY_EVENTS, "minimal")
+        self.assertEqual(text, "\n".join([
+            "Daily digest.",
+            "Needs you: 2 open decisions, 1 waiting for Continue, 1 review card, 1 parked, "
+            "1 operator hold.",
+            "Last 24 hours: 2 runs, 1 advanced, 1 shipped.",
+            "In place of asking: 3 assumed, 2 settled by default or precedent."]))
+        for name in ("Export", "BL-0", "proj"):
+            self.assertNotIn(name, text)
+
+    def test_cut_to_3900_ending_more_in_the_editor(self):
+        many = [item(f"BL-{n:03d}", "N" * 80, stage="parked") for n in range(100, 200)]
+        text = notify.digest_text("proj", board_like(many), [], "full")
+        self.assertLessEqual(len(text), notify.DIGEST_MAX)
+        self.assertTrue(text.endswith("\nMore in the editor."))
+        self.assertTrue(all(len(line) <= 120 for line in text.split("\n")))
+
+
+# ------------------------------------------------------------------- plan ----
+
+class PlanTest(unittest.TestCase):
+    def plan(self, items, notified=None, cfg=None, now=NOW, found=None, **state):
+        cfg = cfg or config(digest={"at": "23:00", "tz": "UTC"})
+        return notify.plan({"items": items}, cfg, a_state(notified, **state), now,
+                           project="proj", key=KEY, events=found)
+
+    def notified(self, decided=None, alerts=None, **more):
+        found = {"decisions": decided or {}, "alerts": alerts or {}}
+        found.update(more)
+        return found
+
+    def test_a_new_decision_is_sent_with_its_buttons(self):
+        d = decision()
+        actions = self.plan([item(decided=[d])])
+        self.assertEqual(len(actions), 1)
+        sent = actions[0]
+        self.assertEqual((sent["do"], sent["key"], sent["kind"], sent["digest"]),
+                         ("send", "BL-012:Q1", "decision", decisions.digest(d)))
+        self.assertEqual(sent["buttons"], notify.decision_buttons(KEY, "BL-012", d))
+        self.assertTrue(sent["text"].startswith("proj: BL-012 Export the report\n"))
+
+    def test_a_decision_already_sent_is_not_sent_again(self):
+        d = decision()
+        said = self.notified({"BL-012:Q1": entry(decisions.digest(d))})
+        self.assertEqual(self.plan([item(decided=[d])], said), [])
+
+    def test_a_replaced_decision_edits_the_old_message_then_sends(self):
+        d = decision()
+        said = self.notified({"BL-012:Q1": entry("deadbeef", message_id=7)})
+        actions = self.plan([item(decided=[d])], said)
+        self.assertEqual([(a["do"], a["kind"]) for a in actions],
+                         [("edit", "replaced"), ("send", "decision")])
+        self.assertEqual((actions[0]["messageId"], actions[0]["text"], actions[0]["buttons"]),
+                         (7, "This question was replaced.", None))
+
+    def test_one_settled_in_the_tab_is_edited_without_buttons(self):
+        d = decision(answer={"option": "b", "by": "operator", "via": "tab", "at": SINCE})
+        said = self.notified({"BL-012:Q1": entry(decisions.digest(d), message_id=5)})
+        actions = self.plan([item(decided=[d])], said)
+        self.assertEqual([(a["do"], a["kind"], a["messageId"], a["buttons"]) for a in actions],
+                         [("edit", "settled", 5, None)])
+        self.assertTrue(actions[0]["text"].endswith("Answered: Option b. The build does b. (you)"))
+        closed = self.notified({"BL-012:Q1": entry(decisions.digest(d), closed=True)})
+        self.assertEqual(self.plan([item(decided=[d])], closed), [])
+
+    def test_one_settled_by_telegram_is_closed_with_no_edit(self):
+        d = decision(answer={"option": "b", "by": "operator", "via": "telegram", "at": SINCE})
+        said = self.notified({"BL-012:Q1": entry(decisions.digest(d))})
+        self.assertEqual([(a["do"], a["key"]) for a in self.plan([item(decided=[d])], said)],
+                         [("close", "BL-012:Q1")])
+
+    def test_one_whose_item_was_removed_is_edited_and_forgotten(self):
+        said = self.notified({"BL-012:Q1": entry("deadbeef", message_id=3)})
+        actions = self.plan([], said)
+        self.assertEqual([(a["do"], a["kind"], a.get("text"), a.get("messageId"))
+                          for a in actions], [("forget", "gone", "No longer needed.", 3)])
+        closed = self.notified({"BL-012:Q1": entry("deadbeef", closed=True)})
+        self.assertEqual([(a["do"], a.get("text")) for a in self.plan([], closed)],
+                         [("forget", None)])
+
+    def test_an_item_regroomed_forgets_its_decision(self):
+        said = self.notified({"BL-012:Q1": entry("deadbeef", message_id=3)})
+        actions = self.plan([item(stage="groom")], said)
+        self.assertEqual([(a["do"], a.get("text")) for a in actions],
+                         [("forget", "No longer needed.")])
+
+    def test_each_alert_is_raised_once_and_forgotten_when_it_ends(self):
+        parked = item("BL-007", "Import", stage="parked", parkedFrom="triage")
+        hold = {"kind": "api-billing", "since": SINCE, "detail": "billing"}
+        failed = {"at": SINCE, "reason": "hook"}
+        actions = self.plan([parked], hold=hold, commitFailed=failed)
+        keys = [f"parked:BL-007:{SINCE}", f"hold:api-billing:{SINCE}", f"commit:{SINCE}"]
+        self.assertEqual(sorted((a["do"], a["kind"], a["key"]) for a in actions),
+                         sorted(("send", "alert", k) for k in keys))
+        said = self.notified(alerts={k: RAISED for k in keys})
+        self.assertEqual(self.plan([parked], said, hold=hold, commitFailed=failed), [])
+        ended = self.plan([item("BL-007", "Import", stage="groom")], said)
+        self.assertEqual(sorted((a["do"], a["key"], a.get("text")) for a in ended),
+                         sorted(("forget", k, None) for k in keys))
+
+    def test_the_digest_at_its_time_and_not_twice(self):
+        cfg = config(digest={"at": "08:00", "tz": "America/New_York"})
+        actions = self.plan([], cfg=cfg, found=DAY_EVENTS)
+        self.assertEqual([(a["do"], a["kind"], a["day"]) for a in actions],
+                         [("send", "digest", "2026-12-19")])
+        self.assertIn("BL-020: groom to triage.", actions[0]["text"])
+        self.assertEqual(self.plan([], self.notified(digestDay="2026-12-19"), cfg=cfg), [])
+        early = NOW.replace(hour=12)
+        self.assertEqual(self.plan([], cfg=cfg, now=early), [])
+
+    def test_order_edits_then_decisions_then_alerts_then_the_digest(self):
+        cfg = config(digest={"at": "08:00", "tz": "UTC"})
+        d = decision()
+        parked = item("BL-007", "Import", stage="parked")
+        said = self.notified({"BL-099:Q1": entry("deadbeef", message_id=2)})
+        actions = self.plan([parked, item(decided=[d])], said, cfg=cfg)
+        self.assertEqual([a["kind"] for a in actions], ["gone", "decision", "alert", "digest"])
+
+    def test_minimal_sends_no_names_and_no_buttons(self):
+        cfg = config(detail="minimal", digest={"at": "08:00", "tz": "UTC"})
+        parked = item("BL-007", "Import", stage="parked")
+        actions = self.plan([parked, item(decided=[decision()])], cfg=cfg)
+        for action in actions:
+            self.assertIsNone(action.get("buttons"))
+            self.assertNotIn("Import", action["text"])
+            self.assertNotIn("Export", action["text"])
+            self.assertNotIn("proj", action["text"])
+
+    def test_a_malformed_notified_is_treated_as_empty(self):
+        for bad in (None, [], "x", {"decisions": [], "alerts": 3},
+                    {"decisions": {"BL-012:Q1": "x"}, "alerts": {}}):
+            with self.subTest(bad=bad):
+                actions = self.plan([item(decided=[decision()])], bad)
+                self.assertEqual([a["do"] for a in actions], ["send"])
+
+    def test_plan_changes_nothing_it_is_given(self):
+        d = decision()
+        said = self.notified({"BL-012:Q1": entry("deadbeef")})
+        state = a_state(said)
+        data = {"items": [item(decided=[d])]}
+        before = (copy.deepcopy(data), copy.deepcopy(state))
+        notify.plan(data, config(), state, NOW, project="proj", key=KEY)
+        self.assertEqual((data, state), before)
+
+
+class QuietPlanTest(unittest.TestCase):
+    """Quiet hours: nothing is sent or edited inside; when they end, each
+    decision still open and each operator hold still in force is sent, and a
+    parked item or a failed commit first seen inside is marked as said."""
+    NIGHT = [{"days": list(notify.windows.DAYS), "start": "09:00", "end": "17:00",
+              "tz": "UTC"}]                                   # NOW, 15:00 UTC, is inside
+    AFTER = NOW.replace(hour=17, minute=5)
+    plan = PlanTest.plan
+    notified = PlanTest.notified
+
+    def cfg(self):
+        return config(quiet=self.NIGHT, digest={"at": "08:00", "tz": "UTC"})
+
+    def test_inside_nothing_is_sent_or_edited_and_first_seen_keys_are_kept(self):
+        reversible = decision(1)
+        door = decision(2, reversible=False)
+        settled = decision(3, answer={"option": "a", "by": "operator", "via": "tab",
+                                      "at": SINCE})
+        parked = item("BL-007", "Import", stage="parked")
+        hold = {"kind": "unverified", "since": SINCE, "detail": "no init line"}
+        said = self.notified({"BL-012:Q3": entry(decisions.digest(settled), message_id=9),
+                              "BL-050:Q1": entry("deadbeef", message_id=4)})
+        actions = self.plan([parked, item(decided=[reversible, door, settled])], said,
+                            cfg=self.cfg(), hold=hold)
+        self.assertEqual(by_do(actions, "send", "edit"), [])
+        self.assertEqual([a for a in actions if a.get("text")], [])
+        self.assertEqual(sorted(a["key"] for a in by_do(actions, "hold-back")),
+                         sorted(["BL-012:Q1", "BL-012:Q2", f"parked:BL-007:{SINCE}",
+                                 f"hold:unverified:{SINCE}"]))
+        seen = [a["key"] for a in by_do(actions, "hold-back")]
+        again = self.plan([parked, item(decided=[reversible, door, settled])],
+                          dict(said, quietSeen=seen), cfg=self.cfg(), hold=hold)
+        self.assertEqual(by_do(again, "hold-back", "send", "edit"), [])
+
+    def test_when_they_end_decisions_and_holds_are_sent_parked_and_commits_marked(self):
+        reversible = decision(1)
+        door = decision(2, reversible=False)
+        parked = item("BL-007", "Import", stage="parked")
+        hold = {"kind": "unverified", "since": SINCE, "detail": "no init line"}
+        failed = {"at": SINCE, "reason": "hook"}
+        seen = ["BL-012:Q1", "BL-012:Q2", f"parked:BL-007:{SINCE}",
+                f"hold:unverified:{SINCE}", f"commit:{SINCE}"]
+        actions = self.plan([parked, item(decided=[reversible, door])],
+                            self.notified(quietSeen=seen), cfg=self.cfg(), now=self.AFTER,
+                            hold=hold, commitFailed=failed)
+        self.assertEqual(sorted((a["do"], a["key"]) for a in actions if a["do"] != "send"),
+                         sorted([("mark", f"parked:BL-007:{SINCE}"), ("mark", f"commit:{SINCE}"),
+                                 ("unquiet", None)]))
+        sent = [(a["kind"], a["key"]) for a in by_do(actions, "send")]
+        self.assertEqual(sent, [("decision", "BL-012:Q1"), ("decision", "BL-012:Q2"),
+                                ("alert", f"hold:unverified:{SINCE}"),
+                                ("digest", "digest:2026-12-19")])
+        door_text = by_do(actions, "send")[1]
+        self.assertIsNone(door_text["buttons"])
+        self.assertIsNotNone(by_do(actions, "send")[0]["buttons"])
+
+    def test_the_digest_waits_for_the_end_of_quiet_hours(self):
+        actions = self.plan([], cfg=self.cfg())
+        self.assertEqual(actions, [])
+        actions = self.plan([], cfg=self.cfg(), now=self.AFTER)
+        self.assertEqual([a["kind"] for a in actions], ["digest"])
+
+
+# ------------------------------------------------------------- send step ----
+
+class Sending(unittest.TestCase):
+    """A project with the notify block on, the secret saved and pointing at
+    the fake, and a machine folder of its own."""
+
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.base = Path(self._dir.name).resolve()
+        self._before = os.environ.get(store.MACHINE_ENV)
+        os.environ[store.MACHINE_ENV] = str(self.base / "machine")
+        self.fake = FakeTelegram()
+        self.addCleanup(self.fake.stop)
+        self.secret = {"version": 1, "token": TOKEN, "senderId": 4242, "chatId": 4242,
+                       "botUsername": "factory_test_bot", "api": self.fake.api}
+        telegram.save_secret(self.secret)
+        self.path = self.base / "proj" / "docs" / "backlog" / "product-backlog.json"
+        core.init(self.path)
+        store.ensure_dir(self.path)
+        self.cfg = config(digest={"at": "23:00", "tz": "UTC"})
+        self.state = a_state()
+        self.sleeps = []
+
+    def tearDown(self):
+        if self._before is None:
+            os.environ.pop(store.MACHINE_ENV, None)
+        else:
+            os.environ[store.MACHINE_ENV] = self._before
+        self._dir.cleanup()
+
+    def put(self, *decided, stage="decide"):
+        data = core.load(self.path)
+        added = core.add_item(data, name="Export the report", description="Export it.")
+        core.set_factory(data, added["id"], {
+            "stage": stage, "stageSince": SINCE, "attempts": {},
+            "questions": {"at": RAISED, "run": "r-q", "asked": len(decided), "assumed": 0,
+                          "answered": 0, "dropped": 0, "screenedAt": RAISED,
+                          "screenRun": "r-s"},
+            "decisions": list(decided) or [decision()], "assumptions": []})
+        core.save(self.path, data)
+        return added["id"]
+
+    def step(self, now=NOW, **kw):
+        kw.setdefault("sleep", self.sleeps.append)
+        return notify.send_step(self.path, self.cfg, self.state, now, **kw)
+
+    def logged(self, *kinds):
+        found = list(reversed(events.recent(self.path, 500)))
+        return [e for e in found if not kinds or e["type"] in kinds]
+
+    def answer(self, item_id, via="tab", qn="Q1"):
+        with core.write_lock(self.path):
+            decisions.answer(self.path, item_id, qn, NOW, via, option="b")
+
+
+class SendStepTest(Sending):
+    def test_a_decision_goes_out_once_with_its_buttons(self):
+        a = self.put()
+        self.step()
+        self.assertEqual(len(self.fake.sent), 1)
+        sent = self.fake.sent[0]
+        self.assertNotIn("parse_mode", sent)
+        self.assertEqual(sent["chat_id"], 4242)
+        self.assertTrue(sent["text"].startswith(f"proj: {a} Export the report\n"))
+        rows = sent["reply_markup"]["inline_keyboard"]
+        self.assertEqual([r[0]["text"] for r in rows], ["A (recommended)", "B"])
+        d = core.get_item(core.load(self.path), a)["factory"]["decisions"][0]
+        self.assertEqual(self.state["notified"]["decisions"], {f"{a}:Q1": {
+            "digest": decisions.digest(d), "messageId": sent["message_id"],
+            "at": store.iso(NOW), "closed": False}})
+        self.assertEqual([(e["kind"], e["item"], e["decision"]) for e in
+                          self.logged("notify-sent")], [("decision", a, "Q1")])
+        self.step(NOW + timedelta(minutes=10))
+        self.assertEqual(len(self.fake.sent), 1)
+        self.assertEqual(self.fake.edits, [])
+
+    def test_the_project_is_registered_and_a_quiet_tick_writes_nothing_there(self):
+        self.step()
+        state_file = telegram.reader_state_path()
+        projects = telegram.load_reader_state()["projects"]
+        self.assertEqual(projects[store.project_key(self.path)]["path"], str(self.path))
+        before = state_file.stat().st_mtime_ns
+        with mock.patch.object(telegram, "update_reader_state",
+                               side_effect=AssertionError("written")):
+            self.step(NOW + timedelta(minutes=10))
+        self.assertEqual(state_file.stat().st_mtime_ns, before)
+
+    def test_a_failed_send_is_tried_again_on_the_next_tick_and_recorded_once(self):
+        a = self.put()
+        self.fake.fail_next("sendMessage", 500, "Internal Server Error")
+        self.step()
+        self.assertEqual(self.fake.sent, [])
+        self.assertEqual(self.state["notified"]["decisions"], {})
+        self.assertEqual(self.state["notified"]["error"], "sending to Telegram: other")
+        self.fake.fail_next("sendMessage", 500, "Internal Server Error")
+        self.step(NOW + timedelta(minutes=5))
+        self.assertEqual([e["reason"] for e in self.logged("notify-failed")],
+                         ["sending to Telegram: other"])
+        self.step(NOW + timedelta(minutes=10))
+        self.assertEqual(len(self.fake.sent), 1)
+        self.assertIsNone(self.state["notified"]["error"])
+        self.assertEqual(list(self.state["notified"]["decisions"]), [f"{a}:Q1"])
+        self.assertEqual(len(self.logged("notify-sent")), 1)
+
+    def test_ten_actions_at_most_one_second_apart(self):
+        for n in range(12):
+            self.put(decision())
+        self.step()
+        self.assertEqual(len(self.fake.sent), 10)
+        self.assertEqual(self.sleeps, [1] * 9)
+        self.sleeps.clear()
+        self.step(NOW + timedelta(minutes=5))
+        self.assertEqual(len(self.fake.sent), 12)
+        self.assertEqual(self.sleeps, [1])
+
+    def test_a_429_stops_the_step(self):
+        for n in range(3):
+            self.put(decision())
+        self.fake.fail_next("sendMessage", 429, "Too Many Requests: retry after 5",
+                            retry_after=5)
+        self.step()
+        self.assertEqual(self.fake.sent, [])
+        self.assertEqual(self.state["notified"]["error"], "sending to Telegram: flood")
+        self.assertEqual(self.sleeps, [])
+        self.step(NOW + timedelta(minutes=5))
+        self.assertEqual(len(self.fake.sent), 3)
+
+    def test_settled_in_the_tab_edits_the_message_once(self):
+        a = self.put()
+        self.step()
+        self.answer(a, "tab")
+        self.step(NOW + timedelta(minutes=5))
+        self.assertEqual(len(self.fake.edits), 1)
+        edit = self.fake.edits[0]
+        self.assertNotIn("reply_markup", edit)
+        self.assertNotIn("parse_mode", edit)
+        self.assertTrue(edit["text"].endswith("Answered: Option b. The build does b. (you)"))
+        self.assertTrue(self.state["notified"]["decisions"][f"{a}:Q1"]["closed"])
+        self.step(NOW + timedelta(minutes=10))
+        self.assertEqual(len(self.fake.edits), 1)
+
+    def test_a_refused_edit_is_recorded_as_done_and_not_retried(self):
+        a = self.put()
+        self.step()
+        self.answer(a, "cli")
+        self.fake.fail_next("editMessageText", 400, "Bad Request: message to edit not found")
+        self.step(NOW + timedelta(minutes=5))
+        self.assertTrue(self.state["notified"]["decisions"][f"{a}:Q1"]["closed"])
+        self.assertIsNone(self.state["notified"]["error"])
+        self.step(NOW + timedelta(minutes=10))
+        self.assertEqual(self.fake.edits, [])
+
+    def test_a_removed_item_says_no_longer_needed(self):
+        a = self.put()
+        self.step()
+        data = core.load(self.path)
+        core.set_factory(data, a, None)
+        core.save(self.path, data)
+        self.step(NOW + timedelta(minutes=5))
+        self.assertEqual([e["text"] for e in self.fake.edits], ["No longer needed."])
+        self.assertEqual(self.state["notified"]["decisions"], {})
+
+    def test_skipped_when_off_switched_off_stopped_or_not_set_up(self):
+        self.put()
+
+        def never(*args, **kw):
+            raise AssertionError("the client was called")
+
+        cases = {"telegram off": lambda: self.cfg["notify"].update(telegram="off"),
+                 "switched off": lambda: self.cfg.update(enabled=False),
+                 "stopped": lambda: store.set_stop(self.path, "test", NOW),
+                 "stopped everywhere": lambda: store.set_machine_stop("telegram", NOW),
+                 "no secret": lambda: telegram.secret_path().unlink()}
+        for name, make in cases.items():
+            with self.subTest(name=name):
+                self.cfg = config(digest={"at": "08:00", "tz": "UTC"})
+                store.clear_stop(self.path)
+                store.clear_machine_stop()
+                telegram.save_secret(self.secret)
+                make()
+                with mock.patch.object(telegram, "register",
+                                       side_effect=AssertionError("registered")):
+                    self.assertIsNone(self.step(client=never))
+                self.assertIsNone(self.state["notified"])
+
+    def test_with_telegram_off_the_client_is_not_imported(self):
+        self.cfg["notify"]["telegram"] = "off"
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import factory_notify, "
+                "factory_store as s, copy; cfg = copy.deepcopy(s.DEFAULT_CONFIG); "
+                "cfg['enabled'] = True; factory_notify.send_step(sys.argv[2], cfg, {}, "
+                "s.now_utc()); print('factory_telegram' in sys.modules)")
+        out = subprocess.run([sys.executable, "-c", code, str(SCRIPTS), str(self.path)],
+                             capture_output=True, text=True, timeout=60, check=True,
+                             env=dict(os.environ)).stdout
+        self.assertEqual(out.strip(), "False")
+
+    def test_notified_keeps_the_read_error_and_is_repaired(self):
+        self.state["notified"] = {"decisions": {"x": 5}, "alerts": [], "readError": "r",
+                                  "quietSeen": "bad", "digestDay": 3}
+        self.put()
+        self.step()
+        notified = self.state["notified"]
+        self.assertEqual(notified["readError"], "r")
+        self.assertEqual(len(notified["decisions"]), 1)
+        self.assertEqual((notified["alerts"], notified["quietSeen"], notified["digestDay"]),
+                         ({}, [], None))
+
+    def test_the_token_and_the_texts_are_in_no_event(self):
+        self.put()
+        self.fake.fail_next("sendMessage", 401, f"Unauthorized {TOKEN}")
+        self.step()
+        self.step(NOW + timedelta(minutes=5))
+        raw = "".join(p.read_text() for p in store.factory_dir(self.path).glob("events-*"))
+        self.assertTrue(raw)
+        self.assertNotIn(TOKEN, raw)
+        self.assertNotIn("Which format", raw)
+        self.assertNotIn("Option a", raw)
+
+    def test_a_digest_goes_out_once_a_day(self):
+        self.cfg = config(digest={"at": "08:00", "tz": "UTC"})
+        events.append(self.path, "run-finished", now=NOW - timedelta(hours=2), stage="groom",
+                      item="BL-001", outcome="ok")
+        events.append(self.path, "run-finished", now=NOW - timedelta(hours=30),
+                      stage="groom", item="BL-001", outcome="ok")
+        self.step()
+        self.assertEqual(len(self.fake.sent), 1)
+        self.assertIn("- Runs: 1.", self.fake.sent[0]["text"])
+        self.assertNotIn("reply_markup", self.fake.sent[0])
+        self.assertEqual(self.state["notified"]["digestDay"], "2026-12-19")
+        self.step(NOW + timedelta(hours=1))
+        self.assertEqual(len(self.fake.sent), 1)
+
+    def test_quiet_hours_hold_everything_back_until_they_end(self):
+        self.cfg = config(quiet=QuietPlanTest.NIGHT, digest={"at": "08:00", "tz": "UTC"})
+        a = self.put()
+        self.step()
+        self.assertEqual(self.fake.sent, [])
+        self.assertEqual(self.state["notified"]["quietSeen"], [f"{a}:Q1"])
+        self.step(QuietPlanTest.AFTER)
+        self.assertEqual(len(self.fake.sent), 2)                   # the decision, the digest
+        self.assertEqual(self.state["notified"]["quietSeen"], [])
+
+
+class RegisterTest(Sending):
+    def test_register_skips_an_unchanged_write(self):
+        first = telegram.register(self.path, NOW)
+        with mock.patch.object(telegram, "update_reader_state",
+                               side_effect=AssertionError("written")):
+            self.assertEqual(telegram.register(self.path, NOW + timedelta(hours=1)), first)
+
+    def test_register_writes_when_the_entry_differs(self):
+        telegram.register(self.path, NOW)
+        key = store.project_key(self.path)
+        telegram.update_reader_state(
+            lambda s: s["projects"][key].update(name="old name"))
+        entry = telegram.register(self.path, NOW + timedelta(hours=1))
+        self.assertEqual(entry["name"], "proj")
+        self.assertEqual(telegram.load_reader_state()["projects"][key]["name"], "proj")
+
+
+class ImportTest(unittest.TestCase):
+    def test_factory_notify_imports_first_and_does_not_load_factory(self):
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import factory_notify; "
+                "print(sorted(m for m in sys.modules if m in ('factory', 'factory_telegram')))")
+        out = subprocess.run([sys.executable, "-c", code, str(SCRIPTS)], capture_output=True,
+                             text=True, timeout=60, check=True).stdout
+        self.assertEqual(out.strip(), "[]")
+
+
+if __name__ == "__main__":
+    unittest.main()

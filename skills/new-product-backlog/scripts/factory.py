@@ -39,6 +39,10 @@ code that a test can drive with a fake.
  10. a tick that did not run the probe, and was not switched off, stopped, in
      a blackout window or under an operator hold, counts a suspect that has
      waited SUSPECT_MAX_HOURS
+ 11. with notify.telegram on, a bot set up, and the factory switched on and
+     not stopped: say on Telegram what should have been said (decisions,
+     alerts, the daily digest; factory_notify.py), still under the tick
+     lock, before the state is saved. A tick whose steps raised sends nothing
 
 Most ticks find nothing to do and use no tokens.
 """
@@ -63,6 +67,7 @@ import factory_events as events
 import factory_intake as intake
 import factory_governor as governor
 import factory_machine as machine
+import factory_notify as notify
 import factory_jobs
 import factory_runner
 import factory_stages
@@ -498,6 +503,10 @@ def tick(backlog_path, runner=None, now: datetime | None = None,
         result = {"outcome": "error"}
         try:
             result = _tick(path, cfg, state, runner, clock, work)
+            # Last, only once _tick returned: the tick lock is held, the write
+            # lock and the machine's run slot are not, and the state is saved
+            # after it, with what was said.
+            _telegram_send(path, cfg, state, clock())
         finally:
             state["lastOutcome"] = result["outcome"]
             store.save_state(path, state)
@@ -1437,6 +1446,22 @@ def _telegram_read(path, cfg, state, now) -> None:
     if notified.get("readError") != reason:
         notified["readError"] = reason
         _quiet_event(path, "notify-failed", now, reason=reason)
+
+
+def _telegram_send(path, cfg, state, now) -> None:
+    """The tick's last step: factory_notify.send_step, which says on
+    Telegram what should have been said and records it in
+    state["notified"]. Nothing of it reaches the tick's outcome: any
+    exception becomes notify.failed (one notify-failed event when the reason
+    changes, which names only the exception's type). Never raises."""
+    try:
+        notify.send_step(path, cfg, state, now)
+    except Exception as e:              # the text may hold anything
+        try:
+            notify.failed(path, state, now, f"sending failed ({type(e).__name__})")
+        except Exception as again:      # bookkeeping: never the tick's failure
+            print(f"factory: sending to Telegram failed ({type(e).__name__}, then "
+                  f"{type(again).__name__})", file=sys.stderr)
 
 
 def _commit(path: Path, lines: list, state=None, now=None) -> dict:

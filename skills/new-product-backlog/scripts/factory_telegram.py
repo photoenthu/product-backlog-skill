@@ -432,18 +432,32 @@ def update_reader_state(change) -> dict:
 def register(backlog_path, now: datetime | None = None) -> dict:
     """Record the project in the reader's state, under its project key, so a
     button press names a backlog the reader can find. Returns the entry.
-    Raises what update_reader_state raises."""
+    An entry already there with the same path and name is left as it is,
+    and nothing is written (every tick that sends registers). Raises what
+    update_reader_state raises."""
     from factory_stages import project_root    # here, not at load: no factory module at load
     path = Path(backlog_path).resolve()
     entry = {"path": str(path), "name": project_root(path).name,
              "at": store.iso(now or store.now_utc())}
     key = store.project_key(path)
 
+    def same(found):
+        return (isinstance(found, dict) and found.get("path") == entry["path"]
+                and found.get("name") == entry["name"])
+
+    known = load_reader_state()["projects"].get(key)
+    if same(known):
+        return known
+    kept = {}
+
     def change(state):
-        state["projects"][key] = entry
+        if same(state["projects"].get(key)):
+            kept["entry"] = state["projects"][key]
+        else:
+            state["projects"][key] = entry
 
     update_reader_state(change)
-    return entry
+    return kept.get("entry", entry)
 
 
 # ------------------------------------------------------------- button data ----

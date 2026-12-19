@@ -4680,5 +4680,129 @@ class TelegramReadTest(Project):
         self.assertIn("ValueError", err.getvalue())
 
 
+class TelegramSendTest(Project):
+    """The tick's last step sends what should have been said, after _tick
+    returned and before the state is saved. It never changes an outcome."""
+    failed = TelegramReadTest.failed
+
+    def setUp(self):
+        super().setUp()
+        self.fake = FakeTelegram()
+        self.addCleanup(self.fake.stop)
+        telegram.save_secret({"version": 1, "token": TELEGRAM_TOKEN, "senderId": 4242,
+                              "chatId": 4242, "botUsername": "factory_test_bot",
+                              "api": self.fake.api})
+        cfg = store.load_config(self.path)
+        cfg["notify"]["telegram"] = "on"
+        cfg["enabled"] = True
+        cfg["probe"] = NO_PROBE
+        cfg["stages"]["questions"]["mode"] = "report"
+        cfg["notify"]["digest"] = {"at": "23:00", "tz": "UTC"}      # no digest today
+        store.save_config(self.path, cfg)
+        self.b = self.waiting()
+
+    def waiting(self):
+        data = core.load(self.path)
+        item = core.add_item(data, name="Export the report")
+        core.set_factory(data, item["id"], {
+            "stage": "decide", "stageSince": DECIDE_SINCE, "attempts": {},
+            "questions": {"at": DECIDE_SINCE, "run": "r-q", "screenedAt": DECIDE_SINCE,
+                          "screenRun": "r-s", "asked": 1, "assumed": 0, "answered": 0,
+                          "dropped": 0},
+            "decisions": [a_decision()], "assumptions": []})
+        core.save(self.path, data)
+        return item["id"]
+
+    def no_sleep(self):
+        import factory_notify
+        return mock.patch.object(factory_notify.time, "sleep",
+                                 side_effect=AssertionError("slept"))
+
+    def test_raised_sent_pressed_settled_then_quiet(self):
+        with self.no_sleep():
+            self.assertEqual(self.tick()["outcome"], "idle")
+        self.assertEqual(len(self.fake.sent), 1)
+        sent = self.fake.sent[0]
+        self.assertIn("Which format does the export use?", sent["text"])
+        pressed = sent["reply_markup"]["inline_keyboard"][1][0]
+        self.assertEqual(pressed["text"], "B")
+        self.fake.push_press(4242, 4242, sent["message_id"], pressed["callback_data"])
+        with self.no_sleep():
+            self.assertEqual(self.tick(now=NOW + timedelta(minutes=5))["outcome"], "idle")
+        obj = core.get_item(core.load(self.path), self.b)["factory"]
+        self.assertEqual((obj["decisions"][0]["answer"]["via"], obj["stage"]),
+                         ("telegram", "build"))
+        self.assertEqual(len(self.fake.edits), 1)               # the reader's own edit
+        self.assertTrue(self.fake.edits[0]["text"].endswith(
+            "Answered: JSON (by you, on Telegram)"))
+        entry = self.state()["notified"]["decisions"][f"{self.b}:Q1"]
+        self.assertTrue(entry["closed"])
+        with self.no_sleep():
+            self.tick(now=NOW + timedelta(minutes=10))
+        self.assertEqual((len(self.fake.sent), len(self.fake.edits)), (1, 1))
+        self.assertEqual(self.failed(), [])
+
+    def test_a_tick_that_ran_sends_after_the_run(self):
+        order = []
+        import factory_notify
+
+        def during(spec, on_start, on_heartbeat):
+            order.append("run")
+            Path(spec["resultPath"]).write_text(json.dumps({"verdict": "stands"}))
+
+        stages = {"groom": handler()}
+        data = core.load(self.path)
+        added = core.add_item(data, name="A")
+        core.set_factory(data, added["id"], {"stage": "groom", "stageSince": DECIDE_SINCE,
+                                             "attempts": {}})
+        core.save(self.path, data)
+        real = factory_notify.send_step
+
+        def step(*args, **kw):
+            order.append("send")
+            self.assertIsNone(store.load_state(self.path)["lastOutcome"])  # not saved yet
+            return real(*args, **kw)
+
+        with mock.patch.object(factory_notify, "send_step", side_effect=step):
+            result = factory.tick(self.path, runner=self.runner(during=during), now=NOW,
+                                  stages=stages, jobs={})
+        self.assertEqual(result["outcome"], "ran")
+        self.assertEqual(order, ["run", "send"])
+        self.assertEqual(len(self.fake.sent), 1)
+
+    def test_skipped_when_stopped_switched_off_or_not_set_up(self):
+        store.set_stop(self.path, "test", NOW)
+        self.assertEqual(self.tick()["outcome"], "stopped")
+        store.clear_stop(self.path)
+        self.configure(enabled=False)
+        self.assertEqual(self.tick()["outcome"], "disabled")
+        self.configure(enabled=True)
+        telegram.secret_path().unlink()
+        self.assertEqual(self.tick()["outcome"], "idle")
+        self.assertEqual(self.fake.sent, [])
+        self.assertFalse(telegram.reader_state_path().exists())
+
+    def test_a_tick_whose_tick_raised_does_not_send(self):
+        with mock.patch.object(factory, "_admit", side_effect=core.BacklogError("broken")):
+            with self.assertRaises(core.BacklogError):
+                self.tick()
+        self.assertEqual(self.fake.sent, [])
+        self.assertEqual(self.state()["lastOutcome"], "error")
+
+    def test_a_step_that_raises_leaves_the_outcome_alone(self):
+        import factory_notify
+        err = io.StringIO()
+        with mock.patch.object(factory_notify, "send_step",
+                               side_effect=ValueError(f"boom {TELEGRAM_TOKEN}")), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(self.tick()["outcome"], "idle")
+            self.assertEqual(self.tick(now=NOW + timedelta(minutes=5))["outcome"], "idle")
+        self.assertEqual(self.state()["lastOutcome"], "idle")
+        self.assertEqual([e["reason"] for e in self.failed()], ["sending failed (ValueError)"])
+        self.assertEqual(self.state()["notified"]["error"], "sending failed (ValueError)")
+        raw = "".join(p.read_text() for p in store.factory_dir(self.path).glob("events-*"))
+        self.assertNotIn(TELEGRAM_TOKEN, raw + err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

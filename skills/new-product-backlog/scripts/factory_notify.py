@@ -1,0 +1,742 @@
+# skills/new-product-backlog/scripts/factory_notify.py
+"""What the factory says on Telegram: the texts, what should have been said
+against what was said, quiet hours, the daily digest, and the tick's send
+step. Pure stdlib.
+
+Sending is level-triggered. Each tick (send_step, the tick's last step)
+works out what should have been said from the backlog and the tick's state
+(plan, a pure function), compares it with state["notified"], and carries
+out the difference: at most ACTIONS_MAX calls, one second apart, stopping at
+the first failure. The next tick tries again. The backlog is the record,
+never Telegram.
+
+state["notified"], kept key by key (Task 9 keeps readError in it):
+  decisions   {"<item>:<Qn>": {"digest", "messageId", "at", "closed"}}
+  alerts      {"<alert key>": at}
+  digestDay   the local day of the last digest
+  quietSeen   keys first seen during quiet hours
+  error       why the last send step stopped, or None
+  readError   why the last read failed (factory._telegram_read)
+
+Every text that came from a file goes through `plain` (one line, no control
+or line-separator character, no code fence, cut to its limit). No message
+sets parse_mode. A decision's context is never sent, and no text holds the
+token or a path beyond a file name.
+
+This module never imports factory.py at load (factory.py imports it), and
+imports factory_telegram only when a message may go out: with
+notify.telegram off, the client is never loaded.
+"""
+from __future__ import annotations
+
+import sys
+import time
+import unicodedata
+from datetime import timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import core
+import factory_decisions as decisions
+import factory_events as events
+import factory_stages as stages
+import factory_store as store
+import factory_windows as windows
+
+MESSAGE_MAX = 4096                 # Telegram's limit on a message's text
+DIGEST_MAX = 3900
+ACTIONS_MAX = 10                   # calls to Telegram per send step
+NAME_MAX = 80                      # an item's name in a message
+PROJECT_MAX = 80                   # the project's folder name
+REASON_MAX = 200                   # a hold's detail, a parked item's or a commit's reason
+KIND_MAX = 40
+ID_MAX = 40
+QUIET_SEEN_MAX = 200
+MORE = "More in the editor."
+REPLACED = "This question was replaced."
+GONE = "No longer needed."
+DOOR_END = "A one-way door: answer in the Decisions tab."
+NO_BUTTONS_END = "Answer in the Decisions tab."
+HELD_END = "Nothing runs until you fix it and press Resume."
+# The tab's dxDeadlineText says the same, in the same words (a test ties them).
+DEADLINE_TEXTS = {
+    "on": "If nobody answers by {when}, the factory uses {label}.",
+    "on-passed": "The deadline passed: the factory uses {label} on its next tick.",
+    "report": "Waits for your answer. In mode on the factory would use {label} at {when}.",
+    "report-passed": "The deadline passed: the factory would have used {label}.",
+    "waits": "Waits for your answer.",
+}
+# Bidirectional controls can make a line read as something else on a phone.
+_BIDI = set("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+_DROPPED = ("Cs",)                 # a lone surrogate cannot be sent as UTF-8
+_SPACED = stages.NOT_ONE_LINE      # control characters, line and paragraph separators
+_ENDS = (".", "!", "?")
+NETWORK = ("send", "edit")         # a forget with a text is an edit too
+
+
+# ------------------------------------------------------------------ texts ----
+
+def plain(text, limit: int) -> str:
+    """`text` as one plain line of at most `limit` characters: control and
+    line-separator characters become spaces, runs of space one, a code
+    fence is broken, bidirectional controls and lone surrogates go, and a
+    longer text is cut, ending "..."."""
+    text = "" if text is None else str(text)
+    out = []
+    for char in text:
+        category = unicodedata.category(char)
+        if category in _DROPPED or char in _BIDI:
+            continue
+        out.append(" " if category in _SPACED else char)
+    text = " ".join("".join(out).split())
+    while stages.FENCE in text:
+        text = text.replace(stages.FENCE, "``")
+    if len(text) <= limit:
+        return text
+    return text[:max(0, limit - 3)].rstrip() + "..."
+
+
+def _no_paths(text: str) -> str:
+    """Each word that holds a path, as its file name."""
+    words = []
+    for word in text.split(" "):
+        if "/" in word:
+            body = word.rstrip(".,;:)!?")
+            word = body.rstrip("/").rsplit("/", 1)[-1] + word[len(body):]
+        words.append(word)
+    return " ".join(w for w in words if w)
+
+
+def _reason(text) -> str:
+    return plain(_no_paths(plain(text, 2000)), REASON_MAX)
+
+
+def _sentence(text: str) -> str:
+    return text if not text or text.endswith(_ENDS) else text + "."
+
+
+def _zone(name):
+    try:
+        return ZoneInfo(name) if isinstance(name, str) else timezone.utc
+    except (KeyError, ValueError, OSError):    # ZoneInfoNotFoundError is a KeyError
+        return timezone.utc
+
+
+def _id(value) -> str:
+    return plain(value, ID_MAX)
+
+
+def _letter(option: dict) -> str:
+    key = option.get("key")
+    return key.upper() if key in core.OPTION_KEYS else "?"
+
+
+def _options(decision: dict) -> list:
+    return [o for o in decision.get("options") or [] if isinstance(o, dict)]
+
+
+def _recommended(decision: dict):
+    for option in _options(decision):
+        if option.get("key") == decision.get("recommended"):
+            return option
+    return None
+
+
+def _heading(project, item: dict, name: bool = True) -> str:
+    line = _id(item.get("id"))
+    if name:
+        line = f"{line} {plain(item.get('name'), NAME_MAX)}".rstrip()
+    shown = plain(project, PROJECT_MAX)
+    return f"{shown}: {line}" if shown else line
+
+
+def deadline_text(decision: dict, mode, tz, now=None) -> str:
+    """What happens to an open, reversible decision at its deadline, in the
+    words of the Decisions tab (DEADLINE_TEXTS), the time said in zone `tz`
+    (UTC when it cannot be loaded). `now` None counts as before it."""
+    option = _recommended(decision)
+    try:
+        at = store.parse_iso(decision.get("deadline"))
+    except (TypeError, ValueError):
+        at = None
+    if option is None or at is None:
+        return DEADLINE_TEXTS["waits"]
+    label = plain(option.get("label"), core.LABEL_MAX)
+    local = at.astimezone(_zone(tz))
+    when = local.strftime("%Y-%m-%d %H:%M ") + (local.tzname() or "UTC")
+    passed = now is not None and now >= at
+    name = ("on" if mode == "on" else "report") + ("-passed" if passed else "")
+    return DEADLINE_TEXTS[name].format(when=when, label=label)
+
+
+def decision_text(project, item: dict, decision: dict, mode, detail, tz, now=None,
+                  buttons: bool = True) -> str:
+    """The message of an open decision. Full: the project's folder name, the
+    item's id and name, the question, one line per option ("A: <label>.
+    <leadsTo>"), the recommendation and the deadline sentence; a one-way
+    door ends with DOOR_END, and a reversible decision sent with no buttons
+    with NO_BUTTONS_END. Within MESSAGE_MAX: the options' leadsTo go first,
+    then the item's name; never the question or a label. Minimal: "A
+    decision is waiting on <id>." The decision's context is never sent."""
+    if detail == "minimal":
+        return f"A decision is waiting on {_id(item.get('id'))}."
+    reversible = decision.get("reversible") is True
+    options = _options(decision)
+
+    def build(leads: bool, name: bool) -> str:
+        lines = [_heading(project, item, name),
+                 plain(decision.get("question"), core.QUESTION_MAX)]
+        for option in options:
+            line = f"{_letter(option)}: {plain(option.get('label'), core.LABEL_MAX)}."
+            if leads:
+                line = f"{line} {plain(option.get('leadsTo'), core.LEADS_TO_MAX)}".rstrip()
+            lines.append(line)
+        option = _recommended(decision)
+        if option is not None:
+            lines.append(f"Recommended: {_letter(option)}.")
+        if not reversible:
+            lines.append(DOOR_END)
+        else:
+            lines.append(deadline_text(decision, mode, tz, now))
+            if not buttons:
+                lines.append(NO_BUTTONS_END)
+        return "\n".join(lines)
+
+    for leads, name in ((True, True), (False, True), (False, False)):
+        text = build(leads, name)
+        if len(text) <= MESSAGE_MAX:
+            return text
+    return text[:MESSAGE_MAX]
+
+
+def decision_buttons(key: str, item_id: str, decision: dict, detail="full"):
+    """The rows of reply_markup.inline_keyboard for an open decision: one row
+    per option in the decision's order, "A (recommended)", "B", ..., each
+    carrying factory_telegram.button_data. None for a one-way door, for
+    detail minimal, for a decision with no options, and when a button's data
+    would be over Telegram's 64 bytes (the text then says to answer in the
+    Decisions tab)."""
+    if detail == "minimal" or decision.get("reversible") is not True:
+        return None
+    options = _options(decision)
+    if not options:
+        return None
+    import factory_telegram as telegram    # here: only when a message may go out
+    digest = decisions.digest(decision)[:8]
+    rows = []
+    for option in options:
+        text = _letter(option)
+        if option.get("key") == decision.get("recommended"):
+            text += " (recommended)"
+        try:
+            data = telegram.button_data(str(key)[:8], item_id, decision.get("id"),
+                                        option.get("key"), digest)
+        except (ValueError, TypeError):
+            return None
+        rows.append([{"text": text, "callback_data": data}])
+    return rows
+
+
+def settled_text(project, item: dict, decision: dict, detail) -> str:
+    """The message of a decision once it is settled: the question and
+    "Answered: <answer> (<who>)". Minimal: "The decision on <id> is
+    settled.\""""
+    if detail == "minimal":
+        return f"The decision on {_id(item.get('id'))} is settled."
+    answer = decision.get("answer") if isinstance(decision.get("answer"), dict) else {}
+    lines = [_heading(project, item), plain(decision.get("question"), core.QUESTION_MAX),
+             f"Answered: {plain(decisions.answer_text(decision), core.WRITTEN_ANSWER_MAX)} "
+             f"({plain(decisions.who(answer), 60)})"]
+    return "\n".join(lines)[:MESSAGE_MAX]
+
+
+# -------------------------------------------------- what the factory is in ----
+
+def status_like(data: dict, cfg: dict, state: dict, project="") -> dict:
+    """What alerts and digest_text read, in the shape factory.status gives
+    them: config, state, board (stage to entries) and decisions.mode, plus
+    the project's folder name. Pure."""
+    board: dict = {}
+    for item in data.get("items") or []:
+        obj = item.get("factory") if isinstance(item, dict) else None
+        if not isinstance(obj, dict) or not isinstance(obj.get("stage"), str):
+            continue
+        entry = {"id": item.get("id"), "name": item.get("name"),
+                 "priority": item.get("priority"), "stageSince": obj.get("stageSince"),
+                 "attempts": obj.get("attempts", {}), "lastError": obj.get("lastError"),
+                 "parkedFrom": obj.get("parkedFrom"), "parkedReason": obj.get("parkedReason")}
+        entry.update({k: obj[k] for k in core.FACTORY_RECORD_KEYS if k in obj})
+        board.setdefault(obj["stage"], []).append(entry)
+    return {"config": cfg, "state": state or {}, "board": board, "project": project,
+            "decisions": {"mode": store.stage_mode(cfg, "questions")}}
+
+
+def _detail(like: dict) -> str:
+    notify = ((like.get("config") or {}).get("notify") or {})
+    return "minimal" if notify.get("detail") == "minimal" else "full"
+
+
+def _operator_hold(state: dict):
+    """The hold only the operator can end, or None."""
+    from factory import _operator_held      # here: factory.py imports this module
+    return state.get("hold") if _operator_held(state) else None
+
+
+def alerts(like: dict) -> dict:
+    """{key: text} of what should be said once: "parked:<item>:<stageSince>"
+    for each parked item, "hold:<kind>:<since>" for a hold only the operator
+    can end, "commit:<at>" while the last launcher commit failed."""
+    project = plain(like.get("project"), PROJECT_MAX)
+    minimal = _detail(like) == "minimal"
+    state = like.get("state") or {}
+    found = {}
+    for entry in (like.get("board") or {}).get("parked") or []:
+        key = f"parked:{entry.get('id')}:{entry.get('stageSince')}"
+        if minimal:
+            found[key] = f"{_id(entry.get('id'))} is parked."
+            continue
+        text = f"{_id(entry.get('id'))} {plain(entry.get('name'), NAME_MAX)}".rstrip()
+        text += " is parked"
+        if entry.get("parkedFrom"):
+            text += f" (it was at {plain(entry['parkedFrom'], KIND_MAX)})"
+        reason = _reason(entry.get("parkedReason") or "")
+        found[key] = _prefixed(project, _sentence(f"{text}: {reason}" if reason else text))
+    hold = _operator_hold(state)
+    if hold is not None:
+        kind = plain(hold.get("kind"), KIND_MAX)
+        key = f"hold:{hold.get('kind')}:{hold.get('since')}"
+        if minimal:
+            found[key] = f"The factory is held: {kind}."
+        else:
+            detail = _reason(hold.get("detail") or "")
+            text = f"the factory is held: {kind}."
+            if detail:
+                text += " " + _sentence(detail[:1].upper() + detail[1:])
+            found[key] = _prefixed(project, f"{text} {HELD_END}")
+    failed = state.get("commitFailed")
+    if isinstance(failed, dict) and failed.get("at"):
+        key = f"commit:{failed['at']}"
+        if minimal:
+            found[key] = "A commit failed."
+        else:
+            reason = _reason(failed.get("reason") or "")
+            found[key] = _prefixed(project, _sentence(f"a commit failed: {reason}" if reason
+                                                      else "a commit failed"))
+    return found
+
+
+def _prefixed(project: str, text: str) -> str:
+    if project:
+        return f"{project}: {text}"
+    return text[:1].upper() + text[1:]
+
+
+# ----------------------------------------------------------- when to speak ----
+
+def quiet(cfg: dict, now):
+    """The end of the quiet window `now` is in, or None."""
+    hit = windows.active((cfg.get("notify") or {}).get("quiet") or [], now)
+    return hit[1] if hit else None
+
+
+def digest_due(cfg: dict, notified, now):
+    """The local day ("YYYY-MM-DD", in notify.digest.tz, UTC when it cannot
+    be loaded) whose digest is due: its time has passed and that day has had
+    none. Else None."""
+    digest = (cfg.get("notify") or {}).get("digest") or {}
+    local = now.astimezone(_zone(digest.get("tz")))
+    at = digest.get("at") if isinstance(digest.get("at"), str) else "08:00"
+    if local.strftime("%H:%M") < at:
+        return None
+    day = local.date().isoformat()
+    last = notified.get("digestDay") if isinstance(notified, dict) else None
+    if isinstance(last, str) and last >= day:
+        return None
+    return day
+
+
+# ------------------------------------------------------------------ digest ----
+
+def _plural(n: int, word: str, many=None) -> str:
+    return f"{n} {word if n == 1 else (many or word + 's')}"
+
+
+def _whole(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def digest_text(project, like: dict, found, detail) -> str:
+    """The daily digest. First what needs you (open decisions per item,
+    items waiting for Continue, review cards, parked items, an operator
+    hold), then what was done in the last 24 hours (runs, items that
+    advanced, shipped), then what was assumed or defaulted in place of
+    asking. `found` are the events of the last 24 hours. Cut to DIGEST_MAX,
+    ending MORE when cut. Minimal: counts only."""
+    board = like.get("board") or {}
+    mode = (like.get("decisions") or {}).get("mode")
+    open_items, waiting, review = [], [], []
+    for entry in board.get("decide") or []:
+        if entry.get("review"):
+            review.append(entry)
+            continue
+        count = len(decisions.open_ones(entry))
+        if count:
+            open_items.append((entry, count))
+        elif not decisions.ready_to_leave(dict(entry, stage="decide"), mode):
+            waiting.append(entry)
+    parked = list(board.get("parked") or [])
+    hold = _operator_hold(like.get("state") or {})
+    found = [e for e in found or [] if isinstance(e, dict)]
+    runs = [e for e in found if e.get("type") == "run-finished" and e.get("stage") != "probe"]
+    advanced = [e for e in found if e.get("type") == "stage-advanced"]
+    shipped = [e for e in found if e.get("type") == "closed" and e.get("status") == "shipped"]
+    assumed = sum(e.get("assumed") for e in found
+                  if e.get("type") == "questions-screened" and _whole(e.get("assumed")))
+    defaulted = [e for e in found if e.get("type") == "decision-settled"
+                 and e.get("by") in ("default", "precedent")]
+    if detail == "minimal":
+        return "\n".join([
+            "Daily digest.",
+            "Needs you: " + ", ".join([
+                _plural(sum(n for _, n in open_items), "open decision"),
+                f"{len(waiting)} waiting for Continue",
+                _plural(len(review), "review card"), f"{len(parked)} parked",
+                _plural(1 if hold else 0, "operator hold")]) + ".",
+            f"Last 24 hours: {_plural(len(runs), 'run')}, {len(advanced)} advanced, "
+            f"{len(shipped)} shipped.",
+            f"In place of asking: {assumed} assumed, {len(defaulted)} settled by default or "
+            "precedent."])
+
+    def named(entry) -> str:
+        return f"{_id(entry.get('id'))} {plain(entry.get('name'), NAME_MAX)}".rstrip()
+
+    heading = plain(project, PROJECT_MAX)
+    lines = [f"{heading}: daily digest." if heading else "Daily digest.", "Needs you:"]
+    needs = [f"- {named(e)}: {_plural(n, 'open decision')}." for e, n in open_items]
+    needs += [f"- {named(e)}: waiting for Continue." for e in waiting]
+    needs += [f"- {named(e)}: a review card waits." for e in review]
+    needs += [f"- {named(e)}: parked." for e in parked]
+    if hold:
+        needs.append(f"- The factory is held: {plain(hold.get('kind'), KIND_MAX)}.")
+    lines += needs or ["- Nothing."]
+    lines += ["Done in the last 24 hours:", f"- Runs: {len(runs)}."]
+    lines += [f"- {_id(e.get('item'))}: {plain(e.get('stage'), KIND_MAX)} to "
+              f"{plain(e.get('to'), KIND_MAX)}." for e in advanced]
+    lines += [f"- {_id(e.get('item'))}: shipped." for e in shipped]
+    lines += ["In place of asking:",
+              f"- Assumed: {assumed}. Settled by default or precedent: {len(defaulted)}."]
+    for e in defaulted:
+        who = decisions.who({"by": e.get("by"), "precedent": e.get("precedent")})
+        lines.append(f"- {_id(e.get('item'))} {_id(e.get('decision'))}: {plain(who, 60)}.")
+    return _cut_lines(lines, DIGEST_MAX)
+
+
+def _cut_lines(lines: list, limit: int) -> str:
+    text = "\n".join(lines)
+    if len(text) <= limit:
+        return text
+    kept, size = [], len(MORE)
+    for line in lines:
+        if size + len(line) + 1 > limit:
+            break
+        kept.append(line)
+        size += len(line) + 1
+    return "\n".join(kept + [MORE])
+
+
+# -------------------------------------------------------------------- plan ----
+
+def clean_notified(notified) -> dict:
+    """The parts of state["notified"] this module keeps, each in its one
+    shape: a missing or malformed part is empty."""
+    found = notified if isinstance(notified, dict) else {}
+    kept = {}
+    entries = found.get("decisions")
+    for key, entry in (entries.items() if isinstance(entries, dict) else ()):
+        if not (isinstance(key, str) and isinstance(entry, dict)
+                and isinstance(entry.get("digest"), str)):
+            continue
+        message_id = entry.get("messageId")
+        kept[key] = {"digest": entry["digest"],
+                     "messageId": message_id if _whole(message_id) else None,
+                     "at": entry.get("at") if isinstance(entry.get("at"), str) else None,
+                     "closed": entry.get("closed") is True}
+    said = found.get("alerts")
+    alerted = {k: v for k, v in (said.items() if isinstance(said, dict) else ())
+               if isinstance(k, str) and isinstance(v, str)}
+    seen = found.get("quietSeen")
+    seen = [k for k in seen if isinstance(k, str)] if isinstance(seen, list) else []
+    day = found.get("digestDay")
+    error = found.get("error")
+    return {"decisions": kept, "alerts": alerted,
+            "digestDay": day if isinstance(day, str) else None,
+            "quietSeen": seen[-QUIET_SEEN_MAX:],
+            "error": error if isinstance(error, str) else None}
+
+
+def _decision_key(item_id, decision_id) -> str:
+    return f"{item_id}:{decision_id}"
+
+
+def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=None) -> list:
+    """The actions that make what was said (state["notified"]) match what
+    should have been said. Pure: no clock but `now`, no disk, no network.
+    `project` is the folder name, `key` the project key (for the buttons),
+    `events` the last 24 hours of events (for the digest).
+
+    Every action has "do", "key" and "kind". "send" carries "text" and
+    "buttons" (with "digest" for a decision, "day" for the digest); "edit"
+    carries "messageId" and "text"; "forget" carries a "text" and
+    "messageId" when the message is edited first. The rest change only
+    state["notified"]: "close" (settled on Telegram: the reader already
+    edited it), "hold-back" (first seen during quiet hours), "mark" (said
+    without a message) and "unquiet" (quietSeen emptied).
+
+    The rules. An open decision with no entry, or whose entry's digest
+    differs, is sent (the old message is edited to REPLACED first). A
+    settled decision whose message still has buttons is edited to
+    settled_text. An entry whose decision is gone, or no longer waits at
+    decide, is edited to GONE and forgotten. An alert is sent once and
+    forgotten when its condition ends; the digest once per local day. In a
+    quiet window nothing is sent or edited, and each key first seen there is
+    held back; when it ends, each decision still open and each operator hold
+    still in force is sent, while a parked item or a failed commit held back
+    is marked as said. Order: what changes only the record, then edits and
+    forgets, decisions, alerts, the digest."""
+    notified = clean_notified((state or {}).get("notified"))
+    notify = cfg.get("notify") or {}
+    detail = "minimal" if notify.get("detail") == "minimal" else "full"
+    tz = (notify.get("digest") or {}).get("tz")
+    mode = store.stage_mode(cfg, "questions")
+    wanted, settled = {}, {}
+    for item in data.get("items") or []:
+        obj = item.get("factory") if isinstance(item, dict) else None
+        if not isinstance(obj, dict) or item.get("status") in decisions.CLOSED:
+            continue
+        for decision in obj.get("decisions") or []:
+            if not (isinstance(decision, dict) and isinstance(decision.get("id"), str)):
+                continue
+            name = _decision_key(item.get("id"), decision["id"])
+            if isinstance(decision.get("answer"), dict):
+                settled[name] = (item, decision)
+            elif obj.get("stage") == "decide":
+                wanted[name] = (item, decision)
+    book, edits, sends, said, digest = [], [], [], [], []
+    entries = notified["decisions"]
+    for name in sorted(entries):
+        entry = entries[name]
+        if name in wanted:
+            item, decision = wanted[name]
+            if (entry["digest"] != decisions.digest(decision) and not entry["closed"]
+                    and entry["messageId"] is not None):
+                edits.append({"do": "edit", "key": name, "kind": "replaced",
+                              "item": item.get("id"), "decision": decision["id"],
+                              "messageId": entry["messageId"], "text": REPLACED,
+                              "buttons": None})
+            continue
+        if name in settled:
+            if entry["closed"]:
+                continue
+            item, decision = settled[name]
+            if decision["answer"].get("via") == "telegram" or entry["messageId"] is None:
+                book.append({"do": "close", "key": name, "kind": "decision"})
+            else:
+                edits.append({"do": "edit", "key": name, "kind": "settled",
+                              "item": item.get("id"), "decision": decision["id"],
+                              "messageId": entry["messageId"],
+                              "text": settled_text(project, item, decision, detail),
+                              "buttons": None})
+            continue
+        if entry["closed"] or entry["messageId"] is None:
+            book.append({"do": "forget", "key": name, "kind": "decision", "text": None})
+        else:
+            item_id, _, decision_id = name.partition(":")
+            edits.append({"do": "forget", "key": name, "kind": "gone", "item": item_id,
+                          "decision": decision_id, "messageId": entry["messageId"],
+                          "text": GONE, "buttons": None})
+    for name, (item, decision) in wanted.items():
+        entry = entries.get(name)
+        current = decisions.digest(decision)
+        if entry is not None and entry["digest"] == current:
+            continue
+        rows = decision_buttons(key, item.get("id"), decision, detail)
+        sends.append({"do": "send", "key": name, "kind": "decision", "item": item.get("id"),
+                      "decision": decision["id"], "digest": current, "buttons": rows,
+                      "text": decision_text(project, item, decision, mode, detail, tz,
+                                            now=now, buttons=rows is not None)})
+    current_alerts = alerts(status_like(data, cfg, state, project))
+    for name in sorted(notified["alerts"]):
+        if name not in current_alerts:
+            book.append({"do": "forget", "key": name, "kind": "alert", "text": None})
+    for name, text in current_alerts.items():
+        if name not in notified["alerts"]:
+            said.append({"do": "send", "key": name, "kind": "alert", "text": text,
+                         "buttons": None, "item": _alert_item(name)})
+    quiet_now = quiet(cfg, now) is not None
+    day = None if quiet_now else digest_due(cfg, notified, now)
+    if day is not None:
+        digest.append({"do": "send", "key": f"digest:{day}", "kind": "digest", "day": day,
+                       "buttons": None,
+                       "text": digest_text(project, status_like(data, cfg, state, project),
+                                           events, detail)})
+    if quiet_now:
+        seen = set(notified["quietSeen"])
+        book += [{"do": "hold-back", "key": a["key"], "kind": a["kind"]}
+                 for a in sends + said if a["key"] not in seen]
+        return book
+    if notified["quietSeen"]:
+        marked = {name for name in notified["quietSeen"]
+                  if name.startswith(("parked:", "commit:")) and name in current_alerts
+                  and name not in notified["alerts"]}
+        book += [{"do": "mark", "key": name, "kind": "alert"} for name in sorted(marked)]
+        book.append({"do": "unquiet", "key": None, "kind": "quiet"})
+        said = [a for a in said if a["key"] not in marked]
+    return book + edits + sends + said + digest
+
+
+def _alert_item(name: str):
+    parts = name.split(":")
+    return parts[1] if parts[0] == "parked" and len(parts) > 1 else None
+
+
+# --------------------------------------------------------------- send step ----
+
+def _networked(action: dict) -> bool:
+    return action["do"] in NETWORK or (action["do"] == "forget" and bool(action.get("text")))
+
+
+def _record(notified: dict, action: dict, now, result) -> None:
+    """Write what an action did into state["notified"]."""
+    do, name, kind = action["do"], action["key"], action["kind"]
+    entries, said = notified["decisions"], notified["alerts"]
+    if do == "send" and kind == "decision":
+        message_id = result.get("message_id") if isinstance(result, dict) else None
+        entries[name] = {"digest": action["digest"],
+                         "messageId": message_id if _whole(message_id) else None,
+                         "at": store.iso(now), "closed": False}
+    elif do == "send" and kind == "alert":
+        said[name] = store.iso(now)
+    elif do == "send" and kind == "digest":
+        notified["digestDay"] = action["day"]
+    elif do in ("edit", "close"):
+        if name in entries:
+            entries[name]["closed"] = True
+    elif do == "forget":
+        (said if kind == "alert" else entries).pop(name, None)
+    elif do == "mark":
+        said[name] = store.iso(now)
+    elif do == "hold-back":
+        notified["quietSeen"] = (notified["quietSeen"] + [name])[-QUIET_SEEN_MAX:]
+    elif do == "unquiet":
+        notified["quietSeen"] = []
+
+
+def _carry_out(client, secret: dict, action: dict):
+    if action["do"] == "send":
+        params = {"chat_id": secret["chatId"], "text": action["text"]}
+        if action.get("buttons"):
+            params["reply_markup"] = {"inline_keyboard": action["buttons"]}
+        return client(secret, "sendMessage", params)
+    return client(secret, "editMessageText", {"chat_id": secret["chatId"],
+                                              "message_id": action["messageId"],
+                                              "text": action["text"]})
+
+
+def _event(path, type_: str, now, **fields) -> None:
+    try:
+        events.append(path, type_, now=now, **fields)
+    except OSError as e:
+        print(f"factory: could not write the event log ({e.strerror or type(e).__name__})",
+              file=sys.stderr)
+
+
+def repaired(state: dict) -> dict:
+    """state["notified"], repaired in place: every part this module keeps
+    in its one shape, every other key (readError) left as it is."""
+    notified = state.get("notified")
+    if not isinstance(notified, dict):
+        notified = state["notified"] = {}
+    notified.update(clean_notified(notified))
+    return notified
+
+
+def failed(backlog_path, state: dict, now, reason) -> None:
+    """Record why a send step stopped: state["notified"]["error"], with one
+    notify-failed event when the reason changes. None clears it."""
+    notified = repaired(state)
+    if reason is not None and notified.get("error") != reason:
+        _event(Path(backlog_path), "notify-failed", now, reason=reason)
+    notified["error"] = reason
+
+
+def send_step(backlog_path, cfg: dict, state: dict, now, client=None, sleep=None):
+    """The tick's last step: say what should have been said. Called by
+    factory.tick after _tick returned and before the state is saved, so it
+    holds the tick lock only (never the write lock, never the machine's run
+    slot); the backlog is loaded read-only.
+
+    Does nothing (None) unless notify.telegram is on (the client is then
+    not even imported), the factory is switched on and not stopped, and the
+    secret exists. Then it registers the project with the reader (no write
+    when the entry is unchanged), carries out plan's actions: those that
+    change only the record at once, then at most ACTIONS_MAX calls, one
+    second apart, each recorded in state["notified"] only once it
+    succeeded. It stops at the first failure and keeps the reason in
+    notified["error"] (one notify-failed event when it changes); a clean
+    step clears it. An edit Telegram refuses with a 400 is done: the
+    message is gone or already says so. Each success is one notify-sent
+    event (kind, item, decision), never a text. `client` and `sleep`
+    default to factory_telegram.call and time.sleep. Returns {"calls",
+    "error"}."""
+    notify = cfg.get("notify") or {}
+    if notify.get("telegram") != "on":
+        return None
+    path = Path(backlog_path).resolve()
+    if not cfg.get("enabled") or store.stopped(path) is not None:
+        return None
+    import factory_telegram as telegram    # here: with Telegram off it is never loaded
+    secret = telegram.load_secret()
+    if secret is None:
+        return None
+    client = client or telegram.call
+    sleep = sleep or time.sleep
+    notified = repaired(state)
+    try:
+        telegram.register(path, now)
+    except OSError as e:
+        reason = f"registering with the reader: {type(e).__name__}"
+        failed(path, state, now, reason)
+        return {"calls": 0, "error": reason}
+    data = core.load(path)
+    project = stages.project_root(path).name
+    found = None
+    if quiet(cfg, now) is None and digest_due(cfg, notified, now) is not None:
+        try:
+            found = events.span(path, now - timedelta(hours=24), now + timedelta(seconds=1))
+        except OSError:
+            found = []
+    actions = plan(data, cfg, state, now, project=project, key=store.project_key(path),
+                   events=found)
+    calls, error = 0, None
+    for action in actions:
+        if not _networked(action):
+            _record(notified, action, now, None)
+            continue
+        if calls >= ACTIONS_MAX:
+            break
+        if calls:
+            sleep(1)
+        calls += 1
+        try:
+            result = _carry_out(client, secret, action)
+        except telegram.TelegramError as e:
+            if action["do"] != "send" and e.kind == "bad-request":
+                result = None           # gone, or it already says so
+            else:
+                error = f"sending to Telegram: {e.kind}"
+                break
+        _record(notified, action, now, result)
+        _event(path, "notify-sent", now, kind=action["kind"], item=action.get("item"),
+               decision=action.get("decision"))
+    failed(path, state, now, error)
+    return {"calls": calls, "error": error}
