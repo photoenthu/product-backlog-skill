@@ -557,8 +557,10 @@ sub-projects 5 and 6.
   (not `--no-precedent`, not a default). Why: a brief that still says "Answer: Option b"
   with no record behind it would be built from. For the same reason `intake._enter` strips
   the sections when a re-selected row carries no decision record (a reused groom and
-  triage can send it straight to `build`). `factory.leave` clears the records but keeps
-  the sections on purpose: an item taken out may be built by hand from them.
+  triage can send it straight to `build`), and `factory.set_stage` does the same for an
+  item put back by hand: both call `intake.shed_sections`. `factory.leave` clears the
+  records but keeps the sections on purpose: an item taken out may be built by hand from
+  them.
 - **The token lives in one file and is scrubbed from every error.** It is read from and
   written to `<machine folder>/telegram.json` only (mode 0600, written atomically), typed by
   the operator into their own terminal (`terminal_secret`: echo off, at most `ASK_SECONDS`;
@@ -617,7 +619,9 @@ sub-projects 5 and 6.
   so a naive CLI test would unload the maintainer's live reader. A test passes a fake `run`.
   The guard also refuses a fake `run` whose home is the account's own (`_real_home`: `home`,
   or `Path.home()` when None, compared with the password database's home, not `$HOME`),
-  because the plist paths come from that home. A test passes a temporary `home` too.
+  because the plist paths come from that home, and refuses while `store.machine_escaped()`,
+  because the launchers are written into the machine folder. A test passes a temporary
+  `home` and sets `BACKLOG_FACTORY_MACHINE_DIR` too.
 - **A door is checked again at the deadline and at a Telegram answer**, not only when the
   decision is raised. `_due` and `_apply` take `cfg`; for an item with
   `item_door_record(item, cfg)` today, `_close_doors` makes its open reversible decisions
@@ -629,15 +633,18 @@ sub-projects 5 and 6.
   `screenedAt` not before `stageSince`); `factory._staged` drops `confirmedAt`. Why: an
   item the operator put at decide by hand, or one confirmed in an earlier stay, was moved
   to `build` by the next tick. Such an item takes no deadline default either
-  (`_takes_defaults`). Continue needs only `screenedAt` (`decisions.screened`); its refusal
-  for an item never screened names `factory set-stage <path> <id> questions`, and the
-  digest and the tab's `dxCount` do not list such an item as waiting for Continue.
-- **The digest covers `reversible`: a decision that becomes one-way replaces its message.**
-  `decisions.digest` adds the flag only for a one-way decision, so a reversible one keeps
-  its digest (and the buttons already sent for it). When `_close_doors` closes a door, the
-  sender edits the old message to the replaced text and sends a new one without buttons,
-  and an old press is refused as "replaced". Why: the old message kept its buttons and its
-  promise of a default that would never come.
+  (`_takes_defaults`), and `_staged` sets `deadline` to None on every open decision, so
+  Telegram, `factory decisions` and the tab, which read only `deadline`, say it waits.
+  Continue needs only `screenedAt` (`decisions.screened`); its refusal for an item never
+  screened names `factory set-stage <path> <id> questions` (the path `shlex.quote`d), and
+  the digest and the tab's `dxCount` do not list such an item as waiting for Continue.
+- **The digest covers `reversible` and a missing deadline: a decision that becomes
+  one-way, or loses its deadline, replaces its message.** `decisions.digest` adds `False`
+  only for a one-way decision and `None` only for a reversible one with no deadline, so a
+  reversible one with a deadline keeps its digest (and the buttons already sent for it).
+  When `_close_doors` closes a door, or `_staged` clears a deadline, the sender edits the
+  old message to the replaced text and sends a new one, and an old press is refused as
+  "replaced". Why: the old message kept its promise of a default that would never come.
 - **A decision whose suggested precedent the screen doubts has no default**
   (`decisions.doubted`, `deadline: null`). The notifier and the tab say
   `factory_notify.DEADLINE_TEXTS["doubted"]`, and the wording test ties every

@@ -274,10 +274,12 @@ def _no_real_launchctl(run, what: str, home=None) -> None:
     account's real home folder (`home`, None meaning Path.home(); compared
     with the password database's home, not $HOME): either would reach the
     real launchctl or the real job files (the label of the reader job is
-    the same on every computer). Called before any file is written, removed
-    or read and before launchctl; only a refusal that reads (no bot is set
-    up) or a plist that is not there may come first. A test passes a fake
-    `run` and a temporary `home`."""
+    the same on every computer), or that left the machine folder at the real
+    one (store.machine_escaped: the launchers are written there). Called
+    before any file is written, removed or read and before launchctl; only a
+    refusal that reads (no bot is set up) or a plist that is not there may
+    come first. A test passes a fake `run`, a temporary `home` and sets
+    store.MACHINE_ENV."""
     if not os.environ.get(store.NO_REAL_RUNS_ENV):
         return
     if run is subprocess.run:
@@ -286,6 +288,9 @@ def _no_real_launchctl(run, what: str, home=None) -> None:
     if _real_home(home):
         raise RuntimeError(f"refusing to {what} in the account's own home folder: "
                            f"{store.NO_REAL_RUNS_ENV} is set (pass a temporary home)")
+    if store.machine_escaped():
+        raise RuntimeError(f"refusing to {what} in the real machine folder: "
+                           f"{store.NO_REAL_RUNS_ENV} is set and {store.MACHINE_ENV} is not")
 
 
 def install(backlog_path, run=subprocess.run, home=None) -> Path:

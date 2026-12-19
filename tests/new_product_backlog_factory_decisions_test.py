@@ -6,6 +6,7 @@ a disputed assumption, a retired precedent, the tick's step at the
 deadline, and what status reports. No run is ever started."""
 import copy
 import os
+import shlex
 import sys
 import tempfile
 import unittest
@@ -25,6 +26,7 @@ import factory_decisions as decisions  # noqa: E402
 import factory_events as events  # noqa: E402
 import factory_intake as intake  # noqa: E402
 import factory_machine as machine  # noqa: E402
+import factory_notify  # noqa: E402
 import factory_precedents as precedents  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
@@ -1251,7 +1253,18 @@ class ConfirmTest(Disk):
         self.assertEqual(str(ctx.exception),
                          f"{unscreened} has not been screened for questions yet: put it at "
                          f"questions to have it screened, or at build: `factory set-stage "
-                         f"{self.path.resolve()} {unscreened} questions`")
+                         f"{shlex.quote(str(self.path.resolve()))} {unscreened} questions`")
+
+    def test_the_way_out_pastes_from_a_folder_with_a_space(self):
+        self.path = self.root / "My Project" / "docs" / "backlog" / "product-backlog.json"
+        core.init(self.path)
+        unscreened = self.put([], screened=False)
+        with self.assertRaises(core.BacklogError) as ctx:
+            self.confirm(unscreened)
+        command = str(ctx.exception).split("`")[1]
+        self.assertEqual(shlex.split(command),
+                         ["factory", "set-stage", str(self.path.resolve()), unscreened,
+                          "questions"])
 
     def test_refusals(self):
         busy = self.put([waiting_decision(1)])
@@ -1436,11 +1449,13 @@ class DigestTest(unittest.TestCase):
         value = decisions.digest(d)
         self.assertRegex(value, r"^[0-9a-f]{8}$")
         self.assertEqual(decisions.digest(copy.deepcopy(d)), value)
-        same = dict(d, context="Other.", deadline=None, answer={"option": "a", "by": "default",
-                                                                 "at": RAISED})
+        same = dict(d, context="Other.", deadline=store.iso(LATER),
+                    answer={"option": "a", "by": "default", "at": RAISED})
         self.assertEqual(decisions.digest(same), value)
+        # A deadline that went (factory._staged) replaces the message too.
         changed = [dict(d, question="Another?"), dict(d, raisedAt=store.iso(LATER)),
-                   dict(d, options=options(2, word="Choice")), dict(d, options=options(3))]
+                   dict(d, options=options(2, word="Choice")), dict(d, options=options(3)),
+                   dict(d, deadline=None)]
         for other in changed:
             self.assertNotEqual(decisions.digest(other), value)
 
@@ -1822,6 +1837,57 @@ class HandPlacedAtDecideTest(Disk):
         self.assertNotIn("answer", self.decision(a, "Q1"))
         self.assertEqual(self.obj(a)["stage"], "decide")
         self.assertEqual(self.logged("decision-settled"), [])
+        # ... and no surface promises one: the deadline went with the stay.
+        self.assertIsNone(self.decision(a, "Q1")["deadline"])
+        item = self.item(a)
+        self.assertEqual(factory_notify.deadline_text(self.decision(a, "Q1"), "on", None, late),
+                         factory_notify.DEADLINE_TEXTS["waits"])
+        sent = [x for x in factory_notify.plan(core.load(self.path),
+                                               store.load_config(self.path), {}, late,
+                                               project="p", key="k")
+                if x.get("kind") == "decision"]
+        self.assertEqual([x["item"] for x in sent], [item["id"]])
+        self.assertIn(factory_notify.DEADLINE_TEXTS["waits"], sent[0]["text"])
+        self.assertNotIn("deadline", sent[0]["text"])
+
+    def test_an_answered_decision_keeps_its_record(self):
+        # Only an open decision loses its deadline.
+        answered = waiting_decision(1, answer={"option": "a", "by": "operator", "via": "tab",
+                                               "at": RAISED})
+        a = self.put([answered, waiting_decision(2)], stage="build", confirmed=RAISED)
+        factory.set_stage(self.path, a, "decide", now=self.PLACED)
+        self.assertEqual(self.decision(a, "Q1")["deadline"], DEADLINE)
+        self.assertIsNone(self.decision(a, "Q2")["deadline"])
+
+    def test_a_message_sent_with_a_deadline_is_replaced(self):
+        # Put back at decide while its message, which named a default, is
+        # still live: the message is replaced and an old button refused.
+        self.set_mode("on")
+        a = self.put([waiting_decision(1)])
+        sent_digest = decisions.digest(self.decision(a, "Q1"))
+        state = {"notified": {"decisions": {f"{a}:Q1": {"digest": sent_digest,
+                                                        "messageId": 7, "at": RAISED}}}}
+        factory.set_stage(self.path, a, "decide", now=self.PLACED)
+        now_digest = decisions.digest(self.decision(a, "Q1"))
+        self.assertNotEqual(now_digest, sent_digest)
+        actions = factory_notify.plan(core.load(self.path), store.load_config(self.path),
+                                      state, self.PLACED, project="p", key="k")
+        kinds = [(x["do"], x.get("kind")) for x in actions if x.get("key") == f"{a}:Q1"]
+        self.assertEqual(kinds, [("edit", "replaced"), ("send", "decision")])
+        with self.assertRaises(intake.Changed):
+            with core.write_lock(self.path):
+                decisions.answer(self.path, a, "Q1", self.PLACED, "telegram", option="a",
+                                 digest=sent_digest)
+
+    def test_a_reversible_decisions_digest_is_what_it_was(self):
+        # Nothing sent before the deadline went is replaced by the change.
+        d = waiting_decision(1)
+        import hashlib
+        import json
+        blob = json.dumps([d["question"], [[o["key"], o["label"]] for o in d["options"]],
+                           d["raisedAt"]], ensure_ascii=False, separators=(",", ":"))
+        self.assertEqual(decisions.digest(d),
+                         hashlib.sha256(blob.encode("utf-8")).hexdigest()[:8])
 
     def test_continue_still_sends_a_screened_item_on(self):
         self.set_mode("on")

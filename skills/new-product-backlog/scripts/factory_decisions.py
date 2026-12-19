@@ -44,6 +44,7 @@ import copy
 import hashlib
 import json
 import re
+import shlex
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -454,15 +455,20 @@ def _digest(decision: dict) -> str:
         # Only a one-way decision adds the flag, so the digest of a
         # reversible one (and every button already sent for it) stays.
         parts.append(False)
+    elif decision.get("deadline") is None:
+        # Likewise a reversible one with no deadline: one that lost it
+        # (factory._staged) had a message promising a default, now replaced.
+        parts.append(None)
     blob = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:8]
 
 
 def digest(decision: dict) -> str:
     """Eight hex characters naming a decision as it was asked: its question,
-    its options' keys and labels, when it was raised and whether it is
-    reversible. An answer given to an older digest is to a question that was
-    since replaced, and so is a decision that became one-way (_close_doors):
+    its options' keys and labels, when it was raised, whether it is
+    reversible and whether it has a deadline. An answer given to an older
+    digest is to a question that was since replaced, and so is a decision
+    that became one-way (_close_doors) or lost its deadline (factory._staged):
     its message is replaced, and an old button is refused."""
     return _digest(decision)
 
@@ -750,7 +756,7 @@ def confirm(backlog_path, item_id, now, via, since=None) -> dict:
     if not screened(obj):
         raise core.BacklogError(f"{item_id} has not been screened for questions yet: put it at "
                                 f"questions to have it screened, or at build: `factory "
-                                f"set-stage {path} {item_id} questions`")
+                                f"set-stage {shlex.quote(str(path))} {item_id} questions`")
     if obj.get("review"):
         raise core.BacklogError(f"{item_id} waits for a review first: accept, send back or "
                                 "remove it")

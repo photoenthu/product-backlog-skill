@@ -177,12 +177,22 @@ def _enter(backlog_path, data, item, now) -> None:
             pass                        # a damaged memory: groomed afresh
     if not entered:
         core.set_factory(data, item["id"], fresh)
-    row = core.get_item(data, item["id"])
-    if not any(key in row["factory"] for key in core.DECISION_RECORD_KEYS):
-        described = row.get("description") or ""
-        stripped = stages.without_sections(described)
-        if stripped != described:
-            core.edit_item(data, item["id"], description=stripped)
+    shed_sections(data, item["id"])
+
+
+def shed_sections(data: dict, item_id: str) -> None:
+    """Remove the brief's "Decisions" and "Assumptions" sections from an
+    item in the factory whose row carries no decision record: no answer
+    stands behind them (it left, and came back by a selection or by
+    factory set-stage), and a brief that still says them would be built
+    from. Writes nothing when there is nothing to remove."""
+    row = core.get_item(data, item_id)
+    if any(key in (row.get("factory") or {}) for key in core.DECISION_RECORD_KEYS):
+        return
+    described = row.get("description") or ""
+    stripped = stages.without_sections(described)
+    if stripped != described:
+        core.edit_item(data, item_id, description=stripped)
 
 
 # ------------------------------------------------------- closed items ----

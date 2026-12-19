@@ -836,6 +836,19 @@ class FactoryDecisionsCliTest(_Decisions):
         self.assertNotIn("      deadline ", out)
         self.assertNotIn("the factory uses", out)
 
+    def test_an_item_put_at_decide_by_hand_promises_no_default(self):
+        # Screened in an earlier stay, its deadline long passed: the tick
+        # applies no default to it (_takes_defaults), and nothing says one.
+        self.set_mode("on")
+        a = self.put([a_decision(1, deadline=self.PASSED)], [], stage="groom")
+        self.ok("set-stage", a, "decide")
+        self.ok("enable")
+        out = self.ok("decisions")
+        self.assertIn(f"{a}  decide  Export", out)
+        self.assertNotIn("      deadline ", out)
+        self.assertNotIn("the factory uses", out)
+        self.assertIsNone(self.obj(a)["decisions"][0]["deadline"])
+
     def test_texts_from_the_backlog_are_printed_one_clean_line_each(self):
         dirty = "Evil\x1b[2K\rname forged"
         settled = a_decision(2, answer={"text": "Fine\x1b[31m\rred", "by": "operator",

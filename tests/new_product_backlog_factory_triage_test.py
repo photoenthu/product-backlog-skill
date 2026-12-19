@@ -983,7 +983,9 @@ class ReuseTest(Tick):
         # a hands-off triage are reused with no run: the brief that reaches
         # build must not still carry the old answers.
         self.restored(triage_at=NOW - timedelta(hours=20))
-        plain = self.item()["description"]
+        # The groom's brief is in the description, as a groom leaves it.
+        plain = stages.with_brief(self.item()["description"],
+                                  stages.brief_block(BRIEF, "2026-12-18"))
         answered = stages.with_sections(plain, ["Which format? Answer: Option b. (you)"],
                                         ["The export is weekly."], "2026-12-19")
         self.edit(description=answered)
@@ -1009,6 +1011,28 @@ class ReuseTest(Tick):
                          ("build", "hands-off"))
         self.assertEqual(item["description"], plain)
         self.assertNotIn("Decisions:", item["description"])
+        self.assertIn("Acceptance:", item["description"])              # the brief stays
+        self.assertIn(stages.BRIEF_CLOSE, item["description"])
+
+    def test_an_item_put_back_by_hand_sheds_its_old_answers(self):
+        # Taken out with its answers in the brief, then put at build by hand
+        # (factory set-stage): no record stands behind the answers, so they go.
+        # One that still has its decision records keeps them.
+        self.restored(triage_at=NOW - timedelta(hours=20))
+        plain = stages.with_brief(self.item()["description"],
+                                  stages.brief_block(BRIEF, "2026-12-18"))
+        answered = stages.with_sections(plain, ["Which format? Answer: Option b. (you)"],
+                                        ["The export is weekly."], "2026-12-19")
+        self.edit(description=answered)
+        self.put(dict(self.item()["factory"], stage="build", confirmedAt=at(NOW),
+                      decisions=[], assumptions=[]))
+        kept = factory.set_stage(self.path, self.a, "build", NOW + timedelta(minutes=1))
+        self.assertEqual(kept["description"], answered)
+        factory.leave(self.path, self.a, NOW + timedelta(minutes=2))
+        item = factory.set_stage(self.path, self.a, "build", NOW + timedelta(minutes=3))
+        self.assertEqual(item["description"], plain)
+        self.assertEqual(self.item()["description"], plain)
+        self.assertIn(stages.BRIEF_CLOSE, plain)
 
     def test_a_selected_item_without_sections_is_not_rewritten(self):
         self.restored(triage_at=NOW - timedelta(hours=20))

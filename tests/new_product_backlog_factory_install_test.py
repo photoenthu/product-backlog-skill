@@ -989,6 +989,41 @@ class NoRealLaunchctlTest(Project):
         with mock.patch("pwd.getpwuid", side_effect=KeyError("no entry")):
             self.assertTrue(install._real_home(self.home))      # fails closed
 
+    def test_a_fake_run_and_home_are_refused_without_a_machine_folder(self):
+        # A launcher is written into the machine folder: with no
+        # BACKLOG_FACTORY_MACHINE_DIR that is the real one, so nothing runs.
+        # ($HOME is the temporary home, so even a guard that failed would
+        # write only there.)
+        calls = []
+        run = fake_run(calls)
+        cases = {
+            "install": lambda: install.install(self.path, run=run, home=self.home),
+            "uninstall": lambda: install.uninstall(self.path, run=run, home=self.home),
+            "uninstall_reader": lambda: install.uninstall_reader(run=run, home=self.home),
+            "reader_check": lambda: install.reader_check(run=run, home=self.home),
+            # The secret is not read outside a set machine folder, so this
+            # one is refused for want of a bot, before the guard.
+            "install_reader": lambda: install.install_reader(run=run, backlog_path=self.path,
+                                                              home=self.home),
+        }
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            os.environ.pop("BACKLOG_FACTORY_MACHINE_DIR")
+            self.assertTrue(store.machine_escaped())
+            self.assertEqual(store.machine_dir(),
+                             self.home / ".claude" / "product-backlog-factory")
+            for name, call in cases.items():
+                with self.subTest(name):
+                    before = self.files()
+                    with self.assertRaises((RuntimeError, core.BacklogError)) as caught:
+                        call()
+                    self.assertIn("no Telegram bot" if name == "install_reader"
+                                  else "BACKLOG_FACTORY_MACHINE_DIR", str(caught.exception))
+                    self.assertEqual(self.files(), before)
+                    self.assertEqual(calls, [])
+        self.assertEqual(os.environ["BACKLOG_FACTORY_MACHINE_DIR"], str(self.machine))
+        self.assertTrue(self.reader_plist.exists())
+        self.assertTrue(self.job_plist.exists())
+
     def test_a_fake_run_still_works(self):
         calls = []
         install.uninstall_reader(run=fake_run(calls), home=self.home)

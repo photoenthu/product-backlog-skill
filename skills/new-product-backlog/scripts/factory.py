@@ -1798,13 +1798,17 @@ def set_stage(backlog_path, item_id: str, stage: str, now: datetime | None = Non
     """Put an item at a stage: entering the factory, moving it, or unparking
     it. Attempt counts start again. The record (what the stages found) is
     kept; what belonged to the stage left, the review and the operator's
-    concern are cleared. Returns the item."""
+    concern are cleared. An item with no decision record sheds the brief's
+    Decisions and Assumptions sections (intake.shed_sections). Returns the
+    item."""
     path = Path(backlog_path).resolve()
     now = now or store.now_utc()
     with core.write_lock(path):
         data = core.load(path)
         old = core.get_item(data, item_id).get("factory") or {}
-        item = core.set_factory(data, item_id, _staged(old, stage, now))
+        core.set_factory(data, item_id, _staged(old, stage, now))
+        intake.shed_sections(data, item_id)
+        item = core.get_item(data, item_id)
         core.save(path, data)
     events.append(path, "stage-set", now=now, item=item_id, stage=stage)
     return item
@@ -1813,12 +1817,22 @@ def set_stage(backlog_path, item_id: str, stage: str, now: datetime | None = Non
 def _staged(old: dict, stage: str, now) -> dict:
     """The factory object of an item the operator puts at `stage`: the
     record kept, what belonged to the stage left, the review, the concern
-    and confirmedAt cleared, every attempt count started again. set_stage and the review's
+    and confirmedAt cleared, the deadline of every open decision cleared,
+    every attempt count started again. set_stage and the review's
     send-back both use it."""
     # confirmedAt goes too: a confirmation belongs to the stay it was given
     # in, so an item put back at decide waits for Continue again.
     state = {k: v for k, v in old.items()
              if k not in STAGE_KEYS + ("concern", "confirmedAt")}
+    # So does a deadline: a default is applied only in the stay the screen
+    # raised it in (decisions._takes_defaults), and with the deadline gone
+    # Telegram, `factory decisions` and the tab all say the decision waits.
+    if isinstance(state.get("decisions"), list):
+        state["decisions"] = [
+            dict(d, deadline=None)
+            if isinstance(d, dict) and "answer" not in d and d.get("deadline") is not None
+            else d
+            for d in state["decisions"]]
     state.update(stage=stage, stageSince=store.iso(now), attempts={})
     return state
 
