@@ -4,8 +4,9 @@ of them are switched on, and the run settings they share. Pure stdlib.
 
 The prioritise job is registered here (JOBS["prioritize"]), and so is the
 groom stage (STAGES["groom"]) with its guard against grooming an item again
-for nothing. The triage stage is factory_triage.py, loaded at the end of
-this module, which registers STAGES["triage"]. Each run's
+for nothing. The triage stage is factory_triage.py and the questions stage
+factory_questions.py, both loaded at the end of this module, which register
+STAGES["triage"] and STAGES["questions"]. Each run's
 instructions are a prompt file in factory_prompts/ beside this module. This
 module must not import factory.py: factory.py imports it.
 """
@@ -1462,6 +1463,11 @@ STAGES["groom"] = {
 # public names are also reachable from here (factory_stages.route, say).
 
 import factory_triage  # noqa: E402
+
+# The questions stage, likewise in its own module, which registers
+# STAGES["questions"] when it loads.
+
+import factory_questions  # noqa: E402,F401
 
 TRIAGE_NAMES = ("TRIAGE_SCHEMA", "triage_input", "route", "place_after_triage")
 

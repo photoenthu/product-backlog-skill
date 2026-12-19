@@ -189,6 +189,29 @@ def _texts(item: dict, prefix: str) -> list:
             (prefix + "notes", str(item.get("notes") or ""))]
 
 
+def _door_words(door: dict):
+    """(word, pattern) for each word of `door` that makes a pattern."""
+    for word in door.get("words") or []:
+        found = _word_re(word) if isinstance(word, str) else None
+        if found is not None:
+            yield word, found
+
+
+def word_match(text: str, door_list: list):
+    """{"name", "matched"} for the first door in `door_list` one of whose
+    words is in `text`, else None. `matched` is 'word "<word>"'. Words only:
+    a door's paths are not read. For a text that is not an item, such as a
+    decision's own words."""
+    text = text if isinstance(text, str) else ""
+    for door in door_list:
+        if not isinstance(door, dict):
+            continue
+        for word, found in _door_words(door):
+            if found.search(text):
+                return {"name": str(door.get("name")), "matched": f'word "{word.strip()}"'}
+    return None
+
+
 def match(item: dict, paths: list, door_list: list, groomed=None):
     """{"name", "matched"} for the first door in `door_list` that `item` or
     one of its likely files `paths` matches, else None. Within a door the
@@ -203,10 +226,7 @@ def match(item: dict, paths: list, door_list: list, groomed=None):
     for door in door_list:
         if not isinstance(door, dict):
             continue
-        for word in door.get("words") or []:
-            found = _word_re(word) if isinstance(word, str) else None
-            if found is None:
-                continue
+        for word, found in _door_words(door):
             for where, text in texts:
                 if found.search(text):
                     return {"name": str(door.get("name")),
