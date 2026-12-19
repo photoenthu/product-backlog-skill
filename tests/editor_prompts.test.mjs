@@ -39,6 +39,11 @@ const fxDailyText = extract("fxDailyText");
 const fxParkedRows = extract("fxParkedRows");
 const fxEventText = extract("fxEventText");
 const fxDraftAfterRemove = extract("fxDraftAfterRemove");
+const dxCards = extract("dxCards");
+const dxDeadlineText = extract("dxDeadlineText");
+const dxCount = extract("dxCount");
+const dxShareText = extract("dxShareText");
+const dxPrecedentRows = extract("dxPrecedentRows");
 
 /* ---------- Whole-script parse guard ----------
  *
@@ -77,7 +82,8 @@ assert.doesNotThrow(
 for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBacklogIds",
                     "prioritizePrompt", "proposalDecisions", "projectedDistribution", "factoryHealth", "fxDraftAfterToggle", "fxBudgetRows",
                     "fxHoldResumable", "fxReviewCard", "fxReadyRows", "fxStaleRows", "fxShareText",
-                    "fxDailyText", "fxParkedRows", "fxEventText", "fxDraftAfterRemove"]) {
+                    "fxDailyText", "fxParkedRows", "fxEventText", "fxDraftAfterRemove",
+                    "dxCards", "dxDeadlineText", "dxCount", "dxShareText", "dxPrecedentRows"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
   assert.ok(
     occurrences >= 2,
@@ -958,10 +964,16 @@ assert.deepEqual(fxReadyRows({
   questions: [{ id: "BL-012", name: "C", triage: { route: "needs-decisions" } }],
   decide: [reviewEntry({})], parked: [{ id: "BL-013", name: "D" }],
 }), [
-  { id: "BL-010", name: "A", stage: "build", route: "hands-off" },
-  { id: "BL-011", name: "B", stage: "build", route: "no route recorded" },
-  { id: "BL-012", name: "C", stage: "questions", route: "needs-decisions" },
+  { id: "BL-010", name: "A", stage: "build", route: "hands-off", decisions: 0, assumptions: 0 },
+  { id: "BL-011", name: "B", stage: "build", route: "no route recorded", decisions: 0, assumptions: 0 },
+  { id: "BL-012", name: "C", stage: "questions", route: "needs-decisions", decisions: 0, assumptions: 0 },
 ]);
+// A row counts the item's decisions and assumptions; anything that is not a list counts 0.
+assert.deepEqual(fxReadyRows({ build: [{ id: "BL-030", name: "E",
+  decisions: [{ id: "Q1" }, { id: "Q2" }, "x"], assumptions: [{ question: "q" }] },
+  { id: "BL-031", name: "F", decisions: "x", assumptions: null }] }), [
+  { id: "BL-030", name: "E", stage: "build", route: "no route recorded", decisions: 2, assumptions: 1 },
+  { id: "BL-031", name: "F", stage: "build", route: "no route recorded", decisions: 0, assumptions: 0 }]);
 assert.deepEqual(fxReadyRows({}), []);
 assert.deepEqual(fxReadyRows(undefined), []);
 assert.deepEqual(fxReadyRows({ build: [{ id: "BL-1", name: "x", triage: { route: 7 } }] })[0].route,
@@ -1045,7 +1057,12 @@ assert.equal(factoryHealth(oldStatus, T).state, "idle");
 assert.deepEqual(oldStatus.board.decide.map(fxReviewCard), [null]);
 assert.deepEqual(fxStaleRows(oldStatus.board), []);
 assert.deepEqual(fxReadyRows(oldStatus.board), [
-  { id: "BL-002", name: "Old build", stage: "build", route: "no route recorded" }]);
+  { id: "BL-002", name: "Old build", stage: "build", route: "no route recorded", decisions: 0,
+    assumptions: 0 }]);
+assert.deepEqual(dxCards(oldStatus.board, T, undefined), []);
+assert.equal(dxCount(oldStatus.board), 0);
+assert.deepEqual(dxShareText(oldStatus.decisions && oldStatus.decisions.shares), []);
+assert.deepEqual(dxPrecedentRows(oldStatus.precedents), []);
 assert.deepEqual(fxShareText(oldStatus.review), []);
 assert.equal(fxDailyText(oldStatus.daily, oldStatus.now, oldStatus.config.stages), null);
 
@@ -1062,5 +1079,215 @@ for (const none of [undefined, null, {}, { parked: "x" }, { parked: [null] }]) {
 }
 assert.deepEqual(fxParkedRows(oldStatus.board), [
   { id: "BL-003", name: "Parked", since: "t", from: null, reason: "x" }]);
+
+/* ---------- fxReviewCard: a too-vague item's card offers no Accept ---------- */
+const vague = fxReviewCard(reviewEntry({ review: { since: "x", reasons: ["too-many-questions"] },
+  questions: { at: "t", screenedAt: "t", tooMany: ["Which widget?", "How fast " + IMG, 7] } }));
+assert.equal(vague.title, "Too many open questions: BL-007 Frobnicate the widget");
+assert.deepEqual(vague.tooMany, ["Which widget?", "How fast " + IMG]);     // the model's text, untouched
+assert.equal(vague.actions.accept, false);
+assert.equal(vague.actions.route, false);
+assert.equal(vague.actions.withoutGroom, false);
+assert.equal(vague.actions.sendBack, true);
+assert.equal(vague.actions.remove, true);
+assert.equal(vague.route, null);
+assert.match(vague.acceptNote, /more than five questions/);
+assert.match(vague.reasons[0], /more than five questions/);
+assert.deepEqual(full.tooMany, []);
+assert.equal(fxReviewCard(reviewEntry({ review: { since: "x", reasons: ["too-many-questions"] } })).tooMany.length, 0);
+
+/* ---------- The Decisions tab: dxDeadlineText ---------- */
+const DNOW = Date.parse("2026-12-19T12:00:00Z");
+const storeOpts = [
+  { key: "b", label: "Use SQLite", leadsTo: "One file, no server to run." },
+  { key: "a", label: "Use Postgres", leadsTo: "A server to run and back up." }];
+const dOpen = { id: "Q1", question: "Which store keeps the rows?", context: "BL-020 keeps rows " + IMG,
+  options: storeOpts, recommended: "b", reversible: true, door: null,
+  raisedAt: "2026-12-18T12:00:00Z", raisedBy: "factory", deadline: "2026-12-20T12:00:00Z" };
+const dDoor = { id: "Q2", question: "Drop the old table?",
+  options: [{ key: "a", label: "Drop it", leadsTo: "The data is gone." },
+            { key: "b", label: "Keep it", leadsTo: "Two tables for a while." }],
+  recommended: "a", reversible: false, door: "database", raisedAt: "2026-12-18T12:00:00Z",
+  raisedBy: "factory", deadline: null };
+const dSuggested = { id: "Q3", question: "Which port?",
+  options: [{ key: "a", label: "8080", leadsTo: "The usual one." },
+            { key: "b", label: "9090", leadsTo: "Free on CI." }],
+  recommended: "a", reversible: true, door: null, raisedAt: "2026-12-18T12:00:00Z",
+  raisedBy: "factory", deadline: "2026-12-19T06:00:00Z",
+  suggested: { precedent: "D-003", option: "b", fits: false } };
+const dByCli = { id: "Q4", question: "Which log level?",
+  options: [{ key: "a", label: "Info", leadsTo: "Quiet." }, { key: "b", label: "Debug", leadsTo: "Loud." }],
+  recommended: "a", reversible: true, door: null, raisedAt: "2026-12-18T12:00:00Z", raisedBy: "factory",
+  deadline: "2026-12-20T12:00:00Z",
+  answer: { option: "b", by: "operator", via: "cli", at: "2026-12-18T13:00:00Z", note: "we need traces",
+            matched: false } };
+const dWritten = { id: "Q5", question: "Is the cache right?", context: "The factory assumed: yes.",
+  options: [], reversible: true, raisedAt: "2026-12-18T14:00:00Z", raisedBy: "operator", deadline: null,
+  answer: { text: "No: keep both caches " + IMG, by: "operator", via: "tab", at: "2026-12-18T14:00:00Z" } };
+const dByPrecedent = { id: "Q1", question: "Which queue?",
+  options: [{ key: "a", label: "Redis", leadsTo: "Another server." }, { key: "b", label: "SQLite", leadsTo: "One file." }],
+  recommended: "b", reversible: true, door: null, raisedAt: "2026-12-19T08:00:00Z", raisedBy: "factory",
+  deadline: "2026-12-21T08:00:00Z",
+  answer: { option: "b", by: "precedent", at: "2026-12-19T08:00:00Z", precedent: "D-001" } };
+const dByDefault = { id: "Q2", question: "Retry how often?",
+  options: [{ key: "a", label: "Three times", leadsTo: "Then give up." }, { key: "b", label: "Forever", leadsTo: "Never give up." }],
+  recommended: "a", reversible: true, door: null, raisedAt: "2026-12-17T08:00:00Z", raisedBy: "factory",
+  deadline: "2026-12-19T08:00:00Z", answer: { option: "a", by: "default", at: "2026-12-19T09:00:00Z" } };
+const dByTelegram = { id: "Q3", question: "Ship on Friday?",
+  options: [{ key: "a", label: "Yes", leadsTo: "Ships now." }, { key: "b", label: "No", leadsTo: "Waits." }],
+  recommended: "b", reversible: true, door: null, raisedAt: "2026-12-18T08:00:00Z", raisedBy: "factory",
+  deadline: "2026-12-20T08:00:00Z",
+  answer: { option: "zz", by: "operator", via: "telegram", at: "2026-12-19T10:00:00Z" } };
+
+assert.equal(dxDeadlineText(dOpen, DNOW, "on"),
+  "If nobody answers by 2026-12-20 12:00 UTC, the factory uses Use SQLite.");
+assert.equal(dxDeadlineText(dOpen, DNOW, "report"),
+  "Waits for your answer. In mode on the factory would use Use SQLite at 2026-12-20 12:00 UTC.");
+assert.equal(dxDeadlineText(dSuggested, DNOW, "report"),
+  "The deadline passed: the factory would have used 8080.");
+assert.equal(dxDeadlineText(dSuggested, DNOW, "on"),
+  "The deadline passed: the factory uses 8080 on its next tick.");
+assert.equal(dxDeadlineText(dDoor, DNOW, "on"), "A one-way door: it waits for you.");
+assert.equal(dxDeadlineText(dDoor, DNOW, "report"), "A one-way door: it waits for you.");
+// A reversible decision with nothing to fall back on waits too.
+assert.equal(dxDeadlineText(Object.assign({}, dOpen, { recommended: "zz" }), DNOW, "on"), "Waits for your answer.");
+assert.equal(dxDeadlineText(Object.assign({}, dOpen, { deadline: null }), DNOW, "on"), "Waits for your answer.");
+assert.equal(dxDeadlineText(null, DNOW, "on"), "A one-way door: it waits for you.");
+// Mode off (or an older server, no mode) speaks as report does.
+assert.equal(dxDeadlineText(dOpen, DNOW, undefined), dxDeadlineText(dOpen, DNOW, "report"));
+
+/* ---------- dxCards: one card per item that has something for the Decisions tab ---------- */
+const deciding = {
+  id: "BL-020", name: "Keep the rows", priority: "high", stageSince: "2026-12-18T12:00:00Z", attempts: {},
+  questions: { at: "2026-12-18T11:00:00Z", run: "r1", screenedAt: "2026-12-18T12:00:00Z", screenRun: "r2",
+               asked: 3, assumed: 1, answered: 1, dropped: 0 },
+  decisions: [dOpen, dDoor, dSuggested, dByCli, dWritten, "junk"],
+  assumptions: [{ question: "Which folder?", answer: "src/db. Where the rest lives.",
+                  source: { kind: "file", ref: "src/db/__init__.py" } },
+                "junk",
+                { question: "Log in JSON?", answer: "Yes. Machines read it.", source: null }],
+};
+const waitingOnly = { id: "BL-021", name: "Only Continue", priority: "low", stageSince: "2026-12-17T09:00:00Z",
+  attempts: {}, questions: { at: "t", screenedAt: "2026-12-17T09:00:00Z", asked: 0, assumed: 0, answered: 0, dropped: 0 } };
+const vagueItem = { id: "BL-022", name: "Too vague", stageSince: "2026-12-16T09:00:00Z",
+  questions: { screenedAt: "t", tooMany: ["a", "b", "c", "d", "e", "f"] },
+  review: { since: "t", reasons: ["too-many-questions"] } };
+const confirmed = { id: "BL-023", name: "Confirmed", stageSince: "2026-12-16T10:00:00Z",
+  questions: { screenedAt: "t" }, confirmedAt: "2026-12-16T11:00:00Z" };
+const notScreened = { id: "BL-027", name: "Not screened", stageSince: "2026-12-16T12:00:00Z",
+  questions: { at: "t", run: "r" } };
+const building = { id: "BL-024", name: "Being built", stageSince: "2026-12-19T09:00:00Z",
+  questions: { screenedAt: "t" }, decisions: [dByPrecedent, dByDefault, dByTelegram], assumptions: [],
+  confirmedAt: "2026-12-19T09:00:00Z", triage: { route: "needs-decisions" } };
+const verifying = { id: "BL-025", name: "Past build", stageSince: "2026-12-15T09:00:00Z",
+  decisions: [dByDefault], assumptions: [{ question: "q", answer: "a", source: null }] };
+const dxBoard = {
+  decide: [deciding, waitingOnly, vagueItem, confirmed, notScreened],
+  build: [building], verify: [verifying],
+  questions: [{ id: "BL-026", name: "Asking", stageSince: "2026-12-14T09:00:00Z" }],
+};
+const cards = dxCards(dxBoard, DNOW, "on");
+assert.deepEqual(cards.map((c) => c.id), ["BL-021", "BL-020", "BL-024"]);    // oldest stageSince first
+
+assert.deepEqual(cards[0], { id: "BL-021", name: "Only Continue", since: "2026-12-17T09:00:00Z",
+  stage: "decide", open: [], settled: [], assumptions: [], canContinue: true });
+
+const c20 = cards[1];
+assert.equal(c20.since, "2026-12-18T12:00:00Z");
+assert.equal(c20.stage, "decide");
+assert.equal(c20.canContinue, false);                       // decisions are still open
+assert.deepEqual(c20.open[0], {
+  id: "Q1", question: "Which store keeps the rows?", context: "BL-020 keeps rows " + IMG,
+  options: [{ key: "b", label: "Use SQLite", leadsTo: "One file, no server to run.", recommended: true },
+            { key: "a", label: "Use Postgres", leadsTo: "A server to run and back up.", recommended: false }],
+  oneWayDoor: false, door: null,
+  deadlineText: "If nobody answers by 2026-12-20 12:00 UTC, the factory uses Use SQLite.",
+  suggestion: null });
+assert.equal(c20.open[1].oneWayDoor, true);
+assert.equal(c20.open[1].door, "database");
+assert.equal(c20.open[1].context, "");
+assert.equal(c20.open[1].deadlineText, "A one-way door: it waits for you.");
+assert.deepEqual(c20.open[2].suggestion, { precedent: "D-003", option: "b", label: "9090", fits: false,
+  text: "Precedent D-003 suggests: 9090 (the screen doubts it fits)." });
+assert.deepEqual(c20.settled, [
+  { id: "Q4", question: "Which log level?", answerText: "Debug. Loud.", byText: "you (command line)",
+    canChange: true, at: "2026-12-18T13:00:00Z", note: "we need traces",
+    options: [{ key: "a", label: "Info", leadsTo: "Quiet.", recommended: true },
+              { key: "b", label: "Debug", leadsTo: "Loud.", recommended: false }] },
+  { id: "Q5", question: "Is the cache right?", answerText: "No: keep both caches " + IMG,
+    byText: "you (in the editor)", canChange: true, at: "2026-12-18T14:00:00Z", note: "", options: [] }]);
+// Numbered as the server counts them: the dicts only, from 1.
+assert.deepEqual(c20.assumptions, [
+  { index: 1, question: "Which folder?", answer: "src/db. Where the rest lives.", source: "file src/db/__init__.py" },
+  { index: 2, question: "Log in JSON?", answer: "Yes. Machines read it.", source: null }]);
+
+const c24 = cards[2];
+assert.equal(c24.stage, "build");
+assert.deepEqual(c24.open, []);
+assert.equal(c24.canContinue, false);
+assert.deepEqual(c24.settled.map((s) => [s.id, s.answerText, s.byText, s.canChange]), [
+  ["Q1", "SQLite. One file.", "precedent D-001", true],
+  ["Q2", "Three times. Then give up.", "the default at its deadline", true],
+  ["Q3", "zz", "you (Telegram)", true]]);                   // an option that is gone: its key
+
+// The deadline text in a card is dxDeadlineText's, in either mode.
+for (const mode of ["on", "report"]) {
+  const got = dxCards({ decide: [deciding] }, DNOW, mode)[0].open.map((o) => o.deadlineText);
+  assert.deepEqual(got, [dOpen, dDoor, dSuggested].map((d) => dxDeadlineText(d, DNOW, mode)), mode);
+}
+// The suggested option's fit: a fitting suggestion says nothing more.
+assert.equal(dxCards({ decide: [Object.assign({}, deciding, { decisions: [Object.assign({}, dSuggested,
+  { suggested: { precedent: "D-003", option: "b", fits: true } })] })] }, DNOW, "on")[0].open[0].suggestion.text,
+  "Precedent D-003 suggests: 9090.");
+// An item with a review card, a confirmed one, an unscreened one, one past build: no card.
+assert.deepEqual(dxCards({ decide: [vagueItem, confirmed, notScreened], verify: [verifying] }, DNOW, "on"), []);
+// An open decision is shown wherever the item stands; it cannot be changed there.
+const strayCards = dxCards({ review: [{ id: "BL-028", name: "Stray", stageSince: "s",
+  decisions: [dOpen, dByCli] }] }, DNOW, "on");
+assert.equal(strayCards.length, 1);
+assert.equal(strayCards[0].settled[0].canChange, false);
+assert.equal(strayCards[0].canContinue, false);
+// Assumptions alone make a card at decide (after Continue they can still be disputed) and at build.
+assert.equal(dxCards({ build: [{ id: "BL-029", name: "n", stageSince: "s",
+  assumptions: [{ question: "q", answer: "a", source: { kind: "commit", ref: "abc1234" } }] }] }, DNOW, "on")[0]
+  .assumptions[0].source, "commit abc1234");
+for (const none of [undefined, null, {}, { decide: "x" }, { decide: [null, 7] }]) {
+  assert.deepEqual(dxCards(none, DNOW, "on"), [], JSON.stringify(none));
+}
+
+/* ---------- dxCount: the tab's badge and the Factory tab's "Needs you" line ---------- */
+assert.equal(dxCount(dxBoard), 4);          // three open on BL-020, BL-021 waits for Continue
+assert.equal(dxCount({ decide: [waitingOnly] }), 1);
+assert.equal(dxCount({ decide: [confirmed, vagueItem, notScreened], build: [building] }), 0);
+assert.equal(dxCount({ review: [{ id: "x", decisions: [dOpen] }] }), 1);
+for (const none of [undefined, null, {}, { decide: "x" }, { decide: [null] }]) {
+  assert.equal(dxCount(none), 0, JSON.stringify(none));
+}
+
+/* ---------- dxShareText: the two shares ---------- */
+assert.deepEqual(dxShareText({ recommended: { agreed: 3, total: 4 }, precedent: { agreed: 1, total: 2 } }), [
+  "Answers that took the recommended option: 3 of 4", "Precedent suggestions you confirmed: 1 of 2"]);
+assert.deepEqual(dxShareText({ recommended: { agreed: 0, total: 0 }, precedent: { agreed: 0, total: 0 } }),
+  ["No decisions answered yet."]);
+assert.deepEqual(dxShareText({ recommended: { agreed: 0, total: 2 }, precedent: { agreed: 0, total: 0 } }), [
+  "Answers that took the recommended option: 0 of 2", "Precedent suggestions you confirmed: none suggested yet"]);
+assert.deepEqual(dxShareText({}), ["No decisions answered yet."]);
+assert.deepEqual(dxShareText(undefined), []);
+assert.deepEqual(dxShareText(null), []);
+
+/* ---------- dxPrecedentRows: the Precedents list ---------- */
+assert.deepEqual(dxPrecedentRows([
+  { id: "D-002", at: "2026-12-18T10:00:00Z", item: "BL-020", question: "Which store?",
+    answer: "Use SQLite. One file.", note: "cheap " + IMG, retiredAt: null },
+  "junk",
+  { id: "D-001", at: "2026-12-17T09:30:00Z", item: "BL-010", question: "Which port?", answer: "8080. Usual.",
+    note: null, retiredAt: "2026-12-18T11:05:00Z" }]), [
+  { id: "D-002", when: "2026-12-18 10:00 UTC", item: "BL-020", question: "Which store?",
+    answer: "Use SQLite. One file.", note: "cheap " + IMG, retired: null },
+  { id: "D-001", when: "2026-12-17 09:30 UTC", item: "BL-010", question: "Which port?", answer: "8080. Usual.",
+    note: "", retired: "2026-12-18 11:05 UTC" }]);
+assert.equal(dxPrecedentRows([{ id: "D-003", at: "not a time", item: "BL-1", question: "q", answer: "a" }])[0].when,
+  "not a time");
+for (const none of [undefined, null, {}, "x"]) assert.deepEqual(dxPrecedentRows(none), [], JSON.stringify(none));
 
 console.log("editor_prompts.test.mjs: all assertions passed");
