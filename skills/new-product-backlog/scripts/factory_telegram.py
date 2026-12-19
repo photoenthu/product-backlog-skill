@@ -83,13 +83,20 @@ def _whole(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def looks_like_token(token) -> bool:
+    """Whether `token` has the token's shape as the client takes it: ASCII
+    letters, digits, colon, underscore and hyphen, nothing that would change
+    the request address."""
+    return isinstance(token, str) and bool(_TOKEN_RE.fullmatch(token)) and token.isascii()
+
+
 def _clean_secret(data):
     """The secret in its one shape, or None when anything it needs is
     missing or of the wrong type."""
     if not isinstance(data, dict) or data.get("version") != SECRET_VERSION:
         return None
     token = data.get("token")
-    if not isinstance(token, str) or not _TOKEN_RE.fullmatch(token) or not token.isascii():
+    if not looks_like_token(token):
         return None
     if not _whole(data.get("senderId")) or not _whole(data.get("chatId")):
         return None
@@ -835,6 +842,12 @@ def _stale(state: dict, now: datetime) -> bool:
     return state["offset"] is not None and not _recent(state["offsetAt"], now)
 
 
+def sendable_offset(state: dict, now: datetime):
+    """The stored offset a read sends now, or None while there is none or it
+    is stale. Every update below it has been handled."""
+    return None if state["offset"] is None or _stale(state, now) else state["offset"]
+
+
 def _store_offset(offset: int, now: datetime) -> None:
     """Store the offset past a handled update. Within OFFSET_STALE_HOURS of
     its last move it only rises; a stale one is replaced, whatever the new
@@ -905,9 +918,9 @@ def read_once(now: datetime, wait: int = 0, timeout=None, end_on_stop: bool = Fa
             if secret is None:
                 return {"handled": 0, "error": "not-set-up"}
             params = {"timeout": wait, "allowed_updates": list(ALLOWED_UPDATES)}
-            state = load_reader_state()
-            if state["offset"] is not None and not _stale(state, now):
-                params["offset"] = state["offset"]
+            offset = sendable_offset(load_reader_state(), now)
+            if offset is not None:
+                params["offset"] = offset
             with _interruptible():
                 updates = call(secret, "getUpdates", params,
                                timeout=wait + SOCKET_SLACK if timeout is None else timeout)

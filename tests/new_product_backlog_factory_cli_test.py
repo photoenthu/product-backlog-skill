@@ -982,5 +982,187 @@ class FactoryPrecedentsCliTest(_Decisions):
         self.assertIn("precedents.json is not valid JSON", r.stderr)
 
 
+TOKEN = "123456789:AAH-fake_TOKEN-for-tests-only"
+
+
+class FactoryTelegramCliTest(_Cli):
+    """`factory telegram <backlog> setup | test | status | install | uninstall
+    | poll`. HOME is a temporary folder, so no real plist is ever read and
+    launchctl is never asked; install and uninstall run in-process with a
+    fake launchctl."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.machine = self.root / "machine"
+        self.env["HOME"] = str(self.home)
+
+    def telegram(self, *args, path=None, **kw):
+        return subprocess.run([sys.executable, str(CLI), "factory", "telegram",
+                               str(path or self.path), *args], capture_output=True, text=True,
+                              env=self.env, **kw)
+
+    def put_secret(self):
+        self.machine.mkdir(exist_ok=True)
+        secret = self.machine / "telegram.json"
+        secret.write_text(json.dumps({"version": 1, "token": TOKEN, "senderId": 4242,
+                                      "chatId": 4242, "botUsername": "factory_test_bot",
+                                      "api": "http://127.0.0.1:9"}))
+        os.chmod(secret, 0o600)
+
+    def notify(self, mode):
+        cfg = factory_store.load_config(self.path)
+        cfg["notify"]["telegram"] = mode
+        factory_store.save_config(self.path, cfg)
+
+    def test_status(self):
+        r = self.telegram("status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[:2], [
+            f"bot: none is set up; run: factory telegram {self.path} setup",
+            "reader job: not installed"])
+        self.put_secret()
+        r = self.telegram("status")
+        self.assertEqual(r.stdout.splitlines()[0], "bot: @factory_test_bot")
+        self.assertNotIn(TOKEN, r.stdout + r.stderr)
+
+    def test_status_poll_and_uninstall_take_a_backlog_that_is_gone(self):
+        gone = self.root / "gone" / "docs" / "backlog" / "product-backlog.json"
+        r = self.telegram("status", path=gone)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(gone.parent.exists())
+        with mock.patch.dict(os.environ, {"HOME": str(self.home),
+                                          "BACKLOG_FACTORY_MACHINE_DIR": str(self.machine)}):
+            import factory_install
+            calls = []
+            real = factory_install.uninstall_reader
+
+            def uninstalling(run=None, home=None):
+                return real(run=lambda argv, **kw: calls.append(argv) or
+                            subprocess.CompletedProcess(argv, 0, "", ""), home=self.home)
+
+            with mock.patch.object(factory_install, "uninstall_reader",
+                                   side_effect=uninstalling), \
+                    mock.patch("sys.stdout"):
+                self.assertEqual(backlog.main(["factory", "telegram", str(gone), "uninstall"]), 0)
+        self.assertFalse(gone.parent.exists())
+
+    def test_setup_outside_a_terminal_is_one_line(self):
+        r = self.telegram("setup", stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
+        self.assertIn("your own terminal", r.stderr)
+        self.assertFalse((self.machine / "telegram.json").exists())
+
+    def test_test_without_a_bot_is_one_line(self):
+        r = self.telegram("test")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.strip(),
+                         f"error: no bot is set up: run `factory telegram {self.path} setup` first")
+
+    def test_install_without_a_bot_is_refused(self):
+        r = self.telegram("install")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no Telegram bot is set up", r.stderr)
+        self.assertFalse((self.home / "Library").exists())
+
+    def in_process(self, op):
+        import factory_install
+        calls = []
+
+        def run(argv, **kw):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        real_install, real_uninstall = factory_install.install_reader, \
+            factory_install.uninstall_reader
+        out = []
+        with mock.patch.dict(os.environ, {"HOME": str(self.home),
+                                          "BACKLOG_FACTORY_MACHINE_DIR": str(self.machine)}), \
+                mock.patch.object(factory_install, "install_reader",
+                                  side_effect=lambda run_=None, home=None, backlog_path=None:
+                                  real_install(run=run, home=self.home,
+                                               backlog_path=backlog_path)), \
+                mock.patch.object(factory_install, "uninstall_reader",
+                                  side_effect=lambda run_=None, home=None:
+                                  real_uninstall(run=run, home=self.home)), \
+                mock.patch("builtins.print", side_effect=lambda *a, **k: out.append(a[0])):
+            code = backlog.main(["factory", "telegram", str(self.path), op])
+        return code, out, calls
+
+    def test_install_and_uninstall(self):
+        self.put_secret()
+        plist = self.home / "Library" / "LaunchAgents" / "com.product-backlog.factory.telegram.plist"
+        code, out, calls = self.in_process("install")
+        self.assertEqual(code, 0)
+        self.assertEqual(out, [f"installed and loaded: {plist}"])
+        self.assertEqual([c[1] for c in calls], ["bootout", "bootstrap"])
+        self.assertTrue(plist.exists())
+        code, out, calls = self.in_process("uninstall")
+        self.assertEqual((code, out), (0, ["removed"]))
+        self.assertFalse(plist.exists())
+        code, out, calls = self.in_process("uninstall")
+        self.assertEqual((code, out), (0, ["no reader job was installed"]))
+
+    def test_poll_trims_its_log_and_ends_on_sigterm(self):
+        import select
+        import signal
+        self.machine.mkdir(exist_ok=True)
+        log = self.machine / "telegram.log"
+        log.write_bytes(b"x" * (factory.LAUNCHD_LOG_MAX + 10))
+        gone = self.root / "gone" / "docs" / "backlog" / "product-backlog.json"
+        proc = subprocess.Popen([sys.executable, str(CLI), "factory", "telegram", str(gone),
+                                 "poll"], stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                text=True, env=self.env)
+        try:
+            ready, _, _ = select.select([proc.stderr], [], [], 30)
+            self.assertTrue(ready, "poll said nothing")
+            self.assertEqual(proc.stderr.readline().strip(),
+                             "factory telegram: no bot is set up; looking again every 60 seconds")
+            self.assertEqual(log.stat().st_size, factory.LAUNCHD_LOG_KEEP)
+            proc.send_signal(signal.SIGTERM)
+            self.assertEqual(proc.wait(timeout=30), 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stderr.close()
+        self.assertFalse(gone.parent.exists())
+
+    def test_an_unknown_op_is_a_usage_error(self):
+        r = self.telegram("explode")
+        self.assertEqual(r.returncode, 2)
+
+    def test_the_help_names_the_six_forms(self):
+        r = _run("factory", "telegram", "--help", env=self.env)
+        for op in ("setup", "test", "status", "install", "uninstall", "poll"):
+            self.assertIn(op, r.stdout)
+
+    def test_factory_status_has_a_telegram_line_when_notify_is_on(self):
+        self.assertFalse(any(line.startswith("telegram:") for line in self.ok("status").splitlines()))
+        self.notify("on")
+        self.assertIn(f"telegram: on, but no bot is set up; run: factory telegram {self.path} setup",
+                      self.ok("status").splitlines())
+        self.put_secret()
+        state = self.path.parent / "factory" / "state.json"
+        state.write_text(json.dumps({"notified": {
+            "decisions": {}, "alerts": {}, "error": "sending to Telegram: flood",
+            "readError": "reading Telegram: conflict"}}))
+        lines = self.ok("status").splitlines()
+        self.assertIn("telegram: on, @factory_test_bot; last send error: sending to Telegram: "
+                      "flood; last read error: reading Telegram: conflict", lines)
+        self.assertEqual(lines[-1].split(":")[0], "items")
+        self.assertNotIn(TOKEN, "\n".join(lines))
+
+    def test_factory_status_names_a_stop_for_every_factory_while_switched_off(self):
+        self.machine.mkdir(exist_ok=True)
+        (self.machine / "stop").write_text('{"at": "2026-12-19T09:00:00Z", "by": "telegram"}')
+        lines = self.ok("status").splitlines()
+        self.assertEqual(lines[:2], ["factory: off",
+                                     "stop: stopped by telegram (the stop applies to every "
+                                     "factory on this computer)"])
+
+
 if __name__ == "__main__":
     unittest.main()

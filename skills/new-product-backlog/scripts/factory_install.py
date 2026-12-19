@@ -9,6 +9,10 @@ upgrade moves the copy: the launcher follows it, the job does not break.
 Changing `tickMinutes` needs a re-install.
 Installing or uninstalling while a run is going ends the tick, and the run is
 ended by the project's next tick.
+
+The Telegram reader has one job per computer (READER_LABEL), kept alive by
+launchd. Its launcher (`telegram-v<LAUNCHER_VERSION>.py`) carries the same
+choose_copy text as the tick's and runs `factory telegram <backlog> poll`.
 """
 from __future__ import annotations
 
@@ -29,6 +33,7 @@ import factory_events as events
 import factory_machine as machine
 import factory_runner
 import factory_store as store
+import factory_telegram as telegram
 import prioritize
 
 LABEL_PREFIX = "com.product-backlog.factory."
@@ -40,12 +45,11 @@ LAUNCHER_VERSION = 1
 # Versioned, so that a later launcher never rewrites the one other projects' jobs run.
 LAUNCHER_NAME = f"tick-v{LAUNCHER_VERSION}.py"
 
-# The launcher is what finds the plugin, so it imports nothing from it and
-# carries its own copy of choose_copy(); a test runs both on the same cases.
-LAUNCHER_SOURCE = '''\
-"""The factory's launchd entry point. Run as: tick-v1.py <backlog> <installed_from>.
-Finds the right backlog.py (it moves when the plugin upgrades) and runs
-`factory tick <backlog>` with it. Written by `factory launchd ... install`."""
+# The launchers are what find the plugin, so they import nothing from it and
+# carry their own copy of choose_copy(), the one block below; a test runs
+# every copy on the same cases. The tick's text is pinned by a test (its
+# sha256): installed jobs run it, so it changes only with LAUNCHER_VERSION.
+CHOOSE_COPY_SOURCE = '''\
 import hashlib
 import os
 import re
@@ -69,7 +73,13 @@ def choose_copy(installed_from, home):
             if best is None or key > best[0]:
                 best = (key, str(found))
     return best[1] if best else (installed_from if exists else None)
+'''
 
+LAUNCHER_SOURCE = '''\
+"""The factory's launchd entry point. Run as: tick-v1.py <backlog> <installed_from>.
+Finds the right backlog.py (it moves when the plugin upgrades) and runs
+`factory tick <backlog>` with it. Written by `factory launchd ... install`."""
+''' + CHOOSE_COPY_SOURCE + '''
 
 def main():
     backlog, installed_from = sys.argv[1], sys.argv[2]
@@ -93,9 +103,40 @@ if __name__ == "__main__":
     main()
 '''
 
+READER_LABEL = LABEL_PREFIX + "telegram"
+READER_LAUNCHER_NAME = f"telegram-v{LAUNCHER_VERSION}.py"
+READER_LOG_NAME = "telegram.log"
+READER_THROTTLE_SECONDS = 30       # launchd waits this long before starting it again
+
+READER_LAUNCHER_SOURCE = '''\
+"""The Telegram reader's launchd entry point. Run as: telegram-v1.py <backlog>
+<installed_from>. Finds the right backlog.py (it moves when the plugin
+upgrades) and runs `factory telegram <backlog> poll` with it. Written by
+`factory telegram ... install`."""
+''' + CHOOSE_COPY_SOURCE + '''
+
+def main():
+    backlog, installed_from = sys.argv[1], sys.argv[2]
+    chosen = choose_copy(installed_from, Path.home())
+    if chosen is None:
+        print('factory telegram launcher: no copy of backlog.py was found; run "factory '
+              + 'telegram ' + backlog + ' install" again', file=sys.stderr)
+        sys.exit(1)
+    print("factory telegram launcher: running " + chosen, flush=True)
+    os.execv(sys.executable, [sys.executable, chosen, "factory", "telegram", backlog, "poll"])
+
+
+if __name__ == "__main__":
+    main()
+'''
+
 
 def launcher_path() -> Path:
     return machine.machine_dir() / LAUNCHER_NAME
+
+
+def reader_launcher_path() -> Path:
+    return machine.machine_dir() / READER_LAUNCHER_NAME
 
 
 def choose_copy(installed_from, home):
@@ -118,14 +159,16 @@ def choose_copy(installed_from, home):
     return best[1] if best else (installed_from if exists else None)
 
 
-def _write_launcher() -> Path:
-    """The launcher file, written atomically (a tick may be reading it)."""
-    target = launcher_path()
+def _write_launcher(target=None, source=LAUNCHER_SOURCE) -> Path:
+    """A launcher file (the tick's by default), written atomically (a tick
+    may be reading it)."""
+    target = target or launcher_path()
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp = tempfile.mkstemp(dir=str(target.parent), prefix=".tick-", suffix=".tmp")
+    prefix = "." + target.name.split("-")[0] + "-"
+    fd, temp = tempfile.mkstemp(dir=str(target.parent), prefix=prefix, suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(LAUNCHER_SOURCE)
+            handle.write(source)
         os.chmod(temp, 0o644)
         os.replace(temp, target)
     except BaseException:
@@ -225,6 +268,150 @@ def uninstall(backlog_path, run=subprocess.run, home=None) -> bool:
         return True
     except FileNotFoundError:
         return False
+
+
+# ------------------------------------------------- the Telegram reader's job ----
+
+def reader_plist_path(home=None) -> Path:
+    base = Path(home) if home is not None else Path.home()
+    return base / "Library" / "LaunchAgents" / (READER_LABEL + ".plist")
+
+
+def reader_log_path() -> Path:
+    return machine.machine_dir() / READER_LOG_NAME
+
+
+def reader_plist(backlog_path, script=None, python=None) -> dict:
+    """The reader's launchd job as a dict: one per computer, kept alive,
+    started again no sooner than READER_THROTTLE_SECONDS after it ends.
+    `backlog_path` is only the path its command line carries (the reader
+    serves every registered project); it need not exist."""
+    script = script or str(Path(__file__).resolve().parent / "backlog.py")
+    log = str(reader_log_path())
+    return {
+        "Label": READER_LABEL,
+        "ProgramArguments": [python or _python(), str(reader_launcher_path()),
+                             str(Path(backlog_path).resolve()), str(script)],
+        "KeepAlive": True,
+        "ThrottleInterval": READER_THROTTLE_SECONDS,
+        "RunAtLoad": True,
+        "ProcessType": "Background",
+        "StandardOutPath": log,
+        "StandardErrorPath": log,
+        "EnvironmentVariables": job_env(),
+    }
+
+
+def install_reader(run=subprocess.run, home=None, backlog_path=None) -> Path:
+    """Write the reader's launcher and plist and (re)load the job. Refused
+    while no bot is set up. Touches no tick job. Returns the plist's path."""
+    if backlog_path is None:
+        raise core.BacklogError("install_reader needs the backlog path")
+    if telegram.load_secret() is None:
+        raise core.BacklogError(f"no Telegram bot is set up: run `factory telegram "
+                                f"{backlog_path} setup` first")
+    _write_launcher(reader_launcher_path(), READER_LAUNCHER_SOURCE)
+    target = reader_plist_path(home)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(plistlib.dumps(reader_plist(backlog_path)))
+    domain = f"gui/{os.getuid()}"
+    # Unload an earlier copy first; failing because none was loaded is fine.
+    run(["launchctl", "bootout", f"{domain}/{READER_LABEL}"], capture_output=True, text=True)
+    loaded = run(["launchctl", "bootstrap", domain, str(target)],
+                 capture_output=True, text=True)
+    if loaded.returncode:
+        why = (loaded.stderr or loaded.stdout or "").strip() or f"exit {loaded.returncode}"
+        raise core.BacklogError(f"launchctl could not load the reader job: {why}")
+    return target
+
+
+def uninstall_reader(run=subprocess.run, home=None) -> bool:
+    """Unload the reader's job and remove its plist. True if there was one.
+    The launcher file and the secret stay."""
+    run(["launchctl", "bootout", f"gui/{os.getuid()}/{READER_LABEL}"],
+        capture_output=True, text=True)
+    try:
+        reader_plist_path(home).unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+READER_LOADED = "loaded"
+READER_ABSENT = "not installed"
+
+
+def reader_status(run=subprocess.run, home=None) -> str:
+    """The reader job in a few words: READER_ABSENT (launchctl is not
+    asked), READER_LOADED, or what is wrong with it."""
+    target = reader_plist_path(home)
+    if not target.exists():
+        return READER_ABSENT
+    try:
+        installed = plistlib.loads(target.read_bytes())
+        args = installed["ProgramArguments"]
+        usable = (isinstance(args, list) and len(args) >= 4
+                  and all(isinstance(a, str) for a in args))
+    except Exception:                       # any damage means "install it again"
+        usable = False
+    if not usable:
+        return "installed, but its plist cannot be read"
+    try:
+        text = Path(args[1]).read_text(encoding="utf-8")
+    except OSError:
+        text = None
+    if text is None or f"LAUNCHER_VERSION = {LAUNCHER_VERSION}\n" not in text:
+        return "installed, but its launcher file is missing or out of date"
+    if choose_copy(args[3], Path(home) if home is not None else Path.home()) is None:
+        return "installed, but no copy of backlog.py can be found"
+    try:
+        shown = run(["launchctl", "print", f"gui/{os.getuid()}/{READER_LABEL}"],
+                    capture_output=True, text=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        return "installed, but launchctl print did not answer within 10 seconds"
+    except OSError as e:
+        return f"installed, but launchctl could not be run ({e.strerror or type(e).__name__})"
+    return READER_LOADED if shown.returncode == 0 else "installed but not loaded"
+
+
+def _telegram_checks(add, path, cfg, config_ok, state, run, home) -> None:
+    """The `telegram` line, when this project's notify.telegram is on or a
+    secret exists, and the `stop-everywhere` line, when the stop for every
+    factory on this computer is set. Neither reaches Telegram."""
+    notify_on = config_ok and cfg["notify"]["telegram"] == "on"
+    try:
+        exists = not store.machine_escaped() and telegram.secret_path().exists()
+    except OSError:
+        exists = True                       # secret_problem names it
+    if notify_on or exists:
+        problem = telegram.secret_problem()
+        secret = telegram.load_secret()
+        if problem is not None:
+            add("telegram", False, problem)
+        elif secret is None:
+            add("telegram", False, f"notify.telegram is on but no bot is set up; run: "
+                                   f"backlog.py factory telegram {path} setup")
+        else:
+            detail = f"set up for @{secret.get('botUsername') or 'the bot'}; "
+            job = reader_status(run, home)
+            if job == READER_LOADED:
+                detail += "the reader job is loaded"
+            else:
+                detail += (f"the reader job is {job}: each tick reads instead; answers can "
+                           f"take up to {cfg['tickMinutes']} minutes (install it with: "
+                           f"backlog.py factory telegram {path} install)")
+            if not notify_on:
+                detail += "; notify.telegram is off in this project"
+            notified = state.get("notified") or {}
+            for key, name in (("error", "last send error"), ("readError", "last read error")):
+                if isinstance(notified.get(key), str):
+                    detail += f"; {name}: {notified[key]}"
+            add("telegram", True, detail)
+    stop = store.machine_stopped()
+    if stop is not None:
+        add("stop-everywhere", False,
+            f"stopped by {stop.get('by')} at {stop.get('at') or 'an unknown time'} for every "
+            f"factory on this computer; nothing starts until: backlog.py factory resume {path}")
 
 
 def _check_job(add, run, path, cfg, target, home=None) -> None:
@@ -439,7 +626,8 @@ def doctor(backlog_path, probe: bool = False, runner=None, home=None,
     {"name", "ok", "detail"}, and with a valid config the front half's lines
     after the config check: `stages` always, `goals` and `git` only when they
     fail (see _stage_checks). After login, `commit` only when the launcher's
-    last commit was refused (state["commitFailed"]). With `probe`, the login check starts one real
+    last commit was refused (state["commitFailed"]). After usage, `telegram`
+    and `stop-everywhere` when they apply (_telegram_checks). With `probe`, the login check starts one real
     headless run now, in the launchd job's environment (job_env), and records
     it like a tick's probe; without, it reports the last probe. The login
     check fails while the factory is on hold."""
@@ -528,4 +716,5 @@ def doctor(backlog_path, probe: bool = False, runner=None, home=None,
             "git hooks and commit signing under launchd)")
 
     _usage_check(add, state.get("probe"))
+    _telegram_checks(add, path, cfg, config_ok, state, run, home)
     return checks

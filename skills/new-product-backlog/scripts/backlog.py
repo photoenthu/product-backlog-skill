@@ -42,6 +42,8 @@ Subcommands:
   factory precedents <path> [--retire D-NNN] [--json]
   factory doctor <path> [--probe]      (is this project ready? --probe starts one real run)
   factory launchd <path> install|uninstall|print
+  factory telegram <path> setup|test|status|install|uninstall|poll
+       (the computer's Telegram bot: set it up, try it, its reader job)
   --version
 """
 from __future__ import annotations
@@ -165,9 +167,30 @@ def _daily_lines(status: dict) -> list:
     return lines
 
 
-def _factory_lines(status: dict) -> list:
+def _telegram_line(status: dict, path) -> list:
+    """The `telegram:` line of `factory status`, while this project's
+    notify.telegram is on: the bot, or that none is set up, and the last
+    send and read errors. The client is imported only then."""
+    if (status["config"].get("notify") or {}).get("telegram") != "on":
+        return []
+    import factory_telegram
+    secret = factory_telegram.load_secret()
+    where = path if path is not None else "<path>"
+    if secret is None:
+        line = f"telegram: on, but no bot is set up; run: factory telegram {where} setup"
+    else:
+        line = f"telegram: on, @{secret.get('botUsername') or '(name unknown)'}"
+    notified = status["state"].get("notified") or {}
+    for key, name in (("error", "last send error"), ("readError", "last read error")):
+        if isinstance(notified.get(key), str):
+            line += f"; {name}: {_one_line(notified[key], 300)}"
+    return [line]
+
+
+def _factory_lines(status: dict, path=None) -> list:
     """`factory status` for a person: the head, the last tick, the day's
-    jobs, the probe, the account's windows, this week's spend and the items."""
+    jobs, the probe, the account's windows, this week's spend, Telegram and
+    the items."""
     import factory
     cfg, state = status["config"], status["state"]
     run = state.get("run")
@@ -190,7 +213,10 @@ def _factory_lines(status: dict) -> list:
         head = "waiting for budget, " + (state["refused"].get("detail") or "")
     else:
         head = "idle"
-    lines = [f"factory: {head}", f"last tick: {state.get('lastTick') or 'never'}"]
+    lines = [f"factory: {head}"]
+    if status["stopped"] and head != factory.stop_summary(status["stopped"]):
+        lines.append("stop: " + factory.stop_summary(status["stopped"]))
+    lines.append(f"last tick: {state.get('lastTick') or 'never'}")
     lines += _daily_lines(status)
     probe = state.get("probe")
     if not probe:
@@ -226,6 +252,7 @@ def _factory_lines(status: dict) -> list:
     if failed:
         lines.append(f"commit: FAILED at {failed.get('at')}: {failed['reason']} (the backlog's "
                      "changes stay uncommitted until a launcher commit succeeds)")
+    lines += _telegram_line(status, path)
     counts = ", ".join(f"{stage} {len(items)}" for stage, items in status["board"].items())
     lines.append("items: " + (counts or "none in the factory"))
     return lines
@@ -345,7 +372,8 @@ def _factory(args, path: Path) -> int:
 
     if action == "status":
         status = factory.status(path)
-        print(json.dumps(status, indent=2) if args.json else "\n".join(_factory_lines(status)))
+        print(json.dumps(status, indent=2) if args.json
+              else "\n".join(_factory_lines(status, path)))
         return 0
 
     if action == "stop":
@@ -511,8 +539,42 @@ def _factory(args, path: Path) -> int:
         print("removed" if factory_install.uninstall(path) else "no job was installed")
         return 0
 
+    if action == "telegram":
+        return _telegram(args.op, path)
+
     print(f"unknown factory action: {action}", file=sys.stderr)
     return 2
+
+
+def _telegram(op: str, path: Path) -> int:
+    """`factory telegram <path> <op>`. Raises BacklogError for main() to
+    report. `status`, `uninstall` and `poll` work for a backlog that is not
+    there: the reader serves every registered project."""
+    import factory_install
+    if op == "poll":
+        import factory
+        import factory_telegram
+        try:                            # the tick's limits for launchd's log
+            factory._trim(factory_install.reader_log_path())
+        except OSError as e:
+            print(f"factory telegram: the log could not be trimmed "
+                  f"({e.strerror or type(e).__name__})", file=sys.stderr)
+        factory_telegram.poll()
+        return 0
+    if op == "install":
+        print(f"installed and loaded: {factory_install.install_reader(backlog_path=path)}")
+        return 0
+    if op == "uninstall":
+        print("removed" if factory_install.uninstall_reader() else "no reader job was installed")
+        return 0
+    import factory_telegram_setup
+    if op == "setup":
+        return 0 if factory_telegram_setup.setup(path) else 1
+    if op == "test":
+        checks = factory_telegram_setup.live_test(path)
+        return 1 if any(check["ok"] is False for check in checks) else 0
+    print("\n".join(factory_telegram_setup.status_lines(path)))
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -612,6 +674,17 @@ def build_parser() -> argparse.ArgumentParser:
                     help="start one real headless run now to check the login")
     fp = fsub.add_parser("launchd"); fp.add_argument("path")
     fp.add_argument("op", choices=("install", "uninstall", "print"))
+    fp = fsub.add_parser(
+        "telegram", help="the computer's Telegram bot: set it up, try it, run its reader",
+        description="One Telegram bot per computer, shared by every project's factory. "
+                    "setup: read the bot's token (never shown) and confirm your account, "
+                    "in your own terminal. test: try a message, a button press and an edit "
+                    "on Telegram and record what it does. status: the bot, the secret, the "
+                    "reader job and this project's settings. install / uninstall: the "
+                    "reader's launchd job (one per computer). poll: the reader's loop, what "
+                    "the job runs.")
+    fp.add_argument("path")
+    fp.add_argument("op", choices=("setup", "test", "status", "install", "uninstall", "poll"))
     return p
 
 

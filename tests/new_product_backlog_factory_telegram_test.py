@@ -3,6 +3,7 @@ state, and button data. No test reaches Telegram: every call goes to the
 local fake in tests/fake_telegram.py, or is refused before any network."""
 import json
 import os
+import re
 import socket
 import stat
 import subprocess
@@ -36,6 +37,7 @@ import factory_events as events  # noqa: E402
 import factory_machine as machine  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_telegram as telegram  # noqa: E402
+import factory_telegram_setup as tsetup  # noqa: E402
 from fake_telegram import FakeTelegram, TOKEN  # noqa: E402
 
 NOW = datetime(2026, 12, 19, 9, 0, 0, tzinfo=timezone.utc)
@@ -1529,6 +1531,440 @@ class PollTest(Machine):
         thread.join(timeout=10)
         self.assertEqual(done, [True])
         self.assertIs(signal.getsignal(signal.SIGTERM), before)
+
+
+# ------------------------------------------- set-up, the live test, status ----
+
+COMPLETE = "Set-up is complete. Decisions from the backlog factory will arrive here."
+CONTROL = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+class Clock:
+    """An injected clock: each call returns the time and moves it on by
+    `step` seconds; sleep() moves it on by the seconds asked."""
+
+    def __init__(self, start=NOW, step=0):
+        self.now, self.step = start, step
+
+    def __call__(self):
+        current = self.now
+        self.now += timedelta(seconds=self.step)
+        return current
+
+    def sleep(self, seconds):
+        self.now += timedelta(seconds=seconds)
+
+
+def fake_run(calls, fail=()):
+    def run(argv, **kwargs):
+        calls.append(list(argv))
+        code = 1 if argv[1] in fail else 0
+        return subprocess.CompletedProcess(argv, code, "", "boom" if code else "")
+    return run
+
+
+class Operator(Fake):
+    """A backlog, and scripted answers for the operator's terminal."""
+
+    def setUp(self):
+        super().setUp()
+        self.path = self.base / "proj" / "docs" / "backlog" / "product-backlog.json"
+        core.init(self.path)
+        self.lines, self.prompts = [], []
+        for name in ("SETUP_POLL_SECONDS", "PRESS_POLL_SECONDS", "TWO_READERS_POLL"):
+            patcher = mock.patch.object(tsetup, name, 0)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def said(self):
+        return "\n".join(self.lines + self.prompts)
+
+    def assert_no_token(self, *more):
+        for text in (self.said(),) + more:
+            self.assertNotIn(TOKEN, text)
+            self.assertNotIn(TOKEN.split(":")[1], text)
+
+
+class SetupTest(Operator):
+    def setup_bot(self, *answers, token=TOKEN, clock=None, isatty=True, wait=120):
+        answers = list(answers)
+
+        def ask(prompt):
+            self.prompts.append(prompt)
+            return answers.pop(0)
+
+        def secret_in(prompt):
+            self.prompts.append(prompt)
+            return token
+
+        return tsetup.setup(self.path, ask=ask, secret_in=secret_in, out=self.lines.append,
+                            now=clock or Clock(step=1), wait_seconds=wait, api=self.fake.api,
+                            isatty=lambda: isatty)
+
+    def refused(self, *answers, **kw):
+        with self.assertRaises(core.BacklogError) as ctx:
+            self.setup_bot(*answers, **kw)
+        self.assert_no_token(str(ctx.exception))
+        return str(ctx.exception)
+
+    def assert_nothing_saved(self):
+        self.assertFalse(telegram.secret_path().exists())
+        state = telegram.load_reader_state()
+        self.assertEqual((state["offset"], state["projects"]), (None, {}))
+        self.assertEqual(self.fake.sent, [])
+
+    def test_a_confirmed_sender_is_stored_with_the_offset_and_the_project(self):
+        update = self.fake.push_message(4242, 5151, "hello", date=NOW.timestamp(),
+                                        username="the_operator")
+        self.assertTrue(self.setup_bot("y"))
+        self.assertEqual(telegram.load_secret(), {
+            "version": 1, "token": TOKEN, "senderId": 4242, "chatId": 5151,
+            "botUsername": "factory_test_bot", "api": self.fake.api})
+        self.assertEqual(stat.S_IMODE(telegram.secret_path().stat().st_mode), 0o600)
+        state = telegram.load_reader_state()
+        self.assertEqual(state["offset"], update + 1)
+        store.parse_iso(state["offsetAt"])                      # written beside it
+        self.assertEqual(list(state["projects"]), [store.project_key(self.path)])
+        self.assertEqual([(m["chat_id"], m["text"]) for m in self.fake.sent],
+                         [(5151, COMPLETE)])
+        said = self.said()
+        self.assertIn("Send any message to @factory_test_bot now", said)
+        self.assertIn("Operator (@the_operator), id 4242", said)
+        self.assertEqual(self.prompts[-1], "Is this you? [y/N] ")
+        for step in (f"factory telegram {self.path} install",
+                     f"factory telegram {self.path} test", "notify.telegram"):
+            self.assertIn(step, said)
+        self.assert_no_token(json.dumps(state))
+
+    def test_the_token_is_read_without_showing_it(self):
+        self.fake.push_message(4242, 4242, "hello", date=NOW.timestamp())
+        self.setup_bot("y")
+        self.assertIn("not shown", self.prompts[0])
+        self.assert_no_token()
+
+    def test_no_saves_nothing_and_says_so(self):
+        self.fake.push_message(4242, 4242, "hello", date=NOW.timestamp())
+        self.assertFalse(self.setup_bot("n"))
+        self.assert_nothing_saved()
+        self.assertIn("Nothing was saved", self.said())
+
+    def test_a_token_that_does_not_look_like_one_is_refused_before_any_call(self):
+        with mock.patch.object(telegram, "call", side_effect=AssertionError("called")):
+            why = self.refused(token="not a token!")
+        self.assertIn("that does not look like a bot token", why)
+        self.assertNotIn("not a token!", why + self.said())
+        self.assert_nothing_saved()
+
+    def test_a_token_telegram_refuses(self):
+        why = self.refused(token="999:WRONG-token")
+        self.assertIn("not accepted", why)
+        self.assertNotIn("WRONG-token", why + self.said())
+        self.assert_nothing_saved()
+
+    def test_nobody_writes_in_time(self):
+        why = self.refused(clock=Clock(step=30))
+        self.assertIn("nobody wrote to @factory_test_bot within 120 seconds", why)
+        self.assertIn("nothing was saved", why)
+        self.assert_nothing_saved()
+
+    def test_refused_while_the_reader_lock_is_held(self):
+        with telegram.reader_lock() as held:
+            self.assertTrue(held)
+            why = self.refused()
+        self.assertTrue(why.startswith(
+            f"the reader job is running: run `factory telegram {self.path} uninstall` first"),
+            why)
+        self.assertEqual(self.prompts, [])
+
+    def test_the_lock_is_held_for_the_whole_set_up(self):
+        held = []
+        self.fake.push_message(4242, 4242, "hello", date=NOW.timestamp())
+
+        def ask(prompt):
+            with telegram.reader_lock() as free:
+                held.append(free)
+            return "y"
+
+        tsetup.setup(self.path, ask=ask, secret_in=lambda prompt: TOKEN, out=self.lines.append,
+                     now=Clock(step=1), api=self.fake.api, isatty=lambda: True)
+        self.assertEqual(held, [False])
+
+    def test_refused_outside_a_terminal(self):
+        why = self.refused(isatty=False)
+        self.assertIn("your own terminal", why)
+        self.assertEqual(self.prompts, [])
+
+    def test_refused_for_a_backlog_that_is_not_there(self):
+        self.path = self.base / "gone" / "docs" / "backlog" / "product-backlog.json"
+        why = self.refused()
+        self.assertIn("no backlog at", why)
+
+    def test_a_bot_already_set_up_is_replaced_only_when_asked(self):
+        telegram.save_secret(secret(api=self.fake.api, botUsername="old_bot"))
+        self.assertFalse(self.setup_bot("n"))
+        self.assertIn("@old_bot", self.said())
+        self.assertEqual(self.prompts, ["Replace it? [y/N] "])
+        self.assertEqual(telegram.load_secret()["botUsername"], "old_bot")
+        self.fake.push_message(4242, 4242, "hello", date=NOW.timestamp())
+        self.assertTrue(self.setup_bot("y", "y"))
+        self.assertEqual(telegram.load_secret()["botUsername"], "factory_test_bot")
+
+    def test_old_messages_and_groups_are_skipped_and_confirmed(self):
+        self.fake.push_message(1111, 1111, "old", date=(NOW - timedelta(hours=1)).timestamp())
+        self.fake.push_message(2222, -100, "in a group", chat_type="group",
+                               date=NOW.timestamp())
+        self.fake.push_message(3333, 3333, "a moment ago", date=(NOW - timedelta(seconds=50)).timestamp())
+        self.assertTrue(self.setup_bot("y"))
+        said = self.said()
+        self.assertIn("id 3333", said)
+        self.assertNotIn("1111", said)
+        self.assertNotIn("2222", said)
+        self.assertEqual(len([line for line in self.lines
+                              if line.startswith("A message came from a group")]), 1)
+        self.assertIn("private chat", [line for line in self.lines
+                                       if line.startswith("A message came from a group")][0])
+        self.assertEqual(telegram.load_reader_state()["offset"], 4)
+        self.assertEqual(telegram.load_secret()["senderId"], 3333)
+
+    def test_names_are_one_line_and_cut(self):
+        self.fake.push_message(4242, 4242, "hello", date=NOW.timestamp(),
+                               first_name="\x1b[31mEvil\u2028Name" + "x" * 100,
+                               username="a\nb")
+        self.setup_bot("n")
+        shown = [line for line in self.lines if "id 4242" in line]
+        self.assertEqual(len(shown), 1)
+        self.assertIsNone(CONTROL.search(shown[0]))
+        self.assertNotIn("x" * 64, shown[0])
+        self.assertIn("x" * 50, shown[0])
+
+    def test_the_secret_stays_when_the_bot_cannot_write_to_the_chat(self):
+        self.fake.push_message(4242, 4242, "hello", date=NOW.timestamp())
+        self.fake.fail_next("sendMessage", 403, "Forbidden: bot was blocked by the user")
+        self.assertTrue(self.setup_bot("y"))
+        self.assertIsNotNone(telegram.load_secret())
+        self.assertIn("could not write to the chat", self.said())
+        self.assertIn("Forbidden: bot was blocked by the user", self.said())
+
+    def test_a_new_bot_replaces_the_old_offset_and_stops(self):
+        telegram.update_reader_state(lambda state: state.update(
+            offset=900, offsetAt=store.iso(NOW), stopsApplied={"899": store.iso(NOW)}))
+        update = self.fake.push_message(4242, 4242, "hello", date=NOW.timestamp())
+        self.setup_bot("y")
+        state = telegram.load_reader_state()
+        self.assertEqual((state["offset"], state["stopsApplied"]), (update + 1, {}))
+
+    def test_a_secret_that_cannot_be_written_is_one_line(self):
+        self.fake.push_message(4242, 4242, "hello", date=NOW.timestamp())
+        with mock.patch.object(telegram, "save_secret",
+                               side_effect=OSError(errno.EACCES, "Permission denied")):
+            why = self.refused("y")
+        self.assertIn("the secret could not be written", why)
+        self.assertIn("Permission denied", why)
+        self.assert_nothing_saved()
+
+    def test_a_failure_to_read_updates_saves_nothing(self):
+        self.fake.fail_next("getUpdates", 409,
+                            "Conflict: can't use getUpdates method while webhook is active")
+        why = self.refused()
+        self.assertIn("conflict", why)
+        self.assertIn("webhook is active", why)
+        self.assert_nothing_saved()
+
+
+class LiveTestTest(Operator):
+    def setUp(self):
+        super().setUp()
+        telegram.save_secret(self.secret)
+        self.pushed = []
+
+    def message(self):
+        """The test message: the one sent with two buttons."""
+        for sent in self.fake.sent:
+            rows = (sent.get("reply_markup") or {}).get("inline_keyboard") or []
+            if len(rows) == 1 and len(rows[0]) == 2:
+                return sent
+        raise AssertionError("no test message was sent")
+
+    def run_test(self, press=2, holder=False):
+        clock = Clock()
+
+        def sleep(seconds):
+            clock.sleep(seconds)
+            if press and not self.pushed and self.fake.sent:
+                sent = self.message()
+                data = sent["reply_markup"]["inline_keyboard"][0][press - 1]["callback_data"]
+                self.pushed.append(data)
+                if holder:                   # the reader job reads it and records it
+                    nonce = data.split(":")[1]
+                    telegram.update_reader_state(lambda state: state.update(
+                        test={"nonce": nonce, "button": press, "at": store.iso(clock.now)}))
+                else:
+                    self.fake.push_press(4242, 4242, sent["message_id"], data)
+
+        checks = tsetup.live_test(self.path, out=self.lines.append, wait_seconds=60,
+                                  now=clock, sleep=sleep)
+        self.assert_no_token(json.dumps(checks),
+                             json.dumps(telegram.load_reader_state()["measured"]))
+        return checks
+
+    def by_name(self, checks):
+        return {c["name"]: c for c in checks}
+
+    def assert_tidied(self):
+        """Every message the test sent is gone or shows the closing line."""
+        for sent in self.fake.sent:
+            shown = self.fake._messages.get((sent["chat_id"], sent["message_id"]))
+            if shown is not None:
+                self.assertEqual(shown["text"], tsetup.CLOSING)
+                self.assertIsNone(shown["reply_markup"])
+
+    def test_every_check_with_the_lock_free(self):
+        checks = self.run_test()
+        self.assertEqual([c["name"] for c in checks], list(tsetup.CHECKS))
+        found = self.by_name(checks)
+        self.assertEqual({c["name"]: c["ok"] for c in checks},
+                         {name: True for name in tsetup.CHECKS})
+        self.assertEqual(found["bot"]["detail"], "@factory_test_bot answered")
+        self.assertEqual(found["button-64"]["detail"],
+                         "a button whose data is 64 bytes was accepted")
+        self.assertEqual(found["button-65"]["detail"],
+                         "a button whose data is 65 bytes was refused: "
+                         "Bad Request: BUTTON_DATA_INVALID")
+        self.assertEqual(found["press"]["detail"],
+                         "button 2 was pressed and acknowledged (read by this test)")
+        self.assertTrue(found["edit-unchanged"]["detail"].startswith(
+            "an edit that changes nothing was refused: Bad Request: message is not modified"))
+        self.assertEqual(found["two-readers"]["detail"],
+                         "two getUpdates at once: the first answered; the second answered")
+        self.assertEqual([a["text"] for a in self.fake.answers], ["test ok"])
+        self.assert_tidied()
+        measured = telegram.load_reader_state()["measured"]
+        self.assertEqual(measured, {"date": "2026-12-19", "at": store.iso(NOW),
+                                    "checks": checks})
+        self.assertNotIn("4242", json.dumps(measured))
+        self.assertNotIn("4242", self.said())
+        for check in checks:
+            self.assertIn(f"ok   {check['name']}: {check['detail']}", self.lines)
+
+    def test_the_button_data_is_the_readers(self):
+        self.run_test()
+        self.assertRegex(self.pushed[0], r"^t:[A-Za-z0-9]{1,32}:2$")
+
+    def test_with_the_reader_job_holding_the_lock(self):
+        with telegram.reader_lock() as held:
+            self.assertTrue(held)
+            checks = self.run_test(holder=True)
+        found = self.by_name(checks)
+        self.assertEqual(found["press"], {
+            "name": "press", "ok": True,
+            "detail": "button 2 was pressed (read by the reader job, which acknowledges it)"})
+        self.assertEqual(found["two-readers"], {
+            "name": "two-readers", "ok": None,
+            "detail": "not run: another reader holds the lock"})
+        self.assertTrue(all(c["ok"] for c in checks if c["name"] != "two-readers"))
+        self.assertIn("--   two-readers: not run: another reader holds the lock", self.lines)
+        self.assert_tidied()
+
+    def test_nobody_presses_in_time(self):
+        checks = self.by_name(self.run_test(press=None))
+        self.assertEqual(checks["press"], {"name": "press", "ok": None,
+                                           "detail": "nobody pressed a button within 60 seconds"})
+        self.assertTrue(checks["edit"]["ok"])
+        self.assert_tidied()
+
+    def test_two_readers_at_once_when_the_service_refuses_the_second(self):
+        self.fake.conflict_when_busy = True
+        with mock.patch.object(tsetup, "TWO_READERS_POLL", 2):
+            detail = self.by_name(self.run_test())["two-readers"]["detail"]
+        self.assertEqual(detail.count("refused (conflict)"), 1, detail)
+        self.assertEqual(detail.count("answered"), 1, detail)
+
+    def test_a_failed_step_still_tidies_up(self):
+        self.fake.fail_next("editMessageText", 400, "Bad Request: something odd")
+        checks = self.by_name(self.run_test())
+        self.assertEqual(checks["edit"], {"name": "edit", "ok": False,
+                                          "detail": "the edit was refused: Bad Request: something odd"})
+        self.assertEqual(checks["edit-unchanged"]["ok"], None)
+        self.assertIn("FAIL edit: the edit was refused: Bad Request: something odd", self.lines)
+        self.assert_tidied()
+
+    def test_a_bot_that_does_not_answer(self):
+        self.fake.fail_next("getMe", 401, "Unauthorized")
+        checks = self.run_test()
+        self.assertEqual(checks[0], {"name": "bot", "ok": False,
+                                     "detail": "the bot did not answer (unauthorized): Unauthorized"})
+        self.assertEqual({c["ok"] for c in checks[1:]}, {None})
+        self.assertEqual(self.fake.sent, [])
+        self.assertEqual(telegram.load_reader_state()["measured"]["checks"], checks)
+
+    def test_without_a_bot(self):
+        telegram.secret_path().unlink()
+        with self.assertRaises(core.BacklogError) as ctx:
+            tsetup.live_test(self.path, out=self.lines.append, now=Clock(), sleep=lambda s: None)
+        self.assertEqual(str(ctx.exception),
+                         f"no bot is set up: run `factory telegram {self.path} setup` first")
+
+
+class StatusTest(Operator):
+    def lines_(self, **kw):
+        kw.setdefault("run", fake_run([]))
+        kw.setdefault("home", self.base / "home")
+        return tsetup.status_lines(self.path, **kw)
+
+    def test_nothing_set_up(self):
+        self.assertEqual(self.lines_(), [
+            f"bot: none is set up; run: factory telegram {self.path} setup",
+            "reader job: not installed",
+            "notify (this project): telegram off, detail full, quiet hours none, "
+            "digest at 08:00 America/New_York",
+            "last send error: none",
+            "last read error: none",
+            f"measured: nothing yet; run: factory telegram {self.path} test"])
+
+    def test_a_bot_its_secret_the_errors_and_the_measured_facts(self):
+        telegram.save_secret(self.secret)
+        cfg = store.load_config(self.path)
+        cfg["notify"]["telegram"] = "on"
+        cfg["notify"]["quiet"] = [{"days": ["mon", "tue"], "start": "22:00", "end": "07:00",
+                                   "tz": "Europe/London"}]
+        store.save_config(self.path, cfg)
+        state = store.load_state(self.path)
+        state["notified"] = {"decisions": {}, "alerts": {},
+                             "error": "sending to Telegram: flood",
+                             "readError": "reading Telegram: conflict"}
+        store.save_state(self.path, state)
+        checks = [{"name": "bot", "ok": True, "detail": "@factory_test_bot answered"},
+                  {"name": "press", "ok": None, "detail": "nobody pressed"},
+                  {"name": "edit", "ok": False, "detail": "refused"}]
+        telegram.update_reader_state(lambda s: s.update(
+            measured={"date": "2026-12-19", "at": store.iso(NOW), "checks": checks}))
+        lines = self.lines_()
+        self.assertEqual(lines, [
+            "bot: @factory_test_bot",
+            f"secret: {telegram.secret_path()}, mode 600",
+            "reader job: not installed",
+            "notify (this project): telegram on, detail full, quiet hours "
+            "22:00-07:00 Europe/London (mon, tue), digest at 08:00 America/New_York",
+            "last send error: sending to Telegram: flood",
+            "last read error: reading Telegram: conflict",
+            "measured on 2026-12-19:",
+            "  ok   bot: @factory_test_bot answered",
+            "  --   press: nobody pressed",
+            "  FAIL edit: refused"])
+        text = "\n".join(lines)
+        self.assertNotIn(TOKEN, text)
+        self.assertNotIn("4242", text)
+
+    def test_a_secret_with_the_wrong_mode(self):
+        telegram.save_secret(self.secret)
+        os.chmod(telegram.secret_path(), 0o644)
+        self.assertIn(f"secret: {telegram.secret_path()}, mode 644 (it must be 600: run "
+                      f"chmod 600 on it)", self.lines_())
+
+    def test_a_backlog_that_is_not_there(self):
+        self.path = self.base / "gone" / "docs" / "backlog" / "product-backlog.json"
+        self.assertEqual(len(self.lines_()), 6)
+        self.assertFalse(self.path.parent.exists())
 
 
 if __name__ == "__main__":

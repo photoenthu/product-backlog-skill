@@ -35,6 +35,10 @@ class FakeTelegram:
         self.edits = []
         self.answers = []
         self.conflict = False
+        # When set, a getUpdates that arrives while another one is waiting is
+        # refused with 409, as Telegram is reported to do.
+        self.conflict_when_busy = False
+        self._polling = 0
         self._updates = []
         self._next_update = 1
         self._next_message = 1
@@ -50,14 +54,20 @@ class FakeTelegram:
 
     # ------------------------------------------------------ the test's side ----
 
-    def push_message(self, sender_id: int, chat_id: int, text: str) -> int:
-        """Queue a message from `sender_id` in `chat_id`. Returns its update_id."""
+    def push_message(self, sender_id: int, chat_id: int, text: str, chat_type: str = "private",
+                     date=None, first_name: str = "Operator", username=None) -> int:
+        """Queue a message from `sender_id` in `chat_id`. Returns its update_id.
+        `chat_type` is the chat's type ("private", "group" ...), `date` its
+        time in seconds since the epoch (now by default)."""
         with self._cond:
             message_id = self._take_message_id()
+            person = self._person(sender_id, first_name)
+            if username is not None:
+                person["username"] = username
             return self._push({"message": {
-                "message_id": message_id, "from": self._person(sender_id),
-                "chat": {"id": chat_id, "type": "private"}, "date": int(time.time()),
-                "text": text}})
+                "message_id": message_id, "from": person,
+                "chat": {"id": chat_id, "type": chat_type},
+                "date": int(time.time()) if date is None else int(date), "text": text}})
 
     def push_press(self, sender_id: int, chat_id: int, message_id: int, data: str) -> int:
         """Queue a press of a button carrying `data` on message `message_id`."""
@@ -84,8 +94,8 @@ class FakeTelegram:
     # ------------------------------------------------------------ internals ----
 
     @staticmethod
-    def _person(user_id):
-        return {"id": user_id, "is_bot": False, "first_name": "Operator"}
+    def _person(user_id, first_name="Operator"):
+        return {"id": user_id, "is_bot": False, "first_name": first_name}
 
     def _take_message_id(self) -> int:
         number = self._next_message
@@ -191,13 +201,17 @@ class FakeTelegram:
         wait = params.get("timeout") or 0
         wait = min(float(wait), LONG_POLL_MAX) if isinstance(wait, (int, float)) else 0
         with self._cond:
-            if self.conflict:
+            if self.conflict or (self.conflict_when_busy and self._polling):
                 return self._error(409, "Conflict: terminated by other getUpdates request; "
                                         "make sure that only one bot instance is running")
             if isinstance(offset, int) and not isinstance(offset, bool):
                 self._updates = [u for u in self._updates if u["update_id"] >= offset]
             if not self._updates and wait > 0:
-                self._cond.wait(wait)
+                self._polling += 1
+                try:
+                    self._cond.wait(wait)
+                finally:
+                    self._polling -= 1
             limit = params.get("limit") or 100
             return self._ok(list(self._updates[:limit]))
 

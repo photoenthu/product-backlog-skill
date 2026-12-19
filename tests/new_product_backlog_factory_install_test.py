@@ -1,7 +1,9 @@
 """The launchd job and doctor. launchctl and claude are never really called:
 every test passes a fake `run`, a fake home and a fake binary."""
+import hashlib
 import importlib.util
 import json
+import stat
 import os
 import plistlib
 import subprocess
@@ -24,6 +26,14 @@ import factory_events as events  # noqa: E402
 import factory_install as install  # noqa: E402
 import factory_machine as machine  # noqa: E402
 import factory_store as store  # noqa: E402
+import factory_telegram as telegram  # noqa: E402
+
+# The sha256 of the tick's launcher text as 0.15.0 and every release since
+# installed it. Installed jobs run that file: if its text changed,
+# LAUNCHER_VERSION would have to move and every job would read "out of date".
+LAUNCHER_SHA256 = "f345d1f0f188a55c159225a93b2b42893cee11370c15e91c5bce29551a47d843"
+SECRET = {"version": 1, "token": "123456789:AAH-fake_TOKEN-for-tests-only", "senderId": 4242,
+          "chatId": 4242, "botUsername": "factory_test_bot"}
 
 
 def fake_run(calls, fail=()):
@@ -424,10 +434,11 @@ def make_cache(home, *versions):
     return found
 
 
-def load_launcher(directory):
-    target = Path(directory) / "tick.py"
-    target.write_text(install.LAUNCHER_SOURCE, encoding="utf-8")
-    spec = importlib.util.spec_from_file_location("factory_launcher_under_test", target)
+def load_launcher(directory, source=None, name="tick.py"):
+    target = Path(directory) / name
+    target.write_text(source or install.LAUNCHER_SOURCE, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location(
+        "factory_launcher_under_test_" + name.replace(".", "_"), target)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module, target
@@ -442,14 +453,20 @@ class ChooseCopyTest(unittest.TestCase):
         self.base = Path(self._dir.name).resolve()
         self.home = self.base / "home"
         self.launcher, _ = load_launcher(self.base)
+        self.reader, _ = load_launcher(self.base, install.READER_LAUNCHER_SOURCE,
+                                       "telegram.py")
 
     def tearDown(self):
         self._dir.cleanup()
 
     def both(self, installed_from):
+        """The three copies: this module's, the tick launcher's and the
+        Telegram reader launcher's."""
         mine = install.choose_copy(str(installed_from), self.home)
         theirs = self.launcher.choose_copy(str(installed_from), self.home)
+        readers = self.reader.choose_copy(str(installed_from), self.home)
         self.assertEqual(mine, theirs)
+        self.assertEqual(mine, readers)
         return mine
 
     def tree(self):
@@ -551,6 +568,274 @@ class LauncherRunTest(unittest.TestCase):
             self.assertNotIn(plugin_module, install.LAUNCHER_SOURCE)
         self.assertIn("LAUNCHER_VERSION = 1", lines)
         self.assertEqual(install.LAUNCHER_VERSION, 1)
+
+
+class LauncherTextTest(unittest.TestCase):
+    def test_the_ticks_launcher_text_has_not_changed(self):
+        self.assertEqual(hashlib.sha256(install.LAUNCHER_SOURCE.encode("utf-8")).hexdigest(),
+                         LAUNCHER_SHA256)
+        self.assertEqual(install.LAUNCHER_VERSION, 1)
+        self.assertEqual(install.LAUNCHER_NAME, "tick-v1.py")
+
+    def test_both_launchers_carry_the_one_choose_copy_block(self):
+        block = install.CHOOSE_COPY_SOURCE
+        self.assertIn("def choose_copy(installed_from, home):", block)
+        self.assertIn("LAUNCHER_VERSION = 1\n", block)
+        self.assertEqual(install.LAUNCHER_SOURCE.count(block), 1)
+        self.assertEqual(install.READER_LAUNCHER_SOURCE.count(block), 1)
+
+    def test_the_reader_launcher_is_small_and_imports_nothing_of_the_plugin(self):
+        source = install.READER_LAUNCHER_SOURCE
+        self.assertLess(len(source.splitlines()), 60)
+        for plugin_module in ("import core", "import factory", "import backlog"):
+            self.assertNotIn(plugin_module, source)
+        self.assertEqual(install.READER_LAUNCHER_NAME, "telegram-v1.py")
+
+
+class ReaderLauncherRunTest(unittest.TestCase):
+    """Executes the reader's launcher file against a fake backlog.py."""
+
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.base = Path(self._dir.name).resolve()
+        self.home = self.base / "home"
+        self.home.mkdir()
+        _, self.launcher = load_launcher(self.base, install.READER_LAUNCHER_SOURCE,
+                                         "telegram-v1.py")
+        self.fake = self.base / "fake" / "backlog.py"
+        self.fake.parent.mkdir()
+        self.out = self.base / "argv.json"
+        self.fake.write_text(
+            "import json, sys\njson.dump(sys.argv[1:], open(%r, 'w'))\n" % str(self.out))
+        self.backlog = str(self.base / "docs" / "backlog" / "product-backlog.json")
+
+    def tearDown(self):
+        self._dir.cleanup()
+
+    def launch(self, installed_from):
+        env = dict(os.environ, HOME=str(self.home))
+        return subprocess.run([sys.executable, str(self.launcher), self.backlog,
+                               str(installed_from)], capture_output=True, text=True, env=env)
+
+    def test_it_runs_the_chosen_copy_with_factory_telegram_poll(self):
+        r = self.launch(self.fake)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(self.out.read_text()),
+                         ["factory", "telegram", self.backlog, "poll"])
+        self.assertIn(f"running {self.fake}", r.stdout + r.stderr)
+
+    def test_with_nothing_to_choose_it_exits_1(self):
+        r = self.launch(self.base / "gone" / "backlog.py")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no copy of backlog.py was found", r.stderr)
+        self.assertIn("factory telegram", r.stderr)
+        self.assertFalse(self.out.exists())
+
+
+class ReaderJobTest(Project):
+    """The Telegram reader's launchd job: one per computer."""
+
+    def plist_file(self):
+        return self.home / "Library" / "LaunchAgents" / "com.product-backlog.factory.telegram.plist"
+
+    def install_reader(self, run=None):
+        return install.install_reader(run=run or fake_run(self.calls), home=self.home,
+                                      backlog_path=self.path)
+
+    def test_every_key_of_the_plist(self):
+        job = install.reader_plist(self.path, script="/x/backlog.py", python="/usr/bin/python3")
+        log = str(self.machine / "telegram.log")
+        self.assertEqual(job, {
+            "Label": "com.product-backlog.factory.telegram",
+            "ProgramArguments": ["/usr/bin/python3", str(self.machine / "telegram-v1.py"),
+                                 str(self.path), "/x/backlog.py"],
+            "KeepAlive": True,
+            "ThrottleInterval": 30,
+            "RunAtLoad": True,
+            "ProcessType": "Background",
+            "StandardOutPath": log,
+            "StandardErrorPath": log,
+            "EnvironmentVariables": install.job_env(),
+        })
+        self.assertNotIn("ANTHROPIC_API_KEY", job["EnvironmentVariables"])
+        plistlib.dumps(job)
+
+    def test_the_defaults_point_at_this_checkout(self):
+        job = install.reader_plist(self.path)
+        self.assertEqual(os.path.realpath(job["ProgramArguments"][0]),
+                         os.path.realpath(sys.executable))
+        self.assertEqual(job["ProgramArguments"][3], str(SCRIPTS.resolve() / "backlog.py"))
+
+    def test_install_refuses_while_no_bot_is_set_up(self):
+        with self.assertRaises(core.BacklogError) as cm:
+            self.install_reader()
+        self.assertIn("no Telegram bot is set up", str(cm.exception))
+        self.assertIn("setup", str(cm.exception))
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.plist_file().exists())
+
+    def test_install_writes_the_launcher_and_the_plist_and_loads_it(self):
+        telegram.save_secret(SECRET)
+        target = self.install_reader()
+        self.assertEqual(target, self.plist_file())
+        launcher = self.machine / "telegram-v1.py"
+        self.assertEqual(launcher.read_text(encoding="utf-8"), install.READER_LAUNCHER_SOURCE)
+        self.assertEqual(stat.S_IMODE(launcher.stat().st_mode), 0o644)
+        job = plistlib.loads(target.read_bytes())
+        self.assertEqual(job["ProgramArguments"][1:], [str(launcher), str(self.path),
+                                                       str(SCRIPTS.resolve() / "backlog.py")])
+        domain = f"gui/{os.getuid()}"
+        self.assertEqual(self.calls, [
+            ["launchctl", "bootout", f"{domain}/com.product-backlog.factory.telegram"],
+            ["launchctl", "bootstrap", domain, str(target)]])
+        self.assertFalse((self.machine / "tick-v1.py").exists())     # not the tick's
+
+    def test_installing_again_replaces_a_loaded_job(self):
+        telegram.save_secret(SECRET)
+        self.install_reader()
+        self.calls.clear()
+        self.install_reader()
+        self.assertEqual([c[1] for c in self.calls], ["bootout", "bootstrap"])
+
+    def test_a_job_that_will_not_load_is_an_error(self):
+        telegram.save_secret(SECRET)
+        with self.assertRaises(core.BacklogError) as cm:
+            self.install_reader(run=fake_run(self.calls, fail=("bootstrap",)))
+        self.assertIn("launchctl could not load the reader job", str(cm.exception))
+
+    def test_uninstall_removes_the_plist_and_keeps_the_launcher_and_the_secret(self):
+        telegram.save_secret(SECRET)
+        self.install_reader()
+        self.calls.clear()
+        self.assertTrue(install.uninstall_reader(run=fake_run(self.calls), home=self.home))
+        self.assertEqual(self.calls, [["launchctl", "bootout",
+                                       f"gui/{os.getuid()}/com.product-backlog.factory.telegram"]])
+        self.assertFalse(self.plist_file().exists())
+        self.assertTrue((self.machine / "telegram-v1.py").exists())
+        self.assertIsNotNone(telegram.load_secret())
+        self.assertFalse(install.uninstall_reader(run=fake_run([]), home=self.home))
+
+    def test_neither_touches_a_tick_job(self):
+        telegram.save_secret(SECRET)
+        tick_plist = install.install(self.path, run=fake_run([]), home=self.home)
+        self.install_reader()
+        install.uninstall_reader(run=fake_run(self.calls), home=self.home)
+        self.assertTrue(tick_plist.exists())
+        self.assertTrue(install.launcher_path().exists())
+        self.assertFalse(any(install.label(self.path) in " ".join(c) for c in self.calls))
+
+    def test_the_backlog_need_not_exist(self):
+        telegram.save_secret(SECRET)
+        gone = self.root.parent / "gone" / "docs" / "backlog" / "product-backlog.json"
+        install.install_reader(run=fake_run(self.calls), home=self.home, backlog_path=gone)
+        self.assertFalse(gone.parent.exists())
+
+    def test_reader_status(self):
+        self.assertEqual(install.reader_status(run=fake_run(self.calls), home=self.home),
+                         "not installed")
+        self.assertEqual(self.calls, [])                 # launchctl is not asked
+        telegram.save_secret(SECRET)
+        self.install_reader()
+        self.assertEqual(install.reader_status(run=fake_run(self.calls), home=self.home),
+                         "loaded")
+        self.assertEqual(self.calls[-1][:2], ["launchctl", "print"])
+        self.assertEqual(install.reader_status(run=fake_run([], fail=("print",)), home=self.home),
+                         "installed but not loaded")
+        (self.machine / "telegram-v1.py").unlink()
+        self.assertEqual(install.reader_status(run=fake_run([]), home=self.home),
+                         "installed, but its launcher file is missing or out of date")
+        self.plist_file().write_text("not a plist")
+        self.assertEqual(install.reader_status(run=fake_run([]), home=self.home),
+                         "installed, but its plist cannot be read")
+
+
+class TelegramDoctorTest(DoctorBase):
+    def notify(self, mode):
+        cfg = store.load_config(self.path)
+        cfg["notify"]["telegram"] = mode
+        store.save_config(self.path, cfg)
+
+    def names(self, **kw):
+        return list(self.doctor(**kw))
+
+    def test_no_line_while_notify_is_off_and_no_bot_is_set_up(self):
+        names = self.names()
+        self.assertNotIn("telegram", names)
+        self.assertNotIn("stop-everywhere", names)
+        self.assertEqual(names[-1], "usage")
+
+    def test_notify_on_without_a_bot_fails_after_usage(self):
+        self.notify("on")
+        names = self.names()
+        self.assertEqual(names[-2:], ["usage", "telegram"])
+        check = self.doctor()["telegram"]
+        self.assertFalse(check["ok"])
+        self.assertIn("no bot is set up", check["detail"])
+        self.assertIn(f"factory telegram {self.path} setup", check["detail"])
+
+    def test_a_bot_without_the_reader_job_is_ok_with_a_note(self):
+        telegram.save_secret(SECRET)
+        check = self.doctor()["telegram"]
+        self.assertTrue(check["ok"], check)
+        self.assertTrue(check["detail"].startswith("set up for @factory_test_bot; "), check)
+        self.assertIn("each tick reads instead; answers can take up to 10 minutes",
+                      check["detail"])
+        self.assertIn("notify.telegram is off in this project", check["detail"])
+
+    def test_a_bot_with_the_reader_job_loaded(self):
+        telegram.save_secret(SECRET)
+        self.notify("on")
+        install.install_reader(run=fake_run([]), home=self.home, backlog_path=self.path)
+        check = self.doctor()["telegram"]
+        self.assertEqual(check, {"name": "telegram", "ok": True,
+                                 "detail": "set up for @factory_test_bot; the reader job is loaded"})
+
+    def test_the_note_follows_tick_minutes(self):
+        telegram.save_secret(SECRET)
+        cfg = store.load_config(self.path)
+        cfg["tickMinutes"] = 5
+        store.save_config(self.path, cfg)
+        self.assertIn("up to 5 minutes", self.doctor()["telegram"]["detail"])
+
+    def test_a_secret_whose_mode_is_not_0600_fails(self):
+        telegram.save_secret(SECRET)
+        os.chmod(telegram.secret_path(), 0o644)
+        check = self.doctor()["telegram"]
+        self.assertFalse(check["ok"])
+        self.assertIn("mode 644, not 600", check["detail"])
+
+    def test_a_read_error_is_named(self):
+        telegram.save_secret(SECRET)
+        self.notify("on")
+        state = store.load_state(self.path)
+        state["notified"] = {"decisions": {}, "alerts": {}, "readError": "reading Telegram: conflict",
+                             "error": "sending to Telegram: flood"}
+        store.save_state(self.path, state)
+        detail = self.doctor()["telegram"]["detail"]
+        self.assertIn("last read error: reading Telegram: conflict", detail)
+        self.assertIn("last send error: sending to Telegram: flood", detail)
+
+    def test_the_token_is_never_in_a_line(self):
+        telegram.save_secret(SECRET)
+        self.notify("on")
+        for check in install.doctor(self.path, run=fake_run([]), home=self.home,
+                                    binary=str(self.claude), environ={}):
+            self.assertNotIn(SECRET["token"], check["detail"])
+
+    def test_the_stop_for_every_factory_fails_its_own_line_last(self):
+        store.set_machine_stop("telegram", datetime(2026, 12, 19, 9, 0, tzinfo=timezone.utc))
+        self.notify("on")
+        names = self.names()
+        self.assertEqual(names[-3:], ["usage", "telegram", "stop-everywhere"])
+        check = self.doctor()["stop-everywhere"]
+        self.assertFalse(check["ok"])
+        self.assertIn("stopped by telegram", check["detail"])
+        self.assertIn("2026-12-19T09:00:00Z", check["detail"])
+        self.assertIn(f"factory resume {self.path}", check["detail"])
+
+    def test_the_stop_line_without_the_telegram_line(self):
+        store.set_machine_stop("cli")
+        self.assertEqual(self.names()[-2:], ["usage", "stop-everywhere"])
 
 
 class ApiKeyCheckTest(DoctorBase):
