@@ -1435,10 +1435,45 @@ class SharesTest(Review):
             {"type": "groomed", "verdict": "stands"},
             "not an event", {"type": "review-settled", "groomVerdict": 3},
         ]
-        self.assertEqual(intake.shares(found), {"groom": {"agreed": 2, "total": 5},
+        # The remove of a split card is not counted: the operator carries a
+        # split out by hand, so removing the card is no disagreement.
+        self.assertEqual(intake.shares(found), {"groom": {"agreed": 2, "total": 4},
                                                 "route": {"agreed": 1, "total": 3}})
         self.assertEqual(intake.shares([]), {"groom": {"agreed": 0, "total": 0},
                                              "route": {"agreed": 0, "total": 0}})
+
+    def test_a_split_or_merge_card_sent_back_or_removed_is_not_counted(self):
+        for verdict in ("split", "merge"):
+            for action in ("send-back", "remove"):
+                with self.subTest(verdict=verdict, action=action):
+                    found = [{"type": "review-settled", "action": action,
+                              "groomVerdict": verdict, "groomApplied": False}]
+                    self.assertEqual(intake.shares(found)["groom"], {"agreed": 0, "total": 0})
+        kept = [{"type": "review-settled", "action": "send-back", "groomVerdict": "stands",
+                 "groomApplied": False, "routeProposed": "hands-off"},
+                {"type": "review-settled", "action": "remove", "groomVerdict": "revise",
+                 "groomApplied": False}]
+        self.assertEqual(intake.shares(kept), {"groom": {"agreed": 0, "total": 2},
+                                               "route": {"agreed": 0, "total": 1}})
+
+    def test_groom_again_on_an_out_of_date_card_is_not_a_disagreement(self):
+        a = self.waiting()
+        self.review(a, "send-back", note="The item changed: groom it again.", stale=True)
+        settled = self.settled()[0]
+        self.assertIs(settled["outOfDate"], True)
+        self.assertEqual(intake.shares(self.settled()), {"groom": {"agreed": 0, "total": 0},
+                                                         "route": {"agreed": 0, "total": 0}})
+        b = self.waiting()
+        self.review(b, "send-back", note="Look at the tests first.")
+        self.assertNotIn("outOfDate", self.settled()[0])
+        self.assertEqual(intake.shares(self.settled())["groom"], {"agreed": 0, "total": 1})
+
+    def test_stale_is_recorded_only_for_a_send_back_and_must_be_a_bool(self):
+        b = self.waiting()
+        self.refused(b, "send-back", "stale must be true or false", note="x", stale="yes")
+        a = self.waiting()
+        self.review(a, "accept", stale=True)
+        self.assertNotIn("outOfDate", self.settled()[0])
 
     def test_the_status_carries_the_shares_and_the_stale_signal(self):
         a = self.waiting(stage="build")

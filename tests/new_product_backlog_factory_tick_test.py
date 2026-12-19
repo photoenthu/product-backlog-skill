@@ -4234,6 +4234,109 @@ class IntakeCommitTest(Engine):
                          f"chore(backlog): factory: closed {self.a} (shipped)")
         self.assert_untouched()
 
+    def test_a_settled_deadline_is_one_commit_line(self):
+        self.set_modes(questions="on")
+        b = DecisionTickTest.waiting(self)
+        owned = ["docs/backlog/product-backlog.json", "docs/backlog/factory/config.json"]
+        git(self.root, "add", *owned)
+        git(self.root, "commit", "-q", "-m", "waiting", "--", *owned)
+        self.tick(now=DEADLINE + timedelta(seconds=1))
+        self.assertEqual(git(self.root, "log", "-1", "--format=%s").strip(),
+                         f"chore(backlog): factory: 1 decision(s) settled at their deadline; "
+                         f"{b} decide -> build")
+        self.assert_untouched()
+
+
+DECIDE_SINCE = "2026-12-14T14:00:00Z"
+DEADLINE = NOW + timedelta(hours=48)
+
+
+def a_decision(reversible=True):
+    return {"id": "Q1", "question": "Which format does the export use?",
+            "options": [{"key": "a", "label": "CSV", "leadsTo": "Sales open it in a sheet."},
+                        {"key": "b", "label": "JSON", "leadsTo": "Tools read it."}],
+            "recommended": "a", "reversible": reversible,
+            "door": None if reversible else "money", "raisedAt": store.iso(NOW),
+            "raisedBy": "factory", "deadline": store.iso(DEADLINE) if reversible else None}
+
+
+class DecisionTickTest(Engine):
+    """The tick's decisions step: after the stop switch and the closing of
+    finished items, before any work is chosen."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_modes(questions="on")
+        self.b = self.waiting()
+
+    def waiting(self, reversible=True):
+        data = core.load(self.path)
+        item = core.add_item(data, name="Export the report")
+        core.set_factory(data, item["id"], {
+            "stage": "decide", "stageSince": DECIDE_SINCE, "attempts": {},
+            "questions": {"at": DECIDE_SINCE, "run": "r-q", "screenedAt": DECIDE_SINCE,
+                          "screenRun": "r-s", "asked": 1, "assumed": 0, "answered": 0,
+                          "dropped": 0},
+            "decisions": [a_decision(reversible)], "assumptions": []})
+        core.save(self.path, data)
+        return item["id"]
+
+    def test_a_passed_deadline_settles_and_the_item_moves_to_build(self):
+        early = DEADLINE - timedelta(seconds=1)
+        self.assertEqual(self.tick(now=early)["outcome"], "idle")
+        self.assertNotIn("answer", self.factory_of(self.b)["decisions"][0])
+        late = DEADLINE + timedelta(seconds=1)
+        self.assertEqual(self.tick(now=late)["outcome"], "idle")
+        obj = self.factory_of(self.b)
+        self.assertEqual(obj["decisions"][0]["answer"],
+                         {"option": "a", "by": "default", "at": store.iso(late)})
+        self.assertEqual(obj["stage"], "build")
+        settled = self.of_type("decision-settled")
+        self.assertEqual([(e["item"], e["by"], e["option"]) for e in settled],
+                         [(self.b, "default", "a")])
+        self.assertEqual([(e["item"], e["stage"], e["to"]) for e in self.of_type("stage-advanced")],
+                         [(self.b, "decide", "build")])
+
+    def test_a_one_way_door_never_defaults(self):
+        c = self.waiting(reversible=False)
+        self.tick(now=DEADLINE + timedelta(days=30))
+        self.assertNotIn("answer", self.factory_of(c)["decisions"][0])
+        self.assertEqual(self.factory_of(c)["stage"], "decide")
+
+    def test_a_stopped_factory_applies_nothing_until_resume(self):
+        late = DEADLINE + timedelta(hours=1)
+        store.set_stop(self.path, "test", NOW)
+        self.assertEqual(self.tick(now=late)["outcome"], "stopped")
+        self.assertNotIn("answer", self.factory_of(self.b)["decisions"][0])
+        resumed = factory.resume(self.path, "cli", late)
+        self.assertEqual(resumed["overdue"], 1)
+        self.tick(now=late + timedelta(minutes=10))
+        self.assertEqual(self.factory_of(self.b)["stage"], "build")
+
+    def test_a_switched_off_factory_applies_nothing(self):
+        self.configure(enabled=False)
+        self.assertEqual(self.tick(now=DEADLINE + timedelta(hours=1))["outcome"], "disabled")
+        self.assertNotIn("answer", self.factory_of(self.b)["decisions"][0])
+        self.assertEqual(self.of_type("decision-settled"), [])
+
+    def test_mode_report_logs_a_passed_deadline_once(self):
+        self.set_modes(questions="report")
+        late = DEADLINE + timedelta(seconds=1)
+        self.tick(now=late)
+        self.tick(now=late + timedelta(minutes=10))
+        due = self.of_type("decision-due")
+        self.assertEqual([(e["item"], e["decision"], e["option"]) for e in due],
+                         [(self.b, "Q1", "a")])
+        self.assertEqual(len(self.state()["dueNoted"]), 1)
+        self.assertNotIn("answer", self.factory_of(self.b)["decisions"][0])
+
+    def test_a_step_that_raises_fails_the_tick(self):
+        with mock.patch.object(factory.decisions, "tick_step",
+                               side_effect=core.BacklogError("broken")):
+            with self.assertRaises(core.BacklogError):
+                self.tick(now=DEADLINE + timedelta(seconds=1))
+        self.assertEqual(self.state()["lastOutcome"], "error")
+
 
 def limited():
     """A run turned away by the plan's usage limit, with no reading to say when it resets."""

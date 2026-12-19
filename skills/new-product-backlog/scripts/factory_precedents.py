@@ -26,7 +26,6 @@ import factory_store as store
 
 VERSION = 1
 NAME = "precedents.json"
-FENCE = "```"
 
 
 def path(backlog_path):
@@ -127,19 +126,10 @@ def next_id(doc: dict) -> str:
 
 
 def _text(field: str, value, most: int, required: bool = True):
-    """`value` on one line, held to `most` characters and free of a code
-    fence. Never cut: too long is refused, naming the field."""
-    text = stages._one_line(value) if value is not None else ""
-    if not text:
-        if required:
-            raise core.BacklogError(f"{field}: must not be empty")
-        return None
-    if len(text) > most:
-        raise core.BacklogError(f"{field}: must be at most {most} characters, "
-                                f"not {len(text)}")
-    if FENCE in text:
-        raise core.BacklogError(f"{field}: must not contain a code fence ({FENCE})")
-    return text
+    """`value` on one line, a plain line (no control character, no line or
+    paragraph separator, no code fence), held to `most` characters. Never
+    cut: a text that fails is refused, naming the field."""
+    return stages.operator_line(field, value, most, required)
 
 
 def add(backlog_path, doc: dict, item_id, question, answer, note, now) -> dict:

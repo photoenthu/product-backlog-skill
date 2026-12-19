@@ -563,6 +563,24 @@ def plain_line_problem(value: str):
     return None
 
 
+def operator_line(field: str, value, most: int, required: bool = True):
+    """Text the operator wrote, as it is stored: collapsed to one line, then
+    held to plain_line_problem, then to `most` characters. Never cut: a text
+    that fails is refused with a BacklogError naming `field`. An empty text
+    is refused when `required`, else None."""
+    text = _one_line(value) if value is not None else ""
+    if not text:
+        if required:
+            raise core.BacklogError(f"{field}: must not be empty")
+        return None
+    problem = plain_line_problem(text)
+    if problem:
+        raise core.BacklogError(f"{field}: {problem}")
+    if len(text) > most:
+        raise core.BacklogError(f"{field}: must be at most {most} characters, not {len(text)}")
+    return text
+
+
 def brief_block(brief: dict, day: str) -> str:
     """The brief as the block written into the item's description."""
     def listed(values):

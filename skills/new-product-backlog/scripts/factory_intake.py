@@ -350,7 +350,7 @@ def _proposed(obj: dict) -> dict:
 
 
 def review(backlog_path, item_id: str, action: str, now, by: str, route=None, groom=True,
-           note=None, since=None) -> dict:
+           note=None, since=None, stale=False) -> dict:
     """The operator's answer to what the factory concluded about an item.
 
     accept: only for an item waiting at decide with a review. With `groom`,
@@ -378,6 +378,10 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     refuse it (the next tick closes it, unless it is already at done or no
     tick runs: the factory is switched off or stopped).
 
+    `stale` says the operator sent the card back because it was out of date
+    (the card's "Groom again"): the send-back's event records outOfDate,
+    and the shares do not count it as a disagreement.
+
     `since`, when given, is the item's stageSince as the operator saw it.
     If the item has moved since (it entered a stage again, perhaps with a
     new review), the action raises Changed and writes nothing.
@@ -394,6 +398,8 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     note = checked_note(action, route, groom, note)
     if since is not None and not isinstance(since, str):
         raise core.BacklogError("since must be a string")
+    if not isinstance(stale, bool):
+        raise core.BacklogError("stale must be true or false")
     cfg = store.load_config(path)
     data = core.load(path)
     item = core.get_item(data, item_id)
@@ -432,6 +438,8 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
         from factory import _staged     # here: factory.py imports this module
         core.set_factory(trial, item_id, dict(_staged(obj, "groom", now), concern=note))
         stage, chosen, summary = "groom", None, "sent back to groom"
+        if stale:
+            fields["outOfDate"] = True
     else:
         if not closed:
             remember(path, item, now)
@@ -756,13 +764,20 @@ def stale(item, cfg, data, root, now, git=None):
 def shares(found) -> dict:
     """The two shares of settled reviews, from review-settled events: groom
     verdicts whose changes were accepted as proposed, and routes accepted as
-    proposed. A send-back or a remove counts in the totals as not agreed.
+    proposed. A send-back or a remove counts in the totals as not agreed,
+    except two that are no disagreement: a send-back of a card that was out
+    of date (outOfDate, the card's "Groom again"), and a send-back or remove
+    of a split or merge card, which the operator carries out by hand.
     Anything else in `found` is skipped."""
     out = {"groom": {"agreed": 0, "total": 0}, "route": {"agreed": 0, "total": 0}}
     for event in found:
         if not (isinstance(event, dict) and event.get("type") == "review-settled"):
             continue
+        if event.get("outOfDate") is True:
+            continue
         accepted = event.get("action") == "accept"
+        if not accepted and event.get("groomVerdict") in BY_HAND:
+            continue
         if isinstance(event.get("groomVerdict"), str):
             out["groom"]["total"] += 1
             if accepted and event.get("groomApplied") is True:

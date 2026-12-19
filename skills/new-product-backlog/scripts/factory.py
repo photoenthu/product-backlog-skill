@@ -7,7 +7,9 @@ code that a test can drive with a fake.
   1. take the project's tick lock, or leave if another tick holds it
   2. close a run that a dead tick left behind; do the day's upkeep
   3. refuse if the factory is switched off or stopped; then, in code, move
-     shipped items to done and let discarded ones leave (factory_intake.py)
+     shipped items to done and let discarded ones leave (factory_intake.py);
+     settle decisions past their deadline (mode on) and move items ready
+     to leave decide to build (factory_decisions.py)
   4. find work: the login probe when it is due (daily, on a hold's schedule,
      to read a stale meter before an item runs, or to judge an item run that
      failed without saying why), else a job that is due today (a run that
@@ -54,6 +56,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import core
+import factory_decisions as decisions
 import factory_events as events
 import factory_intake as intake
 import factory_governor as governor
@@ -542,6 +545,13 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
         for type_, fields in closed:
             events.append(path, type_, now=now, **fields)
         _commit(path, [intake.closed_line(closed)], state, now)
+    # Then, in code: decisions past their deadline settle (mode on) and items
+    # ready to leave decide go to build. A failure fails the tick.
+    step = decisions.tick_step(path, cfg, state, now)
+    for type_, fields in step["events"]:
+        events.append(path, type_, now=now, **fields)
+    if step["line"]:
+        _commit(path, [step["line"]], state, now)
     work = _next_work(path, cfg, state, now, *handlers)
     if work is None:
         state["refused"] = None
@@ -1585,10 +1595,12 @@ def resume(backlog_path, by: str, now: datetime | None = None) -> dict:
     so it is cleared only under the tick lock. The lock is asked for only
     when the state, read first without it, holds such a hold. `busy: True`
     means a tick kept the lock throughout and the hold could not be cleared.
-    `hold` is the hold that was cleared, else None. Never takes the backlog's
-    write lock."""
+    `hold` is the hold that was cleared, else None. `overdue` is how many
+    decisions the next tick will settle at their deadline (mode on; else 0),
+    counted before anything is cleared. Never takes the backlog's write lock."""
     path = Path(backlog_path).resolve()
     now = now or store.now_utc()
+    overdue = _overdue_on(path, now)
     cleared = store.clear_stop(path)
     if cleared:
         events.append(path, "resumed", now=now, by=by)
@@ -1604,7 +1616,19 @@ def resume(backlog_path, by: str, now: datetime | None = None) -> dict:
             if attempt < RESUME_LOCK_TRIES - 1:
                 time.sleep(RESUME_LOCK_PAUSE)
     return {"stopped": False, "cleared": cleared, "holdCleared": hold is not None,
-            "busy": busy, "hold": hold}
+            "busy": busy, "hold": hold, "overdue": overdue}
+
+
+def _overdue_on(path, now) -> int:
+    """The decisions the next tick settles at their deadline: the overdue
+    count in mode on, else 0. A config or backlog that cannot be read is 0:
+    resume must still clear the stop switch. Reads only."""
+    try:
+        if store.stage_mode(store.load_config(path), "questions") != "on":
+            return 0
+        return decisions.overdue(core.load(path), now)
+    except (core.BacklogError, OSError):
+        return 0
 
 
 def _operator_clears(hold) -> bool:
@@ -1687,7 +1711,12 @@ def status(backlog_path, now: datetime | None = None) -> dict:
     A board entry at decide, questions or build carries `stale`: the reason
     its groom may be out of date (intake.stale), or None. The git this needs
     is at most one HEAD read for the whole board, under one short deadline.
-    `review` is the two shares of settled reviews (intake.shares)."""
+    `review` is the two shares of settled reviews (intake.shares).
+    `decisions` is {mode, open, overdue, shares}: the questions mode, the
+    open decisions and those past their deadline on items at decide, and
+    the two shares of the operator's answers (decisions.shares).
+    `precedents` is every precedent, newest first, at most 500; when the
+    file cannot be read it is [] and `precedentsError` says why."""
     path = Path(backlog_path).resolve()
     now = now or store.now_utc()
     cfg = store.load_config(path)
@@ -1714,15 +1743,16 @@ def status(backlog_path, now: datetime | None = None) -> dict:
             entry["stale"] = intake.stale(item, cfg, data, root, now, git=git)
         board.setdefault(state["stage"], []).append(entry)
     try:
-        shares = intake.shares(events.span(path, STATUS_LOG_START, STATUS_LOG_END))
+        found = events.span(path, STATUS_LOG_START, STATUS_LOG_END)
     except OSError:
-        shares = intake.shares([])  # the status is for looking: it must still be returned
+        found = []                  # the status is for looking: it must still be returned
+    shown, shown_error = decisions.shown_precedents(path)
     try:
         figures = governor.budget(path, cfg["governor"], machine.read_meter(), now)
     except (OSError, core.BacklogError):
         figures = None              # the status is for looking: it must still be returned
     state = store.load_state(path)
-    return {
+    out = {
         "now": store.iso(now),
         "config": cfg,
         "budget": figures,
@@ -1733,7 +1763,17 @@ def status(backlog_path, now: datetime | None = None) -> dict:
                      "until": store.iso(hit[1]) if hit else None,
                      "next": store.iso(upcoming) if upcoming else None},
         "board": board,
-        "review": shares,
+        "review": intake.shares(found),
+        "decisions": {
+            "mode": store.stage_mode(cfg, "questions"),
+            "open": sum(len(decisions.open_ones(item["factory"])) for item in data["items"]
+                        if (item.get("factory") or {}).get("stage") == "decide"),
+            "overdue": decisions.overdue(data, now),
+            "shares": decisions.shares(found)},
+        "precedents": shown,
         "recent": events.recent(path, 50),
         "days": events.days(path, 14, now=now),
     }
+    if shown_error is not None:
+        out["precedentsError"] = shown_error
+    return out

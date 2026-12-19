@@ -18,18 +18,35 @@ a precedent settles a decision only in mode on, only when it is still in
 force, fits and the decision is reversible.
 
 build, sections, open_ones, brief_edit and place_after_screen are pure: no
-file, no git, no clock (the time comes in as `now`), no lock. This module
-must not import factory.py or factory_questions.py: factory_questions
-imports it.
+file, no git, no clock (the time comes in as `now`), no lock.
+
+Settling. The operator answers (answer), says "Continue" for an item with
+nothing to ask (confirm), disputes an assumption (dispute) and retires a
+precedent (retire). None of these takes a lock: the caller holds
+core.write_lock. Each works on a deep copy, saves once, then writes its own
+events; it returns the commit line for the caller to commit or note. The
+tick's code step (tick_step) settles reversible decisions at their deadline
+in mode on and moves on every item ready to leave decide; it takes the
+write lock itself, as intake.close_finished does.
+
+This module must not import factory.py, factory_questions.py or
+factory_intake.py at load: factory_questions and factory_intake import it,
+and factory.py imports them. _entered, Changed and PartlyDone are taken
+inside the functions that need them.
 """
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import re
+import sys
 from datetime import timedelta
+from pathlib import Path
 
 import core
 import factory_doors as doors
+import factory_events as events
 import factory_precedents as precedents
 import factory_stages as stages
 import factory_store as store
@@ -352,3 +369,491 @@ def place_after_screen(item: dict, built: dict, cfg: dict, now, run, verdicts=No
             placed["edits"] = edits
         return placed
     return {"stage": "decide", "factory": written, "events": events}
+
+
+# ---- settling: the operator, a precedent, the deadline
+
+SETTLE_STAGES = ("decide", "build")     # where an answer may be given or changed
+CLOSED = ("shipped", "discarded")
+ASSUMED_PREFIX = "The factory assumed: "
+SHOWN_MAX = 500                         # status lists at most this many precedents
+
+
+def ready_to_leave(obj: dict, mode: str) -> bool:
+    """Whether the factory object `obj` may leave decide for build: it is at
+    decide with no review record and no open decision, and either the mode
+    is on or the operator confirmed it (confirmedAt)."""
+    return (obj.get("stage") == "decide" and not obj.get("review") and not open_ones(obj)
+            and (mode == "on" or bool(obj.get("confirmedAt"))))
+
+
+def _digest(decision: dict) -> str:
+    options = [[o.get("key"), o.get("label")] for o in decision.get("options") or []
+               if isinstance(o, dict)]
+    blob = json.dumps([decision.get("question"), options, decision.get("raisedAt")],
+                      ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:8]
+
+
+def digest(decision: dict) -> str:
+    """Eight hex characters naming a decision as it was asked: its question,
+    its options' keys and labels and when it was raised. An answer given to
+    an older digest is to a question that was since replaced."""
+    return _digest(decision)
+
+
+def _option_keys(decision: dict) -> list:
+    return [o.get("key") for o in decision.get("options") or [] if isinstance(o, dict)]
+
+
+def _check_via(via) -> None:
+    if via not in core.ANSWER_VIA:
+        raise core.BacklogError("via must be one of " + ", ".join(core.ANSWER_VIA))
+
+
+def _check_flags(since, precedent=True) -> None:
+    if since is not None and not isinstance(since, str):
+        raise core.BacklogError("since must be a string")
+    if not isinstance(precedent, bool):
+        raise core.BacklogError("precedent must be true or false")
+
+
+def _loaded(path, item_id, since):
+    """(cfg, data, item, factory object) of an item whose decisions may be
+    answered: in the factory, where the operator saw it (`since`), open, and
+    at decide or build."""
+    from factory_intake import Changed     # here: factory_intake imports this module
+    cfg = store.load_config(path)
+    data = core.load(path)
+    item = core.get_item(data, item_id)
+    obj = item.get("factory")
+    if not obj:
+        raise core.BacklogError(f"{item_id} is not in the factory")
+    if since is not None and since != obj.get("stageSince"):
+        raise Changed(f"{item_id} changed since you looked (it is now at {obj.get('stage')} "
+                      f"since {obj.get('stageSince')}); look at it again before you answer")
+    if item.get("status") in CLOSED:
+        raise core.BacklogError(f"{item_id} is already {item['status']}: its decisions are no "
+                                "longer asked")
+    if obj.get("stage") not in SETTLE_STAGES:
+        raise core.BacklogError(f"{item_id} is at {obj.get('stage')}: decisions are answered "
+                                "only while it is at decide or build")
+    return cfg, data, item, copy.deepcopy(obj)
+
+
+def _find(obj: dict, item_id, decision_id) -> dict:
+    for decision in obj.get("decisions") or []:
+        if isinstance(decision, dict) and decision.get("id") == decision_id:
+            return decision
+    raise core.BacklogError(f"{item_id} has no decision {decision_id}")
+
+
+def _written(path, data, item, obj, cfg, now) -> tuple:
+    """Write `obj` (the item's factory object after an operator's action)
+    into `data` and save it: confirmedAt once nothing is open, the move to
+    build of an item ready to leave, and the brief's sections of an item at
+    build. One save, row and description together. Returns (stage, moved)."""
+    from factory import _entered            # here: factory.py imports this module
+    if not open_ones(obj) and not obj.get("confirmedAt"):
+        obj["confirmedAt"] = store.iso(now)
+    moved = ready_to_leave(obj, store.stage_mode(cfg, "questions"))
+    if moved:
+        obj = _entered(obj, "build", {}, now)
+    if obj.get("stage") == "build":
+        edits = brief_edit(dict(item, factory=obj), store.iso(now)[:10])
+        if edits:
+            core.edit_item(data, item["id"], **edits)
+    core.set_factory(data, item["id"], obj)
+    core.save(path, data)
+    return obj["stage"], moved
+
+
+def _event(path, now, type_, **fields) -> None:
+    """An event of a saved action. A log that cannot be written does not undo
+    the action: it is said on stderr."""
+    try:
+        events.append(path, type_, now=now, **fields)
+    except OSError as e:
+        print(f"factory: the {type_} event was not written: {e}", file=sys.stderr)
+
+
+def _plan(path, precedent: bool, old) -> dict:
+    """Before the save: the precedents document when a precedent is to be
+    written or the old answer's retired, the id the new one will take, and
+    the trouble reading the file (the answer is saved without a precedent)."""
+    retiring = None
+    if isinstance(old, dict) and old.get("by") == "operator":
+        retiring = old.get("precedent")
+    plan = {"doc": None, "problem": None, "retiring": retiring, "pid": None,
+            "wanted": precedent}
+    if precedent or retiring:
+        try:
+            plan["doc"] = precedents.load(path)
+        except core.BacklogError as e:
+            plan["problem"] = e
+    if precedent and plan["doc"] is not None:
+        plan["pid"] = precedents.next_id(plan["doc"])
+    return plan
+
+
+def _keep(path, now, via, item_id, decision_id, plan, question, words, note) -> tuple:
+    """After the save: write the precedent the answer names and retire the
+    one the old answer wrote. Returns (the precedent kept or None, events,
+    problems). An id the row names that was never written, or a precedent
+    that is gone or already retired, is taken as unknown by every reader."""
+    kept, found, problems = None, [], []
+    if plan["problem"] is not None and plan["wanted"]:
+        problems.append(f"no precedent was kept: {plan['problem']}")
+    if plan["pid"] is not None:
+        try:
+            # The row already names plan["pid"]. If this write fails, the row
+            # names a precedent that does not exist; readers treat it as unknown.
+            entry = precedents.add(path, plan["doc"], item_id, question, words, note, now)
+        except core.BacklogError as e:
+            problems.append(f"no precedent was kept: {e}")
+        else:
+            kept = entry["id"]
+            found.append(("precedent-added", {"precedent": kept, "item": item_id,
+                                              "decision": decision_id}))
+    retiring = plan["retiring"]
+    if retiring and plan["problem"] is not None:
+        problems.append(f"precedent {retiring} was not retired: {plan['problem']}")
+    elif retiring:
+        try:
+            entry = precedents.get(precedents.load(path), retiring)
+            if entry is not None and not entry.get("retiredAt"):
+                precedents.retire(path, retiring, now)
+                found.append(("precedent-retired", {"precedent": retiring, "by": via,
+                                                    "item": item_id, "decision": decision_id}))
+        except core.BacklogError as e:
+            problems.append(f"precedent {retiring} was not retired: {e}")
+    return kept, found, problems
+
+
+def _settle_by_operator(path, now, via, item_id, cfg, data, item, obj, decision, new, plan,
+                        words, extra) -> dict:
+    """Save `new` as the answer of `decision` (inside `obj`), then keep the
+    precedent and write the events. The shared end of answer and dispute."""
+    from factory_intake import PartlyDone  # here: factory_intake imports this module
+    changed = "answer" in decision
+    if plan["pid"] is not None:
+        new["precedent"] = plan["pid"]
+    decision["answer"] = new
+    stage, moved = _written(path, copy.deepcopy(data), item, obj, cfg, now)
+    kept, found, problems = _keep(path, now, via, item_id, decision["id"], plan,
+                                  decision["question"], words, new.get("note"))
+    fields = {"item": item_id, "decision": decision["id"], "by": "operator", "via": via,
+              "option": new.get("option"), "matched": new.get("matched"), "precedent": kept}
+    fields.update(extra)
+    if changed:
+        fields["changed"] = True
+    _event(path, now, "decision-settled", **fields)
+    for type_, more in found:
+        _event(path, now, type_, **more)
+    if moved:
+        _event(path, now, "stage-advanced", item=item_id, stage="decide", to="build", by=via)
+    summary = f"{decision['id']} {'answer changed' if changed else 'answered'}, now at {stage}"
+    line = f"factory: {item_id} {summary}"
+    if problems:
+        raise PartlyDone(f"{item_id} {decision['id']}: the answer is saved, but "
+                         + "; ".join(problems), line)
+    return {"item": item_id, "decision": decision["id"], "stage": stage, "summary": summary,
+            "line": line}
+
+
+def answer(backlog_path, item_id, decision_id, now, via, option=None, text=None, note=None,
+           precedent=True, since=None, digest=None) -> dict:
+    """The operator settles decision `decision_id` of `item_id`, at decide
+    or build: with one of its options, or with a written answer (one line,
+    at most core.WRITTEN_ANSWER_MAX). `via` is tab, cli or telegram; Telegram
+    answers only a reversible decision, and only with an option. `digest`,
+    when given, must be digest(decision), else the question was replaced
+    and Changed is raised. An answer the decision already had is replaced;
+    the precedent that answer wrote is retired.
+
+    With `precedent`, the answer is kept as a precedent after the backlog is
+    saved; a failure there raises PartlyDone, the answer saved. Once nothing
+    is open the item is confirmed, and an item ready to leave goes to build
+    with the brief's sections; an item at build has them rewritten. Returns
+    {item, decision, stage, summary, line}."""
+    path = Path(backlog_path).resolve()
+    _check_via(via)
+    _check_flags(since, precedent)
+    if (option is None) == (text is None):
+        raise core.BacklogError("give exactly one of an option and a written answer")
+    if text is not None:
+        if via == "telegram":
+            raise core.BacklogError("a written answer is given in the Decisions tab or the CLI")
+        text = stages.operator_line("answer", text, core.WRITTEN_ANSWER_MAX)
+    note = stages.operator_line("note", note, core.NOTE_MAX, required=False)
+    if digest is not None and not isinstance(digest, str):
+        raise core.BacklogError("digest must be a string")
+    cfg, data, item, obj = _loaded(path, item_id, since)
+    decision = _find(obj, item_id, decision_id)
+    if digest is not None and digest != _digest(decision):
+        from factory_intake import Changed  # here: factory_intake imports this module
+        raise Changed(f"{item_id} {decision_id}: this question was replaced; look at it again "
+                      "before you answer")
+    if via == "telegram" and decision.get("reversible") is not True:
+        raise core.BacklogError("a one-way door is answered in the Decisions tab or the CLI")
+    keys = _option_keys(decision)
+    if option is not None and option not in keys:
+        raise core.BacklogError(
+            f"{item_id} {decision_id} has no option {option!r}: "
+            + (f"its options are {', '.join(keys)}" if keys else "it takes a written answer"))
+    new = {"option": option} if option is not None else {"text": text}
+    new.update(by="operator", via=via, at=store.iso(now))
+    if note:
+        new["note"] = note
+    if decision.get("recommended") is not None:
+        new["matched"] = option is not None and option == decision["recommended"]
+    if option is not None:
+        chosen = next(o for o in decision["options"] if o.get("key") == option)
+        words = f"{chosen['label']}. {chosen['leadsTo']}"
+    else:
+        words = text
+    extra = {}
+    if isinstance(decision.get("suggested"), dict):
+        extra["suggested"] = decision["suggested"].get("option")
+    plan = _plan(path, precedent, decision.get("answer"))
+    return _settle_by_operator(path, now, via, item_id, cfg, data, item, obj, decision, new,
+                               plan, words, extra)
+
+
+def confirm(backlog_path, item_id, now, via, since=None) -> dict:
+    """"Continue": the operator confirms an item at decide whose questions
+    were screened, with no review waiting and nothing open. It is confirmed
+    (confirmedAt) and goes to build with the brief's sections. Returns
+    {item, stage, summary, line}."""
+    path = Path(backlog_path).resolve()
+    _check_via(via)
+    _check_flags(since)
+    cfg, data, item, obj = _loaded(path, item_id, since)
+    if obj.get("stage") != "decide":
+        raise core.BacklogError(f"{item_id} is at {obj.get('stage')}: Continue is for an item "
+                                "waiting at decide")
+    questions = obj.get("questions") if isinstance(obj.get("questions"), dict) else {}
+    if not questions.get("screenedAt"):
+        raise core.BacklogError(f"{item_id} has not been screened for questions yet")
+    if obj.get("review"):
+        raise core.BacklogError(f"{item_id} waits for a review first: accept, send back or "
+                                "remove it")
+    left = len(open_ones(obj))
+    if left:
+        raise core.BacklogError(f"{item_id} has {left} open decision{'s' if left > 1 else ''}: "
+                                "answer them first")
+    obj["confirmedAt"] = obj.get("confirmedAt") or store.iso(now)
+    stage, moved = _written(path, copy.deepcopy(data), item, obj, cfg, now)
+    if moved:
+        _event(path, now, "stage-advanced", item=item_id, stage="decide", to="build", by=via)
+    summary = f"confirmed, now at {stage}"
+    return {"item": item_id, "stage": stage, "summary": summary,
+            "line": f"factory: {item_id} {summary}"}
+
+
+def _next_decision_id(obj: dict, item_id) -> str:
+    numbers = [int(core.DECISION_ID_RE.match(d["id"]).group(1))
+               for d in obj.get("decisions") or []
+               if isinstance(d, dict) and isinstance(d.get("id"), str)
+               and core.DECISION_ID_RE.match(d["id"])]
+    n = max(numbers, default=0) + 1
+    if n > core.DECISIONS_MAX:
+        raise core.BacklogError(f"{item_id} already has decisions up to Q{core.DECISIONS_MAX}: "
+                                "there is no room for another decision")
+    return f"Q{n}"
+
+
+def dispute(backlog_path, item_id, index, text, now, via, note=None, precedent=True,
+            since=None) -> dict:
+    """"That is wrong": the operator disputes assumption `index` (0-based)
+    of an item at decide or build. The assumption is removed and becomes a
+    decision raised by the operator, with no options, settled at once by
+    the operator's written `text`. Precedent, events and the brief as for
+    answer. Returns {item, decision, stage, summary, line}."""
+    path = Path(backlog_path).resolve()
+    _check_via(via)
+    _check_flags(since, precedent)
+    if via == "telegram":
+        raise core.BacklogError("a written answer is given in the Decisions tab or the CLI")
+    if not (isinstance(index, int) and not isinstance(index, bool)):
+        raise core.BacklogError("index must be a whole number")
+    text = stages.operator_line("answer", text, core.WRITTEN_ANSWER_MAX)
+    note = stages.operator_line("note", note, core.NOTE_MAX, required=False)
+    cfg, data, item, obj = _loaded(path, item_id, since)
+    assumptions = [a for a in obj.get("assumptions") or [] if isinstance(a, dict)]
+    if not 0 <= index < len(assumptions):
+        raise core.BacklogError(f"{item_id} has no assumption {index + 1} (it has "
+                                f"{len(assumptions)})")
+    disputed = assumptions.pop(index)
+    decision = {"id": _next_decision_id(obj, item_id), "question": disputed["question"],
+                "context": (ASSUMED_PREFIX + disputed["answer"])[:core.CONTEXT_MAX],
+                "options": [], "reversible": True, "raisedAt": store.iso(now),
+                "raisedBy": "operator", "deadline": None}
+    obj["assumptions"] = assumptions
+    obj["decisions"] = list(obj.get("decisions") or []) + [decision]
+    new = {"text": text, "by": "operator", "via": via, "at": store.iso(now)}
+    if note:
+        new["note"] = note
+    plan = _plan(path, precedent, None)
+    return _settle_by_operator(path, now, via, item_id, cfg, data, item, obj, decision, new,
+                               plan, text, {})
+
+
+def retire(backlog_path, pid, now, by) -> dict:
+    """The operator retires precedent `pid`: it stays in the file and is no
+    longer given to runs. Returns {precedent, line}."""
+    path = Path(backlog_path).resolve()
+    entry = precedents.retire(path, pid, now)
+    _event(path, now, "precedent-retired", precedent=pid, by=by)
+    return {"precedent": entry, "line": f"factory: precedent {pid} retired"}
+
+
+# ---- the tick's step, and what status reports
+
+def _at_decide(item: dict) -> bool:
+    obj = item.get("factory")
+    return isinstance(obj, dict) and obj.get("stage") == "decide"
+
+
+def _default_due(decision: dict, now) -> bool:
+    """Whether an open decision takes its recommended option at `now`: it is
+    reversible, has a recommended option, and its deadline has passed."""
+    if decision.get("reversible") is not True or "answer" in decision:
+        return False
+    if decision.get("recommended") not in _option_keys(decision):
+        return False
+    deadline = decision.get("deadline")
+    if not isinstance(deadline, str):
+        return False
+    try:
+        return now >= store.parse_iso(deadline)
+    except (TypeError, ValueError):
+        return False
+
+
+def _due(data: dict, now) -> list:
+    """(item, decision) of each decision on an item at decide that would take
+    its default at `now`."""
+    return [(item, d) for item in data["items"] if _at_decide(item)
+            for d in open_ones(item["factory"]) if _default_due(d, now)]
+
+
+def overdue(data: dict, now) -> int:
+    """How many open, reversible decisions on items at decide are past
+    their deadline at `now`."""
+    return len(_due(data, now))
+
+
+def _apply(data: dict, mode: str, now) -> dict:
+    """In `data`: in mode on, every due decision takes its recommended
+    option; then every item ready to leave goes to build with the brief's
+    sections. Returns {"defaults": [(item, decision, option)], "moved": [id]}."""
+    from factory import _entered            # here: factory.py imports this module
+    defaults, moved = [], []
+    for n in range(len(data["items"])):
+        item = data["items"][n]
+        if not _at_decide(item):
+            continue
+        obj = copy.deepcopy(item["factory"])
+        changed = False
+        if mode == "on":
+            for decision in open_ones(obj):
+                if _default_due(decision, now):
+                    decision["answer"] = {"option": decision["recommended"], "by": "default",
+                                          "at": store.iso(now)}
+                    defaults.append((item["id"], decision["id"], decision["recommended"]))
+                    changed = True
+        if ready_to_leave(obj, mode):
+            obj = _entered(obj, "build", {}, now)
+            edits = brief_edit(dict(item, factory=obj), store.iso(now)[:10])
+            if edits:
+                core.edit_item(data, item["id"], **edits)
+            moved.append(item["id"])
+            changed = True
+        if changed:
+            core.set_factory(data, item["id"], obj)
+    return {"defaults": defaults, "moved": moved}
+
+
+def tick_step(backlog_path, cfg, state, now) -> dict:
+    """The tick's code step, after the closing of finished items and never
+    while the factory is switched off or stopped.
+
+    Mode on: every open, reversible decision past its deadline takes its
+    recommended option; then every item ready to leave goes to build. Mode
+    report: nothing is applied; a decision-due event the first time each
+    passed deadline is seen (state["dueNoted"], changed in place, holds
+    "<item>:<Qn>:<digest>" of the open ones), and a confirmed item with
+    nothing open goes to build. Mode off: nothing.
+
+    Takes and releases core.write_lock for its one save; with no item at
+    decide, or nothing to change, no lock. Returns {"events": [[type,
+    fields]], "line": str or None} for the caller to write and commit."""
+    path = Path(backlog_path).resolve()
+    mode = store.stage_mode(cfg, "questions")
+    found = []
+    if mode == "off":
+        return {"events": found, "line": None}
+    data = core.load(path)
+    if not any(_at_decide(item) for item in data["items"]):
+        state["dueNoted"] = []
+        return {"events": found, "line": None}
+    if mode == "report":
+        noted = set(state.get("dueNoted") or [])
+        keys = []
+        for item, decision in _due(data, now):
+            key = f"{item['id']}:{decision['id']}:{_digest(decision)}"
+            keys.append(key)
+            if key not in noted:
+                found.append(["decision-due", {"item": item["id"], "decision": decision["id"],
+                                               "option": decision["recommended"],
+                                               "deadline": decision["deadline"]}])
+        state["dueNoted"] = keys
+    trial = _apply(copy.deepcopy(data), mode, now)
+    if not (trial["defaults"] or trial["moved"]):
+        return {"events": found, "line": None}
+    with core.write_lock(path):
+        data = core.load(path)
+        done = _apply(data, mode, now)
+        if done["defaults"] or done["moved"]:
+            core.save(path, data)
+    for item_id, decision_id, option in done["defaults"]:
+        found.append(["decision-settled", {"item": item_id, "decision": decision_id,
+                                           "by": "default", "option": option}])
+    for item_id in done["moved"]:
+        found.append(["stage-advanced", {"item": item_id, "stage": "decide", "to": "build"}])
+    parts = []
+    if done["defaults"]:
+        parts.append(f"{len(done['defaults'])} decision(s) settled at their deadline")
+    parts += [f"{item_id} decide -> build" for item_id in done["moved"]]
+    return {"events": found, "line": "factory: " + "; ".join(parts) if parts else None}
+
+
+def shares(found) -> dict:
+    """The two shares of the operator's first answers, from decision-settled
+    events by the operator that changed no earlier answer: answers that took
+    the recommended option (counted when the event says whether it matched),
+    and precedent suggestions taken (counted when one was suggested)."""
+    out = {"recommended": {"agreed": 0, "total": 0}, "precedent": {"agreed": 0, "total": 0}}
+    for event in found:
+        if not (isinstance(event, dict) and event.get("type") == "decision-settled"
+                and event.get("by") == "operator" and not event.get("changed")):
+            continue
+        if isinstance(event.get("matched"), bool):
+            out["recommended"]["total"] += 1
+            out["recommended"]["agreed"] += event["matched"] is True
+        if event.get("suggested") is not None:
+            out["precedent"]["total"] += 1
+            out["precedent"]["agreed"] += event.get("option") == event["suggested"]
+    return out
+
+
+def shown_precedents(backlog_path) -> tuple:
+    """(every precedent, newest first, at most SHOWN_MAX; the error text or
+    None) for status."""
+    try:
+        doc = precedents.load(backlog_path)
+    except core.BacklogError as e:
+        return [], str(e)
+    listed = sorted(doc["precedents"], key=lambda p: int(p["id"][2:]), reverse=True)
+    return listed[:SHOWN_MAX], None

@@ -1,7 +1,9 @@
 """factory_decisions: entries and verdicts become decisions and assumptions,
 the cap of five, the door rule, settling by precedent, the brief's two
-sections and where the item goes after the screen. Pure functions: no run,
-no file, no git, no clock."""
+sections and where the item goes after the screen (pure functions: no file,
+no git, no clock); then settling on disk: the operator's answer, Continue,
+a disputed assumption, a retired precedent, the tick's step at the
+deadline, and what status reports. No run is ever started."""
 import copy
 import os
 import sys
@@ -9,6 +11,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -19,6 +22,10 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 import core  # noqa: E402
 import factory  # noqa: E402
 import factory_decisions as decisions  # noqa: E402
+import factory_events as events  # noqa: E402
+import factory_intake as intake  # noqa: E402
+import factory_machine as machine  # noqa: E402
+import factory_precedents as precedents  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 
@@ -621,6 +628,753 @@ class PlaceTest(unittest.TestCase):
                 self.assertIsNone(placed["factory"]["tooVague"])
                 self.assertEqual(self.apply(it, placed)["description"],
                                  "Export the weekly report.")
+
+
+# ------------------------------------------------- settling, on disk ----
+
+SINCE = store.iso(NOW - timedelta(minutes=5))
+LATER = NOW + timedelta(hours=1)
+AT = store.iso(LATER)
+DAY = "2026-12-20"
+ASSUMED = {"question": "Where does the export live?", "answer": "Beside the report module.",
+           "source": None}
+CITED = {"question": "Who sees it?", "answer": "Admins only.",
+         "source": {"kind": "file", "ref": "src/auth.py"}}
+
+
+def waiting_decision(n=1, reversible=True, deadline=DEADLINE, n_options=2, **over):
+    d = {"id": f"Q{n}", "question": f"Which format does export {n} use?",
+         "context": "The format decides what the downstream tool can read.",
+         "options": options(n_options), "recommended": "a", "reversible": reversible,
+         "door": None if reversible else "money", "raisedAt": RAISED, "raisedBy": "factory",
+         "deadline": deadline if reversible else None}
+    d.update(over)
+    return d
+
+
+def fcntl_held(directory) -> bool:
+    """Whether another holder has the backlog's write lock on `directory`."""
+    import fcntl
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def block(*lines, day=DAY):
+    return "\n".join([OPEN.format(day), *lines, CLOSE])
+
+
+class Disk(unittest.TestCase):
+    """A backlog on disk whose items wait at decide, as the screen leaves
+    them. Every operator action is called under the write lock, as its
+    callers make it."""
+
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.root = Path(self._dir.name).resolve()
+        self.path = self.root / "docs" / "backlog" / "product-backlog.json"
+        core.init(self.path)
+        self.set_mode("report")
+        self._machine = os.environ.get(machine.ENV)
+        os.environ[machine.ENV] = str(self.root / "machine")    # status reads the meter
+
+    def tearDown(self):
+        if self._machine is None:
+            os.environ.pop(machine.ENV, None)
+        else:
+            os.environ[machine.ENV] = self._machine
+        self._dir.cleanup()
+
+    def set_mode(self, mode):
+        cfg = store.load_config(self.path)
+        cfg["stages"]["questions"]["mode"] = mode
+        store.save_config(self.path, cfg)
+
+    def put(self, decided=(), assumed=(ASSUMED,), stage="decide", review=None,
+            confirmed=None, description="Export the weekly report.", status="new",
+            screened=True):
+        data = core.load(self.path)
+        item = core.add_item(data, name="Export the report", description=description)
+        questions = {"at": LISTED_AT, "run": QRUN, "asked": len(decided), "assumed": 1,
+                     "answered": 0, "dropped": 0}
+        if screened:
+            questions.update(screenedAt=RAISED, screenRun=SRUN)
+        obj = {"stage": stage, "stageSince": SINCE, "attempts": {"groom": 1},
+               "selectedAt": store.iso(NOW - timedelta(hours=3)), "questions": questions,
+               "decisions": copy.deepcopy(list(decided)),
+               "assumptions": copy.deepcopy(list(assumed))}
+        if review:
+            obj["review"] = {"since": SINCE, "reasons": [review]}
+        if confirmed:
+            obj["confirmedAt"] = confirmed
+        core.set_factory(data, item["id"], obj)
+        if status != "new":
+            core.edit_item(data, item["id"], status=status)
+        core.save(self.path, data)
+        return item["id"]
+
+    def item(self, item_id):
+        return core.get_item(core.load(self.path), item_id)
+
+    def obj(self, item_id):
+        return self.item(item_id).get("factory")
+
+    def decision(self, item_id, decision_id="Q1"):
+        return next(d for d in self.obj(item_id)["decisions"] if d["id"] == decision_id)
+
+    def logged(self, *kinds):
+        found = [e for e in reversed(events.recent(self.path, 200))]
+        for e in found:
+            e.pop("ts", None)
+        return [e for e in found if not kinds or e["type"] in kinds]
+
+    def precedent_file(self):
+        return self.path.parent / "factory" / "precedents.json"
+
+    def doc(self):
+        return precedents.load(self.path)
+
+    def seed(self, *answers):
+        """Precedents D-001... with these answers, written as the operator's."""
+        doc = precedents.load(self.path)
+        for text in answers:
+            precedents.add(self.path, doc, "BL-009", "An older question?", text, None,
+                           NOW - timedelta(days=3))
+
+    def act(self, fn, *args, **kw):
+        with core.write_lock(self.path):
+            return fn(self.path, *args, **kw)
+
+    def answer(self, item_id, decision_id="Q1", via="tab", now=LATER, **kw):
+        return self.act(decisions.answer, item_id, decision_id, now, via, **kw)
+
+    def confirm(self, item_id, via="tab", now=LATER, **kw):
+        return self.act(decisions.confirm, item_id, now, via, **kw)
+
+    def dispute(self, item_id, index=0, text="Keep it in the API module.", via="cli", now=LATER,
+                **kw):
+        return self.act(decisions.dispute, item_id, index, text, now, via, **kw)
+
+    def refused(self, call, message, error=core.BacklogError):
+        before = self.path.read_bytes()
+        file_before = self.precedent_file().read_bytes() if self.precedent_file().exists() \
+            else None
+        logged = len(self.logged())
+        with self.assertRaises(error) as caught:
+            call()
+        self.assertIn(message, str(caught.exception))
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.precedent_file().read_bytes()
+                         if self.precedent_file().exists() else None, file_before)
+        self.assertEqual(len(self.logged()), logged)
+        return caught.exception
+
+
+class AnswerTest(Disk):
+    def test_an_option_settles_its_decision_and_becomes_a_precedent(self):
+        a = self.put([waiting_decision(1), waiting_decision(2)])
+        result = self.answer(a, "Q1", option="b", note="CSV is what sales open.")
+        self.assertEqual(self.decision(a)["answer"], {
+            "option": "b", "by": "operator", "via": "tab", "at": AT,
+            "note": "CSV is what sales open.", "matched": False, "precedent": "D-001"})
+        obj = self.obj(a)
+        self.assertEqual((obj["stage"], obj["stageSince"]), ("decide", SINCE))
+        self.assertNotIn("confirmedAt", obj)
+        self.assertNotIn("answer", self.decision(a, "Q2"))
+        self.assertEqual(self.item(a)["description"], "Export the weekly report.")
+        self.assertEqual(self.doc()["precedents"], [{
+            "id": "D-001", "at": AT, "item": a, "question": "Which format does export 1 use?",
+            "answer": "Option b. The build does b.", "note": "CSV is what sales open.",
+            "retiredAt": None}])
+        self.assertEqual(self.logged(), [
+            {"type": "decision-settled", "item": a, "decision": "Q1", "by": "operator",
+             "via": "tab", "option": "b", "matched": False, "precedent": "D-001"},
+            {"type": "precedent-added", "precedent": "D-001", "item": a, "decision": "Q1"}])
+        self.assertEqual(result, {"item": a, "decision": "Q1", "stage": "decide",
+                                  "summary": "Q1 answered, now at decide",
+                                  "line": f"factory: {a} Q1 answered, now at decide"})
+
+    def test_the_last_open_decision_answered_moves_the_item_to_build_with_the_sections(self):
+        for mode in ("report", "on", "off"):
+            with self.subTest(mode=mode):
+                self.set_mode(mode)
+                a = self.put([waiting_decision(1)], assumed=[ASSUMED, CITED])
+                result = self.answer(a, option="a")
+                obj = self.obj(a)
+                self.assertEqual((obj["stage"], obj["stageSince"], obj["confirmedAt"]),
+                                 ("build", AT, AT))
+                self.assertIs(self.decision(a)["answer"]["matched"], True)
+                self.assertEqual(self.item(a)["description"], "Export the weekly report.\n\n"
+                                 + block(
+                    "Decisions:",
+                    "- Which format does export 1 use? Answer: Option a. The build does a. (you)",
+                    "Assumptions:",
+                    "- Where does the export live? Assumed: Beside the report module. "
+                    "(no source)",
+                    "- Who sees it? Assumed: Admins only. (file src/auth.py)"))
+                moved = self.logged("stage-advanced")[-1]
+                self.assertEqual(moved, {"type": "stage-advanced", "item": a, "stage": "decide",
+                                         "to": "build", "by": "tab"})
+                self.assertEqual(result["line"], f"factory: {a} Q1 answered, now at build")
+
+    def test_the_sections_go_inside_a_brief_block_already_there(self):
+        brief = block("Acceptance:", "- It exports.", day="2026-12-18")
+        a = self.put([waiting_decision(1)], description="Export it.\n\n" + brief)
+        self.answer(a, option="a")
+        self.assertEqual(self.item(a)["description"], "Export it.\n\n" + block(
+            "Acceptance:", "- It exports.", "Decisions:",
+            "- Which format does export 1 use? Answer: Option a. The build does a. (you)",
+            "Assumptions:",
+            "- Where does the export live? Assumed: Beside the report module. (no source)",
+            day="2026-12-18"))
+
+    def test_a_review_card_keeps_the_item_at_decide_though_nothing_is_open(self):
+        a = self.put([waiting_decision(1)], review="groom-report")
+        result = self.answer(a, option="a")
+        obj = self.obj(a)
+        self.assertEqual((obj["stage"], obj["confirmedAt"]), ("decide", AT))
+        self.assertEqual(obj["review"]["reasons"], ["groom-report"])
+        self.assertEqual(self.item(a)["description"], "Export the weekly report.")
+        self.assertEqual(result["stage"], "decide")
+
+    def test_a_written_answer_is_one_line_and_never_matches(self):
+        a = self.put([waiting_decision(1)])
+        self.answer(a, text="  Use\nParquet,\tplease  ")
+        answer = self.decision(a)["answer"]
+        self.assertEqual(answer, {"text": "Use Parquet, please", "by": "operator", "via": "tab",
+                                  "at": AT, "matched": False, "precedent": "D-001"})
+        self.assertEqual(self.doc()["precedents"][0]["answer"], "Use Parquet, please")
+        settled = self.logged("decision-settled")[0]
+        self.assertNotIn("option", settled)
+        self.assertIs(settled["matched"], False)
+
+    def test_no_recommendation_means_no_matched(self):
+        a = self.put([waiting_decision(1, recommended=None)])
+        self.answer(a, option="b")
+        self.assertNotIn("matched", self.decision(a)["answer"])
+        self.assertNotIn("matched", self.logged("decision-settled")[0])
+
+    def test_without_a_precedent_none_is_written(self):
+        a = self.put([waiting_decision(1)])
+        self.answer(a, option="a", precedent=False)
+        self.assertNotIn("precedent", self.decision(a)["answer"])
+        self.assertFalse(self.precedent_file().exists())
+        self.assertEqual(self.logged("precedent-added"), [])
+        self.assertNotIn("precedent", self.logged("decision-settled")[0])
+
+    def test_a_suggestion_is_named_in_the_event(self):
+        a = self.put([waiting_decision(1, suggested={"precedent": "D-001", "option": "b",
+                                                     "fits": True})])
+        self.answer(a, option="b")
+        self.assertEqual(self.logged("decision-settled")[0]["suggested"], "b")
+
+    def test_a_one_way_door_is_answered_in_the_tab_or_the_cli(self):
+        a = self.put([waiting_decision(1, reversible=False)])
+        self.answer(a, option="a", via="cli")
+        self.assertEqual(self.decision(a)["answer"]["via"], "cli")
+        self.assertEqual(self.obj(a)["stage"], "build")
+
+    def test_telegram_answers_a_reversible_decision_with_an_option(self):
+        a = self.put([waiting_decision(1)])
+        self.answer(a, option="b", via="telegram", digest=decisions.digest(waiting_decision(1)))
+        self.assertEqual(self.decision(a)["answer"]["via"], "telegram")
+
+    def test_a_changed_answer_retires_the_old_precedent_and_rewrites_the_brief(self):
+        self.seed("Option a. The build does a.")
+        first = waiting_decision(1, answer={"option": "a", "by": "operator", "via": "tab",
+                                            "at": RAISED, "matched": True,
+                                            "precedent": "D-001"})
+        description = "Export it.\n\n" + block(
+            "Decisions:",
+            "- Which format does export 1 use? Answer: Option a. The build does a. (you)",
+            "Assumptions:",
+            "- Where does the export live? Assumed: Beside the report module. (no source)")
+        a = self.put([first], stage="build", confirmed=RAISED, description=description)
+        result = self.answer(a, option="b", via="cli")
+        self.assertEqual(self.decision(a)["answer"], {
+            "option": "b", "by": "operator", "via": "cli", "at": AT, "matched": False,
+            "precedent": "D-002"})
+        obj = self.obj(a)
+        self.assertEqual((obj["stage"], obj["stageSince"], obj["confirmedAt"]),
+                         ("build", SINCE, RAISED))
+        self.assertIn("Answer: Option b. The build does b. (you)",
+                      self.item(a)["description"])
+        self.assertNotIn("Option a.", self.item(a)["description"])
+        doc = self.doc()
+        self.assertEqual([(p["id"], p["retiredAt"]) for p in doc["precedents"]],
+                         [("D-001", AT), ("D-002", None)])
+        self.assertEqual(self.logged(), [
+            {"type": "decision-settled", "item": a, "decision": "Q1", "by": "operator",
+             "via": "cli", "option": "b", "matched": False, "precedent": "D-002",
+             "changed": True},
+            {"type": "precedent-added", "precedent": "D-002", "item": a, "decision": "Q1"},
+            {"type": "precedent-retired", "precedent": "D-001", "by": "cli", "item": a,
+             "decision": "Q1"}])
+        self.assertEqual(result["line"], f"factory: {a} Q1 answer changed, now at build")
+
+    def test_changing_a_default_or_a_precedents_answer_retires_nothing(self):
+        self.seed("Option a. The build does a.")
+        for old in ({"option": "a", "by": "default", "at": RAISED},
+                    {"option": "a", "by": "precedent", "at": RAISED, "precedent": "D-001"}):
+            with self.subTest(by=old["by"]):
+                a = self.put([waiting_decision(1, answer=old)], stage="build", confirmed=RAISED)
+                self.answer(a, option="b", precedent=False)
+                self.assertIsNone(precedents.get(self.doc(), "D-001")["retiredAt"])
+        self.assertEqual(self.logged("precedent-retired"), [])
+
+    def test_a_changed_answer_naming_a_precedent_that_is_gone_or_retired_is_fine(self):
+        self.seed("Option a. The build does a.")
+        precedents.retire(self.path, "D-001", NOW)
+        for pid in ("D-001", "D-007"):
+            with self.subTest(pid=pid):
+                old = {"option": "a", "by": "operator", "via": "tab", "at": RAISED,
+                       "precedent": pid}
+                a = self.put([waiting_decision(1, answer=old)], stage="build", confirmed=RAISED)
+                self.answer(a, option="b", precedent=False)
+                self.assertEqual(self.decision(a)["answer"]["option"], "b")
+        self.assertEqual(self.logged("precedent-retired"), [])
+
+    def test_a_precedents_file_that_cannot_be_read_saves_the_answer_without_one(self):
+        self.precedent_file().parent.mkdir(parents=True, exist_ok=True)
+        self.precedent_file().write_text("{ not json")
+        a = self.put([waiting_decision(1)])
+        with self.assertRaises(intake.PartlyDone) as caught:
+            self.answer(a, option="a")
+        self.assertIn("the answer is saved, but no precedent was kept", str(caught.exception))
+        self.assertEqual(caught.exception.line, f"factory: {a} Q1 answered, now at build")
+        self.assertNotIn("precedent", self.decision(a)["answer"])
+        self.assertEqual(self.obj(a)["stage"], "build")
+        self.assertEqual(self.precedent_file().read_text(), "{ not json")
+        self.assertEqual([e["type"] for e in self.logged()],
+                         ["decision-settled", "stage-advanced"])
+
+    def test_a_precedent_that_cannot_be_written_after_the_save_is_partly_done(self):
+        a = self.put([waiting_decision(1), waiting_decision(2)])
+        with mock.patch.object(precedents.store, "write_json",
+                               side_effect=OSError("disk full")):
+            with self.assertRaises(intake.PartlyDone) as caught:
+                self.answer(a, option="a")
+        self.assertIn("the answer is saved, but no precedent was kept", str(caught.exception))
+        self.assertIn("disk full", str(caught.exception))
+        self.assertEqual(caught.exception.line, f"factory: {a} Q1 answered, now at decide")
+        # The row names a precedent that was never written: readers take it as unknown.
+        self.assertEqual(self.decision(a)["answer"]["precedent"], "D-001")
+        self.assertFalse(self.precedent_file().exists())
+        self.assertNotIn("precedent", self.logged("decision-settled")[0])
+        self.assertEqual(self.logged("precedent-added"), [])
+
+    def test_a_stale_since_or_digest_changes_nothing(self):
+        a = self.put([waiting_decision(1)])
+        self.refused(lambda: self.answer(a, option="a", since="2026-01-01T00:00:00Z"),
+                     "changed since you looked", intake.Changed)
+        self.refused(lambda: self.answer(a, option="a", digest="00000000"),
+                     "this question was replaced", intake.Changed)
+        self.answer(a, option="a", since=SINCE, digest=decisions.digest(waiting_decision(1)))
+        self.assertEqual(self.obj(a)["stage"], "build")
+
+    def test_refusals(self):
+        a = self.put([waiting_decision(1), waiting_decision(2, reversible=False),
+                      waiting_decision(3, options=[], recommended=None)])
+        groomed = self.put([waiting_decision(1)], stage="groom")
+        shipped = self.put([waiting_decision(1)], status="shipped")
+        data = core.load(self.path)
+        outside = core.add_item(data, name="Outside")["id"]
+        core.save(self.path, data)
+        cases = [
+            (dict(item_id=a, option="a", via="email"), "via must be one of tab, cli, telegram"),
+            (dict(item_id=a), "exactly one of an option and a written answer"),
+            (dict(item_id=a, option="a", text="CSV"),
+             "exactly one of an option and a written answer"),
+            (dict(item_id=a, option="z"), "Q1 has no option 'z'"),
+            (dict(item_id=a, decision_id="Q3", option="a"), "takes a written answer"),
+            (dict(item_id=a, decision_id="Q9", option="a"), "has no decision Q9"),
+            (dict(item_id=outside, option="a"), "is not in the factory"),
+            (dict(item_id=groomed, option="a"), "is at groom"),
+            (dict(item_id=shipped, option="a"), "is already shipped"),
+            (dict(item_id=a, text=" \n "), "answer: must not be empty"),
+            (dict(item_id=a, text="x" * 1001), "answer: must be at most 1000 characters"),
+            (dict(item_id=a, text="red\x1b[31m"), "answer: must be a single line"),
+            (dict(item_id=a, text="nul\x00"), "answer: must be a single line"),
+            (dict(item_id=a, text="use ``` here"), "answer: must not contain a code fence"),
+            (dict(item_id=a, option="a", note="n" * 501), "note: must be at most 500"),
+            (dict(item_id=a, option="a", note="a\x07bell"), "note: must be a single line"),
+            (dict(item_id=a, decision_id="Q2", option="a", via="telegram"),
+             "a one-way door is answered in the Decisions tab or the CLI"),
+            (dict(item_id=a, text="CSV", via="telegram"),
+             "a written answer is given in the Decisions tab or the CLI"),
+            (dict(item_id=a, option="a", precedent="yes"), "precedent must be true or false"),
+        ]
+        for kw, message in cases:
+            with self.subTest(message=message):
+                self.refused(lambda: self.answer(**kw), message)
+
+    def test_a_text_at_its_limit_is_kept_whole(self):
+        a = self.put([waiting_decision(1)])
+        self.answer(a, text="x" * 1000, note="n" * 500)
+        answer = self.decision(a)["answer"]
+        self.assertEqual((len(answer["text"]), len(answer["note"])), (1000, 500))
+
+
+class ConfirmTest(Disk):
+    def test_continue_moves_an_item_with_nothing_to_ask_to_build(self):
+        a = self.put([])
+        result = self.confirm(a)
+        obj = self.obj(a)
+        self.assertEqual((obj["stage"], obj["stageSince"], obj["confirmedAt"]),
+                         ("build", AT, AT))
+        self.assertEqual(self.item(a)["description"], "Export the weekly report.\n\n" + block(
+            "Decisions:", "- none", "Assumptions:",
+            "- Where does the export live? Assumed: Beside the report module. (no source)"))
+        self.assertEqual(self.logged(), [{"type": "stage-advanced", "item": a,
+                                          "stage": "decide", "to": "build", "by": "tab"}])
+        self.assertEqual(result, {"item": a, "stage": "build", "summary": "confirmed, now at build",
+                                  "line": f"factory: {a} confirmed, now at build"})
+
+    def test_continue_after_every_decision_is_settled_by_a_precedent(self):
+        settled = waiting_decision(1, answer={"option": "a", "by": "precedent", "at": RAISED,
+                                              "precedent": "D-001"})
+        a = self.put([settled], assumed=[])
+        self.confirm(a, via="cli", since=SINCE)
+        self.assertEqual(self.obj(a)["stage"], "build")
+        self.assertIn("(precedent D-001)", self.item(a)["description"])
+
+    def test_refusals(self):
+        busy = self.put([waiting_decision(1)])
+        built = self.put([], stage="build")
+        unscreened = self.put([], screened=False)
+        carded = self.put([], review="groom-report")
+        cases = [
+            (busy, {}, "has 1 open decision"),
+            (built, {}, "is at build"),
+            (unscreened, {}, "has not been screened"),
+            (carded, {}, "waits for a review"),
+            (busy, {"via": "fax"}, "via must be one of"),
+        ]
+        for item_id, kw, message in cases:
+            with self.subTest(message=message):
+                self.refused(lambda: self.confirm(item_id, **kw), message)
+        self.refused(lambda: self.confirm(carded, since="2026-01-01T00:00:00Z"),
+                     "changed since you looked", intake.Changed)
+
+
+class DisputeTest(Disk):
+    def test_a_disputed_assumption_becomes_a_decision_the_operator_settles(self):
+        a = self.put([waiting_decision(1)], assumed=[ASSUMED, CITED])
+        result = self.dispute(a, 0, note="The API owns exports.")
+        obj = self.obj(a)
+        self.assertEqual(obj["assumptions"], [CITED])
+        self.assertEqual(obj["decisions"][1], {
+            "id": "Q2", "question": "Where does the export live?",
+            "context": "The factory assumed: Beside the report module.", "options": [],
+            "reversible": True, "raisedAt": AT, "raisedBy": "operator", "deadline": None,
+            "answer": {"text": "Keep it in the API module.", "by": "operator", "via": "cli",
+                       "at": AT, "note": "The API owns exports.", "precedent": "D-001"}})
+        self.assertEqual(obj["stage"], "decide")           # Q1 is still open
+        self.assertEqual(self.doc()["precedents"][0]["question"], "Where does the export live?")
+        self.assertEqual(self.doc()["precedents"][0]["answer"], "Keep it in the API module.")
+        self.assertEqual(self.logged(), [
+            {"type": "decision-settled", "item": a, "decision": "Q2", "by": "operator",
+             "via": "cli", "precedent": "D-001"},
+            {"type": "precedent-added", "precedent": "D-001", "item": a, "decision": "Q2"}])
+        self.assertEqual(result["line"], f"factory: {a} Q2 answered, now at decide")
+
+    def test_a_dispute_with_nothing_open_moves_the_item_on(self):
+        a = self.put([], assumed=[ASSUMED])
+        self.dispute(a, 0, precedent=False)
+        obj = self.obj(a)
+        self.assertEqual((obj["stage"], obj["confirmedAt"]), ("build", AT))
+        self.assertEqual(self.item(a)["description"], "Export the weekly report.\n\n" + block(
+            "Decisions:",
+            "- Where does the export live? Answer: Keep it in the API module. (you)",
+            "Assumptions:", "- none"))
+        self.assertFalse(self.precedent_file().exists())
+
+    def test_a_dispute_at_build_rewrites_the_sections(self):
+        settled = waiting_decision(1, answer={"option": "a", "by": "operator", "via": "tab",
+                                              "at": RAISED})
+        description = "Export it.\n\n" + block(
+            "Decisions:",
+            "- Which format does export 1 use? Answer: Option a. The build does a. (you)",
+            "Assumptions:",
+            "- Where does the export live? Assumed: Beside the report module. (no source)")
+        a = self.put([settled], stage="build", confirmed=RAISED, description=description)
+        self.dispute(a, 0)
+        self.assertEqual(self.item(a)["description"], "Export it.\n\n" + block(
+            "Decisions:",
+            "- Which format does export 1 use? Answer: Option a. The build does a. (you)",
+            "- Where does the export live? Answer: Keep it in the API module. (you)",
+            "Assumptions:", "- none"))
+        self.assertEqual(self.obj(a)["stageSince"], SINCE)
+
+    def test_the_context_is_cut_to_its_limit(self):
+        long = dict(ASSUMED, answer="w" * core.ENTRY_ANSWER_MAX)
+        a = self.put([], assumed=[long])
+        self.dispute(a, 0)
+        context = self.decision(a, "Q1")["context"]
+        self.assertEqual(len(context), core.CONTEXT_MAX)
+        self.assertTrue(context.startswith("The factory assumed: www"))
+
+    def test_the_new_id_follows_the_highest(self):
+        a = self.put([waiting_decision(1), waiting_decision(4)])
+        self.dispute(a, 0)
+        self.assertEqual([d["id"] for d in self.obj(a)["decisions"]], ["Q1", "Q4", "Q5"])
+
+    def test_refusals(self):
+        a = self.put([waiting_decision(1)], assumed=[ASSUMED])
+        full = self.put([waiting_decision(12)], assumed=[ASSUMED])
+        cases = [
+            (a, dict(index=1), "has no assumption 2"),
+            (a, dict(index=-1), "has no assumption 0"),
+            (a, dict(index=True), "index must be a whole number"),
+            (a, dict(text=""), "answer: must not be empty"),
+            (a, dict(via="telegram"),
+             "a written answer is given in the Decisions tab or the CLI"),
+            (full, dict(), "no room for another decision"),
+            (a, dict(since="2026-01-01T00:00:00Z"), "changed since you looked"),
+        ]
+        for item_id, kw, message in cases:
+            with self.subTest(message=message):
+                self.refused(lambda: self.dispute(item_id, **kw), message)
+
+
+class RetireTest(Disk):
+    def test_retire_keeps_the_precedent_out_of_force(self):
+        self.seed("CSV.", "Parquet.")
+        result = self.act(decisions.retire, "D-001", LATER, "cli")
+        self.assertEqual(result["line"], "factory: precedent D-001 retired")
+        self.assertEqual(result["precedent"]["retiredAt"], AT)
+        self.assertEqual([p["id"] for p in precedents.in_force(self.doc())], ["D-002"])
+        self.assertEqual(self.logged(), [{"type": "precedent-retired", "precedent": "D-001",
+                                          "by": "cli"}])
+
+    def test_an_unknown_or_retired_precedent_is_refused(self):
+        self.seed("CSV.")
+        self.act(decisions.retire, "D-001", LATER, "cli")
+        for pid, message in (("D-001", "already retired"), ("D-004", "no precedent D-004")):
+            with self.subTest(pid=pid):
+                self.refused(lambda: self.act(decisions.retire, pid, LATER, "cli"), message)
+
+
+class DigestTest(unittest.TestCase):
+    def test_eight_hex_characters_over_the_question_the_options_and_raised_at(self):
+        d = waiting_decision(1)
+        value = decisions.digest(d)
+        self.assertRegex(value, r"^[0-9a-f]{8}$")
+        self.assertEqual(decisions.digest(copy.deepcopy(d)), value)
+        same = dict(d, context="Other.", deadline=None, answer={"option": "a", "by": "default",
+                                                                 "at": RAISED})
+        self.assertEqual(decisions.digest(same), value)
+        changed = [dict(d, question="Another?"), dict(d, raisedAt=store.iso(LATER)),
+                   dict(d, options=options(2, word="Choice")), dict(d, options=options(3))]
+        for other in changed:
+            self.assertNotEqual(decisions.digest(other), value)
+
+
+class SharesTest(unittest.TestCase):
+    def test_the_two_shares_count_the_operators_first_answers(self):
+        found = [
+            {"type": "decision-settled", "by": "operator", "option": "a", "matched": True},
+            {"type": "decision-settled", "by": "operator", "option": "b", "matched": False,
+             "suggested": "b"},
+            {"type": "decision-settled", "by": "operator", "matched": False, "suggested": "a"},
+            {"type": "decision-settled", "by": "operator", "option": "a"},     # no recommendation
+            {"type": "decision-settled", "by": "operator", "option": "a", "matched": True,
+             "suggested": "a"},
+            {"type": "decision-settled", "by": "operator", "option": "b", "matched": False,
+             "changed": True, "suggested": "a"},                              # a change
+            {"type": "decision-settled", "by": "default", "option": "a"},
+            {"type": "decision-settled", "by": "precedent", "option": "a", "precedent": "D-1"},
+            {"type": "review-settled", "action": "accept"}, "not an event",
+        ]
+        self.assertEqual(decisions.shares(found), {
+            "recommended": {"agreed": 2, "total": 4}, "precedent": {"agreed": 2, "total": 3}})
+        self.assertEqual(decisions.shares([]), {"recommended": {"agreed": 0, "total": 0},
+                                                "precedent": {"agreed": 0, "total": 0}})
+
+
+class OverdueTest(Disk):
+    def test_open_reversible_decisions_past_their_deadline_on_items_at_decide(self):
+        deadline = NOW + timedelta(hours=48)
+        self.put([waiting_decision(1), waiting_decision(2, reversible=False),
+                  waiting_decision(3, answer={"option": "a", "by": "default", "at": RAISED})])
+        self.put([waiting_decision(1)], stage="build")
+        data = core.load(self.path)
+        self.assertEqual(decisions.overdue(data, deadline - timedelta(seconds=1)), 0)
+        self.assertEqual(decisions.overdue(data, deadline + timedelta(seconds=1)), 1)
+
+
+class TickStepTest(Disk):
+    DUE = NOW + timedelta(hours=48, seconds=1)
+
+    def step(self, now=None, state=None):
+        state = state if state is not None else {"dueNoted": []}
+        cfg = store.load_config(self.path)
+        return decisions.tick_step(self.path, cfg, state, now or self.DUE), state
+
+    def test_mode_on_settles_a_passed_deadline_and_moves_the_item(self):
+        self.set_mode("on")
+        a = self.put([waiting_decision(1)])
+        early, _ = self.step(NOW + timedelta(hours=48) - timedelta(seconds=1))
+        self.assertEqual(early, {"events": [], "line": None})
+        self.assertNotIn("answer", self.decision(a))
+        done, _ = self.step()
+        due = store.iso(self.DUE)
+        self.assertEqual(self.decision(a)["answer"], {"option": "a", "by": "default", "at": due})
+        obj = self.obj(a)
+        self.assertEqual((obj["stage"], obj["stageSince"]), ("build", due))
+        self.assertNotIn("confirmedAt", obj)
+        self.assertIn("(the default at the deadline)", self.item(a)["description"])
+        self.assertEqual(done, {"events": [
+            ["decision-settled", {"item": a, "decision": "Q1", "by": "default", "option": "a"}],
+            ["stage-advanced", {"item": a, "stage": "decide", "to": "build"}]],
+            "line": f"factory: 1 decision(s) settled at their deadline; {a} decide -> build"})
+
+    def test_a_one_way_door_never_takes_its_default(self):
+        self.set_mode("on")
+        a = self.put([waiting_decision(1, reversible=False)])
+        done, _ = self.step(NOW + timedelta(days=30))
+        self.assertEqual(done, {"events": [], "line": None})
+        self.assertNotIn("answer", self.decision(a))
+
+    def test_an_item_with_another_open_decision_stays(self):
+        self.set_mode("on")
+        late = store.iso(NOW + timedelta(hours=96))
+        a = self.put([waiting_decision(1), waiting_decision(2, deadline=late)])
+        done, _ = self.step()
+        self.assertEqual(done["line"], "factory: 1 decision(s) settled at their deadline")
+        self.assertEqual(self.obj(a)["stage"], "decide")
+        self.assertNotIn("answer", self.decision(a, "Q2"))
+
+    def test_mode_on_moves_an_item_with_nothing_open_unless_a_review_waits(self):
+        self.set_mode("on")
+        a = self.put([])
+        carded = self.put([], review="groom-report")
+        done, _ = self.step(NOW)
+        self.assertEqual(done["line"], f"factory: {a} decide -> build")
+        self.assertEqual((self.obj(a)["stage"], self.obj(carded)["stage"]), ("build", "decide"))
+
+    def test_mode_report_applies_nothing_and_logs_a_passed_deadline_once(self):
+        a = self.put([waiting_decision(1), waiting_decision(2, reversible=False)])
+        before = self.path.read_bytes()
+        done, state = self.step()
+        key = f"{a}:Q1:{decisions.digest(waiting_decision(1))}"
+        self.assertEqual(done, {"events": [["decision-due", {
+            "item": a, "decision": "Q1", "option": "a", "deadline": DEADLINE}]], "line": None})
+        self.assertEqual(state["dueNoted"], [key])
+        again, state = self.step(self.DUE + timedelta(minutes=10), state)
+        self.assertEqual(again, {"events": [], "line": None})
+        self.assertEqual(state["dueNoted"], [key])
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_a_noted_decision_is_forgotten_once_it_is_answered(self):
+        a = self.put([waiting_decision(1), waiting_decision(2)])
+        _, state = self.step()
+        self.assertEqual(len(state["dueNoted"]), 2)
+        self.answer(a, "Q1", option="a", now=self.DUE)
+        _, state = self.step(state=state)
+        self.assertEqual(state["dueNoted"], [f"{a}:Q2:{decisions.digest(waiting_decision(2))}"])
+        self.answer(a, "Q2", option="a", now=self.DUE)
+        _, state = self.step(state=state)
+        self.assertEqual(state["dueNoted"], [])
+
+    def test_mode_report_moves_only_a_confirmed_item(self):
+        confirmed = self.put([], confirmed=RAISED)
+        waiting = self.put([])
+        done, _ = self.step(NOW)
+        self.assertEqual(done["line"], f"factory: {confirmed} decide -> build")
+        self.assertEqual((self.obj(confirmed)["stage"], self.obj(waiting)["stage"]),
+                         ("build", "decide"))
+
+    def test_mode_off_does_nothing(self):
+        self.set_mode("off")
+        a = self.put([waiting_decision(1)])
+        confirmed = self.put([], confirmed=RAISED)
+        done, state = self.step(NOW + timedelta(days=30))
+        self.assertEqual(done, {"events": [], "line": None})
+        self.assertEqual((self.obj(a)["stage"], self.obj(confirmed)["stage"]),
+                         ("decide", "decide"))
+        self.assertEqual(state["dueNoted"], [])
+
+    def test_the_save_is_made_under_the_write_lock_taken_once(self):
+        self.set_mode("on")
+        self.put([waiting_decision(1)])
+        taken, held = [], []
+        real_lock, real_save = core.write_lock, core.save
+
+        def counting(path):
+            taken.append(path)
+            return real_lock(path)
+
+        def saving(path, data):
+            held.append(fcntl_held(self.path.parent))
+            return real_save(path, data)
+
+        with mock.patch.object(core, "write_lock", side_effect=counting), \
+                mock.patch.object(core, "save", side_effect=saving):
+            self.step()
+        self.assertEqual((len(taken), held), (1, [True]))
+
+    def test_no_lock_when_nothing_waits_or_nothing_changes(self):
+        self.set_mode("on")
+        self.put([waiting_decision(1)], stage="build")
+        self.put([waiting_decision(1, deadline=store.iso(NOW + timedelta(days=9)))])
+        with mock.patch.object(core, "write_lock", side_effect=AssertionError("locked")):
+            self.assertEqual(self.step()[0], {"events": [], "line": None})
+        self.set_mode("report")
+        with mock.patch.object(core, "write_lock", side_effect=AssertionError("locked")):
+            self.assertEqual(self.step(NOW + timedelta(days=10))[0]["line"], None)
+
+    def test_nothing_at_decide_forgets_what_was_noted(self):
+        self.put([waiting_decision(1)], stage="build")
+        done, state = self.step(state={"dueNoted": ["BL-001:Q1:abcdef12"]})
+        self.assertEqual((done, state["dueNoted"]), ({"events": [], "line": None}, []))
+
+
+class StatusTest(Disk):
+    def test_status_reports_the_decisions_and_the_precedents(self):
+        self.seed("CSV.", "Parquet.")
+        precedents.retire(self.path, "D-001", NOW)
+        a = self.put([waiting_decision(1), waiting_decision(2, reversible=False)])
+        self.answer(a, "Q1", option="a", precedent=False)
+        status = factory.status(self.path, NOW + timedelta(days=3))
+        self.assertEqual(status["decisions"], {
+            "mode": "report", "open": 1, "overdue": 0,
+            "shares": {"recommended": {"agreed": 1, "total": 1},
+                       "precedent": {"agreed": 0, "total": 0}}})
+        self.assertEqual([p["id"] for p in status["precedents"]], ["D-002", "D-001"])
+        self.assertNotIn("precedentsError", status)
+
+    def test_status_counts_overdue_in_every_mode(self):
+        self.put([waiting_decision(1)])
+        for mode in ("off", "report", "on"):
+            with self.subTest(mode=mode):
+                self.set_mode(mode)
+                status = factory.status(self.path, NOW + timedelta(days=3))
+                self.assertEqual((status["decisions"]["mode"], status["decisions"]["overdue"]),
+                                 (mode, 1))
+
+    def test_a_precedents_file_that_cannot_be_read_is_reported(self):
+        self.precedent_file().parent.mkdir(parents=True, exist_ok=True)
+        self.precedent_file().write_text("[]")
+        status = factory.status(self.path, NOW)
+        self.assertEqual(status["precedents"], [])
+        self.assertIn("precedents.json", status["precedentsError"])
+
+    def test_at_most_five_hundred_newest_first(self):
+        store.ensure_dir(self.path)
+        store.write_json(self.precedent_file(), {"version": 1, "counter": 501, "precedents": [
+            {"id": f"D-{n:03d}", "at": RAISED, "item": "BL-001", "question": "Q?",
+             "answer": "A.", "note": None, "retiredAt": None} for n in range(1, 502)]})
+        listed = factory.status(self.path, NOW)["precedents"]
+        self.assertEqual((len(listed), listed[0]["id"], listed[-1]["id"]),
+                         (500, "D-501", "D-002"))
 
 
 if __name__ == "__main__":

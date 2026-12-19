@@ -364,6 +364,26 @@ class FactoryCliTest(_Cli):
         self.assertEqual(self.ok("resume").strip(), "was not stopped")
         self.assertEqual(self.ok("status").splitlines()[0], "factory: idle")
 
+    def test_resume_says_how_many_decisions_the_next_tick_settles(self):
+        cfg = factory_store.load_config(self.path)
+        cfg["stages"]["questions"]["mode"] = "on"
+        factory_store.save_config(self.path, cfg)
+        data = core.load(self.path)
+        item = core.add_item(data, name="Export the report")
+        core.set_factory(data, item["id"], {
+            "stage": "decide", "stageSince": "2026-01-01T00:00:00Z", "attempts": {},
+            "decisions": [{"id": "Q1", "question": "Which format?",
+                           "options": [{"key": "a", "label": "CSV", "leadsTo": "A sheet."},
+                                       {"key": "b", "label": "JSON", "leadsTo": "Tools."}],
+                           "recommended": "a", "reversible": True, "door": None,
+                           "raisedAt": "2026-01-01T00:00:00Z", "raisedBy": "factory",
+                           "deadline": "2026-01-03T00:00:00Z"}]})
+        core.save(self.path, data)
+        self.ok("stop")
+        self.assertEqual(self.ok("resume").splitlines(), [
+            "resumed",
+            "1 overdue decision(s) will take their recommended answer on the next tick"])
+
     def put_hold(self, kind):
         state = factory_store.load_state(self.path)
         state["hold"] = {"kind": kind, "since": "2026-12-14T15:00:00Z", "detail": "d",

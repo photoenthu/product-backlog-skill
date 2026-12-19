@@ -201,6 +201,18 @@ class AddTest(_Project):
                     self.add(**kw)
                 self.assertFalse(self.file.exists())
 
+    def test_a_control_character_is_refused_naming_the_field(self):
+        for field, kw in (("answer", dict(answer="red\x1b[31m")),
+                          ("question", dict(question="nul\x00?")),
+                          ("note", dict(note="bell\x07"))):
+            with self.subTest(field):
+                with self.assertRaises(core.BacklogError) as cm:
+                    self.add(**kw)
+                self.assertIn(f"{field}: must be a single line", str(cm.exception))
+                self.assertFalse(self.file.exists())
+        made = self.add(answer="CSV\u2028please")     # a separator is collapsed first
+        self.assertEqual(made["answer"], "CSV please")
+
     def test_a_failed_write_leaves_the_document_alone(self):
         doc = precedents.load(self.path)
         with mock.patch.object(precedents.store, "write_json", side_effect=OSError("disk full")):

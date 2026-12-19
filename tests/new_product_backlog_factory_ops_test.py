@@ -82,10 +82,10 @@ class StopTest(Project):
                          {"at": "2026-12-14T15:00:00Z", "by": "editor"})
         self.assertEqual(factory.resume(self.path, "editor", NOW),
                          {"stopped": False, "cleared": True, "holdCleared": False,
-                          "busy": False, "hold": None})
+                          "busy": False, "hold": None, "overdue": 0})
         self.assertEqual(factory.resume(self.path, "editor", NOW),
                          {"stopped": False, "cleared": False, "holdCleared": False,
-                          "busy": False, "hold": None})
+                          "busy": False, "hold": None, "overdue": 0})
         self.assertIsNone(store.stopped(self.path))
         self.assertEqual(self.types(), ["stopped", "resumed"])
 
@@ -102,7 +102,7 @@ class StopTest(Project):
                 hold = store.load_state(self.path)["hold"]
                 self.assertEqual(factory.resume(self.path, "editor", NOW),
                                  {"stopped": False, "cleared": False, "holdCleared": True,
-                                  "busy": False, "hold": hold})
+                                  "busy": False, "hold": hold, "overdue": 0})
                 self.assertIsNone(store.load_state(self.path)["hold"])
         cleared = [e for e in events.recent(self.path, 50) if e["type"] == "hold-cleared"]
         self.assertEqual(sorted((e["kind"], e["by"]) for e in cleared),
@@ -150,7 +150,7 @@ class StopTest(Project):
                 self.assertTrue(held)
                 result = factory.resume(self.path, "editor", NOW)
         self.assertEqual(result, {"stopped": False, "cleared": True, "holdCleared": False,
-                                  "busy": True, "hold": None})
+                                  "busy": True, "hold": None, "overdue": 0})
         self.assertEqual(store.load_state(self.path)["hold"]["kind"], "connectors")
         self.assertIsNone(store.stopped(self.path))       # the stop switch is still cleared
 
@@ -178,10 +178,43 @@ class StopTest(Project):
                    if e["type"] == "hold-cleared"]
         self.assertEqual(cleared, [("nonsense", "editor")])
 
+    def put_overdue(self, mode, reversible=True):
+        cfg = store.load_config(self.path)
+        cfg["stages"]["questions"]["mode"] = mode
+        store.save_config(self.path, cfg)
+        data = core.load(self.path)
+        item = core.add_item(data, name="Export the report")
+        core.set_factory(data, item["id"], {
+            "stage": "decide", "stageSince": store.iso(NOW), "attempts": {},
+            "decisions": [{"id": "Q1", "question": "Which format?",
+                           "options": [{"key": "a", "label": "CSV", "leadsTo": "A sheet."},
+                                       {"key": "b", "label": "JSON", "leadsTo": "Tools."}],
+                           "recommended": "a", "reversible": reversible,
+                           "door": None if reversible else "money",
+                           "raisedAt": store.iso(NOW), "raisedBy": "factory",
+                           "deadline": store.iso(NOW + timedelta(hours=1))
+                           if reversible else None}]})
+        core.save(self.path, data)
+
+    def test_resume_says_how_many_decisions_the_next_tick_settles(self):
+        self.put_overdue("on")
+        self.put_overdue("on", reversible=False)
+        store.set_stop(self.path, "editor", NOW)
+        later = NOW + timedelta(hours=2)
+        self.assertEqual(factory.resume(self.path, "editor", later)["overdue"], 1)
+        self.assertEqual(factory.resume(self.path, "editor", NOW)["overdue"], 0)
+
+    def test_resume_counts_no_overdue_decision_unless_the_mode_is_on(self):
+        for mode in ("report", "off"):
+            with self.subTest(mode=mode):
+                self.put_overdue(mode)
+                self.assertEqual(
+                    factory.resume(self.path, "editor", NOW + timedelta(hours=2))["overdue"], 0)
+
     def test_resume_on_a_project_without_a_factory_creates_nothing(self):
         self.assertEqual(factory.resume(self.path, "editor", NOW),
                          {"stopped": False, "cleared": False, "holdCleared": False,
-                          "busy": False, "hold": None})
+                          "busy": False, "hold": None, "overdue": 0})
         self.assertFalse(store.factory_dir(self.path).exists())
 
     def test_stop_ends_the_current_run(self):
@@ -273,8 +306,13 @@ class StatusTest(Project):
     def test_a_fresh_project(self):
         status = factory.status(self.path, NOW)
         self.assertEqual(sorted(status), ["blackout", "board", "budget", "config", "daily",
-                                          "days", "now", "recent", "review", "state",
-                                          "stopped"])
+                                          "days", "decisions", "now", "precedents", "recent",
+                                          "review", "state", "stopped"])
+        self.assertEqual(status["decisions"], {
+            "mode": "off", "open": 0, "overdue": 0,
+            "shares": {"recommended": {"agreed": 0, "total": 0},
+                       "precedent": {"agreed": 0, "total": 0}}})
+        self.assertEqual(status["precedents"], [])
         self.assertIsNone(status["daily"])
         self.assertEqual(status["budget"]["windows"], [])
         self.assertEqual(status["budget"]["models"], [])

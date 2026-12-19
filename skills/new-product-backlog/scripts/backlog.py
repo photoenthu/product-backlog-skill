@@ -260,6 +260,9 @@ def _factory(args, path: Path) -> int:
             print(f"the hold is cleared ({hold.get('kind')}): {hold.get('detail')}")
         elif result["busy"]:
             print("a tick is running, so a hold could not be checked; run resume again")
+        if result["overdue"] > 0:
+            print(f"{result['overdue']} overdue decision(s) will take their recommended "
+                  "answer on the next tick")
         return 0
 
     if action in ("enable", "disable"):
