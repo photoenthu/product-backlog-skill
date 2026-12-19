@@ -605,14 +605,17 @@ def _settle_by_operator(path, now, via, item_id, cfg, data, item, obj, decision,
 
 
 def answer(backlog_path, item_id, decision_id, now, via, option=None, text=None, note=None,
-           precedent=True, since=None, digest=None) -> dict:
+           precedent=True, since=None, digest=None, expect_open=False) -> dict:
     """The operator settles decision `decision_id` of `item_id`, at decide
     or build: with one of its options, or with a written answer (one line,
     at most core.WRITTEN_ANSWER_MAX). `via` is tab, cli or telegram; Telegram
     answers only a reversible decision, and only with an option. `digest`,
     when given, must be digest(decision), else the question was replaced
     and Changed is raised. An answer the decision already had is replaced;
-    the precedent that answer wrote is retired.
+    the precedent that answer wrote is retired. With `expect_open` (the tab's
+    click on a decision it showed open) an answer it already has is never
+    replaced: AlreadyAnswered (a Changed) is raised, naming who answered and
+    when, and nothing is written.
 
     With `precedent`, the answer is kept as a precedent after the backlog is
     saved; a failure there raises PartlyDone, the answer saved. Once nothing
@@ -639,6 +642,11 @@ def answer(backlog_path, item_id, decision_id, now, via, option=None, text=None,
                       "before you answer")
     if via == "telegram" and decision.get("reversible") is not True:
         raise core.BacklogError("a one-way door is answered in the Decisions tab or the CLI")
+    if not isinstance(expect_open, bool):
+        raise core.BacklogError("expect_open must be true or false")
+    if expect_open and isinstance(decision.get("answer"), dict):
+        from factory_intake import AlreadyAnswered  # here: factory_intake imports this module
+        raise AlreadyAnswered(already_answered_text(item_id, decision))
     keys = _option_keys(decision)
     if option is not None and option not in keys:
         raise core.BacklogError(
@@ -661,6 +669,17 @@ def answer(backlog_path, item_id, decision_id, now, via, option=None, text=None,
     plan = _plan(path, precedent, decision.get("answer"))
     return _settle_by_operator(path, now, via, item_id, cfg, data, item, obj, decision, new,
                                plan, words, extra)
+
+
+def already_answered_text(item_id, decision: dict) -> str:
+    """Why an answer to `decision`, given as to an open one, was refused: who
+    answered it (_who, and the way in for the operator) and when."""
+    old = decision["answer"]
+    who = _who(old)
+    if old.get("by") == "operator" and old.get("via"):
+        who += f" via {old['via']}"
+    return (f"{item_id} {decision.get('id')} was already answered by {who} at {old.get('at')}; "
+            "nothing was changed. Look at it again: Change replaces an answer")
 
 
 def confirm(backlog_path, item_id, now, via, since=None) -> dict:
@@ -708,13 +727,16 @@ def _next_decision_id(obj: dict, item_id) -> str:
 
 
 def dispute(backlog_path, item_id, index, text, now, via, note=None, precedent=True,
-            since=None) -> dict:
+            since=None, question=None) -> dict:
     """"That is wrong": the operator disputes assumption `index` (0-based)
     of an item at decide or build. The assumption is removed and becomes a
     decision raised by the operator, with no options, settled at once by
     the operator's written `text` (so only in the tab or the CLI). On an
     item with a door (item_door_record) it is a one-way door naming it. Precedent, events and the brief as for
-    answer. Returns {item, decision, stage, summary, line}."""
+    answer. `question`, when given, is the question of the assumption as the
+    operator saw it: it must equal the one at `index` (both on one line), or
+    Changed is raised and nothing is written. Returns {item, decision, stage,
+    summary, line}."""
     path = Path(backlog_path).resolve()
     _check_via(via)
     _check_flags(since, precedent)
@@ -722,10 +744,21 @@ def dispute(backlog_path, item_id, index, text, now, via, note=None, precedent=T
         raise core.BacklogError("a written answer is given in the Decisions tab or the CLI")
     if not (isinstance(index, int) and not isinstance(index, bool)):
         raise core.BacklogError("index must be a whole number")
+    if question is not None and not isinstance(question, str):
+        raise core.BacklogError("question must be a string")
     text = stages.operator_line("answer", text, core.WRITTEN_ANSWER_MAX)
     note = stages.operator_line("note", note, core.NOTE_MAX, required=False)
     cfg, data, item, obj = _loaded(path, item_id, since)
     assumptions = [a for a in obj.get("assumptions") or [] if isinstance(a, dict)]
+    if question is not None:
+        seen = stages._one_line(question)
+        there = (stages._one_line(assumptions[index].get("question", ""))
+                 if 0 <= index < len(assumptions) else None)
+        if seen != there:
+            from factory_intake import Changed  # here: factory_intake imports this module
+            now_is = f"is now {there!r}" if there is not None else "is gone"
+            raise Changed(f"{item_id}: the assumptions changed since you looked (assumption "
+                          f"{index + 1} {now_is}); look at them again before you dispute one")
     if not 0 <= index < len(assumptions):
         raise core.BacklogError(f"{item_id} has no assumption {index + 1} (it has "
                                 f"{len(assumptions)})")

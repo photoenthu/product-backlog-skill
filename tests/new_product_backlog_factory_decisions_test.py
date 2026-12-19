@@ -1132,6 +1132,54 @@ class AnswerTest(Disk):
         self.assertEqual((len(answer["text"]), len(answer["note"])), (1000, 500))
 
 
+class ExpectOpenTest(Disk):
+    """answer(..., expect_open=True): the tab's click on a card that showed the
+    decision open never replaces an answer given elsewhere since."""
+
+    OLD = {"option": "a", "by": "operator", "via": "telegram", "at": RAISED, "matched": True,
+           "precedent": "D-001"}
+
+    def test_an_answered_decision_is_refused_and_nothing_is_written(self):
+        self.seed("Option a. The build does a.")        # the file exists: a reserve would show
+        a = self.put([waiting_decision(1, answer=self.OLD), waiting_decision(2)])
+        counter = self.doc()["counter"]
+        error = self.refused(lambda: self.answer(a, option="b", expect_open=True),
+                             f"{a} Q1 was already answered by you via telegram at {RAISED}",
+                             intake.AlreadyAnswered)
+        self.assertIsInstance(error, intake.Changed)
+        self.assertEqual(self.doc()["counter"], counter)          # no id reserved
+        self.assertEqual(self.decision(a)["answer"], self.OLD)
+
+    def test_the_wording_names_a_default_and_a_precedent(self):
+        for old, who in (({"option": "a", "by": "default", "at": RAISED},
+                          "the default at the deadline"),
+                         ({"option": "a", "by": "precedent", "at": RAISED, "precedent": "D-004"},
+                          "precedent D-004")):
+            with self.subTest(by=old["by"]):
+                a = self.put([waiting_decision(1, answer=old)], stage="build", confirmed=RAISED)
+                self.refused(lambda: self.answer(a, text="Parquet", expect_open=True),
+                             f"{a} Q1 was already answered by {who} at {RAISED}",
+                             intake.AlreadyAnswered)
+
+    def test_an_open_decision_is_answered_as_before(self):
+        a = self.put([waiting_decision(1), waiting_decision(2)])
+        result = self.answer(a, option="b", expect_open=True)
+        self.assertEqual(self.decision(a)["answer"]["option"], "b")
+        self.assertEqual(result["summary"], "Q1 answered, now at decide")
+
+    def test_by_default_an_answer_is_replaced(self):
+        a = self.put([waiting_decision(1, answer=self.OLD)], stage="build", confirmed=RAISED)
+        result = self.answer(a, option="b", via="cli")
+        self.assertEqual(self.decision(a)["answer"]["option"], "b")
+        self.assertEqual(result["summary"], "Q1 answer changed, now at build")
+
+    def test_a_refused_since_is_still_checked_first(self):
+        a = self.put([waiting_decision(1, answer=self.OLD)])
+        error = self.refused(lambda: self.answer(a, option="b", expect_open=True, since="x"),
+                             "changed since you looked", intake.Changed)
+        self.assertNotIsInstance(error, intake.AlreadyAnswered)
+
+
 class ConfirmTest(Disk):
     def test_continue_moves_an_item_with_nothing_to_ask_to_build(self):
         a = self.put([])
@@ -1272,6 +1320,44 @@ class DisputeTest(Disk):
         for item_id, kw, message in cases:
             with self.subTest(message=message):
                 self.refused(lambda: self.dispute(item_id, **kw), message)
+
+
+class DisputeQuestionTest(Disk):
+    """dispute(..., question=...): the dispute names the assumption the operator
+    looked at, so one that moved under it is never the one changed."""
+
+    def test_a_matching_question_disputes_that_assumption(self):
+        a = self.put([waiting_decision(1)], assumed=[ASSUMED, CITED])
+        self.dispute(a, 1, question="Who sees it?")
+        self.assertEqual(self.obj(a)["assumptions"], [ASSUMED])
+        self.assertEqual(self.decision(a, "Q2")["question"], "Who sees it?")
+
+    def test_the_question_is_compared_on_one_line(self):
+        a = self.put([waiting_decision(1)], assumed=[ASSUMED])
+        self.dispute(a, 0, question="  Where does the\nexport   live? ")
+        self.assertEqual(self.obj(a)["assumptions"], [])
+
+    def test_a_different_question_is_refused_and_nothing_is_written(self):
+        self.seed("Something.")
+        a = self.put([waiting_decision(1)], assumed=[CITED, ASSUMED])     # shifted since drawn
+        self.refused(lambda: self.dispute(a, 0, question="Where does the export live?"),
+                     f"{a}: the assumptions changed since you looked", intake.Changed)
+        self.assertEqual(self.obj(a)["assumptions"], [CITED, ASSUMED])
+
+    def test_an_assumption_gone_from_under_a_named_question_is_a_change(self):
+        a = self.put([waiting_decision(1)], assumed=[ASSUMED])
+        self.refused(lambda: self.dispute(a, 1, question="Who sees it?"),
+                     f"{a}: the assumptions changed since you looked", intake.Changed)
+        self.refused(lambda: self.dispute(a, 1), f"{a} has no assumption 2")
+
+    def test_a_question_that_is_not_a_string_is_refused(self):
+        a = self.put([waiting_decision(1)], assumed=[ASSUMED])
+        self.refused(lambda: self.dispute(a, 0, question=7), "question must be a string")
+
+    def test_without_a_question_the_index_alone_decides(self):
+        a = self.put([waiting_decision(1)], assumed=[CITED, ASSUMED])
+        self.dispute(a, 0)
+        self.assertEqual(self.obj(a)["assumptions"], [ASSUMED])
 
 
 class RetireTest(Disk):

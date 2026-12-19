@@ -172,7 +172,7 @@ def review_args(body: dict) -> dict:
 
 
 DECIDE_FIELDS = ("id", "since", "continue", "decision", "option", "text", "assumption", "note",
-                 "precedent")
+                 "precedent", "change", "question")
 DECIDE_FORMS = ("give one of: continue true; decision with exactly one of option and text; "
                 "assumption (numbered from 1) with text")
 
@@ -185,8 +185,12 @@ def decide_args(body: dict) -> dict:
     option, text} for a decision with exactly one of option and text;
     {form: "dispute", index, text} for an assumption (numbered from 1, as
     the CLI shows it; index counts from 0) with text. `note` and `precedent`
-    (default true) go with the last two only. The texts themselves are
-    checked by factory_decisions: one copy of each rule."""
+    (default true) go with the last two only. `change` (true) goes only with
+    an answer: without it an answer to a decision answered since is refused
+    (factory_decisions.answer's expect_open). `question` (the assumption's
+    question as the operator saw it) goes only with a dispute. Either one
+    with another form is refused as an unknown field. The texts themselves
+    are checked by factory_decisions: one copy of each rule."""
     for key in body:
         if key not in DECIDE_FIELDS:
             raise core.BacklogError(f"unknown field: {key}")
@@ -211,6 +215,16 @@ def decide_args(body: dict) -> dict:
     if not isinstance(precedent, bool):
         raise core.BacklogError("precedent must be true or false")
     decision, option, text = body.get("decision"), body.get("option"), body.get("text")
+    disputing = assumption is not None and not cont
+    if "change" in body and (cont or disputing):
+        raise core.BacklogError("unknown field: change")
+    if "question" in body and not disputing:
+        raise core.BacklogError("unknown field: question")
+    if "change" in body and body["change"] is not True:
+        raise core.BacklogError("change must be true, or left out")
+    question = body.get("question")
+    if "question" in body and not isinstance(question, str):
+        raise core.BacklogError("question must be a string")
     out = {"item_id": item_id, "since": since}
     if cont:
         if any(v is not None for v in (decision, option, text, assumption)):
@@ -223,10 +237,11 @@ def decide_args(body: dict) -> dict:
     if assumption is not None:
         if decision is not None or option is not None or text is None:
             raise core.BacklogError(DECIDE_FORMS)
-        return dict(out, form="dispute", index=assumption - 1)
+        return dict(out, form="dispute", index=assumption - 1, question=question)
     if decision is None or (option is None) == (text is None):
         raise core.BacklogError(DECIDE_FORMS)
-    return dict(out, form="answer", decision=decision, option=option)
+    return dict(out, form="answer", decision=decision, option=option,
+                change="change" in body)
 
 
 def settle(backlog_path, args: dict, now) -> dict:
@@ -239,10 +254,11 @@ def settle(backlog_path, args: dict, now) -> dict:
     if form == "dispute":
         return factory_decisions.dispute(backlog_path, item_id, a["index"], a["text"], now,
                                          "tab", note=a["note"], precedent=a["precedent"],
-                                         since=since)
+                                         since=since, question=a["question"])
     return factory_decisions.answer(backlog_path, item_id, a["decision"], now, "tab",
                                     option=a["option"], text=a["text"], note=a["note"],
-                                    precedent=a["precedent"], since=since)
+                                    precedent=a["precedent"], since=since,
+                                    expect_open=not a["change"])
 
 
 _EDIT_VALUE_FIELDS = ("status", "priority")

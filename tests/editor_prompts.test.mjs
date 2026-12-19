@@ -44,6 +44,7 @@ const dxDeadlineText = extract("dxDeadlineText");
 const dxCount = extract("dxCount");
 const dxShareText = extract("dxShareText");
 const dxPrecedentRows = extract("dxPrecedentRows");
+const dxDecideBody = extract("dxDecideBody");
 
 /* ---------- Whole-script parse guard ----------
  *
@@ -83,7 +84,8 @@ for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBack
                     "prioritizePrompt", "proposalDecisions", "projectedDistribution", "factoryHealth", "fxDraftAfterToggle", "fxBudgetRows",
                     "fxHoldResumable", "fxReviewCard", "fxReadyRows", "fxStaleRows", "fxShareText",
                     "fxDailyText", "fxParkedRows", "fxEventText", "fxDraftAfterRemove",
-                    "dxCards", "dxDeadlineText", "dxCount", "dxShareText", "dxPrecedentRows"]) {
+                    "dxCards", "dxDeadlineText", "dxCount", "dxShareText", "dxPrecedentRows",
+                    "dxDecideBody"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
   assert.ok(
     occurrences >= 2,
@@ -1156,6 +1158,19 @@ assert.equal(dxDeadlineText(null, DNOW, "on"), "A one-way door: it waits for you
 // Mode off (or an older server, no mode) speaks as report does.
 assert.equal(dxDeadlineText(dOpen, DNOW, undefined), dxDeadlineText(dOpen, DNOW, "report"));
 
+// The deadline instant itself has passed.
+const atDeadline = Date.parse(dOpen.deadline);
+assert.equal(dxDeadlineText(dOpen, atDeadline, "on"), "The deadline passed: the factory uses Use SQLite on its next tick.");
+assert.equal(dxDeadlineText(dOpen, atDeadline, "report"), "The deadline passed: the factory would have used Use SQLite.");
+assert.equal(dxDeadlineText(dOpen, atDeadline - 1, "on"),
+  "If nobody answers by 2026-12-20 12:00 UTC, the factory uses Use SQLite.");
+// A decision that does not say it is reversible (missing, or not the boolean true) is a one-way door.
+for (const reversible of [undefined, null, "true", 1, false]) {
+  const d = Object.assign({}, dOpen);
+  if (reversible === undefined) delete d.reversible; else d.reversible = reversible;
+  assert.equal(dxDeadlineText(d, DNOW, "on"), "A one-way door: it waits for you.", String(reversible));
+}
+
 /* ---------- dxCards: one card per item that has something for the Decisions tab ---------- */
 const deciding = {
   id: "BL-020", name: "Keep the rows", priority: "high", stageSince: "2026-12-18T12:00:00Z", attempts: {},
@@ -1239,6 +1254,23 @@ for (const mode of ["on", "report"]) {
 assert.equal(dxCards({ decide: [Object.assign({}, deciding, { decisions: [Object.assign({}, dSuggested,
   { suggested: { precedent: "D-003", option: "b", fits: true } })] })] }, DNOW, "on")[0].open[0].suggestion.text,
   "Precedent D-003 suggests: 9090.");
+// A suggestion with no fits key fits.
+assert.deepEqual(dxCards({ decide: [Object.assign({}, deciding, { decisions: [Object.assign({}, dSuggested,
+  { suggested: { precedent: "D-003", option: "b" } })] })] }, DNOW, "on")[0].open[0].suggestion,
+  { precedent: "D-003", option: "b", label: "9090", fits: true, text: "Precedent D-003 suggests: 9090." });
+// In a card too: reversible missing or not a boolean makes a one-way door; the deadline instant has passed.
+for (const reversible of [undefined, null, "true", 1]) {
+  const d = Object.assign({}, dOpen);
+  if (reversible === undefined) delete d.reversible; else d.reversible = reversible;
+  const o = dxCards({ decide: [Object.assign({}, deciding, { decisions: [d] })] }, DNOW, "on")[0].open[0];
+  assert.equal(o.oneWayDoor, true, String(reversible));
+  assert.equal(o.deadlineText, "A one-way door: it waits for you.", String(reversible));
+}
+assert.equal(dxCards({ decide: [Object.assign({}, deciding, { decisions: [dOpen] })] }, atDeadline, "on")[0]
+  .open[0].deadlineText, "The deadline passed: the factory uses Use SQLite on its next tick.");
+assert.equal(dxCards({ decide: [Object.assign({}, deciding, { decisions: [dOpen] })] }, atDeadline, "on")[0]
+  .open[0].oneWayDoor, false);
+
 // An item with a review card, a confirmed one, an unscreened one, one past build: no card.
 assert.deepEqual(dxCards({ decide: [vagueItem, confirmed, notScreened], verify: [verifying] }, DNOW, "on"), []);
 // An open decision is shown wherever the item stands; it cannot be changed there.
@@ -1289,5 +1321,28 @@ assert.deepEqual(dxPrecedentRows([
 assert.equal(dxPrecedentRows([{ id: "D-003", at: "not a time", item: "BL-1", question: "q", answer: "a" }])[0].when,
   "not a time");
 for (const none of [undefined, null, {}, "x"]) assert.deepEqual(dxPrecedentRows(none), [], JSON.stringify(none));
+
+
+/* ---------- dxDecideBody: what each action in the Decisions tab sends ---------- */
+const S = "2026-12-18T12:00:00Z";
+// An option or a written answer on an open decision: never change.
+assert.deepEqual(dxDecideBody("BL-001", S, "answer", { decision: "Q1", option: "a", change: false }, {}),
+  { id: "BL-001", since: S, decision: "Q1", option: "a" });
+assert.deepEqual(dxDecideBody("BL-001", S, "answer", { decision: "Q1", text: "Plain." }, { note: "", precedent: true }),
+  { id: "BL-001", since: S, decision: "Q1", text: "Plain." });
+// From the Change box: change true, and only true.
+assert.deepEqual(dxDecideBody("BL-001", S, "answer", { decision: "Q1", option: "b", change: true },
+  { note: "Why.", precedent: false }),
+  { id: "BL-001", since: S, decision: "Q1", option: "b", change: true, note: "Why.", precedent: false });
+assert.equal("change" in dxDecideBody("BL-001", S, "answer", { decision: "Q1", option: "b", change: "yes" }, {}), false);
+// A dispute names its assumption by number and by the question as drawn; never change.
+assert.deepEqual(dxDecideBody("BL-001", S, "dispute",
+  { assumption: 2, question: "Who sees it?", text: "Admins.", change: true }, { note: "n" }),
+  { id: "BL-001", since: S, assumption: 2, question: "Who sees it?", text: "Admins.", note: "n" });
+// Continue sends nothing else, whatever it is given.
+assert.deepEqual(dxDecideBody("BL-002", S, "continue", { decision: "Q1", change: true, question: "q" },
+  { note: "x", precedent: false }), { id: "BL-002", since: S, continue: true });
+// question never goes with an answer.
+assert.equal("question" in dxDecideBody("BL-001", S, "answer", { decision: "Q1", option: "a", question: "q" }, {}), false);
 
 console.log("editor_prompts.test.mjs: all assertions passed");

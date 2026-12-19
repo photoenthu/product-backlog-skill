@@ -1339,6 +1339,21 @@ class FactoryDecideRouteTest(_Waiting):
              "precedent must be true or false"),
             ({"id": a, "since": s, "decision": "Q1", "option": "a", "via": "cli"},
              "unknown field: via"),
+            # change goes only with an answer to a decision, and only as true;
+            # question only with a disputed assumption, and only as a string.
+            ({"id": a, "since": s, "continue": True, "change": True}, "unknown field: change"),
+            ({"id": a, "since": s, "assumption": 1, "text": "x", "change": True},
+             "unknown field: change"),
+            ({"id": a, "since": s, "decision": "Q1", "option": "a", "change": False},
+             "change must be true"),
+            ({"id": a, "since": s, "decision": "Q1", "option": "a", "change": "yes"},
+             "change must be true"),
+            ({"id": a, "since": s, "decision": "Q1", "option": "a", "question": "Q?"},
+             "unknown field: question"),
+            ({"id": a, "since": s, "continue": True, "question": "Q?"},
+             "unknown field: question"),
+            ({"id": a, "since": s, "assumption": 1, "text": "x", "question": 5},
+             "question must be a string"),
         ]
         before = self.path.read_bytes()
         with core.write_lock(self.path):            # a bad body never waits for it
@@ -1379,6 +1394,53 @@ class FactoryDecideRouteTest(_Waiting):
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(self.precedents(), [])
         self.assertEqual(self.committer.lines, [])
+
+    def test_an_answer_given_since_is_a_409_and_only_change_replaces_it(self):
+        a = self.waiting()
+        status, body = self.decide({"id": a, "since": DECIDE_SINCE, "decision": "Q1",
+                                    "option": "a"})
+        self.assertEqual(status, 200, body)
+        first = self.obj(a)["decisions"][0]["answer"]
+        before = self.path.read_bytes()
+        for again in ({"option": "b"}, {"text": "Plain text."}):
+            with self.subTest(again=again):
+                status, answer = self.decide(dict(again, id=a, since=DECIDE_SINCE,
+                                                  decision="Q1"))
+                self.assertEqual(status, 409, answer)
+                self.assertEqual(answer["error"],
+                                 f"{a} Q1 was already answered by you via tab at "
+                                 f"{first['at']}; nothing was changed. Look at it again: "
+                                 "Change replaces an answer")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual([p["id"] for p in self.precedents()], ["D-001"])
+        status, body = self.decide({"id": a, "since": DECIDE_SINCE, "decision": "Q1",
+                                    "option": "b", "change": True})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["settled"]["summary"], "Q1 answer changed, now at decide")
+        self.assertEqual(self.obj(a)["decisions"][0]["answer"]["option"], "b")
+        self.assertEqual(self.committer.lines, [f"factory: {a} Q1 answered, now at decide",
+                                                f"factory: {a} Q1 answer changed, now at decide"])
+
+    def test_change_on_an_open_decision_answers_it(self):
+        a = self.waiting()
+        status, body = self.decide({"id": a, "since": DECIDE_SINCE, "decision": "Q1",
+                                    "option": "b", "change": True})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["settled"]["summary"], "Q1 answered, now at decide")
+
+    def test_a_dispute_names_the_question_it_was_looking_at(self):
+        a = self.waiting(decided=(1,), assumed=(ASSUMED, dict(ASSUMED, question="Who sees it?")))
+        before = self.path.read_bytes()
+        status, answer = self.decide({"id": a, "since": DECIDE_SINCE, "assumption": 1,
+                                      "text": "x", "question": "Who sees it?"})
+        self.assertEqual(status, 409, answer)
+        self.assertIn(f"{a}: the assumptions changed since you looked", answer["error"])
+        self.assertEqual(self.path.read_bytes(), before)
+        status, body = self.decide({"id": a, "since": DECIDE_SINCE, "assumption": 2,
+                                    "text": "Admins.", "question": "Who sees it?"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.obj(a)["assumptions"], [ASSUMED])
+        self.assertEqual(self.obj(a)["decisions"][1]["question"], "Who sees it?")
 
     def test_a_cross_site_origin_is_refused(self):
         a = self.waiting()

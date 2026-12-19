@@ -2290,6 +2290,39 @@ function dxPrecedentRows(precedents) {
 }
 // </dxPrecedentRows>
 
+// <dxDecideBody>
+/* The body of POST /api/factory/decide for one action in the Decisions tab.
+   form is "answer" (what: {decision, option or text, change}), "dispute"
+   (what: {assumption, question, text}) or "continue". change: true goes only
+   with an answer, and the tab sets it only from the Change box of a settled
+   decision: without it the server refuses to replace an answer given since.
+   question goes only with a dispute: the assumption's question as drawn, so
+   the server refuses one that moved. extras.note (when not empty) and
+   extras.precedent (only when false) go with an answer or a dispute. */
+function dxDecideBody(id, since, form, what, extras) {
+  const body = { id: id, since: since };
+  if (form === "continue") {
+    body["continue"] = true;
+    return body;
+  }
+  const w = what || {};
+  if (form === "dispute") {
+    body.assumption = w.assumption;
+    body.question = w.question;
+    body.text = w.text;
+  } else {
+    body.decision = w.decision;
+    if (typeof w.text === "string") body.text = w.text;
+    else body.option = w.option;
+    if (w.change === true) body.change = true;
+  }
+  const e = extras || {};
+  if (typeof e.note === "string" && e.note !== "") body.note = e.note;
+  if (e.precedent === false) body.precedent = false;
+  return body;
+}
+// </dxDecideBody>
+
 function legacyCopy(text) {
   try {
     const ta = document.createElement("textarea");
@@ -3657,7 +3690,9 @@ async function fxSend(method, url, body, notice, fromSave, afterOk) {
   fxUI.error = null;
   fxUI.notice = null;
   try {
-    state.fx = await api(method, url, body);
+    const data = await api(method, url, body);
+    fxGen += 1;            // a GET sent before this is older than it: it is dropped
+    state.fx = data;
     syncDecisionsBadge();
     fxUI.notice = notice;
     if (fromSave) fxUI.configDraft = null;      // only the Save button's text is spent
@@ -4366,6 +4401,13 @@ function dxField(key, label, placeholder, max) {
 }
 /* A written answer is one line: line breaks typed in the box become spaces. */
 function dxLine(text) { return text.replace(/\s*[\r\n\u2028\u2029]+\s*/g, " ").trim(); }
+/* A box the operator closes forgets what was typed in it, so a hidden box
+   never holds text: dxTyping holds back every redraw for any text it finds. */
+function dxCloseBox(box, keys) {
+  keys.forEach(function (k) { delete dxUI.drafts[k]; delete dxUI.shown[k]; });
+  const fields = box.querySelectorAll(".dx-field");
+  for (let i = 0; i < fields.length; i++) fields[i].value = "";
+}
 /* Forget what was typed and opened for the keys `test` names. */
 function dxForget(test) {
   [dxUI.drafts, dxUI.shown, dxUI.noPrecedent].forEach(function (store) {
@@ -4444,7 +4486,7 @@ async function dxSend(id, url, body, ui, forget) {
 }
 
 /* "Use this for similar questions" (ticked) and an optional note, for an
-   answer or a disputed assumption. extras.body adds them to a request. */
+   answer or a disputed assumption. extras.values() is what dxDecideBody takes. */
 function dxExtras(base, controls) {
   const tick = h("input", { type: "checkbox", class: "dx-precedent" });
   tick.checked = !dxUI.noPrecedent[base];
@@ -4459,27 +4501,25 @@ function dxExtras(base, controls) {
   return {
     el: h("div", { class: "fx-card-actions dx-extras" },
       h("label", { class: "fx-inline" }, tick, " Use this for similar questions"), note),
-    body: function (b) {
-      const n = dxLine(note.value);
-      if (n) b.note = n;
-      if (!tick.checked) b.precedent = false;
-      return b;
-    },
+    values: function () { return { note: dxLine(note.value), precedent: tick.checked }; },
   };
 }
 
 /* The ways to answer decision d (open, or settled and being changed): a
    button per option, the recommended one marked; "Write an answer"; the
-   precedent box and the note. */
-function dxAnswerControls(card, d, ui) {
+   precedent box and the note. change is true only in the Change box of a
+   settled decision: an open one's answer never replaces one given since. */
+function dxAnswerControls(card, d, ui, change) {
   const base = card.id + ":" + d.id;
-  const forget = function (k) { return k === base || k === "answer:" + base || k === "note:" + base; };
+  const forget = function (k) {
+    return k === base || k === "answer:" + base || k === "note:" + base || k === "change:" + base;
+  };
   const extras = dxExtras(base, ui.controls);
-  const send = function (body) {
-    body.id = card.id;
-    body.since = card.since;
-    body.decision = d.id;
-    dxSend(card.id, "/api/factory/decide", extras.body(body), ui, forget);
+  const send = function (what) {
+    what.decision = d.id;
+    what.change = change === true;
+    dxSend(card.id, "/api/factory/decide",
+      dxDecideBody(card.id, card.since, "answer", what, extras.values()), ui, forget);
   };
   const opts = d.options.map(function (o) {
     const suggested = d.suggestion && d.suggestion.option === o.key;
@@ -4509,7 +4549,7 @@ function dxAnswerControls(card, d, ui) {
     toggle = h("button", { class: "btn small ghost", type: "button", "data-action": "write", "data-decision": d.id,
       onClick: function () {
         box.hidden = !box.hidden;
-        if (box.hidden) delete dxUI.shown[key];
+        if (box.hidden) dxCloseBox(box, [key]);
         else { dxUI.shown[key] = true; text.focus(); }
       } }, "Write an answer");
     ui.controls.push(toggle);
@@ -4527,13 +4567,18 @@ function dxOpenEl(card, d, ui) {
     h("div", { class: "fx-detail dx-deadline" + (d.oneWayDoor ? " fx-door" : ""), "data-id": card.id,
       "data-decision": d.id }, d.deadlineText),
     d.suggestion ? h("div", { class: "fx-detail dx-suggestion" }, d.suggestion.text) : null,
-    dxAnswerControls(card, d, ui));
+    card.stage === "decide" || card.stage === "build"
+      ? dxAnswerControls(card, d, ui, false)
+      : h("div", { class: "fx-detail dx-readonly" }, "It can be answered when " + card.id +
+          " is at decide or build. It is at " + card.stage + " now."));
 }
 
 /* One assumption, with "That is wrong" opening a box for the right answer:
    the assumption becomes a decision settled by that answer. */
 function dxAssumptionEl(card, a, ui, canChange) {
-  const base = card.id + ":A" + a.index;
+  // Keyed by the question too: after the assumptions shift, a text typed for
+  // one is never shown under another.
+  const base = card.id + ":A" + a.index + ":" + a.question;
   const key = "wrong:" + base;
   const kids = [h("div", { class: "fx-pre dx-question" }, a.question),
     h("div", { class: "fx-pre dx-assumed" }, "Assumed: " + a.answer),
@@ -4549,16 +4594,18 @@ function dxAssumptionEl(card, a, ui, canChange) {
       onClick: function () {
         const t = dxLine(text.value);
         if (!t) { ui.say("Say what is right instead first."); return; }
-        dxSend(card.id, "/api/factory/decide",
-          extras.body({ id: card.id, since: card.since, assumption: a.index, text: t }), ui, forget);
+        dxSend(card.id, "/api/factory/decide", dxDecideBody(card.id, card.since, "dispute",
+          { assumption: a.index, question: a.question, text: t }, extras.values()), ui, forget);
       } }, "Send");
     ui.controls.push(text, send);
-    const box = h("div", { class: "dx-write", hidden: !(dxUI.shown[key] || dxUI.drafts[key]) },
+    // Open while it holds text: a hidden box never holds any (dxCloseBox).
+    const open = dxUI.shown[key] || dxUI.drafts[key] || dxUI.drafts["note:" + base];
+    const box = h("div", { class: "dx-write", hidden: !open },
       h("div", { class: "fx-card-actions" }, text, send), extras.el);
     const toggle = h("button", { class: "btn small ghost", type: "button", "data-action": "wrong",
       onClick: function () {
         box.hidden = !box.hidden;
-        if (box.hidden) delete dxUI.shown[key];
+        if (box.hidden) dxCloseBox(box, [key, "note:" + base]);
         else { dxUI.shown[key] = true; text.focus(); }
       } }, "That is wrong");
     ui.controls.push(toggle);
@@ -4591,7 +4638,7 @@ function dxCardEl(card) {
   if (card.canContinue) {
     const cont = h("button", { class: "btn small primary", type: "button", "data-action": "continue",
       onClick: function () {
-        dxSend(card.id, "/api/factory/decide", { id: card.id, since: card.since, "continue": true }, ui,
+        dxSend(card.id, "/api/factory/decide", dxDecideBody(card.id, card.since, "continue"), ui,
           function (k) { return k.indexOf(card.id + ":") >= 0 || k === "back:" + card.id; });
       } }, "Continue");
     ui.controls.push(cont);
@@ -4655,13 +4702,16 @@ function dxSettledPanel(cards) {
         h("div", { class: "fx-detail" }, "Settled by " + s.byText + (s.at ? ", " + fxWhen(s.at) : "") + "."),
         s.note ? h("div", { class: "fx-detail fx-pre" }, "Why: " + s.note) : null];
       if (s.canChange) {
-        const key = "change:" + card.id + ":" + s.id;
-        const box = h("div", { class: "dx-change", hidden: !dxUI.shown[key] },
-          dxAnswerControls(card, s, ui));
+        const base = card.id + ":" + s.id;
+        const key = "change:" + base;
+        // Open while it holds text (an answer typed on the card before it was
+        // settled elsewhere lands here): a hidden box never holds any.
+        const open = dxUI.shown[key] || dxUI.drafts["answer:" + base] || dxUI.drafts["note:" + base];
+        const box = h("div", { class: "dx-change", hidden: !open }, dxAnswerControls(card, s, ui, true));
         const toggle = h("button", { class: "btn small ghost", type: "button", "data-action": "change",
           onClick: function () {
             box.hidden = !box.hidden;
-            if (box.hidden) delete dxUI.shown[key];
+            if (box.hidden) dxCloseBox(box, [key, "answer:" + base, "note:" + base]);
             else dxUI.shown[key] = true;
           } }, "Change");
         ui.controls.push(toggle);
@@ -4831,7 +4881,8 @@ async function boot() {
   window.addEventListener("focus", function () {
     loadPrioritize(); refreshGit();
     if (state.view === "factory") loadFactory();
-    if (state.view === "decisions") loadDecisions();
+    else if (state.view === "decisions") loadDecisions();
+    else loadDecisionsBadge();          // the Decisions badge, as the Auto-prioritize one
   });
   const searchInput = document.getElementById("search");
   searchInput.addEventListener("input", function (e) {
@@ -4892,12 +4943,16 @@ async function boot() {
   refreshGit();
 }
 
-/* The Decisions tab's badge before either factory tab was opened: one quiet
-   GET at boot. A failure says nothing; a newer status already in hand wins. */
+/* The Decisions tab's badge while neither factory tab shows: one quiet GET,
+   at boot and on window focus. It redraws nothing; a failure says nothing; a
+   status that came in while it was out (fxGen moved) wins over it. */
 function loadDecisionsBadge() {
   const gen = fxGen;
   api("GET", "/api/factory").then(function (data) {
-    if (gen === fxGen && !state.fx) state.fx = data;
+    if (gen !== fxGen) return;
+    state.fx = data;
+    fxDropMovedMsgs(data);
+    dxDropMovedMsgs(data);
     syncDecisionsBadge();
   }, function () {});
 }

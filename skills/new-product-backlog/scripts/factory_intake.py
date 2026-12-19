@@ -305,6 +305,11 @@ class Changed(core.BacklogError):
     `since` the action names. Nothing was written."""
 
 
+class AlreadyAnswered(Changed):
+    """The decision the operator answered as an open one was answered since
+    (by another way in, a default or a precedent). Nothing was written."""
+
+
 def checked_note(action, route, groom, note):
     """Refuse a wrong combination of arguments. The note, stripped, and
     measured after stripping. The server calls this too, before its lock."""
