@@ -18,12 +18,15 @@ All times are UTC, written YYYY-MM-DDTHH:MM:SSZ.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import os
+import re
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import core
 import factory_windows
@@ -35,6 +38,9 @@ except ImportError:           # not POSIX: the tick lock is not enforced
 
 VERSION = 1
 MODES = ("off", "report", "on")
+TELEGRAM_MODES = ("off", "on")
+DETAIL_LEVELS = ("full", "minimal")
+_HHMM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 MODEL_ALIASES = ("fable", "opus", "sonnet", "haiku")
 USAGE_KEYS = ("inputTokens", "outputTokens", "cacheReadInputTokens",
               "cacheCreationInputTokens", "costUSD")
@@ -65,10 +71,24 @@ DEFAULT_CONFIG = {
                   "maxBudgetUsd": 2.0, "timeoutSeconds": 1200, "regroomAfterDays": 3},
         "triage": {"mode": "off", "model": "opus", "maxTurns": 40,
                    "maxBudgetUsd": 1.0, "timeoutSeconds": 900},
+        "questions": {"mode": "off", "model": "opus", "maxTurns": 60,
+                      "maxBudgetUsd": 2.0, "timeoutSeconds": 1200},
+        # No mode of its own: screen follows questions (stage_mode).
+        "screen": {"model": "opus", "maxTurns": 40, "maxBudgetUsd": 1.0,
+                   "timeoutSeconds": 900},
     },
     # One-way doors: [{"name", "words", "paths"}]. Empty means the built-in list.
     "oneWayDoors": [],
+    # A reversible decision's deadline is raisedAt plus this.
+    "decisions": {"deadlineHours": 48},
+    # Telegram: off or on, full or minimal texts, quiet hours in the shape of
+    # blackout, and the daily digest's time.
+    "notify": {"telegram": "off", "detail": "full", "quiet": [],
+               "digest": {"at": "08:00", "tz": "America/New_York"}},
 }
+# The blocks inside which load_config fills a missing key from the defaults,
+# so a later release can add one.
+FILLED_BLOCKS = (("decisions",), ("notify",), ("notify", "digest"))
 DOORS_MAX = 50
 DOOR_LIST_MAX = 100
 DOOR_TEXT_MAX = 200
@@ -89,6 +109,8 @@ EMPTY_STATE = {
     "daily": None,             # {"day", ...}: what the day's front-half cycle has done
     "prioritizeHash": None,    # the backlog hash the last prioritisation saw
     "commitFailed": None,      # {"at", "reason"}: the last launcher commit git refused
+    "notified": None,          # {"decisions": {...}, "alerts": {...}, ...}: what was sent
+    "dueNoted": [],            # the decisions whose passed deadline was already logged
 }
 RESET_NOTE = "setAside"        # load_state(strict=True): the name a damaged file was set aside as
 
@@ -125,6 +147,12 @@ def runs_dir(backlog_path) -> Path:
 
 def launchd_log_path(backlog_path) -> Path:
     return factory_dir(backlog_path) / "launchd.log"
+
+
+def project_key(backlog_path) -> str:
+    """Eight hex characters naming the project on this computer: the sha1 of
+    the resolved backlog path. The suffix of the launchd label."""
+    return hashlib.sha1(str(Path(backlog_path).resolve()).encode()).hexdigest()[:8]
 
 
 def owned_paths(backlog_path) -> list:
@@ -254,7 +282,53 @@ def validate_config(cfg: object) -> list[str]:
     problems.extend(_validate_governor(cfg["governor"]))
     problems.extend(_validate_stages(cfg["stages"]))
     problems.extend(_validate_doors(cfg["oneWayDoors"]))
+    problems.extend(_validate_decisions(cfg["decisions"]))
+    problems.extend(_validate_notify(cfg["notify"]))
     return problems
+
+
+def _validate_decisions(decisions) -> list[str]:
+    if not isinstance(decisions, dict) or set(decisions) != set(DEFAULT_CONFIG["decisions"]):
+        return ["config.decisions: must have exactly deadlineHours"]
+    if not _whole(decisions["deadlineHours"], 1, 720):
+        return ["config.decisions.deadlineHours: must be a whole number from 1 to 720"]
+    return []
+
+
+def _validate_notify(notify) -> list[str]:
+    defaults = DEFAULT_CONFIG["notify"]
+    if not isinstance(notify, dict) or set(notify) != set(defaults):
+        return ["config.notify: must have exactly telegram, detail, quiet and digest"]
+    problems: list[str] = []
+    if notify["telegram"] not in TELEGRAM_MODES:
+        problems.append("config.notify.telegram: must be off or on")
+    if notify["detail"] not in DETAIL_LEVELS:
+        problems.append("config.notify.detail: must be full or minimal")
+    problems.extend("config." + p
+                    for p in factory_windows.validate(notify["quiet"], prefix="notify.quiet"))
+    digest = notify["digest"]
+    if not isinstance(digest, dict) or set(digest) != set(defaults["digest"]):
+        problems.append("config.notify.digest: must have exactly at and tz")
+        return problems
+    if not (isinstance(digest["at"], str) and _HHMM.match(digest["at"])):
+        problems.append("config.notify.digest.at: must be HH:MM on a 24-hour clock")
+    try:
+        if not isinstance(digest["tz"], str):
+            raise ValueError
+        ZoneInfo(digest["tz"])
+    except (KeyError, ValueError, OSError):
+        problems.append("config.notify.digest.tz: must be a timezone name such as "
+                        "America/New_York")
+    return problems
+
+
+def stage_mode(cfg: dict, name: str) -> str:
+    """The mode of stage or job `name`: its own; for screen, the mode of
+    questions; "on" for a name the config has no entry for."""
+    stages = cfg.get("stages") if isinstance(cfg, dict) else None
+    stages = stages if isinstance(stages, dict) else {}
+    entry = stages.get("questions" if name == "screen" else name)
+    return entry.get("mode", "on") if isinstance(entry, dict) else "on"
 
 
 def _number(value, high: float) -> bool:
@@ -273,7 +347,7 @@ def _validate_stages(stages) -> list[str]:
         if not isinstance(stage, dict) or set(stage) != set(keys):
             problems.append(f"{p}: must have exactly " + ", ".join(keys))
             continue
-        if stage["mode"] not in MODES:
+        if "mode" in keys and stage["mode"] not in MODES:
             problems.append(f"{p}.mode: must be off, report or on")
         if "model" in keys and stage["model"] not in MODEL_ALIASES:
             problems.append(f"{p}.model: must be one of {', '.join(MODEL_ALIASES)} "
@@ -388,6 +462,14 @@ def load_config(backlog_path) -> dict:
                 if isinstance(stage, dict):
                     for key, value in defaults.items():
                         stage.setdefault(key, copy.deepcopy(value))
+        for path in FILLED_BLOCKS:
+            block, defaults = cfg, DEFAULT_CONFIG
+            for key in path:
+                block = block.get(key) if isinstance(block, dict) else None
+                defaults = defaults[key]
+            if isinstance(block, dict):
+                for key, value in defaults.items():
+                    block.setdefault(key, copy.deepcopy(value))
     problems = validate_config(cfg)
     if problems:
         raise core.BacklogError("the factory config is invalid:\n  - " + "\n  - ".join(problems))
@@ -464,6 +546,13 @@ def load_state(backlog_path, strict: bool = False) -> dict:
     failed = state["commitFailed"]
     if not (isinstance(failed, dict) and isinstance(failed.get("reason"), str)):
         state["commitFailed"] = None
+    notified = state["notified"]
+    if not (isinstance(notified, dict) and isinstance(notified.get("decisions"), dict)
+            and isinstance(notified.get("alerts"), dict)):
+        state["notified"] = None
+    due = state["dueNoted"]
+    if not (isinstance(due, list) and all(isinstance(d, str) for d in due)):
+        state["dueNoted"] = []
     return state
 
 

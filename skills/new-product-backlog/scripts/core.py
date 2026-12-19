@@ -24,7 +24,9 @@ ET = ZoneInfo("America/New_York")
 SCHEMA_VERSION = 1            # what a new file is created with
 FACTORY_SCHEMA_VERSION = 2    # required once any item carries a factory object
 FRONT_HALF_SCHEMA_VERSION = 3  # required once a factory object carries a record key
-SCHEMA_VERSIONS = (SCHEMA_VERSION, FACTORY_SCHEMA_VERSION, FRONT_HALF_SCHEMA_VERSION)
+DECISIONS_SCHEMA_VERSION = 4   # required once one carries a decision record or is at screen
+SCHEMA_VERSIONS = (SCHEMA_VERSION, FACTORY_SCHEMA_VERSION, FRONT_HALF_SCHEMA_VERSION,
+                   DECISIONS_SCHEMA_VERSION)
 STATUSES = ("new", "pending", "shipped", "discarded")
 PRIORITIES = ("critical", "high", "medium", "low")
 DEFAULT_STATUS = "new"
@@ -41,11 +43,14 @@ ITEM_KEYS = (
 # Present only on items the backlog factory is working on. Written after the
 # ITEM_KEYS, in this order.
 OPTIONAL_ITEM_KEYS = ("factory",)
-FACTORY_STAGES = ("groom", "triage", "questions", "decide", "build", "verify",
+FACTORY_STAGES = ("groom", "triage", "questions", "screen", "decide", "build", "verify",
                   "review", "merge", "docs", "done", "parked")
 FACTORY_REQUIRED = ("stage", "stageSince", "attempts")
 # The front half's records. Any of them on a row makes the file version 3.
-FACTORY_RECORD_KEYS = ("selectedAt", "groom", "triage", "review", "sentBack", "concern")
+FRONT_HALF_RECORD_KEYS = ("selectedAt", "groom", "triage", "review", "sentBack", "concern")
+# The decisions' records. Any of them, or the stage screen, makes it version 4.
+DECISION_RECORD_KEYS = ("questions", "decisions", "assumptions", "confirmedAt", "tooVague")
+FACTORY_RECORD_KEYS = FRONT_HALF_RECORD_KEYS + DECISION_RECORD_KEYS
 FACTORY_OPTIONAL = ("lastError", "parkedFrom", "parkedReason") + FACTORY_RECORD_KEYS
 GROOM_VERDICTS = ("stands", "revise", "done", "retire", "split", "merge")
 ROUTES = ("hands-off", "operator-merges", "needs-decisions")
@@ -59,6 +64,28 @@ EVIDENCE_KINDS = ("commit", "file", "item")
 TRIAGE_SCORE_KEYS = ("selfContained", "narrow", "unambiguous", "checkable")
 TRIAGE_QUESTIONS_MAX = 8
 REVIEW_REASONS_MAX = 8
+# Decisions: the questions run's entries, the decisions built from them, the
+# assumptions recorded, and an answer's shape.
+ENTRY_KINDS = ("open", "assumption", "answered")
+SOURCE_KINDS = ("file", "commit", "item", "precedent")
+OPTION_KEYS = ("a", "b", "c", "d")
+ANSWER_BY = ("operator", "default", "precedent")
+ANSWER_VIA = ("tab", "cli", "telegram")
+RAISED_BY = ("factory", "operator")
+ENTRIES_MAX = 12
+DECISIONS_MAX = 12
+ASSUMPTIONS_MAX = 12
+ASK_MAX = 5                    # more ask verdicts than this: the item is too vague
+QUESTION_MAX = 160
+LABEL_MAX = 60
+LEADS_TO_MAX = 160
+CONTEXT_MAX = 400
+ENTRY_ANSWER_MAX = 400
+WRITTEN_ANSWER_MAX = 1000
+NOTE_MAX = 500
+ENTRY_ID_RE = re.compile(r"^E([1-9]|1[0-2])$")
+DECISION_ID_RE = re.compile(r"^Q([1-9]|1[0-2])$")
+PRECEDENT_ID_RE = re.compile(r"^D-\d{3,}$")
 
 
 class BacklogError(Exception):
@@ -304,6 +331,17 @@ def _validate_factory_records(factory: dict, p: str) -> list[str]:
         problems.extend(_validate_groom(factory["groom"], f"{p}.groom"))
     if "triage" in factory:
         problems.extend(_validate_triage(factory["triage"], f"{p}.triage"))
+    if "confirmedAt" in factory and not (
+            _is_str(factory["confirmedAt"]) and factory["confirmedAt"]):
+        problems.append(f"{p}.confirmedAt: must be a non-empty string")
+    if "tooVague" in factory and not _is_whole(factory["tooVague"]):
+        problems.append(f"{p}.tooVague: must be a whole number, 0 or more")
+    if "questions" in factory:
+        problems.extend(_validate_questions(factory["questions"], f"{p}.questions"))
+    if "decisions" in factory:
+        problems.extend(_validate_decisions(factory["decisions"], f"{p}.decisions"))
+    if "assumptions" in factory:
+        problems.extend(_validate_assumptions(factory["assumptions"], f"{p}.assumptions"))
     if not problems:
         size = len(json.dumps(factory, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
         if size > FACTORY_MAX_BYTES:
@@ -393,6 +431,219 @@ def _validate_triage(triage: object, p: str) -> list[str]:
     return problems
 
 
+def _is_text(value, most: int) -> bool:
+    return isinstance(value, str) and len(value) <= most
+
+
+def _text_problems(record: dict, p: str, limits: dict) -> list[str]:
+    """A problem for each key of `limits` present in `record` whose value is
+    not a string within its limit."""
+    return [f"{p}.{k}: must be a string of at most {most} characters"
+            for k, most in limits.items() if k in record and not _is_text(record[k], most)]
+
+
+def _validate_source(source, p: str) -> list[str]:
+    if not (isinstance(source, dict) and set(source) == {"kind", "ref"}
+            and source["kind"] in SOURCE_KINDS and _is_str(source["ref"])):
+        return [f"{p}: must be {{kind, ref}}, kind one of {', '.join(SOURCE_KINDS)} "
+                "and ref a string"]
+    return []
+
+
+def _validate_options(record: dict, p: str) -> list[str]:
+    """`options` (zero, or two to four {key, label, leadsTo} with unique keys
+    from OPTION_KEYS) and `recommended` (null, or one of their keys)."""
+    problems: list[str] = []
+    options = record.get("options", [])
+    keys: list = []
+    if not (isinstance(options, list) and (len(options) == 0
+                                           or 2 <= len(options) <= len(OPTION_KEYS))):
+        problems.append(f"{p}.options: must be a list of no options or of 2 to "
+                        f"{len(OPTION_KEYS)}")
+    else:
+        for n, option in enumerate(options):
+            q = f"{p}.options[{n}]"
+            if not (isinstance(option, dict) and set(option) == {"key", "label", "leadsTo"}):
+                problems.append(f"{q}: must have exactly key, label and leadsTo")
+                continue
+            if option["key"] not in OPTION_KEYS:
+                problems.append(f"{q}.key: must be one of {', '.join(OPTION_KEYS)}")
+            elif option["key"] in keys:
+                problems.append(f"{q}.key: {option['key']!r} is used twice")
+            else:
+                keys.append(option["key"])
+            problems.extend(_text_problems(option, q, {"label": LABEL_MAX,
+                                                       "leadsTo": LEADS_TO_MAX}))
+    recommended = record.get("recommended")
+    if recommended is not None and not (isinstance(recommended, str) and recommended in keys):
+        problems.append(f"{p}.recommended: must be null or the key of one of its options")
+    return problems
+
+
+def _option_keys(record: dict) -> list:
+    options = record.get("options")
+    return [o.get("key") for o in options if isinstance(o, dict)] \
+        if isinstance(options, list) else []
+
+
+def _validate_questions(questions, p: str) -> list[str]:
+    problems = _object_problems(
+        questions, p, ("at", "run"),
+        ("entries", "screenedAt", "screenRun", "asked", "assumed", "answered", "dropped",
+         "tooMany"))
+    if problems:
+        return problems
+    for k in ("at", "run", "screenedAt", "screenRun"):
+        if k in questions and not _is_str(questions[k]):
+            problems.append(f"{p}.{k}: must be a string")
+    for k in ("asked", "assumed", "answered", "dropped"):
+        if k in questions and not _is_whole(questions[k]):
+            problems.append(f"{p}.{k}: must be a whole number, 0 or more")
+    if "tooMany" in questions and not (
+            _is_str_list(questions["tooMany"], ENTRIES_MAX)
+            and all(len(q) <= QUESTION_MAX for q in questions["tooMany"])):
+        problems.append(f"{p}.tooMany: must be a list of at most {ENTRIES_MAX} strings "
+                        f"of at most {QUESTION_MAX} characters")
+    if "entries" in questions:
+        entries = questions["entries"]
+        if not (isinstance(entries, list) and len(entries) <= ENTRIES_MAX):
+            problems.append(f"{p}.entries: must be a list of at most {ENTRIES_MAX} entries")
+        else:
+            seen: set = set()
+            for n, entry in enumerate(entries):
+                q = f"{p}.entries[{n}]"
+                found = _validate_entry(entry, q)
+                problems.extend(found)
+                if not found:
+                    if entry["id"] in seen:
+                        problems.append(f"{q}.id: {entry['id']} is used twice")
+                    seen.add(entry["id"])
+    return problems
+
+
+def _validate_entry(entry, p: str) -> list[str]:
+    problems = _object_problems(
+        entry, p, ("id", "question", "kind"),
+        ("why", "options", "recommended", "answer", "source", "irreversible"))
+    if problems:
+        return problems
+    if not (_is_str(entry["id"]) and ENTRY_ID_RE.match(entry["id"])):
+        problems.append(f"{p}.id: must be E1 to E{ENTRIES_MAX}")
+    if entry["kind"] not in ENTRY_KINDS:
+        problems.append(f"{p}.kind: must be one of {', '.join(ENTRY_KINDS)}")
+    problems.extend(_text_problems(entry, p, {"question": QUESTION_MAX, "why": CONTEXT_MAX,
+                                              "answer": ENTRY_ANSWER_MAX}))
+    problems.extend(_validate_options(entry, p))
+    if "source" in entry:
+        problems.extend(_validate_source(entry["source"], f"{p}.source"))
+    if "irreversible" in entry and not isinstance(entry["irreversible"], bool):
+        problems.append(f"{p}.irreversible: must be true or false")
+    return problems
+
+
+def _validate_decisions(decisions, p: str) -> list[str]:
+    if not (isinstance(decisions, list) and len(decisions) <= DECISIONS_MAX):
+        return [f"{p}: must be a list of at most {DECISIONS_MAX} decisions"]
+    problems: list[str] = []
+    seen: set = set()
+    for n, decision in enumerate(decisions):
+        q = f"{p}[{n}]"
+        found = _validate_decision(decision, q)
+        problems.extend(found)
+        if not found:
+            if decision["id"] in seen:
+                problems.append(f"{q}.id: {decision['id']} is used twice")
+            seen.add(decision["id"])
+    return problems
+
+
+def _validate_decision(decision, p: str) -> list[str]:
+    problems = _object_problems(
+        decision, p, ("id", "question", "options", "reversible", "raisedAt", "raisedBy"),
+        ("context", "recommended", "door", "deadline", "suggested", "answer"))
+    if problems:
+        return problems
+    if not (_is_str(decision["id"]) and DECISION_ID_RE.match(decision["id"])):
+        problems.append(f"{p}.id: must be Q1 to Q{DECISIONS_MAX}")
+    problems.extend(_text_problems(decision, p, {"question": QUESTION_MAX,
+                                                 "context": CONTEXT_MAX}))
+    problems.extend(_validate_options(decision, p))
+    if not isinstance(decision["reversible"], bool):
+        problems.append(f"{p}.reversible: must be true or false")
+    if not _is_str(decision["raisedAt"]):
+        problems.append(f"{p}.raisedAt: must be a string")
+    if decision["raisedBy"] not in RAISED_BY:
+        problems.append(f"{p}.raisedBy: must be one of {', '.join(RAISED_BY)}")
+    for k in ("door", "deadline"):
+        if k in decision and not (decision[k] is None or _is_str(decision[k])):
+            problems.append(f"{p}.{k}: must be a string or null")
+    keys = _option_keys(decision)
+    if "suggested" in decision:
+        s = decision["suggested"]
+        if not (isinstance(s, dict) and set(s) == {"precedent", "option", "fits"}
+                and _is_str(s["precedent"]) and PRECEDENT_ID_RE.match(s["precedent"])
+                and isinstance(s["option"], str) and s["option"] in keys
+                and isinstance(s["fits"], bool)):
+            problems.append(f"{p}.suggested: must be {{precedent, option, fits}}: a precedent "
+                            "id D-NNN, the key of one of its options, true or false")
+    if "answer" in decision:
+        problems.extend(_validate_answer(decision["answer"], f"{p}.answer", keys))
+    return problems
+
+
+def _validate_answer(answer, p: str, keys: list) -> list[str]:
+    problems = _object_problems(answer, p, ("by", "at"),
+                                ("option", "text", "via", "precedent", "note", "matched"))
+    if problems:
+        return problems
+    if answer["by"] not in ANSWER_BY:
+        problems.append(f"{p}.by: must be one of {', '.join(ANSWER_BY)}")
+    if not _is_str(answer["at"]):
+        problems.append(f"{p}.at: must be a string")
+    if ("option" in answer) == ("text" in answer):
+        problems.append(f"{p}: must have exactly one of option and text")
+    elif "option" in answer:
+        if not (isinstance(answer["option"], str) and answer["option"] in keys):
+            problems.append(f"{p}.option: must be the key of one of the decision's options")
+    problems.extend(_text_problems(answer, p, {"text": WRITTEN_ANSWER_MAX, "note": NOTE_MAX}))
+    if answer["by"] == "operator":
+        if answer.get("via") not in ANSWER_VIA:
+            problems.append(f"{p}.via: must be one of {', '.join(ANSWER_VIA)} "
+                            "when the operator answered")
+    elif "via" in answer:
+        problems.append(f"{p}.via: is only for an answer by the operator")
+    if "precedent" in answer and not (
+            _is_str(answer["precedent"]) and PRECEDENT_ID_RE.match(answer["precedent"])):
+        problems.append(f"{p}.precedent: must be a precedent id D-NNN")
+    if "matched" in answer and not isinstance(answer["matched"], bool):
+        problems.append(f"{p}.matched: must be true or false")
+    return problems
+
+
+def _validate_assumptions(assumptions, p: str) -> list[str]:
+    if not (isinstance(assumptions, list) and len(assumptions) <= ASSUMPTIONS_MAX):
+        return [f"{p}: must be a list of at most {ASSUMPTIONS_MAX} assumptions"]
+    problems: list[str] = []
+    for n, assumption in enumerate(assumptions):
+        q = f"{p}[{n}]"
+        if not (isinstance(assumption, dict)
+                and set(assumption) == {"question", "answer", "source"}):
+            problems.append(f"{q}: must have exactly question, answer and source")
+            continue
+        problems.extend(_text_problems(assumption, q, {"question": QUESTION_MAX,
+                                                       "answer": ENTRY_ANSWER_MAX}))
+        if assumption["source"] is not None:
+            problems.extend(_validate_source(assumption["source"], f"{q}.source"))
+    return problems
+
+
+def _needs_version_4(factory) -> bool:
+    """A factory object that only schema version 4 can hold: one that carries
+    a decision record, or is at the stage screen."""
+    return isinstance(factory, dict) and (
+        factory.get("stage") == "screen" or any(k in factory for k in DECISION_RECORD_KEYS))
+
+
 def validate(data: object) -> list[str]:
     """Return a list of human-readable problems. Empty list == valid.
 
@@ -404,7 +655,7 @@ def validate(data: object) -> list[str]:
         return ["top level: must be an object"]
     version = data.get("schemaVersion")
     if version not in SCHEMA_VERSIONS:
-        problems.append("schemaVersion: must be 1, 2 or 3")
+        problems.append("schemaVersion: must be 1, 2, 3 or 4")
     items = data.get("items")
     if not isinstance(items, list):
         return problems + ["items: must be an array"]
@@ -415,9 +666,13 @@ def validate(data: object) -> list[str]:
         problems.append("schemaVersion: must be 2 when an item has a factory object")
     if version in (SCHEMA_VERSION, FACTORY_SCHEMA_VERSION) and any(
             isinstance(it, dict) and isinstance(it.get("factory"), dict)
-            and any(k in it["factory"] for k in FACTORY_RECORD_KEYS) for it in items):
+            and any(k in it["factory"] for k in FRONT_HALF_RECORD_KEYS) for it in items):
         problems.append("schemaVersion: must be 3 when a factory object has "
                         "selectedAt, groom, triage, review, sentBack or concern")
+    if version in (SCHEMA_VERSION, FACTORY_SCHEMA_VERSION, FRONT_HALF_SCHEMA_VERSION) and any(
+            isinstance(it, dict) and _needs_version_4(it.get("factory")) for it in items):
+        problems.append("schemaVersion: must be 4 when a factory object has questions, "
+                        "decisions, assumptions, confirmedAt or tooVague, or is at screen")
     problems.extend(_validate_integrity(items))
     return problems
 
@@ -588,7 +843,8 @@ def discard_item(data: dict, item_id: str, notes: str | None = None, _now: str |
 def set_factory(data: dict, item_id: str, factory: dict | None,
                 _updated_at: str | None = None) -> dict:
     """Set an item's factory object, or remove it with None. Setting one makes
-    the file schema version 2, or 3 if the object carries a record key. A
+    the file schema version 2, 3 if the object carries a front-half record key,
+    or 4 if it carries a decision record key or is at the stage screen. A
     version is never lowered. Raises (leaving `data` untouched) if the result
     would be invalid. Returns the item."""
     idx = _find_index(data, item_id)
@@ -598,9 +854,12 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
         current.pop("factory", None)
     else:
         current["factory"] = factory
-        wanted = (FRONT_HALF_SCHEMA_VERSION
-                  if isinstance(factory, dict) and any(k in factory for k in FACTORY_RECORD_KEYS)
-                  else FACTORY_SCHEMA_VERSION)
+        if _needs_version_4(factory):
+            wanted = DECISIONS_SCHEMA_VERSION
+        elif isinstance(factory, dict) and any(k in factory for k in FACTORY_RECORD_KEYS):
+            wanted = FRONT_HALF_SCHEMA_VERSION
+        else:
+            wanted = FACTORY_SCHEMA_VERSION
         if not isinstance(version, int) or version < wanted:
             version = wanted
     current["updatedAt"] = _updated_at or now_iso()

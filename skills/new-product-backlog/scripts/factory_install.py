@@ -154,8 +154,7 @@ def label(backlog_path) -> str:
     conventional = folder.name == "backlog" and folder.parent.name == "docs"
     root = folder.parent.parent if conventional else folder
     name = re.sub(r"[^a-z0-9]+", "-", root.name.lower()).strip("-") or "project"
-    digest = hashlib.sha1(str(path).encode("utf-8")).hexdigest()[:8]
-    return f"{LABEL_PREFIX}{name}-{digest}"
+    return f"{LABEL_PREFIX}{name}-{store.project_key(path)}"
 
 
 def plist_path(backlog_path, home=None) -> Path:
@@ -374,8 +373,10 @@ def _stage_checks(add, path, cfg, binary) -> None:
     looked for on the PATH the launchd job gets (job_env). Neither starts a
     model or runs git."""
     stages = cfg["stages"]
-    detail = ", ".join(f"{name} {stages[name]['mode']}"
-                       for name in store.DEFAULT_CONFIG["stages"])
+    # A stage with no mode of its own (screen follows questions) has no entry.
+    named = [name for name, defaults in store.DEFAULT_CONFIG["stages"].items()
+             if "mode" in defaults]
+    detail = ", ".join(f"{name} {stages[name]['mode']}" for name in named)
     notes = _waiting_notes(stages)
     add("stages", True, detail + "".join("; note: " + note for note in notes))
     mode = stages["prioritize"]["mode"]
@@ -390,7 +391,7 @@ def _stage_checks(add, path, cfg, binary) -> None:
                     f"prioritize is in mode {mode} but the outcome goals are empty "
                     f"({prioritize.goals_path(path)}); it does not run until they are written "
                     "(the editor's Auto-prioritize tab)")
-    if any(stage["mode"] != "off" for stage in stages.values()):
+    if any(stages[name]["mode"] != "off" for name in named):
         job_path = job_env(binary)["PATH"]
         if shutil.which("git", path=job_path) is None:
             add("git", False,

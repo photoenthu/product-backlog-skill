@@ -66,6 +66,9 @@ class PlistTest(Project):
         other = self.root.parent / "Other" / "docs" / "backlog" / "product-backlog.json"
         self.assertNotEqual(label, install.label(other))
 
+    def test_the_label_ends_with_the_project_key(self):
+        self.assertTrue(install.label(self.path).endswith("-" + store.project_key(self.path)))
+
     def test_the_same_folder_name_under_different_parents_gets_different_labels(self):
         one = self.root.parent / "one" / "app" / "docs" / "backlog" / "product-backlog.json"
         two = self.root.parent / "two" / "app" / "docs" / "backlog" / "product-backlog.json"
@@ -857,14 +860,16 @@ class StageChecksTest(DoctorBase):
     def test_one_line_names_each_stage_and_its_mode(self):
         check = self.doctor()["stages"]
         self.assertTrue(check["ok"])
-        self.assertEqual(check["detail"], "prioritize off, select off, groom off, triage off")
+        self.assertEqual(check["detail"],
+                         "prioritize off, select off, groom off, triage off, questions off")
         self.modes(prioritize="report", select="on", groom="report", triage="report")
         self.git_beside_claude()
         self.goals("Grow the user base.")
         check = self.doctor()["stages"]
         self.assertTrue(check["ok"])
         self.assertEqual(check["detail"],
-                         "prioritize report, select on, groom report, triage report")
+                         "prioritize report, select on, groom report, triage report, "
+                         "questions off")
 
     def test_a_mode_combination_that_waits_silently_is_noted_without_failing(self):
         self.git_beside_claude()
@@ -872,7 +877,7 @@ class StageChecksTest(DoctorBase):
         check = self.doctor()["stages"]
         self.assertTrue(check["ok"])
         self.assertEqual(check["detail"],
-                         "prioritize off, select on, groom off, triage off; "
+                         "prioritize off, select on, groom off, triage off, questions off; "
                          "note: selected items wait at groom while groom is off")
         for groom in ("report", "on"):
             with self.subTest(groom=groom):
@@ -880,7 +885,8 @@ class StageChecksTest(DoctorBase):
                 check = self.doctor()["stages"]
                 self.assertTrue(check["ok"])
                 self.assertEqual(check["detail"],
-                                 f"prioritize off, select on, groom {groom}, triage off; "
+                                 f"prioritize off, select on, groom {groom}, triage off, "
+                                 "questions off; "
                                  "note: items groomed as stands or revise wait at triage "
                                  "while triage is off, with no review card")
         self.modes(select="off", groom="off", triage="report")
@@ -910,10 +916,10 @@ class StageChecksTest(DoctorBase):
         self.assertNotIn("goals", self.doctor())
 
     def test_git_missing_from_the_jobs_path_fails_while_a_stage_is_not_off(self):
-        for name in ("prioritize", "select", "groom", "triage"):
+        names = ("prioritize", "select", "groom", "triage", "questions")
+        for name in names:
             with self.subTest(stage=name):
-                self.modes(**{n: ("report" if n == name else "off")
-                              for n in ("prioritize", "select", "groom", "triage")})
+                self.modes(**{n: ("report" if n == name else "off") for n in names})
                 self.goals("Grow the user base.")
                 check = self.doctor()["git"]
                 self.assertFalse(check["ok"])

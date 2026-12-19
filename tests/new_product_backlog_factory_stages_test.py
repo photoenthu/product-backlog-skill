@@ -66,6 +66,13 @@ class RegistryTest(unittest.TestCase):
                          {"groom": 2, "triage": 3, "build": 4})
         self.assertEqual(stages.switched_on({}, registry), registry)
 
+    def test_screen_follows_the_mode_of_questions(self):
+        registry = {"questions": 1, "screen": 2, "build": 3}
+        self.assertEqual(stages.switched_on(config(), registry), {"build": 3})
+        for mode in ("report", "on"):
+            self.assertEqual(stages.switched_on(config(questions=mode), registry), registry)
+        self.assertEqual(stages.switched_on({}, registry), registry)
+
 
 class StageSpecTest(unittest.TestCase):
     def test_the_run_settings_come_from_the_stage_config(self):

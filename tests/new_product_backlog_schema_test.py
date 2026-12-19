@@ -77,6 +77,94 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         for obj in (groom, triage, props["review"]):
             self.assertIs(obj["additionalProperties"], False)
 
+    def test_decision_records_match_core(self):
+        props = ITEM["properties"]["factory"]["properties"]
+        self.assertEqual(props["confirmedAt"], {"type": "string", "minLength": 1})
+        self.assertEqual(props["tooVague"], {"type": "integer", "minimum": 0})
+
+        questions = props["questions"]
+        self.assertIs(questions["additionalProperties"], False)
+        self.assertEqual(set(questions["required"]), {"at", "run"})
+        self.assertEqual(set(questions["properties"]),
+                         {"at", "run", "entries", "screenedAt", "screenRun", "asked",
+                          "assumed", "answered", "dropped", "tooMany"})
+        self.assertEqual(questions["properties"]["entries"]["maxItems"], core.ENTRIES_MAX)
+        self.assertEqual(questions["properties"]["tooMany"]["maxItems"], core.ENTRIES_MAX)
+        self.assertEqual(questions["properties"]["tooMany"]["items"]["maxLength"],
+                         core.QUESTION_MAX)
+        entry = resolve(questions["properties"]["entries"]["items"])
+        self.assertIs(entry["additionalProperties"], False)
+        self.assertEqual(set(entry["required"]), {"id", "question", "kind"})
+        self.assertEqual(set(entry["properties"]),
+                         {"id", "question", "kind", "why", "options", "recommended", "answer",
+                          "source", "irreversible"})
+        self.assertEqual(entry["properties"]["kind"]["enum"], list(core.ENTRY_KINDS))
+        self.assertEqual(entry["properties"]["question"]["maxLength"], core.QUESTION_MAX)
+        self.assertEqual(entry["properties"]["why"]["maxLength"], core.CONTEXT_MAX)
+        self.assertEqual(entry["properties"]["answer"]["maxLength"], core.ENTRY_ANSWER_MAX)
+        self.assertEqual(entry["properties"]["recommended"]["enum"],
+                         list(core.OPTION_KEYS) + [None])
+        self.assertEqual(resolve(entry["properties"]["options"]["items"]), self.option())
+        self.assertEqual(resolve(entry["properties"]["source"]), self.source())
+
+        decisions = props["decisions"]
+        self.assertEqual(decisions["maxItems"], core.DECISIONS_MAX)
+        decision = resolve(decisions["items"])
+        self.assertIs(decision["additionalProperties"], False)
+        self.assertEqual(set(decision["required"]),
+                         {"id", "question", "options", "reversible", "raisedAt", "raisedBy"})
+        self.assertEqual(set(decision["properties"]),
+                         {"id", "question", "options", "reversible", "raisedAt", "raisedBy",
+                          "context", "recommended", "door", "deadline", "suggested", "answer"})
+        self.assertEqual(decision["properties"]["question"]["maxLength"], core.QUESTION_MAX)
+        self.assertEqual(decision["properties"]["context"]["maxLength"], core.CONTEXT_MAX)
+        self.assertEqual(decision["properties"]["raisedBy"]["enum"], list(core.RAISED_BY))
+        self.assertEqual(decision["properties"]["recommended"]["enum"],
+                         list(core.OPTION_KEYS) + [None])
+        self.assertEqual(decision["properties"]["options"]["maxItems"], len(core.OPTION_KEYS))
+        self.assertEqual(resolve(decision["properties"]["options"]["items"]), self.option())
+        suggested = decision["properties"]["suggested"]
+        self.assertIs(suggested["additionalProperties"], False)
+        self.assertEqual(set(suggested["required"]), {"precedent", "option", "fits"})
+        self.assertEqual(suggested["properties"]["option"]["enum"], list(core.OPTION_KEYS))
+        answer = resolve(decision["properties"]["answer"])
+        self.assertIs(answer["additionalProperties"], False)
+        self.assertEqual(set(answer["required"]), {"by", "at"})
+        self.assertEqual(set(answer["properties"]),
+                         {"by", "at", "option", "text", "via", "precedent", "note", "matched"})
+        self.assertEqual(answer["properties"]["by"]["enum"], list(core.ANSWER_BY))
+        self.assertEqual(answer["properties"]["via"]["enum"], list(core.ANSWER_VIA))
+        self.assertEqual(answer["properties"]["option"]["enum"], list(core.OPTION_KEYS))
+        self.assertEqual(answer["properties"]["text"]["maxLength"], core.WRITTEN_ANSWER_MAX)
+        self.assertEqual(answer["properties"]["note"]["maxLength"], core.NOTE_MAX)
+
+        assumptions = props["assumptions"]
+        self.assertEqual(assumptions["maxItems"], core.ASSUMPTIONS_MAX)
+        assumption = resolve(assumptions["items"])
+        self.assertIs(assumption["additionalProperties"], False)
+        self.assertEqual(set(assumption["required"]), {"question", "answer", "source"})
+        self.assertEqual(set(assumption["properties"]), {"question", "answer", "source"})
+        self.assertEqual(assumption["properties"]["question"]["maxLength"], core.QUESTION_MAX)
+        self.assertEqual(assumption["properties"]["answer"]["maxLength"], core.ENTRY_ANSWER_MAX)
+
+    def option(self):
+        return {"type": "object", "additionalProperties": False,
+                "required": ["key", "label", "leadsTo"],
+                "properties": {"key": {"type": "string", "enum": list(core.OPTION_KEYS)},
+                               "label": {"type": "string", "maxLength": core.LABEL_MAX},
+                               "leadsTo": {"type": "string", "maxLength": core.LEADS_TO_MAX}}}
+
+    def source(self):
+        return {"type": "object", "additionalProperties": False, "required": ["kind", "ref"],
+                "properties": {"kind": {"type": "string", "enum": list(core.SOURCE_KINDS)},
+                               "ref": {"type": "string"}}}
+
+
+def resolve(node):
+    """A local $ref followed to its definition."""
+    ref = node.get("$ref")
+    return SCHEMA["$defs"][ref.rsplit("/", 1)[1]] if ref else node
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -38,12 +38,11 @@ validate, finish, and the optional result)."""
 
 
 def switched_on(cfg: dict, registry: dict) -> dict:
-    """The entries of `registry` whose mode in cfg["stages"] is not off. A
-    name with no entry there (a test's handler, a later sub-project's stage)
-    is always on."""
-    modes = cfg.get("stages") or {}
+    """The entries of `registry` whose mode (store.stage_mode: screen follows
+    questions) is not off. A name with no entry in cfg["stages"] (a test's
+    handler, a later sub-project's stage) is always on."""
     return {name: entry for name, entry in registry.items()
-            if (modes.get(name) or {}).get("mode", "on") != "off"}
+            if store.stage_mode(cfg, name) != "off"}
 
 
 def stage_spec(cfg: dict, name: str, prompt: str, **extra) -> dict:

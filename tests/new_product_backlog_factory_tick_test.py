@@ -3530,6 +3530,75 @@ class ShortcutTest(Engine):
                 factory.set_stage(self.path, item, "decide")    # out of the next case's way
         self.assertNotIn("groomed", self.types())
 
+    def test_next_can_return_several_events_written_after_the_save_in_order(self):
+        seen = []
+        real_append = factory.events.append
+
+        def append(path, type_, **fields):
+            seen.append((type_, self.factory_of(self.a)["stage"]))
+            return real_append(path, type_, **fields)
+
+        h = dict(handler(), next=lambda item, result: {
+            "stage": "triage", "event": ["first", {"n": 0}],
+            "events": [["second", {"n": 1, "item": "BL-999"}], ["third", {"n": 2}]]})
+        with mock.patch.object(factory.events, "append", append):
+            self.tick(self.writes(), stages={"groom": h})
+        self.assertEqual(self.types()[-4:], ["stage-advanced", "first", "second", "third"])
+        for n, type_ in enumerate(("first", "second", "third")):
+            line = self.of_type(type_)[0]
+            self.assertEqual((line["item"], line["n"]), (self.a, n))
+        # Each was written after the row was saved at triage.
+        self.assertEqual([s for t, s in seen if t in ("first", "second", "third")],
+                         ["triage"] * 3)
+
+    def test_events_alone_and_an_empty_list_are_accepted(self):
+        b = self.add("B", priority="low")
+        h = dict(handler(), next=lambda item, result: {
+            "stage": "triage", "events": [["only", {}]] if item["id"] == self.a else []})
+        self.tick(self.writes(), stages={"groom": h})
+        self.tick(self.writes(), stages={"groom": h}, now=NOW + timedelta(minutes=10))
+        self.assertEqual((self.factory_of(self.a)["stage"], self.factory_of(b)["stage"]),
+                         ("triage", "triage"))
+        self.assertEqual([line["item"] for line in self.of_type("only")], [self.a])
+
+    def test_a_shortcut_can_return_several_events(self):
+        answer = {"stage": "triage", "events": [["one", {}], ["two", {"k": "v"}]]}
+        self.tick(self.writes(), stages={"groom": dict(handler(), shortcut=lambda *a: answer)})
+        self.assertEqual(self.types(), ["stage-advanced", "one", "two"])
+        self.assertEqual(self.of_type("two")[0]["item"], self.a)
+
+    def test_a_bad_events_list_is_a_failed_attempt_and_writes_nothing(self):
+        good = ["fine", {}]
+        bad_lists = ["x", ["fine", {}], {"a": good}, [good, ["groomed"]], [good, "groomed"],
+                     [good, ["groomed", {"ts": "x"}]], [good, ["run-finished", {}]],
+                     [good, ["groomed", {"n": float("nan")}]], [good] * 21]
+        for n, value in enumerate(bad_lists):
+            with self.subTest(events=str(value)[:60]):
+                item = self.add(f"E{n}", priority="critical")
+                h = dict(handler(), next=lambda i, r, v=value: {
+                    "stage": "triage", "event": ["first", {}], "events": v})
+                result = self.tick(self.writes(), stages={"groom": h},
+                                   now=NOW + timedelta(minutes=n))
+                self.assertEqual((result["item"], result["result"]), (item, "invalid-result"))
+                state = self.factory_of(item)
+                self.assertEqual((state["stage"], state["attempts"]), ("groom", {"groom": 1}))
+                factory.set_stage(self.path, item, "decide")    # out of the next case's way
+        self.assertFalse({"first", "fine", "groomed"} & set(self.types()))
+        # A shortcut's answer is held to the same rule.
+        item = self.add("S", priority="critical")
+        answer = {"stage": "triage", "events": [good, ["groomed"]]}
+        self.tick(self.writes(), stages={"groom": dict(handler(), shortcut=lambda *a: answer)},
+                  now=NOW + timedelta(minutes=30))
+        state = self.factory_of(item)
+        self.assertEqual((state["stage"], state["attempts"]), ("groom", {"groom": 1}))
+        self.assertFalse({"fine", "groomed"} & set(self.types()))
+
+    def test_twenty_events_are_accepted(self):
+        h = dict(handler(), next=lambda item, result: {
+            "stage": "triage", "events": [["many", {"n": n}] for n in range(20)]})
+        self.tick(self.writes(), stages={"groom": h})
+        self.assertEqual([line["n"] for line in self.of_type("many")], list(range(20)))
+
     def test_an_event_of_a_type_the_engine_writes_is_a_failed_attempt(self):
         self.configure(maxAttempts=10)
         for n, type_ in enumerate(factory_jobs.ENGINE_EVENTS):

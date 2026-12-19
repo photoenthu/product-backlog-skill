@@ -6,7 +6,7 @@
   "additionalProperties": false,
   "required": ["schemaVersion", "items"],
   "properties": {
-    "schemaVersion": { "type": "integer", "enum": [1, 2, 3] },
+    "schemaVersion": { "type": "integer", "enum": [1, 2, 3, 4] },
     "items": {
       "type": "array",
       "items": { "$ref": "#/$defs/item" }
@@ -57,8 +57,8 @@
           "properties": {
             "stage": {
               "type": "string",
-              "enum": ["groom", "triage", "questions", "decide", "build", "verify",
-                       "review", "merge", "docs", "done", "parked"]
+              "enum": ["groom", "triage", "questions", "screen", "decide", "build",
+                       "verify", "review", "merge", "docs", "done", "parked"]
             },
             "stageSince": { "type": "string", "minLength": 1 },
             "attempts": {
@@ -68,8 +68,8 @@
             "lastError": { "type": "string" },
             "parkedFrom": {
               "type": "string",
-              "enum": ["groom", "triage", "questions", "decide", "build", "verify",
-                       "review", "merge", "docs", "done", "parked"]
+              "enum": ["groom", "triage", "questions", "screen", "decide", "build",
+                       "verify", "review", "merge", "docs", "done", "parked"]
             },
             "parkedReason": { "type": "string" },
             "selectedAt": { "type": "string", "minLength": 1 },
@@ -163,9 +163,131 @@
                 "questions": { "type": "array", "maxItems": 8, "items": { "type": "string" } },
                 "confirmedBy": { "type": ["string", "null"] }
               }
-            }
+            },
+            "questions": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["at", "run"],
+              "properties": {
+                "at": { "type": "string" },
+                "run": { "type": "string" },
+                "entries": { "type": "array", "maxItems": 12, "items": { "$ref": "#/$defs/entry" } },
+                "screenedAt": { "type": "string" },
+                "screenRun": { "type": "string" },
+                "asked": { "type": "integer", "minimum": 0 },
+                "assumed": { "type": "integer", "minimum": 0 },
+                "answered": { "type": "integer", "minimum": 0 },
+                "dropped": { "type": "integer", "minimum": 0 },
+                "tooMany": {
+                  "type": "array", "maxItems": 12,
+                  "items": { "type": "string", "maxLength": 160 }
+                }
+              }
+            },
+            "decisions": {
+              "type": "array", "maxItems": 12,
+              "items": { "$ref": "#/$defs/decision" }
+            },
+            "assumptions": {
+              "type": "array", "maxItems": 12,
+              "items": { "$ref": "#/$defs/assumption" }
+            },
+            "confirmedAt": { "type": "string", "minLength": 1 },
+            "tooVague": { "type": "integer", "minimum": 0 }
           }
         }
+      }
+    },
+    "option": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "label", "leadsTo"],
+      "properties": {
+        "key": { "type": "string", "enum": ["a", "b", "c", "d"] },
+        "label": { "type": "string", "maxLength": 60 },
+        "leadsTo": { "type": "string", "maxLength": 160 }
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "ref"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["file", "commit", "item", "precedent"] },
+        "ref": { "type": "string" }
+      }
+    },
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "question", "kind"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^E([1-9]|1[0-2])$" },
+        "question": { "type": "string", "maxLength": 160 },
+        "kind": { "type": "string", "enum": ["open", "assumption", "answered"] },
+        "why": { "type": "string", "maxLength": 400 },
+        "options": { "type": "array", "maxItems": 4, "items": { "$ref": "#/$defs/option" } },
+        "recommended": { "enum": ["a", "b", "c", "d", null] },
+        "answer": { "type": "string", "maxLength": 400 },
+        "source": { "$ref": "#/$defs/source" },
+        "irreversible": { "type": "boolean" }
+      }
+    },
+    "decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "question", "options", "reversible", "raisedAt", "raisedBy"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^Q([1-9]|1[0-2])$" },
+        "question": { "type": "string", "maxLength": 160 },
+        "context": { "type": "string", "maxLength": 400 },
+        "options": { "type": "array", "maxItems": 4, "items": { "$ref": "#/$defs/option" } },
+        "recommended": { "enum": ["a", "b", "c", "d", null] },
+        "reversible": { "type": "boolean" },
+        "door": { "type": ["string", "null"] },
+        "raisedAt": { "type": "string" },
+        "raisedBy": { "type": "string", "enum": ["factory", "operator"] },
+        "deadline": { "type": ["string", "null"] },
+        "suggested": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["precedent", "option", "fits"],
+          "properties": {
+            "precedent": { "type": "string", "pattern": "^D-\\d{3,}$" },
+            "option": { "type": "string", "enum": ["a", "b", "c", "d"] },
+            "fits": { "type": "boolean" }
+          }
+        },
+        "answer": { "$ref": "#/$defs/answer" }
+      }
+    },
+    "answer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["by", "at"],
+      "oneOf": [{ "required": ["option"] }, { "required": ["text"] }],
+      "if": { "properties": { "by": { "const": "operator" } } },
+      "then": { "required": ["via"] },
+      "else": { "not": { "required": ["via"] } },
+      "properties": {
+        "by": { "type": "string", "enum": ["operator", "default", "precedent"] },
+        "at": { "type": "string" },
+        "option": { "type": "string", "enum": ["a", "b", "c", "d"] },
+        "text": { "type": "string", "maxLength": 1000 },
+        "via": { "type": "string", "enum": ["tab", "cli", "telegram"] },
+        "precedent": { "type": "string", "pattern": "^D-\\d{3,}$" },
+        "note": { "type": "string", "maxLength": 500 },
+        "matched": { "type": "boolean" }
+      }
+    },
+    "assumption": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["question", "answer", "source"],
+      "properties": {
+        "question": { "type": "string", "maxLength": 160 },
+        "answer": { "type": "string", "maxLength": 400 },
+        "source": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/source" }] }
       }
     }
   }

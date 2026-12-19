@@ -128,6 +128,10 @@ class StagesConfigTest(_Project):
                   "timeoutSeconds": 1200, "regroomAfterDays": 3},
         "triage": {"mode": "off", "model": "opus", "maxTurns": 40, "maxBudgetUsd": 1.0,
                    "timeoutSeconds": 900},
+        "questions": {"mode": "off", "model": "opus", "maxTurns": 60, "maxBudgetUsd": 2.0,
+                      "timeoutSeconds": 1200},
+        "screen": {"model": "opus", "maxTurns": 40, "maxBudgetUsd": 1.0,
+                   "timeoutSeconds": 900},
     }
 
     def write(self, cfg):
@@ -177,7 +181,7 @@ class StagesConfigTest(_Project):
         with self.assertRaises(core.BacklogError):
             store.load_config(self.path)
 
-    def test_stage_names_are_exactly_the_four(self):
+    def test_stage_names_are_exactly_the_defaults(self):
         for stages in ({}, dict(self.STAGES, extra=dict(self.STAGES["groom"])),
                        {k: v for k, v in self.STAGES.items() if k != "select"}, [], "x"):
             self.assertTrue(store.validate_config(dict(store.DEFAULT_CONFIG, stages=stages)),
@@ -200,6 +204,10 @@ class StagesConfigTest(_Project):
             ("select", "exclude", ["BL-001", "BL-001"]), ("select", "exclude", [1]),
             ("select", "exclude", ["BL-001\n"]),
             ("groom", "regroomAfterDays", -1), ("groom", "regroomAfterDays", 366),
+            ("questions", "mode", "maybe"), ("questions", "model", "opus-4"),
+            ("questions", "maxTurns", 0), ("screen", "model", "claude-opus-4-1"),
+            ("screen", "maxBudgetUsd", 0), ("screen", "timeoutSeconds", 29),
+            ("screen", "maxTurns", 501),
         ]
         for stage, key, value in bad:
             with self.subTest(stage=stage, key=key, value=value):
@@ -239,6 +247,130 @@ class StagesConfigTest(_Project):
         edge = [dict(door, name=f"d{i}", words=["w" * 200] * 100, paths=["p"] * 100)
                 for i in range(50)]
         self.assertEqual(store.validate_config(dict(store.DEFAULT_CONFIG, oneWayDoors=edge)), [])
+
+
+class DecisionsConfigTest(_Project):
+    NOTIFY = {"telegram": "off", "detail": "full", "quiet": [],
+              "digest": {"at": "08:00", "tz": "America/New_York"}}
+    QUIET = {"days": ["mon", "sun"], "start": "22:00", "end": "07:00", "tz": "Europe/London"}
+
+    write = StagesConfigTest.write
+
+    def with_(self, **change):
+        return dict(copy.deepcopy(store.DEFAULT_CONFIG), **change)
+
+    def test_the_defaults(self):
+        self.assertEqual(store.DEFAULT_CONFIG["decisions"], {"deadlineHours": 48})
+        self.assertEqual(store.DEFAULT_CONFIG["notify"], self.NOTIFY)
+        self.assertEqual(store.validate_config(store.DEFAULT_CONFIG), [])
+
+    def test_a_config_written_by_0_15_0_loads_with_the_defaults(self):
+        old = copy.deepcopy(store.DEFAULT_CONFIG)
+        for key in ("decisions", "notify"):
+            del old[key]
+        for name in ("questions", "screen"):
+            del old["stages"][name]
+        old["stages"]["groom"]["mode"] = "on"
+        self.write(old)
+        cfg = store.load_config(self.path)
+        self.assertEqual(cfg["decisions"], {"deadlineHours": 48})
+        self.assertEqual(cfg["notify"], self.NOTIFY)
+        self.assertEqual(cfg["stages"]["questions"], StagesConfigTest.STAGES["questions"])
+        self.assertEqual(cfg["stages"]["screen"], StagesConfigTest.STAGES["screen"])
+        self.assertEqual(cfg["stages"]["groom"]["mode"], "on")
+        store.save_config(self.path, cfg)
+        self.assertEqual(store.load_config(self.path), cfg)
+
+    def test_a_partial_notify_and_decisions_are_filled(self):
+        cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+        cfg["notify"] = {"telegram": "on", "digest": {"tz": "Asia/Kolkata"}}
+        cfg["decisions"] = {}
+        self.write(cfg)
+        loaded = store.load_config(self.path)
+        self.assertEqual(loaded["notify"], {"telegram": "on", "detail": "full", "quiet": [],
+                                            "digest": {"at": "08:00", "tz": "Asia/Kolkata"}})
+        self.assertEqual(loaded["decisions"], {"deadlineHours": 48})
+
+    def test_good_values_are_accepted(self):
+        ok = self.with_(decisions={"deadlineHours": 720},
+                        notify={"telegram": "on", "detail": "minimal", "quiet": [self.QUIET],
+                                "digest": {"at": "23:59", "tz": "UTC"}})
+        self.assertEqual(store.validate_config(ok), [])
+        self.assertEqual(store.validate_config(self.with_(decisions={"deadlineHours": 1})), [])
+
+    def test_bad_values_are_refused_naming_the_key(self):
+        n = self.NOTIFY
+        bad = [
+            ("config.decisions", {"decisions": "x"}),
+            ("config.decisions", {"decisions": {"deadlineHours": 48, "extra": 1}}),
+            ("config.decisions.deadlineHours", {"decisions": {"deadlineHours": 0}}),
+            ("config.decisions.deadlineHours", {"decisions": {"deadlineHours": 721}}),
+            ("config.decisions.deadlineHours", {"decisions": {"deadlineHours": 1.5}}),
+            ("config.decisions.deadlineHours", {"decisions": {"deadlineHours": True}}),
+            ("config.notify", {"notify": "x"}),
+            ("config.notify", {"notify": dict(n, extra=1)}),
+            ("config.notify", {"notify": {k: v for k, v in n.items() if k != "quiet"}}),
+            ("config.notify.telegram", {"notify": dict(n, telegram="yes")}),
+            ("config.notify.telegram", {"notify": dict(n, telegram=True)}),
+            ("config.notify.detail", {"notify": dict(n, detail="loud")}),
+            ("config.notify.quiet", {"notify": dict(n, quiet="x")}),
+            ("config.notify.quiet[0]", {"notify": dict(n, quiet=[{"days": ["mon"]}])}),
+            ("config.notify.quiet[0].tz",
+             {"notify": dict(n, quiet=[dict(self.QUIET, tz="Mars/Base")])}),
+            ("config.notify.digest", {"notify": dict(n, digest="08:00")}),
+            ("config.notify.digest", {"notify": dict(n, digest={"at": "08:00"})}),
+            ("config.notify.digest", {"notify": dict(n, digest=dict(n["digest"], x=1))}),
+            ("config.notify.digest.at", {"notify": dict(n, digest=dict(n["digest"], at="8:00"))}),
+            ("config.notify.digest.at",
+             {"notify": dict(n, digest=dict(n["digest"], at="24:00"))}),
+            ("config.notify.digest.at", {"notify": dict(n, digest=dict(n["digest"], at=800))}),
+            ("config.notify.digest.tz",
+             {"notify": dict(n, digest=dict(n["digest"], tz="Nowhere/City"))}),
+            ("config.notify.digest.tz", {"notify": dict(n, digest=dict(n["digest"], tz=5))}),
+        ]
+        for name, change in bad:
+            with self.subTest(change=change):
+                problems = store.validate_config(self.with_(**change))
+                self.assertTrue(problems, change)
+                self.assertTrue(all(p.startswith(name) for p in problems), problems)
+                with self.assertRaises(core.BacklogError):
+                    store.save_config(self.path, self.with_(**change))
+        self.assertFalse(store.config_path(self.path).exists())
+
+    def test_blackout_messages_are_unchanged(self):
+        problems = store.validate_config(self.with_(blackout=[{"days": ["mon"]}]))
+        self.assertEqual(problems, ["config.blackout[0]: must have exactly days, start, end and tz"])
+        self.assertEqual(store.validate_config(self.with_(blackout="x")),
+                         ["config.blackout: must be a list"])
+
+
+class StageModeTest(unittest.TestCase):
+    def test_a_stage_has_its_own_mode_and_screen_follows_questions(self):
+        cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+        cfg["stages"]["groom"]["mode"] = "report"
+        self.assertEqual(store.stage_mode(cfg, "groom"), "report")
+        self.assertEqual(store.stage_mode(cfg, "triage"), "off")
+        self.assertEqual(store.stage_mode(cfg, "screen"), "off")
+        for mode in ("report", "on"):
+            cfg["stages"]["questions"]["mode"] = mode
+            self.assertEqual(store.stage_mode(cfg, "questions"), mode)
+            self.assertEqual(store.stage_mode(cfg, "screen"), mode)
+
+    def test_a_name_with_no_entry_is_on(self):
+        self.assertEqual(store.stage_mode(store.DEFAULT_CONFIG, "build"), "on")
+        self.assertEqual(store.stage_mode({}, "groom"), "on")
+        self.assertEqual(store.stage_mode({}, "screen"), "on")
+
+
+class ProjectKeyTest(_Project):
+    def test_eight_hex_characters_of_the_resolved_path(self):
+        import hashlib
+        key = store.project_key(self.path)
+        self.assertRegex(key, r"^[0-9a-f]{8}$")
+        self.assertEqual(key, hashlib.sha1(str(self.path.resolve()).encode()).hexdigest()[:8])
+        self.assertEqual(store.project_key(str(self.path)), key)
+        self.assertEqual(store.project_key(self.dir / ".." / "backlog" / self.path.name), key)
+        self.assertNotEqual(store.project_key(self.dir / "other.json"), key)
 
 
 class GroomedFileTest(_Project):
@@ -435,6 +567,46 @@ class GovernorConfigTest(_Project):
                    "at": "2026-12-14T15:00:00Z"}
         store.state_path(self.path).write_text(json.dumps({"suspect": suspect}))
         self.assertEqual(store.load_state(self.path)["suspect"], suspect)
+
+
+class NotifiedStateTest(_Project):
+    def put(self, **stored):
+        store.ensure_dir(self.path)
+        store.state_path(self.path).write_text(json.dumps(stored))
+        return store.load_state(self.path)
+
+    def test_the_empty_state(self):
+        self.assertIsNone(store.EMPTY_STATE["notified"])
+        self.assertEqual(store.EMPTY_STATE["dueNoted"], [])
+
+    def test_a_good_notified_and_due_noted_are_kept(self):
+        notified = {"decisions": {"BL-001/Q1": {"message": 7}}, "alerts": {"hold": "x"},
+                    "digest": "2026-12-19"}
+        state = self.put(notified=notified, dueNoted=["BL-001/Q1", "BL-002/Q3"])
+        self.assertEqual(state["notified"], notified)
+        self.assertEqual(state["dueNoted"], ["BL-001/Q1", "BL-002/Q3"])
+        self.assertEqual(self.put(notified={"decisions": {}, "alerts": {}})["notified"],
+                         {"decisions": {}, "alerts": {}})
+
+    def test_a_malformed_notified_is_dropped(self):
+        for bad in ("x", [], 5, {}, {"decisions": {}}, {"alerts": {}},
+                    {"decisions": [], "alerts": {}}, {"decisions": {}, "alerts": "x"}):
+            with self.subTest(bad=bad):
+                self.assertIsNone(self.put(notified=bad)["notified"])
+
+    def test_a_malformed_due_noted_is_emptied(self):
+        for bad in ("x", None, 5, {"a": 1}, ["BL-001/Q1", 5], [None]):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.put(dueNoted=bad)["dueNoted"], [])
+
+    def test_they_survive_a_save_and_a_load(self):
+        state = store.load_state(self.path)
+        state["notified"] = {"decisions": {"a": 1}, "alerts": {}}
+        state["dueNoted"] = ["BL-001/Q1"]
+        store.save_state(self.path, state)
+        again = store.load_state(self.path, strict=True)
+        self.assertEqual((again["notified"], again["dueNoted"]),
+                         (state["notified"], state["dueNoted"]))
 
 
 class StateTest(_Project):

@@ -18,13 +18,14 @@ _KEYS = ("days", "start", "end", "tz")
 _HHMM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 
-def validate(windows: object) -> list[str]:
-    """Problems with a blackout list. Empty list == valid."""
+def validate(windows: object, prefix: str = "blackout") -> list[str]:
+    """Problems with a list of windows (blackout, or quiet hours), each named
+    from `prefix`. Empty list == valid."""
     if not isinstance(windows, list):
-        return ["blackout: must be a list"]
+        return [f"{prefix}: must be a list"]
     problems: list[str] = []
     for i, w in enumerate(windows):
-        p = f"blackout[{i}]"
+        p = f"{prefix}[{i}]"
         if not isinstance(w, dict) or set(w) != set(_KEYS):
             problems.append(f"{p}: must have exactly days, start, end and tz")
             continue

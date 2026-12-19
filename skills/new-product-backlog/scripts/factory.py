@@ -102,12 +102,14 @@ A handler is a dict of three callables and three optional keys:
               the run. Empty means it is acceptable.
   "next":     (item: dict, result: dict) -> str | dict
               The stage the item moves to, or {"stage": name, "factory":
-              {...}, "edits": {...}, "event": [type, fields]}: "factory" sets
-              keys in HANDLER_KEYS on the row's factory object (None removes
-              one), "edits" changes the item fields in HANDLER_EDITS. Both are
-              written with the stage change, in one save. "event" is one more
-              event, written after the save with the item's id added. Anything
-              else is a failed attempt.
+              {...}, "edits": {...}, "event": [type, fields], "events":
+              [[type, fields], ...]}: "factory" sets keys in HANDLER_KEYS on
+              the row's factory object (None removes one), "edits" changes the
+              item fields in HANDLER_EDITS. Both are written with the stage
+              change, in one save. "event" is one more event and "events" up
+              to MAX_HANDLER_EVENTS more, written after the save in that
+              order, each with the item's id added. Anything else is a failed
+              attempt, and then no event is written.
   "input":    optional. (item, cfg, data) -> dict, asked after admission
               and written as input.json beside result_path before the run
               starts; a refused tick never asks it. A raise, or a value
@@ -1249,7 +1251,7 @@ def _settle(path, cfg, work, outcome, error, stage_result, now):
                 outcome, error = "invalid-result", f"next raised: {type(e).__name__}: {e}"
             else:
                 try:
-                    target, record, edits, event = _read_answer(answer, stage,
+                    target, record, edits, found = _read_answer(answer, stage,
                                                                 work.get("who", "next"))
                 except _BadAnswer as e:
                     outcome, error = "invalid-result", str(e)
@@ -1266,7 +1268,7 @@ def _settle(path, cfg, work, outcome, error, stage_result, now):
                 error = "the handler's result was refused: " + " ".join(str(e).split())
             else:
                 data = trial
-                kind, extra, also = "stage-advanced", {"to": target}, [event] if event else []
+                kind, extra, also = "stage-advanced", {"to": target}, found
                 line = f"factory: {item_id} {stage} -> {target}"
         if outcome != "ok":
             why, also = _cap(error or outcome), []
@@ -1291,14 +1293,19 @@ class _BadAnswer(Exception):
     """What a handler's next returned cannot be applied."""
 
 
+MAX_HANDLER_EVENTS = 20     # the "events" of one answer, beside its "event"
+
+
 def _read_answer(answer, stage, who="next"):
-    """(target, record, edits, event) from what a handler's next (or its
+    """(target, record, edits, events) from what a handler's next (or its
     shortcut, `who`) returned: a stage name, or {"stage", "factory",
-    "edits", "event"}. Raises _BadAnswer naming what is wrong; the core
+    "edits", "event", "events"}. `events` is the list of (type, fields) to
+    write, "event" first. Raises _BadAnswer naming what is wrong; the core
     judges the values themselves when they are written."""
-    record, edits, event = {}, {}, None
+    record, edits, found = {}, {}, []
     if isinstance(answer, dict):
-        unknown = [str(k) for k in answer if k not in ("stage", "factory", "edits", "event")]
+        unknown = [str(k) for k in answer
+                   if k not in ("stage", "factory", "edits", "event", "events")]
         if unknown:
             raise _BadAnswer(f"{who} returned unknown key(s): " + ", ".join(unknown))
         record = answer.get("factory", {})
@@ -1318,11 +1325,17 @@ def _read_answer(answer, stage, who="next"):
             if not isinstance(value, wanted):
                 raise _BadAnswer(f"{who}'s edit of {key} must be a "
                                  + ("list" if wanted is list else "string"))
-        if "event" in answer:
-            try:
-                event = factory_jobs.event_pair(answer["event"], who)
-            except factory_jobs.BadFinish as e:
-                raise _BadAnswer(str(e)) from None
+        pairs = [answer["event"]] if "event" in answer else []
+        if "events" in answer:
+            more = answer["events"]
+            if not (isinstance(more, list) and len(more) <= MAX_HANDLER_EVENTS):
+                raise _BadAnswer(f"{who}'s events must be a list of at most "
+                                 f"{MAX_HANDLER_EVENTS} [type, fields] pairs")
+            pairs.extend(more)
+        try:
+            found = [factory_jobs.event_pair(pair, who) for pair in pairs]
+        except factory_jobs.BadFinish as e:
+            raise _BadAnswer(str(e)) from None
         try:    # also a copy, so the handler keeps no hold on what is written
             record, edits = json.loads(json.dumps([record, edits], allow_nan=False))
         except (TypeError, ValueError, RecursionError):
@@ -1334,7 +1347,7 @@ def _read_answer(answer, stage, who="next"):
         raise _BadAnswer(f"the handler named an unknown stage: {target!r}")
     if target == stage:
         raise _BadAnswer(f"{who} returned the item's own stage")
-    return target, record, edits, event
+    return target, record, edits, found
 
 
 def _entered(state, target, record, now):

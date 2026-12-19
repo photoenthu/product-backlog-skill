@@ -19,6 +19,16 @@ def utc(*parts):
 
 
 class ValidateTest(unittest.TestCase):
+    def test_messages_name_the_prefix(self):
+        self.assertEqual(windows.validate("x"), ["blackout: must be a list"])
+        self.assertEqual(windows.validate("x", prefix="notify.quiet"),
+                         ["notify.quiet: must be a list"])
+        bad = [dict(MARKET[0], tz="Mars/Olympus")]
+        self.assertEqual(windows.validate(bad),
+                         ["blackout[0].tz: must be a timezone name such as America/New_York"])
+        self.assertEqual(windows.validate(bad, prefix="notify.quiet"),
+                         ["notify.quiet[0].tz: must be a timezone name such as America/New_York"])
+
     def test_good_windows(self):
         self.assertEqual(windows.validate([]), [])
         self.assertEqual(windows.validate(MARKET + LATE), [])
