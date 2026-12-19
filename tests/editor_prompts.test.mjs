@@ -1326,10 +1326,34 @@ for (const mode of ["on", "report"]) {
   assert.deepEqual(got, [dOpen, dDoor, dSuggested].map((d) => dxDeadlineText(d, DNOW, mode)), mode);
   const fits = dxCards({ decide: [Object.assign({}, deciding, { decisions: [dFits] })] }, DNOW, mode)[0].open[0];
   assert.equal(fits.deadlineText, dxDeadlineText(dFits, DNOW, mode), mode);
-  const atBuild = dxCards({ build: [Object.assign({}, deciding, { decisions: [dOpen, dSuggested] })] }, DNOW, mode)[0];
-  assert.deepEqual(atBuild.open.map((o) => o.deadlineText),
-    [dOpen, dSuggested].map((d) => dxDeadlineText(d, DNOW, mode)), mode);
+  // At build the deadline settles nothing (the server's settles only items at decide).
+  for (const now of [DNOW, atDeadline]) {
+    const atBuild = dxCards({ build: [Object.assign({}, deciding, { decisions: [dOpen, dSuggested, dDoor] })] },
+      now, mode)[0];
+    assert.deepEqual(atBuild.open.map((o) => o.deadlineText), ["Nothing is applied while it is at build.",
+      "Nothing is applied while it is at build.", "Nothing is applied while it is at build."], mode);
+    assert.equal(atBuild.settled.length, 0);
+  }
+  // A factory switched off or stopped (waits): the tie holds, before and after the deadline.
+  for (const now of [DNOW, atDeadline]) {
+    for (const waits of [true, false]) {
+      const got = dxCards({ decide: [deciding] }, now, mode, waits)[0].open.map((o) => o.deadlineText);
+      assert.deepEqual(got, [dOpen, dDoor, dSuggested].map((d) => dxDeadlineText(d, now, mode, waits)),
+        mode + " " + waits);
+    }
+  }
 }
+// A build item keeps its card in "Waiting on you" with its settled answers changeable.
+const buildCard = dxCards({ build: [Object.assign({}, deciding, { decisions: [dOpen, dByCli] })] }, DNOW, "on")[0];
+assert.equal(buildCard.open.length, 1);
+assert.equal(buildCard.settled[0].canChange, true);
+// Waits: in mode on a passed deadline is used by the first tick after the factory runs again.
+assert.equal(dxDeadlineText(dOpen, atDeadline, "on", true),
+  "The deadline passed: the factory uses Use SQLite on the first tick after it runs again.");
+assert.equal(dxDeadlineText(dOpen, atDeadline, "on", false),
+  "The deadline passed: the factory uses Use SQLite on its next tick.");
+assert.equal(dxDeadlineText(dOpen, atDeadline, "report", true),
+  dxDeadlineText(dOpen, atDeadline, "report", false));
 assert.equal(cards[1].open[2].deadlineText, "The screen doubts the precedent fits: it waits for you.");
 // The suggested option's fit: a fitting suggestion says nothing more.
 assert.equal(dxCards({ decide: [Object.assign({}, deciding, { decisions: [Object.assign({}, dSuggested,

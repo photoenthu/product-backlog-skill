@@ -377,17 +377,25 @@ def _deadline_line(d: dict, mode: str, now, waits: bool):
     return f"      deadline {_shown(deadline)}{' passed' if passed else ''}: {then}"
 
 
-def _decision_lines(item: dict, mode: str, now=None, waits: bool = False) -> list:
+def _decision_lines(item: dict, mode: str, now=None, waits: bool = False, cfg=None) -> list:
     """One item for `factory decisions`: its open decisions with their
     options, door or deadline and suggestion, its settled decisions, its
     assumptions numbered as --assumption takes them, and the Continue hint.
     Every text from the backlog is printed through _shown. `now` is the
-    clock (store.now_utc by default); `waits` as _deadline_line takes it."""
+    clock (store.now_utc by default); `waits` as _deadline_line takes it.
+
+    The deadline line is shown only at decide, the one stage whose deadline
+    settles anything; elsewhere a decision says "Nothing is applied while it
+    is at <stage>." An item that has a door under `cfg` today
+    (item_door_record) shows no deadline either: the next tick makes its
+    decisions one-way instead."""
     import factory_decisions as fd
     import factory_store
     now = now or factory_store.now_utc()
     obj = item["factory"]
     lines = [f"{_shown(item['id'])}  {_shown(obj['stage'])}  {_shown(item['name'])}"]
+    at_decide = obj.get("stage") == "decide"
+    door = cfg is not None and fd.item_door_record(item, cfg) is not None
     for d in fd.open_ones(obj):
         lines.append(f"  {_shown(d['id'])}  {_shown(d['question'])}")
         for o in d.get("options") or []:
@@ -398,7 +406,9 @@ def _decision_lines(item: dict, mode: str, now=None, waits: bool = False) -> lis
         if d.get("reversible") is not True:
             lines.append(f"      one-way door ({_shown(d.get('door') or fd.UNNAMED)}): answer "
                          "here or in the Decisions tab")
-        elif not doubted:              # a doubted precedent takes no default
+        elif not at_decide:            # only the deadline at decide settles anything
+            lines.append(f"      Nothing is applied while it is at {_shown(obj.get('stage'))}.")
+        elif not doubted and not door:  # a doubted precedent takes no default
             line = _deadline_line(d, mode, now, waits)
             if line is not None:
                 lines.append(line)
@@ -565,7 +575,8 @@ def _factory(args, path: Path) -> int:
         mode = factory_store.stage_mode(cfg, "questions")
         waits = not cfg["enabled"] or factory_store.stopped(path) is not None
         now = factory_store.now_utc()
-        lines = [line for item in items for line in _decision_lines(item, mode, now, waits)]
+        lines = [line for item in items
+                 for line in _decision_lines(item, mode, now, waits, cfg)]
         print("\n".join(lines) if lines else "no decisions are waiting")
         return 0
 

@@ -810,6 +810,32 @@ class FactoryDecisionsCliTest(_Decisions):
         self.ok("stop")
         self.assertEqual(self.deadline_line(), later)              # stopped
 
+    def test_an_item_at_build_promises_no_default(self):
+        # The deadline settles only items at decide: one put at build by
+        # hand with an open decision is told so, in either mode.
+        a = self.put([a_decision(1, deadline=self.PASSED), a_decision(2),
+                      a_decision(3, reversible=False)], [], stage="build")
+        for mode in ("on", "report"):
+            with self.subTest(mode=mode):
+                self.set_mode(mode)
+                lines = self.ok("decisions").splitlines()
+                self.assertEqual(lines[0], f"{a}  build  Export")
+                self.assertFalse(any(line.startswith("      deadline ") for line in lines))
+                self.assertEqual(lines.count("      Nothing is applied while it is at build."), 2)
+                self.assertIn("      one-way door (money): answer here or in the Decisions tab",
+                              lines)
+
+    def test_an_item_that_gained_a_door_shows_no_deadline(self):
+        # The next tick makes its decisions one-way instead.
+        self.set_mode("on")
+        cfg = factory_store.load_config(self.path)
+        cfg["oneWayDoors"] = [{"name": "reports", "words": ["report"], "paths": []}]
+        factory_store.save_config(self.path, cfg)
+        self.put([a_decision(1, deadline=self.PASSED)], [])
+        out = self.ok("decisions")
+        self.assertNotIn("      deadline ", out)
+        self.assertNotIn("the factory uses", out)
+
     def test_texts_from_the_backlog_are_printed_one_clean_line_each(self):
         dirty = "Evil\x1b[2K\rname forged"
         settled = a_decision(2, answer={"text": "Fine\x1b[31m\rred", "by": "operator",
@@ -1345,6 +1371,15 @@ class FactoryTelegramCliTest(_Cli):
         head = self.ok("status").splitlines()[0]
         self.assertEqual(head, "factory: stopped by tele [31mgram (the stop applies to every "
                                "factory on this computer)")
+
+    def test_factory_status_names_only_the_machine_stop_once_while_enabled(self):
+        self.ok("enable")                                   # enable and status only: no tick
+        self.machine.mkdir(exist_ok=True)
+        (self.machine / "stop").write_text('{"at": "2026-12-19T09:00:00Z", "by": "telegram"}')
+        lines = self.ok("status").splitlines()
+        self.assertEqual(lines[0], "factory: stopped by telegram (the stop applies to every "
+                                   "factory on this computer)")
+        self.assertEqual([line for line in lines if line.startswith("stop:")], [])
 
     def test_factory_status_names_a_stop_for_every_factory_while_switched_off(self):
         self.machine.mkdir(exist_ok=True)

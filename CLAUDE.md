@@ -551,14 +551,14 @@ sub-projects 5 and 6.
   an answer is written. Never write them outside the markers.
 - **A re-groom clears the decision records and the brief's sections.** `groom_next` clears
   `questions`, `decisions`, `assumptions` and `confirmedAt` (and the concern), and strips
-  the "Decisions" and "Assumptions" sections from the description (`without_sections`),
-  wherever the records are cleared (`place_after_screen` too); `tooVague` stays, so a
+  the "Decisions" and "Assumptions" sections from the description (`without_sections`);
+  `place_after_screen` strips them where it clears the records. `tooVague` stays, so a
   second too-vague screen reaches the operator. Only answers kept as precedents come back
   (not `--no-precedent`, not a default). Why: a brief that still says "Answer: Option b"
   with no record behind it would be built from. For the same reason `intake._enter` strips
   the sections when a re-selected row carries no decision record (a reused groom and
-  triage can send it straight to `build`); `factory.leave` keeps them, since an item taken
-  out may be built by hand from them.
+  triage can send it straight to `build`). `factory.leave` clears the records but keeps
+  the sections on purpose: an item taken out may be built by hand from them.
 - **The token lives in one file and is scrubbed from every error.** It is read from and
   written to `<machine folder>/telegram.json` only (mode 0600, written atomically), typed by
   the operator into their own terminal (`terminal_secret`: echo off, at most `ASK_SECONDS`;

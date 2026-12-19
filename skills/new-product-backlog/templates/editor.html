@@ -2149,9 +2149,11 @@ function fxDailyText(daily, nowIso, stages) {
    Decisions tab. mode is the questions mode (status.decisions.mode); any mode
    but "on" settles nothing by itself. A one-way door has no deadline, and a
    decision whose suggested precedent the screen doubts fits takes no
-   default (factory_decisions.doubted). The time is said in UTC, as the
-   server keeps it. */
-function dxDeadlineText(decision, nowMs, mode) {
+   default (factory_decisions.doubted). waits says the factory is switched
+   off or stopped: in mode on a passed deadline is then used by the first
+   tick after it runs again. The time is said in UTC, as the server keeps
+   it. */
+function dxDeadlineText(decision, nowMs, mode, waits) {
   const d = decision && typeof decision === "object" ? decision : {};
   if (d.reversible !== true) return "A one-way door: it waits for you.";
   if (d.suggested && typeof d.suggested === "object" && d.suggested.fits === false) {
@@ -2171,7 +2173,8 @@ function dxDeadlineText(decision, nowMs, mode) {
   const passed = nowMs >= at;
   if (mode === "on") {
     return passed
-      ? "The deadline passed: the factory uses " + label + " on its next tick."
+      ? "The deadline passed: the factory uses " + label +
+        (waits ? " on the first tick after it runs again." : " on its next tick.")
       : "If nobody answers by " + when + ", the factory uses " + label + ".";
   }
   return passed
@@ -2188,10 +2191,11 @@ function dxDeadlineText(decision, nowMs, mode) {
    (canChange). Assumptions are numbered from 1 among the records that are
    objects, as the server counts them. The deadline text is dxDeadlineText's,
    repeated here because a helper stands alone (a test keeps the two equal);
-   on an item at neither stage nothing settles a decision (the deadline
-   settles only items at decide), so its text says so instead.
+   on an item anywhere but decide nothing settles a decision (the deadline
+   settles only items at decide), so its text says so instead. waits is
+   dxDeadlineText's. An item at build keeps its card and canChange.
    Every string a model or the operator wrote is returned as it is. */
-function dxCards(board, nowMs, mode) {
+function dxCards(board, nowMs, mode, waits) {
   const isObj = function (v) { return !!v && typeof v === "object" && !Array.isArray(v); };
   const isText = function (v) { return typeof v === "string" && v !== ""; };
   const text = function (v) { return typeof v === "string" ? v : ""; };
@@ -2213,7 +2217,8 @@ function dxCards(board, nowMs, mode) {
     const passed = nowMs >= at;
     if (mode === "on") {
       return passed
-        ? "The deadline passed: the factory uses " + label + " on its next tick."
+        ? "The deadline passed: the factory uses " + label +
+          (waits ? " on the first tick after it runs again." : " on its next tick.")
         : "If nobody answers by " + when + ", the factory uses " + label + ".";
     }
     return passed
@@ -2268,7 +2273,7 @@ function dxCards(board, nowMs, mode) {
           }
           return { id: d.id, question: text(d.question), context: text(d.context), options: options(d),
             oneWayDoor: d.reversible !== true, door: isText(d.door) ? d.door : null,
-            deadlineText: settling ? deadlineText(d) : "Nothing is applied while it is at " + stage + ".",
+            deadlineText: stage === "decide" ? deadlineText(d) : "Nothing is applied while it is at " + stage + ".",
             suggestion: suggestion };
         }),
         settled: settled.map(function (d) {
@@ -4435,6 +4440,11 @@ async function loadDecisions() {
   if (Object.keys(dxUI.busy).length || dxTyping()) { dxRefreshDeadlines(); return; }
   renderDecisions();
 }
+/* Whether the factory is switched off or stopped (this project's stop or
+   the one for every factory), as the deadline texts take it. */
+function dxWaits(fx) {
+  return !!(fx && (fx.stopped || !(fx.config && fx.config.enabled)));
+}
 /* Rewrite each drawn deadline line from the decision as the status has it now. */
 function dxRefreshDeadlines() {
   const root = document.getElementById("decisions-root");
@@ -4445,12 +4455,12 @@ function dxRefreshDeadlines() {
     const id = lines[i].getAttribute("data-id"), qid = lines[i].getAttribute("data-decision");
     Object.keys(fx.board || {}).forEach(function (stage) {
       // Elsewhere the line says nothing is applied (dxCards): it does not follow the clock.
-      if (stage !== "decide" && stage !== "build") return;
+      if (stage !== "decide") return;
       (Array.isArray(fx.board[stage]) ? fx.board[stage] : []).forEach(function (it) {
         if (!it || String(it.id) !== id || !Array.isArray(it.decisions)) return;
         it.decisions.forEach(function (d) {
           if (d && d.id === qid && !d.answer) {
-            lines[i].textContent = dxDeadlineText(d, Date.now(), fx.decisions && fx.decisions.mode);
+            lines[i].textContent = dxDeadlineText(d, Date.now(), fx.decisions && fx.decisions.mode, dxWaits(fx));
           }
         });
       });
@@ -4917,7 +4927,7 @@ function renderDecisions() {
       "This editor's server is older than the Decisions tab. Restart the editor to see decisions here."));
   }
   dxUI.drawn = {};
-  const cards = dxCards(fx.board, Date.now(), fx.decisions && fx.decisions.mode);
+  const cards = dxCards(fx.board, Date.now(), fx.decisions && fx.decisions.mode, dxWaits(fx));
   const panels = [dxWaitingPanel(fx, cards), dxSettledPanel(cards), dxPrecedentsPanel(fx), dxSharesPanel(fx)];
   if (fxUI.loadError) root.append(h("div", { class: "band error" }, "Could not refresh. " + fxUI.loadError));
   if (dxUI.error) root.append(h("div", { class: "band error" }, dxUI.error));
