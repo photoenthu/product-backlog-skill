@@ -253,7 +253,7 @@ def _entry_problems(entry, n: int, root, ids, cited: _Precedents) -> list:
         return [f"{label}: must be an object"]
     unknown = sorted(str(k) for k in entry if k not in ENTRY_FIELDS)
     if unknown:
-        return [f"{label}: unknown field(s): " + ", ".join(unknown)]
+        return [f"{label}: unknown field(s): " + ", ".join(map(repr, unknown))]
     problems = []
     if entry.get("id") != f"E{n + 1}":
         problems.append(f"{label}.id: must be E{n + 1} (ids are E1, E2, ... in order)")
@@ -308,7 +308,7 @@ def questions_validate(result, item, data, root, backlog_path) -> list:
     problems = []
     unknown = sorted(str(k) for k in result if k not in QUESTIONS_SCHEMA["properties"])
     if unknown:
-        problems.append("unknown field(s): " + ", ".join(unknown))
+        problems.append("unknown field(s): " + ", ".join(map(repr, unknown)))
     if "entries" not in result:
         return problems + ["entries: required"]
     entries = result["entries"]
@@ -480,7 +480,7 @@ def _verdict_problems(v, n: int, needing: dict, seen: set, root, ids, cited) -> 
     seen.add(vid)
     unknown = sorted(str(k) for k in v if k not in VERDICT_FIELDS)
     if unknown:
-        return [f"{label}: unknown field(s): " + ", ".join(unknown)]
+        return [f"{label}: unknown field(s): " + ", ".join(map(repr, unknown))]
     problems = []
     if v.get("verdict") not in core.SCREEN_VERDICTS:
         problems.append(f"{label}.verdict: must be one of {', '.join(core.SCREEN_VERDICTS)}")
@@ -510,7 +510,7 @@ def screen_validate(result, item, data, root, backlog_path) -> list:
     problems = []
     unknown = sorted(str(k) for k in result if k not in SCREEN_SCHEMA["properties"])
     if unknown:
-        problems.append("unknown field(s): " + ", ".join(unknown))
+        problems.append("unknown field(s): " + ", ".join(map(repr, unknown)))
     if "verdicts" not in result:
         return problems + ["verdicts: required"]
     verdicts = result["verdicts"]

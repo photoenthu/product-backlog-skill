@@ -799,7 +799,9 @@ def _clean_paths(result) -> dict:
 def _path_problem(root, path, label: str, must_exist: bool):
     """Why `path` cannot be a file of this repository, or None. Checked as
     clean_path() leaves it; a path with a backquote, a comma or a note in
-    brackets is refused. Existence only: the file is never opened."""
+    brackets is refused. Existence only: the file is never opened. The path
+    is a model's text: every message quotes it with repr, so no control
+    character or line separator in it reaches lastError or a terminal."""
     if not isinstance(path, str) or not path.strip():
         return f"{label}: must be a non-empty path"
     if len(path) > REF_MAX:
@@ -815,16 +817,16 @@ def _path_problem(root, path, label: str, must_exist: bool):
     if "\n" in path or "\r" in path:
         return f"{label}: must not hold a line break"
     if Path(path).is_absolute():
-        return f"{label}: {path} is absolute; give it relative to the repository"
+        return f"{label}: {path!r} is absolute; give it relative to the repository"
     base = Path(root).resolve()
     try:
         full = (base / path).resolve()
     except (OSError, RuntimeError, ValueError):
-        return f"{label}: {path} cannot be resolved"
+        return f"{label}: {path!r} cannot be resolved"
     if full != base and base not in full.parents:
-        return f"{label}: {path} leaves the repository"
+        return f"{label}: {path!r} leaves the repository"
     if must_exist and not full.exists():
-        return f"{label}: {path} does not exist"
+        return f"{label}: {path!r} does not exist"
     return None
 
 

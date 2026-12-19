@@ -1698,7 +1698,7 @@ class GroomValidateTest(GroomRepo):
                 brief = dict(BRIEF, paths=[ref, "src/new.py:12"])
                 self.assertEqual(self.validate(stands(brief=brief)), [])
         self.assertProblem(stands(evidence=[{"kind": "file", "ref": "src/nope.py:4",
-                                             "note": "x"}]), "src/nope.py does not exist")
+                                             "note": "x"}]), "'src/nope.py' does not exist")
 
     def test_a_decorated_path_is_refused(self):
         for path in ("package.json (edit)", ".env (new)", "`pyproject.toml`",

@@ -278,11 +278,11 @@ class ValidateTest(Backlog):
 
     def test_unknown_keys_are_refused_at_every_level(self):
         self.assertEqual(self.validate({"entries": [], "extra": 1}),
-                         ["unknown field(s): extra"])
+                         ["unknown field(s): 'extra'"])
         self.assertEqual(self.validate("nope"), ["the result must be an object"])
         self.assertEqual(self.validate({}), ["entries: required"])
         problems = self.problems_of(open_entry(1, colour="red"))
-        self.assertEqual(problems, ["entries[0]: unknown field(s): colour"])
+        self.assertEqual(problems, ["entries[0]: unknown field(s): 'colour'"])
         bad = open_entry(1)
         bad["options"][0]["extra"] = "x"
         self.assertEqual(self.problems_of(bad),
@@ -291,6 +291,22 @@ class ValidateTest(Backlog):
         bad["source"]["note"] = "x"
         self.assertEqual(self.problems_of(bad),
                          ["entries[0].source: must have exactly kind and ref"])
+
+    def test_model_text_in_a_message_is_quoted(self):
+        # A line separator or an escape in a model's path or key must not
+        # reach lastError or a terminal as it is.
+        raw = ("\u2028", "\x1b")
+        problems = (self.problems_of(answered_entry(1, ref="src/a\u2028b\x1b[31m.py"))
+                    + self.problems_of(open_entry(1, **{"bad\u2028key\x1b": 1}))
+                    + self.validate({"entries": [], "x\x1b[2J": 1}))
+        self.assertEqual(len(problems), 3, problems)
+        for problem in problems:
+            self.assertFalse(any(char in problem for char in raw), problem)
+        self.assertIn("'src/a\\u2028b\\x1b[31m.py'", problems[0])
+        self.assertIn("'bad\\u2028key\\x1b'", problems[1])
+        self.assertIn("'x\\x1b[2J'", problems[2])
+        found = stages._path_problem(self.root, "gone\u2028\x1b.py", "ref", True)
+        self.assertEqual(found, "ref: 'gone\\u2028\\x1b.py' does not exist")
 
     def test_more_than_twelve_entries_are_refused(self):
         many = [open_entry(n) for n in range(1, 14)]
@@ -415,9 +431,9 @@ class ValidateTest(Backlog):
 
     def test_a_file_source_must_exist_inside_the_repository(self):
         self.assertEqual(self.problems_of(answered_entry(1, ref="src/missing.py")),
-                         ["entries[0].source.ref: src/missing.py does not exist"])
+                         ["entries[0].source.ref: 'src/missing.py' does not exist"])
         self.assertEqual(self.problems_of(answered_entry(1, ref="../outside.py")),
-                         ["entries[0].source.ref: ../outside.py leaves the repository"])
+                         ["entries[0].source.ref: '../outside.py' leaves the repository"])
 
     def test_a_commit_source_must_exist_on_the_current_branch(self):
         self.assertEqual(self.problems_of(answered_entry(1, kind="commit", ref="1234567")),
@@ -925,9 +941,9 @@ class ScreenValidateTest(Screen):
         self.assertEqual(self.screen_validate({}), ["verdicts: required"])
         self.assertEqual(self.screen_validate({"verdicts": {}}), ["verdicts: must be a list"])
         result = dict(self.good(), extra=1)
-        self.assertEqual(self.screen_validate(result), ["unknown field(s): extra"])
+        self.assertEqual(self.screen_validate(result), ["unknown field(s): 'extra'"])
         self.assertEqual(self.problems_with(1, colour="red"),
-                         ["verdicts[0]: unknown field(s): colour"])
+                         ["verdicts[0]: unknown field(s): 'colour'"])
         self.assertEqual(self.problems_with(2, source={"kind": "file", "ref": "src/report.py",
                                                        "line": 3}),
                          ["verdicts[1].source: must have exactly kind and ref"])
@@ -977,7 +993,7 @@ class ScreenValidateTest(Screen):
         self.assertEqual(self.problems_with(2, source=None),
                          ["verdicts[1].source: required"])
         self.assertEqual(self.problems_with(2, source={"kind": "file", "ref": "src/gone.py"}),
-                         ["verdicts[1].source.ref: src/gone.py does not exist"])
+                         ["verdicts[1].source.ref: 'src/gone.py' does not exist"])
         self.assertEqual(self.problems_with(2, source={"kind": "item", "ref": "BL-099"}),
                          ["verdicts[1].source.ref: 'BL-099' is not in the backlog"])
         self.assertEqual(self.problems_with(2, source={"kind": "commit", "ref": "1234567"}),

@@ -288,6 +288,64 @@ class BuildTest(unittest.TestCase):
                   [verdict(1, "ask", irreversible=False)])["decisions"][0]
         self.assertEqual((d["reversible"], d["door"]), (False, "schema"))
 
+    def test_a_choice_either_run_called_irreversible_is_asked_never_assumed(self):
+        source = {"kind": "file", "ref": "src/report.py"}
+        cases = {
+            "assume, the entry flagged": (open_entry(1, kind="assumption", irreversible=True),
+                                          verdict(1, "assume")),
+            "assume, the verdict flagged": (open_entry(1, kind="assumption"),
+                                            verdict(1, "assume", irreversible=True)),
+            "answered from a file, flagged": (open_entry(1, irreversible=True),
+                                              verdict(1, "answered", option="b",
+                                                      source=source)),
+            "answered, the verdict flagged": (open_entry(1),
+                                              verdict(1, "answered", option="b",
+                                                      source=source, irreversible=True)),
+        }
+        for label, (entry, v) in cases.items():
+            with self.subTest(label):
+                built = build([entry], [v], mode="on")
+                self.assertEqual(built["assumptions"], [])
+                self.assertEqual(built["decisions"], [opened(
+                    entry, reversible=False, door="stated by the run", deadline=None)])
+                self.assertEqual(built["events"], [raised(1, False, "stated by the run")])
+                self.assertEqual(built["counts"], counts(asked=1))
+
+    def test_a_flagged_choice_takes_the_items_door_name(self):
+        built = build([open_entry(1, kind="assumption", irreversible=True)],
+                      [verdict(1, "assume")], door=DOOR)
+        self.assertEqual(built["decisions"][0]["door"], "money")
+
+    def test_flagged_choices_do_not_count_toward_the_cap(self):
+        entries = [open_entry(n) for n in range(1, 12)]
+        verdicts = ([verdict(n, "ask") for n in range(1, 6)]
+                    + [verdict(n, "assume", irreversible=True) for n in range(6, 12)])
+        built = build(entries, verdicts)
+        self.assertIsNone(built["tooMany"])
+        self.assertEqual(len(built["decisions"]), 11)
+        self.assertEqual(built["counts"], counts(asked=11))
+        self.assertTrue(all(not d["reversible"] for d in built["decisions"][5:]))
+
+    def test_an_answered_entry_flagged_irreversible_stays_an_assumption(self):
+        entry = answered_entry(1, irreversible=True)
+        built = build([entry], [])
+        self.assertEqual(built["decisions"], [])
+        self.assertEqual(built["assumptions"], [{
+            "question": entry["question"], "answer": "Beside the report module.",
+            "source": {"kind": "file", "ref": "src/report.py"}}])
+
+    def test_a_door_word_alone_does_not_stop_an_assumption(self):
+        entry = open_entry(1, kind="assumption", question="Which migration runs first?")
+        built = build([entry], [verdict(1, "assume")])
+        self.assertEqual(built["decisions"], [])
+        self.assertEqual(len(built["assumptions"]), 1)
+
+    def test_a_recorded_door_without_a_name_still_counts(self):
+        unnamed = {"name": "", "matched": "edited by hand"}
+        d = build([open_entry(1)], [verdict(1, "ask")], door=unnamed)["decisions"][0]
+        self.assertEqual((d["reversible"], d["door"], d["deadline"]),
+                         (False, "a recorded door", None))
+
     def test_a_cited_precedent_that_fits_settles_a_reversible_decision_in_mode_on(self):
         entry = cited_entry(1, "D-002")
         built = build([entry], [verdict(1, "answered", fits=True)], mode="on")

@@ -15,7 +15,11 @@ holds the limits: more than core.ASK_MAX asks is too vague; a recorded door,
 a door word in a decision's own texts, or either run saying irreversible
 makes a decision irreversible, and nothing a run says makes one reversible;
 a precedent settles a decision only in mode on, only when it is still in
-force, fits and the decision is reversible.
+force, fits and the decision is reversible. An entry either run called
+irreversible is never assumed: assumed or answered from a file, a commit or
+an item, it becomes an open one-way-door decision instead, outside the cap
+(an entry the first run answered from such a source has no options, so it
+stays an assumption).
 
 build, sections, open_ones, brief_edit and place_after_screen are pure: no
 file, no git, no clock (the time comes in as `now`), no lock.
@@ -54,6 +58,7 @@ import factory_triage as triage
 
 TOO_MANY = "too-many-questions"          # the review reason of a too-vague item
 STATED = "stated by the run"            # the door of a decision only a run called irreversible
+UNNAMED = "a recorded door"             # the door of an item whose recorded door has no name
 WHO = {"operator": "you", "default": "the default at the deadline"}
 SOURCE_WORDS = {"file": "file", "commit": "commit", "item": "item", "precedent": "precedent"}
 DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -97,20 +102,25 @@ def _source(source: dict) -> dict:
 
 # ---- one decision
 
+def _flagged(entry: dict, verdict) -> bool:
+    """Whether either run called this entry irreversible."""
+    return entry.get("irreversible") is True or (verdict or {}).get("irreversible") is True
+
+
 def _door(entry: dict, verdict: dict, recorded, door_list: list):
     """The name of what makes this decision irreversible, or None: the
-    item's door (recorded by triage, else found on the item today), else a
-    door word in the decision's own texts, else STATED when either run said
-    irreversible."""
-    if recorded:
-        return recorded
+    item's door record (recorded by triage, else found on the item today;
+    one whose name is empty still counts), else a door word in the
+    decision's own texts, else STATED when either run said irreversible."""
+    if recorded is not None:
+        return recorded.get("name") or UNNAMED
     texts = [entry["question"], entry.get("why") or ""]
     for option in entry.get("options") or []:
         texts += [option["label"], option["leadsTo"]]
     found = doors.word_match("\n".join(texts), door_list)
     if found:
         return found["name"]
-    if entry.get("irreversible") is True or verdict.get("irreversible") is True:
+    if _flagged(entry, verdict):
         return STATED
     return None
 
@@ -161,8 +171,7 @@ def build(entries, verdicts, item, cfg, doc, now) -> dict:
     door_list = doors.active(cfg)
     # The door recorded by triage, else today's check of the item: a door the
     # item gained since triage counts too. Either one is never taken away.
-    door = triage._recorded_door(item.get("factory") or {}) or triage.item_door(item, cfg)
-    recorded = (door or {}).get("name")
+    recorded = triage._recorded_door(item.get("factory") or {}) or triage.item_door(item, cfg)
     live = {p["id"] for p in precedents.in_force(doc)}
     made, assumptions, asks = [], [], []
     dropped = 0
@@ -181,6 +190,9 @@ def build(entries, verdicts, item, cfg, doc, now) -> dict:
     for entry in entries:
         verdict = _verdict_for(entry, by_id)
         if verdict is None:
+            # An entry answered by a file, a commit or an item has no options,
+            # so there is nothing to ask with: it stays an assumption, even
+            # when the first run called it irreversible.
             assumptions.append({"question": entry["question"], "answer": entry["answer"],
                                 "source": _source(entry["source"])})
             continue
@@ -193,6 +205,11 @@ def build(entries, verdicts, item, cfg, doc, now) -> dict:
                            verdict["fits"] is True)
         elif kind == "drop":
             dropped += 1
+        elif kind in ("assume", "answered") and _flagged(entry, verdict) and not (
+                kind == "answered" and verdict["source"]["kind"] == "precedent"):
+            # A choice a run called irreversible is never assumed: it is asked,
+            # as a one-way door, and it does not count toward the asks' cap.
+            made.append(_decision(entry, verdict, recorded, door_list, now, hours))
         elif kind == "assume":
             assumptions.append({"question": entry["question"],
                                 "answer": option_answer(_option(entry, entry["recommended"])),
