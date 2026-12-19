@@ -99,6 +99,29 @@ class LoadTest(_Project):
             "a counter not a number": {"version": 1, "counter": "three", "precedents": []},
             "a negative counter": {"version": 1, "counter": -1, "precedents": []},
             "a later version": {"version": 2, "counter": 0, "precedents": []},
+            # Each text held to the rule and the limits a written one obeys.
+            "an escape in a question": {"version": 1, "counter": 1, "precedents": [
+                entry("D-001", question="Which\x1b[2J format?")]},
+            "a separator in an answer": {"version": 1, "counter": 1, "precedents": [
+                entry("D-001", answer="CSV\u2028forged")]},
+            "a carriage return in a note": {"version": 1, "counter": 1, "precedents": [
+                entry("D-001", note="ok\rforged")]},
+            "an override in an answer": {"version": 1, "counter": 1, "precedents": [
+                entry("D-001", answer="CSV\u202e")]},
+            "a code fence in a question": {"version": 1, "counter": 1, "precedents": [
+                entry("D-001", question="Use ``` here?")]},
+            "an empty question": {"version": 1, "counter": 1, "precedents": [
+                entry("D-001", question=" ")]},
+            "a question too long": {"version": 1, "counter": 1, "precedents": [
+                entry("D-001", question="q" * (core.QUESTION_MAX + 1))]},
+            "an answer too long": {"version": 1, "counter": 1, "precedents": [
+                entry("D-001", answer="a" * (core.WRITTEN_ANSWER_MAX + 1))]},
+            "a note too long": {"version": 1, "counter": 1, "precedents": [
+                entry("D-001", note="n" * (core.NOTE_MAX + 1))]},
+            "an item that is not an id": {"version": 1, "counter": 1, "precedents": [
+                entry("D-001", item="BL-001\nforged")]},
+            "an item in another pattern": {"version": 1, "counter": 1, "precedents": [
+                entry("D-001", item="bl-1")]},
         }
         for label, content in damaged.items():
             with self.subTest(label):
@@ -109,6 +132,24 @@ class LoadTest(_Project):
                 with self.assertRaises(core.BacklogError):
                     self.add()
                 self.assertEqual(self.file.read_bytes(), before)
+
+    def test_texts_at_their_limits_load(self):
+        self.put({"version": 1, "counter": 1, "precedents": [entry(
+            "D-001", question="q" * core.QUESTION_MAX, answer="a" * core.WRITTEN_ANSWER_MAX,
+            note="n" * core.NOTE_MAX, item="BL-1234")]})
+        self.assertEqual(len(precedents.load(self.path)["precedents"]), 1)
+
+    def test_a_file_nested_too_deep_is_damaged_not_a_crash(self):
+        # The depth at which the decoder gives up depends on the Python; the
+        # decoder's RecursionError is what matters.
+        before = self.put("[" * 1000 + "]" * 1000)
+        with mock.patch.object(precedents.json, "loads",
+                               side_effect=RecursionError("maximum recursion depth exceeded")):
+            with self.assertRaises(core.BacklogError) as cm:
+                precedents.load(self.path)
+        self.assertIn("precedents.json is not valid JSON (it is nested too deeply)",
+                      str(cm.exception))
+        self.assertEqual(self.file.read_bytes(), before)
 
     def test_a_directory_in_its_place_raises(self):
         store.ensure_dir(self.path)

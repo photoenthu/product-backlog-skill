@@ -56,8 +56,10 @@ or an item. The run in this table is you.
 
 Look for a source before you say `ask`: the repository, the item, a commit, another item
 or a precedent may already settle the question. When one does, the verdict is `answered`.
-If any of the conditions of `ask` does not hold, the verdict is not `ask`. More than five
-`ask` verdicts send the item back as too vague, so ask only what must be asked.
+If any of the conditions of `ask` does not hold, the verdict is not `ask`. When a source
+answers the question but with none of the entry's options, the verdict is `ask`: you write
+no answer, so the operator gives it. More than five `ask` verdicts send the item back as
+too vague, so ask only what must be asked.
 
 An entry may be promoted or demoted: an assumption can be `ask`, and an open question can
 be `assume`. You may not rewrite a question, an option or a recommendation, and you write
@@ -66,7 +68,9 @@ no answer: for `answered` you name one of the entry's own options and the source
 For an entry of kind `answered` that cites a precedent, the verdict is always `answered`,
 and you say whether the precedent fits. It fits only when the precedent's question is the
 same question in substance as this one, not merely about the same subject. When in doubt,
-it does not fit.
+it does not fit. The same rule holds for a precedent you cite yourself, as the source of an
+`answered` verdict: cite it only when its question is the same question in substance as
+this one. When in doubt, do not cite it.
 
 ## Writing the texts
 

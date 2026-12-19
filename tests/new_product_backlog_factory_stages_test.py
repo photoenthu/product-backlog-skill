@@ -1214,6 +1214,13 @@ class GroomSchemaTest(unittest.TestCase):
                       "as evidence, and say in the summary that it was already built", text)
         self.assertIn("Skip this question when `goalsPath` is null", text)
 
+    def test_the_prompt_names_every_way_a_concern_arrives(self):
+        text = " ".join(stages.prompt("groom").split())
+        self.assertIn("`concern`: present only when the item was sent back: by the operator, by "
+                      "the triage step, by the screen step (it would have had to ask too many "
+                      "questions), or because an item the factory had finished was opened "
+                      "again.", text)
+
     def test_the_prompt_says_to_give_only_what_changes(self):
         text = stages.prompt("groom")
         for words in ("only the fields you are changing",
@@ -2411,6 +2418,33 @@ class GroomNextTest(GroomRepo):
                     data = self.data()
                     core.edit_item(data, self.a, status="new")
                     core.save(self.path, data)
+
+    def test_a_regroom_strips_the_briefs_decisions_and_assumptions(self):
+        block = stages.brief_block(BRIEF, "2026-12-18")
+        clean = "Export the weekly report.\n\n" + block
+        answered = stages.with_sections(clean, ["Which format? Answer: Option b. (you)"],
+                                        ["Who? Assumed: Admins. (no source)"], "2026-12-18")
+        self.assertIn("Decisions:", answered)
+        results = [stands(), {"verdict": "retire", "summary": "Gone.", "evidence": []}]
+        for mode in ("on", "report"):
+            for result in results:
+                with self.subTest(mode=mode, verdict=result["verdict"]):
+                    self.at_groom(decisions=[], confirmedAt=at(GNOW))
+                    self.edit(self.a, description=answered)
+                    answer = self.next(result, mode=mode)
+                    description = answer["edits"]["description"]
+                    self.assertNotIn("Decisions:", description)
+                    self.assertNotIn("Assumptions:", description)
+                    if mode == "report":
+                        self.assertEqual(description, clean)
+                    self.assertEqual(self.apply(answer)["description"], description)
+                    data = self.data()
+                    core.edit_item(data, self.a, status="new")
+                    core.save(self.path, data)
+
+    def test_a_regroom_without_sections_edits_nothing_in_report(self):
+        self.at_groom()
+        self.assertNotIn("edits", self.next(stands(), mode="report"))
 
     def test_place_after_groom_reads_the_stored_record(self):
         record = {"at": at(GNOW), "run": "r", "verdict": "retire", "summary": "s"}

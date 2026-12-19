@@ -164,7 +164,7 @@ class SchemaTest(unittest.TestCase):
                     "profilePath", "goalsPath", "previousProblem"):
             self.assertIn(f"`{key}`", text)
         for words in ("twelve", "same question in substance", "no code",
-                      "single line", "Change nothing."):
+                      "single line", "no control character", "Change nothing."):
             self.assertIn(words, text)
 
     def test_the_handler_is_a_read_only_structured_run_that_names_its_input(self):
@@ -372,6 +372,22 @@ class ValidateTest(Backlog):
         self.assertEqual(stages.plain_line_problem("use ```x```"),
                          "must not contain a code fence (```)")
 
+    def test_a_format_character_is_refused_but_the_two_joiners_stay(self):
+        for char in ("\u202e", "\u200e", "\u2066", "\ufeff", "\u00ad", "\U000e0041"):
+            with self.subTest(char=repr(char)):
+                self.assertEqual(stages.plain_line_problem(f"a{char}b"),
+                                 f"must not contain the format character U+{ord(char):04X}")
+        for joiner in ("\u200c", "\u200d"):
+            self.assertIsNone(stages.plain_line_problem(f"a{joiner}b"))
+        bad = open_entry(1, options=[{"key": "a", "label": "Use \u202eevil", "leadsTo": "A."},
+                                     {"key": "b", "label": "Other", "leadsTo": "B."}])
+        self.assertEqual(self.problems_of(bad), [
+            "entries[0].options[0].label: must not contain the format character U+202E"])
+        with self.assertRaises(core.BacklogError) as caught:
+            stages.operator_line("answer", "CSV\u202e", 100)
+        self.assertIn("answer: must not contain the format character U+202E",
+                      str(caught.exception))
+
     def test_a_cited_ref_is_quoted_so_a_line_break_cannot_reach_the_error(self):
         self.precedent()
         cited = answered_entry(1, kind="precedent", ref="D-077\nforged line", options=options(),
@@ -434,6 +450,13 @@ class ValidateTest(Backlog):
                          ["entries[0].source.ref: 'src/missing.py' does not exist"])
         self.assertEqual(self.problems_of(answered_entry(1, ref="../outside.py")),
                          ["entries[0].source.ref: '../outside.py' leaves the repository"])
+
+    def test_a_file_source_must_be_a_file_not_a_folder(self):
+        for ref in (".", "src", "docs/backlog", "src/"):
+            with self.subTest(ref=ref):
+                self.assertEqual(self.problems_of(answered_entry(1, ref=ref)),
+                                 [f"entries[0].source.ref: {ref!r} is not a file"])
+        self.assertEqual(self.problems_of(answered_entry(1, ref="src/report.py")), [])
 
     def test_a_commit_source_must_exist_on_the_current_branch(self):
         self.assertEqual(self.problems_of(answered_entry(1, kind="commit", ref="1234567")),
@@ -825,6 +848,11 @@ class ScreenSchemaTest(unittest.TestCase):
                       "the same question in substance", "You may not rewrite a question",
                       "single line", "no code", "Change nothing."):
             self.assertIn(words, text)
+        self.assertIn("The same rule holds for a precedent you cite yourself, as the source of "
+                      "an `answered` verdict: cite it only when its question is the same "
+                      "question in substance as this one.", text)
+        self.assertIn("When a source answers the question but with none of the entry's "
+                      "options, the verdict is `ask`", text)
 
     def test_the_handler_is_a_read_only_structured_run_on_the_screen_settings(self):
         h = stages.STAGES["screen"]

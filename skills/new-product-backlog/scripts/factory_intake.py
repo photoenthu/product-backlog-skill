@@ -667,7 +667,7 @@ def _refresh_basis(record, before_item, after_item, data, before) -> None:
 
 # --------------------------------------------------------- out of date ----
 
-WAITING_STAGES = ("decide", "questions", "build")
+WAITING_STAGES = ("decide", "questions", "screen", "build")   # where an item waits on its groom
 STALE_GIT_SECONDS = 2.0     # all the git one status() call may spend
 
 

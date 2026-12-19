@@ -143,6 +143,20 @@ class DecisionTextTest(unittest.TestCase):
             "The deadline passed: the factory would have used Option a."))
         self.assertTrue(self.text(decision(recommended="z")).endswith("Waits for your answer."))
 
+    def test_a_doubted_precedent_waits_for_the_operator(self):
+        doubted = decision(deadline=None, suggested={"precedent": "D-001", "option": "a",
+                                                     "fits": False})
+        for mode in ("on", "report"):
+            with self.subTest(mode=mode):
+                self.assertTrue(self.text(doubted, mode=mode).endswith(
+                    "\nThe screen doubts the precedent fits: it waits for you."))
+        # A row from before, still holding a deadline, says the same.
+        older = dict(doubted, deadline=store.iso(DEADLINE))
+        self.assertTrue(self.text(older, now=DEADLINE + timedelta(seconds=1)).endswith(
+            "\nThe screen doubts the precedent fits: it waits for you."))
+        fits = decision(suggested={"precedent": "D-001", "option": "a", "fits": True})
+        self.assertTrue(self.text(fits).endswith("the factory uses Option a."))
+
     def test_a_one_way_door(self):
         text = self.text(decision(reversible=False))
         self.assertTrue(text.endswith("\nA one-way door: answer in the Decisions tab."))
@@ -1238,13 +1252,24 @@ class ReaderTextTest(Sending):
         return a, sent
 
     def test_the_body_the_acknowledgement_and_the_line_say_the_same(self):
-        a, sent = self.press("Use \u202e/Users/me/a/b.py")
+        a, sent = self.press("Use /Users/me/a/b.py")
         body = [line for line in sent["text"].split("\n") if line.startswith("A: ")][0]
         self.assertEqual(body, f"A: Use {ELLIPSIS}/b.py. It does a.")
         self.assertEqual(self.fake.answers[0]["text"], f"Answered: Use {ELLIPSIS}/b.py")
         self.assertTrue(self.fake.edits[0]["text"].endswith(
             f"\n\nAnswered: Use {ELLIPSIS}/b.py (by you, on Telegram)"))
         for text in (self.fake.answers[0]["text"], self.fake.edits[0]["text"]):
+            self.assertNotIn("/Users", text)
+
+    def test_a_format_character_stored_before_it_was_refused_never_reaches_the_phone(self):
+        # A run can no longer write such a label (plain_line_problem); a row
+        # stored earlier is still answered, without a precedent.
+        a, sent = self.press("Use \u202e/Users/me/a/b.py")
+        self.assertEqual(self.fake.answers[0]["text"].split(". ")[0],
+                         f"Answered: Use {ELLIPSIS}/b.py")
+        self.assertIn("no precedent was kept", self.fake.answers[0]["text"])
+        for text in [sent["text"], self.fake.answers[0]["text"]] + [
+                e["text"] for e in self.fake.edits]:
             self.assertNotIn("\u202e", text)
             self.assertNotIn("/Users", text)
 

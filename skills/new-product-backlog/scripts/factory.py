@@ -1850,7 +1850,7 @@ def board_entry(item: dict) -> dict:
 def status(backlog_path, now: datetime | None = None) -> dict:
     """Everything the Factory tab and `factory status` show. Reads only.
 
-    A board entry at decide, questions or build carries `stale`: the reason
+    A board entry at decide, questions, screen or build carries `stale`: the reason
     its groom may be out of date (intake.stale), or None. The git this needs
     is at most one HEAD read for the whole board, under one short deadline.
     `review` is the two shares of settled reviews (intake.shares).

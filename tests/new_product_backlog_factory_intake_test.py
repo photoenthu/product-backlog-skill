@@ -1489,6 +1489,19 @@ class SharesTest(Review):
         self.assertEqual(entries[a]["stale"], "the item changed")
         self.assertIsNone(entries[b]["stale"])
 
+    def test_an_item_waiting_at_screen_is_marked_like_one_at_questions(self):
+        # With the questions mode switched off, an item left at screen waits
+        # there as one left at questions does.
+        for stage in ("questions", "screen"):
+            with self.subTest(stage=stage):
+                a = self.waiting(stage=stage, reasons=())
+                data = self.data()
+                core.edit_item(data, a, name="Export the report again")
+                core.save(self.path, data)
+                status = factory.status(self.path, NOW)
+                entries = {e["id"]: e for st in status["board"].values() for e in st}
+                self.assertEqual(entries[a].get("stale"), "the item changed")
+
     def test_a_status_with_no_log_has_empty_shares(self):
         self.assertEqual(factory.status(self.path, NOW)["review"],
                          {"groom": {"agreed": 0, "total": 0}, "route": {"agreed": 0, "total": 0}})

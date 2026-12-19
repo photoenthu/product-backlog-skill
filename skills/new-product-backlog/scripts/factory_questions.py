@@ -236,7 +236,7 @@ def _source_problems(source, root, ids, cited: _Precedents, label: str) -> list:
     if not (isinstance(ref, str) and ref.strip() and len(ref) <= stages.REF_MAX):
         return [f"{where}: must be a non-empty text of at most {stages.REF_MAX} characters"]
     if kind == "file":
-        found = stages._path_problem(root, ref, where, must_exist=True)
+        found = stages._path_problem(root, ref, where, must_exist=True, must_be_file=True)
     elif kind == "commit":
         found = stages._commit_problem(root, ref, where) or stages._branch_problem(root, ref,
                                                                                   where)

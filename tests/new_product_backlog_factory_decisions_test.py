@@ -369,11 +369,13 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(built["events"], [raised(1, precedent="D-002")])
 
     def test_a_cited_precedent_that_does_not_fit_stays_open_with_it_shown(self):
+        # Doubted, it sets no default: it waits for the operator (no
+        # deadline), and stays reversible, so Telegram may answer it.
         for mode in ("on", "report"):
             with self.subTest(mode=mode):
                 entry = cited_entry(1, "D-002")
                 built = build([entry], [verdict(1, "answered", fits=False)], mode=mode)
-                self.assertEqual(built["decisions"], [opened(entry, suggested={
+                self.assertEqual(built["decisions"], [opened(entry, deadline=None, suggested={
                     "precedent": "D-002", "option": "b", "fits": False})])
                 self.assertEqual(built["counts"], counts(asked=1))
 
@@ -672,6 +674,24 @@ class PlaceTest(unittest.TestCase):
         self.assertEqual((obj["stage"], len(obj["decisions"]), len(obj["assumptions"])),
                          ("decide", 1, 1))
         self.assertNotIn("review", obj)
+
+    def test_old_sections_go_wherever_the_records_are_cleared_or_replaced(self):
+        old = stages.with_sections("Export the weekly report.",
+                                   ["Which format? Answer: Option b. (you)"], [], "2026-12-18")
+        six = [open_entry(n) for n in range(1, 7)]
+        cases = [("groom", six, [verdict(n, "ask") for n in range(1, 7)], None),
+                 ("decide", six, [verdict(n, "ask") for n in range(1, 7)], 1),
+                 ("decide", [open_entry(1)], [verdict(1, "ask")], None)]
+        for mode in ("on", "report"):
+            for stage, entries, verdicts, too_vague in cases:
+                with self.subTest(mode=mode, stage=stage, too_vague=too_vague,
+                                  asked=len(verdicts)):
+                    it, placed = self.place(entries, verdicts, mode=mode, too_vague=too_vague,
+                                            desc=old)
+                    self.assertEqual(placed["stage"], stage)
+                    self.assertEqual(placed["edits"], {"description": "Export the weekly report."})
+                    self.assertEqual(self.apply(it, placed)["description"],
+                                     "Export the weekly report.")
 
     def test_report_always_waits_at_decide_and_writes_no_brief(self):
         cases = [([open_entry(1)], [verdict(1, "assume")]),
@@ -1061,7 +1081,10 @@ class AnswerTest(Disk):
 
     def test_a_changed_answer_never_retires_another_items_or_questions_precedent(self):
         a = self.put([waiting_decision(1)])
-        self.seed("Option a. The build does a.")        # D-001: item BL-009, another question
+        # D-001: another item (BL-009), the SAME question: only the item tells it apart.
+        precedents.add(self.path, self.doc(), "BL-009", "Which format does export 1 use?",
+                       "Option a. The build does a.", None, NOW - timedelta(days=3))
+        # D-002: the same item, another question: only the question tells it apart.
         precedents.add(self.path, self.doc(), a, "Another question?", "Yes.", None, NOW)
         for pid in ("D-001", "D-002"):
             with self.subTest(pid=pid):
@@ -1079,6 +1102,24 @@ class AnswerTest(Disk):
                 self.answer(b, option="b", precedent=False)
         self.assertEqual([p["retiredAt"] for p in self.doc()["precedents"]], [None, None])
         self.assertEqual(self.logged("precedent-retired"), [])
+
+    def test_a_row_core_refuses_with_its_precedent_id_reserves_nothing(self):
+        # The trial row carries the id the precedent will take, so a row just
+        # under its size limit is refused before the counter is written.
+        a = self.put([waiting_decision(1)])
+        real = core.set_factory
+
+        def set_factory(data, item_id, obj, *args, **kw):
+            for d in obj.get("decisions") or []:
+                if "precedent" in (d.get("answer") or {}):
+                    raise core.BacklogError("cannot set factory state: items[0].factory: "
+                                            "must be at most 65536 bytes")
+            return real(data, item_id, obj, *args, **kw)
+        with mock.patch.object(core, "set_factory", side_effect=set_factory):
+            self.refused(lambda: self.answer(a, option="a"), "must be at most 65536 bytes")
+        self.assertFalse(self.precedent_file().exists())
+        self.answer(a, option="a")
+        self.assertEqual(self.decision(a)["answer"]["precedent"], "D-001")
 
     def test_a_stale_since_or_digest_changes_nothing(self):
         a = self.put([waiting_decision(1)])
@@ -1451,6 +1492,18 @@ class TickStepTest(Disk):
             ["decision-settled", {"item": a, "decision": "Q1", "by": "default", "option": "a"}],
             ["stage-advanced", {"item": a, "stage": "decide", "to": "build"}]],
             "line": f"factory: 1 decision(s) settled at their deadline; {a} decide -> build"})
+
+    def test_a_doubted_precedent_never_takes_its_default(self):
+        self.set_mode("on")
+        a = self.put([waiting_decision(1, suggested={"precedent": "D-001", "option": "a",
+                                                     "fits": False})])
+        self.assertEqual(decisions.overdue(core.load(self.path), NOW + timedelta(days=30),
+                                           store.load_config(self.path)), 0)
+        done, _ = self.step(NOW + timedelta(days=30))
+        self.assertEqual(done, {"events": [], "line": None})
+        self.assertNotIn("answer", self.decision(a))
+        self.answer(a, option="a", via="telegram", now=self.DUE)
+        self.assertEqual(self.decision(a)["answer"]["via"], "telegram")
 
     def test_a_one_way_door_never_takes_its_default(self):
         self.set_mode("on")

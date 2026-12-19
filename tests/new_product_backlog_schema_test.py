@@ -122,6 +122,10 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         self.assertEqual(decision["properties"]["recommended"]["enum"],
                          list(core.OPTION_KEYS) + [None])
         self.assertEqual(decision["properties"]["options"]["maxItems"], len(core.OPTION_KEYS))
+        # Core takes no options, or two to four: never exactly one.
+        for record in (entry, decision):
+            self.assertEqual(record["properties"]["options"]["anyOf"],
+                             [{"maxItems": 0}, {"minItems": 2}])
         self.assertEqual(resolve(decision["properties"]["options"]["items"]), self.option())
         suggested = decision["properties"]["suggested"]
         self.assertIs(suggested["additionalProperties"], False)

@@ -183,13 +183,17 @@ def build(entries, verdicts, item, cfg, doc, now) -> dict:
 
     def from_precedent(entry, verdict, pid, option, fits):
         """A decision a precedent may settle. One retired or gone since the
-        check stays open with nothing suggested."""
+        check stays open with nothing suggested. One the screen doubts fits
+        sets no default (its recommended option may be the precedent's): it
+        has no deadline and waits for the operator, still reversible."""
         decision = _decision(entry, verdict, recorded, door_list, now, hours)
         if pid in live and mode == "on" and decision["reversible"] and fits:
             decision["answer"] = {"option": option, "by": "precedent",
                                   "at": store.iso(now), "precedent": pid}
         elif pid in live:
             decision["suggested"] = {"precedent": pid, "option": option, "fits": fits}
+            if not fits:
+                decision["deadline"] = None
         made.append(decision)
 
     for entry in entries:
@@ -374,17 +378,21 @@ def place_after_screen(item: dict, built: dict, cfg: dict, now, run, verdicts=No
                                "reason": v.get("reason")} for v in verdicts]
     events = [["questions-screened", fields]] + [list(e) for e in built["events"]]
     cleared = {"questions": None, "decisions": None, "assumptions": None, "confirmedAt": None}
+    # Sections an earlier stay wrote go with the records they came from.
+    described = item.get("description") or ""
+    stripped = stages.without_sections(described)
+    strip = {"edits": {"description": stripped}} if stripped != described else {}
     if built["tooMany"] and not _too_vague(obj):
-        return {"stage": "groom",
-                "factory": dict({"tooVague": 1, "concern": _concern(built["tooMany"])},
-                                **cleared),
-                "events": events}
+        return dict({"stage": "groom",
+                     "factory": dict({"tooVague": 1, "concern": _concern(built["tooMany"])},
+                                     **cleared),
+                     "events": events}, **strip)
     if built["tooMany"]:
         record["tooMany"] = list(built["tooMany"])
-        return {"stage": "decide",
-                "factory": dict({"review": {"since": store.iso(now), "reasons": [TOO_MANY]}},
-                                **dict(cleared, questions=record)),
-                "events": events}
+        return dict({"stage": "decide",
+                     "factory": dict({"review": {"since": store.iso(now), "reasons": [TOO_MANY]}},
+                                     **dict(cleared, questions=record)),
+                     "events": events}, **strip)
     written = {"tooVague": None, "questions": record,
                "decisions": copy.deepcopy(built["decisions"]),
                "assumptions": copy.deepcopy(built["assumptions"]), "confirmedAt": None}
@@ -394,7 +402,7 @@ def place_after_screen(item: dict, built: dict, cfg: dict, now, run, verdicts=No
         if edits:
             placed["edits"] = edits
         return placed
-    return {"stage": "decide", "factory": written, "events": events}
+    return dict({"stage": "decide", "factory": written, "events": events}, **strip)
 
 
 # ---- settling: the operator, a precedent, the deadline
@@ -598,8 +606,13 @@ def _settle_by_operator(path, now, via, item_id, cfg, data, item, obj, decision,
     from factory_intake import PartlyDone  # here: factory_intake imports this module
     changed = "answer" in decision
     decision["answer"] = new
+    if plan["wanted"] and plan["doc"] is not None:
+        # The trial row carries the id the precedent will take, so a row
+        # within a few bytes of its size limit is refused here too.
+        new["precedent"] = precedents.next_id(plan["doc"])
     _prepared(data, item, obj, cfg, now)    # a row core refuses raises here, before the file
     _reserve(path, plan)
+    new.pop("precedent", None)
     if plan["pid"] is not None:
         new["precedent"] = plan["pid"]
     written, stage, moved = _prepared(data, item, obj, cfg, now)
@@ -820,10 +833,18 @@ def _at_decide(item: dict) -> bool:
     return isinstance(obj, dict) and obj.get("stage") == "decide"
 
 
+def doubted(decision: dict) -> bool:
+    """Whether the screen doubts the precedent suggested for `decision` fits:
+    such a decision takes no default, whatever its deadline says."""
+    suggested = decision.get("suggested")
+    return isinstance(suggested, dict) and suggested.get("fits") is False
+
+
 def _default_due(decision: dict, now) -> bool:
     """Whether an open decision takes its recommended option at `now`: it is
-    reversible, has a recommended option, and its deadline has passed."""
-    if decision.get("reversible") is not True or "answer" in decision:
+    reversible, has a recommended option, no doubted precedent, and its
+    deadline has passed."""
+    if decision.get("reversible") is not True or "answer" in decision or doubted(decision):
         return False
     if decision.get("recommended") not in _option_keys(decision):
         return False

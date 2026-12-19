@@ -68,6 +68,10 @@ DEADLINE_TEXTS = {
     "report-passed": "The deadline passed: the factory would have used {label}.",
     "waits": "Waits for your answer.",
 }
+# The sentence of a decision whose suggested precedent the screen doubts
+# fits: it takes no default. The tab is to say the same (dxDeadlineText);
+# once it does, this joins DEADLINE_TEXTS so the test ties them.
+DOUBTED_TEXT = "The screen doubts the precedent fits: it waits for you."
 # Format characters (directional marks and overrides, tags, a byte-order
 # mark) can make a line read as something else on a phone, and a lone
 # surrogate cannot be sent as UTF-8. The two joiners stay: real scripts and
@@ -231,7 +235,11 @@ def _heading(project, item: dict, name: bool = True) -> str:
 def deadline_text(decision: dict, mode, tz, now=None) -> str:
     """What happens to an open, reversible decision at its deadline, in the
     words of the Decisions tab (DEADLINE_TEXTS), the time said in zone `tz`
-    (UTC when it cannot be loaded). `now` None counts as before it."""
+    (UTC when it cannot be loaded). `now` None counts as before it. A
+    decision whose suggested precedent the screen doubts takes no default:
+    DOUBTED_TEXT."""
+    if decisions.doubted(decision):
+        return DOUBTED_TEXT
     option = _recommended(decision)
     try:
         at = store.parse_iso(decision.get("deadline"))

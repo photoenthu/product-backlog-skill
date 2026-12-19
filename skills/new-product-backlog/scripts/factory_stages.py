@@ -548,6 +548,7 @@ def _one_line(text) -> str:
 
 FENCE = "```"
 NOT_ONE_LINE = ("Cc", "Zl", "Zp")   # control characters, line and paragraph separators
+JOINERS = ("\u200c", "\u200d")    # format characters a plain line may hold
 
 
 def plain_line_problem(value: str):
@@ -555,9 +556,15 @@ def plain_line_problem(value: str):
     no control character (a line break, a tab, NUL, ESC, U+0085), no line or
     paragraph separator, and no code fence. Such a text may be shown in a
     terminal or sent to a phone, so nothing in it may start a line or an
-    escape sequence."""
+    escape sequence. Nor a format character (category Cf: a directional mark
+    or override, a byte-order mark, a tag), which can make a line read as
+    something else; the two joiners (U+200C, U+200D) stay, as real scripts
+    and emoji need them."""
     if any(unicodedata.category(char) in NOT_ONE_LINE for char in value):
         return "must be a single line with no control character"
+    for char in value:
+        if unicodedata.category(char) == "Cf" and char not in JOINERS:
+            return f"must not contain the format character U+{ord(char):04X}"
     if FENCE in value:
         return f"must not contain a code fence ({FENCE})"
     return None
@@ -796,8 +803,9 @@ def _clean_paths(result) -> dict:
     return out
 
 
-def _path_problem(root, path, label: str, must_exist: bool):
-    """Why `path` cannot be a file of this repository, or None. Checked as
+def _path_problem(root, path, label: str, must_exist: bool, must_be_file: bool = False):
+    """Why `path` cannot be a file of this repository, or None. With
+    `must_be_file`, one that exists must be a file, not a folder. Checked as
     clean_path() leaves it; a path with a backquote, a comma or a note in
     brackets is refused. Existence only: the file is never opened. The path
     is a model's text: every message quotes it with repr, so no control
@@ -827,6 +835,8 @@ def _path_problem(root, path, label: str, must_exist: bool):
         return f"{label}: {path!r} leaves the repository"
     if must_exist and not full.exists():
         return f"{label}: {path!r} does not exist"
+    if must_be_file and full.exists() and not full.is_file():
+        return f"{label}: {path!r} is not a file"
     return None
 
 
@@ -1436,6 +1446,11 @@ def groom_next(item, result, ctx) -> dict:
     # precedents. tooVague stays, so a second too-vague screen reaches the operator.
     placed["factory"].update(groom=record, concern=None, questions=None, decisions=None,
                              assumptions=None, confirmedAt=None)
+    # The brief's Decisions and Assumptions sections go with the records they
+    # were written from, in every mode.
+    described = edits.get("description", item.get("description") or "")
+    if without_sections(described) != described:
+        edits["description"] = without_sections(described)
     if edits:
         placed["edits"] = edits
     fields = {"verdict": verdict, "applied": mode == "on", "run": ctx["run"]}

@@ -7,7 +7,10 @@ D/factory/precedents.json is committed (factory_store.owned_paths()):
    "precedents": [{"id": "D-001", "at", "item", "question", "answer",
                    "note", "retiredAt"}]}
 
-`note` and `retiredAt` are null when absent. A precedent is in force until
+`note` and `retiredAt` are null when absent. Each text is held on load to
+the rule and the limits add() holds a written one to (one plain line), and
+`item` to the backlog's id pattern: the file is committed and can arrive
+with a pull. A precedent is in force until
 it is retired. Ids come from the counter and are never reused: a retired or
 deleted precedent keeps its number, and a counter that lags behind the ids
 in the file (a hand edit) is repaired on load. A file that cannot be read
@@ -48,6 +51,22 @@ def _optional_text(value) -> bool:
     return value is None or isinstance(value, str)
 
 
+# The texts of a precedent, with the limit a written one is held to. A file
+# that arrives with a pull is read by the same rule as one this module wrote.
+TEXT_LIMITS = {"question": core.QUESTION_MAX, "answer": core.WRITTEN_ANSWER_MAX,
+               "note": core.NOTE_MAX}
+
+
+def _text_problem(value, most: int):
+    """Why a precedent's text read from the file is not what add() would
+    write (one plain line of 1 to `most` characters), or None."""
+    if not value.strip():
+        return "is empty"
+    if len(value) > most:
+        return f"is longer than {most} characters"
+    return stages.plain_line_problem(value)
+
+
 def _checked(raw) -> dict:
     """`raw` as the document, or BacklogError naming what is wrong."""
     if not (isinstance(raw, dict) and isinstance(raw.get("precedents"), list)):
@@ -74,6 +93,14 @@ def _checked(raw) -> dict:
             entry.setdefault(key, None)
             if not _optional_text(entry[key]):
                 raise _damaged(f"has {pid} with a {key} that is not text or null")
+        if not core.ID_RE.fullmatch(entry["item"]):
+            raise _damaged(f"has {pid} with an item that is not an item id BL-NNN")
+        for key, most in TEXT_LIMITS.items():
+            if entry[key] is None:
+                continue
+            problem = _text_problem(entry[key], most)
+            if problem:
+                raise _damaged(f"has {pid} whose {key} {problem}")
     highest = max((_number(e["id"]) for e in raw["precedents"]), default=0)
     raw["version"] = VERSION
     raw["counter"] = max(counter, highest)
@@ -91,6 +118,8 @@ def load(backlog_path) -> dict:
         raise core.BacklogError(f"could not read {NAME}: {e}")
     except ValueError as e:                  # UnicodeDecodeError and JSONDecodeError
         raise _damaged(f"is not valid JSON ({e})")
+    except RecursionError:                   # nested deeper than the decoder goes
+        raise _damaged("is not valid JSON (it is nested too deeply)") from None
     return _checked(raw)
 
 

@@ -65,8 +65,8 @@ same subject. When in doubt, the question is `open` or an `assumption`, not `ans
 
 ## Writing the texts
 
-Every text is a single line: no line break. Write no code and no file contents in any
-text, and never three backquotes in a row. Name a file by its path instead. These texts
+Every text is a single line: no line break, no control character. Write no code and no
+file contents in any text, and never three backquotes in a row. Name a file by its path instead. These texts
 may be shown to the operator outside the repository.
 
 ## What to return
