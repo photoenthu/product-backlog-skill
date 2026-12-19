@@ -22,6 +22,10 @@ behind an absent one.
   <machine dir>/queue.lock    held for milliseconds around queue.json and meter.json
   <machine dir>/meter.json    the usage meter's last readings (factory_governor)
   <machine dir>/slot-N.lock   held for a whole run
+  <machine dir>/stop          the stop for every factory (factory_store.machine_stopped)
+  <machine dir>/telegram.json, telegram-state.json, telegram.lock, telegram-state.lock
+                              Telegram's secret, the reader's state and its locks
+                              (factory_telegram)
 
 The folder is ~/.claude/product-backlog-factory, or $BACKLOG_FACTORY_MACHINE_DIR.
 Every test sets that variable, so a test never touches the real folder.
@@ -47,15 +51,13 @@ try:
 except ImportError:              # no flock on this platform: every turn is granted
     fcntl = None
 
-ENV = "BACKLOG_FACTORY_MACHINE_DIR"
+# The folder is defined in factory_store, which the stop check needs; these
+# are the very same objects, so a test that sets or reads either sees both.
+ENV = store.MACHINE_ENV
+machine_dir = store.machine_dir
 MAX_RUNS_LIMIT = 8
 QUEUE_LOCK_TRIES = 20
 QUEUE_LOCK_PAUSE = 0.1
-
-
-def machine_dir() -> Path:
-    override = os.environ.get(ENV)
-    return Path(override) if override else Path.home() / ".claude" / "product-backlog-factory"
 
 
 def max_runs() -> int:
@@ -89,12 +91,13 @@ class QueueBusy(OSError):
 
 
 @contextmanager
-def _locked(directory: Path):
-    """queue.lock, held for the block. It is never waited for long: a process
-    stopped inside it would otherwise hang every factory's tick. Raises
-    QueueBusy when it stays held for all of the retries."""
+def _locked(directory: Path, name: str = "queue.lock"):
+    """queue.lock (or another short lock of the folder, `name`), held for the
+    block. It is never waited for long: a process stopped inside it would
+    otherwise hang every factory's tick. Raises QueueBusy when it stays held
+    for all of the retries."""
     directory.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(directory / "queue.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(str(directory / name), os.O_CREAT | os.O_RDWR, 0o600)
     try:
         for attempt in range(QUEUE_LOCK_TRIES):
             try:
@@ -102,7 +105,8 @@ def _locked(directory: Path):
                 break
             except BlockingIOError:
                 if attempt == QUEUE_LOCK_TRIES - 1:
-                    raise QueueBusy("the machine's queue is busy")
+                    raise QueueBusy("the machine's queue is busy" if name == "queue.lock"
+                                    else f"the machine's {name} is busy")
                 time.sleep(QUEUE_LOCK_PAUSE)
         yield
     finally:

@@ -364,6 +364,20 @@ class FactoryCliTest(_Cli):
         self.assertEqual(self.ok("resume").strip(), "was not stopped")
         self.assertEqual(self.ok("status").splitlines()[0], "factory: idle")
 
+    def test_a_stop_for_every_factory_is_shown_and_resumed(self):
+        self.ok("enable")
+        machine = self.root / "machine"
+        machine.mkdir()
+        (machine / "stop").write_text('{"at": "2026-12-14T15:00:00Z", "by": "telegram"}')
+        self.assertEqual(self.ok("status").splitlines()[0],
+                         "factory: stopped by telegram (the stop applies to every factory on "
+                         "this computer)")
+        self.assertIs(self.status()["stopped"]["everywhere"], True)
+        self.assertEqual(self.ok("resume").strip(),
+                         "resumed (the stop applied to every factory on this computer)")
+        self.assertFalse((machine / "stop").exists())
+        self.assertEqual(self.ok("resume").strip(), "was not stopped")
+
     def test_resume_says_how_many_decisions_the_next_tick_settles(self):
         cfg = factory_store.load_config(self.path)
         cfg["enabled"] = True

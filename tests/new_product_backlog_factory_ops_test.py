@@ -82,12 +82,56 @@ class StopTest(Project):
                          {"at": "2026-12-14T15:00:00Z", "by": "editor"})
         self.assertEqual(factory.resume(self.path, "editor", NOW),
                          {"stopped": False, "cleared": True, "holdCleared": False,
-                          "busy": False, "hold": None, "overdue": 0})
+                          "busy": False, "hold": None, "overdue": 0,
+                          "everywhere": False})
         self.assertEqual(factory.resume(self.path, "editor", NOW),
                          {"stopped": False, "cleared": False, "holdCleared": False,
-                          "busy": False, "hold": None, "overdue": 0})
+                          "busy": False, "hold": None, "overdue": 0,
+                          "everywhere": False})
         self.assertIsNone(store.stopped(self.path))
         self.assertEqual(self.types(), ["stopped", "resumed"])
+
+    def test_resume_clears_the_stop_for_every_factory_on_the_computer(self):
+        store.set_machine_stop("telegram", NOW)
+        self.assertEqual(store.stopped(self.path)["everywhere"], True)
+        self.assertEqual(factory.resume(self.path, "cli", NOW),
+                         {"stopped": False, "cleared": True, "holdCleared": False,
+                          "busy": False, "hold": None, "overdue": 0, "everywhere": True})
+        self.assertIsNone(store.machine_stopped())
+        self.assertIsNone(store.stopped(self.path))
+        resumed = [e for e in events.recent(self.path, 50) if e["type"] == "resumed"]
+        self.assertEqual([(e["by"], e["everywhere"]) for e in resumed], [("cli", True)])
+        self.assertEqual(factory.resume(self.path, "cli", NOW)["everywhere"], False)
+
+    def test_resume_clears_both_stops_at_once(self):
+        factory.stop(self.path, "editor", NOW)
+        store.set_machine_stop("telegram", NOW)
+        result = factory.resume(self.path, "cli", NOW)
+        self.assertEqual((result["cleared"], result["everywhere"]), (True, True))
+        self.assertIsNone(store.stopped(self.path))
+        self.assertEqual(self.types(), ["stopped", "resumed"])
+
+    def test_the_projects_own_stop_is_not_everywhere(self):
+        factory.stop(self.path, "editor", NOW)
+        self.assertEqual(factory.resume(self.path, "cli", NOW)["everywhere"], False)
+
+    def test_a_machine_stop_that_cannot_be_removed_is_one_clear_error(self):
+        store.set_stop(self.path, "editor", NOW)
+        (machine.machine_dir() / "stop").mkdir(parents=True)
+        with self.assertRaises(core.BacklogError) as ctx:
+            factory.resume(self.path, "cli", NOW)
+        self.assertIn(str(machine.machine_dir() / "stop"), str(ctx.exception))
+        self.assertEqual(store.stopped(self.path), {"at": None, "by": "file", "everywhere": True})
+        self.assertEqual(self.types(), ["resumed"])       # the project's own stop was cleared
+
+    def test_status_says_the_stop_applies_everywhere(self):
+        store.set_machine_stop("telegram", NOW)
+        self.assertEqual(factory.status(self.path, NOW)["stopped"],
+                         {"at": "2026-12-14T15:00:00Z", "by": "telegram", "everywhere": True})
+        self.assertEqual(factory.stop_summary(factory.status(self.path, NOW)["stopped"]),
+                         "stopped by telegram (the stop applies to every factory on this "
+                         "computer)")
+        self.assertEqual(factory.stop_summary({"at": None, "by": "editor"}), "stopped by editor")
 
     def put_hold(self, kind, **extra):
         state = store.load_state(self.path)
@@ -102,7 +146,8 @@ class StopTest(Project):
                 hold = store.load_state(self.path)["hold"]
                 self.assertEqual(factory.resume(self.path, "editor", NOW),
                                  {"stopped": False, "cleared": False, "holdCleared": True,
-                                  "busy": False, "hold": hold, "overdue": 0})
+                                  "busy": False, "hold": hold, "overdue": 0,
+                                  "everywhere": False})
                 self.assertIsNone(store.load_state(self.path)["hold"])
         cleared = [e for e in events.recent(self.path, 50) if e["type"] == "hold-cleared"]
         self.assertEqual(sorted((e["kind"], e["by"]) for e in cleared),
@@ -150,7 +195,8 @@ class StopTest(Project):
                 self.assertTrue(held)
                 result = factory.resume(self.path, "editor", NOW)
         self.assertEqual(result, {"stopped": False, "cleared": True, "holdCleared": False,
-                                  "busy": True, "hold": None, "overdue": 0})
+                                  "busy": True, "hold": None, "overdue": 0,
+                                  "everywhere": False})
         self.assertEqual(store.load_state(self.path)["hold"]["kind"], "connectors")
         self.assertIsNone(store.stopped(self.path))       # the stop switch is still cleared
 
@@ -221,7 +267,8 @@ class StopTest(Project):
     def test_resume_on_a_project_without_a_factory_creates_nothing(self):
         self.assertEqual(factory.resume(self.path, "editor", NOW),
                          {"stopped": False, "cleared": False, "holdCleared": False,
-                          "busy": False, "hold": None, "overdue": 0})
+                          "busy": False, "hold": None, "overdue": 0,
+                          "everywhere": False})
         self.assertFalse(store.factory_dir(self.path).exists())
 
     def test_stop_ends_the_current_run(self):

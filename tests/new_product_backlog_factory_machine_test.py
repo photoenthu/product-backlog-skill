@@ -18,6 +18,7 @@ SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backl
 sys.path.insert(0, str(SCRIPTS))
 
 import factory_machine as machine  # noqa: E402
+import factory_store as store  # noqa: E402
 
 NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
 # A separate process that takes the slot and sits on it until it is killed.
@@ -160,6 +161,11 @@ class FolderTest(Machine):
         del os.environ[machine.ENV]
         self.assertEqual(machine.machine_dir(),
                          Path.home() / ".claude" / "product-backlog-factory")
+
+    def test_the_folder_is_the_stores(self):
+        # One definition: a test that sets or reads either name sees the other.
+        self.assertIs(machine.ENV, store.MACHINE_ENV)
+        self.assertIs(machine.machine_dir, store.machine_dir)
 
     def test_the_limit(self):
         self.assertEqual(machine.max_runs(), 1)                 # no file

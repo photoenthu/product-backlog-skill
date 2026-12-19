@@ -14,7 +14,12 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
+# A test process never reads the real machine folder's stop file: see
+# factory_store.machine_stopped.
+os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
+
 import core  # noqa: E402
+import factory_runner  # noqa: E402
 import factory_store as store  # noqa: E402
 
 
@@ -664,6 +669,150 @@ class StopFailsClosedTest(_Project):
             store.clear_stop(self.path)
         self.assertIn(str(store.stop_path(self.path)), str(ctx.exception))
         self.assertIn("remove it by hand", str(ctx.exception))
+
+
+class _Machine(_Project):
+    """A project and a machine folder of its own, never the real one."""
+
+    def setUp(self):
+        super().setUp()
+        self.machine = Path(self._dir.name).resolve() / "machine"
+        self._machine_before = os.environ.get(store.MACHINE_ENV)
+        os.environ[store.MACHINE_ENV] = str(self.machine)
+
+    def tearDown(self):
+        if self._machine_before is None:
+            os.environ.pop(store.MACHINE_ENV, None)
+        else:
+            os.environ[store.MACHINE_ENV] = self._machine_before
+        super().tearDown()
+
+
+class MachineFolderTest(_Machine):
+    def test_the_folder_and_its_stop_file(self):
+        self.assertEqual(store.MACHINE_ENV, "BACKLOG_FACTORY_MACHINE_DIR")
+        self.assertEqual(store.machine_dir(), self.machine)
+        self.assertEqual(store.machine_stop_path(), self.machine / "stop")
+        with mock.patch.dict(os.environ, {"HOME": str(self.machine.parent / "home")}):
+            del os.environ[store.MACHINE_ENV]
+            self.assertEqual(store.machine_dir(),
+                             self.machine.parent / "home" / ".claude" / "product-backlog-factory")
+
+    def test_the_guard_is_the_runners(self):
+        self.assertEqual(store.NO_REAL_RUNS_ENV, factory_runner.NO_REAL_RUNS_ENV)
+
+
+class MachineStopTest(_Machine):
+    def test_set_and_clear(self):
+        self.assertIsNone(store.machine_stopped())
+        when = datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc)
+        self.assertEqual(store.set_machine_stop("telegram", when),
+                         {"at": "2026-12-14T15:00:00Z", "by": "telegram"})
+        self.assertEqual(json.loads((self.machine / "stop").read_text()),
+                         {"at": "2026-12-14T15:00:00Z", "by": "telegram"})
+        self.assertEqual(store.machine_stopped(),
+                         {"at": "2026-12-14T15:00:00Z", "by": "telegram"})
+        self.assertTrue(store.clear_machine_stop())
+        self.assertFalse(store.clear_machine_stop())
+        self.assertIsNone(store.machine_stopped())
+        self.assertEqual(sorted(p.name for p in self.machine.iterdir()), [])
+
+    def test_a_missing_folder_is_not_stopped_and_is_not_created(self):
+        self.assertIsNone(store.machine_stopped())
+        self.assertFalse(store.clear_machine_stop())
+        self.assertFalse(self.machine.exists())
+
+    def test_anything_that_is_not_a_missing_file_means_stopped(self):
+        self.machine.mkdir()
+        stop = self.machine / "stop"
+        for content in (b"", b"{not json", b"[]", b"3", b'"x"', b"null",
+                        b"\xff\xfe\x00\x80garbage"):
+            with self.subTest(content=content):
+                stop.write_bytes(content)
+                self.assertEqual(store.machine_stopped(), {"at": None, "by": "file"})
+        stop.write_text('{"at": "2026-12-14T15:00:00Z"}')
+        self.assertEqual(store.machine_stopped(), {"at": "2026-12-14T15:00:00Z", "by": "file"})
+        stop.unlink()
+        stop.mkdir()
+        self.assertEqual(store.machine_stopped(), {"at": None, "by": "file"})
+
+    def test_an_unreadable_stop_file_means_stopped(self):
+        self.machine.mkdir()
+        (self.machine / "stop").write_text('{"by": "telegram"}')
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+            self.assertEqual(store.machine_stopped(), {"at": None, "by": "file"})
+
+    def test_clearing_a_stop_that_is_a_directory_is_one_clear_error(self):
+        (self.machine / "stop").mkdir(parents=True)
+        with self.assertRaises(core.BacklogError) as ctx:
+            store.clear_machine_stop()
+        self.assertIn(str(self.machine / "stop"), str(ctx.exception))
+        self.assertIn("remove it by hand", str(ctx.exception))
+
+    def test_the_projects_stop_check_reads_the_machines(self):
+        when = datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc)
+        store.set_machine_stop("telegram", when)
+        self.assertEqual(store.stopped(self.path),
+                         {"at": "2026-12-14T15:00:00Z", "by": "telegram", "everywhere": True})
+        # The project's own stop wins, and says nothing of the machine's.
+        store.set_stop(self.path, "editor", when)
+        self.assertEqual(store.stopped(self.path), {"at": "2026-12-14T15:00:00Z", "by": "editor"})
+        store.clear_stop(self.path)
+        store.clear_machine_stop()
+        self.assertIsNone(store.stopped(self.path))
+
+    def test_a_damaged_machine_stop_stops_every_project(self):
+        (self.machine / "stop").mkdir(parents=True)
+        self.assertEqual(store.stopped(self.path), {"at": None, "by": "file", "everywhere": True})
+
+    def test_set_creates_the_folder(self):
+        store.set_machine_stop("telegram")
+        self.assertIsNotNone(store.machine_stopped())
+        self.assertEqual(store.machine_stopped()["by"], "telegram")
+
+
+class MachineStopEscapeTest(_Project):
+    """A test process that names no machine folder never reads the real one.
+    HOME points at a temporary folder holding a stop file, so a read would show."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = Path(self._dir.name).resolve() / "home"
+        self.stop = self.home / ".claude" / "product-backlog-factory" / "stop"
+        self.stop.parent.mkdir(parents=True)
+        self.stop.write_text('{"at": "2026-12-14T15:00:00Z", "by": "telegram"}')
+
+    def environ(self, guard):
+        env = {k: v for k, v in os.environ.items()
+               if k not in (store.MACHINE_ENV, store.NO_REAL_RUNS_ENV)}
+        env["HOME"] = str(self.home)
+        if guard:
+            env[store.NO_REAL_RUNS_ENV] = "1"
+        return mock.patch.dict(os.environ, env, clear=True)
+
+    def test_under_the_guard_the_machine_stop_is_never_read_or_written(self):
+        real_read = Path.read_text
+        home = self.home
+
+        def read_text(path, *args, **kw):
+            if home in path.parents:
+                raise AssertionError(f"read {path}")
+            return real_read(path, *args, **kw)
+
+        with self.environ(guard=True):
+            self.assertEqual(store.machine_dir(), self.stop.parent)
+            with mock.patch.object(Path, "read_text", read_text):
+                self.assertIsNone(store.machine_stopped())
+                self.assertIsNone(store.stopped(self.path))
+            self.assertFalse(store.clear_machine_stop())
+            with self.assertRaises(RuntimeError):
+                store.set_machine_stop("telegram")
+        self.assertEqual(json.loads(self.stop.read_text())["by"], "telegram")
+
+    def test_without_the_guard_the_default_folder_is_read(self):
+        with self.environ(guard=False):
+            self.assertEqual(store.machine_stopped(),
+                             {"at": "2026-12-14T15:00:00Z", "by": "telegram"})
 
 
 class StateShapeTest(_Project):

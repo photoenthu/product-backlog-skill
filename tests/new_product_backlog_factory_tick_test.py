@@ -149,6 +149,18 @@ class AdmissionTest(Project):
         self.assertEqual(self.types(), ["tick-refused", "tick-refused"])
         self.assertEqual(self.specs, [])
 
+    def test_the_stop_for_every_factory_refuses_the_tick(self):
+        self.configure(enabled=True)
+        store.set_machine_stop("telegram", NOW)
+        result = self.tick()
+        self.assertEqual(result["outcome"], "stopped")
+        self.assertEqual(result["detail"], "stopped by telegram (the stop applies to every "
+                                           "factory on this computer)")
+        self.assertEqual(self.state()["refused"]["detail"], result["detail"])
+        self.assertEqual(self.specs, [])
+        store.clear_machine_stop()
+        self.assertNotEqual(self.tick(now=NOW + timedelta(minutes=10))["outcome"], "stopped")
+
     def test_inside_a_blackout_window(self):
         self.configure(enabled=True, blackout=MARKET)
         result = self.tick()
@@ -1505,6 +1517,35 @@ class StopRaceTest(Sleeper):
         self.assertEqual(result["result"], "stopped")
         self.assertIsNotNone(procs[0].wait(timeout=10))
         self.assertEqual(self.factory_of()["stage"], "groom")
+
+    def test_the_stop_for_every_factory_ends_the_run_on_its_heartbeat(self):
+        procs = []
+
+        def during(spec, on_start, on_heartbeat):
+            proc = self.sleeper(spec["sessionId"])
+            procs.append(proc)
+            self.writes_result(spec)
+            on_start(proc.pid)
+            self.assertIsNone(proc.poll())          # no stop yet: still running
+            store.set_machine_stop("telegram", NOW)
+            on_heartbeat()
+
+        result = self.tick(self.runner(during=during), stages={"groom": handler()})
+        self.assertEqual(result["result"], "stopped")
+        self.assertIsNotNone(procs[0].wait(timeout=10))
+        self.assertEqual(self.factory_of()["stage"], "groom")
+        self.assertEqual(self.factory_of()["attempts"], {})
+
+    def test_a_good_result_under_the_stop_for_every_factory_is_stopped(self):
+        def during(spec, on_start, on_heartbeat):
+            self.writes_result(spec)
+            store.set_machine_stop("telegram", NOW)
+
+        result = self.tick(self.runner(during=during), stages={"groom": handler()})
+        self.assertEqual(result["result"], "stopped")
+        self.assertEqual(self.factory_of(), {
+            "stage": "groom", "stageSince": "2026-12-14T00:00:00Z", "attempts": {}})
+        self.assertNotIn("stage-advanced", self.types())
 
     def test_a_good_result_does_not_advance_a_stopped_item(self):
         def during(spec, on_start, on_heartbeat):

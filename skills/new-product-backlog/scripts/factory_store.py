@@ -14,6 +14,10 @@ With D = the directory holding the backlog JSON:
   D/factory/runs/<run-id>/         a stage run's result file
   D/factory/launchd.log            launchd's output for the job
 
+and, in the machine folder that every factory on this computer shares
+(~/.claude/product-backlog-factory, or $BACKLOG_FACTORY_MACHINE_DIR):
+  <machine dir>/stop               the stop for every factory: exists means stopped
+
 All times are UTC, written YYYY-MM-DDTHH:MM:SSZ.
 """
 from __future__ import annotations
@@ -36,6 +40,14 @@ try:
     import fcntl
 except ImportError:           # not POSIX: the tick lock is not enforced
     fcntl = None
+
+# The machine folder every factory on this computer shares (factory_machine,
+# factory_telegram). Every test sets this variable to a temporary folder.
+MACHINE_ENV = "BACKLOG_FACTORY_MACHINE_DIR"
+# The guard a test process sets (factory_runner.NO_REAL_RUNS_ENV is the same
+# string; a test ties the two). Its own literal here: the store imports no
+# other factory module.
+NO_REAL_RUNS_ENV = "BACKLOG_FACTORY_NO_REAL_RUNS"
 
 VERSION = 1
 MODES = ("off", "report", "on")
@@ -165,6 +177,18 @@ def owned_paths(backlog_path) -> list:
     these to the set the editor and the launcher may commit."""
     return [config_path(backlog_path), gitignore_path(backlog_path),
             precedents_path(backlog_path)]
+
+
+def machine_dir() -> Path:
+    """The folder every factory on this computer shares. Read from the
+    environment on every call, so a test sets the variable before the call,
+    not before the import."""
+    override = os.environ.get(MACHINE_ENV)
+    return Path(override) if override else Path.home() / ".claude" / "product-backlog-factory"
+
+
+def machine_stop_path() -> Path:
+    return machine_dir() / "stop"
 
 
 # ----------------------------------------------------------------- time ----
@@ -590,12 +614,12 @@ def save_state(backlog_path, state: dict) -> None:
 
 # ---------------------------------------------------------- stop switch ----
 
-def stopped(backlog_path):
-    """{"at", "by"} while the stop switch is set, else None. A stop file made
-    by hand (`touch stop`) counts. Fails closed: only a missing file means
-    "not stopped"; anything that cannot be read or decoded means stopped."""
+def _read_stop(path: Path):
+    """{"at", "by"} when the stop file at `path` is there, else None. Fails
+    closed: only a missing file means "not stopped"; anything that cannot be
+    read or decoded means stopped."""
     try:
-        text = stop_path(backlog_path).read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
     except (OSError, UnicodeDecodeError):
@@ -609,6 +633,21 @@ def stopped(backlog_path):
     return {"at": info.get("at"), "by": info.get("by") or "file"}
 
 
+def stopped(backlog_path):
+    """{"at", "by"} while the project's stop switch is set; else, while the
+    stop for every factory on this computer is set, its {"at", "by"} with
+    "everywhere": True; else None. Every stop check calls this, so each one
+    sees both files. A stop file made by hand (`touch stop`) counts, and both
+    fail closed (_read_stop)."""
+    own = _read_stop(stop_path(backlog_path))
+    if own is not None:
+        return own
+    everywhere = machine_stopped()
+    if everywhere is not None:
+        return dict(everywhere, everywhere=True)
+    return None
+
+
 def set_stop(backlog_path, by: str, now: datetime | None = None) -> dict:
     ensure_dir(backlog_path)
     info = {"at": iso(now or now_utc()), "by": by}
@@ -618,15 +657,53 @@ def set_stop(backlog_path, by: str, now: datetime | None = None) -> dict:
 
 def clear_stop(backlog_path) -> bool:
     """Clear the stop switch. True if it was set."""
+    return _clear(stop_path(backlog_path), "the stop switch")
+
+
+def _clear(path: Path, what: str) -> bool:
     try:
-        stop_path(backlog_path).unlink()
+        path.unlink()
         return True
     except FileNotFoundError:
         return False
     except OSError as e:
-        raise core.BacklogError(
-            f"could not clear the stop switch at {stop_path(backlog_path)} ({e}); "
-            "remove it by hand")
+        raise core.BacklogError(f"could not clear {what} at {path} ({e}); remove it by hand")
+
+
+def _machine_escaped() -> bool:
+    """True in a test process (NO_REAL_RUNS_ENV set) that named no machine
+    folder: the real one is then never read or written. A test that wants the
+    machine's stop sets MACHINE_ENV to a temporary folder."""
+    return bool(os.environ.get(NO_REAL_RUNS_ENV)) and not os.environ.get(MACHINE_ENV)
+
+
+def machine_stopped():
+    """{"at", "by"} while the stop for every factory on this computer is set
+    (the machine folder's `stop`), else None. The rules of the project's own
+    stop: only a missing file means "not stopped"."""
+    if _machine_escaped():
+        return None
+    return _read_stop(machine_stop_path())
+
+
+def set_machine_stop(by: str, now: datetime | None = None) -> dict:
+    """Stop every factory on this computer. Creates the machine folder."""
+    if _machine_escaped():
+        raise RuntimeError(f"refusing to write the machine's stop file: {NO_REAL_RUNS_ENV} "
+                           f"is set and {MACHINE_ENV} is not")
+    directory = machine_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    info = {"at": iso(now or now_utc()), "by": by}
+    write_json(directory / "stop", info)
+    return info
+
+
+def clear_machine_stop() -> bool:
+    """Clear the stop for every factory on this computer. True if it was set;
+    anything there that cannot be removed raises BacklogError naming the path."""
+    if _machine_escaped():
+        return False
+    return _clear(machine_stop_path(), "the stop for every factory on this computer")
 
 
 # ------------------------------------------------------------ tick lock ----

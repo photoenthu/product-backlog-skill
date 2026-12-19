@@ -536,7 +536,7 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
         return _refuse(path, state, now, "disabled", "the factory is switched off")
     stop = store.stopped(path)
     if stop is not None:
-        return _refuse(path, state, now, "stopped", f"stopped by {stop['by']}")
+        return _refuse(path, state, now, "stopped", stop_summary(stop))
     # Every tick, before any work is chosen: shipped items move to done,
     # discarded ones leave, an item at done that is open again goes back to
     # groom. Code, not a handler: a failure fails the tick.
@@ -1587,9 +1587,23 @@ def stop(backlog_path, by: str, now: datetime | None = None) -> dict:
     return {"stopped": True, "killed": killed}
 
 
+def stop_summary(stop: dict) -> str:
+    """How a stop reads in `factory status` and in the tick's refusal."""
+    text = f"stopped by {stop.get('by')}"
+    if stop.get("everywhere"):
+        text += " (the stop applies to every factory on this computer)"
+    return text
+
+
 def resume(backlog_path, by: str, now: datetime | None = None) -> dict:
-    """Clear the stop switch, and a hold that only the operator can end, or
-    a probe hold raised on a model (_operator_clears).
+    """Clear the stop switch, the stop for every factory on this computer,
+    and a hold that only the operator can end, or a probe hold raised on a
+    model (_operator_clears).
+
+    `cleared` says a stop was cleared, either one; `everywhere` says the stop
+    for every factory was set and is now cleared. A stop file that cannot be
+    removed raises BacklogError naming its path (the project's own stop is
+    cleared first).
 
     The hold is in the state, which a running tick writes back when it ends,
     so it is cleared only under the tick lock. The lock is asked for only
@@ -1603,8 +1617,14 @@ def resume(backlog_path, by: str, now: datetime | None = None) -> dict:
     now = now or store.now_utc()
     overdue = _overdue_on(path, now)
     cleared = store.clear_stop(path)
-    if cleared:
-        events.append(path, "resumed", now=now, by=by)
+    try:
+        everywhere = store.clear_machine_stop()
+    except core.BacklogError:
+        if cleared:
+            events.append(path, "resumed", now=now, by=by, everywhere=False)
+        raise
+    if cleared or everywhere:
+        events.append(path, "resumed", now=now, by=by, everywhere=everywhere)
     hold, busy = None, False
     if _operator_clears(store.load_state(path).get("hold")):    # reads only; creates nothing
         busy = True
@@ -1616,8 +1636,9 @@ def resume(backlog_path, by: str, now: datetime | None = None) -> dict:
                     break
             if attempt < RESUME_LOCK_TRIES - 1:
                 time.sleep(RESUME_LOCK_PAUSE)
-    return {"stopped": False, "cleared": cleared, "holdCleared": hold is not None,
-            "busy": busy, "hold": hold, "overdue": overdue}
+    return {"stopped": False, "cleared": cleared or everywhere,
+            "holdCleared": hold is not None, "busy": busy, "hold": hold, "overdue": overdue,
+            "everywhere": everywhere}
 
 
 def _overdue_on(path, now) -> int:

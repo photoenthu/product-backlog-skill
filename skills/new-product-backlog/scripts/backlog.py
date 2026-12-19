@@ -174,7 +174,7 @@ def _factory_lines(status: dict) -> list:
     if not cfg["enabled"]:
         head = "off"
     elif status["stopped"]:
-        head = f"stopped by {status['stopped']['by']}"
+        head = factory.stop_summary(status["stopped"])
     elif run:
         head = f"running {run['stage']}" + (f" for {run['item']}" if run.get("item") else "")
     elif state.get("hold"):
@@ -355,7 +355,10 @@ def _factory(args, path: Path) -> int:
 
     if action == "resume":
         result = factory.resume(path, by="cli")
-        print("resumed" if result["cleared"] else "was not stopped")
+        if result["everywhere"]:
+            print("resumed (the stop applied to every factory on this computer)")
+        else:
+            print("resumed" if result["cleared"] else "was not stopped")
         if result["holdCleared"]:
             hold = result["hold"]
             print(f"the hold is cleared ({hold.get('kind')}): {hold.get('detail')}")
