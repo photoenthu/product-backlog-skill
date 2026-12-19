@@ -1,6 +1,8 @@
 # The backlog factory, sub-project 4: decisions
 
-**Status:** draft for the maintainer's review, written on 2026-12-17.
+**Status:** approved by the maintainer on 2026-12-19, decisions 5, 9, 10 and 11 as recommended.
+Written on 2026-12-17. The section "Settled while planning" records what the plan made precise.
+**Plan:** `docs/superpowers/plans/2026-12-19-factory-decisions.md`.
 **Umbrella spec:** `2026-12-14-agentic-factory-design.md` (row 4 of its sub-project table,
 and its section "Questions and decisions").
 **Builds on:** 0.15.0 (core loop, governor, front half).
@@ -52,14 +54,25 @@ it, a person with the execution skill today or the build stage later, starts fro
   outcome is assumptions written down, not questions asked.
 - A read-only run cannot read outside its working directory.
 
-**From the Telegram Bot API documentation, not yet measured here** (no bot exists yet):
+**From the Telegram Bot API documentation, read on 2026-12-19, not yet measured here** (no
+bot exists yet):
 
-- A message holds 4,096 characters. A button's `callback_data` holds 64 bytes.
-- Updates are kept for 24 hours and are read with `getUpdates`; a second reader on the same
-  token at the same time is refused (HTTP 409).
-- Every button press must be acknowledged with `answerCallbackQuery`.
-- A bot cannot write to a person who has not written to it first.
-- About one message a second per chat.
+- A message holds 4,096 characters. A button's `callback_data` holds 1 to 64 bytes.
+- Updates are kept for at most 24 hours and are read with `getUpdates`, which confirms
+  them through its `offset`.
+- Every button press must be acknowledged with `answerCallbackQuery`; until then the
+  client shows a progress bar.
+- In one chat, no more than one message a second. A flood refusal carries `retry_after`.
+
+**Commonly reported, and not stated in that documentation:**
+
+- A second `getUpdates` on the same token at the same time is refused (HTTP 409). The
+  design does not lean on it: a lock on this computer guarantees one reader.
+- A bot cannot write to a person who has not written to it first. Set-up asks the
+  operator to write first in any case.
+- A private chat's id equals the person's id. Set-up stores the two separately.
+- An edit that changes nothing is refused with "message is not modified". A refused edit
+  is recorded as done and never retried.
 
 `factory telegram test` (below) measures each of these on the operator's own bot, and the
 release notes will say which were confirmed.
@@ -375,6 +388,58 @@ stays without a factory.
 1. A yes or no on decisions 5, 9, 10 and 11 (the ones marked **(yours)**).
 2. When convenient, a Telegram bot from BotFather. Nothing in the build waits for it; the
    live trial of Telegram does.
+
+## Settled while planning
+
+The plan made these points precise. Where one differs from the text above, this section
+holds.
+
+1. **Up to twelve decisions on a row, not five.** Every entry of the first run becomes a
+   decision, an assumption or nothing, so a row holds at most twelve decisions, `Q1` to
+   `Q12`. The cap of five is on what the screen run says `ask`. A decision a precedent
+   suggests, and an assumption the operator disputes, come on top of it.
+2. **Every open question and every assumption carries options.** The first run gives two
+   to four options and a recommendation for both kinds, so an assumption the screen run
+   promotes to a question can be built from the first run's text alone. An entry answered
+   by a precedent carries options too; the recommended one is what the precedent implies.
+3. **The screen run writes no answer.** For `answered` it names one of the entry's options
+   and a source. Its `reason` goes into an event and nowhere else.
+4. **Nothing to screen, no second run.** When no entry is open, assumed or answered by a
+   precedent, the item is placed straight after the first run.
+5. **After the screen run the row keeps counts, not the entries.** The decisions and the
+   assumptions carry the text. One limit of 64 KiB covers the whole `factory` object.
+6. **Too vague.** The first time, the item goes back to `groom` and `factory.tooVague`
+   becomes 1. The second time it waits at `decide` with the review reason
+   `too-many-questions` and the questions listed. Accept is refused on that card; the
+   exits are Send back with a note, or Remove.
+7. **A groomed-again item is asked afresh.** A new groom clears `questions`, `decisions`,
+   `assumptions` and `confirmedAt`. Earlier answers come back as precedents.
+8. **Leaving `decide`.** An item leaves when it has no review card and no open decision,
+   and either the mode is `on` or it has a `confirmedAt`. The operator's answer that
+   leaves nothing open sets `confirmedAt`; "Continue" sets it for an item with nothing to
+   ask.
+9. **Changing an answer** retires the precedent the old answer wrote. It is allowed while
+   the item is at `decide` or `build`.
+10. **The brief's two sections live inside the factory block**, before its closing line.
+    So the hashes that decide "the item changed" do not move when an answer is written.
+11. **Texts that may leave the computer** (questions, options, contexts) are single lines
+    with no code fence; code refuses anything else.
+12. **The project key** in a button is the eight-character suffix of the launchd label.
+13. **Sending holds the project's tick lock**, because that lock guards `state.json`,
+    where "what was said" is kept. It never holds the write lock or the machine's run slot.
+14. **Quiet hours.** Nothing is sent or edited in them. When they end, each decision still
+    open and each operator hold still in force is sent. A parked item or a failed commit
+    first seen in quiet hours appears only in the next digest. (The text above sent only
+    one-way-door decisions after quiet hours; a reversible decision needs its buttons too.)
+15. **`detail: "minimal"`** sends no buttons, since their labels are the options.
+16. **The reader's launchd job** has its own label (`com.product-backlog.factory.telegram`)
+    and its own launcher file (`telegram-v1.py`). The tick's launcher text does not change,
+    so no installed job goes out of date.
+17. **The machine's stop file is read by the same function as the project's**, so every
+    place that checks one checks both. `factory resume` clears both.
+18. **Config:** `stages.screen` has no mode of its own; `notify` is
+    `{telegram, detail, quiet, digest: {at, tz}}`, `quiet` in the shape of `blackout`.
+19. **`status`** gains `decisions` (mode, open, overdue, the two shares) and `precedents`.
 
 ## Carried forward
 
