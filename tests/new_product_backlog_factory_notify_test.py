@@ -463,9 +463,18 @@ class PlanTest(unittest.TestCase):
         closed = self.notified({"BL-012:Q1": entry(decisions.digest(d), closed=True)})
         self.assertEqual(self.plan([item(decided=[d])], closed), [])
 
-    def test_one_settled_by_telegram_is_closed_with_no_edit(self):
+    def test_one_settled_by_telegram_is_still_edited(self):
+        # The reader's own edit is only the fast first version, and it may
+        # have failed: the settled edit is always planned.
         d = decision(answer={"option": "b", "by": "operator", "via": "telegram", "at": SINCE})
         said = self.notified({"BL-012:Q1": entry(decisions.digest(d))})
+        self.assertEqual([(a["do"], a["key"], a["kind"])
+                          for a in self.plan([item(decided=[d])], said)],
+                         [("edit", "BL-012:Q1", "settled")])
+
+    def test_one_settled_with_no_message_is_closed_with_no_edit(self):
+        d = decision(answer={"option": "b", "by": "operator", "via": "telegram", "at": SINCE})
+        said = self.notified({"BL-012:Q1": entry(decisions.digest(d), message_id=None)})
         self.assertEqual([(a["do"], a["key"]) for a in self.plan([item(decided=[d])], said)],
                          [("close", "BL-012:Q1")])
 
@@ -699,16 +708,34 @@ class SendStepTest(Sending):
         self.step()
         self.assertEqual(self.fake.sent, [])
         self.assertEqual(self.state["notified"]["decisions"], {})
-        self.assertEqual(self.state["notified"]["error"], "sending to Telegram: other")
+        self.assertEqual(self.state["notified"]["error"],
+                         "sending to Telegram: 500 Internal Server Error")
         self.fake.fail_next("sendMessage", 500, "Internal Server Error")
         self.step(NOW + timedelta(minutes=5))
         self.assertEqual([e["reason"] for e in self.logged("notify-failed")],
-                         ["sending to Telegram: other"])
+                         ["sending to Telegram: 500 Internal Server Error"])
         self.step(NOW + timedelta(minutes=10))
         self.assertEqual(len(self.fake.sent), 1)
         self.assertIsNone(self.state["notified"]["error"])
         self.assertEqual(list(self.state["notified"]["decisions"]), [f"{a}:Q1"])
         self.assertEqual(len(self.logged("notify-sent")), 1)
+
+    def test_the_error_names_telegrams_status_and_words(self):
+        self.put()
+        self.fake.fail_next("sendMessage", 403, "Forbidden: bot was blocked by the user")
+        self.step()
+        self.assertEqual(self.state["notified"]["error"],
+                         "sending to Telegram: 403 Forbidden: bot was blocked by the user")
+        self.assertEqual([e["reason"] for e in self.logged("notify-failed")],
+                         ["sending to Telegram: 403 Forbidden: bot was blocked by the user"])
+
+    def test_an_error_with_no_status_is_named_by_its_kind_on_one_line(self):
+        self.assertEqual(notify.failure_reason(telegram.TelegramError("network", "refused")),
+                         "sending to Telegram: network")
+        error = telegram.TelegramError("bad-request", "Bad Request:\x1b[2J\nforged", status=400)
+        reason = notify.failure_reason(error)
+        self.assertTrue(reason.startswith("sending to Telegram: 400 Bad Request:"), reason)
+        self.assertNotRegex(reason, "[\x00-\x1f\x7f]")
 
     def test_ten_actions_at_most_one_second_apart(self):
         for n in range(12):
@@ -728,7 +755,8 @@ class SendStepTest(Sending):
                             retry_after=5)
         self.step()
         self.assertEqual(self.fake.sent, [])
-        self.assertEqual(self.state["notified"]["error"], "sending to Telegram: flood")
+        self.assertEqual(self.state["notified"]["error"],
+                         "sending to Telegram: 429 Too Many Requests: retry after 5")
         self.assertEqual(self.sleeps, [])
         self.step(NOW + timedelta(minutes=5))
         self.assertEqual(len(self.fake.sent), 3)
@@ -1005,7 +1033,8 @@ class RefusedSendTest(Sending):
         notified = self.state["notified"]
         self.assertNotIn(f"{a}:Q1", notified["decisions"])        # not recorded as done
         self.assertEqual(notified["refused"], {f"{a}:Q1": store.iso(NOW)})
-        self.assertEqual(notified["error"], "sending to Telegram: bad-request")
+        self.assertEqual(notified["error"],
+                         "sending to Telegram: 400 Bad Request: something about the text")
         c = self.put()
         self.step(NOW + timedelta(minutes=10))
         self.assertEqual([s["text"].split("\n")[0] for s in self.fake.sent[1:]],
@@ -1013,7 +1042,7 @@ class RefusedSendTest(Sending):
         self.assertEqual(self.state["notified"]["refused"], {})
         self.assertIsNone(self.state["notified"]["error"])
         self.assertEqual([e["reason"] for e in self.logged("notify-failed")],
-                         ["sending to Telegram: bad-request"])
+                         ["sending to Telegram: 400 Bad Request: something about the text"])
 
     def test_a_refused_send_counts_toward_the_ten(self):
         for n in range(11):
@@ -1106,7 +1135,7 @@ class ChangedAnswerTest(Sending):
         self.step(NOW + timedelta(hours=1, minutes=10))
         self.assertEqual(len(self.fake.edits), 2)
 
-    def test_an_answer_by_telegram_needs_no_edit_until_it_changes(self):
+    def test_an_answer_by_telegram_is_edited_once_then_again_when_it_changes(self):
         a = self.put()
         self.step()
         d = core.get_item(core.load(self.path), a)["factory"]["decisions"][0]
@@ -1114,12 +1143,30 @@ class ChangedAnswerTest(Sending):
             decisions.answer(self.path, a, "Q1", NOW, "telegram", option="b",
                              digest=decisions.digest(d), expect_open=True)
         self.step(NOW + timedelta(minutes=5))
-        self.assertEqual(self.fake.edits, [])
+        self.assertEqual(len(self.fake.edits), 1)        # the reader's edit may have failed
+        self.assertIn("Answered: Option b.", self.fake.edits[0]["text"])
         entry = self.state["notified"]["decisions"][f"{a}:Q1"]
         self.assertEqual((entry["closed"], entry["answerAt"]), (True, store.iso(NOW)))
+        self.step(NOW + timedelta(minutes=10))
+        self.assertEqual(len(self.fake.edits), 1)
         self.change(a, "a", NOW + timedelta(hours=1))
         self.step(NOW + timedelta(hours=1, minutes=5))
-        self.assertEqual(len(self.fake.edits), 1)
+        self.assertEqual(len(self.fake.edits), 2)
+
+    def test_a_settled_edit_the_reader_already_made_counts_as_done(self):
+        a = self.put()
+        self.step()
+        d = core.get_item(core.load(self.path), a)["factory"]["decisions"][0]
+        with core.write_lock(self.path):
+            decisions.answer(self.path, a, "Q1", NOW, "telegram", option="b",
+                             digest=decisions.digest(d), expect_open=True)
+        self.fake.fail_next("editMessageText", 400, "Bad Request: message is not modified")
+        self.step(NOW + timedelta(minutes=5))
+        self.assertEqual(self.fake.edits, [])
+        self.assertTrue(self.state["notified"]["decisions"][f"{a}:Q1"]["closed"])
+        self.assertIsNone(self.state["notified"]["error"])
+        self.step(NOW + timedelta(minutes=10))
+        self.assertEqual(self.fake.edits, [])
 
 
 class BoardEntryTest(Sending):
@@ -1375,11 +1422,12 @@ class SecondRoundSendTest(Sending):
         for n in range(10):
             self.put()
         self.step(NOW + timedelta(minutes=10))     # ten new ones: the refused key is not reached
-        self.assertEqual(self.state["notified"]["error"], "sending to Telegram: bad-request")
+        self.assertEqual(self.state["notified"]["error"],
+                         "sending to Telegram: 400 Bad Request: no")
         self.fake.fail_next("sendMessage", 400, "Bad Request: no")
         self.step(NOW + timedelta(minutes=20))
         self.assertEqual([e["reason"] for e in self.logged("notify-failed")],
-                         ["sending to Telegram: bad-request"])
+                         ["sending to Telegram: 400 Bad Request: no"])
 
     def test_the_stop_is_read_after_the_sleep(self):
         for n in range(3):

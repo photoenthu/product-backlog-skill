@@ -701,14 +701,26 @@ def machine_stopped():
 
 
 def set_machine_stop(by: str, now: datetime | None = None) -> dict:
-    """Stop every factory on this computer. Creates the machine folder."""
+    """Stop every factory on this computer. Creates the machine folder. When
+    the stop cannot be written whole (a full disk), an empty `stop` file is
+    made instead, or one there is emptied: it reads as stopped too (by
+    "file"). Raises only when that fails as well."""
     if machine_escaped():
         raise RuntimeError(f"refusing to write the machine's stop file: {NO_REAL_RUNS_ENV} "
                            f"is set and {MACHINE_ENV} is not")
     directory = machine_dir()
     directory.mkdir(parents=True, exist_ok=True)
     info = {"at": iso(now or now_utc()), "by": by}
-    write_json(directory / "stop", info)
+    target = directory / "stop"
+    try:
+        write_json(target, info)
+    except OSError:
+        try:
+            target.with_name(target.name + ".tmp").unlink()     # what the write left
+        except OSError:
+            pass
+        with open(target, "w", encoding="utf-8"):            # creates, or empties one there
+            pass
     return info
 
 

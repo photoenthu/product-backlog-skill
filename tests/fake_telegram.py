@@ -5,8 +5,8 @@ the methods the factory uses. Point a secret's "api" at `.api`. Call `.stop()`
 in a clean-up, so that no thread or port outlives the test.
 
 It records only what it accepted: `.sent` (every sendMessage, with the
-message_id it was given), `.edits` (every editMessageText) and `.answers`
-(every answerCallbackQuery). A request whose token is not the one the fake
+message_id it was given), `.edits` (every editMessageText), `.answers`
+(every answerCallbackQuery) and `.commands` (every setMyCommands). A request whose token is not the one the fake
 was created with is answered 401 and recorded nowhere. Nothing is logged.
 
 The limits are the ones Telegram documents: a message holds 1 to 4,096
@@ -37,6 +37,7 @@ class FakeTelegram:
         self.sent = []
         self.edits = []
         self.answers = []
+        self.commands = []
         self.conflict = False
         # When set, a getUpdates that arrives while another one is waiting is
         # refused with 409, as Telegram is reported to do, and a getUpdates
@@ -268,6 +269,16 @@ class FakeTelegram:
                                     "expired or query ID is invalid")
         with self._cond:
             self.answers.append(dict(params))
+        return self._ok(True)
+
+    def _m_setMyCommands(self, params):
+        commands = params.get("commands")
+        if not (isinstance(commands, list) and all(
+                isinstance(c, dict) and isinstance(c.get("command"), str)
+                and isinstance(c.get("description"), str) for c in commands)):
+            return self._error(400, "Bad Request: can't parse commands JSON object")
+        with self._cond:
+            self.commands.append(dict(params))
         return self._ok(True)
 
     def _m_deleteMessage(self, params):

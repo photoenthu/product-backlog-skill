@@ -1184,6 +1184,41 @@ class FactoryTelegramCliTest(_Cli):
         line = next(l for l in self.ok("status").splitlines() if l.startswith("telegram:"))
         self.assertEqual(line, "telegram: on, @factory_test_bot")
 
+    def test_factory_status_names_a_reader_that_has_not_read_for_too_long(self):
+        self.notify("on")
+        self.put_secret()
+        self.put_plist()
+        state = self.path.parent / "factory" / "state.json"
+        state.write_text(json.dumps({"lastTick": "2026-01-01T00:00:00Z"}))
+        line = next(l for l in self.ok("status").splitlines() if l.startswith("telegram:"))
+        self.assertEqual(line, "telegram: on, @factory_test_bot; no read yet")
+        (self.machine / "telegram-state.json").write_text(json.dumps(
+            {"readAt": "2026-01-01T00:00:00Z"}))
+        line = next(l for l in self.ok("status").splitlines() if l.startswith("telegram:"))
+        self.assertRegex(line, r"^telegram: on, @factory_test_bot; no read for \d+ minutes$")
+
+    def test_factory_status_json_carries_no_token_and_no_id(self):
+        self.notify("on")
+        self.put_secret()
+        (self.machine / "telegram-state.json").write_text(json.dumps(
+            {"readAt": "2026-01-01T00:00:00Z"}))
+        state = self.path.parent / "factory" / "state.json"
+        state.write_text(json.dumps({"notified": {
+            "decisions": {}, "alerts": {}, "error": "sending to Telegram: 403 Forbidden:\x1b[2J "
+                                                   "bot was blocked by the user"}}))
+        shown = self.status()["telegram"]
+        self.assertEqual(sorted(shown), ["bot", "error", "on", "readAt", "readError",
+                                         "readerError", "readerInstalled", "refused", "setUp",
+                                         "silent"])
+        self.assertEqual((shown["on"], shown["setUp"], shown["bot"], shown["readAt"]),
+                         (True, True, "factory_test_bot", "2026-01-01T00:00:00Z"))
+        self.assertEqual(shown["error"], "sending to Telegram: 403 Forbidden: [2J bot was "
+                                         "blocked by the user")
+        text = json.dumps(shown)
+        self.assertNotIn(TOKEN.split(":")[1], text)
+        for number in ("4242", "123456789"):
+            self.assertNotIn(number, text)
+
     def test_factory_status_cleans_the_stop_files_words(self):
         self.ok("enable")
         self.machine.mkdir(exist_ok=True)

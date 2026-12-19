@@ -773,6 +773,33 @@ class MachineStopTest(_Machine):
         (self.machine / "stop").mkdir(parents=True)
         self.assertEqual(store.stopped(self.path), {"at": None, "by": "file", "everywhere": True})
 
+    def test_a_stop_that_cannot_be_written_whole_leaves_an_empty_stop_file(self):
+        full = OSError(errno.ENOSPC, "No space left on device")
+        self.machine.mkdir()
+        (self.machine / "stop.tmp").write_text("{")             # what a failed write leaves
+        with mock.patch.object(store, "write_json", side_effect=full):
+            store.set_machine_stop("telegram")
+        self.assertEqual((self.machine / "stop").read_bytes(), b"")
+        self.assertFalse((self.machine / "stop.tmp").exists())
+        self.assertEqual(store.machine_stopped(), {"at": None, "by": "file"})
+
+    def test_an_old_stop_file_is_emptied_when_the_new_one_cannot_be_written(self):
+        self.machine.mkdir()
+        (self.machine / "stop").write_text("{not json at all, but a stop")
+        with mock.patch.object(store, "write_json",
+                               side_effect=OSError(errno.ENOSPC, "full")):
+            store.set_machine_stop("telegram")
+        self.assertEqual((self.machine / "stop").read_bytes(), b"")
+        self.assertIsNotNone(store.machine_stopped())
+
+    def test_it_raises_only_when_the_empty_file_cannot_be_made_either(self):
+        self.machine.mkdir()
+        with mock.patch.object(store, "write_json",
+                               side_effect=OSError(errno.ENOSPC, "full")), \
+                mock.patch("builtins.open", side_effect=OSError(errno.EROFS, "read-only")):
+            with self.assertRaises(OSError):
+                store.set_machine_stop("telegram")
+
     def test_set_creates_the_folder(self):
         store.set_machine_stop("telegram")
         self.assertIsNotNone(store.machine_stopped())

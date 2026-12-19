@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -32,6 +32,7 @@ import factory_telegram as telegram  # noqa: E402
 # installed it. Installed jobs run that file: if its text changed,
 # LAUNCHER_VERSION would have to move and every job would read "out of date".
 LAUNCHER_SHA256 = "f345d1f0f188a55c159225a93b2b42893cee11370c15e91c5bce29551a47d843"
+QUIET_NOW = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)   # doctor's clock, patched
 SECRET = {"version": 1, "token": "123456789:AAH-fake_TOKEN-for-tests-only-0123", "senderId": 4242,
           "chatId": 4242, "botUsername": "factory_test_bot"}
 
@@ -866,6 +867,93 @@ class ReaderJobTest(Project):
                          "installed, but its plist cannot be read")
 
 
+class NoRealLaunchctlTest(Project):
+    """In a test process (BACKLOG_FACTORY_NO_REAL_RUNS set), the default
+    `run` never reaches launchctl and no job file is written or removed:
+    a naive test must not unload the maintainer's live jobs. A fake
+    launchctl first on PATH records any call that gets through."""
+
+    def setUp(self):
+        super().setUp()
+        self.assertTrue(os.environ.get(store.NO_REAL_RUNS_ENV))
+        bin_dir = Path(self._dir.name).resolve() / "bin"
+        bin_dir.mkdir()
+        self.called = Path(self._dir.name).resolve() / "launchctl-called"
+        fake = bin_dir / "launchctl"
+        fake.write_text(f"#!/bin/sh\necho \"$@\" >> '{self.called}'\n")
+        fake.chmod(0o755)
+        self._path_before = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{bin_dir}{os.pathsep}{self._path_before}"
+        telegram.save_secret({"version": 1, "token": "123:abc", "senderId": 1, "chatId": 1,
+                              "botUsername": "b", "api": "http://127.0.0.1:9"})
+        # Files a call that got through would remove: they must stay.
+        agents = self.home / "Library" / "LaunchAgents"
+        agents.mkdir(parents=True)
+        self.reader_plist = agents / (install.READER_LABEL + ".plist")
+        self.reader_plist.write_bytes(plistlib.dumps(install.reader_plist(self.path)))
+        self.job_plist = install.plist_path(self.path, self.home)
+        self.job_plist.write_bytes(plistlib.dumps(install.plist(self.path)))
+
+    def tearDown(self):
+        os.environ["PATH"] = self._path_before
+        super().tearDown()
+
+    def files(self):
+        found = sorted(str(p) for p in Path(self._dir.name).resolve().rglob("*")
+                       if p.is_file() and p != self.called)
+        return found, {f: Path(f).read_bytes() for f in found}
+
+    def test_the_default_run_is_refused_before_any_file_or_launchctl(self):
+        calls = {
+            "install_reader": lambda: install.install_reader(home=self.home,
+                                                             backlog_path=self.path),
+            "uninstall_reader": lambda: install.uninstall_reader(home=self.home),
+            "install": lambda: install.install(self.path, home=self.home),
+            "uninstall": lambda: install.uninstall(self.path, home=self.home),
+            "reader_check": lambda: install.reader_check(home=self.home),
+            "reader_status": lambda: install.reader_status(home=self.home),
+        }
+        for name, call in calls.items():
+            with self.subTest(name):
+                before = self.files()
+                with self.assertRaises(RuntimeError) as caught:
+                    call()
+                self.assertIn(store.NO_REAL_RUNS_ENV, str(caught.exception))
+                self.assertEqual(self.files(), before)
+                self.assertFalse(self.called.exists())
+
+    def test_the_cli_refuses_too(self):
+        import subprocess as sp
+        env = dict(os.environ, HOME=str(self.home))
+        for argv in (["factory", "telegram", str(self.path), "uninstall"],
+                     ["factory", "telegram", str(self.path), "install"],
+                     ["factory", "launchd", str(self.path), "uninstall"],
+                     ["factory", "launchd", str(self.path), "install"]):
+            with self.subTest(argv=argv[1:4:2]):
+                before = self.files()
+                done = sp.run([sys.executable, str(SCRIPTS / "backlog.py")] + argv,
+                              capture_output=True, text=True, env=env, timeout=60)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertEqual(self.files(), before)
+                self.assertFalse(self.called.exists())
+
+    def test_a_fake_run_still_works(self):
+        calls = []
+        install.uninstall_reader(run=fake_run(calls), home=self.home)
+        self.assertEqual(calls[0][:2], ["launchctl", "bootout"])
+        self.assertFalse(self.reader_plist.exists())
+
+
+class JobStateTest(unittest.TestCase):
+    def test_launchctls_words_are_one_line(self):
+        state, code, signal, number = install._job_state(
+            "\tstate = spawn\x1b[2Jscheduled\x07\u2028x\n"
+            "\tlast terminating signal = Kill\x1b]0;t\x07ed: 9\n")
+        for text in (state, signal):
+            self.assertNotRegex(text, "[\x00-\x1f\x7f\u2028]")
+        self.assertEqual(number, 9)
+
+
 class ReaderLauncherTrimTest(unittest.TestCase):
     """The reader's launcher trims telegram.log beside it before it execs,
     with the tick's limits, so a backlog.py that fails at import cannot grow
@@ -1042,12 +1130,63 @@ class TelegramDoctorTest(DoctorBase):
         telegram.update_reader_state(lambda state: state.update(readerError=None))
         self.assertTrue(self.doctor()["telegram"]["ok"])
         for key, text in (("error", "sending to Telegram: unauthorized"),
+                          ("error", "sending to Telegram: 401 Unauthorized"),
                           ("readError", "reading Telegram: unauthorized")):
             with self.subTest(key=key):
                 state = store.load_state(self.path)
                 state["notified"] = {"decisions": {}, "alerts": {}, key: text}
                 store.save_state(self.path, state)
                 self.assertFalse(self.doctor()["telegram"]["ok"])
+
+    def test_a_blocked_bot_is_named_by_telegrams_own_words(self):
+        telegram.save_secret(SECRET)
+        self.notify("on")
+        state = store.load_state(self.path)
+        state["notified"] = {"decisions": {}, "alerts": {},
+                             "error": "sending to Telegram: 403 Forbidden: bot was blocked "
+                                      "by the user"}
+        store.save_state(self.path, state)
+        check = self.doctor()["telegram"]
+        self.assertIn("last send error: sending to Telegram: 403 Forbidden: bot was blocked "
+                      "by the user", check["detail"])
+
+    def silence(self, read_at, installed, ticked=True):
+        telegram.save_secret(SECRET)
+        self.notify("on")
+        if installed:
+            install.install_reader(run=fake_run([]), home=self.home, backlog_path=self.path)
+        state = store.load_state(self.path)
+        state["lastTick"] = store.iso(QUIET_NOW) if ticked else None
+        store.save_state(self.path, state)
+        telegram.update_reader_state(lambda s: s.update(
+            readAt=None if read_at is None else store.iso(read_at)))
+        with mock.patch.object(store, "now_utc", return_value=QUIET_NOW):
+            return self.doctor()["telegram"]
+
+    def test_a_silent_reader_job_fails_after_fifteen_minutes(self):
+        check = self.silence(QUIET_NOW - timedelta(minutes=14), installed=True)
+        self.assertTrue(check["ok"], check)
+        self.assertNotIn("no read", check["detail"])
+        check = self.silence(QUIET_NOW - timedelta(minutes=20), installed=True)
+        self.assertFalse(check["ok"])
+        self.assertIn("no read for 20 minutes", check["detail"])
+
+    def test_with_no_reader_job_a_silence_of_three_ticks_is_a_note(self):
+        cfg = store.load_config(self.path)
+        cfg["tickMinutes"] = 10
+        store.save_config(self.path, cfg)
+        check = self.silence(QUIET_NOW - timedelta(minutes=25), installed=False)
+        self.assertNotIn("no read", check["detail"])
+        check = self.silence(QUIET_NOW - timedelta(minutes=31), installed=False)
+        self.assertTrue(check["ok"], check)
+        self.assertIn("no read for 31 minutes", check["detail"])
+
+    def test_no_read_yet_once_the_project_ticked(self):
+        check = self.silence(None, installed=True)
+        self.assertFalse(check["ok"])
+        self.assertIn("no read yet", check["detail"])
+        check = self.silence(None, installed=True, ticked=False)
+        self.assertNotIn("no read", check["detail"])
 
     def test_refused_sends_are_counted(self):
         telegram.save_secret(SECRET)

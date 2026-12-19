@@ -4546,7 +4546,8 @@ class JobHoldBoundTest(Engine):
 
 
 class TelegramReadTest(Project):
-    """With notify.telegram on, a tick reads Telegram once and a run's
+    """With notify.telegram on, a tick reads Telegram (again while a read
+    handled a full batch, at most factory.TICK_READS_MAX times) and a run's
     heartbeat at most once a minute. Neither changes an outcome. With it off,
     neither touches the client."""
 
@@ -4593,6 +4594,33 @@ class TelegramReadTest(Project):
         self.assertEqual(store.machine_stopped(), {"at": store.iso(NOW), "by": "telegram"})
         self.assertEqual(len(self.fake.sent), 1)
         self.assertEqual(self.failed(), [])
+
+    def test_a_stop_behind_a_hundred_and_fifty_updates_is_read_in_one_tick(self):
+        for n in range(150):
+            self.fake.push_message(999, 999, f"hello {n}")
+        self.fake.push_message(4242, 4242, "/stop")
+        with self.reads() as read:
+            self.tick()
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(store.machine_stopped(), {"at": store.iso(NOW), "by": "telegram"})
+        self.assertEqual(telegram.load_reader_state()["readAt"], store.iso(NOW))
+        self.assertEqual(self.failed(), [])
+
+    def test_a_tick_reads_ten_full_batches_at_most(self):
+        with mock.patch.object(telegram, "read_once",
+                               return_value={"handled": 100, "error": None}) as read:
+            self.tick()
+        self.assertEqual(read.call_count, factory.TICK_READS_MAX)
+        self.assertEqual(factory.TICK_READS_MAX, 10)
+
+    def test_a_failed_or_stopped_read_is_not_repeated(self):
+        for found in ({"handled": 100, "error": "network"},
+                      {"handled": 100, "error": None, "stopped": True},
+                      {"handled": 99, "error": None}):
+            with self.subTest(found=found):
+                with mock.patch.object(telegram, "read_once", return_value=found) as read:
+                    self.tick()
+                self.assertEqual(read.call_count, 1)
 
     def test_a_clean_read_of_the_tick_forgets_the_readers_error(self):
         telegram.update_reader_state(lambda state: state.update(
@@ -4762,7 +4790,8 @@ class TelegramReadTest(Project):
 
 class TelegramSendTest(Project):
     """The tick's last step sends what should have been said, after _tick
-    returned and before the state is saved. It never changes an outcome."""
+    returned and the state was saved (it is saved again after). It never
+    changes an outcome."""
     failed = TelegramReadTest.failed
 
     def setUp(self):
@@ -4812,14 +4841,18 @@ class TelegramSendTest(Project):
         obj = core.get_item(core.load(self.path), self.b)["factory"]
         self.assertEqual((obj["decisions"][0]["answer"]["via"], obj["stage"]),
                          ("telegram", "build"))
-        self.assertEqual(len(self.fake.edits), 1)               # the reader's own edit
+        # The reader's own edit, then the send step's settled edit (the
+        # reader's may have failed), then nothing more.
+        self.assertEqual(len(self.fake.edits), 2)
         self.assertTrue(self.fake.edits[0]["text"].endswith(
             "Answered: JSON (by you, on Telegram)"))
+        self.assertIn("Answered:", self.fake.edits[1]["text"])
+        self.assertNotIn("reply_markup", self.fake.edits[1])
         entry = self.state()["notified"]["decisions"][f"{self.b}:Q1"]
         self.assertTrue(entry["closed"])
         with self.no_sleep():
             self.tick(now=NOW + timedelta(minutes=10))
-        self.assertEqual((len(self.fake.sent), len(self.fake.edits)), (1, 1))
+        self.assertEqual((len(self.fake.sent), len(self.fake.edits)), (1, 2))
         self.assertEqual(self.failed(), [])
 
     def test_a_tick_that_ran_sends_after_the_run(self):
@@ -4840,7 +4873,8 @@ class TelegramSendTest(Project):
 
         def step(*args, **kw):
             order.append("send")
-            self.assertIsNone(store.load_state(self.path)["lastOutcome"])  # not saved yet
+            # Saved first, so a state that cannot be saved sends nothing.
+            self.assertEqual(store.load_state(self.path)["lastOutcome"], "ran")
             return real(*args, **kw)
 
         with mock.patch.object(factory_notify, "send_step", side_effect=step):
@@ -4860,7 +4894,20 @@ class TelegramSendTest(Project):
         telegram.secret_path().unlink()
         self.assertEqual(self.tick()["outcome"], "idle")
         self.assertEqual(self.fake.sent, [])
-        self.assertFalse(telegram.reader_state_path().exists())
+        # The stopped and the switched-off ticks still read (a /stop must be
+        # seen): that read is noted in readAt, and nothing else was handled.
+        reader = telegram.load_reader_state()
+        self.assertEqual((reader["readAt"], reader["offset"]), (store.iso(NOW), None))
+
+    def test_a_state_that_cannot_be_saved_sends_nothing(self):
+        import errno
+        full = OSError(errno.ENOSPC, "No space left on device")
+        for minutes in (0, 10, 20):
+            with mock.patch.object(store, "save_state", side_effect=full):
+                with self.assertRaises(OSError):
+                    self.tick(now=NOW + timedelta(minutes=minutes))
+        self.assertEqual(self.fake.sent, [])
+        self.assertEqual(self.fake.edits, [])
 
     def test_a_tick_whose_tick_raised_does_not_send(self):
         with mock.patch.object(factory, "_admit", side_effect=core.BacklogError("broken")):

@@ -70,8 +70,14 @@ _HEX8_RE = re.compile(r"^[0-9a-f]{8}$")
 # offset: the next update id to ask for; offsetAt: when it last moved;
 # stopsApplied: {"<update id>": at} of the /stop updates already applied.
 # readerError: {"kind", "at"} of the reader job's standing read error, else None.
+# readAt: when a read last completed without an error (written at most once
+# a READ_AT_EVERY), else None: a reader that has gone quiet shows.
 EMPTY_READER_STATE = {"version": 1, "offset": None, "offsetAt": None, "projects": {},
-                      "measured": None, "test": None, "stopsApplied": {}, "readerError": None}
+                      "measured": None, "test": None, "stopsApplied": {}, "readerError": None,
+                      "readAt": None}
+READ_AT_EVERY = timedelta(minutes=1)
+LINK_PREVIEW_OFF = {"is_disabled": True}    # every message and edit: nothing unfolds a link
+SHOWN_METHODS = ("sendMessage", "editMessageText")
 
 
 # ------------------------------------------------------------------ secret ----
@@ -251,7 +257,8 @@ def _cut(text: str) -> str:
 
 def call(secret: dict, method: str, params=None, timeout=10):
     """POST `params` as JSON to <api or https://api.telegram.org>/bot<token>/<method>
-    and return the `result` of an ok reply. Anything else raises
+    and return the `result` of an ok reply (a sendMessage or an
+    editMessageText always with link previews off). Anything else raises
     TelegramError: 401 unauthorized, 409 conflict, 429 flood (with
     `retry_after`), 400 bad-request, a failed connection or a time-out
     network, everything else other (a redirect, a reply that is not JSON or
@@ -283,6 +290,8 @@ def call(secret: dict, method: str, params=None, timeout=10):
                                      "fragment")
     if not isinstance(method, str) or not _METHOD_RE.fullmatch(method):
         raise TelegramError("other", "the method must be a plain name")
+    if method in SHOWN_METHODS:
+        params = dict(params or {}, link_preview_options=dict(LINK_PREVIEW_OFF))
     url = f"{api.rstrip('/')}/bot{token}/{method}"
     body = json.dumps(params or {}).encode("utf-8")
     request = urllib.request.Request(url, data=body, method="POST",
@@ -401,8 +410,9 @@ def _clean_reader_state(data) -> dict:
     for key in ("measured", "test"):
         if isinstance(data.get(key), dict):
             state[key] = data[key]
-    if isinstance(data.get("offsetAt"), str):
-        state["offsetAt"] = data["offsetAt"]
+    for key in ("offsetAt", "readAt"):
+        if isinstance(data.get(key), str):
+            state[key] = data[key]
     applied = data.get("stopsApplied")
     for key, at in (applied.items() if isinstance(applied, dict) else ()):
         if isinstance(key, str) and key.isdigit() and key.isascii() and isinstance(at, str):
@@ -794,13 +804,17 @@ def _commit(path: Path, line: str, now: datetime) -> None:
 
 
 def _is_stop(text, username) -> bool:
+    """Whether a message is the /stop command: its first word is /stop, or
+    /stop@<this bot>, in any case; words after it are allowed. /stopx and
+    /stop@<another bot> are not."""
     if not isinstance(text, str):
         return False
-    command = text.strip()
+    words = text.strip().split()
+    command = words[0].lower() if words else ""
     if command == "/stop":
         return True
     name = command[len("/stop@"):] if command.startswith("/stop@") else ""
-    return bool(name) and isinstance(username, str) and name.lower() == username.lower()
+    return bool(name) and isinstance(username, str) and name == username.lower()
 
 
 def _message(secret: dict, message: dict, now: datetime):
@@ -988,7 +1002,68 @@ def read_once(now: datetime, wait: int = 0, timeout=None, end_on_stop: bool = Fa
         return found
     except OSError:
         return {"handled": handled, "error": "io"}
+    _note_read(now)
     return {"handled": handled, "error": None}
+
+
+def _note_read(now: datetime) -> None:
+    """Record in readAt that a read completed without an error, at most once
+    a READ_AT_EVERY; the offset and everything else are left as they are.
+    Bookkeeping: a state that cannot be written changes nothing of the
+    read."""
+    try:
+        if not _recently(load_reader_state().get("readAt"), now, READ_AT_EVERY):
+            def change(state):
+                if not _recently(state.get("readAt"), now, READ_AT_EVERY):
+                    state["readAt"] = store.iso(now)
+            update_reader_state(change)
+    except (OSError, RuntimeError):
+        pass
+
+
+def _recently(at, now: datetime, within: timedelta) -> bool:
+    """Whether the stored time `at` is less than `within` before `now` (and
+    not after it, beyond CLOCK_AHEAD_MINUTES)."""
+    try:
+        age = now - store.parse_iso(at)
+    except (TypeError, ValueError):
+        return False
+    return -timedelta(minutes=CLOCK_AHEAD_MINUTES) <= age < within
+
+
+READER_QUIET = timedelta(minutes=15)     # with the reader job installed
+TICKS_QUIET = 3                          # tick intervals, with the job absent (ticks read)
+
+
+def read_silence(read_at, now: datetime, threshold: timedelta, ticked: bool):
+    """How long no read has completed: the whole minutes since `read_at`
+    (the reader state's readAt) when it is `threshold` or older; "never"
+    when there is no readAt though the project has `ticked` (a read was
+    due); else None (reads are coming in)."""
+    try:
+        age = now - store.parse_iso(read_at)
+    except (TypeError, ValueError):
+        return "never" if ticked else None
+    if age < threshold:
+        return None
+    return max(int(age.total_seconds() // 60), 0)
+
+
+def reader_silence(cfg: dict, state, now: datetime, installed: bool):
+    """read_silence for a project with notify.telegram on and a bot set up:
+    the threshold is READER_QUIET with the reader job `installed`, else
+    TICKS_QUIET of the project's tick intervals (its ticks read); `state`
+    is the project's state (lastTick says whether it has ticked)."""
+    threshold = (READER_QUIET if installed
+                 else timedelta(minutes=cfg["tickMinutes"] * TICKS_QUIET))
+    ticked = isinstance(state, dict) and bool(state.get("lastTick"))
+    return read_silence(load_reader_state().get("readAt"), now, threshold, ticked)
+
+
+def silence_words(silent) -> str:
+    """read_silence's answer in words: "no read for N minutes", or "no read
+    yet"."""
+    return "no read yet" if silent == "never" else f"no read for {silent} minutes"
 
 
 POLL_WAIT = 50                      # seconds getUpdates waits for something to arrive

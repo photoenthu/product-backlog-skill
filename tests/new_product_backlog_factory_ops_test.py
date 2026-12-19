@@ -361,7 +361,7 @@ class StatusTest(Project):
         status = factory.status(self.path, NOW)
         self.assertEqual(sorted(status), ["blackout", "board", "budget", "config", "daily",
                                           "days", "decisions", "now", "precedents", "recent",
-                                          "review", "state", "stopped"])
+                                          "review", "state", "stopped", "telegram"])
         self.assertEqual(status["decisions"], {
             "mode": "off", "open": 0, "overdue": 0,
             "shares": {"recommended": {"agreed": 0, "total": 0},
@@ -374,6 +374,10 @@ class StatusTest(Project):
         self.assertEqual(status["config"], store.DEFAULT_CONFIG)
         self.assertEqual(status["state"], store.EMPTY_STATE)
         self.assertIsNone(status["stopped"])
+        self.assertEqual(status["telegram"], {
+            "on": False, "setUp": False, "bot": None, "error": None, "readError": None,
+            "readerError": None, "refused": 0, "readAt": None, "readerInstalled": False,
+            "silent": None})
         self.assertEqual(status["blackout"], {"active": False, "until": None, "next": None})
         self.assertEqual((status["board"], status["recent"], status["days"]), ({}, [], {}))
         self.assertFalse(store.factory_dir(self.path).exists())      # it creates nothing

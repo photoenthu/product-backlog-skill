@@ -621,8 +621,8 @@ def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=Non
     "buttons" (with "digest" for a decision, "day" for the digest); "edit"
     carries "messageId" and "text"; "forget" carries a "text" and
     "messageId" when the message is edited first. The rest change only
-    state["notified"]: "close" (settled on Telegram: the reader already
-    edited it), "hold-back" (first seen during quiet hours), "mark" (said
+    state["notified"]: "close" (settled, with no message to edit),
+    "hold-back" (first seen during quiet hours), "mark" (said
     without a message), "unquiet" (quietSeen emptied) and "unrefuse" (a
     refused send whose subject is gone or said). An edit of a settled
     decision, and a close, carry the answer's "answerAt".
@@ -630,7 +630,8 @@ def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=Non
     The rules. An open decision with no entry, or whose entry's digest
     differs, is sent (the old message is edited to REPLACED first). A
     settled decision whose message still has buttons is edited to
-    settled_text. An entry whose decision is gone, or no longer waits at
+    settled_text, one settled on Telegram too (the reader's edit may have
+    failed). An entry whose decision is gone, or no longer waits at
     decide, is edited to GONE and forgotten. A closed message whose decision
     has an answer of another time (changed) is edited again. A send
     Telegram refused (notified["refused"]) is tried last. An alert is sent once and
@@ -685,10 +686,13 @@ def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=Non
                         and entry["messageId"] is not None):
                     edits.append(edit)
                 continue
-            if decision["answer"].get("via") == "telegram" or entry["messageId"] is None:
+            if entry["messageId"] is None:
                 book.append({"do": "close", "key": name, "kind": "decision",
                              "answerAt": answer_at})
             else:
+                # Settled on Telegram too: the reader's own edit is only the
+                # fast first version, and it may have failed. A 400 "message
+                # is not modified" counts as done.
                 edits.append(edit)
             continue
         if entry["closed"] or entry["messageId"] is None:
@@ -820,6 +824,20 @@ def repaired(state: dict) -> dict:
     return notified
 
 
+def failure_reason(error) -> str:
+    """Why a call failed, as kept in notified["error"]: "sending to
+    Telegram: " and the HTTP status with Telegram's description ("403
+    Forbidden: bot was blocked by the user") when Telegram answered, else
+    the error's kind; one line (store.one_line), never the token (the
+    client scrubbed it)."""
+    status = getattr(error, "status", None)
+    if _whole(status):
+        words = f"{status} {getattr(error, 'description', '')}"
+    else:
+        words = str(getattr(error, "kind", "other"))
+    return store.one_line(f"sending to Telegram: {words}", REASON_MAX + 40)
+
+
 def failed(backlog_path, state: dict, now, reason) -> None:
     """Record why a send step stopped: state["notified"]["error"], with one
     notify-failed event when the reason changes. None clears it."""
@@ -850,7 +868,8 @@ def _same_bot(path: Path, notified: dict, bot, now) -> None:
 
 def send_step(backlog_path, cfg: dict, state: dict, now, client=None, sleep=None):
     """The tick's last step: say what should have been said. Called by
-    factory.tick after _tick returned and before the state is saved, so it
+    factory.tick after _tick returned and its state was saved (a state that
+    cannot be saved sends nothing), and the state is saved again after it, so it
     holds the tick lock only (never the write lock, never the machine's run
     slot); the backlog is loaded read-only.
 
@@ -908,7 +927,7 @@ def send_step(backlog_path, cfg: dict, state: dict, now, client=None, sleep=None
         # do not take it for something new.
         notified["pending"] = [a["key"] for a in actions if a["do"] == "send"
                                and a["kind"] in ("decision", "alert")][-QUIET_SEEN_MAX:]
-    calls, error, refused = 0, None, 0
+    calls, error, refused, refusal = 0, None, 0, None
     for action in actions:
         if not _networked(action):
             _record(notified, action, now, None)
@@ -924,10 +943,11 @@ def send_step(backlog_path, cfg: dict, state: dict, now, client=None, sleep=None
             result = _carry_out(client, secret, action)
         except telegram.TelegramError as e:
             if e.kind != "bad-request":
-                error = f"sending to Telegram: {e.kind}"
+                error = failure_reason(e)
                 break
             if action["do"] == "send":  # skipped this tick, tried last on the next
                 notified["refused"][action["key"]] = store.iso(now)
+                refusal = failure_reason(e)
                 refused += 1
                 if refused >= REFUSED_MAX:
                     break               # a wrong chat or a blocked bot refuses them all
@@ -939,6 +959,6 @@ def send_step(backlog_path, cfg: dict, state: dict, now, client=None, sleep=None
     if error is None and notified["refused"]:
         # Kept while a refused send waits, so the event is written once per
         # reason, not again whenever a tick does not reach that send.
-        error = "sending to Telegram: bad-request"
+        error = refusal or notified.get("error") or "sending to Telegram: bad-request"
     failed(path, state, now, error)
     return {"calls": calls, "error": error}

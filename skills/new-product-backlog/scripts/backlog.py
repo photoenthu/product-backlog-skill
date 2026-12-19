@@ -169,34 +169,30 @@ def _daily_lines(status: dict) -> list:
 
 def _telegram_line(status: dict, path) -> list:
     """The `telegram:` line of `factory status`, while this project's
-    notify.telegram is on: the bot, or that none is set up, the sends
-    Telegram refuses, the last send and read errors and the reader job's
-    standing read error (only while its plist is installed; launchctl is
-    not asked). Every text read from a file is one line. The
-    client is imported only then."""
-    if (status["config"].get("notify") or {}).get("telegram") != "on":
+    notify.telegram is on, built from status["telegram"] alone
+    (factory.telegram_status): the bot, or that none is set up, the sends
+    Telegram refuses, the last send and read errors, the reader job's
+    standing read error, and how long no read has completed when that is
+    too long."""
+    shown = status.get("telegram") or {}
+    if not shown.get("on"):
         return []
-    import factory_install
-    import factory_store
     import factory_telegram
-    one_line = factory_store.one_line
-    secret = factory_telegram.load_secret()
     where = path if path is not None else "<path>"
-    if secret is None:
+    if not shown.get("setUp"):
         line = f"telegram: on, but no bot is set up; run: factory telegram {where} setup"
     else:
-        line = f"telegram: on, @{one_line(secret.get('botUsername')) or '(name unknown)'}"
-    notified = status["state"].get("notified")
-    notified = notified if isinstance(notified, dict) else {}
-    refused = notified.get("refused")
-    if isinstance(refused, dict) and refused:
-        line += f"; {len(refused)} send{'s' if len(refused) != 1 else ''} refused by Telegram"
+        line = f"telegram: on, @{shown.get('bot') or '(name unknown)'}"
+    refused = shown.get("refused") or 0
+    if refused:
+        line += f"; {refused} send{'s' if refused != 1 else ''} refused by Telegram"
     for key, name in (("error", "last send error"), ("readError", "last read error")):
-        if isinstance(notified.get(key), str):
-            line += f"; {name}: {one_line(notified[key], 300)}"
-    error = factory_install.reader_error()     # None while no reader job is installed
-    if error is not None:
-        line += f"; the reader's reads fail: {error[1]}"
+        if shown.get(key):
+            line += f"; {name}: {shown[key]}"
+    if shown.get("readerError"):
+        line += f"; the reader's reads fail: {shown['readerError']}"
+    if shown.get("silent") is not None:
+        line += f"; {factory_telegram.silence_words(shown['silent'])}"
     return [line]
 
 

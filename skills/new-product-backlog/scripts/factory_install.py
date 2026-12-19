@@ -256,9 +256,23 @@ def job(backlog_path) -> dict:
                  claude=factory_runner.find_binary())
 
 
+def _no_real_launchctl(run, what: str) -> None:
+    """Raise RuntimeError in a test process (store.NO_REAL_RUNS_ENV set)
+    that left `run` at the real subprocess.run: such a call would reach the
+    real launchctl and the real job files (the label of the reader job is
+    the same on every computer). Called before any file is written, removed
+    or read and before launchctl; only a refusal that reads (no bot is set
+    up) or a plist that is not there may come first. A test passes a fake
+    `run`."""
+    if os.environ.get(store.NO_REAL_RUNS_ENV) and run is subprocess.run:
+        raise RuntimeError(f"refusing to {what} with the real launchctl: "
+                           f"{store.NO_REAL_RUNS_ENV} is set")
+
+
 def install(backlog_path, run=subprocess.run, home=None) -> Path:
     """Write the launcher and the plist and (re)load the job. Returns the
     plist's path."""
+    _no_real_launchctl(run, "install the tick job")
     path = Path(backlog_path).resolve()
     store.ensure_dir(path)                      # the job's log goes there
     _write_launcher()
@@ -278,6 +292,7 @@ def install(backlog_path, run=subprocess.run, home=None) -> Path:
 
 def uninstall(backlog_path, run=subprocess.run, home=None) -> bool:
     """Unload the job and remove its plist. True if there was one."""
+    _no_real_launchctl(run, "remove the tick job")
     path = Path(backlog_path).resolve()
     run(["launchctl", "bootout", f"gui/{os.getuid()}/{label(path)}"],
         capture_output=True, text=True)
@@ -328,6 +343,7 @@ def install_reader(run=subprocess.run, home=None, backlog_path=None) -> Path:
     if telegram.load_secret() is None:
         raise core.BacklogError(f"no Telegram bot is set up: run `factory telegram "
                                 f"{backlog_path} setup` first")
+    _no_real_launchctl(run, "install the reader job")     # before any file or launchctl
     _write_launcher(reader_launcher_path(), READER_LAUNCHER_SOURCE)
     target = reader_plist_path(home)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -347,6 +363,7 @@ def uninstall_reader(run=subprocess.run, home=None) -> bool:
     """Unload the reader's job and remove its plist. True if there was one.
     The launcher file and the secret stay. The reader's standing read error
     is forgotten: with no job, nothing would ever clear it."""
+    _no_real_launchctl(run, "remove the reader job")
     run(["launchctl", "bootout", f"gui/{os.getuid()}/{READER_LABEL}"],
         capture_output=True, text=True)
     if telegram.load_reader_state().get("readerError") is not None:
@@ -383,7 +400,7 @@ def _job_state(printed) -> tuple:
         name, _, value = line.strip().partition(" = ")
         value = value.strip()
         if name == "state" and value:
-            state = value
+            state = store.one_line(value, 64)  # launchctl's text: it reaches doctor's line
         elif name == "last exit code":
             found = re.match(r"-?\d+", value)
             code = int(found.group()) if found else None
@@ -426,6 +443,7 @@ def reader_check(run=subprocess.run, home=None) -> tuple:
     target = reader_plist_path(home)
     if not target.exists():
         return "absent", READER_ABSENT
+    _no_real_launchctl(run, "look at the reader job")     # before the plist and launchctl
     try:
         installed = plistlib.loads(target.read_bytes())
         args = installed["ProgramArguments"]
@@ -481,6 +499,9 @@ def reader_error(home=None):
     return kind, f"{kind} since {store.one_line(error.get('at'), 32)}"
 
 
+REVOKED_RE = re.compile(r": (unauthorized|401\b)")   # a send or read error of a revoked token
+
+
 def _telegram_checks(add, path, cfg, config_ok, state, run, home) -> None:
     """The `telegram` line, when this project's notify.telegram is on or a
     secret exists, and the `stop-everywhere` line, when the stop for every
@@ -488,8 +509,10 @@ def _telegram_checks(add, path, cfg, config_ok, state, run, home) -> None:
     fails while notify is on and the reader job is installed but not
     working or keeps ending, or a revoked token shows (`unauthorized` in
     the reader's state, read only while the job is installed, or in this
-    project's errors); other standing errors, and a running job's one bad
-    run, are notes.
+    project's errors), or no read has completed for READER_QUIET (15
+    minutes) with the job installed; other standing errors, a running job's
+    one bad run, and no read for three tick intervals with the job absent
+    (the ticks read), are notes.
     Every text read from a file is one line."""
     notify_on = config_ok and cfg["notify"]["telegram"] == "on"
     try:
@@ -535,11 +558,19 @@ def _telegram_checks(add, path, cfg, config_ok, state, run, home) -> None:
                 if isinstance(notified.get(key), str):
                     text = store.one_line(notified[key], 200)
                     detail += f"; {name}: {text}"
-                    ok = ok and not text.endswith(": unauthorized")
+                    ok = ok and not REVOKED_RE.search(text)
             error = reader_error(home)
             if error is not None:
                 detail += f"; the reader's reads fail: {error[1]}"
                 ok = ok and error[0] != "unauthorized"
+            if notify_on:
+                # A held reader lock (an abandoned set-up prompt, a hung
+                # reader) means a /stop is never read: say so.
+                installed = level != "absent"
+                silent = telegram.reader_silence(cfg, state, store.now_utc(), installed)
+                if silent is not None:
+                    detail += f"; {telegram.silence_words(silent)}"
+                    ok = ok and not installed
             add("telegram", ok, detail)
     stop = store.machine_stopped()
     if stop is not None:
@@ -553,6 +584,7 @@ def _check_job(add, run, path, cfg, target, home=None) -> None:
     """The launchd check for an installed plist: readable, made by this
     version, the launcher in place, a copy to run, a live interpreter, the
     configured interval, and loaded."""
+    _no_real_launchctl(run, "look at the tick job")
     home = Path(home) if home is not None else Path.home()
     try:
         installed = plistlib.loads(target.read_bytes())

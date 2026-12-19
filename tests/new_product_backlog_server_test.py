@@ -606,7 +606,7 @@ class ServerCommitTest(_Served):
 
 
 STATUS_KEYS = ["blackout", "board", "budget", "config", "daily", "days", "decisions", "now",
-               "precedents", "recent", "review", "state", "stopped"]
+               "precedents", "recent", "review", "state", "stopped", "telegram"]
 MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
            "tz": "America/New_York"}]
 

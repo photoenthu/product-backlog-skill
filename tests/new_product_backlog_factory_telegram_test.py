@@ -211,7 +211,26 @@ class CallTest(Fake):
         self.assertEqual(telegram.call(self.secret, "getMe")["username"], "factory_test_bot")
         sent = telegram.call(self.secret, "sendMessage", {"chat_id": 4242, "text": "hello"})
         self.assertEqual(sent["message_id"], 1)
-        self.assertEqual(self.fake.sent, [{"chat_id": 4242, "text": "hello", "message_id": 1}])
+        self.assertEqual(self.fake.sent, [{"chat_id": 4242, "text": "hello", "message_id": 1,
+                                           "link_preview_options": {"is_disabled": True}}])
+
+    def test_link_previews_are_off_for_shown_text_only(self):
+        sent = telegram.call(self.secret, "sendMessage",
+                             {"chat_id": 4242, "text": "see https://example.com"})
+        telegram.call(self.secret, "editMessageText", {
+            "chat_id": 4242, "message_id": sent["message_id"], "text": "https://example.org"})
+        self.assertEqual(self.fake.sent[0]["link_preview_options"], {"is_disabled": True})
+        self.assertEqual(self.fake.edits[0]["link_preview_options"], {"is_disabled": True})
+        seen = []
+        real = telegram.urllib.request.Request
+
+        def request(url, data=None, **kw):
+            seen.append(json.loads(data))
+            return real(url, data=data, **kw)
+
+        with mock.patch.object(telegram.urllib.request, "Request", side_effect=request):
+            telegram.call(self.secret, "getUpdates", {"timeout": 0})
+        self.assertNotIn("link_preview_options", seen[0])
 
     def test_each_error_kind(self):
         for status, kind in ((401, "unauthorized"), (409, "conflict"), (400, "bad-request"),
@@ -460,7 +479,7 @@ class ReaderStateTest(Machine):
         self.assertEqual(telegram.load_reader_state(), telegram.EMPTY_READER_STATE)
         self.assertEqual(telegram.EMPTY_READER_STATE, {
             "version": 1, "offset": None, "offsetAt": None, "projects": {}, "measured": None,
-            "test": None, "stopsApplied": {}, "readerError": None})
+            "test": None, "stopsApplied": {}, "readerError": None, "readAt": None})
         telegram.load_reader_state()["projects"]["x"] = 1
         self.assertEqual(telegram.EMPTY_READER_STATE["projects"], {})
         self.assertFalse(self.dir.exists())
@@ -514,12 +533,12 @@ class ReaderStateTest(Machine):
                          "aaaabbbb": {"path": 3, "name": "q", "at": "t"},
                          "ccccdddd": "x"},
             "stopsApplied": {"12": "2026-12-19T09:00:00Z", "x": "t", "13": 4, "-1": "t"},
-            "readerError": {"kind": "network", "at": 5}}))
+            "readerError": {"kind": "network", "at": 5}, "readAt": 7}))
         self.assertEqual(telegram.load_reader_state(), {
             "version": 1, "offset": None, "offsetAt": None, "measured": None,
             "test": {"at": "t"}, "stopsApplied": {"12": "2026-12-19T09:00:00Z"},
             "projects": {"0123abcd": {"path": "/p", "name": "p", "at": "t"}},
-            "readerError": None})
+            "readerError": None, "readAt": None})
         (self.dir / "telegram-state.json").write_text(json.dumps({"offset": True}))
         self.assertIsNone(telegram.load_reader_state()["offset"])
         (self.dir / "telegram-state.json").write_text(json.dumps(
@@ -767,7 +786,8 @@ class PressTest(Reader):
         self.assertEqual(self.fake.edits, [{
             "chat_id": 4242, "message_id": 1,
             "text": f"{a} Q1: Which format does export 1 use?\n\n"
-                    "Answered: Option b (by you, on Telegram)"}])
+                    "Answered: Option b (by you, on Telegram)",
+            "link_preview_options": {"is_disabled": True}}])
 
     def test_texts_are_plain_and_within_telegrams_limits(self):
         a = self.put()
@@ -1008,6 +1028,23 @@ class StopCommandTest(Reader):
         self.read()
         self.assertIsNotNone(store.machine_stopped())
 
+    def test_stop_in_any_case_with_words_after_it_or_the_bots_name(self):
+        for text in ("/Stop", "/STOP", "/stop now", "/stop@factory_test_bot",
+                     "/STOP@Factory_Test_Bot please", "  /stop  "):
+            with self.subTest(text=text):
+                store.clear_machine_stop()
+                self.fake.push_message(4242, 4242, text)
+                self.read()
+                self.assertIsNotNone(store.machine_stopped())
+
+    def test_a_longer_command_or_another_bots_stop_is_not_a_stop(self):
+        for text in ("/stopx", "/STOPX now", "/stop@other", "/Stop@another_bot now",
+                     "/stop@", "please /stop"):
+            self.fake.push_message(4242, 4242, text)
+        self.assertEqual(self.read(), {"handled": 6, "error": None})
+        self.assertIsNone(store.machine_stopped())
+        self.assertEqual(self.fake.sent, [])
+
     def test_the_stop_is_set_before_the_reply(self):
         self.fake.fail_next("sendMessage", 401, "Unauthorized")
         self.fake.push_message(4242, 4242, "/stop")
@@ -1137,6 +1174,55 @@ class StopCommandTest(Reader):
         self.assertEqual(self.read(), {"handled": 6, "error": None})
         self.assertIsNone(store.machine_stopped())
         self.assertEqual((self.fake.sent, self.logged()), ([], []))
+
+
+class ReadAtTest(Reader):
+    """readAt: when a read last completed, written at most once a minute
+    through the reader state's own update, the offset left alone."""
+
+    def test_a_clean_read_notes_the_time_at_most_once_a_minute(self):
+        self.assertIsNone(telegram.load_reader_state()["readAt"])
+        self.assertEqual(self.read(), {"handled": 0, "error": None})
+        self.assertEqual(telegram.load_reader_state()["readAt"], store.iso(NOW))
+        with mock.patch.object(telegram, "update_reader_state",
+                               side_effect=AssertionError("written")):
+            self.read(NOW + timedelta(seconds=59))          # nothing to write yet
+        self.read(NOW + timedelta(seconds=61))
+        self.assertEqual(telegram.load_reader_state()["readAt"],
+                         store.iso(NOW + timedelta(seconds=61)))
+
+    def test_the_offset_is_left_alone(self):
+        a = self.put()
+        self.press(a)
+        self.read()
+        state = telegram.load_reader_state()
+        self.assertEqual(state["readAt"], store.iso(NOW))
+        offset, at = state["offset"], state["offsetAt"]
+        self.read(NOW + timedelta(minutes=5))
+        state = telegram.load_reader_state()
+        self.assertEqual((state["offset"], state["offsetAt"]), (offset, at))
+        self.assertEqual(state["readAt"], store.iso(NOW + timedelta(minutes=5)))
+
+    def test_a_failed_read_notes_nothing(self):
+        self.fake.fail_next("getUpdates", 500, "Internal Server Error")
+        self.assertEqual(self.read()["error"], "other")
+        self.assertIsNone(telegram.load_reader_state()["readAt"])
+
+    def test_a_state_that_cannot_be_written_changes_nothing_of_the_read(self):
+        with mock.patch.object(telegram, "update_reader_state",
+                               side_effect=OSError("read-only")):
+            self.assertEqual(self.read(), {"handled": 0, "error": None})
+
+    def test_the_silence_in_words(self):
+        quiet = telegram.READER_QUIET
+        self.assertIsNone(telegram.read_silence(store.iso(NOW), NOW + quiet
+                                                - timedelta(seconds=1), quiet, True))
+        self.assertEqual(telegram.read_silence(store.iso(NOW), NOW + timedelta(minutes=20),
+                                               quiet, True), 20)
+        self.assertEqual(telegram.read_silence(None, NOW, quiet, True), "never")
+        self.assertIsNone(telegram.read_silence(None, NOW, quiet, False))
+        self.assertEqual(telegram.silence_words(20), "no read for 20 minutes")
+        self.assertEqual(telegram.silence_words("never"), "no read yet")
 
 
 class ReadTest(Reader):
@@ -1721,6 +1807,62 @@ class SetupTest(Operator):
         self.assertNotIn(self.REPLACED, said)
         self.assert_no_token(json.dumps(state))
 
+    def test_the_stop_command_is_added_to_the_bots_menu(self):
+        self.later(4242, 4242, "hello")
+        self.assertTrue(self.setup_bot("y"))
+        self.assertEqual(self.fake.commands, [{"commands": [
+            {"command": "stop", "description": "Stop every factory on this computer"}]}])
+        self.assertNotIn("could not be added", self.said())
+
+    def test_a_menu_that_cannot_be_set_is_a_note(self):
+        self.later(4242, 4242, "hello")
+        self.fake.fail_next("setMyCommands", 400, "Bad Request: no\x1b[2J")
+        self.assertTrue(self.setup_bot("y"))
+        self.assertIsNotNone(telegram.load_secret())
+        note = next(line for line in self.lines if "could not be added" in line)
+        self.assertTrue(note.startswith("Note: /stop could not be added to the bot's menu "
+                                        "(bad-request)"), note)
+        self.assertTrue(note.endswith("typing /stop still works"), note)
+        self.assertIsNone(CONTROL.search(note))
+        self.assert_no_token()
+
+    def silent(self, prompt):
+        self.prompts.append(prompt)
+        raise tsetup.NoAnswer(tsetup.NO_ANSWER)
+
+    def test_no_answer_to_replace_it_changes_nothing(self):
+        telegram.save_secret(dict(self.secret, botUsername="old_bot"))
+        before = telegram.secret_path().read_bytes()
+        self.assertEqual(self.refused(ask=self.silent),
+                         "no answer within 10 minutes; nothing was saved")
+        self.assertEqual(self.prompts, ["Replace it? [y/N] "])
+        self.assertEqual(telegram.secret_path().read_bytes(), before)
+
+    def test_no_answer_to_is_this_you_saves_nothing(self):
+        self.later(4242, 4242, "hello")
+        self.assertEqual(self.refused(ask=self.silent),
+                         "no answer within 10 minutes; nothing was saved")
+        self.assertEqual(self.prompts[-1], "Is this you? [y/N] ")
+        self.assert_nothing_saved()
+
+    def test_the_default_question_waits_ten_minutes_at_most(self):
+        self.assertEqual(tsetup.ASK_SECONDS, 600)
+        read_end, write_end = os.pipe()
+        with os.fdopen(read_end) as stdin, os.fdopen(write_end, "w") as feed, \
+                mock.patch.object(tsetup, "ASK_SECONDS", 0.05), \
+                mock.patch.object(sys, "stdin", stdin), \
+                mock.patch.object(sys, "stdout", io.StringIO()) as shown:
+            with self.assertRaises(tsetup.NoAnswer) as ctx:
+                tsetup.terminal_ask("Is this you? [y/N] ")
+            self.assertEqual(str(ctx.exception), tsetup.NO_ANSWER)
+            self.assertTrue(shown.getvalue().startswith("Is this you? [y/N] "))
+            feed.write("y\n")
+            feed.flush()
+            self.assertEqual(tsetup.terminal_ask("Again? "), "y")
+            feed.close()
+            with self.assertRaises(EOFError):
+                tsetup.terminal_ask("Once more? ")
+
     def test_the_next_steps_name_test_before_install(self):
         self.later(4242, 4242, "hello")
         self.setup_bot("y")
@@ -2166,6 +2308,7 @@ class StatusTest(Operator):
             "last send error: none",
             "last read error: none",
             "reader error: none",
+            "last read: never",
             f"measured: nothing yet; run: factory telegram {self.path} test"])
 
     def test_a_bot_its_secret_the_errors_and_the_measured_facts(self):
@@ -2189,7 +2332,8 @@ class StatusTest(Operator):
                   {"name": "press", "ok": None, "detail": "nobody pressed"},
                   {"name": "edit", "ok": False, "detail": "refused"}]
         telegram.update_reader_state(lambda s: s.update(
-            measured={"date": "2026-12-19", "at": store.iso(NOW), "checks": checks}))
+            measured={"date": "2026-12-19", "at": store.iso(NOW), "checks": checks},
+            readAt=store.iso(NOW)))
         lines = self.lines_()
         self.assertEqual(lines, [
             "bot: @factory_test_bot",
@@ -2201,6 +2345,7 @@ class StatusTest(Operator):
             "refused sends: 2",
             "last read error: reading Telegram: conflict",
             "reader error: unauthorized since 2026-12-19T09:00:00Z",
+            "last read: 2026-12-19T09:00:00Z",
             "measured on 2026-12-19:",
             "  ok   bot: @factory_test_bot answered [2J",
             "  --   press: nobody pressed",
@@ -2228,7 +2373,7 @@ class StatusTest(Operator):
 
     def test_a_backlog_that_is_not_there(self):
         self.path = self.base / "gone" / "docs" / "backlog" / "product-backlog.json"
-        self.assertEqual(len(self.lines_()), 7)
+        self.assertEqual(len(self.lines_()), 8)
         self.assertFalse(self.path.parent.exists())
 
 

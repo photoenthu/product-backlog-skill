@@ -503,9 +503,14 @@ def tick(backlog_path, runner=None, now: datetime | None = None,
         result = {"outcome": "error"}
         try:
             result = _tick(path, cfg, state, runner, clock, work)
+            # The state is saved before anything is sent: a state that cannot
+            # be written fails the tick here, with nothing sent, so a full
+            # disk cannot send the same messages again on every tick.
+            state["lastOutcome"] = result["outcome"]
+            store.save_state(path, state)
             # Last, only once _tick returned: the tick lock is held, the write
             # lock and the machine's run slot are not, and the state is saved
-            # after it, with what was said.
+            # again after it, with what was said.
             _telegram_send(path, cfg, state, clock())
         finally:
             state["lastOutcome"] = result["outcome"]
@@ -519,7 +524,7 @@ SUSPECT_WAITS = ("disabled", "stopped", "blackout")   # outcomes that never coun
 def _tick(path, cfg, state, runner, clock, handlers) -> dict:
     # First: nothing of the backlog is loaded yet and the write lock is not
     # held, and a press read here may save the backlog.
-    _telegram_read(path, cfg, state, clock())
+    _telegram_read(path, cfg, state, clock(), reads=TICK_READS_MAX)
     was_waiting = (state.get("refused") or {}).get("check") == "machine"
     result = _admit(path, cfg, state, runner, clock, handlers)
     if not (result["outcome"] in SUSPECT_WAITS or _operator_held(state)
@@ -1417,6 +1422,8 @@ def _announce(path, note, item_id, stage, now, state=None) -> None:
 
 
 TELEGRAM_READ_SECONDS = 60         # a run's heartbeat reads Telegram at most this often
+TELEGRAM_BATCH = 100               # what one getUpdates gives at most (Telegram's default limit)
+TICK_READS_MAX = 10                # a tick reads again while a read handled a full batch
 HEARTBEAT_READ_TIMEOUT = 3         # seconds the heartbeat's read waits on the socket
 TELEGRAM_QUIET = ("busy", "not-set-up")     # read results that are no failure
 
@@ -1432,12 +1439,14 @@ def _forget_reader_error(factory_telegram) -> None:
         pass
 
 
-def _telegram_read(path, cfg, state, now, timeout=None, end_on_stop=False) -> None:
-    """Read Telegram once (factory_telegram.read_once, with the socket's
+def _telegram_read(path, cfg, state, now, timeout=None, end_on_stop=False, reads=1) -> None:
+    """Read Telegram (factory_telegram.read_once, with the socket's
     `timeout` when given; `end_on_stop` ends the read at a fresh /stop, for
     the heartbeat) when notify.telegram is on; with it off the client is
-    neither imported nor called. Nothing of the read reaches the tick's or
-    the run's outcome. Another reader holding the lock, or no bot set up, is
+    neither imported nor called. Once, or again while a read handled a full
+    batch (TELEGRAM_BATCH), up to `reads` times: the tick's read reaches a
+    /stop behind a hundred other updates; the heartbeat keeps its one.
+    Nothing of the read reaches the tick's or the run's outcome. Another reader holding the lock, or no bot set up, is
     silent; any other error, a read that raised included (named by its type,
     never its text), is one notify-failed event when the reason changes,
     kept in state["notified"]["readError"]. A clean read clears it, and so
@@ -1449,8 +1458,13 @@ def _telegram_read(path, cfg, state, now, timeout=None, end_on_stop=False) -> No
         return
     try:
         import factory_telegram
-        found = factory_telegram.read_once(now, timeout=timeout, end_on_stop=end_on_stop)
-        error = found.get("error") if isinstance(found, dict) else "other"
+        for _ in range(max(1, reads)):
+            found = factory_telegram.read_once(now, timeout=timeout, end_on_stop=end_on_stop)
+            error = found.get("error") if isinstance(found, dict) else "other"
+            if error is not None or found.get("stopped") or not (
+                    isinstance(found.get("handled"), int)
+                    and found["handled"] >= TELEGRAM_BATCH):
+                break
     except Exception as e:              # a read never fails a tick; the text may hold anything
         error = type(e).__name__
     notified = state.get("notified")
@@ -1847,6 +1861,48 @@ def board_entry(item: dict) -> dict:
     return entry
 
 
+TELEGRAM_TEXT_MAX = 300           # an error text in status()["telegram"]
+
+
+def telegram_status(cfg: dict, state: dict, now, home=None) -> dict:
+    """status()["telegram"], the one source of the command line's
+    `telegram:` line and the tab's: {"on", "setUp", "bot", "error",
+    "readError", "readerError", "refused", "readAt", "readerInstalled",
+    "silent"}. `on` is this project's notify.telegram; with it off nothing
+    else is read and the client is not imported. `bot` is the bot's
+    username; `error` and `readError` this project's last send and read
+    errors; `readerError` the reader job's standing read error (only while
+    its plist is installed; launchctl is not asked); `refused` how many
+    sends Telegram refuses; `readAt` when a read last completed; `silent`
+    (factory_telegram.reader_silence) the minutes with no read, "never", or
+    None, judged only with a bot set up. No token, no chat, sender or bot
+    id. Every text is one line."""
+    out = {"on": (cfg.get("notify") or {}).get("telegram") == "on", "setUp": False,
+           "bot": None, "error": None, "readError": None, "readerError": None, "refused": 0,
+           "readAt": None, "readerInstalled": False, "silent": None}
+    if not out["on"]:
+        return out
+    import factory_install
+    import factory_telegram
+    secret = factory_telegram.load_secret()
+    notified = state.get("notified") if isinstance(state.get("notified"), dict) else {}
+    refused = notified.get("refused")
+    out["refused"] = len(refused) if isinstance(refused, dict) else 0
+    for key in ("error", "readError"):
+        if isinstance(notified.get(key), str):
+            out[key] = store.one_line(notified[key], TELEGRAM_TEXT_MAX) or None
+    error = factory_install.reader_error(home)     # None while no reader job is installed
+    out["readerError"] = (store.one_line(error[1], TELEGRAM_TEXT_MAX) or None) if error else None
+    out["readerInstalled"] = factory_install.reader_installed(home)
+    out["readAt"] = store.one_line(factory_telegram.load_reader_state().get("readAt"),
+                                   32) or None
+    if secret is not None:
+        out.update(setUp=True, bot=store.one_line(secret.get("botUsername")) or None)
+        out["silent"] = factory_telegram.reader_silence(cfg, state, now,
+                                                        out["readerInstalled"])
+    return out
+
+
 def status(backlog_path, now: datetime | None = None) -> dict:
     """Everything the Factory tab and `factory status` show. Reads only.
 
@@ -1858,7 +1914,8 @@ def status(backlog_path, now: datetime | None = None) -> dict:
     open decisions and those past their deadline on items at decide, and
     the two shares of the operator's answers (decisions.shares).
     `precedents` is every precedent, newest first, at most 500; when the
-    file cannot be read it is [] and `precedentsError` says why."""
+    file cannot be read it is [] and `precedentsError` says why.
+    `telegram` is telegram_status: Telegram as this project sees it."""
     path = Path(backlog_path).resolve()
     now = now or store.now_utc()
     cfg = store.load_config(path)
@@ -1908,6 +1965,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
             "overdue": decisions.overdue(data, now, cfg),
             "shares": decisions.shares(found)},
         "precedents": shown,
+        "telegram": telegram_status(cfg, state, now),
         "recent": events.recent(path, 50),
         "days": events.days(path, 14, now=now),
     }

@@ -16,6 +16,7 @@ from __future__ import annotations
 import getpass
 import re
 import secrets
+import select
 import stat
 import subprocess
 import sys
@@ -44,6 +45,31 @@ INTERRUPTED = "interrupted; nothing was saved"
 TIDY_INTERRUPTED = ("interrupted while tidying up; nothing was saved, and some test messages may "
                     "still be in the chat")
 BOT_TOKEN_RE = re.compile(r"^\d+:[A-Za-z0-9_-]{30,}$")    # what BotFather gives
+ASK_SECONDS = 600                  # a question set-up asks waits this long for an answer
+NO_ANSWER = "no answer within 10 minutes; nothing was saved"
+COMMANDS = [{"command": "stop", "description": "Stop every factory on this computer"}]
+
+
+class NoAnswer(Exception):
+    """The operator did not answer a question of set-up in time."""
+
+
+def terminal_ask(prompt: str) -> str:
+    """input() with a time limit: the prompt, then one line from standard
+    input, waited for at most ASK_SECONDS (select on the descriptor, in the
+    main thread). Set-up holds the reader's lock while it asks, so an
+    abandoned prompt must not keep every /stop unread for ever. Raises
+    NoAnswer on time-out and EOFError at the end of input."""
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    ready, _, _ = select.select([sys.stdin], [], [], ASK_SECONDS)
+    if not ready:
+        sys.stdout.write("\n")
+        raise NoAnswer(NO_ANSWER)
+    line = sys.stdin.readline()
+    if not line:
+        raise EOFError
+    return line.rstrip("\n")
 
 
 def _one_line(value, limit: int = NAME_MAX) -> str:
@@ -72,10 +98,11 @@ def _asked(ask, prompt: str) -> str:
 
 # ------------------------------------------------------------------ set-up ----
 
-def setup(backlog_path, ask=input, secret_in=getpass.getpass, out=print, now=None,
+def setup(backlog_path, ask=None, secret_in=getpass.getpass, out=print, now=None,
           wait_seconds: int = 120, api=None, isatty=None) -> bool:
     """Set up the computer's Telegram bot, talking to the operator through
-    `ask`, `secret_in` (the token, never shown) and `out`. `now` is the
+    `ask` (terminal_ask by default: a question waits at most ASK_SECONDS,
+    then nothing is saved), `secret_in` (the token, never shown) and `out`. `now` is the
     clock (a callable; store.now_utc by default); `api` points the client
     elsewhere (tests: the local fake); `isatty` says whether standard input
     is a terminal (sys.stdin.isatty by default).
@@ -88,12 +115,15 @@ def setup(backlog_path, ask=input, secret_in=getpass.getpass, out=print, now=Non
     secret (sender, chat and the bot's id stored apart), stores the offset
     past that message (with offsetAt, and the old bot's stops forgotten;
     for another bot its measured facts too), registers the project, then
-    sends the completion message, and prints the next steps. Returns True
+    sends the completion message, registers the /stop command with
+    setMyCommands (a failure is a printed note), and prints the next steps.
+    Returns True
     when the secret was saved, False when the operator said no (nothing
     saved). Every other refusal raises BacklogError, one line that never
     holds the token; nothing is saved. Ctrl-C is one such line too, saying
     what was saved."""
     clock = now or store.now_utc
+    ask = ask or terminal_ask
     path = Path(backlog_path)
     if not (isatty or sys.stdin.isatty)():
         raise core.BacklogError("set-up reads the bot's token from the keyboard: run it in your "
@@ -108,6 +138,8 @@ def setup(backlog_path, ask=input, secret_in=getpass.getpass, out=print, now=Non
                     f"the reader job is running: run `factory telegram {path} uninstall` first "
                     f"(with no job installed, a tick is reading Telegram: try again in a minute)")
             return _setup(path, ask, secret_in, out, clock, wait_seconds, api, saved)
+    except NoAnswer:                    # every question comes before anything is saved
+        raise core.BacklogError(NO_ANSWER) from None
     except KeyboardInterrupt:
         if not saved:
             raise core.BacklogError(INTERRUPTED) from None
@@ -189,6 +221,14 @@ def _setup(path, ask, secret_in, out, clock, wait_seconds, api, saved) -> bool:
     else:
         out(f"The secret is saved, but the bot could not write to the chat ({failure.kind}): "
             f"{_text(failure)}")
+    failure = None
+    try:
+        telegram.call(secret, "setMyCommands", {"commands": COMMANDS})
+    except telegram.TelegramError as e:
+        failure = e
+    if failure is not None:
+        out(f"Note: /stop could not be added to the bot's menu ({failure.kind}): "
+            f"{_text(failure)}; typing /stop still works")
     out("Next steps:")
     out(f"  1. Try the round trip on Telegram: backlog.py factory telegram {path} test")
     out(f"  2. Install the reader job, so answers arrive within seconds: "
@@ -621,7 +661,7 @@ def status_lines(backlog_path, run=subprocess.run, home=None) -> list:
     the reader job, this project's notify settings, its last send and read
     errors (with the sends Telegram refuses), the reader job's standing
     read error (only while the job is installed: else the tick reads, and
-    its own read error is the truth), and the measured facts. Nothing secret, and every text read
+    its own read error is the truth), when a read last completed, and the measured facts. Nothing secret, and every text read
     from a file is one line. Reads only; works for a backlog that is not
     there."""
     import factory_install as install   # here: it imports the factory
@@ -655,7 +695,9 @@ def status_lines(backlog_path, run=subprocess.run, home=None) -> list:
             lines.append(f"refused sends: {len(refused)}")
     error = install.reader_error(home)  # None while no reader job is installed
     lines.append(f"reader error: {error[1] if error else 'none'}")
-    measured = telegram.load_reader_state().get("measured")
+    reader = telegram.load_reader_state()
+    lines.append(f"last read: {_one_line(reader.get('readAt'), 32) or 'never'}")
+    measured = reader.get("measured")
     checks = measured.get("checks") if isinstance(measured, dict) else None
     if not isinstance(checks, list):
         lines.append(f"measured: nothing yet; run: factory telegram {path} test")
