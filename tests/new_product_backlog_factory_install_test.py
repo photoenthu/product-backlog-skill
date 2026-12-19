@@ -937,6 +937,58 @@ class NoRealLaunchctlTest(Project):
                 self.assertEqual(self.files(), before)
                 self.assertFalse(self.called.exists())
 
+    def as_own_home(self):
+        """HOME and the password database both name the stand-in home, so
+        to the guard it is the account's own folder; even a guard that
+        failed would touch only the stand-in."""
+        from types import SimpleNamespace
+        stand_in = SimpleNamespace(pw_dir=str(self.home))
+        return (mock.patch.dict(os.environ, {"HOME": str(self.home)}),
+                mock.patch("pwd.getpwuid", return_value=stand_in))
+
+    def test_a_fake_run_without_a_home_is_refused_in_the_own_home(self):
+        calls = []
+        run = fake_run(calls)
+        cases = {
+            "install_reader": lambda: install.install_reader(run=run, backlog_path=self.path),
+            "uninstall_reader": lambda: install.uninstall_reader(run=run),
+            "install": lambda: install.install(self.path, run=run),
+            "uninstall": lambda: install.uninstall(self.path, run=run),
+            "reader_check": lambda: install.reader_check(run=run),
+            "reader_status": lambda: install.reader_status(run=run),
+        }
+        env, database = self.as_own_home()
+        with env, database:
+            self.assertEqual(Path.home(), self.home)
+            for name, call in cases.items():
+                with self.subTest(name):
+                    before = self.files()
+                    with self.assertRaises(RuntimeError) as caught:
+                        call()
+                    self.assertIn("own home folder", str(caught.exception))
+                    self.assertEqual(self.files(), before)
+                    self.assertEqual(calls, [])
+            # The same home named explicitly is refused as well.
+            with self.assertRaises(RuntimeError):
+                install.uninstall_reader(run=run, home=self.home)
+        self.assertTrue(self.reader_plist.exists())
+        self.assertTrue(self.job_plist.exists())
+
+    def test_the_guard_reads_the_password_database_not_home(self):
+        # $HOME names the account's real folder; the explicit home is a
+        # temporary one: allowed. Nothing is touched outside the temporary home.
+        import pwd
+        real = pwd.getpwuid(os.getuid()).pw_dir
+        calls = []
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            self.assertFalse(install._real_home(self.home))
+            self.assertTrue(install._real_home(real))
+            install.uninstall_reader(run=fake_run(calls), home=self.home)
+        self.assertEqual(calls[0][:2], ["launchctl", "bootout"])
+        self.assertFalse(self.reader_plist.exists())
+        with mock.patch("pwd.getpwuid", side_effect=KeyError("no entry")):
+            self.assertTrue(install._real_home(self.home))      # fails closed
+
     def test_a_fake_run_still_works(self):
         calls = []
         install.uninstall_reader(run=fake_run(calls), home=self.home)

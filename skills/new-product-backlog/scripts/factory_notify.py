@@ -503,8 +503,9 @@ def digest_text(project, like: dict, found, detail) -> str:
         count = len(decisions.open_ones(entry))
         if count:
             open_items.append((entry, count))
-        elif not decisions.ready_to_leave(dict(entry, stage="decide"), mode):
-            waiting.append(entry)
+        elif decisions.screened(entry) and not decisions.ready_to_leave(
+                dict(entry, stage="decide"), mode):
+            waiting.append(entry)           # Continue refuses an item never screened
     parked = list(board.get("parked") or [])
     hold = _operator_hold(like.get("state") or {})
     found = [e for e in found or [] if isinstance(e, dict)]
@@ -823,15 +824,31 @@ def repaired(state: dict) -> dict:
     return notified
 
 
+REFUSED_REASON = "sending to Telegram: bad-request"     # a refusal whose words are gone
+
+
+def is_refusal(reason) -> bool:
+    """Whether a reason kept in notified["error"] is a send Telegram refused
+    (a 400): only such a reason stays while a refused send waits, so a
+    clean tick never brings back an error of another kind."""
+    return isinstance(reason, str) and (reason == REFUSED_REASON or reason.startswith(
+        "sending to Telegram: 400 "))
+
+
 def failure_reason(error) -> str:
     """Why a call failed, as kept in notified["error"]: "sending to
     Telegram: " and the HTTP status with Telegram's description ("403
     Forbidden: bot was blocked by the user") when Telegram answered, else
     the error's kind; one line (store.one_line), never the token (the
-    client scrubbed it)."""
+    client scrubbed it). A flood's (429) description loses its digits: its
+    "retry after N" changes on every tick, and a reason that changes is
+    logged again."""
     status = getattr(error, "status", None)
     if _whole(status):
-        words = f"{status} {getattr(error, 'description', '')}"
+        description = str(getattr(error, "description", ""))
+        if status == 429:
+            description = re.sub(r"\s*\d+", "", description)
+        words = f"{status} {description}"
     else:
         words = str(getattr(error, "kind", "other"))
     return store.one_line(f"sending to Telegram: {words}", REASON_MAX + 40)
@@ -958,6 +975,7 @@ def send_step(backlog_path, cfg: dict, state: dict, now, client=None, sleep=None
     if error is None and notified["refused"]:
         # Kept while a refused send waits, so the event is written once per
         # reason, not again whenever a tick does not reach that send.
-        error = refusal or notified.get("error") or "sending to Telegram: bad-request"
+        previous = notified.get("error")
+        error = refusal or (previous if is_refusal(previous) else None) or REFUSED_REASON
     failed(path, state, now, error)
     return {"calls": calls, "error": error}

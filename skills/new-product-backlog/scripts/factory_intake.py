@@ -158,17 +158,31 @@ def select(backlog_path, cfg: dict, state: dict, now, today, jobs=None):
 
 def _enter(backlog_path, data, item, now) -> None:
     """Put `item` at groom in `data`, with its remembered records when the
-    row takes them. A remembered record the row refuses is left out."""
+    row takes them. A remembered record the row refuses is left out.
+
+    A row that carries no decision record also loses the brief's Decisions
+    and Assumptions sections, in the same write: they are answers from an
+    earlier stay (factory.leave keeps them, since an item taken out may be
+    built by hand from them), and a reused groom and triage could otherwise
+    send them to build."""
     at = store.iso(now)
     fresh = {"stage": "groom", "stageSince": at, "attempts": {}, "selectedAt": at}
     memory = remembered(backlog_path, item)
+    entered = False
     if memory:
         try:
             core.set_factory(data, item["id"], dict(fresh, **memory))
-            return
+            entered = True
         except core.BacklogError:
             pass                        # a damaged memory: groomed afresh
-    core.set_factory(data, item["id"], fresh)
+    if not entered:
+        core.set_factory(data, item["id"], fresh)
+    row = core.get_item(data, item["id"])
+    if not any(key in row["factory"] for key in core.DECISION_RECORD_KEYS):
+        described = row.get("description") or ""
+        stripped = stages.without_sections(described)
+        if stripped != described:
+            core.edit_item(data, item["id"], description=stripped)
 
 
 # ------------------------------------------------------- closed items ----

@@ -977,6 +977,50 @@ class ReuseTest(Tick):
         self.assertEqual(reused[0]["triageAt"], at(NOW - timedelta(hours=20)))
         self.assertFalse(store.runs_dir(self.path).exists())
 
+    def test_an_item_that_left_and_came_back_sheds_its_old_answers(self):
+        # Answered at decide, then taken out: its brief keeps the answers
+        # (it may be built by hand from them). Selected again, the groom and
+        # a hands-off triage are reused with no run: the brief that reaches
+        # build must not still carry the old answers.
+        self.restored(triage_at=NOW - timedelta(hours=20))
+        plain = self.item()["description"]
+        answered = stages.with_sections(plain, ["Which format? Answer: Option b. (you)"],
+                                        ["The export is weekly."], "2026-12-19")
+        self.edit(description=answered)
+        obj = dict(self.item()["factory"], stage="decide", confirmedAt=at(NOW),
+                   decisions=[], assumptions=[])
+        self.put(obj)
+        left = factory.leave(self.path, self.a, NOW)
+        self.assertNotIn("factory", left)
+        self.assertIn("Answer: Option b. (you)", left["description"])     # leave keeps them
+        cfg = store.load_config(self.path)
+        cfg["stages"]["select"]["mode"] = "on"
+        cfg["stages"]["select"]["exclude"] = [i["id"] for i in self.data()["items"]
+                                              if i["id"] != self.a]
+        store.save_config(self.path, cfg)
+        later = NOW + timedelta(hours=1)
+        intake.select(self.path, store.load_config(self.path), {}, later, later.date(),
+                      jobs={})
+        self.assertEqual(self.item()["description"], plain)
+        self.assertEqual(self.tick(later)["outcome"], "idle")
+        self.assertEqual(self.specs, [])
+        item = self.item()
+        self.assertEqual((item["factory"]["stage"], item["factory"]["triage"]["route"]),
+                         ("build", "hands-off"))
+        self.assertEqual(item["description"], plain)
+        self.assertNotIn("Decisions:", item["description"])
+
+    def test_a_selected_item_without_sections_is_not_rewritten(self):
+        self.restored(triage_at=NOW - timedelta(hours=20))
+        before = self.item()
+        factory.leave(self.path, self.a, NOW)
+        with mock.patch.object(core, "edit_item", side_effect=AssertionError("edited")):
+            cfg = store.load_config(self.path)
+            cfg["stages"]["select"]["mode"] = "on"
+            intake.select(self.path, cfg, {}, NOW + timedelta(hours=1), NOW.date(), jobs={})
+        self.assertEqual(self.item()["factory"]["stage"], "groom")
+        self.assertEqual(self.item()["description"], before["description"])
+
     def test_under_report_mode_the_restored_route_waits_for_the_operator(self):
         self.set_modes(triage="report")
         self.restored(triage_at=NOW - timedelta(hours=20))

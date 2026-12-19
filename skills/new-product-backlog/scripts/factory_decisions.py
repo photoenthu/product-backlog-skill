@@ -414,6 +414,13 @@ ASSUMED_PREFIX = "The factory assumed: "
 SHOWN_MAX = 500                         # status lists at most this many precedents
 
 
+def screened(obj: dict) -> bool:
+    """Whether the item's questions were ever screened (questions.screenedAt).
+    Continue needs it; an item without it is not waiting for Continue."""
+    questions = obj.get("questions") if isinstance(obj.get("questions"), dict) else {}
+    return bool(questions.get("screenedAt"))
+
+
 def _screened_here(obj: dict) -> bool:
     """Whether the screen placed the item at decide in this stay: its
     screenedAt is not before stageSince. An item the operator put at decide
@@ -442,15 +449,21 @@ def ready_to_leave(obj: dict, mode: str) -> bool:
 def _digest(decision: dict) -> str:
     options = [[o.get("key"), o.get("label")] for o in decision.get("options") or []
                if isinstance(o, dict)]
-    blob = json.dumps([decision.get("question"), options, decision.get("raisedAt")],
-                      ensure_ascii=False, separators=(",", ":"))
+    parts = [decision.get("question"), options, decision.get("raisedAt")]
+    if decision.get("reversible") is not True:
+        # Only a one-way decision adds the flag, so the digest of a
+        # reversible one (and every button already sent for it) stays.
+        parts.append(False)
+    blob = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:8]
 
 
 def digest(decision: dict) -> str:
     """Eight hex characters naming a decision as it was asked: its question,
-    its options' keys and labels and when it was raised. An answer given to
-    an older digest is to a question that was since replaced."""
+    its options' keys and labels, when it was raised and whether it is
+    reversible. An answer given to an older digest is to a question that was
+    since replaced, and so is a decision that became one-way (_close_doors):
+    its message is replaced, and an old button is refused."""
     return _digest(decision)
 
 
@@ -734,9 +747,10 @@ def confirm(backlog_path, item_id, now, via, since=None) -> dict:
     if obj.get("stage") != "decide":
         raise core.BacklogError(f"{item_id} is at {obj.get('stage')}: Continue is for an item "
                                 "waiting at decide")
-    questions = obj.get("questions") if isinstance(obj.get("questions"), dict) else {}
-    if not questions.get("screenedAt"):
-        raise core.BacklogError(f"{item_id} has not been screened for questions yet")
+    if not screened(obj):
+        raise core.BacklogError(f"{item_id} has not been screened for questions yet: put it at "
+                                f"questions to have it screened, or at build: `factory "
+                                f"set-stage {path} {item_id} questions`")
     if obj.get("review"):
         raise core.BacklogError(f"{item_id} waits for a review first: accept, send back or "
                                 "remove it")
@@ -862,18 +876,26 @@ def _default_due(decision: dict, now) -> bool:
         return False
 
 
+def _takes_defaults(item: dict, cfg) -> bool:
+    """Whether an item at decide may take deadline defaults: no door under
+    `cfg` today (item_door_record), and the screen placed it there in this
+    stay (_screened_here). An item put at decide by hand waits for the
+    operator, whatever deadline an earlier stay left on its decisions."""
+    return item_door_record(item, cfg) is None and _screened_here(item["factory"])
+
+
 def _due(data: dict, now, cfg) -> list:
     """(item, decision) of each decision on an item at decide that would take
-    its default at `now`. An item with a door under `cfg` today
-    (item_door_record) has none: its decisions are one-way."""
+    its default at `now`; none on an item that does not take defaults
+    (_takes_defaults)."""
     return [(item, d) for item in data["items"] if _at_decide(item)
-            and item_door_record(item, cfg) is None
+            and _takes_defaults(item, cfg)
             for d in open_ones(item["factory"]) if _default_due(d, now)]
 
 
 def overdue(data: dict, now, cfg) -> int:
-    """How many open, reversible decisions on items at decide, with no door
-    under `cfg`, are past their deadline at `now`."""
+    """How many open, reversible decisions on items at decide that take
+    defaults (_takes_defaults) are past their deadline at `now`."""
     return len(_due(data, now, cfg))
 
 
@@ -902,7 +924,8 @@ SKIPPED_ERROR_MAX = 300
 def _apply(data: dict, mode: str, now, cfg) -> dict:
     """In `data`: the open reversible decisions of an item with a door under
     `cfg` today become one-way (_close_doors), and no default is applied to
-    it; in mode on, every other due decision takes its recommended option;
+    it or to an item put at decide by hand (_takes_defaults); in mode on,
+    every other due decision takes its recommended option;
     then every item ready to leave goes to build with the brief's sections.
     An item whose write core refuses (a row at its size limit, say) is left
     as it was and listed in "skipped", so one bad row cannot fail every
@@ -918,7 +941,7 @@ def _apply(data: dict, mode: str, now, cfg) -> dict:
         obj = copy.deepcopy(item["factory"])
         mine, leaves = [], False
         closed = [(item["id"], qid, name) for qid, name in _close_doors(item, obj, cfg)]
-        if mode == "on" and item_door_record(item, cfg) is None:
+        if mode == "on" and _takes_defaults(item, cfg):
             for decision in open_ones(obj):
                 if _default_due(decision, now):
                     decision["answer"] = {"option": decision["recommended"], "by": "default",

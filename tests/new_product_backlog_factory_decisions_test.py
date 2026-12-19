@@ -1244,6 +1244,15 @@ class ConfirmTest(Disk):
         self.assertEqual(self.obj(a)["stage"], "build")
         self.assertIn("(precedent D-001)", self.item(a)["description"])
 
+    def test_an_unscreened_item_is_told_the_way_out(self):
+        unscreened = self.put([], screened=False)
+        with self.assertRaises(core.BacklogError) as ctx:
+            self.confirm(unscreened)
+        self.assertEqual(str(ctx.exception),
+                         f"{unscreened} has not been screened for questions yet: put it at "
+                         f"questions to have it screened, or at build: `factory set-stage "
+                         f"{self.path.resolve()} {unscreened} questions`")
+
     def test_refusals(self):
         busy = self.put([waiting_decision(1)])
         built = self.put([], stage="build")
@@ -1797,6 +1806,22 @@ class HandPlacedAtDecideTest(Disk):
 
     def test_mode_report_leaves_them_at_decide(self):
         self.stays("report")
+
+    def test_no_default_from_an_earlier_stays_deadline(self):
+        # At groom with an open decision whose deadline has passed, then put
+        # at decide by hand: mode on applies no default to it.
+        self.set_mode("on")
+        a = self.put([waiting_decision(1)], stage="groom")
+        factory.set_stage(self.path, a, "decide", now=self.PLACED)
+        late = NOW + timedelta(days=5)
+        self.assertEqual(decisions.overdue(core.load(self.path), late,
+                                           store.load_config(self.path)), 0)
+        done = decisions.tick_step(self.path, store.load_config(self.path), {"dueNoted": []},
+                                   late)
+        self.assertEqual(done, {"events": [], "line": None})
+        self.assertNotIn("answer", self.decision(a, "Q1"))
+        self.assertEqual(self.obj(a)["stage"], "decide")
+        self.assertEqual(self.logged("decision-settled"), [])
 
     def test_continue_still_sends_a_screened_item_on(self):
         self.set_mode("on")

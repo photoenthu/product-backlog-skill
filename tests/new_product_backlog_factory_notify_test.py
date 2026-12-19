@@ -390,6 +390,16 @@ class DigestTextTest(unittest.TestCase):
             "- BL-021 Q2: the default at the deadline.",
             "- BL-021 Q3: precedent D-004."]))
 
+    def test_an_unscreened_item_is_not_waiting_for_continue(self):
+        # Put at decide by hand before any screen: Continue refuses it, so
+        # the digest does not ask for it.
+        like = board_like([item("BL-017", "Never screened", decided=[])])
+        text = notify.digest_text("proj", like, [], "full")
+        self.assertNotIn("waiting for Continue", text)
+        self.assertIn("- Nothing.", text)
+        minimal = notify.digest_text("proj", like, [], "minimal")
+        self.assertIn("0 waiting for Continue", minimal)
+
     def test_nothing_to_say(self):
         text = notify.digest_text("proj", board_like([]), [], "full")
         self.assertEqual(text, "\n".join([
@@ -729,6 +739,15 @@ class SendStepTest(Sending):
         self.assertEqual([e["reason"] for e in self.logged("notify-failed")],
                          ["sending to Telegram: 403 Forbidden: bot was blocked by the user"])
 
+    def test_a_flood_is_logged_once_whatever_wait_it_names(self):
+        self.put()
+        for n, wait in enumerate((5, 17, 3)):
+            self.fake.fail_next("sendMessage", 429, f"Too Many Requests: retry after {wait}",
+                                retry_after=wait)
+            self.step(NOW + timedelta(minutes=10 * n))
+        self.assertEqual([e["reason"] for e in self.logged("notify-failed")],
+                         ["sending to Telegram: 429 Too Many Requests: retry after"])
+
     def test_an_error_with_no_status_is_named_by_its_kind_on_one_line(self):
         self.assertEqual(notify.failure_reason(telegram.TelegramError("network", "refused")),
                          "sending to Telegram: network")
@@ -756,7 +775,7 @@ class SendStepTest(Sending):
         self.step()
         self.assertEqual(self.fake.sent, [])
         self.assertEqual(self.state["notified"]["error"],
-                         "sending to Telegram: 429 Too Many Requests: retry after 5")
+                         "sending to Telegram: 429 Too Many Requests: retry after")
         self.assertEqual(self.sleeps, [])
         self.step(NOW + timedelta(minutes=5))
         self.assertEqual(len(self.fake.sent), 3)
@@ -1428,6 +1447,21 @@ class SecondRoundSendTest(Sending):
         self.step(NOW + timedelta(minutes=20))
         self.assertEqual([e["reason"] for e in self.logged("notify-failed")],
                          ["sending to Telegram: 400 Bad Request: no"])
+
+    def test_an_error_of_another_kind_is_not_brought_back_by_a_waiting_refusal(self):
+        self.put()
+        self.fake.fail_next("sendMessage", 400, "Bad Request: no")
+        self.step()
+        for n in range(10):
+            self.put()
+        self.fake.fail_next("sendMessage", 500, "Internal Server Error")
+        self.step(NOW + timedelta(minutes=10))
+        self.assertEqual(self.state["notified"]["error"],
+                         "sending to Telegram: 500 Internal Server Error")
+        self.step(NOW + timedelta(minutes=20))   # clean, the cap reached before the refused key
+        self.assertEqual(len(self.fake.sent), 10)
+        self.assertTrue(self.state["notified"]["refused"])
+        self.assertEqual(self.state["notified"]["error"], "sending to Telegram: bad-request")
 
     def test_the_stop_is_read_after_the_sleep(self):
         for n in range(3):

@@ -233,6 +233,9 @@ class StopTest(Project):
         item = core.add_item(data, name="Export the report")
         core.set_factory(data, item["id"], {
             "stage": "decide", "stageSince": store.iso(NOW), "attempts": {},
+            "questions": {"at": store.iso(NOW), "run": "r-q", "screenedAt": store.iso(NOW),
+                          "screenRun": "r-s", "asked": 1, "assumed": 0, "answered": 0,
+                          "dropped": 0},     # the screen placed it: it takes defaults
             "decisions": [{"id": "Q1", "question": "Which format?",
                            "options": [{"key": "a", "label": "CSV", "leadsTo": "A sheet."},
                                        {"key": "b", "label": "JSON", "leadsTo": "Tools."}],

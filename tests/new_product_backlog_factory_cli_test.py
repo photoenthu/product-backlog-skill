@@ -425,6 +425,9 @@ class FactoryCliTest(_Cli):
         item = core.add_item(data, name="Export the report")
         core.set_factory(data, item["id"], {
             "stage": "decide", "stageSince": "2026-01-01T00:00:00Z", "attempts": {},
+            "questions": {"at": "2026-01-01T00:00:00Z", "run": "r-q",
+                          "screenedAt": "2026-01-01T00:00:00Z", "screenRun": "r-s",
+                          "asked": 1, "assumed": 0, "answered": 0, "dropped": 0},
             "decisions": [{"id": "Q1", "question": "Which format?",
                            "options": [{"key": "a", "label": "CSV", "leadsTo": "A sheet."},
                                        {"key": "b", "label": "JSON", "leadsTo": "Tools."}],

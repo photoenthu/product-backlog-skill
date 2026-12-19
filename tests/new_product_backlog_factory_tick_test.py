@@ -4855,6 +4855,39 @@ class TelegramSendTest(Project):
         self.assertEqual((len(self.fake.sent), len(self.fake.edits)), (1, 2))
         self.assertEqual(self.failed(), [])
 
+    def test_a_decision_that_becomes_one_way_replaces_its_message(self):
+        import factory_notify
+        with self.no_sleep():
+            self.tick()
+        self.assertEqual(len(self.fake.sent), 1)
+        old = self.fake.sent[0]
+        self.assertIn("the factory would use CSV", old["text"])
+        pressed = old["reply_markup"]["inline_keyboard"][1][0]["callback_data"]
+        cfg = store.load_config(self.path)
+        cfg["oneWayDoors"] = [{"name": "reports", "words": ["report"], "paths": []}]
+        store.save_config(self.path, cfg)
+        with mock.patch.object(factory_notify.time, "sleep") as slept:  # two calls: one pause
+            self.tick(now=NOW + timedelta(minutes=5))
+        self.assertEqual(slept.call_count, 1)
+        d = core.get_item(core.load(self.path), self.b)["factory"]["decisions"][0]
+        self.assertEqual((d["reversible"], d["door"], d["deadline"]), (False, "reports", None))
+        self.assertEqual([e["text"] for e in self.fake.edits], [factory_notify.REPLACED])
+        self.assertEqual(self.fake.edits[0]["message_id"], old["message_id"])
+        self.assertNotIn("reply_markup", self.fake.edits[0])
+        self.assertEqual(len(self.fake.sent), 2)
+        new = self.fake.sent[1]
+        self.assertNotIn("reply_markup", new)
+        self.assertTrue(new["text"].endswith(factory_notify.DOOR_END), new["text"])
+        self.assertNotIn("would use", new["text"])
+        self.fake.push_press(4242, 4242, old["message_id"], pressed)
+        with self.no_sleep():
+            self.tick(now=NOW + timedelta(minutes=10))
+        self.assertEqual([a["text"] for a in self.fake.answers], [telegram.REPLACED])
+        self.assertNotIn("answer", core.get_item(core.load(self.path),
+                                                 self.b)["factory"]["decisions"][0])
+        self.assertEqual((len(self.fake.sent), len(self.fake.edits)), (2, 1))
+        self.assertEqual(self.failed(), [])
+
     def test_a_tick_that_ran_sends_after_the_run(self):
         order = []
         import factory_notify

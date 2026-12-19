@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import plistlib
+import pwd
 import re
 import shutil
 import subprocess
@@ -256,23 +257,41 @@ def job(backlog_path) -> dict:
                  claude=factory_runner.find_binary())
 
 
-def _no_real_launchctl(run, what: str) -> None:
+def _real_home(home) -> bool:
+    """Whether `home` (None: Path.home(), which follows $HOME) is the
+    account's own home folder, as the password database names it. A lookup
+    that fails counts as yes."""
+    try:
+        own = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+        return Path(home if home is not None else Path.home()).resolve() == own
+    except (KeyError, OSError, RuntimeError):
+        return True
+
+
+def _no_real_launchctl(run, what: str, home=None) -> None:
     """Raise RuntimeError in a test process (store.NO_REAL_RUNS_ENV set)
-    that left `run` at the real subprocess.run: such a call would reach the
-    real launchctl and the real job files (the label of the reader job is
+    that left `run` at the real subprocess.run, or that works in the
+    account's real home folder (`home`, None meaning Path.home(); compared
+    with the password database's home, not $HOME): either would reach the
+    real launchctl or the real job files (the label of the reader job is
     the same on every computer). Called before any file is written, removed
     or read and before launchctl; only a refusal that reads (no bot is set
     up) or a plist that is not there may come first. A test passes a fake
-    `run`."""
-    if os.environ.get(store.NO_REAL_RUNS_ENV) and run is subprocess.run:
+    `run` and a temporary `home`."""
+    if not os.environ.get(store.NO_REAL_RUNS_ENV):
+        return
+    if run is subprocess.run:
         raise RuntimeError(f"refusing to {what} with the real launchctl: "
                            f"{store.NO_REAL_RUNS_ENV} is set")
+    if _real_home(home):
+        raise RuntimeError(f"refusing to {what} in the account's own home folder: "
+                           f"{store.NO_REAL_RUNS_ENV} is set (pass a temporary home)")
 
 
 def install(backlog_path, run=subprocess.run, home=None) -> Path:
     """Write the launcher and the plist and (re)load the job. Returns the
     plist's path."""
-    _no_real_launchctl(run, "install the tick job")
+    _no_real_launchctl(run, "install the tick job", home)
     path = Path(backlog_path).resolve()
     store.ensure_dir(path)                      # the job's log goes there
     _write_launcher()
@@ -292,7 +311,7 @@ def install(backlog_path, run=subprocess.run, home=None) -> Path:
 
 def uninstall(backlog_path, run=subprocess.run, home=None) -> bool:
     """Unload the job and remove its plist. True if there was one."""
-    _no_real_launchctl(run, "remove the tick job")
+    _no_real_launchctl(run, "remove the tick job", home)
     path = Path(backlog_path).resolve()
     run(["launchctl", "bootout", f"gui/{os.getuid()}/{label(path)}"],
         capture_output=True, text=True)
@@ -343,7 +362,7 @@ def install_reader(run=subprocess.run, home=None, backlog_path=None) -> Path:
     if telegram.load_secret() is None:
         raise core.BacklogError(f"no Telegram bot is set up: run `factory telegram "
                                 f"{backlog_path} setup` first")
-    _no_real_launchctl(run, "install the reader job")     # before any file or launchctl
+    _no_real_launchctl(run, "install the reader job", home)   # before any file or launchctl
     _write_launcher(reader_launcher_path(), READER_LAUNCHER_SOURCE)
     target = reader_plist_path(home)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -363,7 +382,7 @@ def uninstall_reader(run=subprocess.run, home=None) -> bool:
     """Unload the reader's job and remove its plist. True if there was one.
     The launcher file and the secret stay. The reader's standing read error
     is forgotten: with no job, nothing would ever clear it."""
-    _no_real_launchctl(run, "remove the reader job")
+    _no_real_launchctl(run, "remove the reader job", home)
     run(["launchctl", "bootout", f"gui/{os.getuid()}/{READER_LABEL}"],
         capture_output=True, text=True)
     if telegram.load_reader_state().get("readerError") is not None:
@@ -443,7 +462,7 @@ def reader_check(run=subprocess.run, home=None) -> tuple:
     target = reader_plist_path(home)
     if not target.exists():
         return "absent", READER_ABSENT
-    _no_real_launchctl(run, "look at the reader job")     # before the plist and launchctl
+    _no_real_launchctl(run, "look at the reader job", home)   # before the plist and launchctl
     try:
         installed = plistlib.loads(target.read_bytes())
         args = installed["ProgramArguments"]
@@ -584,7 +603,7 @@ def _check_job(add, run, path, cfg, target, home=None) -> None:
     """The launchd check for an installed plist: readable, made by this
     version, the launcher in place, a copy to run, a live interpreter, the
     configured interval, and loaded."""
-    _no_real_launchctl(run, "look at the tick job")
+    _no_real_launchctl(run, "look at the tick job", home)
     home = Path(home) if home is not None else Path.home()
     try:
         installed = plistlib.loads(target.read_bytes())

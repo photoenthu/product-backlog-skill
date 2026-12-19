@@ -555,7 +555,10 @@ sub-projects 5 and 6.
   wherever the records are cleared (`place_after_screen` too); `tooVague` stays, so a
   second too-vague screen reaches the operator. Only answers kept as precedents come back
   (not `--no-precedent`, not a default). Why: a brief that still says "Answer: Option b"
-  with no record behind it would be built from.
+  with no record behind it would be built from. For the same reason `intake._enter` strips
+  the sections when a re-selected row carries no decision record (a reused groom and
+  triage can send it straight to `build`); `factory.leave` keeps them, since an item taken
+  out may be built by hand from them.
 - **The token lives in one file and is scrubbed from every error.** It is read from and
   written to `<machine folder>/telegram.json` only (mode 0600, written atomically), typed by
   the operator into their own terminal (`terminal_secret`: echo off, at most `ASK_SECONDS`;
@@ -578,7 +581,9 @@ sub-projects 5 and 6.
   No message sets `parse_mode`; every text passes `factory_notify.plain` (one line, no
   control or format character, a real absolute path cut to `…/<last segment>`), counted in
   UTF-16 units. A replaced bot resets a project's records (`notified["bot"]`). A Telegram
-  failure changes nothing but an event, written when the reason changes.
+  failure changes nothing but an event, written when the reason changes. The reason kept
+  while a refused send waits is only ever a refusal (`is_refusal`), and a flood's reason
+  drops the digits of "retry after N", so neither is logged again on every tick.
 - **The machine's stop file fails closed, and `resume` clears both stops.**
   `store.set_machine_stop` writes `<machine folder>/stop`; `store.stopped` reads it with the
   project's by the same rules. The reader writes it before any event or reply, so a later
@@ -610,6 +615,9 @@ sub-projects 5 and 6.
   `uninstall`, `reader_check` and doctor's `_check_job`), before any file is written,
   removed or read and before launchctl. Why: the reader's label is the same on every Mac,
   so a naive CLI test would unload the maintainer's live reader. A test passes a fake `run`.
+  The guard also refuses a fake `run` whose home is the account's own (`_real_home`: `home`,
+  or `Path.home()` when None, compared with the password database's home, not `$HOME`),
+  because the plist paths come from that home. A test passes a temporary `home` too.
 - **A door is checked again at the deadline and at a Telegram answer**, not only when the
   decision is raised. `_due` and `_apply` take `cfg`; for an item with
   `item_door_record(item, cfg)` today, `_close_doors` makes its open reversible decisions
@@ -620,7 +628,16 @@ sub-projects 5 and 6.
   (`ready_to_leave`: `screenedAt`, and `confirmedAt` or mode `on` with `_screened_here`,
   `screenedAt` not before `stageSince`); `factory._staged` drops `confirmedAt`. Why: an
   item the operator put at decide by hand, or one confirmed in an earlier stay, was moved
-  to `build` by the next tick.
+  to `build` by the next tick. Such an item takes no deadline default either
+  (`_takes_defaults`). Continue needs only `screenedAt` (`decisions.screened`); its refusal
+  for an item never screened names `factory set-stage <path> <id> questions`, and the
+  digest and the tab's `dxCount` do not list such an item as waiting for Continue.
+- **The digest covers `reversible`: a decision that becomes one-way replaces its message.**
+  `decisions.digest` adds the flag only for a one-way decision, so a reversible one keeps
+  its digest (and the buttons already sent for it). When `_close_doors` closes a door, the
+  sender edits the old message to the replaced text and sends a new one without buttons,
+  and an old press is refused as "replaced". Why: the old message kept its buttons and its
+  promise of a default that would never come.
 - **A decision whose suggested precedent the screen doubts has no default**
   (`decisions.doubted`, `deadline: null`). The notifier and the tab say
   `factory_notify.DEADLINE_TEXTS["doubted"]`, and the wording test ties every
