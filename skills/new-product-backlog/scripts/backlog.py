@@ -34,6 +34,12 @@ Subcommands:
   factory select <path> --report       (what today's selection would take; writes nothing)
   factory review <path> <id> --accept [--route R] [--no-groom] | --send-back NOTE | --remove
        [--since TIME]                  (the operator's answer to an item waiting at decide)
+  factory decisions <path> [--json]    (the decisions and assumptions waiting on you)
+  factory decide <path> <id> <Qn> --option KEY | --text TEXT [--note T] [--no-precedent]
+  factory decide <path> <id> --assumption N --text TEXT [--note T] [--no-precedent]
+  factory decide <path> <id> --continue
+       [--since TIME]                  (answer a decision, dispute an assumption, or go on)
+  factory precedents <path> [--retire D-NNN] [--json]
   factory doctor <path> [--probe]      (is this project ready? --probe starts one real run)
   factory launchd <path> install|uninstall|print
   --version
@@ -49,7 +55,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import core  # noqa: E402
 
-__version__ = "1.3"
+__version__ = "1.4"
 
 
 def default_backlog_path(root: str | Path | None = None) -> Path:
@@ -225,6 +231,101 @@ def _factory_lines(status: dict) -> list:
     return lines
 
 
+DECIDE_FORMS = ("factory decide <path> <id> <Qn> --option KEY | --text TEXT; "
+                "factory decide <path> <id> --assumption N --text TEXT; "
+                "factory decide <path> <id> --continue")
+
+
+def _decide_form(args) -> str:
+    """The form `factory decide`'s arguments take: answer (Qn with exactly
+    one of --option and --text), dispute (--assumption N with --text) or
+    confirm (--continue alone). --note and --no-precedent go with the first
+    two. Any other combination raises BacklogError naming the three."""
+    extras = args.note is not None or args.no_precedent
+    if args.cont:
+        form, ok = "confirm", (args.decision is None and args.option is None
+                               and args.text is None and args.assumption is None
+                               and not extras)
+    elif args.assumption is not None:
+        form, ok = "dispute", (args.decision is None and args.option is None
+                               and args.text is not None)
+    else:
+        form, ok = "answer", (args.decision is not None
+                              and (args.option is None) != (args.text is None))
+    if not ok:
+        raise core.BacklogError("give one of: " + DECIDE_FORMS)
+    return form
+
+
+def _awaits_continue(obj: dict) -> bool:
+    """An item at decide whose questions were screened, with no review card
+    and nothing open: it waits only for the operator's Continue."""
+    import factory_decisions
+    questions = obj.get("questions") if isinstance(obj.get("questions"), dict) else {}
+    return (obj.get("stage") == "decide" and bool(questions.get("screenedAt"))
+            and not obj.get("review") and not factory_decisions.open_ones(obj))
+
+
+def _decision_items(data: dict) -> list:
+    """The items `factory decisions` shows: those at decide with a decision
+    or an assumption, or waiting for Continue, oldest stageSince first; then
+    those at build with a decision or an assumption."""
+    shown = {"decide": [], "build": []}
+    for item in data["items"]:
+        obj = item.get("factory")
+        if not (isinstance(obj, dict) and obj.get("stage") in shown):
+            continue
+        if obj.get("decisions") or obj.get("assumptions") or _awaits_continue(obj):
+            shown[obj["stage"]].append(item)
+    return [item for stage in ("decide", "build")
+            for item in sorted(shown[stage], key=lambda i: i["factory"].get("stageSince") or "")]
+
+
+def _decision_lines(item: dict, mode: str) -> list:
+    """One item for `factory decisions`: its open decisions with their
+    options, door or deadline and suggestion, its settled decisions, its
+    assumptions numbered as --assumption takes them, and the Continue hint."""
+    import factory_decisions as fd
+    obj = item["factory"]
+    lines = [f"{item['id']}  {obj['stage']}  {item['name']}"]
+    for d in fd.open_ones(obj):
+        lines.append(f"  {d['id']}  {d['question']}")
+        keys = []
+        for o in d.get("options") or []:
+            keys.append(o.get("key"))
+            mark = " (recommended)" if o.get("key") == d.get("recommended") else ""
+            lines.append(f"      {o.get('key')}) {o.get('label')}: {o.get('leadsTo')}{mark}")
+        if d.get("reversible") is not True:
+            lines.append(f"      one-way door ({d.get('door') or fd.UNNAMED}): answer here or "
+                         "in the Decisions tab")
+        elif isinstance(d.get("deadline"), str):
+            then = (f"the factory uses {d['recommended']}"
+                    if mode == "on" and d.get("recommended") in keys
+                    else f"nothing is applied in mode {mode}")
+            lines.append(f"      deadline {d['deadline']}: {then}")
+        suggested = d.get("suggested")
+        if isinstance(suggested, dict):
+            lines.append(f"      precedent {suggested.get('precedent')} suggests "
+                         f"{suggested.get('option')}")
+    for d in obj.get("decisions") or []:
+        if isinstance(d, dict) and "answer" in d:
+            lines.append(f"  {d['id']}  {d['question']}  ->  {fd._answer_text(d)} "
+                         f"({fd._who(d['answer'])})")
+    assumed = [a for a in obj.get("assumptions") or [] if isinstance(a, dict)]
+    if assumed:
+        lines.append("  assumptions:")
+        lines += [f"    {n}. {a['question']}  ->  {a['answer']} "
+                  f"({fd._source_words(a.get('source'))})" for n, a in enumerate(assumed, 1)]
+    if _awaits_continue(obj):
+        lines.append(f'  nothing to ask: run "factory decide <path> {item["id"]} --continue"')
+    return lines
+
+
+def _precedent_line(p: dict) -> str:
+    line = f"{p['id']}  {p['at'][:10]}  {p['item']}  {p['question']}  ->  {p['answer']}"
+    return line + (f"  (retired {p['retiredAt'][:10]})" if p.get("retiredAt") else "")
+
+
 def _factory(args, path: Path) -> int:
     """The `factory` command group. Raises BacklogError for main() to report."""
     import factory
@@ -328,6 +429,66 @@ def _factory(args, path: Path) -> int:
         print(f"{args.id}: {result['summary']}")
         return 0
 
+    if action == "decisions":                # reads, writes nothing
+        cfg = factory_store.load_config(path)
+        items = _decision_items(core.load(path))
+        if args.json:
+            print(json.dumps([{"id": item["id"], "name": item["name"],
+                               "stage": item["factory"]["stage"],
+                               "stageSince": item["factory"].get("stageSince"),
+                               "decisions": item["factory"].get("decisions") or [],
+                               "assumptions": item["factory"].get("assumptions") or [],
+                               "confirmedAt": item["factory"].get("confirmedAt")}
+                              for item in items], indent=2))
+            return 0
+        mode = factory_store.stage_mode(cfg, "questions")
+        lines = [line for item in items for line in _decision_lines(item, mode)]
+        print("\n".join(lines) if lines else "no decisions are waiting")
+        return 0
+
+    if action == "decide":
+        import factory_decisions
+        import factory_intake
+        form = _decide_form(args)
+        now, precedent = factory_store.now_utc(), not args.no_precedent
+        try:
+            with core.write_lock(path):         # taken once: the functions take none
+                if form == "answer":
+                    result = factory_decisions.answer(
+                        path, args.id, args.decision, now, "cli", option=args.option,
+                        text=args.text, note=args.note, precedent=precedent, since=args.since)
+                elif form == "dispute":         # numbered from 1, as `factory decisions` shows
+                    result = factory_decisions.dispute(
+                        path, args.id, args.assumption - 1, args.text, now, "cli",
+                        note=args.note, precedent=precedent, since=args.since)
+                else:
+                    result = factory_decisions.confirm(path, args.id, now, "cli",
+                                                       since=args.since)
+        except factory_intake.PartlyDone as e:
+            factory._commit(path.resolve(), [e.line])   # the row was saved: commit it
+            raise
+        factory._commit(path.resolve(), [result["line"]])
+        print(f"{args.id}: {result['summary']}")
+        return 0
+
+    if action == "precedents":
+        import factory_decisions
+        import factory_precedents
+        if args.retire is not None:
+            with core.write_lock(path):
+                result = factory_decisions.retire(path, args.retire, factory_store.now_utc(),
+                                                  "cli")
+            factory._commit(path.resolve(), [result["line"]])
+            print(f"{args.retire}: retired")
+            return 0
+        listed = sorted(factory_precedents.load(path)["precedents"],
+                        key=lambda p: int(p["id"][2:]), reverse=True)
+        if args.json:
+            print(json.dumps(listed, indent=2))
+        else:
+            print("\n".join(map(_precedent_line, listed)) if listed else "no precedents yet")
+        return 0
+
     if action == "doctor":
         import factory_install
         checks = factory_install.doctor(path, probe=args.probe)
@@ -421,6 +582,28 @@ def build_parser() -> argparse.ArgumentParser:
                     help="the item's stageSince as you saw it (factory status --json); the "
                          "action is refused if the item has moved since. Without it the "
                          "review acts on the item as it is now")
+    fp = fsub.add_parser("decisions"); fp.add_argument("path")
+    fp.add_argument("--json", action="store_true", help="print the items as JSON")
+    fp = fsub.add_parser("decide"); fp.add_argument("path"); fp.add_argument("id")
+    fp.add_argument("decision", nargs="?", metavar="Qn",
+                    help="the decision to answer, with --option or --text")
+    fp.add_argument("--option", metavar="KEY", help="answer with one of the decision's options")
+    fp.add_argument("--text", help="a written answer (one line, at most 1,000 characters); "
+                                   "with --assumption, what is right instead")
+    fp.add_argument("--assumption", type=int, metavar="N",
+                    help="dispute assumption N, as numbered by factory decisions")
+    fp.add_argument("--continue", dest="cont", action="store_true",
+                    help="go on to build: for an item with nothing to ask")
+    fp.add_argument("--note", help="why (at most 500 characters), kept with the precedent")
+    fp.add_argument("--no-precedent", action="store_true",
+                    help="do not keep this answer as a precedent for similar questions")
+    fp.add_argument("--since", metavar="TIME",
+                    help="the item's stageSince as you saw it; the answer is refused if the "
+                         "item has moved since. Without it the answer applies to the item "
+                         "as it is now")
+    fp = fsub.add_parser("precedents"); fp.add_argument("path")
+    fp.add_argument("--retire", metavar="D-NNN", help="retire this precedent")
+    fp.add_argument("--json", action="store_true", help="print the precedents as JSON")
     fp = fsub.add_parser("doctor"); fp.add_argument("path")
     fp.add_argument("--probe", action="store_true",
                     help="start one real headless run now to check the login")

@@ -599,5 +599,373 @@ class FactoryReviewCliTest(_Cli):
                       "".join(str(c[0][0]) for c in err.write.call_args_list))
 
 
+SINCE = "2026-12-18T10:00:00Z"
+RAISED = "2026-12-18T10:00:00Z"
+DEADLINE = "2026-12-20T10:00:00Z"
+FORMATS = [{"key": "a", "label": "CSV", "leadsTo": "Spreadsheets open it."},
+           {"key": "b", "label": "JSON", "leadsTo": "Scripts read it."}]
+ASSUMED = {"question": "Where does the export live?", "answer": "Beside the report module.",
+           "source": None}
+CITED = {"question": "Who sees it?", "answer": "Admins only.",
+         "source": {"kind": "file", "ref": "src/auth.py"}}
+FORMS = ('factory decide <path> <id> <Qn> --option KEY | --text TEXT; '
+         'factory decide <path> <id> --assumption N --text TEXT; '
+         'factory decide <path> <id> --continue')
+
+
+def a_decision(n, reversible=True, **over):
+    d = {"id": f"Q{n}", "question": f"Which format does export {n} use?",
+         "context": "The format decides what the downstream tool can read.",
+         "options": [dict(o) for o in FORMATS], "recommended": "a", "reversible": reversible,
+         "door": None if reversible else "money", "raisedAt": RAISED, "raisedBy": "factory",
+         "deadline": DEADLINE if reversible else None}
+    d.update(over)
+    return d
+
+
+class _Decisions(_Cli):
+    """Items waiting at decide (or gone on to build) with decision records,
+    built in-process as the screen leaves them."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_mode("report")
+
+    def set_mode(self, mode):
+        cfg = factory_store.load_config(self.path)
+        cfg["stages"]["questions"]["mode"] = mode
+        factory_store.save_config(self.path, cfg)
+
+    def put(self, decided=(), assumed=(ASSUMED,), stage="decide", since=SINCE, name="Export",
+            review=None, screened=True, confirmed=None):
+        data = core.load(self.path)
+        item = core.add_item(data, name=name, description="Export the weekly report.")
+        questions = {"at": RAISED, "run": "r-q", "asked": len(decided), "assumed": len(assumed),
+                     "answered": 0, "dropped": 0}
+        if screened:
+            questions.update(screenedAt=RAISED, screenRun="r-s")
+        obj = {"stage": stage, "stageSince": since, "attempts": {}, "questions": questions,
+               "decisions": [dict(d) for d in decided],
+               "assumptions": [dict(a) for a in assumed]}
+        if review:
+            obj["review"] = {"since": since, "reasons": [review]}
+        if confirmed:
+            obj["confirmedAt"] = confirmed
+        core.set_factory(data, item["id"], obj)
+        core.save(self.path, data)
+        return item["id"]
+
+    def obj(self, item_id):
+        return core.get_item(core.load(self.path), item_id)["factory"]
+
+    def seed(self, *questions):
+        import factory_precedents
+        doc = factory_precedents.load(self.path)
+        for n, question in enumerate(questions):
+            factory_precedents.add(self.path, doc, "BL-009", question, f"Answer {n + 1}.", None,
+                                   factory_store.parse_iso(f"2026-12-1{n + 1}T09:00:00Z"))
+
+    def precedents(self):
+        import factory_precedents
+        return factory_precedents.load(self.path)["precedents"]
+
+    def in_process(self, *argv):
+        """backlog.main(argv) with the lock counted and the commit caught."""
+        taken, real = [], backlog.core.write_lock
+
+        def counting(path):
+            taken.append(path)
+            return real(path)
+
+        with mock.patch.object(backlog.core, "write_lock", counting), \
+                mock.patch.object(factory, "_commit") as commit, \
+                mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            code = backlog.main(list(argv))
+        return code, taken, commit
+
+
+class FactoryDecisionsCliTest(_Decisions):
+    """`factory decisions <backlog> [--json]`."""
+
+    def test_nothing_waiting(self):
+        self.assertEqual(self.ok("decisions").strip(), "no decisions are waiting")
+        self.assertEqual(json.loads(self.ok("decisions", "--json")), [])
+
+    def test_open_settled_and_assumed_in_mode_report(self):
+        settled = a_decision(4, answer={"option": "b", "by": "operator", "via": "tab",
+                                        "at": "2026-12-18T11:00:00Z"})
+        by_default = a_decision(5, answer={"option": "a", "by": "default",
+                                           "at": "2026-12-18T11:00:00Z"})
+        a = self.put([a_decision(1), a_decision(2, reversible=False),
+                      a_decision(3, suggested={"precedent": "D-003", "option": "b",
+                                               "fits": False}),
+                      settled, by_default], [ASSUMED, CITED])
+        self.assertEqual(self.ok("decisions").splitlines(), [
+            f"{a}  decide  Export",
+            "  Q1  Which format does export 1 use?",
+            "      a) CSV: Spreadsheets open it. (recommended)",
+            "      b) JSON: Scripts read it.",
+            f"      deadline {DEADLINE}: nothing is applied in mode report",
+            "  Q2  Which format does export 2 use?",
+            "      a) CSV: Spreadsheets open it. (recommended)",
+            "      b) JSON: Scripts read it.",
+            "      one-way door (money): answer here or in the Decisions tab",
+            "  Q3  Which format does export 3 use?",
+            "      a) CSV: Spreadsheets open it. (recommended)",
+            "      b) JSON: Scripts read it.",
+            f"      deadline {DEADLINE}: nothing is applied in mode report",
+            "      precedent D-003 suggests b",
+            "  Q4  Which format does export 4 use?  ->  JSON. Scripts read it. (you)",
+            "  Q5  Which format does export 5 use?  ->  CSV. Spreadsheets open it. "
+            "(the default at the deadline)",
+            "  assumptions:",
+            "    1. Where does the export live?  ->  Beside the report module. (no source)",
+            "    2. Who sees it?  ->  Admins only. (file src/auth.py)",
+        ])
+
+    def test_in_mode_on_the_deadline_names_the_option_the_factory_uses(self):
+        self.set_mode("on")
+        a = self.put([a_decision(1, recommended="b")], [])
+        self.assertIn(f"      deadline {DEADLINE}: the factory uses b",
+                      self.ok("decisions").splitlines())
+        self.assertNotIn("assumptions:", self.ok("decisions"))
+        self.assertTrue(a)
+
+    def test_a_written_answer_and_a_precedent_answer_are_named(self):
+        a = self.put([a_decision(1, options=[], recommended=None,
+                                 answer={"text": "Plain text.", "by": "operator", "via": "cli",
+                                         "at": "2026-12-18T11:00:00Z"}),
+                      a_decision(2, answer={"option": "a", "by": "precedent",
+                                            "precedent": "D-002",
+                                            "at": "2026-12-18T11:00:00Z"})], [])
+        self.assertEqual(self.ok("decisions").splitlines()[1:3], [
+            "  Q1  Which format does export 1 use?  ->  Plain text. (you)",
+            "  Q2  Which format does export 2 use?  ->  CSV. Spreadsheets open it. "
+            "(precedent D-002)"])
+        self.assertTrue(a)
+
+    def test_an_item_waiting_only_for_continue(self):
+        a = self.put([], [])
+        self.assertEqual(self.ok("decisions").splitlines(), [
+            f"{a}  decide  Export",
+            f'  nothing to ask: run "factory decide <path> {a} --continue"'])
+
+    def test_items_at_decide_oldest_first_then_items_at_build(self):
+        built = self.put([], [CITED], stage="build", since="2026-12-01T00:00:00Z",
+                         name="Built")
+        late = self.put([a_decision(1)], [], since="2026-12-18T12:00:00Z", name="Late")
+        early = self.put([a_decision(1)], [], since="2026-12-17T12:00:00Z", name="Early")
+        self.put([], [], stage="build", name="Nothing recorded")
+        self.put([], [], review="groom-report", screened=False, name="A groom card")
+        heads = [line for line in self.ok("decisions").splitlines()
+                 if not line.startswith(" ")]
+        self.assertEqual(heads, [f"{early}  decide  Early", f"{late}  decide  Late",
+                                 f"{built}  build  Built"])
+
+    def test_json(self):
+        a = self.put([a_decision(1)], [ASSUMED], confirmed=None)
+        b = self.put([], [CITED], stage="build", confirmed="2026-12-18T11:00:00Z")
+        listed = json.loads(self.ok("decisions", "--json"))
+        self.assertEqual(listed, [
+            {"id": a, "name": "Export", "stage": "decide", "stageSince": SINCE,
+             "decisions": [a_decision(1)], "assumptions": [ASSUMED], "confirmedAt": None},
+            {"id": b, "name": "Export", "stage": "build", "stageSince": SINCE,
+             "decisions": [], "assumptions": [CITED],
+             "confirmedAt": "2026-12-18T11:00:00Z"}])
+
+    def test_it_writes_nothing(self):
+        self.put([a_decision(1)])
+        before = self.path.read_bytes()
+        self.ok("decisions")
+        self.assertEqual(self.path.read_bytes(), before)
+
+
+class FactoryDecideCliTest(_Decisions):
+    """`factory decide <backlog> <id> ...`: the three forms."""
+
+    def test_an_option_answers_the_decision(self):
+        a = self.put([a_decision(1), a_decision(2)])
+        self.assertEqual(self.ok("decide", a, "Q1", "--option", "b").strip(),
+                         f"{a}: Q1 answered, now at decide")
+        answer = self.obj(a)["decisions"][0]["answer"]
+        self.assertEqual((answer["option"], answer["by"], answer["via"], answer["precedent"]),
+                         ("b", "operator", "cli", "D-001"))
+        self.assertEqual(self.precedents()[0]["answer"], "JSON. Scripts read it.")
+
+    def test_a_written_answer_with_a_note_and_no_precedent(self):
+        a = self.put([a_decision(1), a_decision(2)])
+        out = self.ok("decide", a, "Q1", "--text", "Plain text.", "--note", "Simplest.",
+                      "--no-precedent", "--since", SINCE)
+        self.assertEqual(out.strip(), f"{a}: Q1 answered, now at decide")
+        answer = self.obj(a)["decisions"][0]["answer"]
+        self.assertEqual((answer["text"], answer["note"], answer["via"]),
+                         ("Plain text.", "Simplest.", "cli"))
+        self.assertNotIn("precedent", answer)
+        self.assertEqual(self.precedents(), [])
+
+    def test_the_last_open_answer_moves_the_item_to_build(self):
+        a = self.put([a_decision(1)])
+        self.assertEqual(self.ok("decide", a, "Q1", "--option", "a").strip(),
+                         f"{a}: Q1 answered, now at build")
+
+    def test_an_assumption_is_disputed_by_its_number(self):
+        a = self.put([a_decision(1)], [ASSUMED, CITED])
+        out = self.ok("decide", a, "--assumption", "2", "--text", "Everyone.")
+        self.assertEqual(out.strip(), f"{a}: Q2 answered, now at decide")
+        obj = self.obj(a)
+        self.assertEqual(obj["assumptions"], [ASSUMED])
+        q2 = obj["decisions"][1]
+        self.assertEqual((q2["question"], q2["raisedBy"], q2["answer"]["text"],
+                          q2["answer"]["via"]), ("Who sees it?", "operator", "Everyone.", "cli"))
+
+    def test_an_assumption_number_out_of_range_is_refused(self):
+        a = self.put([a_decision(1)], [ASSUMED])
+        before = self.path.read_bytes()
+        for n in ("0", "2"):
+            with self.subTest(n=n):
+                r = self.factory("decide", a, "--assumption", n, "--text", "x")
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(f"{a} has no assumption {n} (it has 1)", r.stderr)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_continue_confirms(self):
+        a = self.put([], [ASSUMED])
+        self.assertEqual(self.ok("decide", a, "--continue", "--since", SINCE).strip(),
+                         f"{a}: confirmed, now at build")
+        self.assertEqual(self.obj(a)["stage"], "build")
+
+    def test_a_wrong_combination_names_the_three_forms(self):
+        a = self.put([a_decision(1)], [ASSUMED])
+        before = self.path.read_bytes()
+        for args in ((), ("Q1",), ("Q1", "--option", "a", "--text", "x"),
+                     ("--option", "a"), ("--text", "x"),
+                     ("Q1", "--option", "a", "--continue"), ("Q1", "--continue"),
+                     ("--continue", "--note", "x"), ("--continue", "--no-precedent"),
+                     ("--continue", "--text", "x"), ("--assumption", "1"),
+                     ("--assumption", "1", "--option", "a"),
+                     ("Q1", "--assumption", "1", "--text", "x"),
+                     ("--assumption", "1", "--continue")):
+            with self.subTest(args=args):
+                r = self.factory("decide", a, *args)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertEqual(r.stdout, "")
+                self.assertEqual(r.stderr.strip().splitlines(),
+                                 [f"error: give one of: {FORMS}"])
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_an_argument_the_parser_refuses_is_a_usage_error(self):
+        a = self.put([a_decision(1)])
+        self.assertEqual(self.factory("decide", a, "--assumption", "one", "--text", "x")
+                         .returncode, 2)
+
+    def test_a_refusal_from_the_decision_is_one_error_line(self):
+        a = self.put([a_decision(1)])
+        before = self.path.read_bytes()
+        for args, message in ((("Q1", "--option", "c"),
+                               f"{a} Q1 has no option 'c': its options are a, b"),
+                              (("Q9", "--option", "a"), f"{a} has no decision Q9"),
+                              (("--continue",), f"{a} has 1 open decision: answer them first")):
+            with self.subTest(args=args):
+                r = self.factory("decide", a, *args)
+                self.assertEqual(r.returncode, 1)
+                self.assertEqual(r.stdout, "")
+                self.assertEqual(r.stderr.strip(), f"error: {message}")
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_a_since_the_item_moved_from_writes_nothing(self):
+        a = self.put([a_decision(1)])
+        before = self.path.read_bytes()
+        r = self.factory("decide", a, "Q1", "--option", "a", "--since", "2026-12-17T00:00:00Z")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.strip(),
+                         f"error: {a} changed since you looked (it is now at decide since "
+                         f"{SINCE}); look at it again before you answer")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.precedents(), [])
+
+    def test_the_write_lock_is_taken_once_and_the_line_committed(self):
+        a = self.put([a_decision(1), a_decision(2)], [ASSUMED])
+        b = self.put([], [])
+        for argv, line in (
+                (("decide", str(self.path), a, "Q1", "--option", "a"),
+                 f"factory: {a} Q1 answered, now at decide"),
+                (("decide", str(self.path), a, "--assumption", "1", "--text", "Here."),
+                 f"factory: {a} Q3 answered, now at decide"),
+                (("decide", str(self.path), b, "--continue"),
+                 f"factory: {b} confirmed, now at build")):
+            with self.subTest(argv=argv):
+                code, taken, commit = self.in_process("factory", *argv)
+                self.assertEqual(code, 0)
+                self.assertEqual(len(taken), 1)
+                commit.assert_called_once()
+                self.assertEqual(commit.call_args[0], (self.path.resolve(), [line]))
+
+    def test_a_precedent_that_cannot_be_kept_still_commits_the_answer(self):
+        import factory_precedents
+        a = self.put([a_decision(1), a_decision(2)])
+        with mock.patch.object(factory_precedents, "add",
+                               side_effect=core.BacklogError("disk full")):
+            code, taken, commit = self.in_process("factory", "decide", str(self.path), a, "Q1",
+                                                  "--option", "a")
+        self.assertEqual(code, 1)
+        self.assertEqual(len(taken), 1)
+        self.assertEqual(commit.call_args[0][1], [f"factory: {a} Q1 answered, now at decide"])
+        self.assertEqual(self.obj(a)["decisions"][0]["answer"]["option"], "a")
+
+    def test_a_refusal_commits_nothing(self):
+        a = self.put([a_decision(1)])
+        code, taken, commit = self.in_process("factory", "decide", str(self.path), a, "Q1",
+                                              "--option", "z")
+        self.assertEqual(code, 1)
+        commit.assert_not_called()
+
+
+class FactoryPrecedentsCliTest(_Decisions):
+    """`factory precedents <backlog> [--retire D-NNN] [--json]`."""
+
+    def test_none_yet(self):
+        self.assertEqual(self.ok("precedents").strip(), "no precedents yet")
+        self.assertEqual(json.loads(self.ok("precedents", "--json")), [])
+
+    def test_the_list_newest_first_with_the_retired_marked(self):
+        self.seed("Which format?", "Who sees it?", "Where does it live?")
+        self.assertEqual(self.ok("precedents", "--retire", "D-002").strip(), "D-002: retired")
+        retired = next(p for p in self.precedents() if p["id"] == "D-002")["retiredAt"]
+        self.assertEqual(self.ok("precedents").splitlines(), [
+            "D-003  2026-12-13  BL-009  Where does it live?  ->  Answer 3.",
+            "D-002  2026-12-12  BL-009  Who sees it?  ->  Answer 2.  "
+            f"(retired {retired[:10]})",
+            "D-001  2026-12-11  BL-009  Which format?  ->  Answer 1."])
+        listed = json.loads(self.ok("precedents", "--json"))
+        self.assertEqual([p["id"] for p in listed], ["D-003", "D-002", "D-001"])
+        self.assertEqual(listed[1]["retiredAt"], retired)
+
+    def test_retiring_an_unknown_or_retired_one_is_refused(self):
+        self.seed("Which format?")
+        self.ok("precedents", "--retire", "D-001")
+        for pid, message in (("D-009", "no precedent D-009"),
+                             ("D-001", "precedent D-001 is already retired")):
+            with self.subTest(pid=pid):
+                r = self.factory("precedents", "--retire", pid)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(message, r.stderr)
+
+    def test_retire_takes_the_lock_once_and_commits_its_line(self):
+        self.seed("Which format?")
+        code, taken, commit = self.in_process("factory", "precedents", str(self.path),
+                                              "--retire", "D-001")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(taken), 1)
+        self.assertEqual(commit.call_args[0],
+                         (self.path.resolve(), ["factory: precedent D-001 retired"]))
+
+    def test_a_damaged_file_is_an_error(self):
+        factory_store.precedents_path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        factory_store.precedents_path(self.path).write_text("{not json")
+        r = self.factory("precedents")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("precedents.json is not valid JSON", r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

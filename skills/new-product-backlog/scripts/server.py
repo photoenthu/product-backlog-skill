@@ -44,10 +44,22 @@ Routes:
   PUT    /api/factory/config    -> validate and save settings (body: {config})
   POST   /api/factory/review    -> the operator's answer to an item waiting at
                                    decide (body: {id, action: accept|send-back|
-                                   remove, since, route?, groom?, note?}; since is
-                                   the board entry's stageSince, and 409 when the
-                                   item has moved since); the status, plus
-                                   settled: {item, action, stage, route, status}
+                                   remove, since, route?, groom?, note?, stale?};
+                                   since is the board entry's stageSince, and 409
+                                   when the item has moved since; stale true says
+                                   the card was sent back as out of date); the
+                                   status, plus settled: {item, action, stage,
+                                   route, status}
+  POST   /api/factory/decide    -> the operator answers a decision, disputes an
+                                   assumption or says Continue (body: {id, since,
+                                   and one of: decision with option or text;
+                                   assumption (from 1) with text; continue: true;
+                                   note? and precedent? with the first two}; 409
+                                   when the item has moved since); the status,
+                                   plus settled: {item, decision (null for
+                                   continue), stage, summary}
+  POST   /api/factory/precedents/retire -> retire a precedent (body: {id: D-NNN});
+                                   the status, plus retired: the id
 
 Only requests addressed to localhost are answered (the Host header must be
 127.0.0.1, localhost or [::1]), and a write that carries an Origin header must
@@ -76,6 +88,7 @@ from urllib.parse import urlparse, parse_qs
 
 import core
 import factory
+import factory_decisions
 import factory_events
 import factory_intake
 import factory_store
@@ -150,9 +163,86 @@ def review_args(body: dict) -> dict:
     if not isinstance(since, str):
         raise core.BacklogError("since must be a string: the stageSince of the item as "
                                 "you saw it")
+    stale = body.get("stale", False)
+    if not isinstance(stale, bool):
+        raise core.BacklogError("stale must be true or false")
     note = factory_intake.checked_note(action, route, groom, note)
     return {"item_id": item_id, "action": action, "route": route, "groom": groom, "note": note,
-            "since": since}
+            "since": since, "stale": stale}
+
+
+DECIDE_FIELDS = ("id", "since", "continue", "decision", "option", "text", "assumption", "note",
+                 "precedent")
+DECIDE_FORMS = ("give one of: continue true; decision with exactly one of option and text; "
+                "assumption (numbered from 1) with text")
+
+
+def decide_args(body: dict) -> dict:
+    """What POST /api/factory/decide asks for, from a request body, with
+    every type checked so a bad body is refused before any lock. `id` and
+    `since` (the stageSince the operator saw) are required, then exactly one
+    form: {form: "confirm"} for continue true; {form: "answer", decision,
+    option, text} for a decision with exactly one of option and text;
+    {form: "dispute", index, text} for an assumption (numbered from 1, as
+    the CLI shows it; index counts from 0) with text. `note` and `precedent`
+    (default true) go with the last two only. The texts themselves are
+    checked by factory_decisions: one copy of each rule."""
+    for key in body:
+        if key not in DECIDE_FIELDS:
+            raise core.BacklogError(f"unknown field: {key}")
+    item_id = body.get("id")
+    if not (isinstance(item_id, str) and item_id):
+        raise core.BacklogError("id must be a non-empty string")
+    since = body.get("since")
+    if not isinstance(since, str):
+        raise core.BacklogError("since must be a string: the stageSince of the item as "
+                                "you saw it")
+    cont = body.get("continue", False)
+    if not isinstance(cont, bool):
+        raise core.BacklogError("continue must be true or false")
+    for key in ("decision", "option", "text", "note"):
+        if body.get(key) is not None and not isinstance(body[key], str):
+            raise core.BacklogError(f"{key} must be a string")
+    assumption = body.get("assumption")
+    if assumption is not None and not (isinstance(assumption, int)
+                                       and not isinstance(assumption, bool)):
+        raise core.BacklogError("assumption must be a whole number, counted from 1")
+    precedent = body.get("precedent", True)
+    if not isinstance(precedent, bool):
+        raise core.BacklogError("precedent must be true or false")
+    decision, option, text = body.get("decision"), body.get("option"), body.get("text")
+    out = {"item_id": item_id, "since": since}
+    if cont:
+        if any(v is not None for v in (decision, option, text, assumption)):
+            raise core.BacklogError(DECIDE_FORMS)
+        if "note" in body or "precedent" in body:
+            raise core.BacklogError("note and precedent go only with an answer or a disputed "
+                                    "assumption")
+        return dict(out, form="confirm")
+    out.update(note=body.get("note"), precedent=precedent, text=text)
+    if assumption is not None:
+        if decision is not None or option is not None or text is None:
+            raise core.BacklogError(DECIDE_FORMS)
+        return dict(out, form="dispute", index=assumption - 1)
+    if decision is None or (option is None) == (text is None):
+        raise core.BacklogError(DECIDE_FORMS)
+    return dict(out, form="answer", decision=decision, option=option)
+
+
+def settle(backlog_path, args: dict, now) -> dict:
+    """Call the factory_decisions function decide_args' `args` name, from
+    the tab. The caller holds the write lock."""
+    a = dict(args)
+    form, item_id, since = a.pop("form"), a.pop("item_id"), a.pop("since")
+    if form == "confirm":
+        return factory_decisions.confirm(backlog_path, item_id, now, "tab", since=since)
+    if form == "dispute":
+        return factory_decisions.dispute(backlog_path, item_id, a["index"], a["text"], now,
+                                         "tab", note=a["note"], precedent=a["precedent"],
+                                         since=since)
+    return factory_decisions.answer(backlog_path, item_id, a["decision"], now, "tab",
+                                    option=a["option"], text=a["text"], note=a["note"],
+                                    precedent=a["precedent"], since=since)
 
 
 _EDIT_VALUE_FIELDS = ("status", "priority")
@@ -417,6 +507,10 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                     return self._send_json(400, {"error": str(e)})
             if route == "/api/factory/review":
                 return self._post_factory_review()
+            if route == "/api/factory/decide":
+                return self._post_factory_decide()
+            if route == "/api/factory/precedents/retire":
+                return self._post_precedent_retire()
             handlers = {
                 "/api/items": self._post_item,
                 "/api/prioritize/decide": self._post_decide,
@@ -512,6 +606,45 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 self._send_json(400, {"error": str(e)})
             except Exception as e:      # any other failure is answered, not dropped
                 self._send_json(500, {"error": f"the review failed: {e!r}"})
+
+        def _post_factory_decide(self):
+            try:
+                args = decide_args(self._read_body())   # before the lock
+                with writing():
+                    try:
+                        result = settle(path, args, factory_store.now_utc())
+                    except factory_intake.PartlyDone as e:
+                        self._note(e.line)              # the answer was saved: note it
+                        raise
+                    self._note(result["line"])
+                # After the lock: the status may spend seconds on git.
+                status = factory.status(path)
+                status["settled"] = {"item": result["item"], "decision": result.get("decision"),
+                                     "stage": result["stage"], "summary": result["summary"]}
+                self._send_json(200, status)
+            except factory_intake.Changed as e:
+                self._send_json(409, {"error": str(e)})
+            except (core.BacklogError, OSError) as e:
+                self._send_json(400, {"error": str(e)})
+            except Exception as e:      # any other failure is answered, not dropped
+                self._send_json(500, {"error": f"the answer failed: {e!r}"})
+
+        def _post_precedent_retire(self):
+            try:
+                pid = self._read_body().get("id")       # before the lock
+                if not (isinstance(pid, str) and pid):
+                    raise core.BacklogError("id must be a non-empty string: the precedent's "
+                                            "D-NNN")
+                with writing():
+                    result = factory_decisions.retire(path, pid, factory_store.now_utc(), "tab")
+                    self._note(result["line"])
+                status = factory.status(path)           # after the lock, as above
+                status["retired"] = pid
+                self._send_json(200, status)
+            except (core.BacklogError, OSError) as e:
+                self._send_json(400, {"error": str(e)})
+            except Exception as e:      # any other failure is answered, not dropped
+                self._send_json(500, {"error": f"the retire failed: {e!r}"})
 
         def _add_kwargs(self, body: dict) -> dict:
             kwargs = self._kwargs_from_body(body)

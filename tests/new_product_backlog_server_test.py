@@ -825,6 +825,8 @@ class RequestOriginTest(_Served):
                 ("DELETE", f"/api/items/{item}", None),
                 ("PUT", "/api/prioritize/goals", {"text": "x"}),
                 ("PUT", "/api/factory/config", {"config": {}}),
+                ("POST", "/api/factory/decide", {"id": item, "since": "x", "continue": True}),
+                ("POST", "/api/factory/precedents/retire", {"id": "D-001"}),
                 ("POST", "/api/factory/stop", {})):
             status, _ = self.raw(method, route, body, evil)
             self.assertEqual(status, 403, (method, route))
@@ -1176,6 +1178,359 @@ class FactoryReviewRouteTest(_Served):
         self.assertEqual(code, 200, body)
         self.assertEqual(seen, [(False, False)])
         self.assertEqual(body["settled"]["stage"], "build")
+
+    def test_a_send_back_because_the_card_is_out_of_date(self):
+        a = self.waiting()
+        status, body = self.raw({"id": a, "action": "send-back", "note": "Look again.",
+                                 "since": SEEN, "stale": True})
+        self.assertEqual(status, 200, body)
+        event = factory_events.recent(self.path, 1)[0]
+        self.assertEqual((event["type"], event["outOfDate"]), ("review-settled", True))
+
+    def test_stale_must_be_true_or_false(self):
+        a = self.waiting()
+        before = self.path.read_bytes()
+        status, body = self.raw({"id": a, "action": "send-back", "note": "x", "since": SEEN,
+                                 "stale": "yes"})
+        self.assertEqual(status, 400)
+        self.assertIn("stale must be true or false", body["error"])
+        self.assertEqual(self.path.read_bytes(), before)
+
+
+DECIDE_SINCE = "2026-12-18T10:00:00Z"
+FORMATS = [{"key": "a", "label": "CSV", "leadsTo": "Spreadsheets open it."},
+           {"key": "b", "label": "JSON", "leadsTo": "Scripts read it."}]
+ASSUMED = {"question": "Where does the export live?", "answer": "Beside the report module.",
+           "source": None}
+
+
+def a_decision(n, reversible=True):
+    return {"id": f"Q{n}", "question": f"Which format does export {n} use?",
+            "context": "The format decides what the downstream tool can read.",
+            "options": [dict(o) for o in FORMATS], "recommended": "a",
+            "reversible": reversible, "door": None if reversible else "money",
+            "raisedAt": DECIDE_SINCE, "raisedBy": "factory",
+            "deadline": "2026-12-20T10:00:00Z" if reversible else None}
+
+
+class _Waiting(_Served):
+    """Items at decide with decision records, as the screen leaves them."""
+
+    def prepare(self):
+        self.committer = _NotingCommitter()
+
+    def waiting(self, decided=(1, 2), assumed=(ASSUMED,)):
+        data = core.load(self.path)
+        item = core.add_item(data, name="Export the report")
+        core.set_factory(data, item["id"], {
+            "stage": "decide", "stageSince": DECIDE_SINCE, "attempts": {},
+            "questions": {"at": DECIDE_SINCE, "run": "r-q", "asked": len(decided),
+                          "assumed": len(assumed), "answered": 0, "dropped": 0,
+                          "screenedAt": DECIDE_SINCE, "screenRun": "r-s"},
+            "decisions": [a_decision(n) for n in decided],
+            "assumptions": [dict(a) for a in assumed]})
+        core.save(self.path, data)
+        return item["id"]
+
+    def raw(self, route, body, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=5)
+        try:
+            data = body if isinstance(body, bytes) else json.dumps(body).encode()
+            conn.request("POST", route, body=data,
+                         headers=dict({"Content-Type": "application/json"}, **(headers or {})))
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read().decode() or "null")
+        finally:
+            conn.close()
+
+    def decide(self, body, headers=None):
+        return self.raw("/api/factory/decide", body, headers)
+
+    def obj(self, item_id):
+        return core.get_item(core.load(self.path), item_id)["factory"]
+
+    def precedents(self):
+        import factory_precedents
+        return factory_precedents.load(self.path)["precedents"]
+
+
+class FactoryDecideRouteTest(_Waiting):
+    """POST /api/factory/decide: the operator answers, disputes or continues."""
+
+    def test_an_option_answers_and_the_line_is_noted(self):
+        a = self.waiting()
+        status, body = self.decide({"id": a, "since": DECIDE_SINCE, "decision": "Q1",
+                                    "option": "b"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(sorted(k for k in body if k != "settled"), STATUS_KEYS)
+        self.assertEqual(body["settled"], {"item": a, "decision": "Q1", "stage": "decide",
+                                           "summary": "Q1 answered, now at decide"})
+        answer = self.obj(a)["decisions"][0]["answer"]
+        self.assertEqual((answer["option"], answer["by"], answer["via"], answer["precedent"]),
+                         ("b", "operator", "tab", "D-001"))
+        self.assertEqual(body["precedents"][0]["id"], "D-001")
+        self.assertEqual(self.committer.lines, [f"factory: {a} Q1 answered, now at decide"])
+
+    def test_a_written_answer_with_a_note_and_no_precedent(self):
+        a = self.waiting()
+        status, body = self.decide({"id": a, "since": DECIDE_SINCE, "decision": "Q2",
+                                    "text": "Plain text.", "note": "Simplest.",
+                                    "precedent": False})
+        self.assertEqual(status, 200, body)
+        answer = self.obj(a)["decisions"][1]["answer"]
+        self.assertEqual((answer["text"], answer["note"]), ("Plain text.", "Simplest."))
+        self.assertNotIn("precedent", answer)
+        self.assertEqual(self.precedents(), [])
+
+    def test_an_assumption_is_disputed_by_its_number(self):
+        a = self.waiting(decided=(1,))
+        status, body = self.decide({"id": a, "since": DECIDE_SINCE, "assumption": 1,
+                                    "text": "In the API module."})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["settled"]["decision"], "Q2")
+        obj = self.obj(a)
+        self.assertEqual(obj["assumptions"], [])
+        self.assertEqual(obj["decisions"][1]["answer"]["text"], "In the API module.")
+        self.assertEqual(self.committer.lines, [f"factory: {a} Q2 answered, now at decide"])
+
+    def test_continue_confirms(self):
+        a = self.waiting(decided=())
+        status, body = self.decide({"id": a, "since": DECIDE_SINCE, "continue": True})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["settled"], {"item": a, "decision": None, "stage": "build",
+                                           "summary": "confirmed, now at build"})
+        self.assertEqual(body["board"]["build"][0]["id"], a)
+        self.assertEqual(self.committer.lines, [f"factory: {a} confirmed, now at build"])
+
+    def test_a_bad_body_is_a_400_that_takes_no_lock(self):
+        a = self.waiting()
+        s = DECIDE_SINCE
+        cases = [
+            (b"not json", "not valid JSON"),
+            ({"since": s, "continue": True}, "id must be"),
+            ({"id": 7, "since": s, "continue": True}, "id must be"),
+            ({"id": a, "continue": True}, "since must be a string"),
+            ({"id": a, "since": None, "continue": True}, "since must be a string"),
+            ({"id": a, "since": s}, "give one of"),
+            ({"id": a, "since": s, "decision": "Q1"}, "give one of"),
+            ({"id": a, "since": s, "decision": "Q1", "option": "a", "text": "x"}, "give one of"),
+            ({"id": a, "since": s, "option": "a"}, "give one of"),
+            ({"id": a, "since": s, "continue": True, "decision": "Q1", "option": "a"},
+             "give one of"),
+            ({"id": a, "since": s, "assumption": 1}, "give one of"),
+            ({"id": a, "since": s, "assumption": 1, "text": "x", "decision": "Q1"},
+             "give one of"),
+            ({"id": a, "since": s, "assumption": 1, "text": "x", "option": "a"}, "give one of"),
+            ({"id": a, "since": s, "continue": True, "note": "x"},
+             "note and precedent go only with"),
+            ({"id": a, "since": s, "continue": True, "precedent": True},
+             "note and precedent go only with"),
+            ({"id": a, "since": s, "continue": "yes"}, "continue must be true or false"),
+            ({"id": a, "since": s, "decision": 1, "option": "a"}, "decision must be a string"),
+            ({"id": a, "since": s, "decision": "Q1", "option": 1}, "option must be a string"),
+            ({"id": a, "since": s, "decision": "Q1", "text": 1}, "text must be a string"),
+            ({"id": a, "since": s, "assumption": True, "text": "x"},
+             "assumption must be a whole number"),
+            ({"id": a, "since": s, "assumption": "1", "text": "x"},
+             "assumption must be a whole number"),
+            ({"id": a, "since": s, "decision": "Q1", "option": "a", "note": 5},
+             "note must be a string"),
+            ({"id": a, "since": s, "decision": "Q1", "option": "a", "precedent": "no"},
+             "precedent must be true or false"),
+            ({"id": a, "since": s, "decision": "Q1", "option": "a", "via": "cli"},
+             "unknown field: via"),
+        ]
+        before = self.path.read_bytes()
+        with core.write_lock(self.path):            # a bad body never waits for it
+            for body, message in cases:
+                with self.subTest(body=body):
+                    status, answer = self.decide(body)
+                    self.assertEqual(status, 400, answer)
+                    self.assertIn(message, answer["error"])
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.committer.lines, [])
+
+    def test_a_refusal_from_the_decision_is_a_400(self):
+        a = self.waiting()
+        before = self.path.read_bytes()
+        for body, message in (
+                ({"decision": "Q1", "option": "z"}, f"{a} Q1 has no option 'z'"),
+                ({"decision": "Q9", "option": "a"}, f"{a} has no decision Q9"),
+                ({"continue": True}, f"{a} has 2 open decisions: answer them first"),
+                ({"assumption": 2, "text": "x"}, f"{a} has no assumption 2 (it has 1)")):
+            with self.subTest(body=body):
+                status, answer = self.decide(dict(body, id=a, since=DECIDE_SINCE))
+                self.assertEqual(status, 400, answer)
+                self.assertIn(message, answer["error"])
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.committer.lines, [])
+
+    def test_a_since_the_item_moved_from_is_a_409_that_writes_nothing(self):
+        a = self.waiting()
+        before = self.path.read_bytes()
+        for body in ({"decision": "Q1", "option": "a"}, {"assumption": 1, "text": "x"},
+                     {"continue": True}):
+            with self.subTest(body=body):
+                status, answer = self.decide(dict(body, id=a, since="2026-12-17T00:00:00Z"))
+                self.assertEqual(status, 409, answer)
+                self.assertEqual(answer["error"],
+                                 f"{a} changed since you looked (it is now at decide since "
+                                 f"{DECIDE_SINCE}); look at it again before you answer")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.precedents(), [])
+        self.assertEqual(self.committer.lines, [])
+
+    def test_a_cross_site_origin_is_refused(self):
+        a = self.waiting()
+        before = self.path.read_bytes()
+        status, body = self.decide({"id": a, "since": DECIDE_SINCE, "decision": "Q1",
+                                    "option": "a"}, {"Origin": "http://evil.example"})
+        self.assertEqual(status, 403)
+        self.assertEqual(body, {"error": "cross-site request refused"})
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_the_write_lock_is_taken_once(self):
+        a = self.waiting()
+        taken, real = [], core.write_lock
+
+        def counting(path):
+            taken.append(path)
+            return real(path)
+
+        with mock.patch.object(core, "write_lock", counting):
+            status, body = self.decide({"id": a, "since": DECIDE_SINCE, "decision": "Q1",
+                                        "option": "a"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(len(taken), 1)
+
+    def test_a_precedent_that_cannot_be_kept_is_a_400_and_the_answer_is_noted(self):
+        import factory_precedents
+        a = self.waiting()
+        with mock.patch.object(factory_precedents, "add",
+                               side_effect=core.BacklogError("disk full")):
+            status, body = self.decide({"id": a, "since": DECIDE_SINCE, "decision": "Q1",
+                                        "option": "a"})
+        self.assertEqual(status, 400)
+        self.assertIn("the answer is saved, but no precedent was kept: disk full",
+                      body["error"])
+        self.assertEqual(self.obj(a)["decisions"][0]["answer"]["option"], "a")
+        self.assertEqual(self.committer.lines, [f"factory: {a} Q1 answered, now at decide"])
+
+    def test_any_exception_from_the_decision_is_answered(self):
+        a = self.waiting()
+        with mock.patch.object(server.factory_decisions, "answer",
+                               side_effect=KeyError("options")):
+            status, body = self.decide({"id": a, "since": DECIDE_SINCE, "decision": "Q1",
+                                        "option": "a"})
+        self.assertEqual(status, 500)
+        self.assertIn("KeyError", body["error"])
+        self.assertEqual(self.committer.lines, [])
+
+    def test_the_status_is_worked_out_after_the_write_lock_is_released(self):
+        a = self.waiting()
+        seen, real = [], factory.status
+
+        def status(*args, **kw):
+            seen.append((self.committer.lock.locked(), _flock_held(self.path.parent)))
+            return real(*args, **kw)
+
+        with mock.patch.object(server.factory, "status", status):
+            code, body = self.decide({"id": a, "since": DECIDE_SINCE, "decision": "Q1",
+                                      "option": "a"})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(seen, [(False, False)])
+
+
+class FactoryRetireRouteTest(_Waiting):
+    """POST /api/factory/precedents/retire."""
+
+    def seed(self):
+        import factory_precedents
+        doc = factory_precedents.load(self.path)
+        factory_precedents.add(self.path, doc, "BL-009", "Which format?", "CSV.", None,
+                               factory_store.parse_iso("2026-12-11T09:00:00Z"))
+
+    def retire(self, body, headers=None):
+        return self.raw("/api/factory/precedents/retire", body, headers)
+
+    def test_retire(self):
+        self.seed()
+        status, body = self.retire({"id": "D-001"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(sorted(k for k in body if k != "retired"), STATUS_KEYS)
+        self.assertEqual(body["retired"], "D-001")
+        self.assertIsNotNone(body["precedents"][0]["retiredAt"])
+        self.assertIsNotNone(self.precedents()[0]["retiredAt"])
+        self.assertEqual(self.committer.lines, ["factory: precedent D-001 retired"])
+
+    def test_a_bad_body_or_an_unknown_precedent_is_a_400(self):
+        self.seed()
+        before = factory_store.precedents_path(self.path).read_bytes()
+        for body, message in (({}, "id must be"), ({"id": 1}, "id must be"),
+                              ({"id": "D-009"}, "no precedent D-009")):
+            with self.subTest(body=body):
+                status, answer = self.retire(body)
+                self.assertEqual(status, 400, answer)
+                self.assertIn(message, answer["error"])
+        self.assertEqual(factory_store.precedents_path(self.path).read_bytes(), before)
+        self.assertEqual(self.committer.lines, [])
+
+    def test_a_cross_site_origin_is_refused(self):
+        self.seed()
+        status, body = self.retire({"id": "D-001"}, {"Origin": "http://evil.example"})
+        self.assertEqual(status, 403)
+        self.assertIsNone(self.precedents()[0]["retiredAt"])
+
+    def test_the_write_lock_is_taken_once(self):
+        self.seed()
+        taken, real = [], core.write_lock
+
+        def counting(path):
+            taken.append(path)
+            return real(path)
+
+        with mock.patch.object(core, "write_lock", counting):
+            status, body = self.retire({"id": "D-001"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(len(taken), 1)
+
+
+class DecisionCommitTest(_Waiting):
+    """An answer given in the tab is committed with its precedent."""
+
+    def git(self, *args):
+        r = subprocess.run(["git", "-C", str(self.root), *args], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def prepare(self):
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "editor@example.com")
+        self.git("config", "user.name", "Editor Test")
+        self.git("config", "commit.gpgsign", "false")
+        self.git("config", "core.hooksPath", str(self.root / ".git" / "hooks"))
+        (self.root / "app.py").write_text("one\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "base")
+        self.committer = gitsync.Committer(self.path.parent, prioritize.owned_paths(self.path),
+                                           delay=3600)
+
+    def test_the_precedents_file_is_in_the_commit(self):
+        a = self.waiting()
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "waiting")
+        status, body = self.decide({"id": a, "since": DECIDE_SINCE, "decision": "Q1",
+                                    "option": "a"})
+        self.assertEqual(status, 200, body)
+        status, body = self.req("POST", "/api/git/commit")
+        self.assertEqual(body["state"], "clean", body)
+        self.assertEqual(self.git("log", "-1", "--format=%s").strip(),
+                         f"chore(backlog): factory: {a} Q1 answered, now at decide")
+        self.assertEqual(sorted(self.git("show", "--name-only", "--format=", "HEAD").split()),
+                         ["docs/backlog/factory/.gitignore",
+                          "docs/backlog/factory/precedents.json",
+                          "docs/backlog/product-backlog.json"])
+        self.assertEqual(self.git("status", "--porcelain").strip(), "")
 
 
 if __name__ == "__main__":

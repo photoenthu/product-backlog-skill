@@ -229,9 +229,9 @@ python3 skills/new-product-backlog/scripts/backlog.py now
 - **`--json`** on `add`/`edit`/`discard`/`rm` prints the affected item as JSON instead of the human-readable string (`rm --json` prints `{"removed": "<id>"}`); omitting it keeps the original plain-text output.
 - **`find <path> [--name-contains STR] [--status S] [--priority P] [--artifact-url STR] [--depends-on BL-NNN]`** prints items matching *all* given filters (AND-composed) as a JSON array — always JSON, no `--json` flag needed. Use it to check whether an item already exists before deciding to `add` or `edit`.
 - **`default-path [--root DIR]`** prints the canonical backlog path for the current project (`<root|git-root|cwd>/docs/backlog/product-backlog.json`), so scripts never have to hardcode the location.
-- **`--version`** (top-level flag) prints the CLI's own interface version, e.g. `new-product-backlog 1.3`.
+- **`--version`** (top-level flag) prints the CLI's own interface version, e.g. `new-product-backlog 1.4`.
 - **`prioritize-context`, `prioritize-propose`, `prioritize-learn`** (CLI 1.1) are the plumbing behind [auto-prioritize](#auto-prioritize). They are driven by the `auto-prioritize` template skill and never change a priority.
-- **`factory tick|status|stop|resume|enable|disable|config|set-stage|leave|select|review|doctor|launchd`** (CLI 1.3) are the launcher for the [backlog factory](#the-backlog-factory).
+- **`factory tick|status|stop|resume|enable|disable|config|set-stage|leave|select|review|doctor|launchd`** (CLI 1.4) are the launcher for the [backlog factory](#the-backlog-factory).
 
 These are what make the skill callable as a subprocess from *other* skills (in this project or a different one) — see [`skills/new-product-backlog/SKILL.md`](skills/new-product-backlog/SKILL.md#integration-calling-this-skill-from-other-skills) for the full integration contract and a copy-pasteable add-or-update example.
 
