@@ -18,6 +18,7 @@ import json
 import re
 import subprocess
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -543,6 +544,23 @@ _OPEN_RE = re.compile(r"--- Factory brief \(proposed by the factory on \d{4}-\d{
 def _one_line(text) -> str:
     """Text a model wrote, on one line: no line break can start a marker."""
     return " ".join(str(text).split())
+
+
+FENCE = "```"
+NOT_ONE_LINE = ("Cc", "Zl", "Zp")   # control characters, line and paragraph separators
+
+
+def plain_line_problem(value: str):
+    """Why the text `value` is not one plain line, or None. A plain line holds
+    no control character (a line break, a tab, NUL, ESC, U+0085), no line or
+    paragraph separator, and no code fence. Such a text may be shown in a
+    terminal or sent to a phone, so nothing in it may start a line or an
+    escape sequence."""
+    if any(unicodedata.category(char) in NOT_ONE_LINE for char in value):
+        return "must be a single line with no control character"
+    if FENCE in value:
+        return f"must not contain a code fence ({FENCE})"
+    return None
 
 
 def brief_block(brief: dict, day: str) -> str:

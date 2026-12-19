@@ -334,6 +334,37 @@ class ValidateTest(Backlog):
                 self.assertEqual(len(problems), 1, problems)
                 self.assertTrue(problems[0].startswith(field + ":"), problems)
 
+    def test_a_control_or_line_separator_character_is_refused_in_every_text(self):
+        for char in (" ", " ", "\u0085", "\x0b", "\x0c", "\x1b[2J", "\x00", "\t"):
+            text = f"Which{char}format?"
+            labelled = open_entry(1)
+            labelled["options"][0]["label"] = text
+            cases = [(open_entry(1, question=text), "entries[0].question"),
+                     (labelled, "entries[0].options[0].label"),
+                     (answered_entry(1, answer=text), "entries[0].answer")]
+            for entry, field in cases:
+                with self.subTest(char=repr(char), field=field):
+                    problems = self.problems_of(entry)
+                    self.assertEqual(problems, [f"{field}: must be a single line with no "
+                                                "control character"])
+
+    def test_the_shared_check_names_the_rule(self):
+        self.assertIsNone(stages.plain_line_problem("One plain line, with a dash - and é."))
+        for bad in ("a\nb", "a\rb", "a b", "a\x1bb", "a\x00b", "a\tb"):
+            self.assertEqual(stages.plain_line_problem(bad),
+                             "must be a single line with no control character")
+        self.assertEqual(stages.plain_line_problem("use ```x```"),
+                         "must not contain a code fence (```)")
+
+    def test_a_cited_ref_is_quoted_so_a_line_break_cannot_reach_the_error(self):
+        self.precedent()
+        cited = answered_entry(1, kind="precedent", ref="D-077\nforged line", options=options(),
+                               recommended="a")
+        problems = self.problems_of(cited)
+        self.assertEqual(problems, ["entries[0].source.ref: precedent 'D-077\\nforged line' "
+                                    "is not in the precedents file"])
+        self.assertNotIn("\n", problems[0])
+
     def test_an_unknown_kind_is_refused(self):
         self.assertEqual(self.problems_of(open_entry(1, kind="maybe")),
                          ["entries[0].kind: must be one of open, assumption, answered"])
@@ -416,7 +447,7 @@ class ValidateTest(Backlog):
                          [f"entries[0].source.ref: precedent {first} is retired"])
         cited["source"]["ref"] = "D-077"
         self.assertEqual(self.problems_of(cited),
-                         ["entries[0].source.ref: precedent D-077 is not in the "
+                         ["entries[0].source.ref: precedent 'D-077' is not in the "
                           "precedents file"])
         cited["source"]["ref"] = second
         self.assertEqual(self.problems_of(cited), [])

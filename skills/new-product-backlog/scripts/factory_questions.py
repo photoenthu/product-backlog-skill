@@ -27,7 +27,6 @@ import factory_triage as triage
 import prioritize
 
 PRECEDENTS_MAX = 200            # precedents given to the run, newest first
-FENCE = "```"
 TRIAGE_KEYS = ("scores", "reasons", "questions", "couldNotCheck", "taskType", "complexity")
 PRECEDENT_KEYS = ("id", "question", "answer", "note", "item")
 CHOICE_KINDS = ("open", "assumption")      # carry options, a recommendation and a why
@@ -138,17 +137,14 @@ def questions_input(item, cfg, data, backlog_path) -> dict:
 # ---- the checks
 
 def _line_problem(value, most: int, label: str):
-    """Why `value` is not one line of 1 to `most` characters with no code
-    fence, or None. Such a text may leave the computer."""
+    """Why `value` is not one plain line (stages.plain_line_problem) of 1 to
+    `most` characters, or None. Such a text may leave the computer."""
     if not (isinstance(value, str) and value.strip()):
         return f"{label}: must be a non-empty text"
     if len(value) > most:
         return f"{label}: must be at most {most} characters, not {len(value)}"
-    if "\n" in value or "\r" in value:
-        return f"{label}: must be a single line"
-    if FENCE in value:
-        return f"{label}: must not contain a code fence ({FENCE})"
-    return None
+    found = stages.plain_line_problem(value)
+    return f"{label}: {found}" if found else None
 
 
 def _options_problems(entry: dict, label: str) -> list:
@@ -196,9 +192,9 @@ class _Precedents:
             return f"{label}: the precedents file cannot be read"
         entry = precedents.get(self.doc, ref) if isinstance(ref, str) else None
         if entry is None:
-            return f"{label}: precedent {ref} is not in the precedents file"
+            return f"{label}: precedent {ref!r} is not in the precedents file"
         if entry.get("retiredAt"):
-            return f"{label}: precedent {ref} is retired"
+            return f"{label}: precedent {ref} is retired"      # a real id: D-NNN
         return None
 
 
