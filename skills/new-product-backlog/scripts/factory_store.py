@@ -4,6 +4,7 @@
 With D = the directory holding the backlog JSON:
   D/factory/config.json            the project's factory settings (committed)
   D/factory/.gitignore             ignores everything below (committed)
+  D/factory/precedents.json        the operator's past answers (committed; factory_precedents.py)
   D/factory/state.json             last tick, current run, last refusal, probe
   D/factory/groomed.json           what the last groom of each item saw (git-ignored)
   D/factory/events-YYYY-MM.jsonl   the event log (factory_events.py)
@@ -155,10 +156,15 @@ def project_key(backlog_path) -> str:
     return hashlib.sha1(str(Path(backlog_path).resolve()).encode()).hexdigest()[:8]
 
 
+def precedents_path(backlog_path) -> Path:
+    return factory_dir(backlog_path) / "precedents.json"
+
+
 def owned_paths(backlog_path) -> list:
     """The factory files that belong in git. prioritize.owned_paths() adds
     these to the set the editor and the launcher may commit."""
-    return [config_path(backlog_path), gitignore_path(backlog_path)]
+    return [config_path(backlog_path), gitignore_path(backlog_path),
+            precedents_path(backlog_path)]
 
 
 # ----------------------------------------------------------------- time ----

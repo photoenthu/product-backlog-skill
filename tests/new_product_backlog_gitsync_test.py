@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -19,6 +20,7 @@ SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backl
 sys.path.insert(0, str(SCRIPTS))
 
 import core  # noqa: E402
+import factory_precedents  # noqa: E402
 import gitsync  # noqa: E402
 import prioritize  # noqa: E402
 
@@ -130,6 +132,16 @@ class IsolationTest(_Repo):
         self.assertNotIn("proposal.json", tracked)
         self.assertTrue(prioritize.proposal_path(self.path).exists())
         self.assertEqual(self.porcelain(), [], "a pending proposal must not dirty the tree")
+
+    def test_the_precedents_file_is_committed(self):
+        doc = factory_precedents.load(self.path)
+        factory_precedents.add(self.path, doc, "BL-001", "Which format?", "CSV.", None,
+                               datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc))
+        self.c.note("precedent D-001 recorded")
+        self.assertEqual(self.c.flush()["state"], "clean")
+        self.assertEqual(self.head_files(), ["docs/backlog/factory/.gitignore",
+                                             "docs/backlog/factory/precedents.json"])
+        self.assertEqual(self.porcelain(), [])
 
 
 class MessageTest(_Repo):

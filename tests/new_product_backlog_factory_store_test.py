@@ -39,7 +39,9 @@ class PathsTest(_Project):
         self.assertEqual(store.lock_path(self.path), f / "tick.lock")
         self.assertEqual(store.runs_dir(self.path), f / "runs")
         self.assertEqual(store.launchd_log_path(self.path), f / "launchd.log")
-        self.assertEqual(store.owned_paths(self.path), [f / "config.json", f / ".gitignore"])
+        self.assertEqual(store.owned_paths(self.path),
+                         [f / "config.json", f / ".gitignore", f / "precedents.json"])
+        self.assertEqual(store.precedents_path(self.path), f / "precedents.json")
 
     def test_ensure_dir_writes_the_gitignore_once(self):
         f = store.ensure_dir(self.path)

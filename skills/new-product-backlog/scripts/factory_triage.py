@@ -140,13 +140,16 @@ def likely_paths(item: dict) -> list:
 
 def _applied_brief_paths(description: str) -> list:
     """The likely files listed in the brief blocks already in the row's
-    description. "- none" is what an empty list is written as."""
+    description. "- none" is what an empty list is written as. Reading a
+    block stops at its first section head (Decisions, Assumptions)."""
     lines = description.split("\n")
     found = []
     for first, last in stages._brief_spans(lines):
         listing = False
         for line in lines[first + 1:last]:
             text = line.strip()
+            if text in stages.SECTION_HEADS:
+                break
             if text == "Likely files:":
                 listing = True
             elif listing and text.startswith("- "):

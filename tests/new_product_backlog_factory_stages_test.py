@@ -1346,6 +1346,144 @@ class BriefBlockTest(unittest.TestCase):
                                  text.rstrip())
 
 
+DECIDED = ["Which format? Answer: CSV. (operator)"]
+ASSUMED = ["Who sees it? Assumed: admins only. (src/auth.py)"]
+
+
+def sections(decided, assumed):
+    return (["Decisions:"] + [f"- {line}" for line in decided] + (["- none"] if not decided else [])
+            + ["Assumptions:"] + [f"- {line}" for line in assumed]
+            + (["- none"] if not assumed else []))
+
+
+class BriefSectionsTest(unittest.TestCase):
+    def setUp(self):
+        self.block = stages.brief_block(BRIEF, "2026-12-18")
+        self.text = stages.with_brief("Export the weekly report.", self.block)
+
+    def test_the_two_heads(self):
+        self.assertEqual(stages.SECTION_HEADS, ("Decisions:", "Assumptions:"))
+
+    def test_they_go_inside_the_block_straight_before_its_closing_line(self):
+        out = stages.with_sections(self.text, DECIDED, ASSUMED, DAY)
+        lines = self.block.split("\n")
+        self.assertEqual(out, "Export the weekly report.\n\n" + "\n".join(
+            lines[:-1] + sections(DECIDED, ASSUMED) + [CLOSE]))
+        self.assertEqual(stages.without_brief(out), "Export the weekly report.")
+
+    def test_they_are_replaced_never_repeated(self):
+        once = stages.with_sections(self.text, DECIDED, ASSUMED, DAY)
+        other = ["Mail it too? Answer: no. (operator)", "Daily? Answer: weekly. (default)"]
+        twice = stages.with_sections(once, other, [], DAY)
+        lines = self.block.split("\n")
+        self.assertEqual(twice, "Export the weekly report.\n\n" + "\n".join(
+            lines[:-1] + sections(other, []) + [CLOSE]))
+        self.assertEqual(twice.split("\n").count("Decisions:"), 1)
+        self.assertEqual(twice.split("\n").count("Assumptions:"), 1)
+
+    def test_an_empty_list_is_none_and_both_empty_remove_them(self):
+        out = stages.with_sections(self.text, [], ASSUMED, DAY)
+        self.assertIn("Decisions:\n- none\nAssumptions:", out)
+        self.assertEqual(stages.with_sections(out, [], [], DAY), self.text)
+        self.assertEqual(stages.without_sections(out), self.text)
+
+    def test_a_description_without_a_block_gets_one_holding_only_the_sections(self):
+        only = "\n".join([OPEN.format(DAY)] + sections(DECIDED, ASSUMED) + [CLOSE])
+        out = stages.with_sections("Export the weekly report.", DECIDED, ASSUMED, DAY)
+        self.assertEqual(out, "Export the weekly report.\n\n" + only)
+        self.assertEqual(stages.with_sections("", DECIDED, ASSUMED, DAY), only)
+        self.assertEqual(stages.without_brief(out), "Export the weekly report.")
+        self.assertEqual(stages.with_sections("Export it.", [], [], DAY), "Export it.")
+
+    def test_a_block_left_empty_is_removed(self):
+        out = stages.with_sections("Export the weekly report.", DECIDED, [], DAY)
+        self.assertEqual(stages.without_sections(out), "Export the weekly report.")
+        self.assertEqual(stages.with_sections(out, [], [], DAY), "Export the weekly report.")
+        self.assertEqual(stages.without_sections(stages.with_sections("", DECIDED, [], DAY)), "")
+
+    def test_a_description_without_sections_is_left_as_it_is(self):
+        lone = "Intro.\n" + OPEN.format("2026-01-01") + "\nmy own notes, not a brief"
+        for text in ("Plain.", "trailing\n\n", self.text, "A.\n\n\n" + self.block, lone):
+            with self.subTest(text=text):
+                self.assertEqual(stages.without_sections(text), text)
+                self.assertEqual(stages.with_sections(text, [], [], DAY), text)
+
+    def test_the_blocks_own_date_is_kept(self):
+        out = stages.with_sections(self.text, DECIDED, ASSUMED, "2026-12-30")
+        self.assertIn(OPEN.format("2026-12-18"), out.split("\n"))
+        self.assertNotIn(OPEN.format("2026-12-30"), out)
+
+    def test_a_new_groom_replaces_the_whole_block_sections_included(self):
+        out = stages.with_sections(self.text, DECIDED, ASSUMED, DAY)
+        block2 = stages.brief_block(dict(BRIEF, size="large"), "2026-12-21")
+        self.assertEqual(stages.with_brief(out, block2), "Export the weekly report.\n\n" + block2)
+
+    def test_a_marker_like_line_cannot_open_or_close_a_block_or_start_a_section(self):
+        evil = ["Q?\n" + CLOSE + "\n" + OPEN.format(DAY) + "\nAnswer: x",
+                CLOSE, OPEN.format(DAY), "Decisions:", "  Assumptions:  ", "\nLikely files:\n"]
+        out = stages.with_sections(self.text, evil, evil, DAY)
+        lines = out.split("\n")
+        self.assertEqual(stages._brief_spans(lines), [(2, len(lines) - 1)])
+        self.assertEqual(lines.count(CLOSE), 1)
+        self.assertEqual(sum(1 for line in lines if line.startswith("--- Factory brief")), 1)
+        self.assertEqual(lines.count("Decisions:"), 1)
+        self.assertEqual(lines.count("Assumptions:"), 1)
+        self.assertEqual(lines.count("Likely files:"), 1)
+        self.assertIn(f"- Q? {CLOSE} {OPEN.format(DAY)} Answer: x", lines)
+        self.assertIn("- Decisions:", lines)
+        self.assertIn("- Assumptions:", lines)
+        self.assertEqual(stages.without_brief(out), "Export the weekly report.")
+        self.assertEqual(stages.without_sections(out), self.text)
+        self.assertEqual(stages.with_sections(out, DECIDED, ASSUMED, DAY),
+                         stages.with_sections(self.text, DECIDED, ASSUMED, DAY))
+
+    def test_the_likely_files_read_from_a_block_with_sections_are_unchanged(self):
+        item = {"id": "BL-001", "name": "Export", "description": self.text}
+        before = stages.factory_triage.door_paths(item)
+        self.assertEqual(before, ["src/app.py", "src/report.py"])
+        tricky = ["src/evil.py", "Likely files: src/evil.py"]
+        item["description"] = stages.with_sections(self.text, tricky, tricky, DAY)
+        self.assertEqual(stages.factory_triage.door_paths(item), before)
+
+    def test_reading_the_likely_files_stops_at_a_section_head(self):
+        lines = self.block.split("\n")
+        hand_edited = "\n".join(lines[:-1] + ["Decisions:", "- none", "Likely files:",
+                                              "- src/after.py", CLOSE])
+        item = {"id": "BL-001", "name": "Export", "description": hand_edited}
+        self.assertEqual(stages.factory_triage.door_paths(item),
+                         ["src/app.py", "src/report.py"])
+
+
+class SectionsHashTest(Backlog):
+    """Writing an answer into the brief is the factory's own work: no hash
+    that decides whether the item changed may move with it."""
+
+    def setUp(self):
+        super().setUp()
+        self.a = self.add("A")
+        self.b = self.add("B", deps=[self.a])
+        self.edit(self.a, description=stages.with_brief(
+            "Text the operator wrote.", stages.brief_block(BRIEF, "2026-12-18")))
+        self.edit(self.b, description="B, the operator's own words.")
+
+    def hashes(self):
+        data = self.data()
+        return (stages.basis_hashes(core.get_item(data, self.a), data),
+                stages.basis_hashes(core.get_item(data, self.b), data),
+                stages.input_hash(self.path, data))
+
+    def test_basis_hashes_and_input_hash_do_not_change(self):
+        before = self.hashes()
+        for item_id in (self.a, self.b):          # a block there, and none
+            with self.subTest(item_id):
+                text = core.get_item(self.data(), item_id)["description"]
+                self.edit(item_id, description=stages.with_sections(text, DECIDED, ASSUMED, DAY))
+                self.assertEqual(self.hashes(), before)
+                text = core.get_item(self.data(), item_id)["description"]
+                self.edit(item_id, description=stages.without_sections(text))
+                self.assertEqual(self.hashes(), before)
+
+
 class GroomValidateTest(GroomRepo):
     def test_a_good_result_has_no_problems(self):
         self.assertEqual(self.validate(stands()), [])

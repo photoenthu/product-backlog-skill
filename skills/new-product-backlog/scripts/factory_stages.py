@@ -619,6 +619,66 @@ def without_brief(description: str) -> str:
     return _rebuild(description, None).rstrip()
 
 
+# ---- the brief's Decisions and Assumptions sections
+
+SECTION_HEADS = ("Decisions:", "Assumptions:")
+
+
+def _before_sections(body: list) -> list:
+    """The lines of a block's body above its first section head."""
+    for n, line in enumerate(body):
+        if line.strip() in SECTION_HEADS:
+            return body[:n]
+    return body
+
+
+def _with_section_lines(description: str, section: list, day: str) -> str:
+    """`description` with `section` (ready lines, or [] for none) as the
+    sections of its factory block, in place of any there. A block left with
+    nothing in it is removed; with no block, one is made to hold them."""
+    lines = description.split("\n")
+    spans = _brief_spans(lines)
+    if not spans:
+        if not section:
+            return description
+        return with_brief(description, "\n".join(
+            [BRIEF_OPEN.format(day=day), *section, BRIEF_CLOSE]))
+    first, last = spans[0]
+    body = lines[first + 1:last]
+    kept = _before_sections(body)
+    if not section and len(kept) == len(body):
+        return description                  # no sections to remove
+    if not section and all(_blank(line) for line in kept):
+        return _rebuild(description, None)
+    return _rebuild(description, "\n".join([lines[first], *kept, *section, lines[last]]))
+
+
+def with_sections(description: str, decisions_lines: list, assumptions_lines: list,
+                  day: str) -> str:
+    """`description` with the Decisions and Assumptions sections inside its
+    factory block, straight before the closing line, in place of any there.
+    Each line is a ready text, written as "- <line>" on one line, so no line
+    can open or close a block or start a section; an empty list is "- none".
+    Both lists empty remove the sections. With no block, one dated `day`
+    holds only the sections. without_brief removes them with the block, so
+    writing an answer changes no hash that decides whether an item changed."""
+    if not decisions_lines and not assumptions_lines:
+        return _with_section_lines(description, [], day)
+
+    def listed(values):
+        return [f"- {_one_line(v)}" for v in values] or ["- none"]
+
+    section = ["Decisions:", *listed(decisions_lines),
+               "Assumptions:", *listed(assumptions_lines)]
+    return _with_section_lines(description, section, day)
+
+
+def without_sections(description: str) -> str:
+    """`description` without the brief's sections, and without a block that
+    held nothing else."""
+    return _with_section_lines(description, [], "")
+
+
 # ---- the input
 
 PROFILE = Path(".claude") / "backlog-helpers.yml"

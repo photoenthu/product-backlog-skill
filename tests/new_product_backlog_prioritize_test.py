@@ -339,7 +339,8 @@ class ProposalTest(_Tmp):
             self.dir / "auto-prioritize" / "learnings.json",
             self.dir / "auto-prioritize" / ".gitignore",
             self.dir / "factory" / "config.json",
-            self.dir / "factory" / ".gitignore"])
+            self.dir / "factory" / ".gitignore",
+            self.dir / "factory" / "precedents.json"])
 
 
 class StaleTest(unittest.TestCase):
