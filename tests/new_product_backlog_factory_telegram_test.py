@@ -1738,7 +1738,7 @@ class SetupTest(Operator):
 
     REPLACED = ("Decisions that were already sent will be sent again through the new bot on "
                 "each project's next tick. The old bot's messages keep buttons that no longer "
-                "do anything.")
+                "do anything, and a /stop sent to the old bot does nothing.")
     DISCARDED = "older update{} discarded; press a decision's button again if you had just " \
                 "pressed one"
 

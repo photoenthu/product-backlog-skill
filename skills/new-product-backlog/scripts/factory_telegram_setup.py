@@ -37,7 +37,7 @@ DETAIL_MAX = 300
 COMPLETE = "Set-up is complete. Decisions from the backlog factory will arrive here."
 REPLACED = ("Decisions that were already sent will be sent again through the new bot on "
             "each project's next tick. The old bot's messages keep buttons that no longer "
-            "do anything.")
+            "do anything, and a /stop sent to the old bot does nothing.")
 DISCARDED = ("{n} older update{s} discarded; press a decision's button again if you had just "
              "pressed one")
 STOPPED = ("A /stop you sent to the bot before set-up was applied: every factory on this "

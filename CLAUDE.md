@@ -60,10 +60,13 @@ commit goes through. Run the tests, read the result, then commit.
   probe with `typeof state !== "undefined"`; `window.state` is always `undefined`.
 - **`Page.navigate` to the same URL with a different `#hash` does not reload** (it is a
   same-document navigation). Use `Page.reload` when a CDP check needs a fresh page.
-- **Tabs are `#view-backlog` / `#view-prioritize`**, switched by `setView()` and mirrored
-  in `location.hash` (`#prioritize`). The other pure helpers with sentinels
-  (`prioritizePrompt`, `proposalDecisions`, `projectedDistribution`) follow the same
-  self-contained rule as `applyFilters()` and are extracted by `editor_prompts.test.mjs`.
+- **Tabs are `#view-backlog`, `#view-prioritize`, `#view-factory` and `#view-decisions`**,
+  switched by `setView()` and mirrored in `location.hash` (`#prioritize`, `#factory`,
+  `#decisions`). The other pure helpers with sentinels (`prioritizePrompt`,
+  `proposalDecisions`, `projectedDistribution`, `factoryHealth` and the Factory tab's `fx*`
+  helpers, the Decisions tab's `dx*` helpers) follow the same self-contained rule as
+  `applyFilters()` and are extracted by `editor_prompts.test.mjs`. `dxCards` repeats
+  `dxDeadlineText`'s logic on purpose (a test keeps the two equal): change both.
 - All DOM is built via `createElement`/`textContent` (the `h()` helper). Never `innerHTML`
   with item text. Style is ES5-flavoured: `function () {}` not arrows, 2-space indent.
 
@@ -168,7 +171,8 @@ front half, the first real stages (0.15.0; spec:
 `docs/superpowers/specs/2026-12-17-factory-front-half-design.md`) and sub-project 4 the
 decisions and Telegram (0.16.0; spec:
 `docs/superpowers/specs/2026-12-17-factory-decisions-design.md`, whose "Settled while
-planning" section overrides its earlier text). The stages that build arrive with
+planning" and "Settled while building" (items 23 to 36) sections override its earlier
+text). The stages that build arrive with
 sub-projects 5 and 6.
 
 - **A model is started in exactly one place:** the one `Popen` of `claude` is in
@@ -545,12 +549,17 @@ sub-projects 5 and 6.
   before its closing marker (`decisions.brief_edit`). So `without_brief`, and every hash
   built on it (the groom's `basis.item`, `input_hash`, `intake.stale`), does not move when
   an answer is written. Never write them outside the markers.
-- **A re-groom clears the decision records.** `groom_next` clears `questions`, `decisions`,
-  `assumptions` and `confirmedAt` (and the concern); `tooVague` stays, so a second
-  too-vague screen reaches the operator. Earlier answers come back as precedents.
+- **A re-groom clears the decision records and the brief's sections.** `groom_next` clears
+  `questions`, `decisions`, `assumptions` and `confirmedAt` (and the concern), and strips
+  the "Decisions" and "Assumptions" sections from the description (`without_sections`),
+  wherever the records are cleared (`place_after_screen` too); `tooVague` stays, so a
+  second too-vague screen reaches the operator. Only answers kept as precedents come back
+  (not `--no-precedent`, not a default). Why: a brief that still says "Answer: Option b"
+  with no record behind it would be built from.
 - **The token lives in one file and is scrubbed from every error.** It is read from and
   written to `<machine folder>/telegram.json` only (mode 0600, written atomically), typed by
-  the operator into their own terminal (`getpass`; set-up refuses without a terminal). It is
+  the operator into their own terminal (`terminal_secret`: echo off, at most `ASK_SECONDS`;
+  set-up refuses without a terminal). It is
   never printed, put in an event, a log line, an exception or an environment variable.
   `factory_telegram.scrub` removes it from every error text, and client errors are raised
   outside the handler that caught the cause, so no chained exception carries the address.
@@ -592,6 +601,53 @@ sub-projects 5 and 6.
   `telegram` line of `doctor` while the project has Telegram on. One failed run of a job that
   is running again is a note. A `readerError` counts only while the job is installed; set-up,
   `uninstall` and a tick's clean read clear it.
+- **Nothing is sent before the state is saved.** `factory.tick` calls `store.save_state`
+  right after `_tick` and before `_telegram_send`; the `finally` saves again with what was
+  said. A state that cannot be written fails the tick with nothing sent. Why: three ticks
+  on a full disk once sent 9 messages for 2 decisions, and unattended that grows every tick.
+- **`install_reader` and `uninstall_reader` refuse under `BACKLOG_FACTORY_NO_REAL_RUNS`
+  with the default `run`** (`factory_install._no_real_launchctl`, also in `install`,
+  `uninstall`, `reader_check` and doctor's `_check_job`), before any file is written,
+  removed or read and before launchctl. Why: the reader's label is the same on every Mac,
+  so a naive CLI test would unload the maintainer's live reader. A test passes a fake `run`.
+- **A door is checked again at the deadline and at a Telegram answer**, not only when the
+  decision is raised. `_due` and `_apply` take `cfg`; for an item with
+  `item_door_record(item, cfg)` today, `_close_doors` makes its open reversible decisions
+  one-way (`door`, no deadline) in the same save and no default is applied (a
+  `decision-door` event); `answer(via="telegram")` refuses it. Why: a door added to the
+  config, or an edit that names a migration, came after the screen's stored flag.
+- **An item leaves `decide` only if it was screened during its current stay**
+  (`ready_to_leave`: `screenedAt`, and `confirmedAt` or mode `on` with `_screened_here`,
+  `screenedAt` not before `stageSince`); `factory._staged` drops `confirmedAt`. Why: an
+  item the operator put at decide by hand, or one confirmed in an earlier stay, was moved
+  to `build` by the next tick.
+- **A decision whose suggested precedent the screen doubts has no default**
+  (`decisions.doubted`, `deadline: null`). The notifier and the tab say
+  `factory_notify.DEADLINE_TEXTS["doubted"]`, and the wording test ties every
+  `DEADLINE_TEXTS` sentence to `dxDeadlineText`. Add a sentence on both sides at once.
+- **The sender always plans the settled edit.** `factory_notify.plan` closes an entry
+  without an edit only when it has no `messageId`; the reader's own edit is the fast first
+  version, and a 400 "not modified" counts as done. Why: when the reader's edit failed the
+  message kept live buttons and never showed the answer.
+- **`readAt` makes a silent reader visible.** The reader state's `readAt` is the last read
+  that completed without an error, written at most once a minute (`READ_AT_EVERY`) by
+  `read_once`. `reader_silence` judges it against `READER_QUIET` (15 minutes) with the
+  reader job installed, else `TICKS_QUIET` (3) tick intervals, and "never" only once the
+  project has ticked. Doctor's `telegram` line fails on it only with the job installed;
+  without it it is a note. Why: an abandoned set-up prompt or a hung reader holds the lock,
+  and `/stop` goes unread with nothing saying so. Set-up's token prompt and questions are
+  bounded by `ASK_SECONDS` for the same reason.
+- **`status.telegram` and `stoppedEverywhere` are what the tab reads.**
+  `factory.telegram_status` is the one source of the `telegram:` line and of the tab's
+  `fxTelegramLines` (no token, no ids; `silent` comes ready-made, so the page never holds
+  the thresholds). `stoppedEverywhere` (`store.machine_stopped()`) is sent beside
+  `stopped`, because `store.stopped` names the project's own stop first and would hide the
+  machine's: the tab's health detail, `factory status`'s `stop:` line and `fxResumeNotice`
+  read it and `resume.everywhere`.
+- **What the command line prints from the backlog or the precedents file goes through
+  `backlog._shown`** (`store.one_line`, 1000 characters). Why: core accepts control
+  characters in a name, and both files can arrive with a pull, so a raw print could move the
+  cursor or forge a line.
 - **Not yet tried against the real Telegram service** at 0.16.0. The facts it rests on are
   from Telegram's documentation; `factory telegram <path> test` measures them on the
   operator's bot and keeps the result under `measured` in the reader state. Re-read them
