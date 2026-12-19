@@ -132,17 +132,37 @@ def _text(field: str, value, most: int, required: bool = True):
     return stages.operator_line(field, value, most, required)
 
 
-def add(backlog_path, doc: dict, item_id, question, answer, note, now) -> dict:
+def reserve(backlog_path, doc: dict) -> str:
+    """Take the next id for a precedent and write the raised counter, before
+    anything names the id. Returns the id. `doc` is changed only when the
+    write succeeded. An id reserved and never written by add is burned: it
+    is never handed out again."""
+    pid = next_id(doc)
+    updated = dict(doc, version=VERSION, counter=_number(pid))
+    _write(backlog_path, updated)
+    doc.update(updated)
+    return pid
+
+
+def add(backlog_path, doc: dict, item_id, question, answer, note, now, pid=None) -> dict:
     """Record a precedent in `doc` and write the file. Returns the new
-    precedent. `doc` is changed only when the write succeeded."""
+    precedent. With `pid` (an id reserve gave), the precedent takes it and
+    the counter does not move again; without, it takes the next id. `doc` is
+    changed only when the write succeeded."""
     if not (isinstance(item_id, str) and core.ID_RE.fullmatch(item_id)):
         raise core.BacklogError(f"item: must be an item id BL-NNN, not {item_id!r}")
-    entry = {"id": next_id(doc), "at": store.iso(now), "item": item_id,
+    if pid is None:
+        pid = next_id(doc)
+    elif not (isinstance(pid, str) and core.PRECEDENT_ID_RE.match(pid)):
+        raise core.BacklogError(f"id: must be a precedent id D-NNN, not {pid!r}")
+    elif get(doc, pid) is not None:
+        raise core.BacklogError(f"precedent {pid} is already in {NAME}")
+    entry = {"id": pid, "at": store.iso(now), "item": item_id,
              "question": _text("question", question, core.QUESTION_MAX),
              "answer": _text("answer", answer, core.WRITTEN_ANSWER_MAX),
              "note": _text("note", note, core.NOTE_MAX, required=False),
              "retiredAt": None}
-    updated = dict(doc, version=VERSION, counter=_number(entry["id"]),
+    updated = dict(doc, version=VERSION, counter=max(_counter(doc), _number(pid)),
                    precedents=list(doc["precedents"]) + [entry])
     _write(backlog_path, updated)
     doc.update(updated)

@@ -1596,7 +1596,8 @@ def resume(backlog_path, by: str, now: datetime | None = None) -> dict:
     when the state, read first without it, holds such a hold. `busy: True`
     means a tick kept the lock throughout and the hold could not be cleared.
     `hold` is the hold that was cleared, else None. `overdue` is how many
-    decisions the next tick will settle at their deadline (mode on; else 0),
+    decisions the next tick will settle at their deadline (mode on and the
+    factory switched on; else 0),
     counted before anything is cleared. Never takes the backlog's write lock."""
     path = Path(backlog_path).resolve()
     now = now or store.now_utc()
@@ -1621,11 +1622,12 @@ def resume(backlog_path, by: str, now: datetime | None = None) -> dict:
 
 def _overdue_on(path, now) -> int:
     """The decisions the next tick settles at their deadline: the overdue
-    count in mode on, else 0. A config or backlog that cannot be read is 0:
+    count in mode on with the factory switched on, else 0. A config or backlog that cannot be read is 0:
     resume must still clear the stop switch. Reads only."""
     try:
-        if store.stage_mode(store.load_config(path), "questions") != "on":
-            return 0
+        cfg = store.load_config(path)
+        if not cfg.get("enabled") or store.stage_mode(cfg, "questions") != "on":
+            return 0                    # a switched-off factory's next tick applies nothing
         return decisions.overdue(core.load(path), now)
     except (core.BacklogError, OSError):
         return 0

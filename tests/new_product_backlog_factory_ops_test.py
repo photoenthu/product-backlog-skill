@@ -178,8 +178,9 @@ class StopTest(Project):
                    if e["type"] == "hold-cleared"]
         self.assertEqual(cleared, [("nonsense", "editor")])
 
-    def put_overdue(self, mode, reversible=True):
+    def put_overdue(self, mode, reversible=True, enabled=True):
         cfg = store.load_config(self.path)
+        cfg["enabled"] = enabled
         cfg["stages"]["questions"]["mode"] = mode
         store.save_config(self.path, cfg)
         data = core.load(self.path)
@@ -203,6 +204,12 @@ class StopTest(Project):
         later = NOW + timedelta(hours=2)
         self.assertEqual(factory.resume(self.path, "editor", later)["overdue"], 1)
         self.assertEqual(factory.resume(self.path, "editor", NOW)["overdue"], 0)
+
+    def test_resume_counts_no_overdue_decision_while_the_factory_is_switched_off(self):
+        self.put_overdue("on", enabled=False)
+        store.set_stop(self.path, "editor", NOW)
+        self.assertEqual(factory.resume(self.path, "editor", NOW + timedelta(hours=2))["overdue"],
+                         0)
 
     def test_resume_counts_no_overdue_decision_unless_the_mode_is_on(self):
         for mode in ("report", "off"):

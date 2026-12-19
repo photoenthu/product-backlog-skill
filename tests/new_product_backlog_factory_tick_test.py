@@ -4330,6 +4330,26 @@ class DecisionTickTest(Engine):
         self.assertEqual(len(self.state()["dueNoted"]), 1)
         self.assertNotIn("answer", self.factory_of(self.b)["decisions"][0])
 
+    def test_one_row_core_refuses_does_not_fail_the_tick(self):
+        c = self.waiting()
+        real = core.set_factory
+
+        def set_factory(data, item_id, obj, *args, **kw):
+            if item_id == c:
+                raise core.BacklogError("cannot set factory state: too large")
+            return real(data, item_id, obj, *args, **kw)
+
+        late = DEADLINE + timedelta(seconds=1)
+        with mock.patch.object(core, "set_factory", side_effect=set_factory):
+            self.assertEqual(self.tick(now=late)["outcome"], "idle")
+            self.assertEqual(self.tick(now=late + timedelta(minutes=10))["outcome"], "idle")
+        self.assertEqual(self.factory_of(self.b)["stage"], "build")
+        self.assertEqual(self.factory_of(c)["stage"], "decide")
+        self.assertEqual(self.state()["lastOutcome"], "idle")
+        skipped = self.of_type("decision-skipped")
+        self.assertEqual([(e["item"], e["error"]) for e in skipped],
+                         [(c, "cannot set factory state: too large")])
+
     def test_a_step_that_raises_fails_the_tick(self):
         with mock.patch.object(factory.decisions, "tick_step",
                                side_effect=core.BacklogError("broken")):

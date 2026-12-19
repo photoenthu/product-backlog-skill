@@ -107,6 +107,13 @@ def _flagged(entry: dict, verdict) -> bool:
     return entry.get("irreversible") is True or (verdict or {}).get("irreversible") is True
 
 
+def item_door_record(item: dict, cfg: dict):
+    """The item's door: the one recorded by triage, else today's check of the
+    item (a door the item gained since triage counts too), else None. Either
+    one is never taken away."""
+    return triage._recorded_door(item.get("factory") or {}) or triage.item_door(item, cfg)
+
+
 def _door(entry: dict, verdict: dict, recorded, door_list: list):
     """The name of what makes this decision irreversible, or None: the
     item's door record (recorded by triage, else found on the item today;
@@ -169,9 +176,7 @@ def build(entries, verdicts, item, cfg, doc, now) -> dict:
     mode = store.stage_mode(cfg, "questions")
     hours = cfg["decisions"]["deadlineHours"]
     door_list = doors.active(cfg)
-    # The door recorded by triage, else today's check of the item: a door the
-    # item gained since triage counts too. Either one is never taken away.
-    recorded = triage._recorded_door(item.get("factory") or {}) or triage.item_door(item, cfg)
+    recorded = item_door_record(item, cfg)
     live = {p["id"] for p in precedents.in_force(doc)}
     made, assumptions, asks = [], [], []
     dropped = 0
@@ -465,12 +470,14 @@ def _find(obj: dict, item_id, decision_id) -> dict:
     raise core.BacklogError(f"{item_id} has no decision {decision_id}")
 
 
-def _written(path, data, item, obj, cfg, now) -> tuple:
+def _prepared(data, item, obj, cfg, now) -> tuple:
     """Write `obj` (the item's factory object after an operator's action)
-    into `data` and save it: confirmedAt once nothing is open, the move to
-    build of an item ready to leave, and the brief's sections of an item at
-    build. One save, row and description together. Returns (stage, moved)."""
+    into a copy of `data`, without saving it: confirmedAt once nothing is
+    open, the move to build of an item ready to leave, and the brief's
+    sections of an item at build. Raises BacklogError when core refuses the
+    row. Returns (the copy, stage, moved); the caller saves it once."""
     from factory import _entered            # here: factory.py imports this module
+    data, obj = copy.deepcopy(data), copy.deepcopy(obj)
     if not open_ones(obj) and not obj.get("confirmedAt"):
         obj["confirmedAt"] = store.iso(now)
     moved = ready_to_leave(obj, store.stage_mode(cfg, "questions"))
@@ -481,8 +488,7 @@ def _written(path, data, item, obj, cfg, now) -> tuple:
         if edits:
             core.edit_item(data, item["id"], **edits)
     core.set_factory(data, item["id"], obj)
-    core.save(path, data)
-    return obj["stage"], moved
+    return data, obj["stage"], moved
 
 
 def _event(path, now, type_, **fields) -> None:
@@ -496,8 +502,9 @@ def _event(path, now, type_, **fields) -> None:
 
 def _plan(path, precedent: bool, old) -> dict:
     """Before the save: the precedents document when a precedent is to be
-    written or the old answer's retired, the id the new one will take, and
-    the trouble reading the file (the answer is saved without a precedent)."""
+    written or the old answer's retired, and the trouble reading it (the
+    answer is then saved without a precedent). The new precedent's id is
+    reserved later, by _reserve, once core has accepted the row."""
     retiring = None
     if isinstance(old, dict) and old.get("by") == "operator":
         retiring = old.get("precedent")
@@ -508,9 +515,19 @@ def _plan(path, precedent: bool, old) -> dict:
             plan["doc"] = precedents.load(path)
         except core.BacklogError as e:
             plan["problem"] = e
-    if precedent and plan["doc"] is not None:
-        plan["pid"] = precedents.next_id(plan["doc"])
     return plan
+
+
+def _reserve(path, plan) -> None:
+    """Reserve the new precedent's id in the file before the backlog names
+    it, so no id is ever handed out twice. A write that fails leaves the
+    answer to be saved without one (plan["problem"])."""
+    if not plan["wanted"] or plan["doc"] is None:
+        return
+    try:
+        plan["pid"] = precedents.reserve(path, plan["doc"])
+    except core.BacklogError as e:
+        plan["problem"] = e
 
 
 def _keep(path, now, via, item_id, decision_id, plan, question, words, note) -> tuple:
@@ -523,9 +540,11 @@ def _keep(path, now, via, item_id, decision_id, plan, question, words, note) -> 
         problems.append(f"no precedent was kept: {plan['problem']}")
     if plan["pid"] is not None:
         try:
-            # The row already names plan["pid"]. If this write fails, the row
-            # names a precedent that does not exist; readers treat it as unknown.
-            entry = precedents.add(path, plan["doc"], item_id, question, words, note, now)
+            # The row already names plan["pid"], reserved in the file. If this
+            # write fails the id is burned: never handed out again, and the
+            # row's id stays unknown to every reader.
+            entry = precedents.add(path, plan["doc"], item_id, question, words, note, now,
+                                   pid=plan["pid"])
         except core.BacklogError as e:
             problems.append(f"no precedent was kept: {e}")
         else:
@@ -533,12 +552,16 @@ def _keep(path, now, via, item_id, decision_id, plan, question, words, note) -> 
             found.append(("precedent-added", {"precedent": kept, "item": item_id,
                                               "decision": decision_id}))
     retiring = plan["retiring"]
-    if retiring and plan["problem"] is not None:
+    if retiring and plan["doc"] is None:
         problems.append(f"precedent {retiring} was not retired: {plan['problem']}")
     elif retiring:
         try:
             entry = precedents.get(precedents.load(path), retiring)
-            if entry is not None and not entry.get("retiredAt"):
+            # Only the precedent this decision's earlier answer wrote: one the
+            # id names that belongs to another item or question is left alone.
+            if (entry is not None and not entry.get("retiredAt")
+                    and entry.get("item") == item_id
+                    and entry.get("question") == stages._one_line(question)):
                 precedents.retire(path, retiring, now)
                 found.append(("precedent-retired", {"precedent": retiring, "by": via,
                                                     "item": item_id, "decision": decision_id}))
@@ -553,10 +576,13 @@ def _settle_by_operator(path, now, via, item_id, cfg, data, item, obj, decision,
     precedent and write the events. The shared end of answer and dispute."""
     from factory_intake import PartlyDone  # here: factory_intake imports this module
     changed = "answer" in decision
+    decision["answer"] = new
+    _prepared(data, item, obj, cfg, now)    # a row core refuses raises here, before the file
+    _reserve(path, plan)
     if plan["pid"] is not None:
         new["precedent"] = plan["pid"]
-    decision["answer"] = new
-    stage, moved = _written(path, copy.deepcopy(data), item, obj, cfg, now)
+    written, stage, moved = _prepared(data, item, obj, cfg, now)
+    core.save(path, written)
     kept, found, problems = _keep(path, now, via, item_id, decision["id"], plan,
                                   decision["question"], words, new.get("note"))
     fields = {"item": item_id, "decision": decision["id"], "by": "operator", "via": via,
@@ -660,7 +686,8 @@ def confirm(backlog_path, item_id, now, via, since=None) -> dict:
         raise core.BacklogError(f"{item_id} has {left} open decision{'s' if left > 1 else ''}: "
                                 "answer them first")
     obj["confirmedAt"] = obj.get("confirmedAt") or store.iso(now)
-    stage, moved = _written(path, copy.deepcopy(data), item, obj, cfg, now)
+    written, stage, moved = _prepared(data, item, obj, cfg, now)
+    core.save(path, written)
     if moved:
         _event(path, now, "stage-advanced", item=item_id, stage="decide", to="build", by=via)
     summary = f"confirmed, now at {stage}"
@@ -685,7 +712,8 @@ def dispute(backlog_path, item_id, index, text, now, via, note=None, precedent=T
     """"That is wrong": the operator disputes assumption `index` (0-based)
     of an item at decide or build. The assumption is removed and becomes a
     decision raised by the operator, with no options, settled at once by
-    the operator's written `text`. Precedent, events and the brief as for
+    the operator's written `text` (so only in the tab or the CLI). On an
+    item with a door (item_door_record) it is a one-way door naming it. Precedent, events and the brief as for
     answer. Returns {item, decision, stage, summary, line}."""
     path = Path(backlog_path).resolve()
     _check_via(via)
@@ -702,10 +730,14 @@ def dispute(backlog_path, item_id, index, text, now, via, note=None, precedent=T
         raise core.BacklogError(f"{item_id} has no assumption {index + 1} (it has "
                                 f"{len(assumptions)})")
     disputed = assumptions.pop(index)
+    door = item_door_record(item, cfg)
     decision = {"id": _next_decision_id(obj, item_id), "question": disputed["question"],
                 "context": (ASSUMED_PREFIX + disputed["answer"])[:core.CONTEXT_MAX],
-                "options": [], "reversible": True, "raisedAt": store.iso(now),
+                "options": [], "reversible": door is None, "raisedAt": store.iso(now),
                 "raisedBy": "operator", "deadline": None}
+    if door is not None:
+        # Every decision on an item with a door is a one-way door, this one too.
+        decision["door"] = door.get("name") or UNNAMED
     obj["assumptions"] = assumptions
     obj["decisions"] = list(obj.get("decisions") or []) + [decision]
     new = {"text": text, "by": "operator", "via": via, "at": store.iso(now)}
@@ -761,35 +793,49 @@ def overdue(data: dict, now) -> int:
     return len(_due(data, now))
 
 
+SKIPPED_PREFIX = "skipped:"     # dueNoted key of an item core refused: "skipped:<item>:<since>"
+SKIPPED_ERROR_MAX = 300
+
+
 def _apply(data: dict, mode: str, now) -> dict:
     """In `data`: in mode on, every due decision takes its recommended
     option; then every item ready to leave goes to build with the brief's
-    sections. Returns {"defaults": [(item, decision, option)], "moved": [id]}."""
+    sections. An item whose write core refuses (a row at its size limit,
+    say) is left as it was and listed in "skipped", so one bad row cannot
+    fail every tick. Returns {"defaults": [(item, decision, option)],
+    "moved": [id], "skipped": [(id, stageSince, error)]}."""
     from factory import _entered            # here: factory.py imports this module
-    defaults, moved = [], []
+    defaults, moved, skipped = [], [], []
     for n in range(len(data["items"])):
         item = data["items"][n]
         if not _at_decide(item):
             continue
         obj = copy.deepcopy(item["factory"])
-        changed = False
+        mine, leaves = [], False
         if mode == "on":
             for decision in open_ones(obj):
                 if _default_due(decision, now):
                     decision["answer"] = {"option": decision["recommended"], "by": "default",
                                           "at": store.iso(now)}
-                    defaults.append((item["id"], decision["id"], decision["recommended"]))
-                    changed = True
-        if ready_to_leave(obj, mode):
-            obj = _entered(obj, "build", {}, now)
-            edits = brief_edit(dict(item, factory=obj), store.iso(now)[:10])
-            if edits:
-                core.edit_item(data, item["id"], **edits)
+                    mine.append((item["id"], decision["id"], decision["recommended"]))
+        try:
+            if ready_to_leave(obj, mode):
+                obj = _entered(obj, "build", {}, now)
+                edits = brief_edit(dict(item, factory=obj), store.iso(now)[:10])
+                if edits:
+                    core.edit_item(data, item["id"], **edits)
+                leaves = True
+            if mine or leaves:
+                core.set_factory(data, item["id"], obj)
+        except core.BacklogError as e:
+            data["items"][n] = item         # core replaces the row; put the old one back
+            error = stages._one_line(str(e))[:SKIPPED_ERROR_MAX]
+            skipped.append((item["id"], item["factory"].get("stageSince"), error))
+            continue
+        defaults += mine
+        if leaves:
             moved.append(item["id"])
-            changed = True
-        if changed:
-            core.set_factory(data, item["id"], obj)
-    return {"defaults": defaults, "moved": moved}
+    return {"defaults": defaults, "moved": moved, "skipped": skipped}
 
 
 def tick_step(backlog_path, cfg, state, now) -> dict:
@@ -799,9 +845,15 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
     Mode on: every open, reversible decision past its deadline takes its
     recommended option; then every item ready to leave goes to build. Mode
     report: nothing is applied; a decision-due event the first time each
-    passed deadline is seen (state["dueNoted"], changed in place, holds
-    "<item>:<Qn>:<digest>" of the open ones), and a confirmed item with
-    nothing open goes to build. Mode off: nothing.
+    passed deadline is seen, and a confirmed item with nothing open goes to
+    build. Mode off: nothing. An item core refuses to write is skipped, with
+    one decision-skipped event, and the others go ahead.
+
+    state["dueNoted"] (changed in place, only once the save succeeded or
+    nothing needed saving, so a failed tick loses no event) holds
+    "<item>:<Qn>:<digest>" of each passed deadline logged and
+    "skipped:<item>:<stageSince>" of each item skipped, pruned to what is
+    still so.
 
     Takes and releases core.write_lock for its one save; with no item at
     decide, or nothing to change, no lock. Returns {"events": [[type,
@@ -815,9 +867,9 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
     if not any(_at_decide(item) for item in data["items"]):
         state["dueNoted"] = []
         return {"events": found, "line": None}
+    noted = set(state.get("dueNoted") or [])
+    keys = []
     if mode == "report":
-        noted = set(state.get("dueNoted") or [])
-        keys = []
         for item, decision in _due(data, now):
             key = f"{item['id']}:{decision['id']}:{_digest(decision)}"
             keys.append(key)
@@ -825,20 +877,24 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
                 found.append(["decision-due", {"item": item["id"], "decision": decision["id"],
                                                "option": decision["recommended"],
                                                "deadline": decision["deadline"]}])
-        state["dueNoted"] = keys
-    trial = _apply(copy.deepcopy(data), mode, now)
-    if not (trial["defaults"] or trial["moved"]):
-        return {"events": found, "line": None}
-    with core.write_lock(path):
-        data = core.load(path)
-        done = _apply(data, mode, now)
-        if done["defaults"] or done["moved"]:
-            core.save(path, data)
+    done = _apply(copy.deepcopy(data), mode, now)
+    if done["defaults"] or done["moved"]:
+        with core.write_lock(path):
+            data = core.load(path)
+            done = _apply(data, mode, now)
+            if done["defaults"] or done["moved"]:
+                core.save(path, data)
     for item_id, decision_id, option in done["defaults"]:
         found.append(["decision-settled", {"item": item_id, "decision": decision_id,
                                            "by": "default", "option": option}])
     for item_id in done["moved"]:
         found.append(["stage-advanced", {"item": item_id, "stage": "decide", "to": "build"}])
+    for item_id, since, error in done["skipped"]:
+        key = f"{SKIPPED_PREFIX}{item_id}:{since}"
+        keys.append(key)
+        if key not in noted:
+            found.append(["decision-skipped", {"item": item_id, "error": error}])
+    state["dueNoted"] = keys
     parts = []
     if done["defaults"]:
         parts.append(f"{len(done['defaults'])} decision(s) settled at their deadline")

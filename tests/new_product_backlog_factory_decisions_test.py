@@ -757,7 +757,7 @@ class Disk(unittest.TestCase):
 
     def put(self, decided=(), assumed=(ASSUMED,), stage="decide", review=None,
             confirmed=None, description="Export the weekly report.", status="new",
-            screened=True):
+            screened=True, door=None):
         data = core.load(self.path)
         item = core.add_item(data, name="Export the report", description=description)
         questions = {"at": LISTED_AT, "run": QRUN, "asked": len(decided), "assumed": 1,
@@ -772,6 +772,9 @@ class Disk(unittest.TestCase):
             obj["review"] = {"since": SINCE, "reasons": [review]}
         if confirmed:
             obj["confirmedAt"] = confirmed
+        if door is not None:
+            obj["triage"] = {"at": LISTED_AT, "run": "r-triage", "route": "needs-decisions",
+                             "door": copy.deepcopy(door)}
         core.set_factory(data, item["id"], obj)
         if status != "new":
             core.edit_item(data, item["id"], status=status)
@@ -945,7 +948,6 @@ class AnswerTest(Disk):
         self.assertEqual(self.decision(a)["answer"]["via"], "telegram")
 
     def test_a_changed_answer_retires_the_old_precedent_and_rewrites_the_brief(self):
-        self.seed("Option a. The build does a.")
         first = waiting_decision(1, answer={"option": "a", "by": "operator", "via": "tab",
                                             "at": RAISED, "matched": True,
                                             "precedent": "D-001"})
@@ -955,6 +957,8 @@ class AnswerTest(Disk):
             "Assumptions:",
             "- Where does the export live? Assumed: Beside the report module. (no source)")
         a = self.put([first], stage="build", confirmed=RAISED, description=description)
+        precedents.add(self.path, self.doc(), a, "Which format does export 1 use?",
+                       "Option a. The build does a.", None, NOW)
         result = self.answer(a, option="b", via="cli")
         self.assertEqual(self.decision(a)["answer"], {
             "option": "b", "by": "operator", "via": "cli", "at": AT, "matched": False,
@@ -1013,7 +1017,9 @@ class AnswerTest(Disk):
         self.assertEqual([e["type"] for e in self.logged()],
                          ["decision-settled", "stage-advanced"])
 
-    def test_a_precedent_that_cannot_be_written_after_the_save_is_partly_done(self):
+    def test_a_reserve_that_cannot_be_written_saves_the_answer_without_a_precedent(self):
+        self.seed("CSV.")
+        before = self.precedent_file().read_bytes()
         a = self.put([waiting_decision(1), waiting_decision(2)])
         with mock.patch.object(precedents.store, "write_json",
                                side_effect=OSError("disk full")):
@@ -1022,11 +1028,57 @@ class AnswerTest(Disk):
         self.assertIn("the answer is saved, but no precedent was kept", str(caught.exception))
         self.assertIn("disk full", str(caught.exception))
         self.assertEqual(caught.exception.line, f"factory: {a} Q1 answered, now at decide")
-        # The row names a precedent that was never written: readers take it as unknown.
-        self.assertEqual(self.decision(a)["answer"]["precedent"], "D-001")
-        self.assertFalse(self.precedent_file().exists())
+        self.assertEqual(self.decision(a)["answer"]["option"], "a")
+        self.assertNotIn("precedent", self.decision(a)["answer"])
+        self.assertEqual(self.precedent_file().read_bytes(), before)
         self.assertNotIn("precedent", self.logged("decision-settled")[0])
         self.assertEqual(self.logged("precedent-added"), [])
+
+    def test_a_precedent_that_cannot_be_written_after_the_save_burns_its_id(self):
+        a = self.put([waiting_decision(1), waiting_decision(2)])
+        with mock.patch.object(precedents, "add",
+                               side_effect=core.BacklogError("could not write precedents.json")):
+            with self.assertRaises(intake.PartlyDone) as caught:
+                self.answer(a, "Q1", option="a")
+        self.assertIn("the answer is saved, but no precedent was kept", str(caught.exception))
+        self.assertEqual(caught.exception.line, f"factory: {a} Q1 answered, now at decide")
+        # The row names a reserved id that was never written: it stays unknown.
+        self.assertEqual(self.decision(a)["answer"]["precedent"], "D-001")
+        self.assertEqual(self.doc(), {"version": 1, "counter": 1, "precedents": []})
+        self.assertNotIn("precedent", self.logged("decision-settled")[0])
+        self.assertEqual(self.logged("precedent-added"), [])
+        # The next answer gets another id, never the burned one.
+        self.answer(a, "Q2", option="b")
+        self.assertEqual(self.decision(a, "Q2")["answer"]["precedent"], "D-002")
+        self.assertEqual([p["id"] for p in self.doc()["precedents"]], ["D-002"])
+        # Changing the first answer leaves the second's precedent in force.
+        self.answer(a, "Q1", option="b")
+        doc = self.doc()
+        self.assertIsNone(precedents.get(doc, "D-002")["retiredAt"])
+        self.assertEqual(self.decision(a)["answer"]["precedent"], "D-003")
+        self.assertEqual(self.logged("precedent-retired"), [])
+        self.assertEqual(doc["counter"], 3)
+
+    def test_a_changed_answer_never_retires_another_items_or_questions_precedent(self):
+        a = self.put([waiting_decision(1)])
+        self.seed("Option a. The build does a.")        # D-001: item BL-009, another question
+        precedents.add(self.path, self.doc(), a, "Another question?", "Yes.", None, NOW)
+        for pid in ("D-001", "D-002"):
+            with self.subTest(pid=pid):
+                old = {"option": "a", "by": "operator", "via": "tab", "at": RAISED,
+                       "precedent": pid}
+                b = self.put([waiting_decision(1, answer=old)], stage="build",
+                             confirmed=RAISED)
+                if pid == "D-002":
+                    data = core.load(self.path)
+                    b = a                               # same item, another question
+                    obj = core.get_item(data, a)["factory"]
+                    obj["decisions"][0]["answer"] = old
+                    core.set_factory(data, a, obj)
+                    core.save(self.path, data)
+                self.answer(b, option="b", precedent=False)
+        self.assertEqual([p["retiredAt"] for p in self.doc()["precedents"]], [None, None])
+        self.assertEqual(self.logged("precedent-retired"), [])
 
     def test_a_stale_since_or_digest_changes_nothing(self):
         a = self.put([waiting_decision(1)])
@@ -1178,6 +1230,26 @@ class DisputeTest(Disk):
         context = self.decision(a, "Q1")["context"]
         self.assertEqual(len(context), core.CONTEXT_MAX)
         self.assertTrue(context.startswith("The factory assumed: www"))
+
+    def test_a_dispute_on_an_item_with_a_door_is_a_one_way_door(self):
+        a = self.put([waiting_decision(1, reversible=False)], assumed=[ASSUMED], door=DOOR)
+        self.dispute(a, 0)
+        d = self.decision(a, "Q2")
+        self.assertEqual((d["reversible"], d["door"], d["deadline"]), (False, "money", None))
+        self.assertEqual(d["answer"]["text"], "Keep it in the API module.")
+
+    def test_a_dispute_follows_a_door_found_on_the_item_today(self):
+        a = self.put([], assumed=[ASSUMED], description="Charge the invoice weekly.")
+        self.dispute(a, 0, via="tab")
+        d = self.decision(a, "Q1")
+        self.assertEqual((d["reversible"], d["door"]), (False, "money"))
+
+    def test_a_dispute_without_a_door_stays_reversible(self):
+        a = self.put([], assumed=[ASSUMED])
+        self.dispute(a, 0)
+        d = self.decision(a, "Q1")
+        self.assertIs(d["reversible"], True)
+        self.assertNotIn("door", d)
 
     def test_the_new_id_follows_the_highest(self):
         a = self.put([waiting_decision(1), waiting_decision(4)])
@@ -1393,6 +1465,84 @@ class TickStepTest(Disk):
         self.put([waiting_decision(1)], stage="build")
         done, state = self.step(state={"dueNoted": ["BL-001:Q1:abcdef12"]})
         self.assertEqual((done, state["dueNoted"]), ({"events": [], "line": None}, []))
+
+    def test_nothing_at_decide_takes_no_lock(self):
+        self.set_mode("on")
+        self.put([waiting_decision(1)], stage="build", confirmed=RAISED)
+        self.put([], stage="groom")
+        with mock.patch.object(core, "write_lock", side_effect=AssertionError("locked")):
+            self.assertEqual(self.step(NOW + timedelta(days=30))[0],
+                             {"events": [], "line": None})
+
+    def test_a_save_that_fails_loses_no_due_event(self):
+        a = self.put([waiting_decision(1)])
+        confirmed = self.put([], confirmed=RAISED)        # makes the step save
+        state = {"dueNoted": []}
+        real_save = core.save
+        with mock.patch.object(core, "save", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.step(state=state)
+        self.assertEqual(state["dueNoted"], [])
+        self.assertEqual(self.obj(confirmed)["stage"], "decide")
+        with mock.patch.object(core, "save", side_effect=real_save):
+            done, state = self.step(state=state)
+        self.assertEqual([e[0] for e in done["events"]], ["decision-due", "stage-advanced"])
+        self.assertEqual(done["events"][0][1]["item"], a)
+        self.assertEqual(len(state["dueNoted"]), 1)
+
+    def refusing(self, bad):
+        """core.set_factory refusing every write of item `bad`, as for a row at
+        its size limit."""
+        real = core.set_factory
+
+        def set_factory(data, item_id, obj, *args, **kw):
+            if item_id == bad:
+                raise core.BacklogError("cannot set factory state:\n  - items[1].factory: "
+                                        "must be at most 65536 bytes")
+            return real(data, item_id, obj, *args, **kw)
+        return mock.patch.object(core, "set_factory", side_effect=set_factory)
+
+    def test_an_item_core_refuses_is_skipped_once_and_the_others_go_ahead(self):
+        self.set_mode("on")
+        good = self.put([waiting_decision(1)])
+        bad = self.put([waiting_decision(1)])
+        state = {"dueNoted": []}
+        with self.refusing(bad):
+            done, state = self.step(state=state)
+            due = store.iso(self.DUE)
+            self.assertEqual(done, {"events": [
+                ["decision-settled", {"item": good, "decision": "Q1", "by": "default",
+                                      "option": "a"}],
+                ["stage-advanced", {"item": good, "stage": "decide", "to": "build"}],
+                ["decision-skipped", {"item": bad, "error": "cannot set factory state: - "
+                                      "items[1].factory: must be at most 65536 bytes"}]],
+                "line": f"factory: 1 decision(s) settled at their deadline; "
+                        f"{good} decide -> build"})
+            self.assertEqual(state["dueNoted"], [f"skipped:{bad}:{SINCE}"])
+            self.assertEqual(self.obj(good)["decisions"][0]["answer"]["at"], due)
+            self.assertEqual(self.obj(bad)["stage"], "decide")
+            self.assertNotIn("answer", self.decision(bad))
+            self.assertEqual(self.item(bad)["description"], "Export the weekly report.")
+            again, state = self.step(self.DUE + timedelta(minutes=10), state)
+            self.assertEqual(again, {"events": [], "line": None})
+            self.assertEqual(state["dueNoted"], [f"skipped:{bad}:{SINCE}"])
+        done, state = self.step(self.DUE + timedelta(minutes=20), state)
+        self.assertEqual(self.obj(bad)["stage"], "build")
+        self.assertEqual(state["dueNoted"], [])
+
+    def test_a_skipped_error_is_one_line_cut_to_300(self):
+        self.set_mode("on")
+        bad = self.put([], confirmed=RAISED)
+        real = core.set_factory
+        with mock.patch.object(core, "set_factory",
+                               side_effect=core.BacklogError("x\n" + "y" * 400)):
+            done, _ = self.step(NOW)
+        self.assertEqual(done["line"], None)
+        [[kind, fields]] = done["events"]
+        self.assertEqual((kind, fields["item"]), ("decision-skipped", bad))
+        self.assertEqual(len(fields["error"]), 300)
+        self.assertTrue(fields["error"].startswith("x yyy"))
+        self.assertIs(core.set_factory, real)
 
 
 class StatusTest(Disk):

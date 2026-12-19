@@ -366,6 +366,7 @@ class FactoryCliTest(_Cli):
 
     def test_resume_says_how_many_decisions_the_next_tick_settles(self):
         cfg = factory_store.load_config(self.path)
+        cfg["enabled"] = True
         cfg["stages"]["questions"]["mode"] = "on"
         factory_store.save_config(self.path, cfg)
         data = core.load(self.path)

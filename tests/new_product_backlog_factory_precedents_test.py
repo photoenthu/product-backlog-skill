@@ -222,6 +222,53 @@ class AddTest(_Project):
         self.assertEqual(doc, EMPTY)
 
 
+class ReserveTest(_Project):
+    def test_reserve_raises_the_counter_in_the_file_before_anything_is_added(self):
+        doc = precedents.load(self.path)
+        self.assertEqual(precedents.reserve(self.path, doc), "D-001")
+        self.assertEqual(doc, {"version": 1, "counter": 1, "precedents": []})
+        self.assertEqual(precedents.load(self.path), doc)
+        self.assertEqual(precedents.next_id(precedents.load(self.path)), "D-002")
+
+    def test_add_under_a_reserved_id_does_not_move_the_counter_again(self):
+        doc = precedents.load(self.path)
+        first = precedents.reserve(self.path, doc)
+        second = precedents.reserve(self.path, doc)
+        made = precedents.add(self.path, doc, "BL-001", "Which format?", "CSV.", None, NOW,
+                              pid=first)
+        self.assertEqual((made["id"], doc["counter"]), ("D-001", 2))
+        self.assertEqual(precedents.load(self.path)["counter"], 2)
+        later = self.add()
+        self.assertEqual(later["id"], "D-003")          # D-002 is reserved: never handed out
+        self.assertEqual(second, "D-002")
+
+    def test_the_counter_never_goes_backwards(self):
+        self.put({"version": 1, "counter": 7, "precedents": [entry("D-002")]})
+        doc = precedents.load(self.path)
+        precedents.add(self.path, doc, "BL-001", "q", "a", None, NOW, pid="D-003")
+        self.assertEqual(precedents.load(self.path)["counter"], 7)
+        self.assertEqual(precedents.reserve(self.path, doc), "D-008")
+
+    def test_a_reserved_id_already_in_the_file_or_not_an_id_is_refused(self):
+        self.put({"version": 1, "counter": 1, "precedents": [entry("D-001")]})
+        before = self.file.read_bytes()
+        for pid in ("D-001", "nope", 7):
+            with self.subTest(pid=pid):
+                with self.assertRaises(core.BacklogError):
+                    precedents.add(self.path, precedents.load(self.path), "BL-001", "q", "a",
+                                   None, NOW, pid=pid)
+                self.assertEqual(self.file.read_bytes(), before)
+
+    def test_a_reserve_that_cannot_be_written_changes_nothing(self):
+        doc = precedents.load(self.path)
+        with mock.patch.object(precedents.store, "write_json", side_effect=OSError("disk full")):
+            with self.assertRaises(core.BacklogError) as cm:
+                precedents.reserve(self.path, doc)
+        self.assertIn("precedents.json", str(cm.exception))
+        self.assertEqual(doc, EMPTY)
+        self.assertFalse(self.file.exists())
+
+
 class RetireTest(_Project):
     def test_retire_records_when_and_returns_the_precedent(self):
         self.add()
