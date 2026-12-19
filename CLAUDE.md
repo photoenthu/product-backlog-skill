@@ -165,8 +165,11 @@ shape there and nowhere else, then update `AutoPrioritizeContractTest` and the t
 core loop and sub-project 2 the governor (spec:
 `docs/superpowers/specs/2026-12-15-factory-governor-design.md`) and sub-project 3 the
 front half, the first real stages (0.15.0; spec:
-`docs/superpowers/specs/2026-12-17-factory-front-half-design.md`). The stages that build
-arrive with sub-projects 4 to 6.
+`docs/superpowers/specs/2026-12-17-factory-front-half-design.md`) and sub-project 4 the
+decisions and Telegram (0.16.0; spec:
+`docs/superpowers/specs/2026-12-17-factory-decisions-design.md`, whose "Settled while
+planning" section overrides its earlier text). The stages that build arrive with
+sub-projects 5 and 6.
 
 - **A model is started in exactly one place:** the one `Popen` of `claude` is in
   `factory_runner.run`, and it has exactly two callers: the tick (`factory._run`) and
@@ -209,7 +212,8 @@ arrive with sub-projects 4 to 6.
 - **`factory_store.stopped()` fails closed.** Only a missing `stop` file means "not
   stopped"; a directory, a permission error or a file that cannot be decoded all mean
   stopped (by `file`). `clear_stop` on something it cannot remove raises `BacklogError`
-  naming the path.
+  naming the path. The same function reads the machine folder's `stop` (Telegram's
+  `/stop`, "everywhere") by the same rules, so every stop check sees both files.
 - **`core.write_lock` is an addition, never a new way to fail.** If the backlog's directory
   is missing or cannot be locked it runs the block unlocked (and creates nothing). The
   server reads every request body before entering `writing()`, so a stalled client cannot
@@ -223,7 +227,8 @@ arrive with sub-projects 4 to 6.
 - **Stop and resume do not take the write lock** (server routes and CLI). `factory.stop`
   can wait `KILL_GRACE_SECONDS` for a run to end, and neither writes the backlog. `resume`
   takes the tick lock (briefly, and only when a hold needs clearing), because the hold is in
-  `state.json`, which a running tick writes back.
+  `state.json`, which a running tick writes back. `resume` clears the project's stop and the
+  machine's stop both, and says when the second applied to every factory.
 - **`factory.SKIP_STAGES` (`decide`, `done`, `parked`) are never run**, whatever handlers
   exist. An item waiting on the operator must not be picked up by a handler by mistake.
 - **One run at a time across the machine** (`factory_machine.py`). A slot is taken while
@@ -233,22 +238,25 @@ arrive with sub-projects 4 to 6.
   refuse never takes a place in the queue. The queue lock is never waited on for long
   (`QueueBusy`), and only `BlockingIOError` means "taken". Do not replace any of this with
   staggered launchd start times: a run outlasts any offset.
-- **A test that ticks sets `BACKLOG_FACTORY_MACHINE_DIR`** to a temporary directory. The
-  maintainer's real factories run on this computer; a test that used the real folder
-  would wait behind them, or hold them up.
+- **A test that ticks sets `BACKLOG_FACTORY_MACHINE_DIR`** to a temporary directory, and so
+  does any test that reads the stop switch or touches a machine-folder file (the meter, the
+  Telegram secret and reader state, the machine's stop). The maintainer's real factories run
+  on this computer; a test that used the real folder would wait behind them, hold them up,
+  or stop them.
 - **A recorded pid is never trusted by itself** (`_is_the_run`, `_kill_run`). Before a
   signal is sent, the process must be its own group's leader and carry the run's
   `--session-id` on its command line. A stale pid may belong to something else; without
   that match nothing is killed. Known limit: a descendant that started its own session
   is not found this way.
-- **Two files are committed** (`factory/config.json`, `factory/.gitignore`) and are in
-  `prioritize.owned_paths()`. Everything else under `factory/` is git-ignored by that
+- **Three files are committed** (`factory/config.json`, `factory/.gitignore`,
+  `factory/precedents.json`) and are in `prioritize.owned_paths()` (through
+  `factory_store.owned_paths`). Everything else under `factory/` is git-ignored by that
   `.gitignore`. A new file there must be one or the other, on purpose. A damaged
   `summary.json` is set aside as `summary.json.<stamp>.bad` (ignored too), never deleted.
   `store.ensure_dir` rewrites `.gitignore` whenever it differs from `GITIGNORE`, so a change
   to that text reaches every project's committed copy on its next tick and rides in the next
-  commit the launcher or the editor makes (0.15.0 added `groomed.json`). Say so in the
-  release notes when you change it.
+  commit the launcher or the editor makes (0.15.0 added `groomed.json`; 0.16.0 left it
+  as it was). Say so in the release notes when you change it.
 - **The event log repairs itself and says so.** `append` keeps a torn last line apart
   from the new one; `upkeep` reports `log-compressed`, `log-deleted`, `log-unreadable`,
   `log-failed` and `log-summary-reset`, and a step that raises becomes an `upkeep-failed`
@@ -365,10 +373,14 @@ arrive with sub-projects 4 to 6.
 - **The reserve check adds spend since the reading** (through the rate, when known), uses a stale
   reading as it stands, and passes when there is no reading. Freshness is the tick's business
   (`_probe_due`), not the check's. The share does nothing without a rate and starts in `report`.
-- **The launcher holds its own copy of `choose_copy` on purpose** (`LAUNCHER_SOURCE` in
-  `factory_install.py`): the launcher cannot import the plugin it is finding. A test runs both
-  on the same cases and keeps them in step. Bump `LAUNCHER_VERSION` whenever its text changes;
-  that renames the file, and `doctor` reports a job pointing at an older one.
+- **The launcher holds its own copy of `choose_copy` on purpose** (`CHOOSE_COPY_SOURCE` in
+  `factory_install.py`, shared by `LAUNCHER_SOURCE` and `READER_LAUNCHER_SOURCE`): a launcher
+  cannot import the plugin it is finding. A test runs every copy on the same cases and keeps
+  them in step. Bump `LAUNCHER_VERSION` whenever the tick's launcher text changes; that
+  renames the file, and `doctor` reports a job pointing at an older one. `LAUNCHER_SOURCE`
+  is pinned by its sha256 in the install test (`LAUNCHER_SHA256`), so a change to it, or to
+  the shared block, fails that test: move the pin only together with a new
+  `LAUNCHER_VERSION`.
 
 ### The front half (prioritise, select, groom, triage)
 
@@ -377,7 +389,8 @@ arrive with sub-projects 4 to 6.
   check in `factory_doors.py`; job bookkeeping in `factory_jobs.py`; selection, closing,
   the groom memory and the operator's review in `factory_intake.py`. None of them imports
   `factory.py` at load (it imports them); `factory_intake` takes `_entered` and `_staged`
-  from it inside the functions that need them. Keep it that way, or the import cycles.
+  from it inside the functions that need them. Keep it that way, or the import cycles. The
+  decisions' modules are listed under "Decisions and Telegram" and keep the same rule.
 - **Front-half runs are read-only and structured.** `stage_spec` sets `tools` to
   `Read,Grep,Glob` and `noSkills`, and raises if a caller tries to change either. The
   result is `structured_output` through `jsonSchema`; backlog text reaches the run only
@@ -390,7 +403,8 @@ arrive with sub-projects 4 to 6.
   four score rows and the execution skills' three complexity rows and raise-one-level
   sentence exactly; the triage tests read the front-half spec and the three execution
   skills' `SKILL.md`. Change a schema field, a score row or a complexity row, and change
-  the prompt and its test with it.
+  the prompt and its test with it. The screen prompt's verdict table equals the decisions
+  spec's table row for row (the `ask` row word for word); the questions tests read the spec.
 - **The AI scores, code routes.** `factory_triage.ROUTE_TABLE` is the spec's route table as
   data, one entry per row, first match wins. Placement (`place_after_groom`,
   `place_after_triage`) is the same code for a new record and a reused one. Prioritise
@@ -404,8 +418,9 @@ arrive with sub-projects 4 to 6.
 - **`HANDLER_KEYS` is `core.FACTORY_RECORD_KEYS`.** A handler's `next` may set only those
   keys and edit only `HANDLER_EDITS`; anything else is a failed attempt. A new record key
   goes into `core.FACTORY_RECORD_KEYS` and the JSON schema together; carrying one moves the
-  file to schema version 3 (`FRONT_HALF_SCHEMA_VERSION`), so an older plugin reports an
-  unsupported version, not a damaged file.
+  file to schema version 3 (`FRONT_HALF_SCHEMA_VERSION`), and a decision record
+  (`core.DECISION_RECORD_KEYS`) or the `screen` stage to 4 (`DECISIONS_SCHEMA_VERSION`), so
+  an older plugin reports an unsupported version, not a damaged file.
 - **Jobs park nothing.** A job belongs to no item. Its failures count per UTC day in
   `state["daily"]`; at `maxAttempts` it gives up until tomorrow (`job-gave-up`) and the
   day's selection goes ahead. A job has no suspect: an unexplained failure counts at once.
@@ -451,7 +466,8 @@ arrive with sub-projects 4 to 6.
   so a run follows the newest release. The complexity scale is the execution skills' own:
   triage records `complexity` and decides nothing with it. Do not grow a second model table
   in the factory.
-- **Mode `off` means no handler for the tick** (`factory_stages.switched_on`). Select in mode
+- **Mode `off` means no handler for the tick** (`factory_stages.switched_on`). `screen` has no
+  mode of its own: `store.stage_mode` gives it the mode of `questions`. Select in mode
   `off` does nothing and leaves the day unselected, so switching it on takes effect on the
   next tick. A test that ticks with a mode switched on and no `stages=` or `jobs=` (or no
   patch of `factory_stages.STAGES` / `JOBS`) asks the real handlers: keep the stage off, or
@@ -475,6 +491,108 @@ arrive with sub-projects 4 to 6.
 - **A retry carries `previousProblem`**: the item's `lastError` (groom, triage) or the job's
   error for the day (added by the engine in `_prepared_input`, since a job's `input` gets no
   state). The prompts treat it as data.
+
+### Decisions and Telegram (questions, screen, decide)
+
+- **Where things live.** The `questions` and `screen` handlers (schemas, inputs, validators,
+  `next`) are in `factory_questions.py`, which registers both in `STAGES` when
+  `factory_stages` imports it (both are built with `stage_spec`, so the read-only rule
+  holds unchanged); the rules and the operator's actions in
+  `factory_decisions.py` (building decisions, the cap, the door rule, settling, leaving
+  `decide`, the brief's sections, the shares, the tick's `tick_step`); the committed
+  precedents file in `factory_precedents.py`; the Telegram secret, client, reader lock and
+  state, button data and the reader loop in `factory_telegram.py`; set-up, the live test and
+  `telegram status` in `factory_telegram_setup.py`; what should have been said, the texts,
+  quiet hours, the digest and the tick's send step in `factory_notify.py`; the reader's
+  launchd job in `factory_install.py`. `factory_decisions` imports none of `factory`,
+  `factory_questions` and `factory_intake` at load, and `factory_telegram` no factory module
+  beyond `factory_store` and `factory_machine` (a test checks it). Keep the cycles out.
+- **The screen writes no decision text.** Code builds every decision and assumption from the
+  first run's entry (`decisions.build`). The screen's verdict picks which entries reach the
+  operator; its `reason` goes into the `questions-screened` event and nowhere else, and for
+  `answered` it names an option and a source, never an answer. After the screen the row
+  keeps counts, not the entries. Why: a fresh context that cannot rewrite the question
+  cannot smuggle anything into it.
+- **Code applies the cap, the door rule and every citation.** More than `core.ASK_MAX` (5)
+  asks is too vague (back to `groom` with `tooVague` 1, then a `too-many-questions` review
+  card that Accept refuses). A recorded door, a door word in a decision's own texts, or
+  either run's `irreversible` makes a decision one-way; an entry flagged irreversible is
+  never assumed but becomes an open one-way decision outside the cap. Code never makes a
+  decision reversible that a run or the door check called irreversible. Every file, commit,
+  item and precedent cited is checked by the validators; a precedent settles only in mode
+  `on`, in force, with `fits`, on a reversible decision.
+- **Nothing settles a one-way door but the operator, in the tab or the CLI.** No default at a
+  deadline (`_default_due`), no precedent, no Telegram button (`decision_buttons` sends none,
+  and `decisions.answer` refuses `via: "telegram"` on one), in any mode. Keep every new
+  settling path behind the same check.
+- **`factory_decisions` takes no lock; each caller takes `core.write_lock` once.** The CLI,
+  the server's routes and the reader's `_answer` each wrap one call. The one exception is
+  `tick_step`, the tick's own step, which takes it itself for its one save, as
+  `intake.close_finished` does. The lock is not re-entrant: never call these functions from
+  inside another one that took it.
+- **A stale card never replaces an answer.** The tab's answer passes `expect_open=True`
+  (`decisions.answer` raises `intake.AlreadyAnswered`, a `Changed`, so 409) unless it came
+  from the Change box (`change: true`); a dispute names the assumption's question, and a
+  changed list refuses it. The CLI replaces by default: it is the operator's latest word.
+  Every tab action names `since` (the item's `stageSince`).
+- **Precedents are committed, never git-ignored, and their ids are never reused.**
+  `docs/backlog/factory/precedents.json` is in `owned_paths()` and outside `GITIGNORE`. Ids
+  (`D-NNN`) come from the file's counter, and `precedents.reserve` writes the raised counter
+  before the backlog is saved, so an id is never handed out twice; a failed write burns it.
+  The file is written only through `factory_precedents`, inside the write lock. Changing an
+  answer retires the precedent the old answer wrote.
+- **The brief's "Decisions" and "Assumptions" sections live inside the factory block**,
+  before its closing marker (`decisions.brief_edit`). So `without_brief`, and every hash
+  built on it (the groom's `basis.item`, `input_hash`, `intake.stale`), does not move when
+  an answer is written. Never write them outside the markers.
+- **A re-groom clears the decision records.** `groom_next` clears `questions`, `decisions`,
+  `assumptions` and `confirmedAt` (and the concern); `tooVague` stays, so a second
+  too-vague screen reaches the operator. Earlier answers come back as precedents.
+- **The token lives in one file and is scrubbed from every error.** It is read from and
+  written to `<machine folder>/telegram.json` only (mode 0600, written atomically), typed by
+  the operator into their own terminal (`getpass`; set-up refuses without a terminal). It is
+  never printed, put in an event, a log line, an exception or an environment variable.
+  `factory_telegram.scrub` removes it from every error text, and client errors are raised
+  outside the handler that caught the cause, so no chained exception carries the address.
+- **One reader per computer, by lock.** `reader_lock` (`telegram.lock` in the machine
+  folder) is held by whoever calls `getUpdates`: the reader job
+  (`com.product-backlog.factory.telegram`, `telegram-v1.py`), or a tick, and a run's
+  heartbeat at most once a minute, only when the lock is free. In a batch the operator's
+  `/stop` is applied before anything else, and a press that cannot be saved is acknowledged
+  and skipped, so a stop is never held up. An offset that has not moved for 48 hours is not
+  sent (`OFFSET_STALE_HOURS`). Nothing received is ever given to a model.
+- **Sending is level-triggered from the tick, under the tick lock only.** `send_step` is the
+  tick's last step: it compares what should have been said with `state["notified"]` and
+  sends the difference. It holds the tick lock (that lock guards `state.json`), never the
+  write lock or the machine's run slot. At most `ACTIONS_MAX` (10) calls a step; a send
+  Telegram refuses is skipped and retried last, and `REFUSED_MAX` (2) refusals end the step.
+  No message sets `parse_mode`; every text passes `factory_notify.plain` (one line, no
+  control or format character, a real absolute path cut to `…/<last segment>`), counted in
+  UTF-16 units. A replaced bot resets a project's records (`notified["bot"]`). A Telegram
+  failure changes nothing but an event, written when the reason changes.
+- **The machine's stop file fails closed, and `resume` clears both stops.**
+  `store.set_machine_stop` writes `<machine folder>/stop`; `store.stopped` reads it with the
+  project's by the same rules. The reader writes it before any event or reply, so a later
+  failure cannot leave the factories running. Resuming is never done from Telegram.
+- **No test reaches Telegram.** `factory_telegram.call` raises before any network for an
+  address that is not `127.0.0.1` or `localhost` while `BACKLOG_FACTORY_NO_REAL_RUNS` is
+  set, and the machine-folder writers (the secret, the reader state, the machine stop)
+  refuse while it is set and `BACKLOG_FACTORY_MACHINE_DIR` is not
+  (`store.machine_escaped`). Tests point the secret's `api` at `tests/fake_telegram.py`, a
+  local stand-in that is not a test module.
+- **The reader's launcher shares `LAUNCHER_VERSION`; the tick's is pinned.** Its file is
+  `telegram-v<LAUNCHER_VERSION>.py`, but a change to `READER_LAUNCHER_SOURCE` alone needs no
+  version: `reader_status` compares the installed text exactly and `doctor` reports "out of
+  date" until `factory telegram <path> install` runs again. Never change `LAUNCHER_SOURCE` to
+  carry a reader change: installed tick jobs run it.
+- **The reader job ends itself every 12 hours** (`POLL_HOURS`) and launchd's `KeepAlive`
+  starts it again, which picks up a plugin upgrade and trims its log. A reader job that is
+  installed but not working fails the `telegram` line of `doctor` while the project has
+  Telegram on.
+- **Not yet tried against the real Telegram service** at 0.16.0. The facts it rests on are
+  from Telegram's documentation; `factory telegram <path> test` measures them on the
+  operator's bot and keeps the result under `measured` in the reader state. Re-read them
+  there before changing a limit.
 
 ## `gitsync.py`: commit by explicit path, only ever
 

@@ -418,6 +418,12 @@ assert.equal(factoryHealth(probing, T).label, "Running probe");
 
 assert.equal(factoryHealth(fx({ stopped: { by: "editor", at: null } }), T).state, "stopped");
 assert.match(factoryHealth(fx({ stopped: { by: "editor", at: null } }), T).detail, /editor/);
+assert.doesNotMatch(factoryHealth(fx({ stopped: { by: "editor", at: null } }), T).detail, /every factory/);
+// The machine's stop (Telegram's /stop) says it holds every factory, and that Resume ends it for all.
+const everywhere = factoryHealth(fx({ stopped: { by: "telegram", at: null, everywhere: true } }), T);
+assert.equal(everywhere.state, "stopped");
+assert.equal(everywhere.detail, "Stopped by telegram. The stop applies to every factory on this " +
+  "computer. Nothing runs until you resume, and Resume ends it for all of them.");
 assert.equal(factoryHealth(fx({ blackout: { active: true, until: "2026-12-14T21:00:00Z", next: null } }), T).state, "blackout");
 
 // Precedence: off, then stale, then stopped.

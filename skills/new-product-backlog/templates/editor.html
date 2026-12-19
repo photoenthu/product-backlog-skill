@@ -1664,6 +1664,11 @@ function factoryHealth(status, nowMs, itemStages) {
       : "The launcher has never run here. Install the launchd job." };
   }
   if (status.stopped) {
+    // The machine's stop (Telegram's /stop) holds every factory on this computer.
+    if (status.stopped.everywhere === true) {
+      return { state: "stopped", label: "Stopped",
+        detail: "Stopped by " + (status.stopped.by || "a stop file") + ". The stop applies to every factory on this computer. Nothing runs until you resume, and Resume ends it for all of them." };
+    }
     return { state: "stopped", label: "Stopped",
       detail: "Stopped by " + (status.stopped.by || "a stop file") + ". Nothing runs until you resume." };
   }

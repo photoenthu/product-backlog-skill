@@ -1,30 +1,48 @@
 """A whole factory day beside another session's work: selection, a groom, a
-triage, the operator's review and the launcher's commits never touch
-another session's staged, unstaged or untracked files. A fake runner
-answers every run; no real run is ever started, and the machine folder and
-HOME are temporary."""
+triage, the operator's review, the questions and screen runs, one decision
+answered through each surface (the CLI, the editor's server, a Telegram
+press) and every commit they make never touch another session's staged,
+unstaged or untracked files. A fake runner answers every run; no real run is
+ever started, Telegram is a local fake, and the machine folder and HOME are
+temporary."""
 import copy
+import io
+import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.request
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
+TESTS = Path(__file__).resolve().parent
+SCRIPTS = TESTS.parent / "skills" / "new-product-backlog" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(TESTS))
 
-# A test process can never start the real claude: see factory_runner.NO_REAL_RUNS_ENV.
+# A test process can never start the real claude or reach Telegram: see
+# factory_runner.NO_REAL_RUNS_ENV.
 os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
+import backlog  # noqa: E402
 import core  # noqa: E402
 import factory  # noqa: E402
+import factory_decisions as decisions  # noqa: E402
 import factory_intake as intake  # noqa: E402
 import factory_machine as machine  # noqa: E402
+import factory_questions as questions  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
+import factory_telegram as telegram  # noqa: E402
+import gitsync  # noqa: E402
 import prioritize  # noqa: E402
+import server  # noqa: E402
+from fake_telegram import FakeTelegram, TOKEN  # noqa: E402
 
 DAY = datetime(2026, 12, 18, 0, 5, 0, tzinfo=timezone.utc)
 SCORES = ("selfContained", "narrow", "unambiguous", "checkable")
@@ -42,9 +60,31 @@ GROOM = {"verdict": "stands", "summary": "Still needed.",
          "evidence": [{"kind": "file", "ref": "src/app.py", "note": "nothing here yet"}],
          "brief": {"acceptance": ["It works."], "notInScope": ["Other things."],
                    "paths": ["src/app.py"], "check": "Run it.", "size": "small"}}
-TRIAGE = {"scores": {k: 2 for k in SCORES}, "reasons": {k: f"{k} holds." for k in SCORES},
+# unambiguous 1: the route is needs-decisions, so an accepted card goes to questions.
+TRIAGE = {"scores": dict({k: 2 for k in SCORES}, unambiguous=1),
+          "reasons": {k: f"{k} holds." for k in SCORES},
           "evaluated": True, "couldNotCheck": [], "questions": [], "taskType": "feature",
           "complexity": "simple"}
+
+
+def entry(n, kind="open"):
+    return {"id": f"E{n}", "question": f"Which way does part {n} of the chart work?",
+            "kind": kind, "why": f"Part {n} decides what the chart shows.",
+            "options": [{"key": "a", "label": f"Way {n}a", "leadsTo": "The build does a."},
+                        {"key": "b", "label": f"Way {n}b", "leadsTo": "The build does b."}],
+            "recommended": "a"}
+
+
+# Three questions for the operator, one assumption, one answered from a file.
+QUESTIONS = {"entries": [entry(1), entry(2), entry(3), entry(4, "assumption"),
+                         {"id": "E5", "question": "Where does the chart live?",
+                          "kind": "answered", "answer": "In the app module.",
+                          "source": {"kind": "file", "ref": "src/app.py"}}]}
+SCREEN = {"verdicts": [{"id": f"E{n}", "verdict": "ask", "reason": "It decides the build."}
+                       for n in (1, 2, 3)]
+          + [{"id": "E4", "verdict": "assume", "reason": "The conventions settle it."}]}
+RESULTS = {id(stages.GROOM_SCHEMA): GROOM, id(questions.QUESTIONS_SCHEMA): QUESTIONS,
+           id(questions.SCREEN_SCHEMA): SCREEN}
 
 
 class FullDayIsolationTest(unittest.TestCase):
@@ -66,7 +106,7 @@ class FullDayIsolationTest(unittest.TestCase):
         self.runs = []
         core.init(self.path)
         data = core.load(self.path)
-        for name, priority in (("Export the report", "high"), ("Fix the login", "critical")):
+        for name, priority in (("Export the report", "high"), ("Fix the chart colours", "critical")):
             core.add_item(data, name=name, description=f"{name}. Details.", priority=priority)
         core.save(self.path, data)
         cfg = store.load_config(self.path)
@@ -74,6 +114,7 @@ class FullDayIsolationTest(unittest.TestCase):
         cfg["stages"]["select"].update(mode="on", perDay=1)
         cfg["stages"]["groom"]["mode"] = "on"
         cfg["stages"]["triage"]["mode"] = "report"
+        cfg["stages"]["questions"]["mode"] = "on"
         store.save_config(self.path, cfg)
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "base")
@@ -108,8 +149,7 @@ class FullDayIsolationTest(unittest.TestCase):
 
     def runner(self, spec, on_start=None, on_heartbeat=None):
         self.runs.append(Path(spec["resultPath"]).parent.name)
-        return good(copy.deepcopy(GROOM if spec["jsonSchema"] is stages.GROOM_SCHEMA
-                                  else TRIAGE))
+        return good(copy.deepcopy(RESULTS.get(id(spec["jsonSchema"]), TRIAGE)))
 
     def tick(self, now):
         result = factory.tick(self.path, runner=self.runner, now=now)
@@ -123,6 +163,81 @@ class FullDayIsolationTest(unittest.TestCase):
 
     def stage_of(self, item_id):
         return (core.get_item(core.load(self.path), item_id).get("factory") or {}).get("stage")
+
+    def row(self, item_id):
+        return core.get_item(core.load(self.path), item_id)["factory"]
+
+    def decision(self, item_id, qn):
+        return next(d for d in self.row(item_id)["decisions"] if d["id"] == qn)
+
+    def assert_owned(self, since, what):
+        """Another session's files are as they were, and every path the
+        commits after `since` touched is one the factory owns."""
+        self.assertEqual(self.other_session(), self.other, what)
+        owned = {Path(p).resolve().relative_to(self.root).as_posix()
+                 for p in prioritize.owned_paths(self.path)}
+        touched = self.touched(since)
+        self.assertTrue(touched, what)
+        self.assertLessEqual(touched, owned, what)
+        for name in ("other_staged.txt", "src/app.py", "scratch.txt"):
+            self.assertNotIn(name, touched, what)
+
+    def answer_by_cli(self, item_id, qn, option):
+        """`factory decide` as the operator types it: the CLI's own function,
+        with its lock and its commit."""
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = backlog.main(["factory", "decide", str(self.path), item_id, qn,
+                                 "--option", option])
+        self.assertEqual(code, 0, out.getvalue())
+
+    def answer_by_server(self, item_id, qn, option):
+        """The Decisions tab's answer: the server's route, with a real
+        committer, flushed as the editor flushes it."""
+        committer = gitsync.Committer(self.path.parent, prioritize.owned_paths(self.path),
+                                      delay=3600)
+        handler = server.make_handler(self.path, root=self.root, committer=committer)
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            body = json.dumps({"id": item_id, "since": self.row(item_id)["stageSince"],
+                               "decision": qn, "option": option}).encode()
+            url = f"http://127.0.0.1:{httpd.server_address[1]}/api/factory/decide"
+            request = urllib.request.Request(url, data=body, method="POST",
+                                             headers={"Content-Type": "application/json"})
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(request, timeout=30) as reply:
+                self.assertEqual(reply.status, 200)
+            committer.flush()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
+            committer.close()
+
+    def answer_by_telegram(self, item_id, qn, option):
+        """A press of the decision's button, handled by telegram.handle as the
+        reader handles it, against the local fake."""
+        fake = FakeTelegram()
+        self.addCleanup(fake.stop)
+        secret = {"version": 1, "token": TOKEN, "senderId": 4242, "chatId": 4242,
+                  "botUsername": "factory_test_bot", "api": fake.api}
+        telegram.save_secret(secret)
+        telegram.register(self.path)
+        data = telegram.button_data(store.project_key(self.path)[:8], item_id, qn, option,
+                                    decisions.digest(self.decision(item_id, qn))[:8])
+        sent = telegram.call(secret, "sendMessage", {
+            "chat_id": 4242, "text": f"{item_id} {qn}",
+            "reply_markup": {"inline_keyboard": [[{"text": option, "callback_data": data}]]}})
+        update = {"update_id": 1, "callback_query": {
+            "id": "cq-1", "from": {"id": 4242, "is_bot": False, "first_name": "Operator"},
+            "message": {"message_id": sent["message_id"], "chat": {"id": 4242, "type": "private"},
+                        "date": 0, "text": f"{item_id} {qn}"},
+            "chat_instance": "1", "data": data}}
+        handled = telegram.handle(secret, update, store.now_utc())
+        self.assertEqual(handled["press"], "answered", (handled, fake.answers))
+        self.assertEqual(len(fake.edits), 1)
 
     def test_a_whole_day_leaves_another_sessions_files_alone(self):
         base = self.git("rev-parse", "HEAD").strip()
@@ -143,18 +258,45 @@ class FullDayIsolationTest(unittest.TestCase):
                                  since=entry["stageSince"])
         factory._commit(self.path.resolve(), [done["line"]])
         self.assertEqual(self.other_session(), self.other, "after the review")
-        self.assertEqual(self.stage_of("BL-002"), "build")
+        self.assertEqual(self.stage_of("BL-002"), "questions")     # needs-decisions
 
         subjects = self.git("log", "--format=%s", f"{base}..HEAD").splitlines()
         self.assertTrue(any("selected" in s for s in subjects), subjects)
         self.assertTrue(any("BL-002" in s and "accept" in s for s in subjects), subjects)
-        owned = {Path(p).resolve().relative_to(self.root).as_posix()
-                 for p in prioritize.owned_paths(self.path)}
+        self.assert_owned(base, "after the review")
+
+        # The questions run, then the screen run: three decisions wait.
+        mark = self.git("rev-parse", "HEAD").strip()
+        for _ in range(4):
+            now += timedelta(minutes=10)
+            self.tick(now)
+            if (self.row("BL-002").get("questions") or {}).get("screenedAt"):
+                break
+        self.assertEqual(self.stage_of("BL-002"), "decide")
+        self.assertIn("questions", self.runs[-2])
+        self.assertIn("screen", self.runs[-1])
+        self.assertEqual([d["id"] for d in decisions.open_ones(self.row("BL-002"))],
+                         ["Q1", "Q2", "Q3"])
+        self.assert_owned(mark, "after the questions and screen runs")
+
+        # One answer through each surface, each checked on its own commits.
+        for qn, option, via, surface in (("Q1", "b", "cli", self.answer_by_cli),
+                                         ("Q2", "a", "tab", self.answer_by_server),
+                                         ("Q3", "b", "telegram", self.answer_by_telegram)):
+            mark = self.git("rev-parse", "HEAD").strip()
+            surface("BL-002", qn, option)
+            answer = self.decision("BL-002", qn)["answer"]
+            self.assertEqual((answer["option"], answer["by"], answer["via"]),
+                             (option, "operator", via))
+            self.assert_owned(mark, f"after {qn} answered by {surface.__name__}")
+            self.assertEqual(self.git("status", "--porcelain", "--",
+                                      *map(str, prioritize.owned_paths(self.path))), "",
+                             f"{qn}: the answer was committed")
+
+        self.assertEqual(self.stage_of("BL-002"), "build")         # mode on: nothing open
         touched = self.touched(base)
-        self.assertTrue(touched)
-        self.assertLessEqual(touched, owned)
-        for name in ("other_staged.txt", "src/app.py", "scratch.txt"):
-            self.assertNotIn(name, touched)
+        self.assertIn("docs/backlog/factory/precedents.json", touched)
+        self.assert_owned(base, "at the end of the day")
 
 
 if __name__ == "__main__":

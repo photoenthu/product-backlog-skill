@@ -456,7 +456,7 @@ Each is its own spec, plan and release, and is usable without the ones after it.
 | 1 | Core loop and Factory tab | The `factory` object and schema bump, state file, event log with rotation and summary, config, `factory tick` with lock, stop switch, blackout windows and watchdog, the machine-wide run slot, the launchd job, the Factory tab | File names; the launchd login test (one trivial headless prompt started by the launchd job; passed on 2026-12-15 for this repo and for nibmate) |
 | 2 | Governor | Ledger, account-meter probe, rate learning, the admission checks, budget view | Which meter a headless run can read; what a run returns at the plan limit |
 | 3 | Front half | Factory mode for `auto-prioritize` and `backlog-analyzer`, daily selection, triage, all report-only at first. **Done in 0.15.0** (spec: `2026-12-17-factory-front-half-design.md`): prioritise, select, groom and triage, each `off`, `report` or `on`, all shipped `off`; the stage prompts ship in the plugin instead of a factory mode of the template skills (its decision 3) | The readiness and checkability rubric; the one-way-door matcher |
-| 4 | Decisions | The questions skill, decision records, precedents, the Decisions tab, Telegram | Telegram details (button limits, one poller per token); precedent matching |
+| 4 | Decisions | The questions skill, decision records, precedents, the Decisions tab, Telegram. **Done in 0.16.0** (spec: `2026-12-17-factory-decisions-design.md`): two read-only stages, `questions` then `screen`, under one mode (`stages.questions.mode`, shipped `off`); decisions settled by the operator, a precedent or a deadline, and one-way doors by the operator alone; the committed `precedents.json`; the Decisions tab and the CLI's `factory decisions`, `decide` and `precedents`; Telegram (one bot and one reader job per computer, level-triggered sending, a `/stop` for every factory on the computer), shipped `off`. The questions prompt ships in the plugin, as the front half's do, not as a factory mode of a skill | Telegram details (button limits, one poller per token): `factory telegram <path> test` measures them on the operator's bot; not yet tried against the real service at release. Precedent matching: the model cites, code checks, the screen confirms the fit (its decision 4) |
 | 5 | Execution | Worktrees, build with the route's skill, verify, review, push, PR, merge policy, hooks and deny rules | Whether deny hooks reliably block writes and pushes on the installed CLI; keeping local `main` in step after a merge when the tree has uncommitted work (default: fast-forward only when clean, otherwise show "main is behind") |
 | 6 | Upkeep and oversight | The `docs` stage, changelog, doc sweep, the auditor, learnings from parked items and review findings | The auditor's verdict schema and which verdicts code may apply |
 
@@ -479,7 +479,9 @@ Sub-project 1 shipped as 0.13.0. Its final review found these. None can bite whi
 handler exists, and each must be settled in the spec of the sub-project named, before that
 sub-project's first handler ships. Sub-project 3 shipped as 0.15.0: its spec's last section
 ("The carried-forward table after this sub-project") settled the rows marked 3 below and
-added the last four rows.
+added the four rows marked "From sub-project 3". Sub-project 4 shipped as 0.16.0: its
+spec's last section ("Carried forward") settled the rows marked 4 and added the rows marked
+"From sub-project 4", which it settled or moved.
 
 | Finding | Settle in |
 |---|---|
@@ -492,8 +494,8 @@ added the last four rows.
 | The three-times bound can charge an item during a partial outage in which long item runs fail while the one-turn probe on the same model passes. | Accepted in 3: it costs one attempt, a parked item is visible, and un-parking is one command |
 | An unexplained failure is counted when the outage that caused it is repaired before its probe runs (one tick; longer across a blackout). | Accepted in 3, for the same reason |
 | The probe loads the project's own `CLAUDE.md` and project skills: 18k tokens in this repo and 36k in nibmate (measured 2026-12-17), against 3.7k in an empty folder. Decide whether the probe runs from a neutral folder, and budget each stage's run knowing its fixed cost is the project's context. | Accepted in 3 (the front-half spec's decision 11: the probe stays in the project folder, where it tests what an item run meets) |
-| The file names for `local.json` and the precedents file are not fixed yet. | 4 |
-| Parked items in the tab's "Needs you" panel are plain text, not links. | 4 |
+| The file names for `local.json` and the precedents file are not fixed yet. | 4 (done in 0.16.0): `telegram.json` and `telegram-state.json` in the machine folder; `precedents.json` beside the backlog, committed |
+| Parked items in the tab's "Needs you" panel are plain text, not links. | 4 (done in 0.16.0): the id opens the item |
 | The launcher's own commit can fail silently (a busy `.git/index.lock`, a commit hook that needs a tool outside the job's short `PATH`): the row advances, the file stays modified, and no event says so. | 5 |
 | A run's time limit does not count time the computer is asleep, so a long run can wake inside a blackout window. Check the wall clock and the windows on each heartbeat. | 5 |
 | A tick ended by SIGTERM (`factory launchd uninstall` during a run) leaves its run to the project's next tick, and there is none after an uninstall. Handle SIGTERM in `factory tick` and end the run. | 5 |
@@ -504,6 +506,14 @@ added the last four rows.
 | The one-way-door check on the finished diff, against `oneWayDoors.paths`. (From sub-project 3.) | 5 |
 | The intake count becomes "waiting on the operator" (decisions, PRs to merge, parked) once items can move past triage unattended. (From sub-project 3.) | 5 |
 | A build run spends on up to three model families, because the execution skill picks `sonnet`, `opus` or `fable` for each sub-agent. The reserve and share checks look only at the run's own model, and a hold records only that one. Budget a build from triage's `complexity`, and check every family it may use. (From sub-project 3.) | 5 |
+| Telegram notices for refusals and holds (from the governor spec). (From sub-project 4.) | 4 (done in 0.16.0): an alert for a parked item, a hold only the operator can end, and a launcher commit git refused |
+| The front half's two shares count "Groom again" on an out-of-date card, and a split or merge the operator carried out by hand, as disagreements (a finding of the 0.15.0 review). (From sub-project 4.) | 4 (done in 0.16.0) |
+| The Ready list does not show an item's open questions. (From sub-project 4.) | 4 (done in 0.16.0): the Ready rows show how many decisions and assumptions an item carries |
+| Triage scores the item as revised; "accept without the groom changes" keeps that route. (From sub-project 4.) | 5: the route means something only when a build follows |
+| Records on `done` rows are never pruned. (From sub-project 4.) | 6 (retention) |
+| A recorded door never goes away after the config drops it. (From sub-project 4.) | 5, with the operator's exit |
+| The "launcher could not commit" fact is cleared only by a later launcher commit. (From sub-project 4.) | 5, with the rest of the launcher's git handling |
+| Damping for prioritise `on`; a job that fails for a standing reason runs twice a day. (From sub-project 4.) | 6 |
 
 ## Out of scope
 

@@ -268,10 +268,10 @@ The pending proposal lives in `docs/backlog/auto-prioritize/proposal.json`, whic
 
 The plan is a factory that works the backlog on a schedule and involves you only for real decisions. It is being built in stages; the design is in [`docs/superpowers/specs/2026-12-14-agentic-factory-design.md`](docs/superpowers/specs/2026-12-14-agentic-factory-design.md).
 
-**What 0.15.0 ships:** the launcher, the editor's **Factory** tab, the governor that keeps the factory inside your Claude plan, and [the front half](#the-front-half): once a day the factory can prioritise the backlog, select a few items, groom them and triage them, and you confirm or correct each conclusion in the tab. All four stages ship switched off. It does not build or merge anything yet.
+**What 0.16.0 ships:** the launcher, the editor's **Factory** tab, the governor that keeps the factory inside your Claude plan, [the front half](#the-front-half) (once a day the factory can prioritise the backlog, select a few items, groom them and triage them, and you confirm or correct each conclusion in the tab), [decisions](#decisions) (for an item with open design choices, two runs work out what only you can answer, and ask only that, in a **Decisions** tab), and [Telegram](#telegram) (optional: decisions with answer buttons, alerts, a daily digest and a stop command on your phone). Every stage ships switched off, and so does Telegram. It does not build or merge anything yet. What changed since 0.15.0 is under [What is new in 0.16.0](#what-is-new-in-0160).
 
-- **A launcher in plain Python.** launchd runs `backlog.py factory tick <backlog>` every ten minutes by default (`tickMinutes`). It decides in code whether anything may start. Every run it starts has one narrow job: the login check, the day's prioritisation, or one item's groom or triage.
-- **Guards.** One run at a time per project, a stop switch (the tab, the CLI, or `touch docs/backlog/factory/stop`; an unreadable stop file counts as stopped), the editor only answers requests addressed to localhost and refuses cross-site writes, and blackout windows: days and hours, in a named timezone, when nothing starts and nothing would merge. A run is not started if it could still be going when a window opens.
+- **A launcher in plain Python.** launchd runs `backlog.py factory tick <backlog>` every ten minutes by default (`tickMinutes`). It decides in code whether anything may start. Every run it starts has one narrow job: the login check, the day's prioritisation, or one item's groom, triage, questions or screen.
+- **Guards.** One run at a time per project, a stop switch (the tab, the CLI, or `touch docs/backlog/factory/stop`; an unreadable stop file counts as stopped, and Telegram's `/stop` stops every factory on the computer), the editor only answers requests addressed to localhost and refuses cross-site writes, and blackout windows: days and hours, in a named timezone, when nothing starts and nothing would merge. A run is not started if it could still be going when a window opens.
 - **Several projects, one computer.** Each project has its own factory and launchd job, and only one of them runs a model at a time. They take turns, so a project with a long queue cannot shut the others out. The Factory tab shows "Waiting for its turn" and `factory status` says `waiting`. Blackout windows are per project: one project's window does not stop the others.
 - **A login check.** One tiny headless run on the cheapest model, once a day, to prove an unattended run can log in on your subscription. It also reads the usage meter. The tab shows the result and when the login expires. Any result object passes it; the text of the reply is not examined.
 - **A log that looks after itself.** One event file per month, compressed after three months, deleted after twelve; daily totals are kept.
@@ -396,7 +396,7 @@ The check reads words. It flags some safe items (one click to accept) and misses
 ]
 ```
 
-**Not in this release.** Nothing is built by the factory yet. An item that passes triage waits at `build` or `questions`, listed under Ready, and you build it by hand with the [execution skills](#backlog-helpers-template-skills-for-executing-the-backlog) (the Ready button copies the prompt). Triage records the item's `complexity` (`simple`, `moderate`, `complex`) on those skills' own scale, for a later release to budget a build; it decides nothing now. The questions pass, decisions, Telegram, building, verifying and merging come in later releases.
+**Not in this release.** Nothing is built by the factory yet. An item that passes triage waits at `build` (or at `questions` while the [questions stage](#decisions) is `off`), listed under Ready, and you build it by hand with the [execution skills](#backlog-helpers-template-skills-for-executing-the-backlog) (the Ready button copies the prompt). Triage records the item's `complexity` (`simple`, `moderate`, `complex`) on those skills' own scale, for a later release to budget a build; it decides nothing now. Building, verifying and merging come in later releases.
 
 **Upgrading from 0.14.0.**
 
@@ -407,6 +407,152 @@ The check reads words. It flags some safe items (one click to accept) and misses
 - The launchd job needs no re-install.
 
 **Switching the front half off again.** Set the stages back to `off`. Nothing is undone: items in the factory stay where they are and wait, an item at `decide` keeps its card (Accept, Send back and Remove still work), the records stay on the items and the file stays at `schemaVersion` 3. While the factory is switched on, shipped and discarded items are still closed on every tick. To empty the factory, take each item out with `factory leave "$F" BL-012`, or Remove it, which also excludes it. A proposal prioritise saved stays in the Auto-prioritize tab until you accept or reject it.
+
+### Decisions
+
+Triage routes an item `needs-decisions` when it has open questions or when the right outcome is not plain from the item. From 0.16.0 two more runs work out which of those questions only you can answer, ask you only those, and keep your answers for later items. Everything else is written down as an assumption, so whoever builds the item starts from the same choices.
+
+**The two runs.** Both are read-only and structured, like every front-half run, and both use `opus` by default.
+
+1. **Questions** lists up to twelve design questions a careful builder would have to settle: the questions triage listed, then behaviour at the edges, naming, where it goes, what it must not break, what "done" means. Each one is either *answered*, with a source code can check (a file, a commit, an item id or a precedent id), an *assumption* (the answer the project's conventions plainly imply), or *open*. Open questions and assumptions carry two to four options, each with one line on what it leads to, a recommended option and why the choice matters.
+2. **Screen** runs in a fresh context. It sees the item and the questions, not how they were arrived at, and gives each open question and assumption one verdict: `ask` (only you can answer it), `assume` (build on the recommended option), `answered` (it names a source that settles it) or `drop` (it does not bear on this item). It writes no question text of its own: code builds every decision from the first run's words.
+
+When the first run leaves nothing to screen, the second run is skipped.
+
+**What code decides, whatever the runs say.**
+
+- **At most five asked.** More than five `ask` verdicts means the item is too vague. (A choice a run called irreversible, a decision a precedent settles or suggests, and an assumption you dispute come on top of the five, so an item can carry up to twelve decisions.) The first time, it goes back to `groom` with the questions as the concern. The second time, it waits at `decide` with a review card, "Too many open questions", listing them. Accept is refused on that card: Send back with a note, or Remove.
+- **One-way doors.** A decision is a one-way door when the item matched a [one-way door](#one-way-doors), when its own words match the door list, or when either run called it irreversible. A choice a run called irreversible is never assumed: it becomes an open one-way-door decision, outside the limit of five. Code never makes a decision reversible that a run or the door check called irreversible.
+- **Sources.** Every file, commit, item and precedent a run cites must exist (a precedent must still be in force). A result that fails a check is a failed attempt, as in every stage.
+
+**The modes.** One setting covers both runs: `stages.questions.mode`. The screen stage has no mode of its own. It ships `off`.
+
+| Mode | What happens |
+|---|---|
+| `off` | No run. An item routed `needs-decisions` waits at `questions`, listed under Ready, as in 0.15.0. |
+| `report` | Both runs happen and the item waits at `decide` with its decisions. Only you settle anything: a precedent that would settle a decision is shown as a suggestion, and a passed deadline is shown and logged, not applied. An item with nothing to ask waits for your **Continue**. |
+| `on` | Both runs happen. A matching precedent and a passed deadline settle reversible decisions. An item moves to `build` by itself once nothing is open, or at once when there is nothing to ask. |
+
+To switch it on, add to the `stages` block of the config (see [Switching a stage on](#the-front-half)), every number at its default:
+
+```json
+"questions": {"mode": "report", "model": "opus", "maxTurns": 60, "maxBudgetUsd": 2.0, "timeoutSeconds": 1200},
+"screen": {"model": "opus", "maxTurns": 40, "maxBudgetUsd": 1.0, "timeoutSeconds": 900}
+```
+
+The deadline of a reversible decision is when it was raised plus `decisions.deadlineHours` (48 by default, a top-level block of the config).
+
+**What a decision looks like.** In the editor's third tab, **Decisions** (`#decisions`), each item waiting on you shows its open decisions, oldest item first. A decision has the question, a short context that names the item, two to four options with what each leads to (the recommended one marked), and either its deadline and what happens at it or "A one-way door: it waits for you". When a precedent would settle it, the tab says which precedent and which option. One click on an option answers it; **Write an answer** opens a box for your own words (one line, up to 1,000 characters). **Use this for similar questions** is ticked by default, and you can add a note saying why.
+
+Under the decisions are the item's assumptions. **That is wrong** on an assumption opens a box for the right answer; it becomes a decision you have answered, outside the limit of five.
+
+**How a decision is settled.**
+
+- **By you**, in the tab or on the command line, or with a button on [Telegram](#telegram).
+- **By a precedent**, in mode `on` only: the first run cited it, it is still in force, the screen run said it fits, and the decision is reversible. It is listed as settled, with the precedent named, and you can change it.
+- **At the deadline**, in mode `on` only: a reversible decision takes its recommended option. The tick does this in code before it looks for a run. A stopped or switched-off factory applies nothing; when you resume, `factory resume` says how many overdue decisions the next tick will settle.
+
+**A one-way door is settled only by you, in the Decisions tab or on the command line.** Never by Telegram, a precedent or a deadline, in any mode.
+
+**Leaving `decide`.** When nothing is open, and in `report` you have confirmed (your answer that leaves nothing open counts; for an item with nothing to ask, press Continue), code writes two sections into the item's factory brief, "Decisions" (each question, its answer and who settled it) and "Assumptions", and the item moves to `build`. It waits there under Ready until you build it. A groom run on the item later clears its questions, decisions and assumptions and asks afresh; your earlier answers come back as precedents.
+
+**Precedents.** Every answer you give is kept in `docs/backlog/factory/precedents.json`, a committed file, unless you untick "Use this for similar questions" (`--no-precedent` on the command line). An answer settled at the deadline is not a precedent. The precedents in force, newest first (at most 200), are given to later questions runs, which may cite one. Ids run `D-001` upward and are never reused. The tab's **Precedents** panel lists them, and **Retire** (click it twice) takes one out of use; a retired precedent stays in the file and is no longer given to runs.
+
+**Changing an answer.** The tab's **Settled** panel lists recent answers with who settled each (you, the default at the deadline, or a precedent), and **Change** while the item is at `decide` or `build`. A change rewrites the brief's sections and retires the precedent the old answer wrote. An answer from the tab to a decision that was answered elsewhere in the meantime (on the command line, on Telegram, in another tab) is refused and the card reloads; only the Change box replaces an answer. On the command line an answer replaces the one standing; add `--since` with the item's `stageSince` to have it refused if the item has moved.
+
+**The record.** The tab shows two shares: your answers that took the recommended option, and precedent suggestions you took. They are your evidence for moving from `report` to `on`. The Factory tab's "Needs you" count includes open decisions and links to the tab, its Ready rows show how many decisions and assumptions an item carries, and a parked item's id opens the item.
+
+The same at the CLI:
+
+```bash
+python3 "$B" factory decisions "$F"                          # what waits on you; --json for the records
+python3 "$B" factory decide "$F" BL-012 Q2 --option b
+python3 "$B" factory decide "$F" BL-012 Q3 --text "Keep the old format for a release" --note "Two users read it"
+python3 "$B" factory decide "$F" BL-012 Q1 --option a --no-precedent
+python3 "$B" factory decide "$F" BL-012 --assumption 2 --text "It goes in the reports module"
+python3 "$B" factory decide "$F" BL-012 --continue            # report mode: an item with nothing to ask goes on
+python3 "$B" factory precedents "$F"                         # every precedent; --json for the records
+python3 "$B" factory precedents "$F" --retire D-004
+```
+
+`factory decisions` numbers each item's assumptions as `--assumption` takes them. Every action names the item's `stageSince` in the tab, and is refused (409) if the item has moved. Every answer writes a `decision-settled` event and is committed by explicit path.
+
+### Telegram
+
+Telegram is optional and ships switched off. One bot serves every project's factory on the computer. It sends a message for each decision with a button per option, an alert when something needs you, and a daily digest, and it takes a `/stop` command. Free-text answers, and any other command, are not taken over Telegram.
+
+**Not yet tried against the real service.** At this release the Telegram feature has been built and tested only against a local stand-in for Telegram, never against Telegram itself. Before you rely on it, run `factory telegram "$F" test` (below): it tries a message, a button press and an edit on your own bot and prints what worked.
+
+**Create the bot (once per computer).**
+
+1. In Telegram, open a chat with @BotFather.
+2. Send `/newbot`.
+3. Give it a display name, then a username that ends in `bot`.
+4. Copy the token BotFather replies with.
+
+Anyone who holds the token controls the bot. If it leaks, send `/revoke` to BotFather, which replaces it, and run `setup` again with the new token.
+
+**Then, in your own terminal** (not through Claude: set-up refuses to run without a terminal, so the token never passes through a session):
+
+```bash
+python3 "$B" factory telegram "$F" setup       # paste the token (it is not shown), then message the bot
+python3 "$B" factory telegram "$F" test        # a message with two buttons: press one
+python3 "$B" factory telegram "$F" install     # the reader job, so answers arrive within seconds
+python3 "$B" factory telegram "$F" status      # the bot, the secret, the reader job, this project's settings
+```
+
+`setup` reads the token without showing it, asks you to send any message to the bot from your own account in a private chat, shows who sent it and asks you to confirm it is you. It then stores the token and your account's id in `~/.claude/product-backlog-factory/telegram.json`, readable only by you. The token is written nowhere else: never printed, never put in an event or a log, and removed from every error message. If a bot is already set up, `setup` asks before replacing it.
+
+`test` checks, on your bot: that it answers, that a message with buttons is sent, that a button's data of 64 bytes is accepted and of 65 refused, that your press arrives and is acknowledged, that the message can be edited, that an edit which changes nothing is refused, and what happens when two programs read at once. It prints one line per check and keeps the results in `~/.claude/product-backlog-factory/telegram-state.json` under `measured`.
+
+Last, switch Telegram on for each project that should use it: set `notify.telegram` to `"on"` in the settings (the Factory tab's Settings panel, or `factory config --set`).
+
+**The reader job.** `install` adds one launchd job for the computer, `com.product-backlog.factory.telegram`, running `~/.claude/product-backlog-factory/telegram-v1.py`. It reads Telegram with a long poll and starts no model, so a button is answered in a second or two. A lock makes sure only one program on the computer reads the bot. Without the job, each project's tick reads Telegram once instead, so an answer can take up to `tickMinutes`. The job ends itself every 12 hours and launchd starts it again, which picks up a plugin upgrade. `factory telegram "$F" uninstall` removes the job; the secret stays. Its output goes to `~/.claude/product-backlog-factory/telegram.log`.
+
+**Settings**, in the `notify` block of `docs/backlog/factory/config.json`:
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `telegram` | `off` or `on` for this project. | `off` |
+| `detail` | `full`, or `minimal`: only ids and counts are sent, with no buttons. | `full` |
+| `quiet` | Quiet hours, in the shape of `blackout`: days, hours and a timezone. | `[]` |
+| `digest` | The digest's local time and timezone, `{"at": "08:00", "tz": "America/New_York"}`. | as shown |
+
+**What is sent.**
+
+| Message | When | Buttons |
+|---|---|---|
+| A decision | When it is raised | One per option, the recommended one marked. None for a one-way door: the message says to answer in the Decisions tab. |
+| An alert | An item parked; a hold only you can end; the launcher could not commit | None |
+| The daily digest | Once a local day per project, at `digest.at` | None. It leads with what needs you, then what was done in the last 24 hours, then what was assumed or settled by default or precedent in place of asking. |
+
+A decision's message holds the project's folder name, the item's id and name, the question, each option with one line on what it leads to, the recommendation and what happens at the deadline. It never holds the decision's context, a file's contents, or a path beyond its last part (an absolute path is shown as `…/<file name>`). It is plain text: each part of it is one line, cut to its limit and to Telegram's. With `detail` set to `minimal` a decision reads "A decision is waiting on BL-012.", and alerts and the digest carry only ids and counts.
+
+**Quiet hours.** Nothing is sent or edited during them. When they end, every decision still open and every hold only you can end is sent. A parked item or a failed commit first seen in quiet hours appears only in the next digest. A digest that falls in quiet hours goes out when they end.
+
+**Answering.** A press on a button settles the decision as yours, through the same code as the tab, commits it, and edits the message to show the answer without buttons. A press on an old message whose question has changed since is answered "this question was replaced"; a decision already answered elsewhere is answered "already answered". A decision settled elsewhere has its message edited to show the answer. Messages and presses from anyone but you are ignored without a reply. Nothing received from Telegram is ever given to a model. Telegram keeps a press for at most 24 hours: if the computer was off longer than that, answer in the tab.
+
+**Sending is the tick's last step.** Each tick compares what should have been said with what was said (kept in the project's `state.json`, under `notified`) and sends the difference, at most ten calls a tick. A send that fails is tried again on the next tick, so a sleeping Mac or a lost network loses nothing: the backlog is the record, never Telegram. A send Telegram refuses is skipped and tried last; two refusals end that tick's sending. A failure is logged when its reason changes and shows in `factory status` (a `telegram:` line) and `factory doctor`. It never changes anything else. If you replace the bot, each project's open decisions are sent again through the new one.
+
+**`/stop`.** Send `/stop` to the bot to stop every factory on this computer: you do not have to name a project from your phone. A stop is applied before anything else that arrived with it, and the bot replies that it is done. Resuming is done on the Mac, never from Telegram: `factory resume "$F"` in any project clears it for every factory (and that project's own stop switch). Until then the Factory tab says the stop applies to every factory on this computer, `factory status` says the same, and `factory doctor` fails its `stop-everywhere` line.
+
+**What is stored where.** All in `~/.claude/product-backlog-factory/`, shared by every project: `telegram.json` (the token and your id, mode 0600), `telegram-state.json` (the read position, the projects on this computer, the last test's results), `telegram.lock` and `telegram-state.lock`, `stop` (the stop for every factory), `telegram-v1.py` and `telegram.log` (the reader job). Each project keeps what it has sent in its git-ignored `docs/backlog/factory/state.json`. Nothing about Telegram is committed.
+
+### What is new in 0.16.0
+
+- **The questions and screen stages** and decisions, settled by you, a precedent or a deadline ([Decisions](#decisions)). The stage ships `off`.
+- **A Decisions tab** in the editor, and `factory decisions`, `factory decide` and `factory precedents` on the command line.
+- **Precedents**, in the committed `docs/backlog/factory/precedents.json`.
+- **Telegram**, switched off: `factory telegram <path> setup | test | status | install | uninstall | poll`, the reader job, alerts, the digest and `/stop` for every factory on the computer ([Telegram](#telegram)). Not yet tried against the real Telegram service.
+- `factory doctor` gains the `telegram` and `stop-everywhere` lines. `factory status` gains a `telegram:` line, and with `--json` a `decisions` object (the mode, the open and overdue counts, the two shares) and the `precedents`.
+
+**Upgrading from 0.15.0.**
+
+- Once an item carries a decision record, or waits at `screen`, the backlog file is written with `schemaVersion` 4, which a copy of the plugin older than 0.16.0 refuses (`schemaVersion: must be 1, 2 or 3`). A 0.15.0 copy also refuses a `config.json` that 0.16.0 saved (it does not know the `decisions` and `notify` blocks). Upgrade every machine that edits the backlog.
+- Restart an editor that was started before the upgrade: it still runs the old code.
+- The tick's launchd job needs no re-install: its launcher is unchanged.
+- The committed `docs/backlog/factory/.gitignore` is unchanged in this release. `precedents.json` appears with the first answer you give and is committed with the backlog.
+- With the questions stage `off` and Telegram `off`, nothing behaves differently from 0.15.0.
 
 ### The governor
 
@@ -475,19 +621,21 @@ The project share starts in report-only mode and, in any mode, does nothing unti
 
 **The launchd job.** `factory launchd "$F" install` writes a small launcher to `~/.claude/product-backlog-factory/tick-v1.py` (the number is the launcher's version, so a job pointing at an older one is reported) and points the job at it, so the job no longer breaks when the plugin upgrades. The launcher runs the copy of `backlog.py` the job was installed from if it lies outside the plugin cache (a clone or a working tree stays pinned), and otherwise the highest version in the plugin cache. It prints the copy it chose when that changes. **A job installed by 0.13.0 must be installed again** with `factory launchd "$F" install`; `factory doctor` says so. Changing `tickMinutes` also needs a re-install.
 
-**`factory doctor`** runs six checks, and with valid settings the front half's lines after `config`, and prints each as ok or not. It exits 1 when any line is not ok. None of the lines starts a model unless you pass `--probe`.
+**`factory doctor`** runs six checks, and with valid settings the front half's lines after `config` and the Telegram lines after `usage`, and prints each as ok or not. It exits 1 when any line is not ok. None of the lines starts a model unless you pass `--probe`.
 
 | Check | Looks at |
 |---|---|
 | `claude` | The command is found and answers `--version`. |
 | `api-key` | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `apiKeyHelper` set in `~/.claude/settings.json`, the project's `.claude/settings.json` or `.claude/settings.local.json` fails the check, and so do `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY` and `ANTHROPIC_BASE_URL` in the project's `.claude/settings.json` (a run would not use the subscription). A lean run does not load the other two files, but a key there still fails, to remove the doubt. A key in your shell is only noted: runs remove it. |
 | `config` | The factory's settings are valid. |
-| `stages` | Always ok: one line with each stage and its mode, such as `prioritize report, select on, groom report, triage report`. |
+| `stages` | Always ok: one line with each stage and its mode, such as `prioritize report, select on, groom report, triage report, questions report`. |
 | `goals` | Shown only when it fails: prioritise is not off and the outcome goals (`docs/backlog/outcome-goals.md`) are empty, so it will not run. |
 | `git` | Shown only when it fails: a stage is not off and `git` is not on the launchd job's `PATH`. The stages read the history with it and the launcher commits with it. |
 | `launchd` | The job is installed by this version, loaded, pointing at the launcher and a usable `backlog.py`, with an interval equal to `tickMinutes`. |
 | `login` | The last probe's result and when the login expires; fails while the factory is on hold. With `--probe` it starts one real run now, without waiting for the run slot, with the launchd job's `PATH` and `HOME` (so it cannot pass on a login the job does not have), and records the result and the meter reading as a tick's probe does. While a tick is running it records the meter reading only, and says the state was not recorded. |
 | `usage` | The meter's windows, and whether extra usage is off (nothing is said when the CLI did not report it). Fails when the last probe passed but returned no usage reading: the account reserve is not being enforced. |
+| `telegram` | Shown when this project has `notify.telegram` on or a bot is set up on the computer. The bot's name, whether the reader job is loaded, refused sends and the last send and read errors. Fails when the secret file is damaged or readable by others, when Telegram is on with no bot set up, when Telegram is on and the reader job is installed but not working, or when Telegram no longer accepts the token. See [Telegram](#telegram). |
+| `stop-everywhere` | Shown, and failing, while a stop for every factory on this computer is set (Telegram's `/stop`). `factory resume` ends it. |
 
 ## How it differs from `product-backlog`
 
