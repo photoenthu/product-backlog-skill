@@ -4588,7 +4588,8 @@ class TelegramReadTest(Project):
         self.fake.push_message(4242, 4242, "/stop")
         with self.reads() as read:
             self.assertEqual(self.tick()["outcome"], "disabled")
-        self.assertEqual([c.args for c in read.call_args_list], [(NOW,)])
+        self.assertEqual([(c.args, c.kwargs) for c in read.call_args_list],
+                         [((NOW,), {"timeout": None, "end_on_stop": False})])
         self.assertEqual(store.machine_stopped(), {"at": store.iso(NOW), "by": "telegram"})
         self.assertEqual(len(self.fake.sent), 1)
         self.assertEqual(self.failed(), [])
@@ -4685,7 +4686,7 @@ class TelegramReadTest(Project):
                                   side_effect=lambda run, now: order.append("kill")):
             self.moving(during, done=bad("claude exited -15: "))
         self.assertEqual([c.kwargs.get("end_on_stop") for c in read.call_args_list],
-                         [None, True])
+                         [False, True])
         self.assertEqual(order[:2], ["kill", "save"])     # ended before anything else
         self.assertEqual(order.count("kill"), 1)
 

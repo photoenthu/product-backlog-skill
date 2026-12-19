@@ -69,8 +69,9 @@ _METHOD_RE = re.compile(r"^[A-Za-z]+$")
 _HEX8_RE = re.compile(r"^[0-9a-f]{8}$")
 # offset: the next update id to ask for; offsetAt: when it last moved;
 # stopsApplied: {"<update id>": at} of the /stop updates already applied.
+# readerError: {"kind", "at"} of the reader job's standing read error, else None.
 EMPTY_READER_STATE = {"version": 1, "offset": None, "offsetAt": None, "projects": {},
-                      "measured": None, "test": None, "stopsApplied": {}}
+                      "measured": None, "test": None, "stopsApplied": {}, "readerError": None}
 
 
 # ------------------------------------------------------------------ secret ----
@@ -92,7 +93,9 @@ def looks_like_token(token) -> bool:
 
 def _clean_secret(data):
     """The secret in its one shape, or None when anything it needs is
-    missing or of the wrong type."""
+    missing or of the wrong type. `botId` (getMe's id, written by set-up)
+    is kept when it is a whole number; a secret without it is a bot whose
+    id is unknown."""
     if not isinstance(data, dict) or data.get("version") != SECRET_VERSION:
         return None
     token = data.get("token")
@@ -108,6 +111,8 @@ def _clean_secret(data):
         if not isinstance(data["api"], str):
             return None
         found["api"] = data["api"]
+    if _whole(data.get("botId")):
+        found["botId"] = data["botId"]
     return found
 
 
@@ -203,12 +208,14 @@ def secret_problem():
 class TelegramError(Exception):
     """A call that did not give a result. `kind` is one of ERROR_KINDS;
     `description` never holds the token; `retry_after` is the seconds a
-    flood refusal asks to wait, else None."""
+    flood refusal asks to wait, else None; `status` is the HTTP code (or
+    the reply's error_code) when Telegram answered, else None."""
 
-    def __init__(self, kind: str, description: str, retry_after=None):
+    def __init__(self, kind: str, description: str, retry_after=None, status=None):
         self.kind = kind if kind in ERROR_KINDS else "other"
         self.description = description
         self.retry_after = retry_after
+        self.status = status
         super().__init__(f"{self.kind}: {description}")
 
 
@@ -333,7 +340,8 @@ def _reply(status, raw: bytes, token: str):
                                      f"which is not followed")
     kind = {401: "unauthorized", 409: "conflict", 429: "flood", 400: "bad-request"}.get(
         code, "other")
-    raise TelegramError(kind, description, retry_after if kind == "flood" else None)
+    raise TelegramError(kind, description, retry_after if kind == "flood" else None,
+                        status=code)
 
 
 # ------------------------------------------------------- the reader's lock ----
@@ -399,6 +407,9 @@ def _clean_reader_state(data) -> dict:
     for key, at in (applied.items() if isinstance(applied, dict) else ()):
         if isinstance(key, str) and key.isdigit() and key.isascii() and isinstance(at, str):
             state["stopsApplied"][key] = at
+    error = data.get("readerError")
+    if isinstance(error, dict) and all(isinstance(error.get(k), str) for k in ("kind", "at")):
+        state["readerError"] = {"kind": error["kind"], "at": error["at"]}
     return state
 
 
@@ -989,6 +1000,25 @@ OTHER_WAIT = 60
 MIN_WAIT = 1                        # every wait, so nothing loops at once
 WAITS = {"busy": LOCK_RETRY, "not-set-up": NO_SECRET_WAIT, "conflict": CONFLICT_WAIT,
          "unauthorized": UNAUTHORIZED_WAIT}
+POLL_HOURS = 12                     # the job ends after this; launchd's KeepAlive starts it again
+QUIET_KINDS = (None, "busy", "not-set-up")      # results that are no standing read error
+
+
+def _note_reader_error(kind, now) -> None:
+    """Record the kind of the reader's read error in the reader's state as
+    readerError {kind, at} when it changes, and clear it after a clean read
+    (kind None). Another reader at work, or no bot set up, leave it as it
+    is. A state that cannot be written is left for the next read."""
+    if kind in ("busy", "not-set-up"):
+        return
+    current = load_reader_state().get("readerError")
+    if (current or {}).get("kind") == kind:
+        return
+    value = None if kind is None else {"kind": kind, "at": store.iso(now)}
+    try:
+        update_reader_state(lambda state: state.update(readerError=value))
+    except (OSError, RuntimeError):
+        pass
 
 
 def _said(kind, seconds) -> str:
@@ -1013,7 +1043,10 @@ def poll(stop=None, sleep=time.sleep, clock=store.now_utc) -> None:
     MIN_WAIT after a clean read that handled nothing. No wait is shorter
     than MIN_WAIT. A line goes to stderr when the error changes; a read
     that raises names its type, once until the type changes or a read
-    returns.
+    returns. The kind of a standing read error is kept in the reader's
+    state (_note_reader_error). The loop ends by itself after POLL_HOURS,
+    so launchd starts it again: the log is trimmed and an upgraded plugin
+    is picked up.
 
     In the main thread a SIGTERM handler is installed for the loop's life
     (the previous one comes back after); it ends a sleep or a long poll at
@@ -1030,6 +1063,7 @@ def poll(stop=None, sleep=time.sleep, clock=store.now_utc) -> None:
 
         previous = signal.signal(signal.SIGTERM, on_term)
     last, backoff, raised = None, NETWORK_FIRST, None
+    started = clock()
     try:
         while not ending and not (stop is not None and stop()):
             try:
@@ -1040,6 +1074,7 @@ def poll(stop=None, sleep=time.sleep, clock=store.now_utc) -> None:
                     print(f"factory telegram: a read failed ({raised}); trying again "
                           f"in {OTHER_WAIT} seconds", file=sys.stderr, flush=True)
                 found, kind, seconds = None, None, OTHER_WAIT
+                _note_reader_error(raised, clock())
             if found is not None:
                 raised = None
                 kind = found.get("error") if isinstance(found, dict) else "other"
@@ -1058,6 +1093,11 @@ def poll(stop=None, sleep=time.sleep, clock=store.now_utc) -> None:
                 if kind != last:
                     print(_said(kind, seconds), file=sys.stderr, flush=True)
                     last = kind
+                _note_reader_error(kind, clock())
+            if (clock() - started).total_seconds() >= POLL_HOURS * 3600:
+                print(f"factory telegram: ending after {POLL_HOURS} hours; launchd starts the "
+                      f"reader again", file=sys.stderr, flush=True)
+                break
             if seconds is not None:
                 if ending:              # a SIGTERM during the read: no sleep after it
                     break

@@ -1437,10 +1437,7 @@ def _telegram_read(path, cfg, state, now, timeout=None, end_on_stop=False) -> No
         return
     try:
         import factory_telegram
-        if end_on_stop:
-            found = factory_telegram.read_once(now, timeout=timeout, end_on_stop=True)
-        else:
-            found = factory_telegram.read_once(now, timeout=timeout)
+        found = factory_telegram.read_once(now, timeout=timeout, end_on_stop=end_on_stop)
         error = found.get("error") if isinstance(found, dict) else "other"
     except Exception as e:              # a read never fails a tick; the text may hold anything
         error = type(e).__name__
@@ -1679,7 +1676,7 @@ def stop(backlog_path, by: str, now: datetime | None = None) -> dict:
 
 def stop_summary(stop: dict) -> str:
     """How a stop reads in `factory status` and in the tick's refusal."""
-    text = f"stopped by {stop.get('by')}"
+    text = f"stopped by {store.one_line(stop.get('by'))}"
     if stop.get("everywhere"):
         text += " (the stop applies to every factory on this computer)"
     return text

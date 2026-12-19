@@ -28,6 +28,7 @@ import json
 import math
 import os
 import re
+import unicodedata
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -60,6 +61,18 @@ USAGE_KEYS = ("inputTokens", "outputTokens", "cacheReadInputTokens",
 GITIGNORE = ("state.json\nsummary.json\nlocal.json\nevents-*.jsonl\nevents-*.jsonl.gz\n"
              "tick.lock\nstop\nlaunchd.log\nruns/\ngroomed.json\n*.tmp\n*.bad\n")
 _ISO = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def one_line(value, limit: int = 64) -> str:
+    """`value` as one line of plain text: no control, format or separator
+    character (nothing can move the terminal's cursor or forge a line),
+    spaces collapsed, cut to `limit`. Anything but text is "". Used for every
+    text read from a file or the network before it is printed."""
+    text = value if isinstance(value, str) else ""
+    text = "".join(" " if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") else c
+                   for c in text)
+    return " ".join(text.split())[:limit]
+
 
 DEFAULT_CONFIG = {
     "version": VERSION,

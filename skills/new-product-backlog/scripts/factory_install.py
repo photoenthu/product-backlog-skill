@@ -110,12 +110,30 @@ READER_THROTTLE_SECONDS = 30       # launchd waits this long before starting it 
 
 READER_LAUNCHER_SOURCE = '''\
 """The Telegram reader's launchd entry point. Run as: telegram-v1.py <backlog>
-<installed_from>. Finds the right backlog.py (it moves when the plugin
-upgrades) and runs `factory telegram <backlog> poll` with it. Written by
-`factory telegram ... install`."""
-''' + CHOOSE_COPY_SOURCE + '''
+<installed_from>. Trims telegram.log beside it, finds the right backlog.py
+(it moves when the plugin upgrades) and runs `factory telegram <backlog>
+poll` with it. Written by `factory telegram ... install`."""
+''' + CHOOSE_COPY_SOURCE + f'''
+LOG_MAX = {factory.LAUNCHD_LOG_MAX}
+LOG_KEEP = {factory.LAUNCHD_LOG_KEEP}
+
+
+def trim_log():
+    """Keep the tail of telegram.log, so a backlog.py that fails at once
+    cannot grow it for ever (launchd starts the job again and again)."""
+    log = Path(__file__).resolve().parent / "telegram.log"
+    try:
+        if log.stat().st_size > LOG_MAX:
+            with open(log, "rb") as handle:
+                handle.seek(-LOG_KEEP, 2)
+                tail = handle.read()
+            log.write_bytes(tail)
+    except OSError:
+        pass
+''' + '''
 
 def main():
+    trim_log()
     backlog, installed_from = sys.argv[1], sys.argv[2]
     chosen = choose_copy(installed_from, Path.home())
     if chosen is None:
@@ -339,11 +357,32 @@ def uninstall_reader(run=subprocess.run, home=None) -> bool:
 
 READER_LOADED = "loaded"
 READER_ABSENT = "not installed"
+READER_IDLE = "installed but not loaded"
+
+
+def _job_state(printed) -> tuple:
+    """(state, last exit code) from `launchctl print`'s top-level lines
+    (one tab deep; nested blocks carry states of their own). Either is None
+    when it cannot be read; "(never exited)" is no exit code."""
+    state, code = None, None
+    for line in printed.splitlines() if isinstance(printed, str) else ():
+        if not line.startswith("\t") or line.startswith("\t\t"):
+            continue
+        name, _, value = line.strip().partition(" = ")
+        if name == "state" and value.strip():
+            state = value.strip()
+        elif name == "last exit code":
+            found = re.match(r"-?\d+", value.strip())
+            code = int(found.group()) if found else None
+    return state, code
 
 
 def reader_status(run=subprocess.run, home=None) -> str:
     """The reader job in a few words: READER_ABSENT (launchctl is not
-    asked), READER_LOADED, or what is wrong with it."""
+    asked), READER_LOADED, or what is wrong with it: its plist, launcher,
+    copy of backlog.py or Python, a job launchd does not know, or one that
+    is loaded but not running or whose last run failed (read from
+    `launchctl print`; an output that cannot be read is READER_LOADED)."""
     target = reader_plist_path(home)
     if not target.exists():
         return READER_ABSENT
@@ -360,10 +399,12 @@ def reader_status(run=subprocess.run, home=None) -> str:
         text = Path(args[1]).read_text(encoding="utf-8")
     except OSError:
         text = None
-    if text is None or f"LAUNCHER_VERSION = {LAUNCHER_VERSION}\n" not in text:
+    if text != READER_LAUNCHER_SOURCE:
         return "installed, but its launcher file is missing or out of date"
     if choose_copy(args[3], Path(home) if home is not None else Path.home()) is None:
         return "installed, but no copy of backlog.py can be found"
+    if not (os.path.isfile(args[0]) and os.access(args[0], os.X_OK)):
+        return f"installed, but its Python ({args[0]}) no longer exists or cannot be run"
     try:
         shown = run(["launchctl", "print", f"gui/{os.getuid()}/{READER_LABEL}"],
                     capture_output=True, text=True, timeout=10)
@@ -371,13 +412,26 @@ def reader_status(run=subprocess.run, home=None) -> str:
         return "installed, but launchctl print did not answer within 10 seconds"
     except OSError as e:
         return f"installed, but launchctl could not be run ({e.strerror or type(e).__name__})"
-    return READER_LOADED if shown.returncode == 0 else "installed but not loaded"
+    if shown.returncode != 0:
+        return READER_IDLE
+    state, code = _job_state(shown.stdout)
+    log = reader_log_path()
+    if state == "not running":
+        exit_ = f"; last exit code {code}" if code is not None else ""
+        return f"loaded but not running{exit_}; see {log}"
+    if state == "running" and code not in (None, 0):
+        return f"running, but its last run ended with exit code {code}; see {log}"
+    return READER_LOADED
 
 
 def _telegram_checks(add, path, cfg, config_ok, state, run, home) -> None:
     """The `telegram` line, when this project's notify.telegram is on or a
     secret exists, and the `stop-everywhere` line, when the stop for every
-    factory on this computer is set. Neither reaches Telegram."""
+    factory on this computer is set. Neither reaches Telegram. The line
+    fails while notify is on and the reader job is installed but not
+    working, or a revoked token shows (`unauthorized` in the reader's
+    state or this project's errors); other standing errors are notes.
+    Every text read from a file is one line."""
     notify_on = config_ok and cfg["notify"]["telegram"] == "on"
     try:
         exists = not store.machine_escaped() and telegram.secret_path().exists()
@@ -392,25 +446,43 @@ def _telegram_checks(add, path, cfg, config_ok, state, run, home) -> None:
             add("telegram", False, f"notify.telegram is on but no bot is set up; run: "
                                    f"backlog.py factory telegram {path} setup")
         else:
-            detail = f"set up for @{secret.get('botUsername') or 'the bot'}; "
+            ok = True
+            detail = f"set up for @{store.one_line(secret.get('botUsername')) or 'the bot'}; "
             job = reader_status(run, home)
             if job == READER_LOADED:
                 detail += "the reader job is loaded"
-            else:
+            elif job == READER_ABSENT:
                 detail += (f"the reader job is {job}: each tick reads instead; answers can "
                            f"take up to {cfg['tickMinutes']} minutes (install it with: "
                            f"backlog.py factory telegram {path} install)")
+            else:
+                ok = not notify_on
+                detail += (f"the reader job is not working: {job} (install it again with: "
+                           f"backlog.py factory telegram {path} install)")
             if not notify_on:
                 detail += "; notify.telegram is off in this project"
-            notified = state.get("notified") or {}
+            notified = state.get("notified") if isinstance(state, dict) else None
+            notified = notified if isinstance(notified, dict) else {}
+            refused = notified.get("refused")
+            if isinstance(refused, dict) and refused:
+                count = len(refused)
+                detail += f"; {count} send{'s' if count != 1 else ''} refused by Telegram"
             for key, name in (("error", "last send error"), ("readError", "last read error")):
                 if isinstance(notified.get(key), str):
-                    detail += f"; {name}: {notified[key]}"
-            add("telegram", True, detail)
+                    text = store.one_line(notified[key], 200)
+                    detail += f"; {name}: {text}"
+                    ok = ok and not text.endswith(": unauthorized")
+            error = telegram.load_reader_state().get("readerError")
+            if isinstance(error, dict):
+                kind = store.one_line(error.get("kind"), 32)
+                detail += f"; the reader's reads fail: {kind} since {store.one_line(error.get('at'), 32)}"
+                ok = ok and kind != "unauthorized"
+            add("telegram", ok, detail)
     stop = store.machine_stopped()
     if stop is not None:
         add("stop-everywhere", False,
-            f"stopped by {stop.get('by')} at {stop.get('at') or 'an unknown time'} for every "
+            f"stopped by {store.one_line(stop.get('by'))} at "
+            f"{store.one_line(stop.get('at'), 32) or 'an unknown time'} for every "
             f"factory on this computer; nothing starts until: backlog.py factory resume {path}")
 
 

@@ -21,24 +21,30 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-TOKEN = "123456789:AAH-fake_TOKEN-for-tests-only"
+# Shaped as BotFather gives one: digits, a colon, then at least 30 characters.
+TOKEN = "123456789:AAH-fake_TOKEN-for-tests-only-0123"
 BOT = {"id": 123456789, "is_bot": True, "first_name": "Factory", "username": "factory_test_bot"}
 MESSAGE_MAX = 4096
 BUTTON_MAX_BYTES = 64
 LONG_POLL_MAX = 0.2               # getUpdates never waits longer than this
+SECOND_POLL_MAX = 5               # conflict mode: the first poll waits this long for a second
 
 
 class FakeTelegram:
-    def __init__(self, token: str = TOKEN):
+    def __init__(self, token: str = TOKEN, bot=None):
         self.token = token
+        self.bot = dict(bot or BOT)       # what getMe answers
         self.sent = []
         self.edits = []
         self.answers = []
         self.conflict = False
         # When set, a getUpdates that arrives while another one is waiting is
-        # refused with 409, as Telegram is reported to do.
+        # refused with 409, as Telegram is reported to do, and a getUpdates
+        # with nothing to give waits (up to SECOND_POLL_MAX) until a second
+        # one has arrived, so the two always meet.
         self.conflict_when_busy = False
         self._polling = 0
+        self._polls_seen = 0
         self._updates = []
         self._next_update = 1
         self._next_message = 1
@@ -194,13 +200,15 @@ class FakeTelegram:
         return None
 
     def _m_getMe(self, params):
-        return self._ok(dict(BOT))
+        return self._ok(dict(self.bot))
 
     def _m_getUpdates(self, params):
         offset = params.get("offset")
         wait = params.get("timeout") or 0
         wait = min(float(wait), LONG_POLL_MAX) if isinstance(wait, (int, float)) else 0
         with self._cond:
+            self._polls_seen += 1
+            self._cond.notify_all()
             if self.conflict or (self.conflict_when_busy and self._polling):
                 return self._error(409, "Conflict: terminated by other getUpdates request; "
                                         "make sure that only one bot instance is running")
@@ -209,7 +217,11 @@ class FakeTelegram:
             if not self._updates and wait > 0:
                 self._polling += 1
                 try:
-                    self._cond.wait(wait)
+                    if self.conflict_when_busy:
+                        seen = self._polls_seen
+                        self._cond.wait_for(lambda: self._polls_seen > seen, SECOND_POLL_MAX)
+                    else:
+                        self._cond.wait(wait)
                 finally:
                     self._polling -= 1
             limit = params.get("limit") or 100

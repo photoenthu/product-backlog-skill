@@ -982,7 +982,7 @@ class FactoryPrecedentsCliTest(_Decisions):
         self.assertIn("precedents.json is not valid JSON", r.stderr)
 
 
-TOKEN = "123456789:AAH-fake_TOKEN-for-tests-only"
+TOKEN = "123456789:AAH-fake_TOKEN-for-tests-only-0123"
 
 
 class FactoryTelegramCliTest(_Cli):
@@ -1154,6 +1154,28 @@ class FactoryTelegramCliTest(_Cli):
                       "flood; last read error: reading Telegram: conflict", lines)
         self.assertEqual(lines[-1].split(":")[0], "items")
         self.assertNotIn(TOKEN, "\n".join(lines))
+
+    def test_factory_status_names_the_readers_error_and_the_refused_sends(self):
+        self.notify("on")
+        self.put_secret()
+        (self.machine / "telegram-state.json").write_text(json.dumps(
+            {"readerError": {"kind": "unauthorized\x1b[2J", "at": "2026-12-19T09:00:00Z"}}))
+        state = self.path.parent / "factory" / "state.json"
+        state.write_text(json.dumps({"notified": {
+            "decisions": {}, "alerts": {}, "refused": {"BL-001:Q1": "x"},
+            "readError": "reading Telegram: x\x1b]0;t\x07"}}))
+        line = next(l for l in self.ok("status").splitlines() if l.startswith("telegram:"))
+        self.assertEqual(line, "telegram: on, @factory_test_bot; 1 send refused by Telegram; "
+                               "last read error: reading Telegram: x ]0;t; the reader's reads "
+                               "fail: unauthorized [2J since 2026-12-19T09:00:00Z")
+
+    def test_factory_status_cleans_the_stop_files_words(self):
+        self.ok("enable")
+        self.machine.mkdir(exist_ok=True)
+        (self.machine / "stop").write_text(json.dumps({"at": "x", "by": "tele\x1b[31mgram"}))
+        head = self.ok("status").splitlines()[0]
+        self.assertEqual(head, "factory: stopped by tele [31mgram (the stop applies to every "
+                               "factory on this computer)")
 
     def test_factory_status_names_a_stop_for_every_factory_while_switched_off(self):
         self.machine.mkdir(exist_ok=True)

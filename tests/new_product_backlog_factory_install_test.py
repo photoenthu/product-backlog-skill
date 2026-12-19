@@ -32,19 +32,33 @@ import factory_telegram as telegram  # noqa: E402
 # installed it. Installed jobs run that file: if its text changed,
 # LAUNCHER_VERSION would have to move and every job would read "out of date".
 LAUNCHER_SHA256 = "f345d1f0f188a55c159225a93b2b42893cee11370c15e91c5bce29551a47d843"
-SECRET = {"version": 1, "token": "123456789:AAH-fake_TOKEN-for-tests-only", "senderId": 4242,
+SECRET = {"version": 1, "token": "123456789:AAH-fake_TOKEN-for-tests-only-0123", "senderId": 4242,
           "chatId": 4242, "botUsername": "factory_test_bot"}
 
 
-def fake_run(calls, fail=()):
+def fake_run(calls, fail=(), printed=""):
     """Stands in for subprocess.run. `fail` names second arguments (bootout,
-    bootstrap, print, --version) that should exit 1."""
+    bootstrap, print, --version) that should exit 1; `printed` is what
+    `launchctl print` writes."""
     def run(argv, **kwargs):
         calls.append(list(argv))
         code = 1 if argv[1] in fail else 0
         out = "2.1.327 (Claude Code)\n" if argv[-1] == "--version" else ""
+        if argv[1] == "print" and not code:
+            out = printed
         return subprocess.CompletedProcess(argv, code, out, "boom" if code else "")
     return run
+
+
+def printed(state, last_exit):
+    """`launchctl print` as macOS writes it (the lines that matter, with a
+    nested block that carries a `state` of its own)."""
+    return (f"gui/501/com.product-backlog.factory.telegram = {{\n"
+            f"\tactive count = 1\n\tpath = /x.plist\n\ttype = LaunchAgent\n"
+            f"\tstate = {state}\n\n\tprogram = /usr/bin/python3\n\truns = 7\n"
+            f"\tlast exit code = {last_exit}\n\n\tevent triggers = {{\n"
+            f"\t\tx = {{\n\t\t\tstate = active\n\t\t\tlast exit code = 0\n\t\t}}\n"
+            f"\t}}\n}}\n")
 
 
 class Project(unittest.TestCase):
@@ -586,7 +600,7 @@ class LauncherTextTest(unittest.TestCase):
 
     def test_the_reader_launcher_is_small_and_imports_nothing_of_the_plugin(self):
         source = install.READER_LAUNCHER_SOURCE
-        self.assertLess(len(source.splitlines()), 60)
+        self.assertLess(len(source.splitlines()), 75)    # with its log trim
         for plugin_module in ("import core", "import factory", "import backlog"):
             self.assertNotIn(plugin_module, source)
         self.assertEqual(install.READER_LAUNCHER_NAME, "telegram-v1.py")
@@ -730,6 +744,40 @@ class ReaderJobTest(Project):
         install.install_reader(run=fake_run(self.calls), home=self.home, backlog_path=gone)
         self.assertFalse(gone.parent.exists())
 
+    def reader(self, text):
+        return install.reader_status(run=fake_run([], printed=text), home=self.home)
+
+    def test_reader_status_reads_the_jobs_state(self):
+        telegram.save_secret(SECRET)
+        self.install_reader()
+        log = self.machine / "telegram.log"
+        self.assertEqual(self.reader(printed("running", "(never exited)")), "loaded")
+        self.assertEqual(self.reader(printed("running", "0")), "loaded")
+        self.assertEqual(self.reader(printed("not running", "1")),
+                         f"loaded but not running; last exit code 1; see {log}")
+        self.assertEqual(self.reader(printed("not running", "(never exited)")),
+                         f"loaded but not running; see {log}")
+        self.assertEqual(self.reader(printed("running", "78")),
+                         f"running, but its last run ended with exit code 78; see {log}")
+        for odd in ("", "garbage", "\tstate = \n\tlast exit code = soon\n", "\x00" * 5):
+            with self.subTest(odd=odd):
+                self.assertEqual(self.reader(odd), "loaded")
+
+    def test_reader_status_checks_the_interpreter_and_the_launcher(self):
+        telegram.save_secret(SECRET)
+        target = self.install_reader()
+        job = plistlib.loads(target.read_bytes())
+        job["ProgramArguments"][0] = str(self.root / "gone" / "python3")
+        target.write_bytes(plistlib.dumps(job))
+        self.assertEqual(self.reader(""), f"installed, but its Python ({self.root / 'gone' / 'python3'}) "
+                                          f"no longer exists or cannot be run")
+        plain = self.root / "python3"
+        plain.write_text("")
+        os.chmod(plain, 0o644)
+        job["ProgramArguments"][0] = str(plain)
+        target.write_bytes(plistlib.dumps(job))
+        self.assertIn("cannot be run", self.reader(""))
+
     def test_reader_status(self):
         self.assertEqual(install.reader_status(run=fake_run(self.calls), home=self.home),
                          "not installed")
@@ -747,6 +795,51 @@ class ReaderJobTest(Project):
         self.plist_file().write_text("not a plist")
         self.assertEqual(install.reader_status(run=fake_run([]), home=self.home),
                          "installed, but its plist cannot be read")
+
+
+class ReaderLauncherTrimTest(unittest.TestCase):
+    """The reader's launcher trims telegram.log beside it before it execs,
+    with the tick's limits, so a backlog.py that fails at import cannot grow
+    it for ever."""
+
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.base = Path(self._dir.name).resolve()
+        self.home = self.base / "home"
+        self.home.mkdir()
+        _, self.launcher = load_launcher(self.base, install.READER_LAUNCHER_SOURCE,
+                                         "telegram-v1.py")
+        self.broken = self.base / "broken" / "backlog.py"
+        self.broken.parent.mkdir()
+        self.broken.write_text("raise SystemExit(3)\n")
+        self.log = self.base / "telegram.log"
+
+    def tearDown(self):
+        self._dir.cleanup()
+
+    def launch(self):
+        return subprocess.run([sys.executable, str(self.launcher), "/x/product-backlog.json",
+                               str(self.broken)], capture_output=True, text=True,
+                              env=dict(os.environ, HOME=str(self.home)))
+
+    def test_a_log_over_the_limit_keeps_its_tail(self):
+        self.log.write_bytes(b"a" * factory.LAUNCHD_LOG_MAX + b"z" * 10)
+        self.assertEqual(self.launch().returncode, 3)
+        data = self.log.read_bytes()
+        self.assertEqual(len(data), factory.LAUNCHD_LOG_KEEP)
+        self.assertTrue(data.endswith(b"z" * 10))
+
+    def test_a_small_or_missing_log_is_left_alone(self):
+        self.launch()
+        self.assertFalse(self.log.exists())
+        self.log.write_bytes(b"x" * 100)
+        self.launch()
+        self.assertEqual(self.log.read_bytes(), b"x" * 100)
+
+    def test_the_ticks_launcher_text_is_still_the_pinned_one(self):
+        self.assertEqual(hashlib.sha256(install.LAUNCHER_SOURCE.encode("utf-8")).hexdigest(),
+                         LAUNCHER_SHA256)
+        self.assertNotIn("telegram.log", install.LAUNCHER_SOURCE)
 
 
 class TelegramDoctorTest(DoctorBase):
@@ -832,6 +925,64 @@ class TelegramDoctorTest(DoctorBase):
         self.assertIn("stopped by telegram", check["detail"])
         self.assertIn("2026-12-19T09:00:00Z", check["detail"])
         self.assertIn(f"factory resume {self.path}", check["detail"])
+
+    def test_a_reader_job_that_keeps_crashing_fails_while_notify_is_on(self):
+        telegram.save_secret(SECRET)
+        install.install_reader(run=fake_run([]), home=self.home, backlog_path=self.path)
+        crashing = fake_run([], printed=printed("not running", "1"))
+        check = self.doctor(run=crashing)["telegram"]
+        self.assertTrue(check["ok"], check)                    # notify is off: a note
+        self.assertIn("loaded but not running; last exit code 1", check["detail"])
+        self.notify("on")
+        check = self.doctor(run=crashing)["telegram"]
+        self.assertFalse(check["ok"])
+        self.assertIn(str(self.machine / "telegram.log"), check["detail"])
+
+    def test_an_unauthorized_reader_fails_and_other_errors_are_notes(self):
+        telegram.save_secret(SECRET)
+        self.notify("on")
+        install.install_reader(run=fake_run([]), home=self.home, backlog_path=self.path)
+        telegram.update_reader_state(lambda state: state.update(
+            readerError={"kind": "network", "at": "2026-12-19T09:00:00Z"}))
+        check = self.doctor()["telegram"]
+        self.assertTrue(check["ok"], check)
+        self.assertIn("the reader's reads fail: network since 2026-12-19T09:00:00Z",
+                      check["detail"])
+        telegram.update_reader_state(lambda state: state.update(
+            readerError={"kind": "unauthorized", "at": "2026-12-19T09:00:00Z"}))
+        self.assertFalse(self.doctor()["telegram"]["ok"])
+        telegram.update_reader_state(lambda state: state.update(readerError=None))
+        self.assertTrue(self.doctor()["telegram"]["ok"])
+        for key, text in (("error", "sending to Telegram: unauthorized"),
+                          ("readError", "reading Telegram: unauthorized")):
+            with self.subTest(key=key):
+                state = store.load_state(self.path)
+                state["notified"] = {"decisions": {}, "alerts": {}, key: text}
+                store.save_state(self.path, state)
+                self.assertFalse(self.doctor()["telegram"]["ok"])
+
+    def test_refused_sends_are_counted(self):
+        telegram.save_secret(SECRET)
+        self.notify("on")
+        state = store.load_state(self.path)
+        state["notified"] = {"decisions": {}, "alerts": {},
+                             "refused": {"BL-001:Q1": "x", "BL-002:Q1": "y"}}
+        store.save_state(self.path, state)
+        self.assertIn("2 sends refused by Telegram", self.doctor()["telegram"]["detail"])
+
+    def test_text_from_files_is_one_line(self):
+        telegram.save_secret(dict(SECRET, botUsername="evil\x1b[2Jbot"))
+        self.notify("on")
+        state = store.load_state(self.path)
+        state["notified"] = {"decisions": {}, "alerts": {},
+                             "readError": "reading Telegram: x\x1b]0;t\x07"}
+        store.save_state(self.path, state)
+        machine.machine_dir().mkdir(parents=True, exist_ok=True)
+        (machine.machine_dir() / "stop").write_text(
+            json.dumps({"at": "2026\x1b[1m", "by": "tele\ngram\x1b[31m"}))
+        checks = self.doctor()
+        for name in ("telegram", "stop-everywhere"):
+            self.assertNotRegex(checks[name]["detail"], "[\x00-\x1f\x7f]")
 
     def test_the_stop_line_without_the_telegram_line(self):
         store.set_machine_stop("cli")

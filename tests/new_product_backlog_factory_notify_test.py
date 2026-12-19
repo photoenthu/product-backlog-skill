@@ -1355,5 +1355,94 @@ class StatusShapeTest(Sending):
             "parkedReason", "selectedAt", "groom", "triage", "review", "sentBack", "concern",
             "questions", "decisions", "assumptions", "confirmedAt", "tooVague"]))
 
+TOKEN2 = "987654321:BBB-second_TOKEN-for-tests-only-4567"
+BOT2 = {"id": 987654321, "is_bot": True, "first_name": "Two", "username": "second_bot"}
+
+
+class BotChangeTest(Sending):
+    """What was said belongs to one bot: after set-up replaces it, what is
+    open goes out again through the new bot and nothing of the old bot's
+    messages is ever edited through it."""
+
+    def setUp(self):
+        super().setUp()
+        self.secret["botId"] = 123456789
+        telegram.save_secret(self.secret)
+
+    def set_up_bot(self, fake, token):
+        import factory_telegram_setup as tsetup
+        answers = ["y", "y"]
+
+        def out(line):
+            if line.startswith("Send any message"):
+                fake.push_message(4242, 4242, "hello")
+
+        with mock.patch.object(tsetup, "SETUP_POLL_SECONDS", 0):
+            self.assertTrue(tsetup.setup(self.path, ask=lambda prompt: answers.pop(0),
+                                         secret_in=lambda prompt: token, out=out,
+                                         api=fake.api, isatty=lambda: True))
+
+    def test_a_replaced_bot_sends_what_is_open_again_and_edits_nothing(self):
+        a = self.put()
+        b = self.put()
+        self.step()
+        self.assertEqual(len(self.fake.sent), 2)
+        self.answer(b, "tab")                   # its message is the old bot's
+        self.state["notified"]["alerts"]["parked:BL-099"] = RAISED
+        self.state["notified"]["refused"]["BL-098:Q1"] = RAISED
+        self.state["notified"]["readError"] = "reading Telegram: conflict"
+        day = self.state["notified"]["digestDay"]
+        second = FakeTelegram(token=TOKEN2, bot=BOT2)
+        self.addCleanup(second.stop)
+        self.set_up_bot(second, TOKEN2)
+        old_sent, old_edits = len(self.fake.sent), len(self.fake.edits)
+        self.step(NOW + timedelta(minutes=5))
+        self.assertEqual((len(self.fake.sent), len(self.fake.edits)), (old_sent, old_edits))
+        self.assertEqual(second.edits, [])
+        sent = [m["text"] for m in second.sent[1:]]       # [0] is set-up's own message
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0].startswith(f"proj: {a} "), sent)
+        notified = self.state["notified"]
+        self.assertEqual(notified["bot"], 987654321)
+        self.assertEqual(list(notified["decisions"]), [f"{a}:Q1"])
+        self.assertEqual((notified["alerts"], notified["refused"]), ({}, {}))
+        self.assertEqual(notified["digestDay"], day)
+        self.assertEqual(notified["readError"], "reading Telegram: conflict")
+        self.assertEqual([e["reason"] for e in self.logged("notify-reset")],
+                         ["the bot changed"])
+        self.step(NOW + timedelta(minutes=10))
+        self.assertEqual(len(second.sent), 2)
+        self.assertEqual(second.edits, [])
+        self.assertEqual(len(self.logged("notify-reset")), 1)
+
+    def test_a_secret_without_a_bot_id_counts_as_another_bot_once(self):
+        self.secret.pop("botId")
+        telegram.save_secret(self.secret)
+        self.put()
+        self.step()
+        self.assertIsNone(self.state["notified"]["bot"])
+        self.step(NOW + timedelta(minutes=5))
+        self.assertEqual(len(self.fake.sent), 1)
+        self.assertEqual(self.logged("notify-reset"), [])        # nothing was forgotten
+        self.secret["botId"] = 123456789
+        telegram.save_secret(self.secret)
+        self.step(NOW + timedelta(minutes=10))
+        self.assertEqual(len(self.fake.sent), 2)                  # sent afresh, once
+        self.assertEqual(self.fake.edits, [])
+        self.assertEqual(len(self.logged("notify-reset")), 1)
+        self.step(NOW + timedelta(minutes=15))
+        self.assertEqual(len(self.fake.sent), 2)
+
+    def test_the_same_bot_set_up_again_changes_nothing(self):
+        self.put()
+        self.step()
+        before = copy.deepcopy(self.state["notified"])
+        self.set_up_bot(self.fake, TOKEN)
+        self.step(NOW + timedelta(minutes=5))
+        self.assertEqual(self.state["notified"]["decisions"], before["decisions"])
+        self.assertEqual(len([m for m in self.fake.sent if m["text"].startswith("proj:")]), 1)
+        self.assertEqual(self.logged("notify-reset"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

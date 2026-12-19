@@ -14,13 +14,13 @@ Nothing imports this module at load but backlog.py's handler, inside it.
 from __future__ import annotations
 
 import getpass
+import re
 import secrets
 import stat
 import subprocess
 import sys
 import threading
 import time
-import unicodedata
 from datetime import timedelta
 from pathlib import Path
 
@@ -29,20 +29,18 @@ import factory_store as store
 import factory_telegram as telegram
 
 SETUP_POLL_SECONDS = 10            # each getUpdates of set-up waits at most this long
-DATE_SLACK_SECONDS = 60            # a message this much older than the start still counts
+DRAIN_MAX = 20                     # batches of old updates set-up confirms before it waits
 NAME_MAX = 64                      # a name shown to the operator is cut to this
 DETAIL_MAX = 300
 COMPLETE = "Set-up is complete. Decisions from the backlog factory will arrive here."
+REPLACED = ("Decisions that were already sent will be sent again through the new bot on "
+            "each project's next tick.")
+INTERRUPTED = "interrupted; nothing was saved"
+BOT_TOKEN_RE = re.compile(r"^\d+:[A-Za-z0-9_-]{30,}$")    # what BotFather gives
 
 
 def _one_line(value, limit: int = NAME_MAX) -> str:
-    """`value` as one line of plain text: no control, format or separator
-    character (nothing can move the terminal's cursor or forge a line),
-    spaces collapsed, cut to `limit`. Anything but text is ""."""
-    text = value if isinstance(value, str) else ""
-    text = "".join(" " if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") else c
-                   for c in text)
-    return " ".join(text.split())[:limit]
+    return store.one_line(value, limit)
 
 
 def _whole(value) -> bool:
@@ -71,15 +69,18 @@ def setup(backlog_path, ask=input, secret_in=getpass.getpass, out=print, now=Non
     is a terminal (sys.stdin.isatty by default).
 
     Holds the reader's lock throughout, so no tick takes the operator's
-    message. Reads the token, checks it with getMe, waits up to
-    `wait_seconds` for a message sent after set-up began in a private chat
-    with the bot, shows its sender and asks "Is this you?". On yes: writes
-    the secret (sender and chat stored apart), stores the offset past that
-    message (with offsetAt, and the old bot's stops forgotten), registers
-    the project, then sends the completion message, and prints the next
-    steps. Returns True when the secret was saved, False when the operator
-    said no (nothing saved). Every other refusal raises BacklogError, one
-    line that never holds the token; nothing is saved."""
+    message. Reads the token, checks it with getMe, confirms whatever was
+    already queued for the bot (that is old, whatever the clocks say),
+    then waits up to `wait_seconds` for a message in a private chat with
+    the bot, shows its sender and asks "Is this you?". On yes: writes the
+    secret (sender, chat and the bot's id stored apart), stores the offset
+    past that message (with offsetAt, and the old bot's stops forgotten;
+    for another bot its measured facts too), registers the project, then
+    sends the completion message, and prints the next steps. Returns True
+    when the secret was saved, False when the operator said no (nothing
+    saved). Every other refusal raises BacklogError, one line that never
+    holds the token; nothing is saved. Ctrl-C is one such line too, saying
+    what was saved."""
     clock = now or store.now_utc
     path = Path(backlog_path)
     if not (isatty or sys.stdin.isatty)():
@@ -87,15 +88,28 @@ def setup(backlog_path, ask=input, secret_in=getpass.getpass, out=print, now=Non
                                 "own terminal, not through a pipe or another program")
     if not path.is_file():
         raise core.BacklogError(f"no backlog at {path}")
-    with telegram.reader_lock() as held:
-        if not held:
-            raise core.BacklogError(
-                f"the reader job is running: run `factory telegram {path} uninstall` first "
-                f"(with no job installed, a tick is reading Telegram: try again in a minute)")
-        return _setup(path, ask, secret_in, out, clock, wait_seconds, api)
+    saved: list = []                    # what was written, for an interruption
+    try:
+        with telegram.reader_lock() as held:
+            if not held:
+                raise core.BacklogError(
+                    f"the reader job is running: run `factory telegram {path} uninstall` first "
+                    f"(with no job installed, a tick is reading Telegram: try again in a minute)")
+            return _setup(path, ask, secret_in, out, clock, wait_seconds, api, saved)
+    except KeyboardInterrupt:
+        if not saved:
+            raise core.BacklogError(INTERRUPTED) from None
+        if "reader" not in saved:
+            raise core.BacklogError(f"interrupted; the secret was saved to "
+                                    f"{telegram.secret_path()}, but the reader's state was "
+                                    f"not: run set-up again") from None
+        raise core.BacklogError(f"interrupted; the secret was saved to "
+                                f"{telegram.secret_path()} and the reader's state with it; the "
+                                f"bot may not have written to you: try it with `factory "
+                                f"telegram {path} test`") from None
 
 
-def _setup(path, ask, secret_in, out, clock, wait_seconds, api) -> bool:
+def _setup(path, ask, secret_in, out, clock, wait_seconds, api, saved) -> bool:
     old = telegram.load_secret()
     if old is not None:
         out(f"A bot is already set up on this computer: "
@@ -109,17 +123,17 @@ def _setup(path, ask, secret_in, out, clock, wait_seconds, api) -> bool:
     except EOFError:
         token = ""
     token = token.strip() if isinstance(token, str) else ""
-    if not telegram.looks_like_token(token):
+    if not (BOT_TOKEN_RE.fullmatch(token) and token.isascii()):
         raise core.BacklogError("that does not look like a bot token (BotFather gives digits, "
                                 "a colon, then letters, digits, _ and -); nothing was saved")
     candidate = {"version": 1, "token": token}
     if api:
         candidate["api"] = api
-    bot = _bot_name(candidate)
+    bot, bot_id = _bot_name(candidate)
+    offset = _drain(candidate)
     out(f"Send any message to @{bot} now, from your own account, in a private chat with the "
         f"bot (waiting up to {wait_seconds} seconds).")
-    started = clock()
-    found = _await_message(candidate, clock, started, wait_seconds, out, bot)
+    found = _await_message(candidate, clock, offset, wait_seconds, out, bot)
     if found is None:
         raise core.BacklogError(f"nobody wrote to @{bot} within {wait_seconds} seconds; nothing "
                                 f"was saved: run set-up again")
@@ -133,9 +147,10 @@ def _setup(path, ask, secret_in, out, clock, wait_seconds, api) -> bool:
         out("Nothing was saved. Run set-up again and send the message from your own account.")
         return False
     secret = {"version": 1, "token": token, "senderId": sender["id"], "chatId": chat["id"],
-              "botUsername": bot}
+              "botUsername": bot, "botId": bot_id}
     if api:
         secret["api"] = api
+    another = old is None or old.get("botId") != bot_id
     failure = None
     try:
         telegram.save_secret(secret)
@@ -145,8 +160,12 @@ def _setup(path, ask, secret_in, out, clock, wait_seconds, api) -> bool:
         raise core.BacklogError(f"the secret could not be written to {telegram.secret_path()} "
                                 f"({failure.strerror or type(failure).__name__}); nothing was "
                                 f"saved")
-    _settle_reader(path, offset, clock())
+    saved.append("secret")
+    _settle_reader(path, offset, clock(), another)
+    saved.append("reader")
     out(f"Saved to {telegram.secret_path()} (readable only by you).")
+    if old is not None and another:
+        out(REPLACED)
     failure = None
     try:
         telegram.call(secret, "sendMessage", {"chat_id": secret["chatId"], "text": COMPLETE})
@@ -158,19 +177,19 @@ def _setup(path, ask, secret_in, out, clock, wait_seconds, api) -> bool:
         out(f"The secret is saved, but the bot could not write to the chat ({failure.kind}): "
             f"{failure.description}")
     out("Next steps:")
-    out(f"  1. Install the reader job, so answers arrive within seconds: "
+    out(f"  1. Try the round trip on Telegram: backlog.py factory telegram {path} test")
+    out(f"  2. Install the reader job, so answers arrive within seconds: "
         f"backlog.py factory telegram {path} install")
-    out(f"  2. Try the round trip on Telegram: backlog.py factory telegram {path} test")
     out(f"  3. Switch Telegram on for this project: set notify.telegram to \"on\" in the settings "
         f"(print them with: backlog.py factory config {path}; save them with: "
         f"backlog.py factory config {path} --set FILE)")
     return True
 
 
-def _bot_name(candidate: dict) -> str:
-    """The bot's username from getMe. Raises BacklogError, outside the
-    handler of the client's error, when the token is refused or Telegram
-    cannot be reached."""
+def _bot_name(candidate: dict) -> tuple:
+    """(the bot's username, its id) from getMe. Raises BacklogError,
+    outside the handler of the client's error, when the token is refused
+    or Telegram cannot be reached."""
     failure, me = None, None
     try:
         me = telegram.call(candidate, "getMe")
@@ -180,24 +199,62 @@ def _bot_name(candidate: dict) -> str:
         if failure.kind == "unauthorized":
             raise core.BacklogError("the token was not accepted by Telegram: copy it again from "
                                     "BotFather; nothing was saved")
+        if failure.status == 404:       # no bot has that token
+            raise core.BacklogError("Telegram did not accept that token: copy it again from "
+                                    "BotFather; nothing was saved")
         raise core.BacklogError(f"Telegram could not be reached ({failure.kind}): "
                                 f"{failure.description}; nothing was saved")
     bot = _one_line(me.get("username")) if isinstance(me, dict) else ""
-    if not bot:
+    bot_id = me.get("id") if isinstance(me, dict) else None
+    if not bot or not _whole(bot_id):
         raise core.BacklogError("Telegram's answer named no bot; nothing was saved")
-    return bot
+    return bot, bot_id
 
 
-def _await_message(candidate, clock, started, wait_seconds, out, bot):
-    """(message, the offset past it) for the first message that came after
-    `started` (less DATE_SLACK_SECONDS for the clocks' difference) in a
-    private chat, from a person; None when `wait_seconds` pass first. Every
-    update before it is confirmed and skipped; a message from a group says
-    once that a private chat is needed. A failure to read raises
-    BacklogError."""
-    deadline = started + timedelta(seconds=wait_seconds)
-    earliest = started.timestamp() - DATE_SLACK_SECONDS
-    offset, group_seen = None, False
+def _read(candidate, params: dict, wait: int):
+    """One getUpdates; a failure raises BacklogError."""
+    failure, updates = None, None
+    try:
+        updates = telegram.call(candidate, "getUpdates", params,
+                                timeout=wait + telegram.SOCKET_SLACK)
+    except telegram.TelegramError as e:
+        failure = e
+    if failure is not None:
+        raise core.BacklogError(f"reading Telegram failed ({failure.kind}): "
+                                f"{failure.description}; nothing was saved")
+    return updates if isinstance(updates, list) else []
+
+
+def _ids(updates) -> list:
+    return [u["update_id"] for u in updates
+            if isinstance(u, dict) and _whole(u.get("update_id")) and u["update_id"] >= 0]
+
+
+def _drain(candidate):
+    """Confirm whatever was queued for the bot before the operator was
+    asked to write: getUpdates with no wait, until a batch comes back empty
+    (at most DRAIN_MAX batches). Returns the offset past it, None when
+    nothing was queued."""
+    offset = None
+    for _ in range(DRAIN_MAX):
+        params = {"timeout": 0, "allowed_updates": list(telegram.ALLOWED_UPDATES)}
+        if offset is not None:
+            params["offset"] = offset
+        ids = _ids(_read(candidate, params, 0))
+        if not ids:
+            break
+        offset = max(offset or 0, max(ids) + 1)
+    return offset
+
+
+def _await_message(candidate, clock, offset, wait_seconds, out, bot):
+    """(message, the offset past it) for the first message in a private
+    chat, from a person, read from `offset` (past what was queued before);
+    None when `wait_seconds` pass first. Every update before it is
+    confirmed and skipped; a message from a group says once that a private
+    chat is needed. A failure to read raises BacklogError."""
+    deadline = clock() + timedelta(seconds=wait_seconds)
+    group_seen = False
     while True:
         remaining = (deadline - clock()).total_seconds()
         if remaining <= 0:
@@ -206,16 +263,7 @@ def _await_message(candidate, clock, started, wait_seconds, out, bot):
         params = {"timeout": wait, "allowed_updates": list(telegram.ALLOWED_UPDATES)}
         if offset is not None:
             params["offset"] = offset
-        failure, updates = None, None
-        try:
-            updates = telegram.call(candidate, "getUpdates", params,
-                                    timeout=wait + telegram.SOCKET_SLACK)
-        except telegram.TelegramError as e:
-            failure = e
-        if failure is not None:
-            raise core.BacklogError(f"reading Telegram failed ({failure.kind}): "
-                                    f"{failure.description}; nothing was saved")
-        for update in updates if isinstance(updates, list) else ():
+        for update in _read(candidate, params, wait):
             update_id = update.get("update_id") if isinstance(update, dict) else None
             if not _whole(update_id) or update_id < 0:
                 continue
@@ -223,9 +271,6 @@ def _await_message(candidate, clock, started, wait_seconds, out, bot):
             message = update.get("message")
             if not isinstance(message, dict):
                 continue
-            date = message.get("date")
-            if not _whole(date) or date < earliest:
-                continue                # sent before set-up began
             chat, sender = message.get("chat"), message.get("from")
             if not isinstance(chat, dict) or not _whole(chat.get("id")):
                 continue
@@ -241,15 +286,21 @@ def _await_message(candidate, clock, started, wait_seconds, out, bot):
             return message, update_id + 1
 
 
-def _settle_reader(path: Path, offset: int, now) -> None:
+def _settle_reader(path: Path, offset: int, now, another: bool) -> None:
     """Store the offset past the operator's message, with its offsetAt,
     replacing whatever was stored (an old bot's offset may be higher, and
-    _store_offset would keep it), forget the old bot's /stop updates, and
+    _store_offset would keep it), forget the old bot's /stop updates (and,
+    for `another` bot, its measured facts and its last test press), and
     register the project."""
+
+    def change(state):
+        state.update(offset=offset, offsetAt=store.iso(now), stopsApplied={})
+        if another:
+            state.update(measured=None, test=None)
+
     failure = None
     try:
-        telegram.update_reader_state(lambda state: state.update(
-            offset=offset, offsetAt=store.iso(now), stopsApplied={}))
+        telegram.update_reader_state(change)
         telegram.register(path, now)
     except OSError as e:
         failure = e
@@ -282,7 +333,8 @@ def live_test(backlog_path, out=print, wait_seconds: int = 60, now=None,
     `measured` with the date; none holds the token, a chat id or a sender
     id. Every message sent is deleted or edited to CLOSING at the end, also
     when a step failed. `now` is the clock, `sleep` the wait between reads
-    (both injected by tests). Raises BacklogError when no bot is set up."""
+    (both injected by tests). Raises BacklogError when no bot is set up,
+    and on Ctrl-C (INTERRUPTED: what was sent is tidied, nothing is kept)."""
     clock = now or store.now_utc
     secret = telegram.load_secret()
     if secret is None:
@@ -295,22 +347,33 @@ def live_test(backlog_path, out=print, wait_seconds: int = 60, now=None,
         results[name] = {"name": name, "ok": ok, "detail": _clean(detail, secret)}
 
     sent: list = []                     # (message id, "delete" or "close")
+    interrupted = False
     try:
         _checks(secret, note, sent, out, clock, sleep, wait_seconds)
+    except KeyboardInterrupt:           # nothing is kept, but what was sent is tidied
+        interrupted = True
     finally:
         _tidy(secret, sent, out)
         checks = [results.get(name) or {"name": name, "ok": None, "detail": "not run"}
                   for name in CHECKS]
-        measured = {"date": store.iso(started)[:10], "at": store.iso(started), "checks": checks}
-        try:
-            telegram.update_reader_state(lambda state: state.update(measured=measured))
-            kept = f"The results are kept in {telegram.reader_state_path()} under \"measured\"."
-        except OSError as e:
-            kept = f"The results could not be kept ({e.strerror or type(e).__name__})."
-        for check in checks:
-            out(f"{MARKS[check['ok']]} {check['name']}: {check['detail']}")
-        out(kept)
+        if not interrupted:
+            _keep(checks, started, out)
+    if interrupted:
+        raise core.BacklogError(INTERRUPTED)
     return checks
+
+
+def _keep(checks: list, started, out) -> None:
+    """Store the facts under `measured` and print them."""
+    measured = {"date": store.iso(started)[:10], "at": store.iso(started), "checks": checks}
+    try:
+        telegram.update_reader_state(lambda state: state.update(measured=measured))
+        kept = f"The results are kept in {telegram.reader_state_path()} under \"measured\"."
+    except OSError as e:
+        kept = f"The results could not be kept ({e.strerror or type(e).__name__})."
+    for check in checks:
+        out(f"{MARKS[check['ok']]} {check['name']}: {check['detail']}")
+    out(kept)
 
 
 def _clean(detail, secret: dict) -> str:
@@ -517,8 +580,10 @@ def _tidy(secret, sent, out) -> None:
 def status_lines(backlog_path, run=subprocess.run, home=None) -> list:
     """`factory telegram <path> status`: the bot, the secret file's mode,
     the reader job, this project's notify settings, its last send and read
-    errors, and the measured facts. Nothing secret. Reads only; works for a
-    backlog that is not there."""
+    errors (with the sends Telegram refuses), the reader job's standing
+    read error, and the measured facts. Nothing secret, and every text read
+    from a file is one line. Reads only; works for a backlog that is not
+    there."""
     import factory_install as install   # here: it imports the factory
     path = Path(backlog_path)
     lines = []
@@ -540,11 +605,17 @@ def status_lines(backlog_path, run=subprocess.run, home=None) -> list:
         lines.append(f"notify (this project): telegram {notify['telegram']}, detail "
                      f"{notify['detail']}, quiet hours {quiet}, digest at "
                      f"{notify['digest']['at']} {notify['digest']['tz']}")
-    notified = store.load_state(path).get("notified") or {}
+    notified = store.load_state(path).get("notified")
+    notified = notified if isinstance(notified, dict) else {}
     for key, name in (("error", "last send error"), ("readError", "last read error")):
         value = notified.get(key)
-        lines.append(f"{name}: {_one_line(value, DETAIL_MAX) if isinstance(value, str) else 'none'}")
-    measured = telegram.load_reader_state().get("measured")
+        lines.append(f"{name}: {_one_line(value, DETAIL_MAX) or 'none'}")
+        refused = notified.get("refused")
+        if key == "error" and isinstance(refused, dict) and refused:
+            lines.append(f"refused sends: {len(refused)}")
+    reader = telegram.load_reader_state()
+    lines.append(f"reader error: {reader_error(reader) or 'none'}")
+    measured = reader.get("measured")
     checks = measured.get("checks") if isinstance(measured, dict) else None
     if not isinstance(checks, list):
         lines.append(f"measured: nothing yet; run: factory telegram {path} test")
@@ -557,6 +628,15 @@ def status_lines(backlog_path, run=subprocess.run, home=None) -> list:
                 lines.append(f"  {mark} {_one_line(check.get('name'), 32)}: "
                              f"{_one_line(check.get('detail'), DETAIL_MAX)}")
     return lines
+
+
+def reader_error(reader: dict):
+    """The reader job's standing read error as "<kind> since <at>", one
+    line, or None."""
+    error = reader.get("readerError") if isinstance(reader, dict) else None
+    if not isinstance(error, dict):
+        return None
+    return f"{_one_line(error.get('kind'), 32)} since {_one_line(error.get('at'), 32)}"
 
 
 def _secret_lines() -> list:

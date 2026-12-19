@@ -804,6 +804,25 @@ def failed(backlog_path, state: dict, now, reason) -> None:
     notified["error"] = reason
 
 
+BOT_RECORDS = ("decisions", "alerts", "refused", "pending", "quietSeen")
+
+
+def _same_bot(path: Path, notified: dict, bot, now) -> None:
+    """What notified records belongs to the bot in notified["bot"]. When
+    the secret's botId differs from it (a missing value on either side is
+    different, once), the old bot's records are forgotten, so what is open
+    is sent afresh through the new bot and no edit ever goes to a message
+    of another bot. digestDay, readError and error stay. One notify-reset
+    event when something was forgotten."""
+    if "bot" in notified and notified["bot"] == bot:
+        return
+    forgot = any(notified.get(name) for name in BOT_RECORDS)
+    notified.update(decisions={}, alerts={}, refused={}, pending=[], quietSeen=[])
+    notified["bot"] = bot
+    if forgot:
+        _event(path, "notify-reset", now, reason="the bot changed")
+
+
 def send_step(backlog_path, cfg: dict, state: dict, now, client=None, sleep=None):
     """The tick's last step: say what should have been said. Called by
     factory.tick after _tick returned and before the state is saved, so it
@@ -840,6 +859,7 @@ def send_step(backlog_path, cfg: dict, state: dict, now, client=None, sleep=None
     client = client or telegram.call
     sleep = sleep or time.sleep
     notified = repaired(state)
+    _same_bot(path, notified, secret.get("botId"), now)
     if notified["digestDay"] is None:
         notified["digestDay"] = digest_days(cfg, now)[1]    # nothing owed before today
     try:

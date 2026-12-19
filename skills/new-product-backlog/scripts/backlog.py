@@ -169,21 +169,33 @@ def _daily_lines(status: dict) -> list:
 
 def _telegram_line(status: dict, path) -> list:
     """The `telegram:` line of `factory status`, while this project's
-    notify.telegram is on: the bot, or that none is set up, and the last
-    send and read errors. The client is imported only then."""
+    notify.telegram is on: the bot, or that none is set up, the sends
+    Telegram refuses, the last send and read errors and the reader job's
+    standing read error. Every text read from a file is one line. The
+    client is imported only then."""
     if (status["config"].get("notify") or {}).get("telegram") != "on":
         return []
+    import factory_store
     import factory_telegram
+    import factory_telegram_setup
+    one_line = factory_store.one_line
     secret = factory_telegram.load_secret()
     where = path if path is not None else "<path>"
     if secret is None:
         line = f"telegram: on, but no bot is set up; run: factory telegram {where} setup"
     else:
-        line = f"telegram: on, @{secret.get('botUsername') or '(name unknown)'}"
-    notified = status["state"].get("notified") or {}
+        line = f"telegram: on, @{one_line(secret.get('botUsername')) or '(name unknown)'}"
+    notified = status["state"].get("notified")
+    notified = notified if isinstance(notified, dict) else {}
+    refused = notified.get("refused")
+    if isinstance(refused, dict) and refused:
+        line += f"; {len(refused)} send{'s' if len(refused) != 1 else ''} refused by Telegram"
     for key, name in (("error", "last send error"), ("readError", "last read error")):
         if isinstance(notified.get(key), str):
-            line += f"; {name}: {_one_line(notified[key], 300)}"
+            line += f"; {name}: {one_line(notified[key], 300)}"
+    error = factory_telegram_setup.reader_error(factory_telegram.load_reader_state())
+    if error is not None:
+        line += f"; the reader's reads fail: {error}"
     return [line]
 
 
