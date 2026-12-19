@@ -440,6 +440,16 @@ holds.
 18. **Config:** `stages.screen` has no mode of its own; `notify` is
     `{telegram, detail, quiet, digest: {at, tz}}`, `quiet` in the shape of `blackout`.
 19. **`status`** gains `decisions` (mode, open, overdue, the two shares) and `precedents`.
+20. **A choice a run called irreversible is never assumed.** When the first run or the
+    screen run flags an entry `irreversible` and the verdict is `assume` (or `answered`
+    from a file, a commit or an item), the entry becomes an open one-way-door decision. It
+    does not count toward the five. (Found by the review of the screen run.)
+21. **A single line means no control character.** Every text a model or the operator
+    writes that is stored on the row or in the precedents file may hold no control
+    character and no Unicode line or paragraph separator, so nothing can forge a line in
+    a Telegram message or send an escape sequence to a terminal.
+22. **The door check also runs on the item as it is now** when triage recorded no door, so
+    a door added to the config after triage still makes the item's decisions one-way.
 
 ## Carried forward
 
