@@ -1750,7 +1750,7 @@ def _overdue_on(path, now) -> int:
         cfg = store.load_config(path)
         if not cfg.get("enabled") or store.stage_mode(cfg, "questions") != "on":
             return 0                    # a switched-off factory's next tick applies nothing
-        return decisions.overdue(core.load(path), now)
+        return decisions.overdue(core.load(path), now, cfg)
     except (core.BacklogError, OSError):
         return 0
 
@@ -1798,10 +1798,13 @@ def set_stage(backlog_path, item_id: str, stage: str, now: datetime | None = Non
 
 def _staged(old: dict, stage: str, now) -> dict:
     """The factory object of an item the operator puts at `stage`: the
-    record kept, what belonged to the stage left, the review and the concern
-    cleared, every attempt count started again. set_stage and the review's
+    record kept, what belonged to the stage left, the review, the concern
+    and confirmedAt cleared, every attempt count started again. set_stage and the review's
     send-back both use it."""
-    state = {k: v for k, v in old.items() if k not in STAGE_KEYS + ("concern",)}
+    # confirmedAt goes too: a confirmation belongs to the stay it was given
+    # in, so an item put back at decide waits for Continue again.
+    state = {k: v for k, v in old.items()
+             if k not in STAGE_KEYS + ("concern", "confirmedAt")}
     state.update(stage=stage, stageSince=store.iso(now), attempts={})
     return state
 
@@ -1902,7 +1905,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
             "mode": store.stage_mode(cfg, "questions"),
             "open": sum(len(decisions.open_ones(item["factory"])) for item in data["items"]
                         if (item.get("factory") or {}).get("stage") == "decide"),
-            "overdue": decisions.overdue(data, now),
+            "overdue": decisions.overdue(data, now, cfg),
             "shares": decisions.shares(found)},
         "precedents": shown,
         "recent": events.recent(path, 50),

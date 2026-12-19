@@ -1422,8 +1422,8 @@ class OverdueTest(Disk):
                   waiting_decision(3, answer={"option": "a", "by": "default", "at": RAISED})])
         self.put([waiting_decision(1)], stage="build")
         data = core.load(self.path)
-        self.assertEqual(decisions.overdue(data, deadline - timedelta(seconds=1)), 0)
-        self.assertEqual(decisions.overdue(data, deadline + timedelta(seconds=1)), 1)
+        self.assertEqual(decisions.overdue(data, deadline - timedelta(seconds=1), config()), 0)
+        self.assertEqual(decisions.overdue(data, deadline + timedelta(seconds=1), config()), 1)
 
 
 class TickStepTest(Disk):
@@ -1629,6 +1629,137 @@ class TickStepTest(Disk):
         self.assertEqual(len(fields["error"]), 300)
         self.assertTrue(fields["error"].startswith("x yyy"))
         self.assertIs(core.set_factory, real)
+
+
+class DoorGainedTest(Disk):
+    """A door the item gains after the screen (a config door added later, or
+    an edit of the item) makes its open reversible decisions one-way: no
+    default at the deadline, no Telegram answer."""
+    DUE = NOW + timedelta(hours=48, seconds=1)
+
+    def config_door(self):
+        cfg = store.load_config(self.path)
+        cfg["oneWayDoors"] = [{"name": "reports", "words": ["report"], "paths": []}]
+        store.save_config(self.path, cfg)
+        return "reports"
+
+    def edited_door(self, item_id):
+        data = core.load(self.path)
+        core.edit_item(data, item_id, description="Export the weekly report. Drop the old "
+                                                  "table with a migration.")
+        core.save(self.path, data)
+        return "schema"
+
+    def step(self, now=None):
+        cfg = store.load_config(self.path)
+        return decisions.tick_step(self.path, cfg, {"dueNoted": []}, now or self.DUE)
+
+    def no_default_and_no_move(self, gain):
+        self.set_mode("on")
+        a = self.put([waiting_decision(1), waiting_decision(2)])
+        door = gain(a)
+        self.assertEqual(decisions.overdue(core.load(self.path), self.DUE,
+                                           store.load_config(self.path)), 0)
+        done = self.step()
+        for qid in ("Q1", "Q2"):
+            d = self.decision(a, qid)
+            self.assertNotIn("answer", d)
+            self.assertEqual((d["reversible"], d["door"], d["deadline"]), (False, door, None))
+        self.assertEqual(self.obj(a)["stage"], "decide")
+        self.assertEqual(done["events"], [
+            ["decision-door", {"item": a, "decision": "Q1", "door": door}],
+            ["decision-door", {"item": a, "decision": "Q2", "door": door}]])
+        self.assertEqual(done["line"], f"factory: {a} Q1, Q2 one-way ({door})")
+        again = self.step(self.DUE + timedelta(minutes=10))
+        self.assertEqual(again, {"events": [], "line": None})
+
+    def test_no_default_and_no_move_after_a_config_door_is_added(self):
+        self.no_default_and_no_move(lambda a: self.config_door())
+
+    def test_no_default_and_no_move_after_an_edit_names_a_door(self):
+        self.no_default_and_no_move(self.edited_door)
+
+    def test_mode_report_logs_no_due_deadline_for_an_item_with_a_door(self):
+        a = self.put([waiting_decision(1)])
+        self.config_door()
+        done = self.step()
+        self.assertEqual([e[0] for e in done["events"]], ["decision-door"])
+        self.assertIs(self.decision(a)["reversible"], False)
+
+    def telegram_refused(self, gain):
+        self.set_mode("on")
+        a = self.put([waiting_decision(1)])
+        gain(a)
+        self.refused(lambda: self.answer(a, option="b", via="telegram", now=self.DUE),
+                     "a one-way door is answered in the Decisions tab or the CLI")
+        self.answer(a, option="b", via="cli", now=self.DUE)
+        self.assertEqual(self.decision(a)["answer"]["via"], "cli")
+
+    def test_telegram_cannot_answer_after_a_config_door_is_added(self):
+        self.telegram_refused(lambda a: self.config_door())
+
+    def test_telegram_cannot_answer_after_an_edit_names_a_door(self):
+        self.telegram_refused(self.edited_door)
+
+
+class HandPlacedAtDecideTest(Disk):
+    """The tick leaves at decide an item the operator put there by hand:
+    one never screened (A), and one whose earlier confirmation belonged to
+    an earlier stay (B), in mode on and in mode report."""
+    PLACED = NOW + timedelta(hours=1)
+    TICKED = NOW + timedelta(hours=2)
+
+    def tick(self):
+        cfg = store.load_config(self.path)
+        cfg.update(enabled=True, probe=dict(cfg["probe"], enabled=False))
+        store.save_config(self.path, cfg)
+
+        def runner(*args, **kw):
+            raise AssertionError("no run may start")
+        return factory.tick(self.path, runner=runner, now=self.TICKED, jobs={})
+
+    def answered_at_build(self):
+        answered = waiting_decision(1, answer={"option": "a", "by": "operator", "via": "tab",
+                                               "at": RAISED})
+        return self.put([answered], stage="build", confirmed=RAISED)
+
+    def stays(self, mode):
+        self.set_mode(mode)
+        never_screened = self.put([], assumed=(), stage="groom", screened=False)    # A
+        confirmed_before = self.answered_at_build()                                 # B
+        for a in (never_screened, confirmed_before):
+            factory.set_stage(self.path, a, "decide", now=self.PLACED)
+            self.assertNotIn("confirmedAt", self.obj(a))
+        self.assertEqual(self.tick()["outcome"], "idle")
+        for a in (never_screened, confirmed_before):
+            obj = self.obj(a)
+            self.assertEqual((obj["stage"], obj["stageSince"]),
+                             ("decide", store.iso(self.PLACED)))
+        self.assertEqual(self.logged("stage-advanced"), [])
+
+    def test_mode_on_leaves_them_at_decide(self):
+        self.stays("on")
+
+    def test_mode_report_leaves_them_at_decide(self):
+        self.stays("report")
+
+    def test_continue_still_sends_a_screened_item_on(self):
+        self.set_mode("on")
+        a = self.answered_at_build()
+        factory.set_stage(self.path, a, "decide", now=self.PLACED)
+        self.confirm(a, now=self.PLACED)
+        self.assertEqual(self.obj(a)["stage"], "build")
+
+    def test_an_item_the_screen_placed_still_leaves_in_mode_on(self):
+        self.set_mode("on")
+        a = self.put([], stage="decide")
+        data = core.load(self.path)
+        obj = core.get_item(data, a)["factory"]
+        obj["stageSince"] = obj["questions"]["screenedAt"]      # the screen's own placement
+        core.set_factory(data, a, obj)
+        core.save(self.path, data)
+        self.tick()
+        self.assertEqual(self.obj(a)["stage"], "build")
 
 
 class StatusTest(Disk):

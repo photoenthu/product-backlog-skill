@@ -405,12 +405,29 @@ ASSUMED_PREFIX = "The factory assumed: "
 SHOWN_MAX = 500                         # status lists at most this many precedents
 
 
+def _screened_here(obj: dict) -> bool:
+    """Whether the screen placed the item at decide in this stay: its
+    screenedAt is not before stageSince. An item the operator put at decide
+    by hand (factory stage, a send-back) has a later stageSince."""
+    questions = obj.get("questions") if isinstance(obj.get("questions"), dict) else {}
+    try:
+        return store.parse_iso(questions.get("screenedAt")) >= store.parse_iso(
+            obj.get("stageSince"))
+    except (TypeError, ValueError):
+        return False
+
+
 def ready_to_leave(obj: dict, mode: str) -> bool:
     """Whether the factory object `obj` may leave decide for build: it is at
-    decide with no review record and no open decision, and either the mode
-    is on or the operator confirmed it (confirmedAt)."""
-    return (obj.get("stage") == "decide" and not obj.get("review") and not open_ones(obj)
-            and (mode == "on" or bool(obj.get("confirmedAt"))))
+    decide, its questions were screened, with no review record and no open
+    decision, and either the operator confirmed it in this stay
+    (confirmedAt, which a stage the operator sets drops) or the mode is on
+    and the screen itself placed it there. An item put at decide by hand
+    waits for Continue in every mode."""
+    questions = obj.get("questions") if isinstance(obj.get("questions"), dict) else {}
+    return (obj.get("stage") == "decide" and bool(questions.get("screenedAt"))
+            and not obj.get("review") and not open_ones(obj)
+            and (bool(obj.get("confirmedAt")) or (mode == "on" and _screened_here(obj))))
 
 
 def _digest(decision: dict) -> str:
@@ -644,7 +661,9 @@ def answer(backlog_path, item_id, decision_id, now, via, option=None, text=None,
         from factory_intake import Changed  # here: factory_intake imports this module
         raise Changed(f"{item_id} {decision_id}: this question was replaced; look at it again "
                       "before you answer")
-    if via == "telegram" and decision.get("reversible") is not True:
+    if via == "telegram" and (decision.get("reversible") is not True
+                              or item_door_record(item, cfg) is not None):
+        # The item's door today counts, not only the flag stored at the screen.
         raise core.BacklogError("a one-way door is answered in the Decisions tab or the CLI")
     if not isinstance(expect_open, bool):
         raise core.BacklogError("expect_open must be true or false")
@@ -817,39 +836,63 @@ def _default_due(decision: dict, now) -> bool:
         return False
 
 
-def _due(data: dict, now) -> list:
+def _due(data: dict, now, cfg) -> list:
     """(item, decision) of each decision on an item at decide that would take
-    its default at `now`."""
+    its default at `now`. An item with a door under `cfg` today
+    (item_door_record) has none: its decisions are one-way."""
     return [(item, d) for item in data["items"] if _at_decide(item)
+            and item_door_record(item, cfg) is None
             for d in open_ones(item["factory"]) if _default_due(d, now)]
 
 
-def overdue(data: dict, now) -> int:
-    """How many open, reversible decisions on items at decide are past
-    their deadline at `now`."""
-    return len(_due(data, now))
+def overdue(data: dict, now, cfg) -> int:
+    """How many open, reversible decisions on items at decide, with no door
+    under `cfg`, are past their deadline at `now`."""
+    return len(_due(data, now, cfg))
+
+
+def _close_doors(item: dict, obj: dict, cfg) -> list:
+    """In `obj` (a copy of the item's factory object): when the item has a
+    door under `cfg` today (a config door added since the screen, or an
+    edit), every open reversible decision becomes a one-way door naming it,
+    with no deadline. Code never makes one reversible again. Returns
+    [(decision id, door name)] of those changed."""
+    door = item_door_record(item, cfg)
+    if door is None:
+        return []
+    name = door.get("name") or UNNAMED
+    closed = []
+    for decision in open_ones(obj):
+        if decision.get("reversible") is True:
+            decision.update(reversible=False, door=name, deadline=None)
+            closed.append((decision.get("id"), name))
+    return closed
 
 
 SKIPPED_PREFIX = "skipped:"     # dueNoted key of an item core refused: "skipped:<item>:<since>"
 SKIPPED_ERROR_MAX = 300
 
 
-def _apply(data: dict, mode: str, now) -> dict:
-    """In `data`: in mode on, every due decision takes its recommended
-    option; then every item ready to leave goes to build with the brief's
-    sections. An item whose write core refuses (a row at its size limit,
-    say) is left as it was and listed in "skipped", so one bad row cannot
-    fail every tick. Returns {"defaults": [(item, decision, option)],
-    "moved": [id], "skipped": [(id, stageSince, error)]}."""
+def _apply(data: dict, mode: str, now, cfg) -> dict:
+    """In `data`: the open reversible decisions of an item with a door under
+    `cfg` today become one-way (_close_doors), and no default is applied to
+    it; in mode on, every other due decision takes its recommended option;
+    then every item ready to leave goes to build with the brief's sections.
+    An item whose write core refuses (a row at its size limit, say) is left
+    as it was and listed in "skipped", so one bad row cannot fail every
+    tick. Returns {"defaults": [(item, decision, option)], "doors": [(item,
+    decision, door)], "moved": [id], "skipped": [(id, stageSince,
+    error)]}."""
     from factory import _entered            # here: factory.py imports this module
-    defaults, moved, skipped = [], [], []
+    defaults, doored, moved, skipped = [], [], [], []
     for n in range(len(data["items"])):
         item = data["items"][n]
         if not _at_decide(item):
             continue
         obj = copy.deepcopy(item["factory"])
         mine, leaves = [], False
-        if mode == "on":
+        closed = [(item["id"], qid, name) for qid, name in _close_doors(item, obj, cfg)]
+        if mode == "on" and item_door_record(item, cfg) is None:
             for decision in open_ones(obj):
                 if _default_due(decision, now):
                     decision["answer"] = {"option": decision["recommended"], "by": "default",
@@ -862,7 +905,7 @@ def _apply(data: dict, mode: str, now) -> dict:
                 if edits:
                     core.edit_item(data, item["id"], **edits)
                 leaves = True
-            if mine or leaves:
+            if mine or closed or leaves:
                 core.set_factory(data, item["id"], obj)
         except core.BacklogError as e:
             data["items"][n] = item         # core replaces the row; put the old one back
@@ -870,18 +913,22 @@ def _apply(data: dict, mode: str, now) -> dict:
             skipped.append((item["id"], item["factory"].get("stageSince"), error))
             continue
         defaults += mine
+        doored += closed
         if leaves:
             moved.append(item["id"])
-    return {"defaults": defaults, "moved": moved, "skipped": skipped}
+    return {"defaults": defaults, "doors": doored, "moved": moved, "skipped": skipped}
 
 
 def tick_step(backlog_path, cfg, state, now) -> dict:
     """The tick's code step, after the closing of finished items and never
     while the factory is switched off or stopped.
 
-    Mode on: every open, reversible decision past its deadline takes its
-    recommended option; then every item ready to leave goes to build. Mode
-    report: nothing is applied; a decision-due event the first time each
+    In modes on and report, an item that has a door today (one added to the
+    config since the screen, or an edit) has its open reversible decisions
+    made one-way, with one decision-door event each, and takes no default.
+    Mode on: every other open, reversible decision past its deadline takes
+    its recommended option; then every item ready to leave goes to build.
+    Mode report: nothing is applied; a decision-due event the first time each
     passed deadline is seen, and a confirmed item with nothing open goes to
     build. Mode off: nothing. An item core refuses to write is skipped, with
     one decision-skipped event, and the others go ahead.
@@ -907,20 +954,23 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
     noted = set(state.get("dueNoted") or [])
     keys = []
     if mode == "report":
-        for item, decision in _due(data, now):
+        for item, decision in _due(data, now, cfg):
             key = f"{item['id']}:{decision['id']}:{_digest(decision)}"
             keys.append(key)
             if key not in noted:
                 found.append(["decision-due", {"item": item["id"], "decision": decision["id"],
                                                "option": decision["recommended"],
                                                "deadline": decision["deadline"]}])
-    done = _apply(copy.deepcopy(data), mode, now)
-    if done["defaults"] or done["moved"]:
+    done = _apply(copy.deepcopy(data), mode, now, cfg)
+    if done["defaults"] or done["doors"] or done["moved"]:
         with core.write_lock(path):
             data = core.load(path)
-            done = _apply(data, mode, now)
-            if done["defaults"] or done["moved"]:
+            done = _apply(data, mode, now, cfg)
+            if done["defaults"] or done["doors"] or done["moved"]:
                 core.save(path, data)
+    for item_id, decision_id, door in done["doors"]:
+        found.append(["decision-door", {"item": item_id, "decision": decision_id,
+                                        "door": door}])
     for item_id, decision_id, option in done["defaults"]:
         found.append(["decision-settled", {"item": item_id, "decision": decision_id,
                                            "by": "default", "option": option}])
@@ -933,6 +983,11 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
             found.append(["decision-skipped", {"item": item_id, "error": error}])
     state["dueNoted"] = keys
     parts = []
+    by_item = {}
+    for item_id, decision_id, door in done["doors"]:
+        by_item.setdefault((item_id, door), []).append(decision_id)
+    parts += [f"{item_id} {', '.join(ids)} one-way ({door})"
+              for (item_id, door), ids in by_item.items()]
     if done["defaults"]:
         parts.append(f"{len(done['defaults'])} decision(s) settled at their deadline")
     parts += [f"{item_id} decide -> build" for item_id in done["moved"]]
