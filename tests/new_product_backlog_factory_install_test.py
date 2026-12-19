@@ -50,15 +50,38 @@ def fake_run(calls, fail=(), printed=""):
     return run
 
 
-def printed(state, last_exit):
+def printed(state, last_exit=None, signal=None):
     """`launchctl print` as macOS writes it (the lines that matter, with a
-    nested block that carries a `state` of its own)."""
+    nested block that carries a `state` of its own). A death by signal
+    prints `last terminating signal` and no `last exit code`; None leaves a
+    line out."""
+    ending = (f"\tlast exit code = {last_exit}\n" if last_exit is not None else "") + \
+        (f"\tlast terminating signal = {signal}\n" if signal is not None else "")
     return (f"gui/501/com.product-backlog.factory.telegram = {{\n"
             f"\tactive count = 1\n\tpath = /x.plist\n\ttype = LaunchAgent\n"
             f"\tstate = {state}\n\n\tprogram = /usr/bin/python3\n\truns = 7\n"
-            f"\tlast exit code = {last_exit}\n\n\tevent triggers = {{\n"
-            f"\t\tx = {{\n\t\t\tstate = active\n\t\t\tlast exit code = 0\n\t\t}}\n"
+            f"{ending}\n\tevent triggers = {{\n"
+            f"\t\tx = {{\n\t\t\tstate = active\n\t\t\tlast exit code = 0\n"
+            f"\t\t\tlast terminating signal = Killed: 9\n\t\t}}\n"
             f"\t}}\n}}\n")
+
+
+# Each launchd state and each way a run can end; what reader_check makes of it.
+STATES = ("not running", "spawn scheduled", "spawning", "running", "SIGTERMed", "SIGKILLed",
+          "languishing", "exited")
+ENDINGS = {"no line": {}, "never exited": {"last_exit": "(never exited)"},
+           "code 0": {"last_exit": "0"}, "code 1": {"last_exit": "1"},
+           "SIGTERM": {"signal": "Terminated: 15"},
+           "SIGSEGV": {"signal": "Segmentation fault: 11"}, "SIGKILL": {"signal": "Killed: 9"}}
+BAD_ENDINGS = ("code 1", "SIGSEGV", "SIGKILL")
+
+
+def expected_level(state, ending):
+    if state in ("SIGKILLed", "languishing"):
+        return "problem"
+    if state == "spawning" or ending not in BAD_ENDINGS:
+        return "ok"
+    return "note" if state == "running" else "problem"
 
 
 class Project(unittest.TestCase):
@@ -754,14 +777,60 @@ class ReaderJobTest(Project):
         self.assertEqual(self.reader(printed("running", "(never exited)")), "loaded")
         self.assertEqual(self.reader(printed("running", "0")), "loaded")
         self.assertEqual(self.reader(printed("not running", "1")),
-                         f"loaded but not running; last exit code 1; see {log}")
-        self.assertEqual(self.reader(printed("not running", "(never exited)")),
-                         f"loaded but not running; see {log}")
+                         f"keeps ending (state not running, last exit code 1); see {log}")
+        self.assertEqual(self.reader(printed("not running", "(never exited)")), "loaded")
         self.assertEqual(self.reader(printed("running", "78")),
-                         f"running, but its last run ended with exit code 78; see {log}")
-        for odd in ("", "garbage", "\tstate = \n\tlast exit code = soon\n", "\x00" * 5):
+                         f"running; its last run ended with exit code 78; see {log}")
+        for odd in ("", "garbage", "\tstate = \n\tlast exit code = soon\n", "\x00" * 5,
+                    "\tlast exit code = 1\n", "\tstate = spawn scheduled\n"
+                    "\tlast terminating signal = something odd\n"):
             with self.subTest(odd=odd):
                 self.assertEqual(self.reader(odd), "loaded")
+
+    def check(self, text):
+        return install.reader_check(run=fake_run([], printed=text), home=self.home)
+
+    def test_every_state_and_ending_is_judged(self):
+        telegram.save_secret(SECRET)
+        self.install_reader()
+        for state in STATES:
+            for ending, lines in ENDINGS.items():
+                with self.subTest(state=state, ending=ending):
+                    level, text = self.check(printed(state, **lines))
+                    self.assertEqual(level, expected_level(state, ending), text)
+                    if level == "ok":
+                        self.assertEqual(text, "loaded")
+
+    def test_the_three_endings_the_review_found_are_problems(self):
+        telegram.save_secret(SECRET)
+        self.install_reader()
+        log = self.machine / "telegram.log"
+        self.assertEqual(self.check(printed("spawn scheduled", "1")), (
+            "problem", f"keeps ending (state spawn scheduled, last exit code 1); see {log}"))
+        self.assertEqual(self.check(printed("spawn scheduled", signal="Killed: 9")), (
+            "problem", f"keeps ending (state spawn scheduled, last terminating signal "
+                       f"Killed: 9); see {log}"))
+        self.assertEqual(self.check(printed("running", signal="Segmentation fault: 11")), (
+            "note", f"running; its last run ended with signal Segmentation fault: 11; see {log}"))
+        self.assertEqual(self.check(printed("languishing")), (
+            "problem", f"keeps ending (state languishing); see {log}"))
+
+    def test_reader_check_levels_outside_launchctl(self):
+        self.assertEqual(self.check(""), ("absent", "not installed"))
+        telegram.save_secret(SECRET)
+        self.install_reader()
+        self.assertEqual(install.reader_check(run=fake_run([], fail=("print",)), home=self.home),
+                         ("problem", "installed but not loaded"))
+        (self.machine / "telegram-v1.py").unlink()
+        self.assertEqual(self.check("")[0], "problem")
+
+    def test_uninstall_forgets_the_readers_error(self):
+        telegram.save_secret(SECRET)
+        self.install_reader()
+        telegram.update_reader_state(lambda state: state.update(
+            readerError={"kind": "unauthorized", "at": "2026-12-19T09:00:00Z"}))
+        install.uninstall_reader(run=fake_run([]), home=self.home)
+        self.assertIsNone(telegram.load_reader_state()["readerError"])
 
     def test_reader_status_checks_the_interpreter_and_the_launcher(self):
         telegram.save_secret(SECRET)
@@ -929,14 +998,33 @@ class TelegramDoctorTest(DoctorBase):
     def test_a_reader_job_that_keeps_crashing_fails_while_notify_is_on(self):
         telegram.save_secret(SECRET)
         install.install_reader(run=fake_run([]), home=self.home, backlog_path=self.path)
-        crashing = fake_run([], printed=printed("not running", "1"))
+        crashing = fake_run([], printed=printed("spawn scheduled", "1"))
         check = self.doctor(run=crashing)["telegram"]
         self.assertTrue(check["ok"], check)                    # notify is off: a note
-        self.assertIn("loaded but not running; last exit code 1", check["detail"])
+        self.assertIn("the reader job keeps ending (state spawn scheduled, last exit code 1)",
+                      check["detail"])
         self.notify("on")
         check = self.doctor(run=crashing)["telegram"]
         self.assertFalse(check["ok"])
         self.assertIn(str(self.machine / "telegram.log"), check["detail"])
+
+    def test_one_bad_run_of_a_running_job_is_a_note(self):
+        telegram.save_secret(SECRET)
+        self.notify("on")
+        install.install_reader(run=fake_run([]), home=self.home, backlog_path=self.path)
+        check = self.doctor(run=fake_run([], printed=printed("running", "1")))["telegram"]
+        self.assertTrue(check["ok"], check)
+        self.assertIn("the reader job is running; its last run ended with exit code 1",
+                      check["detail"])
+
+    def test_a_readers_error_is_ignored_while_no_reader_job_is_installed(self):
+        telegram.save_secret(SECRET)
+        self.notify("on")
+        telegram.update_reader_state(lambda state: state.update(
+            readerError={"kind": "unauthorized", "at": "2026-12-19T09:00:00Z"}))
+        check = self.doctor()["telegram"]
+        self.assertTrue(check["ok"], check)
+        self.assertNotIn("the reader's reads fail", check["detail"])
 
     def test_an_unauthorized_reader_fails_and_other_errors_are_notes(self):
         telegram.save_secret(SECRET)

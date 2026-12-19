@@ -1011,16 +1011,17 @@ def _note_reader_error(kind, now) -> None:
     """Record the kind of the reader's read error in the reader's state as
     readerError {kind, at} when it changes, and clear it after a clean read
     (kind None). Another reader at work, or no bot set up, leave it as it
-    is. A state that cannot be written is left for the next read."""
+    is. Never raises: a state that cannot be read or written is left for
+    the next read, and bookkeeping never ends the job."""
     if kind in ("busy", "not-set-up"):
         return
-    current = load_reader_state().get("readerError")
-    if (current or {}).get("kind") == kind:
-        return
-    value = None if kind is None else {"kind": kind, "at": store.iso(now)}
     try:
+        current = load_reader_state().get("readerError")
+        if (current or {}).get("kind") == kind:
+            return
+        value = None if kind is None else {"kind": kind, "at": store.iso(now)}
         update_reader_state(lambda state: state.update(readerError=value))
-    except (OSError, RuntimeError):
+    except Exception:                   # the loop ends only by its stop
         pass
 
 
@@ -1071,6 +1072,8 @@ def poll(stop=None, sleep=time.sleep, clock=store.now_utc) -> None:
         while not ending and not (stop is not None and stop()):
             try:
                 found = read_once(clock(), wait=POLL_WAIT)
+                _note_reader_error(found.get("error") if isinstance(found, dict) else "other",
+                                   clock())
             except Exception as e:      # the loop ends only by its stop
                 if type(e).__name__ != raised:
                     raised = type(e).__name__
@@ -1096,7 +1099,6 @@ def poll(stop=None, sleep=time.sleep, clock=store.now_utc) -> None:
                 if kind != last:
                     print(_said(kind, seconds), file=sys.stderr, flush=True)
                     last = kind
-                _note_reader_error(kind, clock())
             if (clock() - started).total_seconds() >= POLL_HOURS * 3600:
                 print(f"factory telegram: ending after {POLL_HOURS} hours; launchd starts the "
                       f"reader again", file=sys.stderr, flush=True)

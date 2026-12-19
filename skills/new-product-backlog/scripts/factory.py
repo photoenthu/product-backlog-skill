@@ -1421,6 +1421,17 @@ HEARTBEAT_READ_TIMEOUT = 3         # seconds the heartbeat's read waits on the s
 TELEGRAM_QUIET = ("busy", "not-set-up")     # read results that are no failure
 
 
+def _forget_reader_error(factory_telegram) -> None:
+    """After the tick's own clean read: the reader job's standing read
+    error is no longer true (and with no job running, nothing else would
+    clear it). Never raises."""
+    try:
+        if factory_telegram.load_reader_state().get("readerError") is not None:
+            factory_telegram.update_reader_state(lambda s: s.update(readerError=None))
+    except Exception:                   # bookkeeping never fails a tick
+        pass
+
+
 def _telegram_read(path, cfg, state, now, timeout=None, end_on_stop=False) -> None:
     """Read Telegram once (factory_telegram.read_once, with the socket's
     `timeout` when given; `end_on_stop` ends the read at a fresh /stop, for
@@ -1431,8 +1442,9 @@ def _telegram_read(path, cfg, state, now, timeout=None, end_on_stop=False) -> No
     never its text), is one notify-failed event when the reason changes,
     kept in state["notified"]["readError"]. A clean read clears it, and so
     do those two (another reader is working, or there is nothing to read):
-    an old error must not stay for ever. Never raises. The caller holds no
-    write lock: a press may save the backlog."""
+    an old error must not stay for ever. A clean read also clears the reader
+    job's readerError (_forget_reader_error). Never raises. The caller holds
+    no write lock: a press may save the backlog."""
     if (cfg.get("notify") or {}).get("telegram") != "on":
         return
     try:
@@ -1442,6 +1454,8 @@ def _telegram_read(path, cfg, state, now, timeout=None, end_on_stop=False) -> No
     except Exception as e:              # a read never fails a tick; the text may hold anything
         error = type(e).__name__
     notified = state.get("notified")
+    if error is None:
+        _forget_reader_error(factory_telegram)
     if error is None or error in TELEGRAM_QUIET:
         if isinstance(notified, dict) and notified.get("readError") is not None:
             notified["readError"] = None

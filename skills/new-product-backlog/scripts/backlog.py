@@ -171,13 +171,14 @@ def _telegram_line(status: dict, path) -> list:
     """The `telegram:` line of `factory status`, while this project's
     notify.telegram is on: the bot, or that none is set up, the sends
     Telegram refuses, the last send and read errors and the reader job's
-    standing read error. Every text read from a file is one line. The
+    standing read error (only while its plist is installed; launchctl is
+    not asked). Every text read from a file is one line. The
     client is imported only then."""
     if (status["config"].get("notify") or {}).get("telegram") != "on":
         return []
+    import factory_install
     import factory_store
     import factory_telegram
-    import factory_telegram_setup
     one_line = factory_store.one_line
     secret = factory_telegram.load_secret()
     where = path if path is not None else "<path>"
@@ -193,9 +194,9 @@ def _telegram_line(status: dict, path) -> list:
     for key, name in (("error", "last send error"), ("readError", "last read error")):
         if isinstance(notified.get(key), str):
             line += f"; {name}: {one_line(notified[key], 300)}"
-    error = factory_telegram_setup.reader_error(factory_telegram.load_reader_state())
+    error = factory_install.reader_error()     # None while no reader job is installed
     if error is not None:
-        line += f"; the reader's reads fail: {error}"
+        line += f"; the reader's reads fail: {error[1]}"
     return [line]
 
 

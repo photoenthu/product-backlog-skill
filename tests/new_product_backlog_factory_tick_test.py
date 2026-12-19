@@ -4594,6 +4594,16 @@ class TelegramReadTest(Project):
         self.assertEqual(len(self.fake.sent), 1)
         self.assertEqual(self.failed(), [])
 
+    def test_a_clean_read_of_the_tick_forgets_the_readers_error(self):
+        telegram.update_reader_state(lambda state: state.update(
+            readerError={"kind": "unauthorized", "at": store.iso(NOW)}))
+        with mock.patch.object(telegram, "read_once",
+                               return_value={"handled": 0, "error": "busy"}):
+            self.tick()
+        self.assertIsNotNone(telegram.load_reader_state()["readerError"])
+        self.tick()                                     # a real, clean read
+        self.assertIsNone(telegram.load_reader_state()["readerError"])
+
     def test_a_tick_with_notify_off_never_touches_the_client(self):
         self.notify("off")
         self.configure(enabled=True)

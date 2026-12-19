@@ -587,8 +587,11 @@ sub-projects 5 and 6.
   carry a reader change: installed tick jobs run it.
 - **The reader job ends itself every 12 hours** (`POLL_HOURS`) and launchd's `KeepAlive`
   starts it again, which picks up a plugin upgrade and trims its log. A reader job that is
-  installed but not working fails the `telegram` line of `doctor` while the project has
-  Telegram on.
+  installed but broken, or keeps ending (`reader_check`: a state other than `running` or
+  `spawning` after a failed run, or `languishing` or `SIGKILLed` whatever the run), fails the
+  `telegram` line of `doctor` while the project has Telegram on. One failed run of a job that
+  is running again is a note. A `readerError` counts only while the job is installed; set-up,
+  `uninstall` and a tick's clean read clear it.
 - **Not yet tried against the real Telegram service** at 0.16.0. The facts it rests on are
   from Telegram's documentation; `factory telegram <path> test` measures them on the
   operator's bot and keeps the result under `measured` in the reader state. Re-read them

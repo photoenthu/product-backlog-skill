@@ -1501,6 +1501,12 @@ class PollTest(Machine):
         self.poll([{"handled": 0, "error": None}])
         self.assertIsNone(telegram.load_reader_state()["readerError"])
 
+    def test_a_failure_to_record_the_error_never_ends_the_job(self):
+        with mock.patch.object(telegram, "update_reader_state", side_effect=ValueError("x")):
+            sleeps, waits, _ = self.poll([{"handled": 0, "error": "network"},
+                                          {"handled": 0, "error": None}])
+        self.assertEqual(len(waits), 2)
+
     def test_a_read_that_raises_is_recorded_by_its_type(self):
         def read_once(now, wait=0):
             raise ValueError("x")
@@ -1520,9 +1526,17 @@ class PollTest(Machine):
             return {"handled": 1, "error": None}
 
         err = io.StringIO()
+        reads = []
+
+        def stop():                     # without the 12-hour end the test fails, not hangs
+            reads.append(1)
+            if len(reads) > 6:
+                self.fail("poll did not end after 12 hours")
+            return False
+
         with mock.patch.object(telegram, "read_once", side_effect=read_once) as read, \
                 redirect_stderr(err):
-            telegram.poll(sleep=lambda s: self.fail("slept"), clock=lambda: now[0])
+            telegram.poll(stop=stop, sleep=lambda s: self.fail("slept"), clock=lambda: now[0])
         self.assertEqual(read.call_count, 3)
         self.assertIn("12 hours", err.getvalue())
 
@@ -1637,7 +1651,10 @@ class SetupTest(Operator):
     says "Send any message"; what is pushed before set-up is old."""
 
     REPLACED = ("Decisions that were already sent will be sent again through the new bot on "
-                "each project's next tick.")
+                "each project's next tick. The old bot's messages keep buttons that no longer "
+                "do anything.")
+    DISCARDED = "older update{} discarded; press a decision's button again if you had just " \
+                "pressed one"
 
     def setUp(self):
         super().setUp()
@@ -1867,13 +1884,52 @@ class SetupTest(Operator):
         self.assertEqual((state["measured"], state["test"]), (None, None))
         self.assertIn(self.REPLACED, self.lines)
 
-    def test_a_bot_whose_id_was_not_known_counts_as_another(self):
+    def test_a_bot_whose_id_was_not_known_counts_as_another_but_says_nothing(self):
         telegram.save_secret(secret(api=self.fake.api))           # no botId
         self.measured_before()
         self.later(4242, 4242, "hello")
         self.setup_bot("y", "y")
         self.assertIsNone(telegram.load_reader_state()["measured"])
-        self.assertIn(self.REPLACED, self.lines)
+        self.assertNotIn(self.REPLACED, self.lines)
+
+    def test_set_up_forgets_the_readers_error(self):
+        telegram.update_reader_state(lambda state: state.update(
+            readerError={"kind": "unauthorized", "at": store.iso(NOW)}))
+        self.later(4242, 4242, "hello")
+        self.setup_bot("y")
+        self.assertIsNone(telegram.load_reader_state()["readerError"])
+
+    def test_the_same_bot_applies_the_operators_waiting_stop_and_counts_the_rest(self):
+        telegram.save_secret(secret(api=self.fake.api, botId=123456789))
+        self.fake.push_message(4242, 4242, "/stop")
+        self.fake.push_message(4242, 4242, "an old note")
+        self.fake.push_message(5555, 5555, "/stop")           # not the operator's
+        self.later(4242, 4242, "hello")
+        self.assertTrue(self.setup_bot("y", "y"))
+        self.assertEqual(store.machine_stopped()["by"], "telegram")
+        self.assertIn("2 " + self.DISCARDED.format("s were"), self.lines)
+
+    def test_one_discarded_update_is_said_in_the_singular(self):
+        telegram.save_secret(secret(api=self.fake.api, botId=123456789))
+        self.fake.push_message(4242, 4242, "an old note")
+        self.later(4242, 4242, "hello")
+        self.setup_bot("y", "y")
+        self.assertIn("1 " + self.DISCARDED.format(" was"), self.lines)
+        self.assertIsNone(store.machine_stopped())
+
+    def test_another_bot_applies_no_waiting_stop_and_counts_nothing(self):
+        telegram.save_secret(secret(api=self.fake.api, botId=777))
+        self.fake.push_message(4242, 4242, "/stop")
+        self.later(4242, 4242, "hello")
+        self.setup_bot("y", "y")
+        self.assertIsNone(store.machine_stopped())
+        self.assertFalse(any("discarded" in line for line in self.lines))
+
+    def test_network_text_is_one_line(self):
+        self.fake.fail_next("getUpdates", 409, "Conflict: \x1b[2Jforged\nline\u2028x")
+        why = self.refused()
+        self.assertIsNone(CONTROL.search(why), why)
+        self.assertIn("Conflict:", why)
 
     def test_the_same_bot_set_up_again_keeps_its_facts(self):
         telegram.save_secret(secret(api=self.fake.api, botId=123456789))
@@ -2062,6 +2118,31 @@ class LiveTestTest(Operator):
         self.assertTrue(self.fake.sent)
         self.assert_tidied()
 
+    def test_ctrl_c_while_tidying_is_one_line(self):
+        real = telegram.call
+
+        def calling(secret_, method, params=None, timeout=10):
+            if method == "deleteMessage":
+                raise KeyboardInterrupt
+            return real(secret_, method, params, timeout=timeout)
+
+        with mock.patch.object(telegram, "call", side_effect=calling), \
+                self.assertRaises(core.BacklogError) as ctx:
+            self.run_test()
+        self.assertTrue(str(ctx.exception).startswith("interrupted while tidying up"),
+                        str(ctx.exception))
+        self.assertIsNone(telegram.load_reader_state()["measured"])
+
+    def test_a_message_that_cannot_be_tidied_is_one_line(self):
+        def calling(secret_, method, params=None, timeout=10):
+            raise telegram.TelegramError("other", "odd\x1b[2J\nforged line")
+
+        lines = []
+        with mock.patch.object(telegram, "call", side_effect=calling):
+            tsetup._tidy(self.secret, [(5, "close")], lines.append)
+        self.assertEqual(len(lines), 1)
+        self.assertIsNone(CONTROL.search(lines[0]), lines[0])
+
     def test_without_a_bot(self):
         telegram.secret_path().unlink()
         with self.assertRaises(core.BacklogError) as ctx:
@@ -2102,6 +2183,8 @@ class StatusTest(Operator):
         store.save_state(self.path, state)
         telegram.update_reader_state(lambda s: s.update(
             readerError={"kind": "unauthorized", "at": store.iso(NOW)}))
+        import factory_install as install
+        install.install_reader(run=fake_run([]), home=self.base / "home", backlog_path=self.path)
         checks = [{"name": "bot", "ok": True, "detail": "@factory_test_bot answered\x1b[2J"},
                   {"name": "press", "ok": None, "detail": "nobody pressed"},
                   {"name": "edit", "ok": False, "detail": "refused"}]
@@ -2111,7 +2194,7 @@ class StatusTest(Operator):
         self.assertEqual(lines, [
             "bot: @factory_test_bot",
             f"secret: {telegram.secret_path()}, mode 600",
-            "reader job: not installed",
+            "reader job: loaded",
             "notify (this project): telegram on, detail full, quiet hours "
             "22:00-07:00 Europe/London (mon, tue), digest at 08:00 America/New_York",
             "last send error: sending to Telegram: flood [2J",
@@ -2125,6 +2208,11 @@ class StatusTest(Operator):
         text = "\n".join(lines)
         self.assertNotIn(TOKEN, text)
         self.assertNotIn("4242", text)
+
+    def test_a_readers_error_is_ignored_while_no_reader_job_is_installed(self):
+        telegram.update_reader_state(lambda s: s.update(
+            readerError={"kind": "unauthorized", "at": store.iso(NOW)}))
+        self.assertIn("reader error: none", self.lines_())
 
     def test_a_secret_with_the_wrong_mode(self):
         telegram.save_secret(self.secret)

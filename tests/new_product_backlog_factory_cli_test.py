@@ -1155,9 +1155,16 @@ class FactoryTelegramCliTest(_Cli):
         self.assertEqual(lines[-1].split(":")[0], "items")
         self.assertNotIn(TOKEN, "\n".join(lines))
 
+    def put_plist(self):
+        """A reader job's plist: its presence is all `factory status` reads."""
+        agents = self.home / "Library" / "LaunchAgents"
+        agents.mkdir(parents=True)
+        (agents / "com.product-backlog.factory.telegram.plist").write_text("x")
+
     def test_factory_status_names_the_readers_error_and_the_refused_sends(self):
         self.notify("on")
         self.put_secret()
+        self.put_plist()
         (self.machine / "telegram-state.json").write_text(json.dumps(
             {"readerError": {"kind": "unauthorized\x1b[2J", "at": "2026-12-19T09:00:00Z"}}))
         state = self.path.parent / "factory" / "state.json"
@@ -1168,6 +1175,14 @@ class FactoryTelegramCliTest(_Cli):
         self.assertEqual(line, "telegram: on, @factory_test_bot; 1 send refused by Telegram; "
                                "last read error: reading Telegram: x ]0;t; the reader's reads "
                                "fail: unauthorized [2J since 2026-12-19T09:00:00Z")
+
+    def test_factory_status_ignores_a_readers_error_while_no_reader_job_is_installed(self):
+        self.notify("on")
+        self.put_secret()
+        (self.machine / "telegram-state.json").write_text(json.dumps(
+            {"readerError": {"kind": "unauthorized", "at": "2026-12-19T09:00:00Z"}}))
+        line = next(l for l in self.ok("status").splitlines() if l.startswith("telegram:"))
+        self.assertEqual(line, "telegram: on, @factory_test_bot")
 
     def test_factory_status_cleans_the_stop_files_words(self):
         self.ok("enable")

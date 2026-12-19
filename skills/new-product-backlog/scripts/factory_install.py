@@ -345,9 +345,15 @@ def install_reader(run=subprocess.run, home=None, backlog_path=None) -> Path:
 
 def uninstall_reader(run=subprocess.run, home=None) -> bool:
     """Unload the reader's job and remove its plist. True if there was one.
-    The launcher file and the secret stay."""
+    The launcher file and the secret stay. The reader's standing read error
+    is forgotten: with no job, nothing would ever clear it."""
     run(["launchctl", "bootout", f"gui/{os.getuid()}/{READER_LABEL}"],
         capture_output=True, text=True)
+    if telegram.load_reader_state().get("readerError") is not None:
+        try:
+            telegram.update_reader_state(lambda state: state.update(readerError=None))
+        except (OSError, RuntimeError):
+            pass
     try:
         reader_plist_path(home).unlink()
         return True
@@ -360,32 +366,66 @@ READER_ABSENT = "not installed"
 READER_IDLE = "installed but not loaded"
 
 
+SIGTERM = 15
+HEALTHY_STATES = ("running", "spawning")          # a bad last run here is no crash loop
+FAILED_STATES = ("languishing", "SIGKILLed")      # a problem whatever the last run
+
+
 def _job_state(printed) -> tuple:
-    """(state, last exit code) from `launchctl print`'s top-level lines
-    (one tab deep; nested blocks carry states of their own). Either is None
-    when it cannot be read; "(never exited)" is no exit code."""
-    state, code = None, None
+    """(state, last exit code, last terminating signal, its number) from
+    `launchctl print`'s top-level lines (one tab deep; nested blocks carry
+    their own). Each is None when it cannot be read; "(never exited)" is no
+    exit code, and a signal without a number at its end has no number."""
+    state, code, signal, number = None, None, None, None
     for line in printed.splitlines() if isinstance(printed, str) else ():
         if not line.startswith("\t") or line.startswith("\t\t"):
             continue
         name, _, value = line.strip().partition(" = ")
-        if name == "state" and value.strip():
-            state = value.strip()
+        value = value.strip()
+        if name == "state" and value:
+            state = value
         elif name == "last exit code":
-            found = re.match(r"-?\d+", value.strip())
+            found = re.match(r"-?\d+", value)
             code = int(found.group()) if found else None
-    return state, code
+        elif name == "last terminating signal" and value:
+            signal = store.one_line(value, 64)
+            found = re.search(r"(\d+)$", value)
+            number = int(found.group(1)) if found else None
+    return state, code, signal, number
 
 
-def reader_status(run=subprocess.run, home=None) -> str:
-    """The reader job in a few words: READER_ABSENT (launchctl is not
-    asked), READER_LOADED, or what is wrong with it: its plist, launcher,
-    copy of backlog.py or Python, a job launchd does not know, or one that
-    is loaded but not running or whose last run failed (read from
-    `launchctl print`; an output that cannot be read is READER_LOADED)."""
+def _judged(printed, log) -> tuple:
+    """(level, text) for a loaded job from `launchctl print`'s output:
+    "problem" for a job that keeps ending (a state other than running and
+    spawning after a failed run, or languishing or SIGKILLed whatever the
+    run), "note" for a running job whose last run failed (one bad run, as
+    during an upgrade), else ("ok", READER_LOADED). An output that cannot
+    be read is "ok"."""
+    state, code, signal, number = _job_state(printed)
+    if state is None:
+        return "ok", READER_LOADED
+    bad_code = code is not None and code != 0
+    bad_signal = number is not None and number != SIGTERM
+    ending = (f"last exit code {code}" if bad_code
+              else f"last terminating signal {signal}" if bad_signal else None)
+    if state in FAILED_STATES or (ending and state not in HEALTHY_STATES):
+        said = f"state {state}" + (f", {ending}" if ending else "")
+        return "problem", f"keeps ending ({said}); see {log}"
+    if ending and state == "running":
+        last = f"exit code {code}" if bad_code else f"signal {signal}"
+        return "note", f"running; its last run ended with {last}; see {log}"
+    return "ok", READER_LOADED
+
+
+def reader_check(run=subprocess.run, home=None) -> tuple:
+    """(level, text) for the reader job. level is "absent" (READER_ABSENT;
+    launchctl is not asked), "ok" (READER_LOADED), "note" (running, but its
+    last run failed) or "problem": its plist, launcher, copy of backlog.py
+    or Python, a job launchd does not know, or one that keeps ending (read
+    from `launchctl print` by _judged)."""
     target = reader_plist_path(home)
     if not target.exists():
-        return READER_ABSENT
+        return "absent", READER_ABSENT
     try:
         installed = plistlib.loads(target.read_bytes())
         args = installed["ProgramArguments"]
@@ -394,34 +434,51 @@ def reader_status(run=subprocess.run, home=None) -> str:
     except Exception:                       # any damage means "install it again"
         usable = False
     if not usable:
-        return "installed, but its plist cannot be read"
+        return "problem", "installed, but its plist cannot be read"
     try:
         text = Path(args[1]).read_text(encoding="utf-8")
     except OSError:
         text = None
     if text != READER_LAUNCHER_SOURCE:
-        return "installed, but its launcher file is missing or out of date"
+        return "problem", "installed, but its launcher file is missing or out of date"
     if choose_copy(args[3], Path(home) if home is not None else Path.home()) is None:
-        return "installed, but no copy of backlog.py can be found"
+        return "problem", "installed, but no copy of backlog.py can be found"
     if not (os.path.isfile(args[0]) and os.access(args[0], os.X_OK)):
-        return f"installed, but its Python ({args[0]}) no longer exists or cannot be run"
+        return "problem", f"installed, but its Python ({args[0]}) no longer exists or cannot be run"
     try:
         shown = run(["launchctl", "print", f"gui/{os.getuid()}/{READER_LABEL}"],
                     capture_output=True, text=True, timeout=10)
     except subprocess.TimeoutExpired:
-        return "installed, but launchctl print did not answer within 10 seconds"
+        return "problem", "installed, but launchctl print did not answer within 10 seconds"
     except OSError as e:
-        return f"installed, but launchctl could not be run ({e.strerror or type(e).__name__})"
+        return "problem", (f"installed, but launchctl could not be run "
+                           f"({e.strerror or type(e).__name__})")
     if shown.returncode != 0:
-        return READER_IDLE
-    state, code = _job_state(shown.stdout)
-    log = reader_log_path()
-    if state == "not running":
-        exit_ = f"; last exit code {code}" if code is not None else ""
-        return f"loaded but not running{exit_}; see {log}"
-    if state == "running" and code not in (None, 0):
-        return f"running, but its last run ended with exit code {code}; see {log}"
-    return READER_LOADED
+        return "problem", READER_IDLE
+    return _judged(shown.stdout, reader_log_path())
+
+
+def reader_status(run=subprocess.run, home=None) -> str:
+    """The reader job in a few words (reader_check's text)."""
+    return reader_check(run, home)[1]
+
+
+def reader_installed(home=None) -> bool:
+    """Whether the reader job's plist is there (launchctl is not asked)."""
+    return reader_plist_path(home).exists()
+
+
+def reader_error(home=None):
+    """The reader job's standing read error as (kind, "<kind> since <at>"),
+    one line each, or None. None too while no reader job is installed: the
+    tick reads then, and its own readError is the truth."""
+    if not reader_installed(home):
+        return None
+    error = telegram.load_reader_state().get("readerError")
+    if not isinstance(error, dict):
+        return None
+    kind = store.one_line(error.get("kind"), 32)
+    return kind, f"{kind} since {store.one_line(error.get('at'), 32)}"
 
 
 def _telegram_checks(add, path, cfg, config_ok, state, run, home) -> None:
@@ -429,8 +486,10 @@ def _telegram_checks(add, path, cfg, config_ok, state, run, home) -> None:
     secret exists, and the `stop-everywhere` line, when the stop for every
     factory on this computer is set. Neither reaches Telegram. The line
     fails while notify is on and the reader job is installed but not
-    working, or a revoked token shows (`unauthorized` in the reader's
-    state or this project's errors); other standing errors are notes.
+    working or keeps ending, or a revoked token shows (`unauthorized` in
+    the reader's state, read only while the job is installed, or in this
+    project's errors); other standing errors, and a running job's one bad
+    run, are notes.
     Every text read from a file is one line."""
     notify_on = config_ok and cfg["notify"]["telegram"] == "on"
     try:
@@ -448,13 +507,18 @@ def _telegram_checks(add, path, cfg, config_ok, state, run, home) -> None:
         else:
             ok = True
             detail = f"set up for @{store.one_line(secret.get('botUsername')) or 'the bot'}; "
-            job = reader_status(run, home)
-            if job == READER_LOADED:
+            level, job = reader_check(run, home)
+            if level == "ok":
                 detail += "the reader job is loaded"
-            elif job == READER_ABSENT:
+            elif level == "absent":
                 detail += (f"the reader job is {job}: each tick reads instead; answers can "
                            f"take up to {cfg['tickMinutes']} minutes (install it with: "
                            f"backlog.py factory telegram {path} install)")
+            elif level == "note":
+                detail += f"the reader job is {job}"
+            elif job.startswith("keeps ending"):
+                ok = not notify_on
+                detail += f"the reader job {job}"
             else:
                 ok = not notify_on
                 detail += (f"the reader job is not working: {job} (install it again with: "
@@ -472,11 +536,10 @@ def _telegram_checks(add, path, cfg, config_ok, state, run, home) -> None:
                     text = store.one_line(notified[key], 200)
                     detail += f"; {name}: {text}"
                     ok = ok and not text.endswith(": unauthorized")
-            error = telegram.load_reader_state().get("readerError")
-            if isinstance(error, dict):
-                kind = store.one_line(error.get("kind"), 32)
-                detail += f"; the reader's reads fail: {kind} since {store.one_line(error.get('at'), 32)}"
-                ok = ok and kind != "unauthorized"
+            error = reader_error(home)
+            if error is not None:
+                detail += f"; the reader's reads fail: {error[1]}"
+                ok = ok and error[0] != "unauthorized"
             add("telegram", ok, detail)
     stop = store.machine_stopped()
     if stop is not None:
