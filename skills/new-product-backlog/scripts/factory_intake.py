@@ -31,6 +31,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import core
+import factory_decisions as decisions
 import factory_events as events
 import factory_jobs
 import factory_stages as stages
@@ -476,6 +477,9 @@ def _accept(data, item, cfg, now, by, route, groom, root) -> dict:
     if not _waiting(obj):
         raise core.BacklogError(f"{item_id} is not waiting for review (it is at "
                                 f"{obj.get('stage')})")
+    if decisions.TOO_MANY in (obj["review"].get("reasons") or []):
+        raise core.BacklogError(f"{item_id}: this item needs a rewrite: send it back with a "
+                                "note, or remove it")
     record = obj.get("groom")
     if not isinstance(record, dict):
         raise core.BacklogError(f"{item_id} has no groom record to accept; send it back or "

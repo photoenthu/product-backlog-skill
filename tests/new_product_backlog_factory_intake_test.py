@@ -906,6 +906,20 @@ class AcceptTest(Review):
         d = self.add("D", stage="decide")
         self.refused(d, "accept", f"{d} is not waiting for review (it is at decide)")
 
+    def test_a_too_vague_card_cannot_be_accepted_only_sent_back_or_removed(self):
+        a = self.waiting(reasons=("too-many-questions",), pending={})
+        self.refused(a, "accept", f"{a}: this item needs a rewrite: send it back with a "
+                                  "note, or remove it")
+        self.refused(a, "accept", "this item needs a rewrite", route="hands-off")
+        b = self.waiting(reasons=("groom-report", "too-many-questions"))
+        self.refused(b, "accept", "this item needs a rewrite", groom=False)
+        self.review(a, "send-back", note="Split it into the export and the email.")
+        obj = self.item(a)["factory"]
+        self.assertEqual((obj["stage"], obj["concern"]),
+                         ("groom", "Split it into the export and the email."))
+        self.review(b, "remove")
+        self.assertNotIn("factory", self.item(b))
+
     def test_a_stands_with_no_triage_record_is_refused(self):
         a = self.waiting(triage=None, reasons=("groom-report",))
         self.refused(a, "accept", f"{a} has no triage record")

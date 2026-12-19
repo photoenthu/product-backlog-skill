@@ -1,5 +1,5 @@
 # skills/new-product-backlog/scripts/factory_questions.py
-"""The questions stage: the first of the two decision runs. Pure stdlib.
+"""The questions and screen stages: the two decision runs. Pure stdlib.
 
 A read-only run lists the design questions a careful builder would have to
 settle for an item routed needs-decisions. Each is an entry: open (with
@@ -9,10 +9,19 @@ precedent). Code checks every entry and every source; nothing the run says
 is trusted. The entries go on the row as factory.questions, and the item
 moves on to screen, the second run.
 
-Registered as factory_stages.STAGES["questions"] when this module is loaded,
-which factory_stages does at its end, after factory_triage. This module must
-not import factory.py. At load it uses only factory_stages.STAGES;
-everything else is used at call time.
+The screen run sees the item and the entries, and nothing of how they were
+arrived at. It gives one verdict per open entry, per assumption and per
+entry answered by a precedent: ask, assume, answered (with one of the
+entry's options and a source) or drop. Code checks every verdict and every
+source, then factory_decisions builds the decisions and the assumptions
+from the first run's texts and places the item. When no entry needs a
+verdict there is no second run: questions_next places the item itself.
+
+Registered as factory_stages.STAGES["questions"] and STAGES["screen"] when
+this module is loaded, which factory_stages does at its end, after
+factory_triage. This module must not import factory.py. At load it uses
+only core and factory_stages.STAGES; everything else, factory_decisions
+included, is used at call time.
 """
 from __future__ import annotations
 
@@ -20,6 +29,7 @@ import copy
 from pathlib import Path
 
 import core
+import factory_decisions as decisions
 import factory_precedents as precedents
 import factory_stages as stages
 import factory_store as store
@@ -100,6 +110,27 @@ def _door(item: dict, cfg: dict):
     return triage._recorded_door(item.get("factory") or {}) or triage.item_door(item, cfg)
 
 
+def _precedents_payload(backlog_path) -> dict:
+    """{"precedents": the precedents in force, newest first, at most
+    PRECEDENTS_MAX, each cut to PRECEDENT_KEYS}, or, when the file cannot be
+    read, no precedents and "precedentsUnreadable": true."""
+    try:
+        doc = precedents.load(backlog_path)
+    except core.BacklogError:
+        return {"precedents": [], "precedentsUnreadable": True}
+    return {"precedents": [{key: entry.get(key) for key in PRECEDENT_KEYS}
+                           for entry in precedents.in_force(doc)[:PRECEDENTS_MAX]]}
+
+
+def _precedents_doc(backlog_path) -> dict:
+    """The precedents document; an unreadable file is an empty one, so no
+    precedent is in force and a run is never failed for it."""
+    try:
+        return precedents.load(backlog_path)
+    except core.BacklogError:
+        return {"version": precedents.VERSION, "counter": 0, "precedents": []}
+
+
 def questions_input(item, cfg, data, backlog_path) -> dict:
     """What the questions run reads, as input.json: the item as groomed, the
     triage record's findings, the door, the precedents in force (newest
@@ -118,13 +149,7 @@ def questions_input(item, cfg, data, backlog_path) -> dict:
         "profilePath": None,
         "goalsPath": None,
     }
-    try:
-        doc = precedents.load(backlog_path)
-    except core.BacklogError:
-        payload["precedentsUnreadable"] = True
-    else:
-        payload["precedents"] = [{key: entry.get(key) for key in PRECEDENT_KEYS}
-                                 for entry in precedents.in_force(doc)[:PRECEDENTS_MAX]]
+    payload.update(_precedents_payload(backlog_path))
     if (root / stages.PROFILE).is_file():
         payload["profilePath"] = str(root / stages.PROFILE)
     goals = prioritize.goals_path(backlog_path)
@@ -300,31 +325,31 @@ def questions_validate(result, item, data, root, backlog_path) -> list:
 
 # ---- the handler
 
-def _cites_precedent(entry: dict) -> bool:
-    return (entry["kind"] == "answered"
-            and (entry.get("source") or {}).get("kind") == "precedent")
-
-
 def questions_next(item, result, ctx) -> dict:
     """The questions record and the move to screen, from a result that
     passed questions_validate. A file source is stored as the path the
-    validator checked. Runs inside core.write_lock: no git, no lock, no
-    slow work."""
+    validator checked. When no entry needs a verdict there is nothing to
+    screen: the item is placed at once, as after a screen with no verdicts.
+    Runs inside core.write_lock: no git, no lock, no slow work (the
+    precedents file is read when the item is placed at once)."""
     entries = copy.deepcopy(result["entries"])
     for entry in entries:
         source = entry.get("source")
         if isinstance(source, dict) and source.get("kind") == "file":
             source["ref"] = stages.clean_path(source["ref"])
     counts = {kind: sum(1 for e in entries if e["kind"] == kind) for kind in core.ENTRY_KINDS}
-    if not (counts["open"] or counts["assumption"] or any(map(_cites_precedent, entries))):
-        # Nothing to screen: Task 4 places such entries with no screen run.
-        raise core.BacklogError("screening is not built yet")
     record = {"at": store.iso(ctx["now"]), "run": ctx["run"], "entries": entries}
-    return {"stage": "screen", "factory": {"questions": record},
-            "event": ["questions-listed", {"run": ctx["run"], "entries": len(entries),
-                                           "open": counts["open"],
-                                           "assumed": counts["assumption"],
-                                           "answered": counts["answered"]}]}
+    listed = ["questions-listed", {"run": ctx["run"], "entries": len(entries),
+                                   "open": counts["open"], "assumed": counts["assumption"],
+                                   "answered": counts["answered"]}]
+    if any(map(decisions.needs_verdict, entries)):
+        return {"stage": "screen", "factory": {"questions": record}, "event": listed}
+    view = dict(item, factory=dict(item.get("factory") or {}, questions=record))
+    built = decisions.build(entries, [], view, ctx["cfg"],
+                            _precedents_doc(ctx["backlog_path"]), ctx["now"])
+    placed = decisions.place_after_screen(view, built, ctx["cfg"], ctx["now"], ctx["run"])
+    placed["event"] = listed
+    return placed
 
 
 def _questions_spec(item, cfg, result_path) -> dict:
@@ -341,4 +366,198 @@ stages.STAGES["questions"] = {
     "validate": lambda result, item, ctx: questions_validate(result, item, ctx["data"],
                                                              ctx["root"], ctx["backlog_path"]),
     "next": questions_next,
+}
+
+
+# ================================================================ screen ====
+
+SCREEN_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["verdicts"],
+    "properties": {
+        "verdicts": {
+            "type": "array",
+            "maxItems": core.ENTRIES_MAX,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["id", "verdict", "reason"],
+                "properties": {
+                    "id": {"type": "string", "pattern": r"^E([1-9]|1[0-2])$"},
+                    "verdict": {"type": "string", "enum": list(core.SCREEN_VERDICTS)},
+                    "option": _KEY,
+                    "source": copy.deepcopy(QUESTIONS_SCHEMA["properties"]["entries"]["items"]
+                                            ["properties"]["source"]),
+                    "fits": {"type": "boolean"},
+                    "irreversible": {"type": "boolean"},
+                    "reason": _text(core.SCREEN_REASON_MAX),
+                },
+            },
+        },
+    },
+}
+"""The screen result, as the run's --json-schema. Every rule, and every rule
+a schema cannot say, is checked again in screen_validate."""
+
+VERDICT_FIELDS = tuple(SCREEN_SCHEMA["properties"]["verdicts"]["items"]["properties"])
+NO_ENTRIES = "the item has no questions entries to screen"
+
+
+def _entries(item):
+    """The row's questions entries, or None when it has none (a hand edit)."""
+    record = (item.get("factory") or {}).get("questions")
+    entries = record.get("entries") if isinstance(record, dict) else None
+    return entries if isinstance(entries, list) else None
+
+
+def screen_input(item, cfg, data, backlog_path) -> dict:
+    """What the screen run reads, as input.json: the item as groomed, the
+    row's entries as they are, the door, the precedents in force (as the
+    questions run gets them) and on a retry the previous problem. Nothing of
+    how the entries were arrived at. A row without entries raises
+    BacklogError, which the engine counts as a failed attempt."""
+    entries = _entries(item)
+    if entries is None:
+        raise core.BacklogError(NO_ENTRIES)
+    payload = {"item": triage.groomed_item(item), "entries": copy.deepcopy(entries),
+               "door": _door(item, cfg)}
+    payload.update(_precedents_payload(backlog_path))
+    payload.update(stages.previous_problem(item))
+    return payload
+
+
+def _cited_problems(v: dict, entry: dict, label: str) -> list:
+    """A verdict on an entry answered by a precedent: answered, with fits,
+    and the entry's own option and source if it names them."""
+    problems = []
+    if v.get("verdict") != "answered":
+        problems.append(f"{label}.verdict: must be answered for an entry that cites a "
+                        "precedent")
+    if not isinstance(v.get("fits"), bool):
+        problems.append(f"{label}.fits: must be true or false")
+    if "option" in v and v["option"] != entry.get("recommended"):
+        problems.append(f"{label}.option: must be the entry's own "
+                        f"({entry.get('recommended')}) or left out")
+    if "source" in v and v["source"] != entry.get("source"):
+        problems.append(f"{label}.source: must be the entry's own or left out")
+    return problems
+
+
+def _choice_problems(v: dict, entry: dict, label: str, root, ids, cited) -> list:
+    """A verdict on an open entry or an assumption. Answered names one of the
+    entry's options and a real source; no other verdict names either, and
+    none says fits."""
+    problems = []
+    if "fits" in v:
+        problems.append(f"{label}.fits: only for an entry that cites a precedent")
+    kind = v.get("verdict")
+    if kind == "answered":
+        keys = [o.get("key") for o in entry.get("options") or [] if isinstance(o, dict)]
+        if v.get("option") not in keys:
+            problems.append(f"{label}.option: must be one of {', '.join(keys)}")
+        if "source" not in v:
+            problems.append(f"{label}.source: required")
+        else:
+            problems.extend(_source_problems(v["source"], root, ids, cited,
+                                             f"{label}.source"))
+    elif kind in core.SCREEN_VERDICTS:
+        for key in ("option", "source"):
+            if key in v:
+                problems.append(f"{label}.{key}: not allowed for verdict {kind}")
+    return problems
+
+
+def _verdict_problems(v, n: int, needing: dict, seen: set, root, ids, cited) -> list:
+    label = f"verdicts[{n}]"
+    if not isinstance(v, dict):
+        return [f"{label}: must be an object"]
+    vid = v.get("id")
+    if not (isinstance(vid, str) and vid in needing):
+        return [f"{label}.id: {vid!r} is not an entry that needs a verdict"]
+    if vid in seen:
+        return [f"{label}.id: {vid} has a verdict already"]
+    seen.add(vid)
+    unknown = sorted(str(k) for k in v if k not in VERDICT_FIELDS)
+    if unknown:
+        return [f"{label}: unknown field(s): " + ", ".join(unknown)]
+    problems = []
+    if v.get("verdict") not in core.SCREEN_VERDICTS:
+        problems.append(f"{label}.verdict: must be one of {', '.join(core.SCREEN_VERDICTS)}")
+    found = _line_problem(v.get("reason"), core.SCREEN_REASON_MAX, f"{label}.reason")
+    if found:
+        problems.append(found)
+    if "irreversible" in v and not isinstance(v["irreversible"], bool):
+        problems.append(f"{label}.irreversible: must be true or false")
+    entry = needing[vid]
+    if decisions.cites_precedent(entry):
+        problems.extend(_cited_problems(v, entry, label))
+    else:
+        problems.extend(_choice_problems(v, entry, label, root, ids, cited))
+    return problems
+
+
+def screen_validate(result, item, data, root, backlog_path) -> list:
+    """Problems with a screen result, checked against the row's entries, the
+    backlog, the repository at `root` and the precedents file: no unknown
+    key, exactly one verdict for every entry that needs one and none for any
+    other, a reason on one plain line, and for answered one of the entry's
+    options and a source that is real (a precedent in force). A verdict on
+    an entry answered by a precedent is answered, with fits. A git that
+    fails makes a problem, never a raise."""
+    if not isinstance(result, dict):
+        return ["the result must be an object"]
+    problems = []
+    unknown = sorted(str(k) for k in result if k not in SCREEN_SCHEMA["properties"])
+    if unknown:
+        problems.append("unknown field(s): " + ", ".join(unknown))
+    if "verdicts" not in result:
+        return problems + ["verdicts: required"]
+    verdicts = result["verdicts"]
+    if not isinstance(verdicts, list):
+        return problems + ["verdicts: must be a list"]
+    entries = _entries(item)
+    if entries is None:
+        return problems + [NO_ENTRIES]
+    needing = {e["id"]: e for e in entries if isinstance(e, dict) and isinstance(e.get("id"), str)
+               and decisions.needs_verdict(e)}
+    ids = {other.get("id"): other for other in data["items"]}
+    cited, seen = _Precedents(backlog_path), set()
+    for n, v in enumerate(verdicts):
+        problems.extend(_verdict_problems(v, n, needing, seen, root, ids, cited))
+    missing = [eid for eid in needing if eid not in seen]
+    if missing:
+        problems.append("verdicts: no verdict for " + ", ".join(missing))
+    return problems
+
+
+def screen_next(item, result, ctx) -> dict:
+    """The decisions, the assumptions and the item's next stage, from a
+    result that passed screen_validate and the entries on the row as it is
+    re-read for the write. A precedent retired since the check, or a
+    precedents file that cannot be read, suggests and settles nothing.
+    Runs inside core.write_lock: no git, no lock, no slow work."""
+    entries = _entries(item)
+    if entries is None:
+        raise core.BacklogError(NO_ENTRIES)
+    built = decisions.build(entries, result["verdicts"], item, ctx["cfg"],
+                            _precedents_doc(ctx["backlog_path"]), ctx["now"])
+    return decisions.place_after_screen(item, built, ctx["cfg"], ctx["now"], ctx["run"],
+                                        verdicts=result["verdicts"])
+
+
+def _screen_spec(item, cfg, result_path) -> dict:
+    text = stages.prompt("screen").replace("{input}",
+                                           str(Path(result_path).parent / "input.json"))
+    return stages.stage_spec(cfg, "screen", text, jsonSchema=SCREEN_SCHEMA)
+
+
+stages.STAGES["screen"] = {
+    "context": True,
+    "input": lambda item, cfg, data, ctx: screen_input(item, cfg, data, ctx["backlog_path"]),
+    "spec": _screen_spec,
+    "result": "structured",
+    "validate": lambda result, item, ctx: screen_validate(result, item, ctx["data"],
+                                                          ctx["root"], ctx["backlog_path"]),
+    "next": screen_next,
 }

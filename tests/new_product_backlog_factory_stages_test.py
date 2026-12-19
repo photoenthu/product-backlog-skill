@@ -46,7 +46,7 @@ def config(**modes):
 
 class RegistryTest(unittest.TestCase):
     def test_the_prioritize_job_is_registered_and_factory_uses_the_registries(self):
-        self.assertEqual(list(stages.STAGES), ["groom", "triage", "questions"])
+        self.assertEqual(list(stages.STAGES), ["groom", "triage", "questions", "screen"])
         self.assertEqual(list(stages.JOBS), ["prioritize"])
         self.assertIs(factory.JOBS, stages.JOBS)
         self.assertIs(factory.STAGES, stages.STAGES)
@@ -2380,6 +2380,37 @@ class GroomNextTest(GroomRepo):
                     else:
                         self.assertNotIn("review", answer["factory"])
                     self.apply(answer)          # the core accepts what it wrote
+
+    def test_a_regroom_clears_the_decision_records_and_keeps_too_vague(self):
+        new = self.commit("src/report.py", "x\n", "export the report")
+        parts = [{"name": "One", "description": "1."}, {"name": "Two", "description": "2."}]
+        results = [stands(), stands(verdict="revise", changes={"name": "N"}),
+                   {"verdict": "retire", "summary": "Gone.", "evidence": []},
+                   {"verdict": "split", "summary": "Two.", "evidence": [], "parts": parts},
+                   {"verdict": "merge", "summary": "Same.", "evidence": [],
+                    "duplicateOf": self.b},
+                   {"verdict": "done", "summary": "Built.", "evidence": [], "commit": new}]
+        records = {"questions": {"at": at(GNOW), "run": "r-q", "screenedAt": at(GNOW),
+                                 "screenRun": "r-s", "asked": 0, "assumed": 1, "answered": 0,
+                                 "dropped": 0},
+                   "decisions": [], "confirmedAt": at(GNOW),
+                   "assumptions": [{"question": "Who?", "answer": "Admins.", "source": None}]}
+        for mode in ("on", "report"):
+            for result in results:
+                with self.subTest(mode=mode, verdict=result["verdict"]):
+                    self.at_groom(tooVague=1, concern="Too many questions.", **records)
+                    answer = self.next(result, mode=mode)
+                    for key in ("questions", "decisions", "assumptions", "confirmedAt"):
+                        self.assertIn(key, answer["factory"])
+                        self.assertIsNone(answer["factory"][key])
+                    self.assertNotIn("tooVague", answer["factory"])
+                    obj = self.apply(answer)["factory"]
+                    for key in ("questions", "decisions", "assumptions", "confirmedAt"):
+                        self.assertNotIn(key, obj)
+                    self.assertEqual(obj["tooVague"], 1)
+                    data = self.data()
+                    core.edit_item(data, self.a, status="new")
+                    core.save(self.path, data)
 
     def test_place_after_groom_reads_the_stored_record(self):
         record = {"at": at(GNOW), "run": "r", "verdict": "retire", "summary": "s"}

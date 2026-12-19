@@ -611,14 +611,46 @@ class NextTest(Backlog):
         self.assertEqual(placed["stage"], "screen")
         self.assertEqual(placed["event"][1]["answered"], 1)
 
-    def test_nothing_to_screen_is_not_built_yet(self):
-        # Task 4 replaces this test: such entries are placed with no screen run.
+    def test_nothing_to_screen_is_placed_with_no_second_run(self):
         self.at_questions()
-        for entries in ([], [answered_entry(1)]):
-            with self.subTest(entries=entries):
-                with self.assertRaises(core.BacklogError) as caught:
-                    self.next({"entries": entries})
-                self.assertEqual(str(caught.exception), "screening is not built yet")
+        for mode, stage in (("on", "build"), ("report", "decide")):
+            with self.subTest(mode=mode):
+                placed = stages.STAGES["questions"]["next"](
+                    self.item(), {"entries": [answered_entry(1, ref="src/report.py:3")]},
+                    self.ctx(mode))
+                self.assertEqual(placed["stage"], stage)
+                self.assertEqual(placed["event"][0], "questions-listed")
+                self.assertEqual([e[0] for e in placed["events"]], ["questions-screened"])
+                record = placed["factory"]["questions"]
+                self.assertEqual(record, {"at": at(NOW), "run": self.RUN,
+                                          "screenedAt": at(NOW), "screenRun": self.RUN,
+                                          "asked": 0, "assumed": 0, "answered": 1,
+                                          "dropped": 0})
+                self.assertEqual(placed["factory"]["assumptions"], [{
+                    "question": "Where does the export live?",
+                    "answer": "Beside the report module.",
+                    "source": {"kind": "file", "ref": "src/report.py"}}])
+                self.assertEqual(placed["factory"]["decisions"], [])
+                if mode == "on":
+                    self.assertIn("Assumptions:\n- Where does the export live? Assumed: "
+                                  "Beside the report module. (file src/report.py)",
+                                  placed["edits"]["description"])
+                else:
+                    self.assertNotIn("edits", placed)
+                item = self.apply(placed)
+                self.assertEqual(item["factory"]["stage"], stage)
+                self.at_questions()
+        placed = self.next({"entries": []})
+        self.assertEqual((placed["stage"], placed["factory"]["questions"]["asked"]),
+                         ("build", 0))
+        self.assertNotIn("edits", placed)
+
+    def test_nothing_to_screen_survives_an_unreadable_precedents_file(self):
+        self.at_questions()
+        store.ensure_dir(self.path)
+        store.precedents_path(self.path).write_text("not json")
+        placed = self.next({"entries": [answered_entry(1)]})
+        self.assertEqual(placed["stage"], "build")
 
     def test_next_runs_no_git_and_takes_no_lock(self):
         self.at_questions()
@@ -693,6 +725,456 @@ class TickTest(Backlog):
         self.assertEqual(self.tick()["result"], "invalid-result")
         obj = self.item()["factory"]
         self.assertEqual((obj["stage"], obj["attempts"]), ("questions", {"questions": 1}))
+
+
+# ================================================================ screen ====
+
+SPEC = REPO / "docs" / "superpowers" / "specs" / "2026-12-17-factory-decisions-design.md"
+
+
+def _rows(text, first_cells):
+    """The table lines of `text` whose first cell is one of `first_cells`."""
+    found = {}
+    for line in text.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if line.lstrip().startswith("|") and cells and cells[0] in first_cells:
+            found[cells[0]] = line.strip()
+    return found
+
+
+def cited_entry(n=1, pid="D-001", **over):
+    return answered_entry(n, kind="precedent", ref=pid, options=options(3), recommended="b",
+                          **over)
+
+
+def verdict(n, kind, reason="It matters to the build.", **over):
+    v = {"id": f"E{n}", "verdict": kind, "reason": reason}
+    v.update(over)
+    return v
+
+
+class ScreenSchemaTest(unittest.TestCase):
+    def test_the_schema_holds_one_verdict_per_entry_and_refuses_other_fields(self):
+        s = questions.SCREEN_SCHEMA
+        self.assertFalse(s["additionalProperties"])
+        self.assertEqual(s["required"], ["verdicts"])
+        items = s["properties"]["verdicts"]
+        self.assertEqual(items["maxItems"], core.ENTRIES_MAX)
+        v = items["items"]
+        self.assertFalse(v["additionalProperties"])
+        self.assertEqual(v["required"], ["id", "verdict", "reason"])
+        p = v["properties"]
+        self.assertEqual(set(p), {"id", "verdict", "option", "source", "fits", "irreversible",
+                                  "reason"})
+        self.assertEqual(p["verdict"]["enum"], ["ask", "assume", "answered", "drop"])
+        self.assertEqual(p["option"]["enum"], list(core.OPTION_KEYS))
+        self.assertEqual(p["reason"]["maxLength"], 200)
+        self.assertEqual((p["fits"], p["irreversible"]), ({"type": "boolean"},) * 2)
+        self.assertFalse(p["source"]["additionalProperties"])
+        self.assertEqual(p["source"]["required"], ["kind", "ref"])
+        self.assertEqual(p["source"]["properties"]["kind"]["enum"], list(core.SOURCE_KINDS))
+
+    def test_the_prompt_names_every_field_and_every_enum_value(self):
+        text = stages.prompt("screen")
+        names, enums = set(), set()
+        walk(questions.SCREEN_SCHEMA, names, enums)
+        self.assertEqual(names, {"verdicts", "id", "verdict", "option", "source", "kind", "ref",
+                                 "fits", "irreversible", "reason"})
+        self.assertEqual(enums, set(core.SCREEN_VERDICTS + core.SOURCE_KINDS
+                                    + core.OPTION_KEYS))
+        for name in names | enums:
+            self.assertIn(f"`{name}`", text)
+        self.assertIn("{input}", text)
+        self.assertIn("input.json", text)
+        self.assertNotIn("—", text)               # no em dash
+
+    def test_the_prompt_holds_the_spec_table_and_the_ask_row_word_for_word(self):
+        keys = {"Verdict", "`ask`", "`assume`", "`answered`", "`drop`"}
+        spec = _rows(SPEC.read_text(encoding="utf-8"), keys)
+        self.assertEqual(len(spec), 5)
+        self.assertIn("All of these hold: it bears on this item; nothing citable answers it",
+                      spec["`ask`"])
+        prompt = _rows(stages.prompt("screen"), keys)
+        self.assertEqual(prompt["`ask`"], spec["`ask`"])
+        self.assertEqual(prompt, spec)
+
+    def test_the_prompt_carries_the_front_half_sentences_and_its_rules(self):
+        text = " ".join(stages.prompt("screen").split())
+        self.assertIn(DATA_SENTENCE, text)
+        self.assertIn(STORED_SENTENCE, text)
+        for key in ("item", "entries", "door", "precedents", "precedentsUnreadable",
+                    "previousProblem"):
+            self.assertIn(f"`{key}`", text)
+        for words in ("Look for a source before you say `ask`",
+                      "the same question in substance", "You may not rewrite a question",
+                      "single line", "no code", "Change nothing."):
+            self.assertIn(words, text)
+
+    def test_the_handler_is_a_read_only_structured_run_on_the_screen_settings(self):
+        h = stages.STAGES["screen"]
+        self.assertEqual((h["result"], h["context"]), ("structured", True))
+        self.assertEqual(set(h), {"context", "input", "spec", "result", "validate", "next"})
+        spec = h["spec"]({"id": "BL-001"}, config(questions="on"),
+                         Path("/x/runs/r-2/result.json"))
+        self.assertEqual((spec["tools"], spec["noSkills"], spec["model"]),
+                         ("Read,Grep,Glob", True, "opus"))
+        self.assertIs(spec["jsonSchema"], questions.SCREEN_SCHEMA)
+        self.assertIn("/x/runs/r-2/input.json", spec["prompt"])
+        self.assertNotIn("{input}", spec["prompt"])
+        self.assertEqual((spec["maxTurns"], spec["maxBudgetUsd"], spec["timeoutSeconds"]),
+                         (40, 1.0, 900))
+
+    def test_screen_runs_when_questions_is_not_off(self):
+        self.assertNotIn("screen", stages.switched_on(config(), stages.STAGES))
+        for mode in ("report", "on"):
+            self.assertIn("screen", stages.switched_on(config(questions=mode), stages.STAGES))
+
+
+class Screen(Backlog):
+    def at_screen(self, entries, **extra):
+        self.put(dict({"stage": "screen", "stageSince": at(NOW - timedelta(minutes=10)),
+                       "attempts": {}, "selectedAt": at(NOW - timedelta(hours=3)),
+                       "groom": groom_record(), "triage": triage_record(),
+                       "questions": {"at": at(NOW - timedelta(minutes=10)), "run": "r-q",
+                                     "entries": copy.deepcopy(entries)}}, **extra))
+
+    def screen_validate(self, result):
+        return questions.screen_validate(result, self.item(), self.data(), self.root,
+                                         self.path)
+
+
+class ScreenInputTest(Screen):
+    def test_the_input_holds_the_item_the_entries_the_door_and_the_precedents(self):
+        pid = self.precedent()
+        entries = [open_entry(1), answered_entry(2), cited_entry(3, pid)]
+        self.at_screen(entries)
+        payload = questions.screen_input(self.item(), config(), self.data(), self.path)
+        self.assertEqual(set(payload), {"item", "entries", "door", "precedents"})
+        self.assertEqual(payload["item"], {k: self.item().get(k) for k in core.ITEM_KEYS})
+        self.assertEqual(payload["entries"], entries)
+        self.assertIsNone(payload["door"])
+        self.assertEqual(payload["precedents"], [{"id": pid, "question": "Which format?",
+                                                  "answer": "CSV", "note": None,
+                                                  "item": self.b}])
+        json.dumps(payload, allow_nan=False)
+
+    def test_the_door_unreadable_precedents_and_a_retry_are_passed_on(self):
+        door = {"name": "money", "matched": 'word "invoice" in the name'}
+        self.at_screen([open_entry(1)], triage=triage_record(door=door),
+                       lastError="verdicts: no verdict for E1", attempts={"screen": 1})
+        store.ensure_dir(self.path)
+        store.precedents_path(self.path).write_text("not json")
+        payload = questions.screen_input(self.item(), config(), self.data(), self.path)
+        self.assertEqual(payload["door"], door)
+        self.assertIs(payload["precedentsUnreadable"], True)
+        self.assertEqual(payload["previousProblem"], "verdicts: no verdict for E1")
+
+    def test_a_row_without_entries_cannot_be_screened(self):
+        self.at_screen([open_entry(1)])
+        obj = dict(self.item()["factory"], questions={"at": at(NOW), "run": "r-q"})
+        self.put(obj)
+        with self.assertRaises(core.BacklogError):
+            questions.screen_input(self.item(), config(), self.data(), self.path)
+        ctx = {"backlog_path": self.path}
+        with self.assertRaises(core.BacklogError):
+            stages.STAGES["screen"]["input"](self.item(), config(), self.data(), ctx)
+
+
+class ScreenValidateTest(Screen):
+    def setUp(self):
+        super().setUp()
+        self.head = self.repo()
+        self.pid = self.precedent()
+        self.entries = [open_entry(1), open_entry(2, kind="assumption", options=options(3)),
+                        answered_entry(3), cited_entry(4, self.pid), open_entry(5)]
+        self.at_screen(self.entries)
+
+    def good(self):
+        return {"verdicts": [
+            verdict(1, "ask", irreversible=True),
+            verdict(2, "answered", option="c", source={"kind": "commit", "ref": self.head}),
+            verdict(4, "answered", fits=False),
+            verdict(5, "drop")]}
+
+    def problems_with(self, n, **change):
+        result = self.good()
+        for v in result["verdicts"]:
+            if v["id"] == f"E{n}":
+                for key, value in change.items():
+                    if value is None:
+                        v.pop(key, None)
+                    else:
+                        v[key] = value
+        return self.screen_validate(result)
+
+    def test_a_good_result_has_no_problem(self):
+        self.assertEqual(self.screen_validate(self.good()), [])
+        result = self.good()
+        result["verdicts"][2].update(option="b", source={"kind": "precedent", "ref": self.pid})
+        result["verdicts"][1] = verdict(2, "answered", option="a",
+                                        source={"kind": "file", "ref": "src/report.py:4"})
+        result["verdicts"][3] = verdict(5, "answered", option="b",
+                                        source={"kind": "precedent", "ref": self.pid})
+        self.assertEqual(self.screen_validate(result), [])
+        for kind, ref in (("item", self.b), ("file", "src/report.py")):
+            result["verdicts"][3]["source"] = {"kind": kind, "ref": ref}
+            self.assertEqual(self.screen_validate(result), [])
+
+    def test_unknown_keys_are_refused_at_every_level(self):
+        self.assertEqual(self.screen_validate("no"), ["the result must be an object"])
+        self.assertEqual(self.screen_validate({}), ["verdicts: required"])
+        self.assertEqual(self.screen_validate({"verdicts": {}}), ["verdicts: must be a list"])
+        result = dict(self.good(), extra=1)
+        self.assertEqual(self.screen_validate(result), ["unknown field(s): extra"])
+        self.assertEqual(self.problems_with(1, colour="red"),
+                         ["verdicts[0]: unknown field(s): colour"])
+        self.assertEqual(self.problems_with(2, source={"kind": "file", "ref": "src/report.py",
+                                                       "line": 3}),
+                         ["verdicts[1].source: must have exactly kind and ref"])
+        result = self.good()
+        result["verdicts"][0] = "ask"
+        self.assertEqual(self.screen_validate(result), ["verdicts[0]: must be an object",
+                                                        "verdicts: no verdict for E1"])
+
+    def test_each_entry_that_needs_one_gets_exactly_one_verdict(self):
+        result = self.good()
+        result["verdicts"].append(verdict(3, "drop"))
+        self.assertEqual(self.screen_validate(result),
+                         ["verdicts[4].id: 'E3' is not an entry that needs a verdict"])
+        result = self.good()
+        result["verdicts"].append(verdict(9, "drop"))
+        self.assertEqual(self.screen_validate(result),
+                         ["verdicts[4].id: 'E9' is not an entry that needs a verdict"])
+        result = self.good()
+        result["verdicts"].append(verdict(5, "ask"))
+        self.assertEqual(self.screen_validate(result),
+                         ["verdicts[4].id: E5 has a verdict already"])
+        result = self.good()
+        del result["verdicts"][3]
+        del result["verdicts"][0]
+        self.assertEqual(self.screen_validate(result), ["verdicts: no verdict for E1, E5"])
+
+    def test_the_verdict_and_the_reason_are_checked(self):
+        self.assertEqual(self.problems_with(1, verdict="maybe"),
+                         ["verdicts[0].verdict: must be one of ask, assume, answered, drop"])
+        self.assertEqual(self.problems_with(1, reason=None),
+                         ["verdicts[0].reason: must be a non-empty text"])
+        self.assertEqual(self.problems_with(1, reason="r" * 201),
+                         ["verdicts[0].reason: must be at most 200 characters, not 201"])
+        for bad in ("one\ntwo", "one two", "a \x1b[2J b", "see ```x```"):
+            with self.subTest(reason=bad):
+                problems = self.problems_with(1, reason=bad)
+                self.assertEqual(len(problems), 1)
+                self.assertTrue(problems[0].startswith("verdicts[0].reason: must"), problems)
+        self.assertEqual(self.problems_with(1, irreversible="yes"),
+                         ["verdicts[0].irreversible: must be true or false"])
+
+    def test_answered_needs_one_of_the_entrys_options_and_a_real_source(self):
+        self.assertEqual(self.problems_with(2, option="d"),
+                         ["verdicts[1].option: must be one of a, b, c"])
+        self.assertEqual(self.problems_with(2, option=None),
+                         ["verdicts[1].option: must be one of a, b, c"])
+        self.assertEqual(self.problems_with(2, source=None),
+                         ["verdicts[1].source: required"])
+        self.assertEqual(self.problems_with(2, source={"kind": "file", "ref": "src/gone.py"}),
+                         ["verdicts[1].source.ref: src/gone.py does not exist"])
+        self.assertEqual(self.problems_with(2, source={"kind": "item", "ref": "BL-099"}),
+                         ["verdicts[1].source.ref: 'BL-099' is not in the backlog"])
+        self.assertEqual(self.problems_with(2, source={"kind": "commit", "ref": "1234567"}),
+                         ["verdicts[1].source.ref: commit 1234567 was not found in the "
+                          "repository"])
+        precedents.retire(self.path, self.pid, NOW)
+        self.assertEqual(self.problems_with(2, source={"kind": "precedent", "ref": self.pid}),
+                         [f"verdicts[1].source.ref: precedent {self.pid} is retired"])
+
+    def test_option_source_and_fits_only_where_they_mean_something(self):
+        self.assertEqual(self.problems_with(1, option="a"),
+                         ["verdicts[0].option: not allowed for verdict ask"])
+        self.assertEqual(self.problems_with(5, source={"kind": "file", "ref": "src/report.py"}),
+                         ["verdicts[3].source: not allowed for verdict drop"])
+        self.assertEqual(self.problems_with(1, fits=True),
+                         ["verdicts[0].fits: only for an entry that cites a precedent"])
+
+    def test_an_entry_citing_a_precedent_takes_only_answered_with_fits(self):
+        for kind in ("ask", "assume", "drop"):
+            with self.subTest(kind=kind):
+                self.assertEqual(self.problems_with(4, verdict=kind),
+                                 ["verdicts[2].verdict: must be answered for an entry that "
+                                  "cites a precedent"])
+        self.assertEqual(self.problems_with(4, fits=None),
+                         ["verdicts[2].fits: must be true or false"])
+        self.assertEqual(self.problems_with(4, fits="no"),
+                         ["verdicts[2].fits: must be true or false"])
+        self.assertEqual(self.problems_with(4, option="a"),
+                         ["verdicts[2].option: must be the entry's own (b) or left out"])
+        self.assertEqual(self.problems_with(4, source={"kind": "file", "ref": "src/report.py"}),
+                         ["verdicts[2].source: must be the entry's own or left out"])
+
+    def test_a_row_without_entries_has_nothing_to_screen(self):
+        self.put(dict(self.item()["factory"], questions={"at": at(NOW), "run": "r-q"}))
+        self.assertEqual(self.screen_validate({"verdicts": []}),
+                         ["the item has no questions entries to screen"])
+
+
+class ScreenNextTest(Screen):
+    RUN = "20261220T150000Z-screen-BL-001"
+
+    def ctx(self, mode="report"):
+        return {"cfg": config(questions=mode), "data": self.data(), "backlog_path": self.path,
+                "root": self.root, "now": NOW, "run": self.RUN}
+
+    def next(self, result, mode="report"):
+        return stages.STAGES["screen"]["next"](self.item(), result, self.ctx(mode))
+
+    def test_next_builds_the_decisions_and_waits_at_decide(self):
+        pid = self.precedent()
+        entries = [open_entry(1), answered_entry(2), cited_entry(3, pid)]
+        self.at_screen(entries)
+        placed = self.next({"verdicts": [verdict(1, "ask", reason="It changes the build."),
+                                         verdict(3, "answered", fits=True)]})
+        self.assertEqual(placed["stage"], "decide")
+        f = placed["factory"]
+        self.assertEqual([d["id"] for d in f["decisions"]], ["Q1", "Q2"])
+        self.assertEqual(f["decisions"][1]["suggested"], {"precedent": pid, "option": "b",
+                                                          "fits": True})
+        self.assertEqual(f["questions"], {
+            "at": at(NOW - timedelta(minutes=10)), "run": "r-q", "screenedAt": at(NOW),
+            "screenRun": self.RUN, "asked": 2, "assumed": 0, "answered": 1, "dropped": 0})
+        screened = placed["events"][0]
+        self.assertEqual(screened[0], "questions-screened")
+        self.assertEqual(screened[1]["verdicts"], [
+            {"entry": "E1", "verdict": "ask", "reason": "It changes the build."},
+            {"entry": "E3", "verdict": "answered", "reason": "It matters to the build."}])
+        # No text the screen wrote reaches the row.
+        self.assertNotIn("It changes the build.", json.dumps(f))
+        data = self.data()
+        core.set_factory(data, self.a, factory._entered(self.item()["factory"], "decide",
+                                                        f, NOW))
+        core.save(self.path, data)
+        self.assertEqual(self.item()["factory"]["decisions"], f["decisions"])
+
+    def test_on_settles_by_precedent_and_moves_to_build(self):
+        pid = self.precedent()
+        self.at_screen([cited_entry(1, pid)])
+        placed = self.next({"verdicts": [verdict(1, "answered", fits=True)]}, mode="on")
+        self.assertEqual(placed["stage"], "build")
+        self.assertIn(f"(precedent {pid})", placed["edits"]["description"])
+
+    def test_an_unreadable_precedents_file_suggests_nothing(self):
+        self.at_screen([cited_entry(1, "D-001")])
+        store.ensure_dir(self.path)
+        store.precedents_path(self.path).write_text("not json")
+        placed = self.next({"verdicts": [verdict(1, "answered", fits=True)]}, mode="on")
+        self.assertEqual(placed["stage"], "decide")
+        self.assertNotIn("suggested", placed["factory"]["decisions"][0])
+
+    def test_a_row_without_entries_fails_the_attempt(self):
+        self.at_screen([open_entry(1)])
+        self.put(dict(self.item()["factory"], questions={"at": at(NOW), "run": "r-q"}))
+        with self.assertRaises(core.BacklogError):
+            self.next({"verdicts": [verdict(1, "ask")]})
+
+    def test_next_runs_no_git_and_takes_no_lock(self):
+        self.at_screen([open_entry(1)])
+        ctx = self.ctx()
+        with mock.patch.object(core, "write_lock", side_effect=AssertionError("lock")), \
+                mock.patch("subprocess.run", side_effect=AssertionError("git")):
+            placed = stages.STAGES["screen"]["next"](
+                self.item(), {"verdicts": [verdict(1, "ask")]}, ctx)
+        self.assertEqual(placed["stage"], "decide")
+
+
+class ScreenTickTest(TickTest):
+    """Both runs through the production registry, a fake runner answering by
+    the schema it is given."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo()
+        self.screen = {"verdicts": [verdict(1, "ask")]}
+
+    def runner(self, spec, on_start=None, on_heartbeat=None):
+        self.specs.append(spec)
+        self.inputs.append(json.loads((Path(spec["resultPath"]).parent / "input.json")
+                                      .read_text()))
+        if spec["jsonSchema"] is questions.SCREEN_SCHEMA:
+            return good(self.screen)
+        return good(self.answer)
+
+    def tick_at(self, minutes):
+        return factory.tick(self.path, runner=self.runner, now=NOW + timedelta(minutes=minutes),
+                            jobs={})
+
+    def test_report_lists_screens_and_waits_at_decide(self):
+        self.set_mode("report")
+        self.at_questions()
+        self.answer = {"entries": [open_entry(1), answered_entry(2)]}
+        first = self.tick_at(0)
+        self.assertEqual((first["stage"], first["result"]), ("questions", "ok"))
+        self.assertEqual(self.item()["factory"]["stage"], "screen")
+        second = self.tick_at(1)
+        self.assertEqual((second["stage"], second["result"]), ("screen", "ok"))
+        self.assertIs(self.specs[1]["jsonSchema"], questions.SCREEN_SCHEMA)
+        self.assertEqual(self.inputs[1]["entries"], self.answer["entries"])
+        obj = self.item()["factory"]
+        self.assertEqual(obj["stage"], "decide")
+        self.assertEqual([d["question"] for d in obj["decisions"]],
+                         ["Which format does the export use?"])
+        self.assertEqual(obj["assumptions"][0]["source"], {"kind": "file",
+                                                           "ref": "src/report.py"})
+        self.assertNotIn("entries", obj["questions"])
+        self.assertEqual(obj["questions"]["screenRun"], second["run"])
+        types = [e["type"] for e in events.recent(self.path, 50)]
+        for kind in ("questions-listed", "questions-screened", "decision-raised"):
+            self.assertIn(kind, types)
+        self.assertEqual(self.tick_at(2)["outcome"], "idle")
+        self.assertEqual(len(self.specs), 2)
+
+    def test_on_with_nothing_open_goes_straight_to_build_with_both_sections(self):
+        self.set_mode("on")
+        pid = self.precedent()
+        self.at_questions()
+        self.answer = {"entries": [cited_entry(1, pid), open_entry(2)]}
+        self.screen = {"verdicts": [verdict(1, "answered", fits=True), verdict(2, "assume")]}
+        self.tick_at(0)
+        self.assertEqual(self.tick_at(1)["result"], "ok")
+        item = self.item()
+        self.assertEqual(item["factory"]["stage"], "build")
+        self.assertIn("Decisions:\n- Where does the export live? Answer: Option b. The build "
+                      f"does b. (precedent {pid})", item["description"])
+        self.assertIn("Assumptions:\n- Which format does the export use? Assumed: Option a. "
+                      "The build does a. (no source)", item["description"])
+        self.assertEqual(stages.without_brief(item["description"]), "Export the weekly report.")
+        settled = [e for e in events.recent(self.path, 50) if e["type"] == "decision-settled"]
+        self.assertEqual((settled[0]["item"], settled[0]["precedent"]), (self.a, pid))
+
+    def test_a_screen_that_fails_its_checks_costs_one_attempt(self):
+        self.set_mode("on")
+        self.at_questions()
+        self.tick_at(0)
+        self.screen = {"verdicts": []}
+        self.assertEqual(self.tick_at(1)["result"], "invalid-result")
+        obj = self.item()["factory"]
+        self.assertEqual((obj["stage"], obj["attempts"].get("screen")), ("screen", 1))
+        self.assertIn("no verdict for E1", obj["lastError"])
+
+    def test_too_many_questions_twice_reaches_the_operator(self):
+        self.set_mode("on")
+        self.at_questions()
+        self.answer = {"entries": [open_entry(n) for n in range(1, 7)]}
+        self.screen = {"verdicts": [verdict(n, "ask") for n in range(1, 7)]}
+        self.tick_at(0)
+        self.tick_at(1)
+        obj = self.item()["factory"]
+        self.assertEqual((obj["stage"], obj["tooVague"]), ("groom", 1))
+        self.assertIn("would have to ask 6 questions", obj["concern"])
+        self.at_questions(tooVague=1)
+        self.tick_at(2)
+        self.tick_at(3)
+        obj = self.item()["factory"]
+        self.assertEqual((obj["stage"], obj["review"]["reasons"]),
+                         ("decide", ["too-many-questions"]))
+        self.assertEqual(len(obj["questions"]["tooMany"]), 6)
 
 
 # ------------------------------------------------------- doors.word_match ----

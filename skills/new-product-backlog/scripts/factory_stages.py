@@ -1352,8 +1352,10 @@ def groom_next(item, result, ctx) -> dict:
     groom_validate. Mode on applies the additive part (the brief in the
     description, added dependencies, one notes line, and for a done the
     shipped status with its commit); everything else waits in the record's
-    pending. Mode report applies nothing. The concern is cleared. Runs inside
-    core.write_lock: no git, no lock, no slow work.
+    pending. Mode report applies nothing. The concern and the four decision
+    records (questions, decisions, assumptions, confirmedAt) are cleared;
+    tooVague stays. Runs inside core.write_lock: no git, no lock, no slow
+    work.
 
     The basis is what the run saw, read from its input.json, never the
     backlog as it is now: an edit made while the run was going is a reason
@@ -1410,7 +1412,10 @@ def groom_next(item, result, ctx) -> dict:
               "applied": mode == "on", "pending": pending}
     placed = place_after_groom(dict(after, factory=dict(item.get("factory") or {},
                                                         groom=record)), ctx["cfg"], now)
-    placed["factory"].update(groom=record, concern=None)
+    # A groomed-again item is asked afresh: its earlier answers come back as
+    # precedents. tooVague stays, so a second too-vague screen reaches the operator.
+    placed["factory"].update(groom=record, concern=None, questions=None, decisions=None,
+                             assumptions=None, confirmedAt=None)
     if edits:
         placed["edits"] = edits
     fields = {"verdict": verdict, "applied": mode == "on", "run": ctx["run"]}
