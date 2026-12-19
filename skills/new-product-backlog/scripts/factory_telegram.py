@@ -524,11 +524,14 @@ REPLACED = "this question was replaced"
 ALREADY = "already answered"
 NOT_UNDERSTOOD = "this button is not understood"
 NOT_SAVED = "the answer could not be saved: answer in the Decisions tab"
-TRY_AGAIN = "could not save: try again"
+TRY_AGAIN = "could not save: try again, or answer in the Decisions tab"
 # An offset that has not moved for this long is not sent: Telegram keeps an
 # update at most 24 hours, so nothing handled can come back, and after a
 # week with no updates it may choose the next id at random, below the offset.
 OFFSET_STALE_HOURS = 48
+# A stored time further ahead than this is not recent: the clock ran ahead
+# when it was written, and was corrected since.
+CLOCK_AHEAD_MINUTES = 5
 TEST_OK = "test ok"
 _TEST_RE = re.compile(r"^t:([A-Za-z0-9]{1,32}):([0-9]{1,2})$")
 
@@ -815,16 +818,20 @@ def _interruptible():
 
 def _recent(at, now: datetime) -> bool:
     """Whether the time `at` (a stored text) is less than OFFSET_STALE_HOURS
-    before `now`. A missing or unreadable time is not recent."""
+    before `now`. A missing or unreadable time is not recent, and neither is
+    one more than CLOCK_AHEAD_MINUTES after `now` (a clock that ran ahead
+    and was corrected)."""
     try:
-        return now - store.parse_iso(at) < timedelta(hours=OFFSET_STALE_HOURS)
+        age = now - store.parse_iso(at)
     except (TypeError, ValueError):
         return False
+    return -timedelta(minutes=CLOCK_AHEAD_MINUTES) <= age < timedelta(hours=OFFSET_STALE_HOURS)
 
 
 def _stale(state: dict, now: datetime) -> bool:
     """A stored offset that has not moved for OFFSET_STALE_HOURS (or whose
-    time is unknown): it is not sent, and the next update replaces it."""
+    time is unknown, or more than CLOCK_AHEAD_MINUTES ahead): it is not
+    sent, and the next update replaces it."""
     return state["offset"] is not None and not _recent(state["offsetAt"], now)
 
 
@@ -840,11 +847,16 @@ def _store_offset(offset: int, now: datetime) -> None:
     update_reader_state(change)
 
 
-def _apply_stops(secret: dict, updates: list, now: datetime) -> set:
+def _apply_stops(secret: dict, updates: list, now: datetime) -> tuple:
     """Before a batch is handled in order: apply every /stop of the operator
     in it that was not applied yet, so no update ahead of it can hold it up.
     Each is recorded in stopsApplied (kept OFFSET_STALE_HOURS), so a later
-    read never applies it again. Returns the ids of the batch's /stops."""
+    read never applies it again. The stop is set first and recorded after:
+    when the state cannot be written (OSError, which ends the read), the
+    stop stays set and is applied again by the next read, a second
+    telegram-stop event included. That is the safe order: never a /stop
+    recorded as applied that was not. Returns (the ids of the batch's
+    /stops, whether one was applied now)."""
     stops = set()
     for update in updates:
         update_id = update.get("update_id") if isinstance(update, dict) else None
@@ -860,10 +872,10 @@ def _apply_stops(secret: dict, updates: list, now: datetime) -> set:
             kept.update({str(i): store.iso(now) for i in fresh})
             state["stopsApplied"] = kept
         update_reader_state(change)
-    return stops
+    return stops, bool(fresh)
 
 
-def read_once(now: datetime, wait: int = 0, timeout=None) -> dict:
+def read_once(now: datetime, wait: int = 0, timeout=None, end_on_stop: bool = False) -> dict:
     """One read: {"handled": n, "error": kind or None}, with "retryAfter"
     for a flood that named its wait. "busy" when another process is the
     reader, "not-set-up" when there is no secret, "io" for this computer's
@@ -871,9 +883,14 @@ def read_once(now: datetime, wait: int = 0, timeout=None) -> dict:
     socket's time limit (default wait + SOCKET_SLACK).
 
     The operator's /stop updates in the batch are applied first
-    (_apply_stops). Then each update is handled in order and the offset is
-    stored past it, so a read that fails part way handles the rest next
-    time; a /stop's offset is stored before its reply, which is a courtesy.
+    (_apply_stops). With `end_on_stop` (a run's heartbeat), a /stop that set
+    the stop for every factory when it was not set ends the read there, with
+    "stopped": True: the run is ended before any other update is handled,
+    and the batch, unconfirmed, is read again later. Then each update is
+    handled in order and the offset is stored past it, so a read that fails
+    part way handles the rest next time; a /stop's offset is stored before
+    its reply, which is a courtesy, sent only while the stop is still set
+    (a `factory resume` may have come since it was applied).
     A press whose answer cannot be saved is acknowledged and passed. One
     update whose handling raises anything else is passed over with a line
     on stderr (its type, never its text): it must never block the reader.
@@ -896,7 +913,10 @@ def read_once(now: datetime, wait: int = 0, timeout=None) -> dict:
                                timeout=wait + SOCKET_SLACK if timeout is None else timeout)
             if not isinstance(updates, list):
                 return {"handled": 0, "error": "other"}
-            stops = _apply_stops(secret, updates, now)
+            before = store.machine_stopped()
+            stops, applied = _apply_stops(secret, updates, now)
+            if end_on_stop and applied and before is None:
+                return {"handled": 0, "error": None, "stopped": True}
             for update in updates:
                 update_id = update.get("update_id") if isinstance(update, dict) else None
                 if not _whole(update_id) or update_id < 0:
@@ -904,8 +924,9 @@ def read_once(now: datetime, wait: int = 0, timeout=None) -> dict:
                 if update_id in stops:  # applied above: what is left is the reply
                     _store_offset(update_id + 1, now)
                     handled += 1
-                    _tell(secret, "sendMessage",
-                          {"chat_id": secret["chatId"], "text": STOP_REPLY})
+                    if store.machine_stopped() is not None:
+                        _tell(secret, "sendMessage",
+                              {"chat_id": secret["chatId"], "text": STOP_REPLY})
                     continue
                 try:
                     handle(secret, update, now)
@@ -960,7 +981,9 @@ def poll(stop=None, sleep=time.sleep, clock=store.now_utc) -> None:
     UNAUTHORIZED_WAIT after unauthorized, OTHER_WAIT after anything else,
     a read that raised included (the loop ends only by its stop), and
     MIN_WAIT after a clean read that handled nothing. No wait is shorter
-    than MIN_WAIT. A line goes to stderr when the error changes.
+    than MIN_WAIT. A line goes to stderr when the error changes; a read
+    that raises names its type, once until the type changes or a read
+    returns.
 
     In the main thread a SIGTERM handler is installed for the loop's life
     (the previous one comes back after); it ends a sleep or a long poll at
@@ -976,16 +999,19 @@ def poll(stop=None, sleep=time.sleep, clock=store.now_utc) -> None:
                 raise _Ended()
 
         previous = signal.signal(signal.SIGTERM, on_term)
-    last, backoff = None, NETWORK_FIRST
+    last, backoff, raised = None, NETWORK_FIRST, None
     try:
         while not ending and not (stop is not None and stop()):
             try:
                 found = read_once(clock(), wait=POLL_WAIT)
             except Exception as e:      # the loop ends only by its stop
-                print(f"factory telegram: a read failed ({type(e).__name__}); trying again "
-                      f"in {OTHER_WAIT} seconds", file=sys.stderr, flush=True)
+                if type(e).__name__ != raised:
+                    raised = type(e).__name__
+                    print(f"factory telegram: a read failed ({raised}); trying again "
+                          f"in {OTHER_WAIT} seconds", file=sys.stderr, flush=True)
                 found, kind, seconds = None, None, OTHER_WAIT
             if found is not None:
+                raised = None
                 kind = found.get("error") if isinstance(found, dict) else "other"
                 seconds = None
                 if kind == "network":

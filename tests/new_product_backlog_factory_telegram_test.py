@@ -653,6 +653,7 @@ RAISED = store.iso(NOW - timedelta(hours=1))
 SINCE = store.iso(NOW - timedelta(minutes=30))
 NAMES = ("handled", "error")
 STOPPED = "Stopped every factory on this computer. Resume on the Mac with: factory resume"
+TRY_AGAIN = "could not save: try again, or answer in the Decisions tab"
 
 
 def options(n=2):
@@ -1050,7 +1051,7 @@ class StopCommandTest(Reader):
             self.assertEqual(self.read(), {"handled": 2, "error": None})
         self.assertIsNotNone(store.machine_stopped())
         self.assertNotIn("answer", self.decision(a))
-        self.assertEqual(self.acks(), ["could not save: try again"])
+        self.assertEqual(self.acks(), [TRY_AGAIN])
         self.assertEqual(self.fake.edits, [])                           # it keeps its buttons
         self.assertEqual(err.getvalue(),
                          f"factory telegram: an answer to {a} could not be saved (OSError)\n")
@@ -1064,7 +1065,66 @@ class StopCommandTest(Reader):
             self.fake.push_message(4242, 4242, "/stop")
             self.assertEqual(self.read(), {"handled": 1, "error": None})
         self.assertIsNotNone(store.machine_stopped())
-        self.assertEqual(self.acks(), ["could not save: try again"])
+        self.assertEqual(self.acks(), [TRY_AGAIN])
+
+    def test_on_a_heartbeat_a_fresh_stop_ends_the_read_before_the_rest(self):
+        a = self.put()
+        self.press(a)
+        self.fake.push_message(4242, 4242, "/stop")
+        found = telegram.read_once(NOW, end_on_stop=True)
+        self.assertEqual(found, {"handled": 0, "error": None, "stopped": True})
+        self.assertIsNotNone(store.machine_stopped())
+        self.assertNotIn("answer", self.decision(a))       # the press waits
+        self.assertEqual(self.fake.answers, [])
+        self.assertEqual(self.fake.sent[1:], [])            # no reply yet
+        self.assertIsNone(telegram.load_reader_state()["offset"])   # nothing confirmed
+        self.assertEqual(self.read(), {"handled": 2, "error": None})
+        self.assertEqual(self.decision(a)["answer"]["option"], "b")
+        self.assertEqual([m["text"] for m in self.fake.sent[1:]], [STOPPED])
+        self.assertEqual(len(self.logged(None, "telegram-stop")), 1)
+
+    def test_a_stop_already_set_does_not_end_the_read_early(self):
+        store.set_machine_stop("cli", NOW)
+        a = self.put()
+        self.press(a)
+        self.fake.push_message(4242, 4242, "/stop")
+        self.assertEqual(telegram.read_once(NOW, end_on_stop=True),
+                         {"handled": 2, "error": None})
+        self.assertEqual(self.decision(a)["answer"]["option"], "b")
+
+    def test_a_stop_applied_earlier_replies_only_while_the_stop_is_set(self):
+        a = self.put()
+        self.press(a)
+        self.fake.push_message(4242, 4242, "/stop")
+        self.fake.fail_next("answerCallbackQuery", 401, "Unauthorized")
+        self.assertEqual(self.read(), {"handled": 0, "error": "unauthorized"})
+        self.assertIsNotNone(store.machine_stopped())
+        self.assertTrue(store.clear_machine_stop())                     # factory resume
+        self.assertEqual(self.read(), {"handled": 2, "error": None})
+        self.assertIsNone(store.machine_stopped())                      # not applied again
+        self.assertEqual(self.fake.sent[1:], [])                        # and no false reply
+        self.assertEqual(len(self.logged(None, "telegram-stop")), 1)
+
+    def test_a_state_write_that_fails_after_the_stop_applies_it_again(self):
+        self.fake.push_message(4242, 4242, "/stop")
+        real = telegram.update_reader_state
+        calls = []
+
+        def updating(change):
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError(errno.ENOSPC, "No space")
+            return real(change)
+
+        with mock.patch.object(telegram, "update_reader_state", side_effect=updating):
+            self.assertEqual(self.read(), {"handled": 0, "error": "io"})
+        self.assertIsNotNone(store.machine_stopped())
+        self.assertEqual(telegram.load_reader_state()["stopsApplied"], {})
+        self.assertTrue(store.clear_machine_stop())
+        self.assertEqual(self.read(), {"handled": 1, "error": None})
+        self.assertIsNotNone(store.machine_stopped())                   # applied again
+        self.assertEqual(len(self.logged(None, "telegram-stop")), 2)
+        self.assertEqual([m["text"] for m in self.fake.sent], [STOPPED])
 
     def test_other_messages_do_nothing(self):
         for text in ("/stop@another_bot", "stop", "/start", "hello", "/stopped"):
@@ -1145,6 +1205,17 @@ class ReadTest(Reader):
         self.assertNotIn("offset", asked[0])
         state = telegram.load_reader_state()
         self.assertEqual((state["offset"], state["offsetAt"]), (13, store.iso(NOW)))
+
+    def test_an_offset_time_ahead_of_the_clock_is_stale(self):
+        for minutes, sent in ((6, False), (4, True)):
+            with self.subTest(minutes=minutes):
+                ahead = store.iso(NOW + timedelta(minutes=minutes))
+                telegram.update_reader_state(
+                    lambda state: state.update(offset=900, offsetAt=ahead))
+                asked, patch = self.updates_with_ids()
+                with patch:
+                    self.read()
+                self.assertEqual("offset" in asked[0], sent)
 
     def test_an_offset_without_its_time_is_stale(self):
         telegram.update_reader_state(lambda state: state.update(offset=900))
@@ -1346,6 +1417,26 @@ class PollTest(Machine):
         self.assertIn("ValueError", err.getvalue())
         self.assertNotIn(TOKEN, err.getvalue())
         self.assertNotIn("text", err.getvalue().replace("Telegram", ""))
+
+    def test_a_read_that_raises_says_so_once_until_the_failure_changes(self):
+        results = [ValueError("a"), ValueError("b"), TypeError("c"),
+                   {"handled": 1, "error": None}, ValueError("d")]
+
+        def read_once(now, wait=0):
+            found = results.pop(0)
+            if isinstance(found, Exception):
+                raise found
+            return found
+
+        err = io.StringIO()
+        with mock.patch.object(telegram, "read_once", side_effect=read_once), \
+                redirect_stderr(err):
+            telegram.poll(stop=lambda: not results, sleep=lambda s: None, clock=lambda: NOW)
+        lines = err.getvalue().strip().splitlines()
+        self.assertEqual(len(lines), 3, lines)      # a read that returns starts afresh
+        self.assertIn("ValueError", lines[0])
+        self.assertIn("TypeError", lines[1])
+        self.assertIn("ValueError", lines[2])
 
     def test_a_sigterm_during_a_read_is_not_followed_by_a_sleep(self):
         before = signal.getsignal(signal.SIGTERM)

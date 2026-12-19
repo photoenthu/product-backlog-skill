@@ -4639,10 +4639,10 @@ class TelegramReadTest(Project):
         err = io.StringIO()
         real = factory._telegram_read
 
-        def reading(path, cfg, state, now, timeout=None):
+        def reading(path, cfg, state, now, timeout=None, **kw):
             if timeout is not None:                  # the heartbeat's read only
                 raise ValueError(f"boom {TELEGRAM_TOKEN}")
-            return real(path, cfg, state, now, timeout=timeout)
+            return real(path, cfg, state, now, timeout=timeout, **kw)
 
         with mock.patch.object(factory, "_telegram_read", side_effect=reading), \
                 contextlib.redirect_stderr(err):
@@ -4663,6 +4663,31 @@ class TelegramReadTest(Project):
         result = self.moving(during, done=bad("claude exited -15: "))
         self.assertEqual(result["result"], "stopped")
         self.assertIsNotNone(store.machine_stopped())
+
+    def test_the_heartbeats_read_ends_on_a_fresh_stop_and_the_run_is_ended_at_once(self):
+        self.configure(enabled=True)
+        order = []
+        real_save = store.save_state
+
+        def saving(path, state):
+            order.append("save")
+            return real_save(path, state)
+
+        def during(current, on_heartbeat):
+            self.fake.push_message(4242, 4242, "/stop")
+            current[0] = NOW + timedelta(seconds=61)
+            order.clear()
+            on_heartbeat()
+
+        with self.reads() as read, \
+                mock.patch.object(store, "save_state", side_effect=saving), \
+                mock.patch.object(factory, "_kill_run",
+                                  side_effect=lambda run, now: order.append("kill")):
+            self.moving(during, done=bad("claude exited -15: "))
+        self.assertEqual([c.kwargs.get("end_on_stop") for c in read.call_args_list],
+                         [None, True])
+        self.assertEqual(order[:2], ["kill", "save"])     # ended before anything else
+        self.assertEqual(order.count("kill"), 1)
 
     def test_a_read_error_is_one_event_until_the_reason_changes(self):
         self.fake.conflict = True
@@ -4719,7 +4744,9 @@ class TelegramReadTest(Project):
         self.assertEqual((result["outcome"], result["result"]), ("ran", "ok"))
         self.assertEqual(self.state()["lastOutcome"], "ran")
         self.assertNotIn(TELEGRAM_TOKEN, err.getvalue())
-        self.assertIn("ValueError", err.getvalue())
+        # A broken reader shows: one notify-failed event, kept as the read error.
+        self.assertEqual([e["reason"] for e in self.failed()], ["reading Telegram: ValueError"])
+        self.assertEqual(self.state()["notified"]["readError"], "reading Telegram: ValueError")
 
 
 class TelegramSendTest(Project):
