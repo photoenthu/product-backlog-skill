@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import errno
 import io
 import signal
 import traceback
@@ -334,6 +335,10 @@ class OddReplyTest(Raw):
         self.check(200, b'{"result": 1}', "other")
         self.check(200, b"[1]", "other")
 
+    def test_a_reply_nested_too_deeply_to_decode(self):
+        self.assertLessEqual(len(DEEP), telegram.MAX_REPLY_BYTES)
+        self.check(200, DEEP, "other")
+
     def test_a_reply_over_the_limit(self):
         body = b'{"ok": true, "result": "' + b"x" * telegram.MAX_REPLY_BYTES + b'"}'
         self.assertIn("1 MiB", self.check(200, body, "other").description)
@@ -452,7 +457,8 @@ class ReaderStateTest(Machine):
     def test_empty(self):
         self.assertEqual(telegram.load_reader_state(), telegram.EMPTY_READER_STATE)
         self.assertEqual(telegram.EMPTY_READER_STATE, {
-            "version": 1, "offset": None, "projects": {}, "measured": None, "test": None})
+            "version": 1, "offset": None, "offsetAt": None, "projects": {}, "measured": None,
+            "test": None, "stopsApplied": {}})
         telegram.load_reader_state()["projects"]["x"] = 1
         self.assertEqual(telegram.EMPTY_READER_STATE["projects"], {})
         self.assertFalse(self.dir.exists())
@@ -500,16 +506,23 @@ class ReaderStateTest(Machine):
     def test_malformed_parts_are_dropped(self):
         self.dir.mkdir()
         (self.dir / "telegram-state.json").write_text(json.dumps({
-            "version": 1, "offset": -1, "measured": [1], "test": {"at": "t"},
+            "version": 1, "offset": -1, "offsetAt": 5, "measured": [1], "test": {"at": "t"},
             "projects": {"0123abcd": {"path": "/p", "name": "p", "at": "t"},
                          "nothex!!": {"path": "/q", "name": "q", "at": "t"},
                          "aaaabbbb": {"path": 3, "name": "q", "at": "t"},
-                         "ccccdddd": "x"}}))
+                         "ccccdddd": "x"},
+            "stopsApplied": {"12": "2026-12-19T09:00:00Z", "x": "t", "13": 4, "-1": "t"}}))
         self.assertEqual(telegram.load_reader_state(), {
-            "version": 1, "offset": None, "measured": None, "test": {"at": "t"},
+            "version": 1, "offset": None, "offsetAt": None, "measured": None,
+            "test": {"at": "t"}, "stopsApplied": {"12": "2026-12-19T09:00:00Z"},
             "projects": {"0123abcd": {"path": "/p", "name": "p", "at": "t"}}})
         (self.dir / "telegram-state.json").write_text(json.dumps({"offset": True}))
         self.assertIsNone(telegram.load_reader_state()["offset"])
+        (self.dir / "telegram-state.json").write_text(json.dumps(
+            {"offset": 4, "offsetAt": "2026-12-19T09:00:00Z", "stopsApplied": []}))
+        state = telegram.load_reader_state()
+        self.assertEqual((state["offset"], state["offsetAt"], state["stopsApplied"]),
+                         (4, "2026-12-19T09:00:00Z", {}))
 
     def test_a_busy_lock_raises_what_the_meter_raises(self):
         self.dir.mkdir()
@@ -942,6 +955,18 @@ class CommitTest(Reader):
         self.assertEqual(sorted(git(self.root, "status", "--porcelain").splitlines()),
                          ["?? notes.txt", "M  src/a.py"])
 
+    def test_a_crash_between_the_save_and_the_commit_is_committed_next_time(self):
+        self.press(self.a)
+        with mock.patch.object(telegram, "_commit"), \
+                mock.patch.object(telegram, "_store_offset",
+                                  side_effect=machine.QueueBusy("busy")):
+            self.assertEqual(self.read()["error"], "io")
+        self.assertEqual(git(self.root, "log", "-1", "--format=%s").strip(), "base")
+        self.assertEqual(self.read(), {"handled": 1, "error": None})   # already answered
+        self.assertEqual(self.acks(), ["Answered: Option b", "already answered"])
+        self.assertNotEqual(git(self.root, "log", "-1", "--format=%s").strip(), "base")
+        self.assertEqual(git(self.root, "status", "--porcelain").strip(), "")
+
     def test_a_refused_commit_leaves_the_answer_and_one_event(self):
         hook = self.root / ".git" / "hooks" / "pre-commit"
         hook.parent.mkdir(parents=True, exist_ok=True)
@@ -981,10 +1006,65 @@ class StopCommandTest(Reader):
     def test_the_stop_is_set_before_the_reply(self):
         self.fake.fail_next("sendMessage", 401, "Unauthorized")
         self.fake.push_message(4242, 4242, "/stop")
-        self.assertEqual(self.read()["error"], "unauthorized")
+        self.assertEqual(self.read(), {"handled": 1, "error": "unauthorized"})
         self.assertIsNotNone(store.machine_stopped())
-        self.assertEqual(self.read(), {"handled": 1, "error": None})   # handled again
-        self.assertEqual([m["text"] for m in self.fake.sent], [STOPPED])
+        self.assertEqual(self.read(), {"handled": 0, "error": None})   # passed already
+        self.assertEqual(self.fake.sent, [])
+
+    def test_a_stop_whose_reply_failed_is_not_applied_again_after_a_resume(self):
+        real = telegram.call
+
+        def calling(secret_, method, params=None, timeout=10):
+            if method == "sendMessage":
+                raise telegram.TelegramError("network", "URLError: down")
+            return real(secret_, method, params, timeout=timeout)
+
+        self.fake.push_message(4242, 4242, "/stop")
+        with mock.patch.object(telegram, "call", side_effect=calling):
+            self.assertEqual(self.read()["error"], "network")
+        self.assertIsNotNone(store.machine_stopped())
+        self.assertTrue(store.clear_machine_stop())                     # factory resume
+        self.assertEqual(self.read(), {"handled": 0, "error": None})
+        self.assertIsNone(store.machine_stopped())
+        self.assertEqual(len(self.logged(None, "telegram-stop")), 1)
+
+    def test_a_stop_behind_a_press_is_applied_before_the_press(self):
+        a = self.put()
+        self.press(a)
+        self.fake.push_message(4242, 4242, "/stop")
+        self.fake.fail_next("answerCallbackQuery", 401, "Unauthorized")
+        self.assertEqual(self.read(), {"handled": 0, "error": "unauthorized"})
+        self.assertIsNotNone(store.machine_stopped())                  # in the same read
+        self.assertEqual(self.fake.sent[1:], [])                        # no reply yet
+        self.assertEqual(self.read(), {"handled": 2, "error": None})   # the press again
+        self.assertEqual([m["text"] for m in self.fake.sent[1:]], [STOPPED])
+        self.assertEqual(len(self.logged(None, "telegram-stop")), 1)   # applied once
+
+    def test_a_press_that_cannot_be_saved_never_holds_up_a_stop(self):
+        a = self.put()
+        self.press(a)
+        self.fake.push_message(4242, 4242, "/stop")
+        err = io.StringIO()
+        with mock.patch.object(core, "save", side_effect=OSError(errno.ENOSPC, "No space")), \
+                redirect_stderr(err):
+            self.assertEqual(self.read(), {"handled": 2, "error": None})
+        self.assertIsNotNone(store.machine_stopped())
+        self.assertNotIn("answer", self.decision(a))
+        self.assertEqual(self.acks(), ["could not save: try again"])
+        self.assertEqual(self.fake.edits, [])                           # it keeps its buttons
+        self.assertEqual(err.getvalue(),
+                         f"factory telegram: an answer to {a} could not be saved (OSError)\n")
+
+    def test_a_press_that_cannot_be_saved_is_passed_for_a_later_stop(self):
+        a = self.put()
+        self.press(a)
+        with mock.patch.object(core, "save", side_effect=OSError(errno.ENOSPC, "No space")), \
+                redirect_stderr(io.StringIO()):
+            self.assertEqual(self.read(), {"handled": 1, "error": None})
+            self.fake.push_message(4242, 4242, "/stop")
+            self.assertEqual(self.read(), {"handled": 1, "error": None})
+        self.assertIsNotNone(store.machine_stopped())
+        self.assertEqual(self.acks(), ["could not save: try again"])
 
     def test_other_messages_do_nothing(self):
         for text in ("/stop@another_bot", "stop", "/start", "hello", "/stopped"):
@@ -1027,15 +1107,66 @@ class ReadTest(Reader):
             seen.append((method, params, timeout))
             return real(secret_, method, params, timeout=timeout)
 
-        telegram.update_reader_state(lambda state: state.update(offset=7))
+        telegram.update_reader_state(lambda state: state.update(offset=7,
+                                                                offsetAt=store.iso(NOW)))
         with mock.patch.object(telegram, "call", side_effect=calling):
             self.read(wait=0)
             self.read(wait=50)
+            telegram.read_once(NOW, timeout=3)
         self.assertEqual(seen, [
             ("getUpdates", {"offset": 7, "timeout": 0,
                             "allowed_updates": ["message", "callback_query"]}, 10),
             ("getUpdates", {"offset": 7, "timeout": 50,
-                            "allowed_updates": ["message", "callback_query"]}, 60)])
+                            "allowed_updates": ["message", "callback_query"]}, 60),
+            ("getUpdates", {"offset": 7, "timeout": 0,
+                            "allowed_updates": ["message", "callback_query"]}, 3)])
+
+    def updates_with_ids(self, *ids):
+        """Patch getUpdates to answer messages with these update ids, and
+        record what it was asked."""
+        asked = []
+
+        def calling(secret_, method, params=None, timeout=10):
+            if method == "getUpdates":
+                asked.append(dict(params))
+                return [{"update_id": i, "message": {"message_id": i, "from": {"id": 4242},
+                                                     "chat": {"id": 4242}, "text": "hello"}}
+                        for i in ids]
+            raise AssertionError(method)
+
+        return asked, mock.patch.object(telegram, "call", side_effect=calling)
+
+    def test_a_stale_offset_is_not_sent_and_a_lower_id_replaces_it(self):
+        old = store.iso(NOW - timedelta(hours=48))
+        telegram.update_reader_state(lambda state: state.update(offset=900, offsetAt=old))
+        asked, patch = self.updates_with_ids(12)
+        with patch:
+            self.assertEqual(self.read(), {"handled": 1, "error": None})
+        self.assertNotIn("offset", asked[0])
+        state = telegram.load_reader_state()
+        self.assertEqual((state["offset"], state["offsetAt"]), (13, store.iso(NOW)))
+
+    def test_an_offset_without_its_time_is_stale(self):
+        telegram.update_reader_state(lambda state: state.update(offset=900))
+        asked, patch = self.updates_with_ids()
+        with patch:
+            self.read()
+        self.assertNotIn("offset", asked[0])
+
+    def test_a_fresh_offset_is_sent_and_never_lowered(self):
+        recent = store.iso(NOW - timedelta(hours=47))
+        telegram.update_reader_state(lambda state: state.update(offset=900, offsetAt=recent))
+        asked, patch = self.updates_with_ids(12)
+        with patch:
+            self.assertEqual(self.read(), {"handled": 1, "error": None})
+        self.assertEqual(asked[0]["offset"], 900)
+        state = telegram.load_reader_state()
+        self.assertEqual((state["offset"], state["offsetAt"]), (900, recent))
+        asked, patch = self.updates_with_ids(950)
+        with patch:
+            self.read()
+        state = telegram.load_reader_state()
+        self.assertEqual((state["offset"], state["offsetAt"]), (951, store.iso(NOW)))
 
     def test_a_second_reader_is_refused(self):
         self.fake.push_message(4242, 4242, "/stop")
@@ -1084,6 +1215,33 @@ class ReadTest(Reader):
         self.assertEqual(self.decision(a)["answer"]["option"], "b")
         self.assertEqual(self.read(), {"handled": 1, "error": None})
         self.assertEqual(self.acks(), ["already answered"])
+
+    def test_an_unexpected_failure_of_the_answer_is_acknowledged(self):
+        a = self.put()
+        self.press(a)
+        err = io.StringIO()
+        with mock.patch.object(decisions, "answer", side_effect=KeyError(f"{TOKEN} words")), \
+                redirect_stderr(err):
+            self.assertEqual(self.read(), {"handled": 1, "error": None})
+        self.assertEqual(self.acks(), [telegram.NOT_SAVED])
+        self.assertEqual(self.fake.edits, [])
+        self.assertIn("KeyError", err.getvalue())
+        self.assertNotIn(TOKEN, err.getvalue())
+        self.assertNotIn("words", err.getvalue())
+
+    def test_an_answer_whose_precedent_was_not_kept_stands(self):
+        import factory_precedents as precedents
+        a = self.put()
+        self.press(a)
+        with mock.patch.object(precedents, "add",
+                               side_effect=core.BacklogError("the precedents file is full")):
+            self.assertEqual(self.read(), {"handled": 1, "error": None})
+        self.assertEqual(self.decision(a)["answer"]["option"], "b")
+        self.assertEqual(len(self.acks()), 1)
+        self.assertTrue(self.acks()[0].startswith("Answered: Option b. "), self.acks())
+        self.assertIn("no precedent was kept", self.acks()[0])
+        self.assertTrue(self.fake.edits[0]["text"].endswith(
+            "Answered: Option b (by you, on Telegram)"))
 
     def test_one_poison_update_never_blocks_the_reader(self):
         a = self.put()
@@ -1159,8 +1317,47 @@ class PollTest(Machine):
             {"handled": 0, "error": "network"}, {"handled": 0, "error": "network"},
             {"handled": 0, "error": "network"}, ok, {"handled": 0, "error": "network"},
             {"handled": 0, "error": "unauthorized"}, ok])
-        self.assertEqual(sleeps, [5, 60, 30, 7, 5, 10, 20, 40, 80, 160, 300, 5, 300])
+        self.assertEqual(sleeps, [5, 60, 30, 7, 5, 10, 20, 40, 80, 160, 300, 1, 5, 300, 1])
         self.assertEqual(set(waits), {50})
+
+    def test_every_wait_is_at_least_a_second(self):
+        sleeps, _, _ = self.poll([
+            {"handled": 0, "error": "flood", "retryAfter": 0},
+            {"handled": 0, "error": None},          # nothing handled: an empty or a bad batch
+            {"handled": 2, "error": None}])         # work done: read again at once
+        self.assertEqual(sleeps, [1, 1])
+
+    def test_a_read_that_raises_never_ends_the_loop(self):
+        results = [ValueError(f"{TOKEN} text"), {"handled": 1, "error": None}]
+        sleeps = []
+
+        def read_once(now, wait=0):
+            found = results.pop(0)
+            if isinstance(found, Exception):
+                raise found
+            return found
+
+        err = io.StringIO()
+        with mock.patch.object(telegram, "read_once", side_effect=read_once), \
+                redirect_stderr(err):
+            telegram.poll(stop=lambda: not results, sleep=sleeps.append, clock=lambda: NOW)
+        self.assertEqual(sleeps, [60])
+        self.assertEqual(len(err.getvalue().strip().splitlines()), 1)
+        self.assertIn("ValueError", err.getvalue())
+        self.assertNotIn(TOKEN, err.getvalue())
+        self.assertNotIn("text", err.getvalue().replace("Telegram", ""))
+
+    def test_a_sigterm_during_a_read_is_not_followed_by_a_sleep(self):
+        before = signal.getsignal(signal.SIGTERM)
+
+        def read_once(now, wait=0):
+            os.kill(os.getpid(), signal.SIGTERM)     # not waiting: the read goes on
+            return {"handled": 0, "error": "unauthorized"}
+
+        with mock.patch.object(telegram, "read_once", side_effect=read_once), \
+                redirect_stderr(io.StringIO()):
+            telegram.poll(sleep=lambda s: self.fail(f"slept {s}"), clock=lambda: NOW)
+        self.assertIs(signal.getsignal(signal.SIGTERM), before)
 
     def test_a_line_when_the_error_changes(self):
         _, _, err = self.poll([

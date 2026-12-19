@@ -289,10 +289,6 @@ def who(answer: dict) -> str:
     return WHO.get(answer.get("by"), str(answer.get("by")))
 
 
-_answer_text = answer_text
-_who = who
-
-
 def _source_words(source) -> str:
     if not isinstance(source, dict):
         return "no source"
@@ -303,7 +299,7 @@ def sections(obj: dict) -> tuple:
     """(decisions lines, assumptions lines) for the brief: one line per
     settled decision, "<question> Answer: <answer> (<who settled it>)", and
     one per assumption, "<question> Assumed: <answer> (<source>)"."""
-    decided = [f"{d['question']} Answer: {_answer_text(d)} ({_who(d['answer'])})"
+    decided = [f"{d['question']} Answer: {answer_text(d)} ({who(d['answer'])})"
                for d in obj.get("decisions") or [] if isinstance(d, dict) and "answer" in d]
     assumed = [f"{a['question']} Assumed: {a['answer']} ({_source_words(a.get('source'))})"
                for a in obj.get("assumptions") or [] if isinstance(a, dict)]
@@ -681,12 +677,12 @@ def answer(backlog_path, item_id, decision_id, now, via, option=None, text=None,
 
 def already_answered_text(item_id, decision: dict) -> str:
     """Why an answer to `decision`, given as to an open one, was refused: who
-    answered it (_who, and the way in for the operator) and when."""
+    answered it (who, and the way in for the operator) and when."""
     old = decision["answer"]
-    who = _who(old)
+    by = who(old)
     if old.get("by") == "operator" and old.get("via"):
-        who += f" via {old['via']}"
-    return (f"{item_id} {decision.get('id')} was already answered by {who} at {old.get('at')}; "
+        by += f" via {old['via']}"
+    return (f"{item_id} {decision.get('id')} was already answered by {by} at {old.get('at')}; "
             "nothing was changed. Look at it again: Change replaces an answer")
 
 

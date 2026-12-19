@@ -309,8 +309,8 @@ def _decision_lines(item: dict, mode: str) -> list:
                          f"{suggested.get('option')}")
     for d in obj.get("decisions") or []:
         if isinstance(d, dict) and "answer" in d:
-            lines.append(f"  {d['id']}  {d['question']}  ->  {fd._answer_text(d)} "
-                         f"({fd._who(d['answer'])})")
+            lines.append(f"  {d['id']}  {d['question']}  ->  {fd.answer_text(d)} "
+                         f"({fd.who(d['answer'])})")
     assumed = [a for a in obj.get("assumptions") or [] if isinstance(a, dict)]
     if assumed:
         lines.append("  assumptions:")

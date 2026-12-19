@@ -66,7 +66,7 @@ def max_runs() -> int:
     try:
         text = (machine_dir() / "config.json").read_text(encoding="utf-8")
         value = json.loads(text)["maxConcurrentRuns"]
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return 1
     if isinstance(value, bool) or not isinstance(value, int):
         return 1
@@ -76,7 +76,7 @@ def max_runs() -> int:
 def _load_queue(directory: Path) -> dict:
     try:
         queue = json.loads((directory / "queue.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):   # RecursionError: nested too deeply
         queue = {}
     if not isinstance(queue, dict):
         queue = {}
@@ -133,7 +133,7 @@ def read_meter() -> dict:
     lock: the file is replaced atomically."""
     try:
         meter = json.loads((machine_dir() / "meter.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):   # RecursionError: nested too deeply
         return copy.deepcopy(EMPTY_METER)
     return _clean_meter(meter)
 

@@ -4623,6 +4623,34 @@ class TelegramReadTest(Project):
         self.assertEqual((result["outcome"], result["result"]), ("ran", "ok"))
         self.assertEqual([c.args[0] for c in read.call_args_list],
                          [NOW, NOW + timedelta(seconds=61), NOW + timedelta(seconds=125)])
+        # Inside the runner's wait loop the socket waits 3 seconds, not 10.
+        self.assertEqual([c.kwargs.get("timeout") for c in read.call_args_list],
+                         [None, 3, 3])
+
+    def test_a_heartbeat_whose_read_raises_goes_on(self):
+        self.configure(enabled=True)
+        beats = []
+
+        def during(current, on_heartbeat):
+            current[0] = NOW + timedelta(seconds=61)
+            on_heartbeat()
+            beats.append(store.load_state(self.path)["run"]["heartbeat"])
+
+        err = io.StringIO()
+        real = factory._telegram_read
+
+        def reading(path, cfg, state, now, timeout=None):
+            if timeout is not None:                  # the heartbeat's read only
+                raise ValueError(f"boom {TELEGRAM_TOKEN}")
+            return real(path, cfg, state, now, timeout=timeout)
+
+        with mock.patch.object(factory, "_telegram_read", side_effect=reading), \
+                contextlib.redirect_stderr(err):
+            result = self.moving(during)
+        self.assertEqual((result["outcome"], result["result"]), ("ran", "ok"))
+        self.assertEqual(beats, [store.iso(NOW + timedelta(seconds=61))])  # saved after
+        self.assertIn("ValueError", err.getvalue())
+        self.assertNotIn(TELEGRAM_TOKEN, err.getvalue())
 
     def test_a_stop_read_on_a_heartbeat_ends_the_run(self):
         self.configure(enabled=True)
@@ -4649,6 +4677,20 @@ class TelegramReadTest(Project):
         self.tick(now=NOW + timedelta(minutes=15))
         self.assertEqual(len(self.failed()), 2)
         self.assertEqual(self.state()["lastOutcome"], "disabled")
+
+    def test_a_busy_lock_or_no_bot_clears_an_old_read_error(self):
+        self.fake.conflict = True
+        self.tick()
+        self.assertEqual(self.state()["notified"]["readError"], "reading Telegram: conflict")
+        with telegram.reader_lock():
+            self.tick(now=NOW + timedelta(minutes=5))
+        self.assertIsNone(self.state()["notified"]["readError"])
+        self.tick(now=NOW + timedelta(minutes=10))
+        self.assertIsNotNone(self.state()["notified"]["readError"])
+        telegram.secret_path().unlink()
+        self.tick(now=NOW + timedelta(minutes=15))
+        self.assertIsNone(self.state()["notified"]["readError"])
+        self.assertEqual(len(self.failed()), 2)
 
     def test_a_busy_lock_and_no_bot_are_silent(self):
         self.fake.push_message(4242, 4242, "/stop")

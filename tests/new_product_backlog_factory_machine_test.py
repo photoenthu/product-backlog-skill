@@ -21,6 +21,8 @@ import factory_machine as machine  # noqa: E402
 import factory_store as store  # noqa: E402
 
 NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
+# A JSON text nested too deeply to decode: json.loads raises RecursionError.
+DEEP = "[" * 1_000_000
 # A separate process that takes the slot and sits on it until it is killed.
 HOLDER = """
 import sys, time
@@ -79,6 +81,11 @@ class MeterTest(Machine):
                      '{"windows": {}, "byModel": {}, "samples": {}, "overage": 3}'):
             (self.dir / "meter.json").write_text(text)
             self.assertEqual(machine.read_meter(), machine.EMPTY_METER, text)
+
+    def test_a_meter_nested_too_deeply_to_decode_is_empty(self):
+        self.dir.mkdir(parents=True)
+        (self.dir / "meter.json").write_text(DEEP)
+        self.assertEqual(machine.read_meter(), machine.EMPTY_METER)
 
     def test_update_meter_writes_returns_and_accumulates(self):
         window = {"utilization": 0.1, "resetsAt": "2026-12-20T06:00:00Z",
@@ -178,6 +185,11 @@ class FolderTest(Machine):
             (self.dir / "config.json").write_text(text)
             self.assertEqual(machine.max_runs(), expected, text)
 
+    def test_a_config_nested_too_deeply_to_decode_is_one(self):
+        self.dir.mkdir(parents=True)
+        (self.dir / "config.json").write_text(DEEP)
+        self.assertEqual(machine.max_runs(), 1)
+
 
 class TurnTest(Machine):
     def test_a_free_machine_grants_the_turn(self):
@@ -251,6 +263,12 @@ class TurnTest(Machine):
                 raise RuntimeError("the run blew up")
         self.assertTrue(self.ask(self.b, "beta")["held"])
         self.assertEqual(self.queue()["running"], {})
+
+    def test_a_queue_nested_too_deeply_to_decode_is_started_again(self):
+        self.dir.mkdir(parents=True)
+        (self.dir / "queue.json").write_text(DEEP)
+        self.assertTrue(self.ask(self.a, "alpha")["held"])
+        self.assertEqual(self.queue()["waiting"], {})
 
     def test_a_damaged_queue_file_is_started_again(self):
         self.dir.mkdir(parents=True)

@@ -998,7 +998,9 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
         if (beat - last_read[0]).total_seconds() >= TELEGRAM_READ_SECONDS:
             last_read[0] = beat
             try:                        # a heartbeat must never end a run
-                _telegram_read(path, cfg, state, beat)
+                # Inside the runner's wait loop: its time, size and billing
+                # checks must not wait long behind the socket.
+                _telegram_read(path, cfg, state, beat, timeout=HEARTBEAT_READ_TIMEOUT)
             except Exception as e:
                 print(f"factory: reading Telegram failed ({type(e).__name__})", file=sys.stderr)
         store.save_state(path, state)
@@ -1413,30 +1415,31 @@ def _announce(path, note, item_id, stage, now, state=None) -> None:
 
 
 TELEGRAM_READ_SECONDS = 60         # a run's heartbeat reads Telegram at most this often
+HEARTBEAT_READ_TIMEOUT = 3         # seconds the heartbeat's read waits on the socket
 TELEGRAM_QUIET = ("busy", "not-set-up")     # read results that are no failure
 
 
-def _telegram_read(path, cfg, state, now) -> None:
-    """Read Telegram once (factory_telegram.read_once) when notify.telegram
-    is on; with it off the client is neither imported nor called. Nothing of
-    the read reaches the tick's or the run's outcome. Another reader holding
-    the lock, or no bot set up, is silent; any other error is one
-    notify-failed event when the reason changes, kept in
-    state["notified"]["readError"] and cleared by a clean read. Never
-    raises. The caller holds no write lock: a press may save the backlog."""
+def _telegram_read(path, cfg, state, now, timeout=None) -> None:
+    """Read Telegram once (factory_telegram.read_once, with the socket's
+    `timeout` when given) when notify.telegram is on; with it off the client
+    is neither imported nor called. Nothing of the read reaches the tick's
+    or the run's outcome. Another reader holding the lock, or no bot set up,
+    is silent; any other error is one notify-failed event when the reason
+    changes, kept in state["notified"]["readError"]. A clean read clears
+    it, and so do those two (another reader is working, or there is nothing
+    to read): an old error must not stay for ever. Never raises. The caller
+    holds no write lock: a press may save the backlog."""
     if (cfg.get("notify") or {}).get("telegram") != "on":
         return
     try:
         import factory_telegram
-        found = factory_telegram.read_once(now)
+        found = factory_telegram.read_once(now, timeout=timeout)
     except Exception as e:              # a read never fails a tick; the text may hold anything
         print(f"factory: reading Telegram failed ({type(e).__name__})", file=sys.stderr)
         return
     error = found.get("error") if isinstance(found, dict) else "other"
-    if error in TELEGRAM_QUIET:
-        return
     notified = state.get("notified")
-    if error is None:
+    if error is None or error in TELEGRAM_QUIET:
         if isinstance(notified, dict) and notified.get("readError") is not None:
             notified["readError"] = None
         return
