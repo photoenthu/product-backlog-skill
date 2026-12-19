@@ -29,10 +29,11 @@ notify.telegram off, the client is never loaded.
 """
 from __future__ import annotations
 
+import re
 import sys
 import time
 import unicodedata
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -46,6 +47,7 @@ import factory_windows as windows
 MESSAGE_MAX = 4096                 # Telegram's limit on a message's text, in UTF-16 units
 DIGEST_MAX = 3900                  # in UTF-16 units too
 ACTIONS_MAX = 10                   # calls to Telegram per send step
+REFUSED_MAX = 2                    # refused sends (400) that end a send step
 NAME_MAX = 80                      # an item's name in a message
 PROJECT_MAX = 80                   # the project's folder name
 REASON_MAX = 200                   # a hold's detail, a parked item's or a commit's reason
@@ -83,8 +85,8 @@ def plain(text, limit: int) -> str:
     """`text` as one plain line of at most `limit` characters: control and
     line-separator characters become spaces, runs of space one, a code
     fence is broken, format characters (but the two joiners) and lone
-    surrogates go, a path that names a folder on this computer is cut to its
-    last segment (_short_paths), and a longer text is cut, ending "..."."""
+    surrogates go, a real absolute path is cut to its last segment
+    (_short_paths), and a longer text is cut, ending "..."."""
     text = "" if text is None else str(text)
     out = []
     for char in text:
@@ -102,37 +104,46 @@ def plain(text, limit: int) -> str:
 
 _LEADING = "(\"'[<"
 _TRAILING = ".,;:)!?\"']>"
+_DRIVE = re.compile(r"^[A-Za-z]:[/\\]")
+_SEPARATOR = re.compile(r"[/\\]")
+ELLIPSIS = "\u2026"
 
 
-def _last_segment(word: str, cut) -> str:
-    """`word` with its path cut to the last segment when `cut(path)` says
-    so; the punctuation around it stays."""
-    body = word.strip(_LEADING).rstrip(_TRAILING)
-    if not body or not cut(body):
+def _root_length(path: str) -> int:
+    """How many characters of `path` are its root: 1 for /, 2 for ~/, 3 for a
+    drive letter and :/ or :\\. 0 when it is no absolute path (a word that
+    holds :// is an address, never a path)."""
+    if "://" in path:
+        return 0
+    if path.startswith("~/"):
+        return 2
+    if path.startswith("/"):
+        return 1
+    return 3 if _DRIVE.match(path) else 0
+
+
+def _short_path(word: str) -> str:
+    """`word` with a real absolute path in it written as an ellipsis, a slash
+    and its last segment: the path starts at a root (_root_length) and holds
+    another separator after it. Punctuation around the word stays outside
+    the cut. Any other word is returned as it is: /stop, ~/x, a relative path
+    (scripts/x.py, a/b/c.py), versions (3.10/3.11), dates, fractions,
+    and/or, an address."""
+    body = word.lstrip(_LEADING).rstrip(_TRAILING)
+    root = _root_length(body) if body else 0
+    if not root:
+        return word
+    rest = body[root:].rstrip("/\\")
+    if not _SEPARATOR.search(rest):
         return word
     start = word.index(body)
-    tail = body.rstrip("/").rsplit("/", 1)[-1]
-    return word[:start] + tail + word[start + len(body):] if tail else word
-
-
-def _deep(path: str) -> bool:
-    """A path that names a place on this computer: it starts at the root or
-    at home, or goes two folders down. "and/or", "A/B" and "scripts/x.py"
-    do not."""
-    return (path.startswith(("/", "~/")) and len(path) > 1) or path.count("/") >= 2
+    tail = _SEPARATOR.split(rest)[-1]
+    return word[:start] + ELLIPSIS + "/" + tail + word[start + len(body):]
 
 
 def _short_paths(text: str) -> str:
-    """Every deep path in `text` (_deep) as its last segment."""
-    return " ".join(_last_segment(word, _deep) if "/" in word else word
-                    for word in text.split(" "))
-
-
-def _no_paths(text: str) -> str:
-    """Each word that holds a path at all, as its file name: for git's and
-    the governor's words, where even "a/b" is a path."""
-    return " ".join(_last_segment(word, lambda path: True) if "/" in word else word
-                    for word in text.split(" "))
+    """Every real absolute path in `text` cut to its last segment (_short_path)."""
+    return " ".join(_short_path(word) for word in text.split(" "))
 
 
 def units(text: str) -> int:
@@ -155,7 +166,10 @@ def cut_units(text: str, limit: int) -> str:
 
 
 def _reason(text) -> str:
-    return plain(_no_paths(plain(text, 2000)), REASON_MAX)
+    """A hold's detail, a parked item's or a commit's reason (words of git,
+    the governor or a run): plain, so a real absolute path in it is cut the
+    same way; a relative path stays."""
+    return plain(text, REASON_MAX)
 
 
 def _sentence(text: str) -> str:
@@ -416,6 +430,28 @@ def digest_due(cfg: dict, notified, now):
     return None
 
 
+LATE_DIGEST_STANDS_HOURS = 12
+
+
+def digest_day_kept(cfg: dict, day: str, now) -> str:
+    """The digestDay a digest sent for `day` at `now` leaves: `day`, or
+    today when `day` is late (yesterday's) and today's digest time is less
+    than LATE_DIGEST_STANDS_HOURS ahead. So a morning catch-up after the
+    computer slept is not followed by a near-identical digest soon after,
+    while a digest held back by quiet hours that crossed midnight (sent at
+    the first tick after them, many hours before today's) stays yesterday's."""
+    today, yesterday, passed = digest_days(cfg, now)
+    if day != yesterday or passed:
+        return day
+    digest = (cfg.get("notify") or {}).get("digest") or {}
+    at = digest.get("at") if isinstance(digest.get("at"), str) else "08:00"
+    zone = _zone(digest.get("tz"))
+    local = now.astimezone(zone)
+    hours, minutes = (int(part) for part in at.split(":"))
+    due = datetime(local.year, local.month, local.day, hours, minutes, tzinfo=zone)
+    return today if due - local < timedelta(hours=LATE_DIGEST_STANDS_HOURS) else day
+
+
 # ------------------------------------------------------------------ digest ----
 
 def _plural(n: int, word: str, many=None) -> str:
@@ -658,7 +694,8 @@ def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=Non
     quiet_now = quiet(cfg, now) is not None
     day = None if quiet_now else digest_due(cfg, notified, now)
     if day is not None:
-        digest.append({"do": "send", "key": f"digest:{day}", "kind": "digest", "day": day,
+        kept = digest_day_kept(cfg, day, now)
+        digest.append({"do": "send", "key": f"digest:{kept}", "kind": "digest", "day": kept,
                        "buttons": None,
                        "text": digest_text(project, status_like(data, cfg, state, project),
                                            events, detail)})
@@ -779,12 +816,13 @@ def send_step(backlog_path, cfg: dict, state: dict, now, client=None, sleep=None
     when the entry is unchanged), carries out plan's actions: those that
     change only the record at once, then at most ACTIONS_MAX calls, one
     second apart, each recorded in state["notified"] only once it
-    succeeded. The stop switch is read before each call. A send Telegram
-    refuses with a 400 is skipped (it still counts), remembered in
-    notified["refused"] and tried last next time. Any other failure stops
-    the step. The reason is kept in
-    notified["error"] (one notify-failed event when it changes); a clean
-    step clears it. An edit Telegram refuses with a 400 is done: the
+    succeeded. The stop switch is read right before each call (after the
+    pause). A send Telegram refuses with a 400 is skipped (it still counts),
+    remembered in notified["refused"] and tried last next time; the second
+    in one step ends it. Any other failure stops the step. The reason is
+    kept in notified["error"] (one notify-failed event when it changes),
+    and stays while a refused send waits; a clean step with none waiting
+    clears it. An edit Telegram refuses with a 400 is done: the
     message is gone or already says so. Each success is one notify-sent
     event (kind, item, decision), never a text. `client` and `sleep`
     default to factory_telegram.call and time.sleep. Returns {"calls",
@@ -825,15 +863,17 @@ def send_step(backlog_path, cfg: dict, state: dict, now, client=None, sleep=None
         # do not take it for something new.
         notified["pending"] = [a["key"] for a in actions if a["do"] == "send"
                                and a["kind"] in ("decision", "alert")][-QUIET_SEEN_MAX:]
-    calls, error, refused = 0, None, False
+    calls, error, refused = 0, None, 0
     for action in actions:
         if not _networked(action):
             _record(notified, action, now, None)
             continue
-        if calls >= ACTIONS_MAX or store.stopped(path) is not None:
-            break                       # a stop that arrived during the step ends it
+        if calls >= ACTIONS_MAX:
+            break
         if calls:
             sleep(1)
+        if store.stopped(path) is not None:
+            break                       # a stop that arrived during the step ends it
         calls += 1
         try:
             result = _carry_out(client, secret, action)
@@ -843,13 +883,17 @@ def send_step(backlog_path, cfg: dict, state: dict, now, client=None, sleep=None
                 break
             if action["do"] == "send":  # skipped this tick, tried last on the next
                 notified["refused"][action["key"]] = store.iso(now)
-                refused = True
+                refused += 1
+                if refused >= REFUSED_MAX:
+                    break               # a wrong chat or a blocked bot refuses them all
                 continue
             result = None               # an edit: the message is gone, or already says so
         _record(notified, action, now, result)
         _event(path, "notify-sent", now, kind=action["kind"], item=action.get("item"),
                decision=action.get("decision"))
-    if error is None and refused:
+    if error is None and notified["refused"]:
+        # Kept while a refused send waits, so the event is written once per
+        # reason, not again whenever a tick does not reach that send.
         error = "sending to Telegram: bad-request"
     failed(path, state, now, error)
     return {"calls": calls, "error": error}

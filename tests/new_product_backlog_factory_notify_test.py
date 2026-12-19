@@ -269,7 +269,7 @@ class AlertsTest(unittest.TestCase):
         found = notify.alerts(board_like([parked]))
         self.assertEqual(found, {f"parked:BL-007:{SINCE}":
                                  "proj: BL-007 Import is parked (it was at triage): triage "
-                                 "failed 3 times: see result.json."})
+                                 "failed 3 times: see \u2026/result.json."})
 
     def test_an_operator_hold_and_not_a_probe_hold(self):
         held = a_state(hold={"kind": "connectors", "since": SINCE,
@@ -285,7 +285,7 @@ class AlertsTest(unittest.TestCase):
         failed = a_state(commitFailed={"at": SINCE, "reason": "hook /repo/.git/hooks/pre-commit "
                                                               "exited 1"})
         self.assertEqual(notify.alerts(board_like([], failed)), {
-            f"commit:{SINCE}": "proj: a commit failed: hook pre-commit exited 1."})
+            f"commit:{SINCE}": "proj: a commit failed: hook \u2026/pre-commit exited 1."})
 
     def test_minimal(self):
         parked = item("BL-007", "Import", stage="parked", parkedFrom="triage")
@@ -1171,9 +1171,14 @@ class Utf16Test(Sending):
         self.assertLessEqual(units(settled), 101)
 
 
+ELLIPSIS = "\u2026"
+
+
 class PathTest(unittest.TestCase):
-    """M8: an absolute or deep path in what a model or the operator wrote is
-    cut to its last segment; "and/or", "A/B" and "scripts/x.py" stay."""
+    """A word is cut only when it is a real absolute path: it starts with /,
+    ~/ or a drive letter, and holds another separator after that start. The
+    cut is visible (an ellipsis, then the last segment). Every other word is
+    left exactly as it is."""
 
     def test_each_kind_of_text(self):
         it = item(name="Fix /Users/me/secret/report.md and/or A/B")
@@ -1187,13 +1192,168 @@ class PathTest(unittest.TestCase):
         for shown in (text, settled):
             self.assertNotIn("/Users", shown)
             self.assertNotIn("~/", shown)
-            self.assertIn("Fix report.md and/or A/B", shown)
-            self.assertIn("Read plan.txt or scripts/x.py first?", shown)
-        self.assertIn("A: Use c.py. It writes x.conf.", text)
-        self.assertIn("B: Keep A/B. Nothing in y.md.", text)
-        self.assertIn("Answered: Look in notes.txt (it says so). (you)", settled)
-        self.assertEqual(notify.plain("(/Users/me/x/y.json)", 50), "(y.json)")
+            self.assertIn(f"Fix {ELLIPSIS}/report.md and/or A/B", shown)
+            self.assertIn(f"Read {ELLIPSIS}/plan.txt or scripts/x.py first?", shown)
+        self.assertIn(f"A: Use a/b/c.py. It writes {ELLIPSIS}/x.conf.", text)
+        self.assertIn("B: Keep A/B. Nothing in docs/deep/more/y.md.", text)
+        self.assertIn(f"Answered: Look in {ELLIPSIS}/notes.txt (it says so). (you)", settled)
 
+    def test_only_a_real_absolute_path_is_cut(self):
+        kept = ["Support Python 3.10/3.11/3.12", "Ship by 2026/12/19?",
+                "See https://example.com/a/b/c for it.", "Use /stop now",
+                "Half is 1/2.", "a/b/c.py and scripts/x.py", "and/or A/B", "/", "~/x",
+                "C:/x", "file:///Users/me/x"]
+        for text in kept:
+            with self.subTest(text=text):
+                self.assertEqual(notify.plain(text, 200), text)
+        cut = {"(/Users/me/x/y.json)": f"({ELLIPSIS}/y.json)",
+               "Read /Users/me/x.": f"Read {ELLIPSIS}/x.",
+               '"~/notes/plan.txt",': f'"{ELLIPSIS}/plan.txt",',
+               "C:\\Users\\me\\x.txt?": f"{ELLIPSIS}/x.txt?",
+               "D:/a/b.txt": f"{ELLIPSIS}/b.txt",
+               "/Users/me/dir/": f"{ELLIPSIS}/dir"}
+        for text, shown in cut.items():
+            with self.subTest(text=text):
+                self.assertEqual(notify.plain(text, 200), shown)
+
+    def test_git_and_governor_words_follow_the_same_rule(self):
+        state = a_state(commitFailed={"at": SINCE, "reason": "error: scripts/x.py and "
+                                                             "/repo/.git/index.lock"})
+        self.assertEqual(list(notify.alerts(board_like([], state)).values()),
+                         [f"proj: a commit failed: error: scripts/x.py and {ELLIPSIS}/index.lock."])
+
+
+class ReaderTextTest(Sending):
+    """I1: what the reader sends after a press is cleaned like the body."""
+
+    def press(self, label):
+        d = decision(options=[{"key": "a", "label": label, "leadsTo": "It does a."},
+                              {"key": "b", "label": "Other", "leadsTo": "It does b."}])
+        a = self.put(d)
+        self.step()
+        sent = self.fake.sent[0]
+        data = sent["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.fake.push_press(4242, 4242, sent["message_id"], data)
+        self.assertEqual(telegram.read_once(NOW)["error"], None)
+        return a, sent
+
+    def test_the_body_the_acknowledgement_and_the_line_say_the_same(self):
+        a, sent = self.press("Use \u202e/Users/me/a/b.py")
+        body = [line for line in sent["text"].split("\n") if line.startswith("A: ")][0]
+        self.assertEqual(body, f"A: Use {ELLIPSIS}/b.py. It does a.")
+        self.assertEqual(self.fake.answers[0]["text"], f"Answered: Use {ELLIPSIS}/b.py")
+        self.assertTrue(self.fake.edits[0]["text"].endswith(
+            f"\n\nAnswered: Use {ELLIPSIS}/b.py (by you, on Telegram)"))
+        for text in (self.fake.answers[0]["text"], self.fake.edits[0]["text"]):
+            self.assertNotIn("\u202e", text)
+            self.assertNotIn("/Users", text)
+
+    def test_already_answered_shows_the_cleaned_answer(self):
+        a, sent = self.press("Use \u202e/Users/me/a/b.py")
+        data = sent["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.fake.push_press(4242, 4242, sent["message_id"], data)
+        telegram.read_once(NOW)
+        self.assertTrue(self.fake.edits[-1]["text"].endswith(
+            f"Already answered: Use {ELLIPSIS}/b.py. It does a."))
+
+    def test_an_emoji_label_keeps_the_acknowledgement_within_200_units(self):
+        self.press("\U0001F680" * 60)
+        ack = self.fake.answers[0]["text"]
+        self.assertEqual(ack, "Answered: " + "\U0001F680" * 60)
+        self.assertLessEqual(units(ack), 200)
+        clipped = telegram._clip("\U0001F680" * 150, 200)
+        self.assertLessEqual(units(clipped), 200)
+        self.assertTrue(clipped.endswith("..."))
+
+    def test_an_edited_message_is_cut_in_units(self):
+        sent = telegram.call(self.secret, "sendMessage",
+                             {"chat_id": 4242, "text": "\U0001F680" * 2048})
+        telegram._edit(self.secret, {"message": {
+            "chat": {"id": 4242}, "message_id": sent["message_id"],
+            "text": "\U0001F680" * 2048}}, "Answered: x (by you, on Telegram)")
+        self.assertEqual(len(self.fake.edits), 1)
+        self.assertLessEqual(units(self.fake.edits[0]["text"]), 4096)
+        self.assertTrue(self.fake.edits[0]["text"].endswith("(by you, on Telegram)"))
+
+    def test_the_reader_does_not_load_factory_notify_at_import(self):
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import factory_telegram; "
+                "print('factory_notify' in sys.modules)")
+        out = subprocess.run([sys.executable, "-c", code, str(SCRIPTS)], capture_output=True,
+                             text=True, timeout=60, check=True).stdout
+        self.assertEqual(out.strip(), "False")
+
+
+class SecondRoundSendTest(Sending):
+    def test_two_refused_sends_end_the_step(self):
+        for n in range(5):
+            self.put()
+        self.fake.fail_next("sendMessage", 400, "Bad Request: chat not found")
+        self.fake.fail_next("sendMessage", 400, "Bad Request: chat not found")
+        result = self.step()
+        self.assertEqual((result["calls"], self.fake.sent), (2, []))
+        self.assertEqual(len(self.state["notified"]["refused"]), 2)
+
+    def test_the_error_stays_while_a_refused_key_waits(self):
+        self.put()
+        self.fake.fail_next("sendMessage", 400, "Bad Request: no")
+        self.step()
+        for n in range(10):
+            self.put()
+        self.step(NOW + timedelta(minutes=10))     # ten new ones: the refused key is not reached
+        self.assertEqual(self.state["notified"]["error"], "sending to Telegram: bad-request")
+        self.fake.fail_next("sendMessage", 400, "Bad Request: no")
+        self.step(NOW + timedelta(minutes=20))
+        self.assertEqual([e["reason"] for e in self.logged("notify-failed")],
+                         ["sending to Telegram: bad-request"])
+
+    def test_the_stop_is_read_after_the_sleep(self):
+        for n in range(3):
+            self.put()
+
+        def sleep(seconds):
+            store.set_machine_stop("telegram", NOW)
+
+        self.step(sleep=sleep)
+        self.assertEqual(len(self.fake.sent), 1)
+
+
+class LateDigestTest(Sending):
+    """m3: a late digest close to today's time stands for today's too."""
+
+    def test_a_morning_catch_up_is_not_followed_by_todays(self):
+        self.cfg = config(digest={"at": "08:00", "tz": "UTC"})
+        self.state["notified"] = {"decisions": {}, "alerts": {}, "digestDay": "2026-12-17"}
+        client = Recorder()
+        start = datetime(2026, 12, 19, 7, 30, tzinfo=timezone.utc)
+        for n in range(12):
+            client.now = start + timedelta(minutes=10 * n)
+            self.step(client.now, client=client)
+        self.assertEqual([at for at, _ in client.texts("daily digest")], [start])
+        self.assertEqual(self.state["notified"]["digestDay"], "2026-12-19")
+
+    def test_a_late_digest_far_from_todays_time_stays_yesterdays(self):
+        cfg = config(digest={"at": "23:00", "tz": "UTC"})
+        at = datetime(2026, 12, 19, 7, 0, tzinfo=timezone.utc)
+        actions = notify.plan({"items": []}, cfg,
+                              a_state({"decisions": {}, "alerts": {},
+                                       "digestDay": "2026-12-17"}), at)
+        self.assertEqual([a["day"] for a in actions], ["2026-12-18"])
+
+
+class StatusShapeTest(Sending):
+    """m4: the keys of a board entry, pinned."""
+
+    def test_a_board_entry_has_these_keys(self):
+        obj = {"stage": "parked", "stageSince": SINCE, "attempts": {}}
+        obj.update({k: f"value of {k}" for k in core.FACTORY_RECORD_KEYS})
+        data = {"items": [{"id": "BL-001", "name": "N", "status": "new",
+                           "priority": "high", "factory": obj}]}
+        with mock.patch.object(core, "load", return_value=copy.deepcopy(data)):
+            shown = factory.status(self.path, now=NOW)["board"]["parked"][0]
+        self.assertEqual(sorted(shown), sorted([
+            "id", "name", "priority", "stageSince", "attempts", "lastError", "parkedFrom",
+            "parkedReason", "selectedAt", "groom", "triage", "review", "sentBack", "concern",
+            "questions", "decisions", "assumptions", "confirmedAt", "tooVague"]))
 
 if __name__ == "__main__":
     unittest.main()

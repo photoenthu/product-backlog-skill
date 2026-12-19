@@ -519,8 +519,8 @@ def parse_button(data):
 
 ALLOWED_UPDATES = ("message", "callback_query")
 SOCKET_SLACK = 10                  # the socket waits this much beyond the long poll
-ACK_MAX = 200                      # a press's acknowledgement is cut to this
-MESSAGE_MAX = 4096                 # Telegram's limit on a message's text
+ACK_MAX = 200                      # a press's acknowledgement is cut to this, in UTF-16 units
+MESSAGE_MAX = 4096                 # Telegram's limit on a message's text, in UTF-16 units
 # A failure of these kinds ends a read where it is: the update being handled
 # is not passed, and is handled again by a later read (harmlessly: an answer
 # given twice is "already answered").
@@ -544,7 +544,20 @@ _TEST_RE = re.compile(r"^t:([A-Za-z0-9]{1,32}):([0-9]{1,2})$")
 
 
 def _clip(text: str, limit: int) -> str:
-    return text if len(text) <= limit else text[:limit - 3] + "..."
+    """`text` within `limit` UTF-16 code units (as Telegram counts), ending
+    "..." when cut; a surrogate pair is never split."""
+    import factory_notify as notify     # here: no factory module at load
+    if notify.units(text) <= limit:
+        return text
+    return notify.cut_units(text, limit - 3) + "..."
+
+
+def _plain(text, limit: int) -> str:
+    """A text a model or the operator wrote, cleaned as the message's body
+    is (factory_notify.plain: one line, no format character, a real
+    absolute path cut), so the line a press adds says what the body says."""
+    import factory_notify as notify     # here: no factory module at load
+    return notify.plain(text, limit)
 
 
 def _first_line(error, limit: int) -> str:
@@ -629,9 +642,11 @@ def _edit(secret: dict, press: dict, line: str) -> None:
     message_id = message.get("message_id") if isinstance(message, dict) else None
     if chat is None or not _whole(message_id):
         return
+    import factory_notify as notify     # here: no factory module at load
     original = message.get("text") if isinstance(message.get("text"), str) else ""
     suffix = f"\n\n{line}" if original else line
-    text = (original[:max(0, MESSAGE_MAX - len(suffix))] + suffix)[:MESSAGE_MAX]
+    room = max(0, MESSAGE_MAX - notify.units(suffix))
+    text = notify.cut_units(notify.cut_units(original, room) + suffix, MESSAGE_MAX)
     _tell(secret, "editMessageText", {"chat_id": chat, "message_id": message_id, "text": text})
 
 
@@ -700,9 +715,10 @@ def _decision(path: Path, item_id: str, decision_id: str):
 
 
 def _label(decision, key: str) -> str:
+    """The option's label as the message's body shows it."""
     for option in (decision or {}).get("options") or []:
         if isinstance(option, dict) and option.get("key") == key:
-            return str(option.get("label"))
+            return _plain(option.get("label"), core.LABEL_MAX)
     return key
 
 
@@ -732,7 +748,8 @@ def _answer(path: Path, button: dict, now: datetime) -> tuple:
         _commit(path, f"factory: {item_id} {decision_id} answered", now)
         shown = None
         if isinstance(decision, dict) and isinstance(decision.get("answer"), dict):
-            shown = f"Already answered: {decisions.answer_text(decision)}"
+            shown = ("Already answered: "
+                     + _plain(decisions.answer_text(decision), core.WRITTEN_ANSWER_MAX))
         return "already", ALREADY, shown
     except intake.Changed:
         return "replaced", REPLACED, None
