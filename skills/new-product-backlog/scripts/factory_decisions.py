@@ -293,7 +293,8 @@ def who(answer: dict) -> str:
     return WHO.get(answer.get("by"), str(answer.get("by")))
 
 
-def _source_words(source) -> str:
+def source_words(source) -> str:
+    """An assumption's source in words: "file src/app.py", or "no source"."""
     if not isinstance(source, dict):
         return "no source"
     return f"{SOURCE_WORDS.get(source.get('kind'), source.get('kind'))} {source.get('ref')}"
@@ -305,7 +306,7 @@ def sections(obj: dict) -> tuple:
     one per assumption, "<question> Assumed: <answer> (<source>)"."""
     decided = [f"{d['question']} Answer: {answer_text(d)} ({who(d['answer'])})"
                for d in obj.get("decisions") or [] if isinstance(d, dict) and "answer" in d]
-    assumed = [f"{a['question']} Assumed: {a['answer']} ({_source_words(a.get('source'))})"
+    assumed = [f"{a['question']} Assumed: {a['answer']} ({source_words(a.get('source'))})"
                for a in obj.get("assumptions") or [] if isinstance(a, dict)]
     return decided, assumed
 
@@ -600,9 +601,11 @@ def _keep(path, now, via, item_id, decision_id, plan, question, words, note) -> 
 
 
 def _settle_by_operator(path, now, via, item_id, cfg, data, item, obj, decision, new, plan,
-                        words, extra) -> dict:
+                        words, extra, subject=None) -> dict:
     """Save `new` as the answer of `decision` (inside `obj`), then keep the
-    precedent and write the events. The shared end of answer and dispute."""
+    precedent and write the events. The shared end of answer and dispute.
+    `subject` is how the summary names what was answered (the decision's
+    id by default; a dispute names the assumption it was)."""
     from factory_intake import PartlyDone  # here: factory_intake imports this module
     changed = "answer" in decision
     decision["answer"] = new
@@ -629,7 +632,8 @@ def _settle_by_operator(path, now, via, item_id, cfg, data, item, obj, decision,
         _event(path, now, type_, **more)
     if moved:
         _event(path, now, "stage-advanced", item=item_id, stage="decide", to="build", by=via)
-    summary = f"{decision['id']} {'answer changed' if changed else 'answered'}, now at {stage}"
+    summary = (f"{subject or decision['id']} {'answer changed' if changed else 'answered'}, "
+               f"now at {stage}")
     line = f"factory: {item_id} {summary}"
     if problems:
         raise PartlyDone(f"{item_id} {decision['id']}: the answer is saved, but "
@@ -814,7 +818,8 @@ def dispute(backlog_path, item_id, index, text, now, via, note=None, precedent=T
         new["note"] = note
     plan = _plan(path, precedent, None)
     return _settle_by_operator(path, now, via, item_id, cfg, data, item, obj, decision, new,
-                               plan, text, {})
+                               plan, text, {},
+                               subject=f"assumption {index + 1} is now {decision['id']},")
 
 
 def retire(backlog_path, pid, now, by) -> dict:

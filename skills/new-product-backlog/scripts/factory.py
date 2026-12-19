@@ -1915,7 +1915,10 @@ def status(backlog_path, now: datetime | None = None) -> dict:
     the two shares of the operator's answers (decisions.shares).
     `precedents` is every precedent, newest first, at most 500; when the
     file cannot be read it is [] and `precedentsError` says why.
-    `telegram` is telegram_status: Telegram as this project sees it."""
+    `telegram` is telegram_status: Telegram as this project sees it.
+    `stopped` names the project's own stop first; `stoppedEverywhere` is the
+    stop for every factory on this computer ({"at", "by"}, or None), so the
+    tab and `factory status` can say it while the project's own hides it."""
     path = Path(backlog_path).resolve()
     now = now or store.now_utc()
     cfg = store.load_config(path)
@@ -1953,6 +1956,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         "state": state,
         "daily": state["daily"],
         "stopped": store.stopped(path),
+        "stoppedEverywhere": store.machine_stopped(),
         "blackout": {"active": hit is not None,
                      "until": store.iso(hit[1]) if hit else None,
                      "next": store.iso(upcoming) if upcoming else None},

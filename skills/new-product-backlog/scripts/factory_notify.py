@@ -67,11 +67,10 @@ DEADLINE_TEXTS = {
     "report": "Waits for your answer. In mode on the factory would use {label} at {when}.",
     "report-passed": "The deadline passed: the factory would have used {label}.",
     "waits": "Waits for your answer.",
+    # A decision whose suggested precedent the screen doubts fits takes no default.
+    "doubted": "The screen doubts the precedent fits: it waits for you.",
 }
-# The sentence of a decision whose suggested precedent the screen doubts
-# fits: it takes no default. The tab is to say the same (dxDeadlineText);
-# once it does, this joins DEADLINE_TEXTS so the test ties them.
-DOUBTED_TEXT = "The screen doubts the precedent fits: it waits for you."
+DOUBTED_TEXT = DEADLINE_TEXTS["doubted"]
 # Format characters (directional marks and overrides, tags, a byte-order
 # mark) can make a line read as something else on a phone, and a lone
 # surrogate cannot be sent as UTF-8. The two joiners stay: real scripts and

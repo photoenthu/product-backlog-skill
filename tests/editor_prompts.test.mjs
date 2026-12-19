@@ -45,6 +45,8 @@ const dxCount = extract("dxCount");
 const dxShareText = extract("dxShareText");
 const dxPrecedentRows = extract("dxPrecedentRows");
 const dxDecideBody = extract("dxDecideBody");
+const fxResumeNotice = extract("fxResumeNotice");
+const fxTelegramLines = extract("fxTelegramLines");
 
 /* ---------- Whole-script parse guard ----------
  *
@@ -85,7 +87,7 @@ for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBack
                     "fxHoldResumable", "fxReviewCard", "fxReadyRows", "fxStaleRows", "fxShareText",
                     "fxDailyText", "fxParkedRows", "fxEventText", "fxDraftAfterRemove",
                     "dxCards", "dxDeadlineText", "dxCount", "dxShareText", "dxPrecedentRows",
-                    "dxDecideBody"]) {
+                    "dxDecideBody", "fxResumeNotice", "fxTelegramLines"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
   assert.ok(
     occurrences >= 2,
@@ -424,6 +426,60 @@ const everywhere = factoryHealth(fx({ stopped: { by: "telegram", at: null, every
 assert.equal(everywhere.state, "stopped");
 assert.equal(everywhere.detail, "Stopped by telegram. The stop applies to every factory on this " +
   "computer. Nothing runs until you resume, and Resume ends it for all of them.");
+// The project's own stop hides the machine's in status.stopped: stoppedEverywhere names it.
+const both = factoryHealth(fx({ stopped: { by: "cli", at: null },
+  stoppedEverywhere: { by: "telegram", at: null } }), T);
+assert.equal(both.state, "stopped");
+assert.equal(both.detail, "Stopped by cli. Nothing runs until you resume. Every factory on this " +
+  "computer is stopped too (by telegram). Resume ends both.");
+// The same everywhere it can be: switched off, and not ticking.
+assert.match(factoryHealth(fx({ config: { enabled: false, tickMinutes: 10 }, stopped: { by: "cli" },
+  stoppedEverywhere: { by: "telegram" } }), T).detail,
+  / Every factory on this computer is stopped too \(by telegram\)\. Resume ends both\.$/);
+assert.match(factoryHealth(fx({ state: never, stopped: { by: "cli" },
+  stoppedEverywhere: { by: "telegram" } }), T).detail, /stopped too \(by telegram\)\. Resume ends both\.$/);
+// Only the machine's stop, while switched off: it is said, without "both".
+assert.match(factoryHealth(fx({ config: { enabled: false, tickMinutes: 10 },
+  stopped: { by: "telegram", everywhere: true }, stoppedEverywhere: { by: "telegram" } }), T).detail,
+  / Every factory on this computer is stopped \(by telegram\)\. Resume ends it for all of them\.$/);
+// Stopped by the machine alone: said once.
+assert.equal(factoryHealth(fx({ stopped: { by: "telegram", at: null, everywhere: true },
+  stoppedEverywhere: { by: "telegram", at: null } }), T).detail, everywhere.detail);
+// No machine stop (null, or an older server that sends none): nothing more.
+assert.equal(factoryHealth(fx({ stopped: { by: "cli" }, stoppedEverywhere: null }), T).detail,
+  "Stopped by cli. Nothing runs until you resume.");
+
+/* ---------- fxResumeNotice: what Resume says it ended ---------- */
+assert.equal(fxResumeNotice({ cleared: true, everywhere: true }),
+  "Resumed. This also ended the stop for every factory on this computer.");
+assert.equal(fxResumeNotice({ cleared: true, everywhere: false }), "Resumed.");
+for (const none of [undefined, null, {}, { everywhere: "yes" }]) {
+  assert.equal(fxResumeNotice(none), "Resumed.", JSON.stringify(none));
+}
+
+/* ---------- fxTelegramLines: Telegram's standing troubles in the health area ---------- */
+const tg = (over) => Object.assign({ on: true, setUp: true, bot: "factory_bot", error: null, readError: null,
+  readerError: null, refused: 0, readAt: "2026-12-14T14:59:00Z", readerInstalled: true, silent: null }, over);
+assert.deepEqual(fxTelegramLines(tg({})), []);
+assert.deepEqual(fxTelegramLines(tg({
+  error: "sending to Telegram: 403 Forbidden: bot was blocked by the user",
+  readError: "network", readerError: "unauthorized", refused: 2, silent: 20 })), [
+  "Telegram: the last send failed: sending to Telegram: 403 Forbidden: bot was blocked by the user.",
+  "Telegram: the last read failed: network.",
+  "Telegram: the reader job's reads fail: unauthorized.",
+  "Telegram: 2 messages are being refused.",
+  "Telegram: no read for 20 minutes. A /stop sent now is not seen."]);
+assert.deepEqual(fxTelegramLines(tg({ refused: 1 })), ["Telegram: 1 message is being refused."]);
+assert.deepEqual(fxTelegramLines(tg({ silent: "never" })), ["Telegram: no read yet. A /stop sent now is not seen."]);
+// On, but no bot on this computer: one line naming set-up, whatever else is there.
+assert.deepEqual(fxTelegramLines(tg({ setUp: false, error: "x", silent: 40 })),
+  ["Telegram is on, but no bot is set up on this computer. Run \"backlog.py factory telegram <path> setup\" in your own terminal."]);
+// Off, missing (an older server) or not an object: nothing.
+for (const none of [undefined, null, "on", tg({ on: false, error: "x" })]) {
+  assert.deepEqual(fxTelegramLines(none), [], JSON.stringify(none));
+}
+// Texts are kept as they are (the server has made them one line).
+assert.deepEqual(fxTelegramLines(tg({ error: "<b>x</b>" })), ["Telegram: the last send failed: <b>x</b>."]);
 assert.equal(factoryHealth(fx({ blackout: { active: true, until: "2026-12-14T21:00:00Z", next: null } }), T).state, "blackout");
 
 // Precedence: off, then stale, then stopped.
@@ -1005,6 +1061,11 @@ assert.deepEqual(fxStaleRows({
     note: "Groom again: the item changed" },
 ]);
 assert.equal(fxStaleRows({ questions: [{ id: "BL-1", name: "n", stageSince: "s", stale: longSignal }] })[0].note.length, 500);
+// An item left waiting at screen (the questions mode switched off under it) is listed too,
+// between questions and build, as the server marks it (intake.WAITING_STAGES).
+assert.deepEqual(fxStaleRows({ build: [{ id: "BL-2", name: "b", stageSince: "s", stale: "x" }],
+  screen: [{ id: "BL-3", name: "s", stageSince: "s", stale: "the item changed" }] }).map((r) => [r.id, r.stage]),
+  [["BL-3", "screen"], ["BL-2", "build"]]);
 assert.deepEqual(fxStaleRows(undefined), []);
 assert.deepEqual(fxStaleRows({ build: [{ id: "BL-1", name: "n", stageSince: "s" }] }), []);
 
@@ -1151,10 +1212,18 @@ assert.equal(dxDeadlineText(dOpen, DNOW, "on"),
   "If nobody answers by 2026-12-20 12:00 UTC, the factory uses Use SQLite.");
 assert.equal(dxDeadlineText(dOpen, DNOW, "report"),
   "Waits for your answer. In mode on the factory would use Use SQLite at 2026-12-20 12:00 UTC.");
-assert.equal(dxDeadlineText(dSuggested, DNOW, "report"),
-  "The deadline passed: the factory would have used 8080.");
-assert.equal(dxDeadlineText(dSuggested, DNOW, "on"),
-  "The deadline passed: the factory uses 8080 on its next tick.");
+// A suggested precedent the screen doubts fits: no default, whatever the deadline says.
+for (const mode of ["on", "report", undefined]) {
+  assert.equal(dxDeadlineText(dSuggested, DNOW, mode), "The screen doubts the precedent fits: it waits for you.");
+  assert.equal(dxDeadlineText(Object.assign({}, dSuggested, { deadline: null }), DNOW, mode),
+    "The screen doubts the precedent fits: it waits for you.");
+}
+const dFits = Object.assign({}, dSuggested, { suggested: { precedent: "D-003", option: "b", fits: true } });
+assert.equal(dxDeadlineText(dFits, DNOW, "report"), "The deadline passed: the factory would have used 8080.");
+assert.equal(dxDeadlineText(dFits, DNOW, "on"), "The deadline passed: the factory uses 8080 on its next tick.");
+// A one-way door stays one, doubted or not.
+assert.equal(dxDeadlineText(Object.assign({}, dSuggested, { reversible: false }), DNOW, "on"),
+  "A one-way door: it waits for you.");
 assert.equal(dxDeadlineText(dDoor, DNOW, "on"), "A one-way door: it waits for you.");
 assert.equal(dxDeadlineText(dDoor, DNOW, "report"), "A one-way door: it waits for you.");
 // A reversible decision with nothing to fall back on waits too.
@@ -1255,7 +1324,13 @@ assert.deepEqual(c24.settled.map((s) => [s.id, s.answerText, s.byText, s.canChan
 for (const mode of ["on", "report"]) {
   const got = dxCards({ decide: [deciding] }, DNOW, mode)[0].open.map((o) => o.deadlineText);
   assert.deepEqual(got, [dOpen, dDoor, dSuggested].map((d) => dxDeadlineText(d, DNOW, mode)), mode);
+  const fits = dxCards({ decide: [Object.assign({}, deciding, { decisions: [dFits] })] }, DNOW, mode)[0].open[0];
+  assert.equal(fits.deadlineText, dxDeadlineText(dFits, DNOW, mode), mode);
+  const atBuild = dxCards({ build: [Object.assign({}, deciding, { decisions: [dOpen, dSuggested] })] }, DNOW, mode)[0];
+  assert.deepEqual(atBuild.open.map((o) => o.deadlineText),
+    [dOpen, dSuggested].map((d) => dxDeadlineText(d, DNOW, mode)), mode);
 }
+assert.equal(cards[1].open[2].deadlineText, "The screen doubts the precedent fits: it waits for you.");
 // The suggested option's fit: a fitting suggestion says nothing more.
 assert.equal(dxCards({ decide: [Object.assign({}, deciding, { decisions: [Object.assign({}, dSuggested,
   { suggested: { precedent: "D-003", option: "b", fits: true } })] })] }, DNOW, "on")[0].open[0].suggestion.text,
@@ -1285,6 +1360,22 @@ const strayCards = dxCards({ review: [{ id: "BL-028", name: "Stray", stageSince:
 assert.equal(strayCards.length, 1);
 assert.equal(strayCards[0].settled[0].canChange, false);
 assert.equal(strayCards[0].canContinue, false);
+// Away from decide and build nothing settles it (the server's deadline settles only items at
+// decide): it promises nothing, in either mode, before or after its deadline.
+assert.equal(strayCards[0].open[0].deadlineText, "Nothing is applied while it is at review.");
+for (const stage of ["groom", "parked"]) {
+  for (const mode of ["on", "report"]) {
+    for (const now of [DNOW, atDeadline]) {
+      const board = {};
+      board[stage] = [{ id: "BL-030", name: "Sent back", stageSince: "s", decisions: [dOpen, dSuggested, dDoor] }];
+      const card = dxCards(board, now, mode)[0];
+      assert.deepEqual(card.open.map((o) => o.deadlineText), [
+        "Nothing is applied while it is at " + stage + ".", "Nothing is applied while it is at " + stage + ".",
+        "Nothing is applied while it is at " + stage + "."], stage + " " + mode);
+      assert.equal(card.stage, stage);
+    }
+  }
+}
 // Assumptions alone make a card at decide (after Continue they can still be disputed) and at build.
 assert.equal(dxCards({ build: [{ id: "BL-029", name: "n", stageSince: "s",
   assumptions: [{ question: "q", answer: "a", source: { kind: "commit", ref: "abc1234" } }] }] }, DNOW, "on")[0]
@@ -1297,7 +1388,13 @@ for (const none of [undefined, null, {}, { decide: "x" }, { decide: [null, 7] }]
 assert.equal(dxCount(dxBoard), 4);          // three open on BL-020, BL-021 waits for Continue
 assert.equal(dxCount({ decide: [waitingOnly] }), 1);
 assert.equal(dxCount({ decide: [confirmed, vagueItem, notScreened], build: [building] }), 0);
-assert.equal(dxCount({ review: [{ id: "x", decisions: [dOpen] }] }), 1);
+// Only items at decide are counted, as the server's decisions.open and factory decisions count them:
+// an item sent back from its card keeps its decisions until a groom clears them.
+assert.equal(dxCount({ review: [{ id: "x", decisions: [dOpen] }] }), 0);
+assert.equal(dxCount({ groom: [{ id: "x", decisions: [dOpen, dSuggested] }] }), 0);
+assert.equal(dxCount({ parked: [{ id: "y", decisions: [dOpen] }] }), 0);
+assert.equal(dxCount({ build: [{ id: "z", decisions: [dOpen] }] }), 0);
+assert.equal(dxCount({ decide: [{ id: "w", decisions: [dOpen, dByCli] }], groom: [{ id: "x", decisions: [dOpen] }] }), 1);
 for (const none of [undefined, null, {}, { decide: "x" }, { decide: [null] }]) {
   assert.equal(dxCount(none), 0, JSON.stringify(none));
 }

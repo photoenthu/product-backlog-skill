@@ -1653,15 +1653,24 @@ function factoryHealth(status, nowMs, itemStages) {
   const last = Math.max(lastTick, heartbeat);
   const stale = !last || nowMs - last > 3 * (cfg.tickMinutes || 10) * 60000;
   const minutes = function (fromMs) { return Math.max(0, Math.round((nowMs - fromMs) / 60000)); };
+  // status.stopped names the project's own stop first, so the machine's stop
+  // (Telegram's /stop) is said from status.stoppedEverywhere. While it is set
+  // status.stopped is too, so the verdict is off, stale or stopped.
+  const machine = status.stoppedEverywhere && typeof status.stoppedEverywhere === "object"
+    ? status.stoppedEverywhere : null;
+  const ownStop = !!status.stopped && status.stopped.everywhere !== true;
+  const machineText = !machine ? "" : ownStop
+    ? " Every factory on this computer is stopped too (by " + (machine.by || "a stop file") + "). Resume ends both."
+    : " Every factory on this computer is stopped (by " + (machine.by || "a stop file") + "). Resume ends it for all of them.";
   if (!cfg.enabled) {
-    return { state: "off", label: "Switched off", detail: stale
+    return { state: "off", label: "Switched off", detail: (stale
       ? "The launcher is not running here either. Install the launchd job before you switch on."
-      : "The launcher is ticking. It will start work when you switch the factory on." };
+      : "The launcher is ticking. It will start work when you switch the factory on.") + machineText };
   }
   if (stale) {
-    return { state: "stale", label: "The factory is not running", detail: last
+    return { state: "stale", label: "The factory is not running", detail: (last
       ? "The last tick was " + minutes(last) + " minutes ago. Check the launchd job."
-      : "The launcher has never run here. Install the launchd job." };
+      : "The launcher has never run here. Install the launchd job.") + machineText };
   }
   if (status.stopped) {
     // The machine's stop (Telegram's /stop) holds every factory on this computer.
@@ -1670,7 +1679,7 @@ function factoryHealth(status, nowMs, itemStages) {
         detail: "Stopped by " + (status.stopped.by || "a stop file") + ". The stop applies to every factory on this computer. Nothing runs until you resume, and Resume ends it for all of them." };
     }
     return { state: "stopped", label: "Stopped",
-      detail: "Stopped by " + (status.stopped.by || "a stop file") + ". Nothing runs until you resume." };
+      detail: "Stopped by " + (status.stopped.by || "a stop file") + ". Nothing runs until you resume." + machineText };
   }
   if (run) {
     return { state: "running",
@@ -1761,6 +1770,46 @@ function fxHoldResumable(hold) {
     /fable|opus|sonnet|haiku/.test(hold.model.toLowerCase());
 }
 // </fxHoldResumable>
+
+// <fxResumeNotice>
+/* What Resume says, from the reply's resume (factory.resume): it names the
+   stop for every factory on this computer when it ended that one too. */
+function fxResumeNotice(resume) {
+  return resume && typeof resume === "object" && resume.everywhere === true
+    ? "Resumed. This also ended the stop for every factory on this computer."
+    : "Resumed.";
+}
+// </fxResumeNotice>
+
+// <fxTelegramLines>
+/* Telegram's standing troubles for the Factory tab's health area, from
+   status.telegram (factory.telegram_status): nothing while it is off. On
+   with no bot on this computer: one line naming set-up. On with a bot: one
+   line for each of the last send error, the last read error, the reader
+   job's error, the messages Telegram refuses, and a read that has not
+   completed for too long (silent: minutes or "never", judged by the server
+   under doctor's thresholds). The texts are the server's, one line each. */
+function fxTelegramLines(tg) {
+  if (!tg || typeof tg !== "object" || tg.on !== true) return [];
+  if (tg.setUp !== true) {
+    return ["Telegram is on, but no bot is set up on this computer. Run \"backlog.py factory telegram <path> setup\" in your own terminal."];
+  }
+  const text = function (v) { return typeof v === "string" && v !== "" ? v : null; };
+  const lines = [];
+  if (text(tg.error)) lines.push("Telegram: the last send failed: " + tg.error + ".");
+  if (text(tg.readError)) lines.push("Telegram: the last read failed: " + tg.readError + ".");
+  if (text(tg.readerError)) lines.push("Telegram: the reader job's reads fail: " + tg.readerError + ".");
+  if (typeof tg.refused === "number" && tg.refused > 0) {
+    lines.push(tg.refused === 1 ? "Telegram: 1 message is being refused."
+      : "Telegram: " + tg.refused + " messages are being refused.");
+  }
+  if (tg.silent === "never") lines.push("Telegram: no read yet. A /stop sent now is not seen.");
+  else if (typeof tg.silent === "number") {
+    lines.push("Telegram: no read for " + tg.silent + " minutes. A /stop sent now is not seen.");
+  }
+  return lines;
+}
+// </fxTelegramLines>
 
 // <fxBudgetRows>
 function fxBudgetRows(budget, nowMs, probe) {
@@ -2008,12 +2057,13 @@ function fxReadyRows(board) {
 // </fxReadyRows>
 
 // <fxStaleRows>
-/* Items waiting at decide, questions or build whose groom may be out of date
-   (the entry's stale is the signal). An item with a review card shows the
-   signal there instead. note is what "Groom again" sends, cut to 500. */
+/* Items waiting at decide, questions, screen or build whose groom may be
+   out of date (the entry's stale is the signal; intake.WAITING_STAGES). An
+   item with a review card shows the signal there instead. note is what
+   "Groom again" sends, cut to 500. */
 function fxStaleRows(board) {
   const rows = [];
-  ["decide", "questions", "build"].forEach(function (stage) {
+  ["decide", "questions", "screen", "build"].forEach(function (stage) {
     const list = board && Array.isArray(board[stage]) ? board[stage] : [];
     list.forEach(function (it) {
       if (!it || typeof it.stale !== "string" || !it.stale) return;
@@ -2097,11 +2147,16 @@ function fxDailyText(daily, nowIso, stages) {
 // <dxDeadlineText>
 /* What happens to an open decision at its deadline, for its card in the
    Decisions tab. mode is the questions mode (status.decisions.mode); any mode
-   but "on" settles nothing by itself. A one-way door has no deadline. The
-   time is said in UTC, as the server keeps it. */
+   but "on" settles nothing by itself. A one-way door has no deadline, and a
+   decision whose suggested precedent the screen doubts fits takes no
+   default (factory_decisions.doubted). The time is said in UTC, as the
+   server keeps it. */
 function dxDeadlineText(decision, nowMs, mode) {
   const d = decision && typeof decision === "object" ? decision : {};
   if (d.reversible !== true) return "A one-way door: it waits for you.";
+  if (d.suggested && typeof d.suggested === "object" && d.suggested.fits === false) {
+    return "The screen doubts the precedent fits: it waits for you.";
+  }
   let label = null;
   (Array.isArray(d.options) ? d.options : []).forEach(function (o) {
     if (label === null && o && typeof o === "object" && o.key === d.recommended &&
@@ -2132,7 +2187,9 @@ function dxDeadlineText(decision, nowMs, mode) {
    first. A decision or an assumption is answered only at decide or build
    (canChange). Assumptions are numbered from 1 among the records that are
    objects, as the server counts them. The deadline text is dxDeadlineText's,
-   repeated here because a helper stands alone (a test keeps the two equal).
+   repeated here because a helper stands alone (a test keeps the two equal);
+   on an item at neither stage nothing settles a decision (the deadline
+   settles only items at decide), so its text says so instead.
    Every string a model or the operator wrote is returned as it is. */
 function dxCards(board, nowMs, mode) {
   const isObj = function (v) { return !!v && typeof v === "object" && !Array.isArray(v); };
@@ -2141,6 +2198,9 @@ function dxCards(board, nowMs, mode) {
   const pad = function (n) { return (n < 10 ? "0" : "") + n; };
   const deadlineText = function (d) {
     if (d.reversible !== true) return "A one-way door: it waits for you.";
+    if (isObj(d.suggested) && d.suggested.fits === false) {
+      return "The screen doubts the precedent fits: it waits for you.";
+    }
     let label = null;
     (Array.isArray(d.options) ? d.options : []).forEach(function (o) {
       if (label === null && isObj(o) && o.key === d.recommended && typeof o.label === "string") label = o.label;
@@ -2208,7 +2268,8 @@ function dxCards(board, nowMs, mode) {
           }
           return { id: d.id, question: text(d.question), context: text(d.context), options: options(d),
             oneWayDoor: d.reversible !== true, door: isText(d.door) ? d.door : null,
-            deadlineText: deadlineText(d), suggestion: suggestion };
+            deadlineText: settling ? deadlineText(d) : "Nothing is applied while it is at " + stage + ".",
+            suggestion: suggestion };
         }),
         settled: settled.map(function (d) {
           return { id: d.id, question: text(d.question), answerText: answerText(d), byText: byText(d.answer),
@@ -2233,13 +2294,16 @@ function dxCards(board, nowMs, mode) {
 
 // <dxCount>
 /* What waits for the operator in the Decisions tab: every open decision on
-   the board, and every item at decide waiting for Continue (screened, no
-   review, nothing open, not confirmed). The tab's badge and the Factory
-   tab's "Needs you" line both show it. */
+   an item at decide, and every item at decide waiting for Continue
+   (screened, no review, nothing open, not confirmed). The server's rule
+   (decisions.open, factory decisions): an item sent back keeps its
+   decisions until a groom clears them, and they wait for nobody. The tab's
+   badge and the Factory tab's "Needs you" line both show it. */
 function dxCount(board) {
   const isObj = function (v) { return !!v && typeof v === "object" && !Array.isArray(v); };
   let n = 0;
   Object.keys(isObj(board) ? board : {}).forEach(function (stage) {
+    if (stage !== "decide") return;
     (Array.isArray(board[stage]) ? board[stage] : []).forEach(function (it) {
       if (!isObj(it)) return;
       const open = (Array.isArray(it.decisions) ? it.decisions : []).filter(function (d) {
@@ -3776,10 +3840,14 @@ function fxHealthPanel(fx) {
       ? "1 overdue decision will take its recommended answer on the first tick after it runs again."
       : dec.overdue + " overdue decisions will take their recommended answers on the first tick after it runs again."));
   }
+  fxTelegramLines(fx.telegram).forEach(function (t) {
+    lines.push(h("div", { class: "fx-detail fx-tone-warn fx-telegram" }, t));
+  });
   const stop = (fx.stopped || fxHoldResumable(st.hold))
     ? h("button", { class: "btn small primary", type: "button", id: "fx-resume",
         onClick: function () {
           fxSend("POST", "/api/factory/resume", {}, "Resumed.", false, function () {
+            fxUI.notice = fxResumeNotice(state.fx.resume);
             const stuck = fxHoldResumable(state.fx.state && state.fx.state.hold);
             if ((state.fx.resume && state.fx.resume.busy) || stuck) {
               fxUI.notice = null;
@@ -4376,6 +4444,8 @@ function dxRefreshDeadlines() {
   for (let i = 0; i < lines.length; i++) {
     const id = lines[i].getAttribute("data-id"), qid = lines[i].getAttribute("data-decision");
     Object.keys(fx.board || {}).forEach(function (stage) {
+      // Elsewhere the line says nothing is applied (dxCards): it does not follow the clock.
+      if (stage !== "decide" && stage !== "build") return;
       (Array.isArray(fx.board[stage]) ? fx.board[stage] : []).forEach(function (it) {
         if (!it || String(it.id) !== id || !Array.isArray(it.decisions)) return;
         it.decisions.forEach(function (d) {
@@ -4446,9 +4516,12 @@ function dxSettledText(settled, id) {
 
 /* One action on an item, one at a time per item. ui is the element's handle
    (fxActionUI, with where set). On success the status it returns is the data
-   of both tabs; forget names the typed text it spent. A 409 means the item
-   moved since it was drawn: the tab reloads and says so. Any other refusal is
-   said where the action was taken. */
+   of both tabs; forget names the typed text it spent. After any refusal the
+   tab reloads: a refusal can come after part of the action was saved (an
+   answer kept, its precedent not). A 409 means the item moved since it was
+   drawn: it is said at the top. Any other refusal is said where the action
+   was taken. A refused dispute repeats what was typed: its box may be gone
+   once the assumptions moved, and the text can still be copied from here. */
 async function dxSend(id, url, body, ui, forget) {
   if (dxUI.busy[id]) return;
   dxUI.busy[id] = true;
@@ -4460,15 +4533,12 @@ async function dxSend(id, url, body, ui, forget) {
   } catch (e) {
     delete dxUI.busy[id];
     ui.busy(false);
-    if (e.status === 409) {
-      await fxFetch();
-      dxSay(id, "error", e.message, state.fx, null);
-      if (state.view === "decisions") renderDecisions();
-      return;
-    }
-    dxSay(id, "error", e.message, state.fx, ui.where);
-    if (ui.el && ui.el.isConnected) ui.say(e.message);
-    else if (state.view === "decisions") renderDecisions();
+    const text = typeof body.assumption === "number" && typeof body.text === "string"
+      ? e.message + (/[.!?]$/.test(e.message) ? " " : ". ") + "What you wrote was not sent: " + body.text
+      : e.message;
+    await fxFetch();
+    dxSay(id, "error", text, state.fx, e.status === 409 ? null : ui.where);
+    if (state.view === "decisions") renderDecisions();
     return;
   }
   delete dxUI.busy[id];
@@ -4671,17 +4741,28 @@ function dxCardEl(card) {
   return ui.el;
 }
 
+/* "Waiting on you" holds the cards of items at decide or build; an item
+   anywhere else that still has an open decision (sent back, parked) is
+   listed under it, in "Not at decide": nothing is applied to it there. */
 function dxWaitingPanel(fx, cards) {
-  const waiting = cards.filter(function (c) { return c.open.length || c.canContinue; });
+  const settling = function (c) { return c.stage === "decide" || c.stage === "build"; };
+  const waiting = cards.filter(function (c) { return settling(c) && (c.open.length || c.canContinue); });
+  const away = cards.filter(function (c) { return !settling(c) && c.open.length; });
   const mode = fx.decisions && fx.decisions.mode;
   const sub = mode === "on"
     ? "Mode on: a reversible decision takes its recommended answer at its deadline."
     : mode === "report"
       ? "Mode report: nothing is settled without you, and an item leaves decide only when you answer or press Continue."
       : "The questions stage is switched off. What is here was asked before.";
-  const body = waiting.length
+  const body = [waiting.length
     ? h("div", { class: "fx-cards", id: "dx-waiting" }, waiting.map(dxCardEl))
-    : h("div", { class: "fx-detail", id: "dx-waiting" }, "Nothing is waiting for your answer.");
+    : h("div", { class: "fx-detail", id: "dx-waiting" }, "Nothing is waiting for your answer.")];
+  if (away.length) {
+    body.push(h("div", { class: "fx-subhead" }, "Not at decide"));
+    body.push(h("div", { class: "fx-detail" }, "These items left decide with a question still open. " +
+      "They are not counted as waiting."));
+    body.push(h("div", { class: "fx-cards", id: "dx-away" }, away.map(dxCardEl)));
+  }
   return fxPanel("Waiting on you", sub, null, body);
 }
 

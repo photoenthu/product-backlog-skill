@@ -102,6 +102,44 @@ class FactoryCliTest(_Cli):
         self.assertEqual(r.stderr.strip().splitlines(), [f"error: no backlog at {gone}"])
         self.assertFalse(gone.parent.exists())
 
+    def test_status_names_the_machine_stop_beside_the_projects_own(self):
+        self.ok("enable")                                   # enable and status only: no tick
+        self.ok("stop")
+        machine = self.root / "machine"
+        machine.mkdir(parents=True, exist_ok=True)
+        (machine / "stop").write_text(json.dumps({"at": "2026-12-19T10:00:00Z",
+                                                  "by": "telegram"}))
+        everywhere = ("stop: stopped by telegram (the stop applies to every factory on this "
+                      "computer)")
+        lines = self.ok("status").splitlines()
+        self.assertEqual(lines[0], "factory: stopped by cli")
+        self.assertIn(everywhere, lines)
+        self.ok("disable")                                  # switched off: both are said
+        lines = self.ok("status").splitlines()
+        self.assertEqual(lines[:3], ["factory: off", "stop: stopped by cli", everywhere])
+        self.assertEqual(self.ok("resume").strip(),
+                         "resumed (the stop applied to every factory on this computer)")
+        self.assertNotIn("stop:", self.ok("status"))
+
+    def test_config_set_refuses_a_duplicate_key_and_names_it(self):
+        text = self.ok("config")
+        where = factory_store.config_path(self.path)
+        before = where.read_bytes() if where.exists() else None
+        cfg_file = self.root / "cfg.json"
+        # A second "questions" beside the printed one: json.loads would keep the last.
+        nested = text.replace('"stages": {', '"stages": {\n    "questions": {"mode": "report"},', 1)
+        self.assertNotEqual(nested, text)
+        for doubled, key in ((nested, "questions"),
+                             (text.rstrip()[:-1] + ', "enabled": true}', "enabled")):
+            with self.subTest(key=key):
+                cfg_file.write_text(doubled)
+                r = self.factory("config", "--set", str(cfg_file))
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertEqual(r.stdout, "")
+                self.assertEqual(r.stderr.strip(),
+                                 f'error: the config file has the key "{key}" twice; keep one')
+                self.assertEqual(where.read_bytes() if where.exists() else None, before)
+
     def test_status_says_when_it_is_waiting_for_the_machine(self):
         self.ok("enable")
         state = self.path.parent / "factory" / "state.json"
@@ -728,8 +766,7 @@ class FactoryDecisionsCliTest(_Decisions):
             "  Q3  Which format does export 3 use?",
             "      a) CSV: Spreadsheets open it. (recommended)",
             "      b) JSON: Scripts read it.",
-            f"      deadline {DEADLINE}: nothing is applied in mode report",
-            "      precedent D-003 suggests b",
+            "      precedent D-003 suggests b (the screen doubts it fits: it waits for you)",
             "  Q4  Which format does export 4 use?  ->  JSON. Scripts read it. (you)",
             "  Q5  Which format does export 5 use?  ->  CSV. Spreadsheets open it. "
             "(the default at the deadline)",
@@ -741,10 +778,70 @@ class FactoryDecisionsCliTest(_Decisions):
     def test_in_mode_on_the_deadline_names_the_option_the_factory_uses(self):
         self.set_mode("on")
         a = self.put([a_decision(1, recommended="b")], [])
-        self.assertIn(f"      deadline {DEADLINE}: the factory uses b",
+        self.assertIn(f"      deadline {DEADLINE}: the factory uses JSON",
                       self.ok("decisions").splitlines())
         self.assertNotIn("assumptions:", self.ok("decisions"))
         self.assertTrue(a)
+
+    PASSED = "2026-12-01T10:00:00Z"
+
+    def deadline_line(self):
+        return next(line for line in self.ok("decisions").splitlines()
+                    if line.startswith("      deadline "))
+
+    def test_a_passed_deadline_in_mode_report_says_what_would_have_been_used(self):
+        self.put([a_decision(1, deadline=self.PASSED)], [])
+        self.assertEqual(self.deadline_line(),
+                         f"      deadline {self.PASSED} passed: the factory would have used CSV")
+
+    def test_a_passed_deadline_in_mode_on_waits_for_a_factory_that_does_not_run(self):
+        self.set_mode("on")
+        self.put([a_decision(1, deadline=self.PASSED)], [])
+        later = (f"      deadline {self.PASSED} passed: the factory uses CSV on the first tick "
+                 "after it runs again")
+        self.assertEqual(self.deadline_line(), later)              # switched off
+        self.ok("enable")                                          # enable only: no tick
+        self.assertEqual(self.deadline_line(),
+                         f"      deadline {self.PASSED} passed: the factory uses CSV on its "
+                         "next tick")
+        self.ok("stop")
+        self.assertEqual(self.deadline_line(), later)              # stopped
+
+    def test_texts_from_the_backlog_are_printed_one_clean_line_each(self):
+        dirty = "Evil\x1b[2K\rname forged"
+        settled = a_decision(2, answer={"text": "Fine\x1b[31m\rred", "by": "operator",
+                                        "via": "cli", "at": "2026-12-18T11:00:00Z"},
+                             options=[], recommended=None)
+        a = self.put([a_decision(1, question="Which\x1b[2J\rformat now?",
+                                 options=[{"key": "a", "label": "C\x1bSV", "leadsTo": "x\ry"},
+                                          {"key": "b", "label": "JSON", "leadsTo": "z w"}]),
+                      settled],
+                     [{"question": "Where\x1b[1A\r?", "answer": "Here there.",
+                       "source": {"kind": "file", "ref": "src/\x1b[0mapp.py"}}],
+                     name=dirty)
+        out = self.ok("decisions")
+        for bad in ("\x1b", "\r", " "):
+            self.assertNotIn(bad, out)
+        self.assertEqual(out.splitlines(), [
+            f"{a}  decide  Evil [2K name forged",
+            "  Q1  Which [2J format now?",
+            "      a) C SV: x y (recommended)",
+            "      b) JSON: z w",
+            f"      deadline {DEADLINE}: nothing is applied in mode report",
+            "  Q2  Which format does export 2 use?  ->  Fine [31m red (you)",
+            "  assumptions:",
+            "    1. Where [1A ?  ->  Here there. (file src/ [0mapp.py)"])
+
+    def test_status_names_the_waiting_decisions_while_the_stage_is_on(self):
+        self.put([a_decision(1), a_decision(2, deadline=self.PASSED)], [])
+        self.put([a_decision(1)], [], stage="groom")           # not at decide: not counted
+        line = (f"decisions: 2 waiting (1 overdue), mode report; see: factory decisions "
+                f"{self.path}")
+        self.assertIn(line, self.ok("status").splitlines())
+        self.set_mode("on")
+        self.assertIn(line.replace("mode report", "mode on"), self.ok("status").splitlines())
+        self.set_mode("off")
+        self.assertNotIn("decisions:", self.ok("status"))
 
     def test_a_written_answer_and_a_precedent_answer_are_named(self):
         a = self.put([a_decision(1, options=[], recommended=None,
@@ -826,7 +923,7 @@ class FactoryDecideCliTest(_Decisions):
     def test_an_assumption_is_disputed_by_its_number(self):
         a = self.put([a_decision(1)], [ASSUMED, CITED])
         out = self.ok("decide", a, "--assumption", "2", "--text", "Everyone.")
-        self.assertEqual(out.strip(), f"{a}: Q2 answered, now at decide")
+        self.assertEqual(out.strip(), f"{a}: assumption 2 is now Q2, answered, now at decide")
         obj = self.obj(a)
         self.assertEqual(obj["assumptions"], [ASSUMED])
         q2 = obj["decisions"][1]
@@ -905,7 +1002,7 @@ class FactoryDecideCliTest(_Decisions):
                 (("decide", str(self.path), a, "Q1", "--option", "a"),
                  f"factory: {a} Q1 answered, now at decide"),
                 (("decide", str(self.path), a, "--assumption", "1", "--text", "Here."),
-                 f"factory: {a} Q3 answered, now at decide"),
+                 f"factory: {a} assumption 1 is now Q3, answered, now at decide"),
                 (("decide", str(self.path), b, "--continue"),
                  f"factory: {b} confirmed, now at build")):
             with self.subTest(argv=argv):
@@ -973,6 +1070,25 @@ class FactoryPrecedentsCliTest(_Decisions):
         self.assertEqual(len(taken), 1)
         self.assertEqual(commit.call_args[0],
                          (self.path.resolve(), ["factory: precedent D-001 retired"]))
+
+    def test_texts_from_the_file_are_printed_one_clean_line_each(self):
+        # The file is committed and arrives with a pull. Its question, answer and note
+        # are held to one plain line on load; its times are not, and are printed.
+        factory_store.precedents_path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        factory_store.precedents_path(self.path).write_text(json.dumps({
+            "version": 1, "counter": 2, "precedents": [
+                {"id": "D-001", "at": "2026\x1b[2J\r -12-11T09:00:00Z", "item": "BL-009",
+                 "question": "Which format?", "answer": "CSV.", "note": None,
+                 "retiredAt": "\x1b[1A\r 2026-12-12T09:00:00Z"},
+                {"id": "D-002", "at": "2026-12-12T09:00:00Z", "item": "BL-009",
+                 "question": "Who sees it?", "answer": "Admins.", "note": None,
+                 "retiredAt": None}]}))
+        out = self.ok("precedents")
+        for bad in ("\x1b", "\r", " "):
+            self.assertNotIn(bad, out)
+        self.assertEqual(out.splitlines(), [
+            "D-002  2026-12-12  BL-009  Who sees it?  ->  Admins.",
+            "D-001  2026 [2J -  BL-009  Which format?  ->  CSV.  (retired [1A 2026-1)"])
 
     def test_a_damaged_file_is_an_error(self):
         factory_store.precedents_path(self.path).parent.mkdir(parents=True, exist_ok=True)

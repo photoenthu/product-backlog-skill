@@ -1282,7 +1282,9 @@ class DisputeTest(Disk):
             {"type": "decision-settled", "item": a, "decision": "Q2", "by": "operator",
              "via": "cli", "precedent": "D-001"},
             {"type": "precedent-added", "precedent": "D-001", "item": a, "decision": "Q2"}])
-        self.assertEqual(result["line"], f"factory: {a} Q2 answered, now at decide")
+        self.assertEqual(result["line"],
+                         f"factory: {a} assumption 1 is now Q2, answered, now at decide")
+        self.assertEqual(result["summary"], "assumption 1 is now Q2, answered, now at decide")
 
     def test_a_dispute_with_nothing_open_moves_the_item_on(self):
         a = self.put([], assumed=[ASSUMED])

@@ -3,7 +3,8 @@
 it on the real service (live_test) and the text of `factory telegram <path>
 status`. Pure stdlib.
 
-The token is read only through `secret_in` (getpass by default): never from
+The token is read only through `secret_in` (terminal_secret by default:
+the keyboard, not shown, waited for at most ASK_SECONDS): never from
 the command line, an environment variable or a file. It is never echoed,
 printed, logged, raised or stored anywhere but the secret file. Every
 TelegramError's description is already scrubbed of it (factory_telegram),
@@ -13,13 +14,13 @@ Nothing imports this module at load but backlog.py's handler, inside it.
 """
 from __future__ import annotations
 
-import getpass
 import re
 import secrets
 import select
 import stat
 import subprocess
 import sys
+import termios
 import threading
 import time
 from datetime import timedelta
@@ -72,6 +73,39 @@ def terminal_ask(prompt: str) -> str:
     return line.rstrip("\n")
 
 
+def terminal_secret(prompt: str) -> str:
+    """getpass with a time limit: the prompt, then one line from standard
+    input with the terminal's echo off, waited for at most ASK_SECONDS. The
+    echo is put back however it ends (an answer, the time-out, Ctrl-C). Set-up
+    holds the reader's lock while it waits for the token too. On input that
+    is not a terminal there is no echo to turn off. Raises NoAnswer on
+    time-out and EOFError at the end of input."""
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    try:
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+    except (OSError, ValueError, termios.error):
+        fd = old = None                 # not a terminal: nothing is echoed
+    try:
+        if old is not None:
+            quiet = list(old)
+            quiet[3] = old[3] & ~termios.ECHO
+            termios.tcsetattr(fd, termios.TCSAFLUSH, quiet)
+        ready, _, _ = select.select([sys.stdin], [], [], ASK_SECONDS)
+        line = sys.stdin.readline() if ready else None
+    finally:
+        if old is not None:
+            termios.tcsetattr(fd, termios.TCSAFLUSH, old)
+        sys.stdout.write("\n")          # the Enter typed was not echoed
+        sys.stdout.flush()
+    if line is None:
+        raise NoAnswer(NO_ANSWER)
+    if not line:
+        raise EOFError
+    return line.rstrip("\n")
+
+
 def _one_line(value, limit: int = NAME_MAX) -> str:
     return store.one_line(value, limit)
 
@@ -98,11 +132,12 @@ def _asked(ask, prompt: str) -> str:
 
 # ------------------------------------------------------------------ set-up ----
 
-def setup(backlog_path, ask=None, secret_in=getpass.getpass, out=print, now=None,
+def setup(backlog_path, ask=None, secret_in=None, out=print, now=None,
           wait_seconds: int = 120, api=None, isatty=None) -> bool:
     """Set up the computer's Telegram bot, talking to the operator through
     `ask` (terminal_ask by default: a question waits at most ASK_SECONDS,
-    then nothing is saved), `secret_in` (the token, never shown) and `out`. `now` is the
+    then nothing is saved), `secret_in` (the token, never shown;
+    terminal_secret by default, bounded the same way) and `out`. `now` is the
     clock (a callable; store.now_utc by default); `api` points the client
     elsewhere (tests: the local fake); `isatty` says whether standard input
     is a terminal (sys.stdin.isatty by default).
@@ -124,6 +159,7 @@ def setup(backlog_path, ask=None, secret_in=getpass.getpass, out=print, now=None
     what was saved."""
     clock = now or store.now_utc
     ask = ask or terminal_ask
+    secret_in = secret_in or terminal_secret
     path = Path(backlog_path)
     if not (isatty or sys.stdin.isatty)():
         raise core.BacklogError("set-up reads the bot's token from the keyboard: run it in your "
@@ -138,7 +174,7 @@ def setup(backlog_path, ask=None, secret_in=getpass.getpass, out=print, now=None
                     f"the reader job is running: run `factory telegram {path} uninstall` first "
                     f"(with no job installed, a tick is reading Telegram: try again in a minute)")
             return _setup(path, ask, secret_in, out, clock, wait_seconds, api, saved)
-    except NoAnswer:                    # every question comes before anything is saved
+    except NoAnswer:                    # the token and every question come before any save
         raise core.BacklogError(NO_ANSWER) from None
     except KeyboardInterrupt:
         if not saved:

@@ -606,7 +606,8 @@ class ServerCommitTest(_Served):
 
 
 STATUS_KEYS = ["blackout", "board", "budget", "config", "daily", "days", "decisions", "now",
-               "precedents", "recent", "review", "state", "stopped", "telegram"]
+               "precedents", "recent", "review", "state", "stopped", "stoppedEverywhere",
+               "telegram"]
 MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
            "tz": "America/New_York"}]
 
@@ -653,6 +654,22 @@ class FactoryRoutesTest(_Served):
         self.assertEqual(status, 200, body)
         self.assertIsNone(body["stopped"])
         self.assertEqual([e["type"] for e in body["recent"]], ["resumed", "stopped"])
+
+    def test_the_machine_stop_is_reported_beside_the_projects_own(self):
+        status, body = self.req("POST", "/api/factory/stop")
+        self.assertEqual(status, 200, body)
+        self.assertIsNone(body["stoppedEverywhere"])
+        factory_store.set_machine_stop("telegram")
+        status, body = self.req("GET", "/api/factory")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["stopped"]["by"], "editor")        # the project's own comes first
+        self.assertNotIn("everywhere", body["stopped"])
+        self.assertEqual(body["stoppedEverywhere"]["by"], "telegram")
+        status, body = self.req("POST", "/api/factory/resume")
+        self.assertEqual(status, 200, body)
+        self.assertIs(body["resume"]["everywhere"], True)
+        self.assertIsNone(body["stopped"])
+        self.assertIsNone(body["stoppedEverywhere"])
 
     def test_resume_clears_an_operator_hold_and_says_so(self):
         state = factory_store.load_state(self.path)
@@ -1288,10 +1305,13 @@ class FactoryDecideRouteTest(_Waiting):
                                     "text": "In the API module."})
         self.assertEqual(status, 200, body)
         self.assertEqual(body["settled"]["decision"], "Q2")
+        # The tab's notice is built from the summary: it names the assumption it was.
+        self.assertEqual(body["settled"]["summary"], "assumption 1 is now Q2, answered, now at decide")
         obj = self.obj(a)
         self.assertEqual(obj["assumptions"], [])
         self.assertEqual(obj["decisions"][1]["answer"]["text"], "In the API module.")
-        self.assertEqual(self.committer.lines, [f"factory: {a} Q2 answered, now at decide"])
+        self.assertEqual(self.committer.lines,
+                         [f"factory: {a} assumption 1 is now Q2, answered, now at decide"])
 
     def test_continue_confirms(self):
         a = self.waiting(decided=())
@@ -1534,6 +1554,17 @@ class FactoryRetireRouteTest(_Waiting):
                 status, answer = self.retire(body)
                 self.assertEqual(status, 400, answer)
                 self.assertIn(message, answer["error"])
+        self.assertEqual(factory_store.precedents_path(self.path).read_bytes(), before)
+        self.assertEqual(self.committer.lines, [])
+
+    def test_an_unknown_field_is_a_400(self):
+        self.seed()
+        before = factory_store.precedents_path(self.path).read_bytes()
+        for body in ({"id": "D-001", "reason": "old"}, {"id": "D-001", "ids": ["D-001"]}):
+            with self.subTest(body=body):
+                status, answer = self.retire(body)
+                self.assertEqual(status, 400, answer)
+                self.assertEqual(answer["error"], f"unknown field: {sorted(set(body) - {'id'})[0]}")
         self.assertEqual(factory_store.precedents_path(self.path).read_bytes(), before)
         self.assertEqual(self.committer.lines, [])
 

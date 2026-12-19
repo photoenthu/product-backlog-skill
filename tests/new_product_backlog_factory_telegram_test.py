@@ -1863,6 +1863,70 @@ class SetupTest(Operator):
             with self.assertRaises(EOFError):
                 tsetup.terminal_ask("Once more? ")
 
+    def test_no_token_within_ten_minutes_saves_nothing(self):
+        telegram.save_secret(dict(self.secret, botUsername="old_bot"))
+        before = telegram.secret_path().read_bytes()
+        self.assertEqual(self.refused("y", secret_in=self.silent),
+                         "no answer within 10 minutes; nothing was saved")
+        self.assertEqual(self.prompts[-1], "Bot token (it is not shown as you type or paste): ")
+        self.assertEqual(telegram.secret_path().read_bytes(), before)
+        self.assertEqual(self.fake.sent, [])
+
+    def test_the_token_prompt_is_bounded_by_default(self):
+        # Set-up holds the reader's lock while it waits for the token: an
+        # abandoned prompt must end. The default reader is terminal_secret.
+        with mock.patch.object(tsetup, "terminal_secret",
+                               side_effect=tsetup.NoAnswer(tsetup.NO_ANSWER)) as secret:
+            with self.assertRaises(core.BacklogError) as ctx:
+                tsetup.setup(self.path, ask=lambda prompt: "y", out=self.out,
+                             now=Clock(step=1), api=self.fake.api, isatty=lambda: True)
+        secret.assert_called_once_with("Bot token (it is not shown as you type or paste): ")
+        self.assertEqual(str(ctx.exception), "no answer within 10 minutes; nothing was saved")
+        self.assert_nothing_saved()
+
+    def test_the_default_token_reader_waits_ten_minutes_at_most(self):
+        read_end, write_end = os.pipe()
+        with os.fdopen(read_end) as stdin, os.fdopen(write_end, "w") as feed, \
+                mock.patch.object(tsetup, "ASK_SECONDS", 0.05), \
+                mock.patch.object(sys, "stdin", stdin), \
+                mock.patch.object(sys, "stdout", io.StringIO()) as shown:
+            with self.assertRaises(tsetup.NoAnswer) as ctx:
+                tsetup.terminal_secret("Bot token: ")
+            self.assertEqual(str(ctx.exception), tsetup.NO_ANSWER)
+            self.assertTrue(shown.getvalue().startswith("Bot token: "))
+            feed.write(TOKEN + "\n")
+            feed.flush()
+            self.assertEqual(tsetup.terminal_secret("Bot token: "), TOKEN)
+            self.assertNotIn(TOKEN, shown.getvalue())          # never shown
+            feed.close()
+            with self.assertRaises(EOFError):
+                tsetup.terminal_secret("Bot token: ")
+
+    def test_the_token_reader_hides_what_is_typed_and_puts_the_echo_back(self):
+        import pty
+        import termios
+        leader, follower = pty.openpty()
+        try:
+            with os.fdopen(follower, "r", closefd=False) as stdin, \
+                    mock.patch.object(tsetup, "ASK_SECONDS", 0.05), \
+                    mock.patch.object(sys, "stdin", stdin), \
+                    mock.patch.object(sys, "stdout", io.StringIO()):
+                seen = []
+                real = termios.tcsetattr
+
+                def watching(fd, when, attrs):
+                    seen.append(bool(attrs[3] & termios.ECHO))
+                    return real(fd, when, attrs)
+
+                with mock.patch.object(termios, "tcsetattr", watching):
+                    with self.assertRaises(tsetup.NoAnswer):
+                        tsetup.terminal_secret("Bot token: ")
+                self.assertEqual(seen, [False, True])          # off while waiting, then back
+                self.assertTrue(termios.tcgetattr(follower)[3] & termios.ECHO)
+        finally:
+            os.close(leader)
+            os.close(follower)
+
     def test_the_next_steps_name_test_before_install(self):
         self.later(4242, 4242, "hello")
         self.setup_bot("y")

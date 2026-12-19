@@ -196,6 +196,19 @@ def _telegram_line(status: dict, path) -> list:
     return [line]
 
 
+def _decisions_line(status: dict, path) -> list:
+    """The `decisions:` line of `factory status` while the questions mode
+    is not off: the open decisions on items at decide, those past their
+    deadline, the mode, and where to see them."""
+    shown = status.get("decisions") or {}
+    mode = shown.get("mode")
+    if mode in (None, "off"):
+        return []
+    where = path if path is not None else "<path>"
+    return [f"decisions: {shown.get('open', 0)} waiting ({shown.get('overdue', 0)} overdue), "
+            f"mode {mode}; see: factory decisions {where}"]
+
+
 def _factory_lines(status: dict, path=None) -> list:
     """`factory status` for a person: the head, the last tick, the day's
     jobs, the probe, the account's windows, this week's spend, Telegram and
@@ -225,6 +238,10 @@ def _factory_lines(status: dict, path=None) -> list:
     lines = [f"factory: {head}"]
     if status["stopped"] and head != factory.stop_summary(status["stopped"]):
         lines.append("stop: " + factory.stop_summary(status["stopped"]))
+    machine = status.get("stoppedEverywhere")
+    if machine and not status["stopped"].get("everywhere"):
+        # The project's own stop is named first: the machine's is said here.
+        lines.append("stop: " + factory.stop_summary(dict(machine, everywhere=True)))
     lines.append(f"last tick: {state.get('lastTick') or 'never'}")
     lines += _daily_lines(status)
     probe = state.get("probe")
@@ -262,6 +279,7 @@ def _factory_lines(status: dict, path=None) -> list:
         lines.append(f"commit: FAILED at {failed.get('at')}: {failed['reason']} (the backlog's "
                      "changes stay uncommitted until a launcher commit succeeds)")
     lines += _telegram_line(status, path)
+    lines += _decisions_line(status, path)
     counts = ", ".join(f"{stage} {len(items)}" for stage, items in status["board"].items())
     lines.append("items: " + (counts or "none in the factory"))
     return lines
@@ -317,49 +335,111 @@ def _decision_items(data: dict) -> list:
             for item in sorted(shown[stage], key=lambda i: i["factory"].get("stageSince") or "")]
 
 
-def _decision_lines(item: dict, mode: str) -> list:
+SHOWN_MAX = 1000                   # a text from the backlog or a file, as printed
+
+
+def _shown(value) -> str:
+    """A text read from the backlog or the precedents file, as printed: one
+    line with no control, format or separator character (store.one_line),
+    so nothing in it can move the terminal's cursor or forge a line. The
+    name of an item is not checked for those on write, and both files can
+    arrive with a pull. Anything but text is shown as text first."""
+    import factory_store
+    return factory_store.one_line(value if isinstance(value, str) else str(value), SHOWN_MAX)
+
+
+def _deadline_line(d: dict, mode: str, now, waits: bool):
+    """The deadline line of an open, reversible decision for `factory
+    decisions`, or None when it has no deadline. `waits` says the factory is
+    switched off or stopped: in mode on an overdue decision is then settled
+    by the first tick after it runs again."""
+    import factory_store
+    deadline = d.get("deadline")
+    if not isinstance(deadline, str):
+        return None
+    label = next((o.get("label") for o in d.get("options") or []
+                  if isinstance(o, dict) and o.get("key") == d.get("recommended")), None)
+    try:
+        passed = now >= factory_store.parse_iso(deadline)
+    except (TypeError, ValueError):
+        passed = False
+    if label is None:
+        then = f"nothing is applied in mode {mode}"
+    elif mode == "on" and passed:
+        then = (f"the factory uses {_shown(label)} "
+                + ("on the first tick after it runs again" if waits else "on its next tick"))
+    elif mode == "on":
+        then = f"the factory uses {_shown(label)}"
+    elif passed:
+        then = f"the factory would have used {_shown(label)}"
+    else:
+        then = f"nothing is applied in mode {mode}"
+    return f"      deadline {_shown(deadline)}{' passed' if passed else ''}: {then}"
+
+
+def _decision_lines(item: dict, mode: str, now=None, waits: bool = False) -> list:
     """One item for `factory decisions`: its open decisions with their
     options, door or deadline and suggestion, its settled decisions, its
-    assumptions numbered as --assumption takes them, and the Continue hint."""
+    assumptions numbered as --assumption takes them, and the Continue hint.
+    Every text from the backlog is printed through _shown. `now` is the
+    clock (store.now_utc by default); `waits` as _deadline_line takes it."""
     import factory_decisions as fd
+    import factory_store
+    now = now or factory_store.now_utc()
     obj = item["factory"]
-    lines = [f"{item['id']}  {obj['stage']}  {item['name']}"]
+    lines = [f"{_shown(item['id'])}  {_shown(obj['stage'])}  {_shown(item['name'])}"]
     for d in fd.open_ones(obj):
-        lines.append(f"  {d['id']}  {d['question']}")
-        keys = []
+        lines.append(f"  {_shown(d['id'])}  {_shown(d['question'])}")
         for o in d.get("options") or []:
-            keys.append(o.get("key"))
             mark = " (recommended)" if o.get("key") == d.get("recommended") else ""
-            lines.append(f"      {o.get('key')}) {o.get('label')}: {o.get('leadsTo')}{mark}")
+            lines.append(f"      {_shown(o.get('key'))}) {_shown(o.get('label'))}: "
+                         f"{_shown(o.get('leadsTo'))}{mark}")
+        doubted = fd.doubted(d)
         if d.get("reversible") is not True:
-            lines.append(f"      one-way door ({d.get('door') or fd.UNNAMED}): answer here or "
-                         "in the Decisions tab")
-        elif isinstance(d.get("deadline"), str):
-            then = (f"the factory uses {d['recommended']}"
-                    if mode == "on" and d.get("recommended") in keys
-                    else f"nothing is applied in mode {mode}")
-            lines.append(f"      deadline {d['deadline']}: {then}")
+            lines.append(f"      one-way door ({_shown(d.get('door') or fd.UNNAMED)}): answer "
+                         "here or in the Decisions tab")
+        elif not doubted:              # a doubted precedent takes no default
+            line = _deadline_line(d, mode, now, waits)
+            if line is not None:
+                lines.append(line)
         suggested = d.get("suggested")
         if isinstance(suggested, dict):
-            lines.append(f"      precedent {suggested.get('precedent')} suggests "
-                         f"{suggested.get('option')}")
+            lines.append(f"      precedent {_shown(suggested.get('precedent'))} suggests "
+                         f"{_shown(suggested.get('option'))}"
+                         + (" (the screen doubts it fits: it waits for you)" if doubted else ""))
     for d in obj.get("decisions") or []:
         if isinstance(d, dict) and "answer" in d:
-            lines.append(f"  {d['id']}  {d['question']}  ->  {fd.answer_text(d)} "
-                         f"({fd.who(d['answer'])})")
+            lines.append(f"  {_shown(d['id'])}  {_shown(d['question'])}  ->  "
+                         f"{_shown(fd.answer_text(d))} ({_shown(fd.who(d['answer']))})")
     assumed = [a for a in obj.get("assumptions") or [] if isinstance(a, dict)]
     if assumed:
         lines.append("  assumptions:")
-        lines += [f"    {n}. {a['question']}  ->  {a['answer']} "
-                  f"({fd._source_words(a.get('source'))})" for n, a in enumerate(assumed, 1)]
+        lines += [f"    {n}. {_shown(a['question'])}  ->  {_shown(a['answer'])} "
+                  f"({_shown(fd.source_words(a.get('source')))})"
+                  for n, a in enumerate(assumed, 1)]
     if _awaits_continue(obj):
-        lines.append(f'  nothing to ask: run "factory decide <path> {item["id"]} --continue"')
+        lines.append(f'  nothing to ask: run "factory decide <path> {_shown(item["id"])} '
+                     '--continue"')
     return lines
 
 
 def _precedent_line(p: dict) -> str:
-    line = f"{p['id']}  {p['at'][:10]}  {p['item']}  {p['question']}  ->  {p['answer']}"
-    return line + (f"  (retired {p['retiredAt'][:10]})" if p.get("retiredAt") else "")
+    line = (f"{_shown(p['id'])}  {_shown(p['at'])[:10]}  {_shown(p['item'])}  "
+            f"{_shown(p['question'])}  ->  {_shown(p['answer'])}")
+    return line + (f"  (retired {_shown(p['retiredAt'])[:10]})" if p.get("retiredAt") else "")
+
+
+def _no_duplicate_keys(pairs) -> dict:
+    """json.loads' object_pairs_hook for `factory config --set`: a key given
+    twice in one object raises BacklogError naming it. json.loads would keep
+    the last one, so a second "questions" beside the printed one would print
+    ok and change nothing."""
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise core.BacklogError(f'the config file has the key "{key}" twice; keep one')
+        out[key] = value
+    return out
 
 
 def _factory(args, path: Path) -> int:
@@ -419,7 +499,8 @@ def _factory(args, path: Path) -> int:
             print(json.dumps(factory_store.load_config(path), indent=2))
             return 0
         try:
-            cfg = json.loads(Path(args.set_file).read_text(encoding="utf-8"))
+            cfg = json.loads(Path(args.set_file).read_text(encoding="utf-8"),
+                             object_pairs_hook=_no_duplicate_keys)
         except OSError as e:
             raise core.BacklogError(f"could not read the config file: {e}")
         except json.JSONDecodeError as e:
@@ -482,7 +563,9 @@ def _factory(args, path: Path) -> int:
                               for item in items], indent=2))
             return 0
         mode = factory_store.stage_mode(cfg, "questions")
-        lines = [line for item in items for line in _decision_lines(item, mode)]
+        waits = not cfg["enabled"] or factory_store.stopped(path) is not None
+        now = factory_store.now_utc()
+        lines = [line for item in items for line in _decision_lines(item, mode, now, waits)]
         print("\n".join(lines) if lines else "no decisions are waiting")
         return 0
 

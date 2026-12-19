@@ -361,7 +361,9 @@ class StatusTest(Project):
         status = factory.status(self.path, NOW)
         self.assertEqual(sorted(status), ["blackout", "board", "budget", "config", "daily",
                                           "days", "decisions", "now", "precedents", "recent",
-                                          "review", "state", "stopped", "telegram"])
+                                          "review", "state", "stopped", "stoppedEverywhere",
+                                          "telegram"])
+        self.assertIsNone(status["stoppedEverywhere"])
         self.assertEqual(status["decisions"], {
             "mode": "off", "open": 0, "overdue": 0,
             "shares": {"recommended": {"agreed": 0, "total": 0},

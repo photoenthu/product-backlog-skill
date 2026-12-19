@@ -647,7 +647,11 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
 
         def _post_precedent_retire(self):
             try:
-                pid = self._read_body().get("id")       # before the lock
+                body = self._read_body()                # before the lock
+                for key in body:
+                    if key != "id":
+                        raise core.BacklogError(f"unknown field: {key}")
+                pid = body.get("id")
                 if not (isinstance(pid, str) and pid):
                     raise core.BacklogError("id must be a non-empty string: the precedent's "
                                             "D-NNN")
