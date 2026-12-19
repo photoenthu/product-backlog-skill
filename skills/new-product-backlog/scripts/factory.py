@@ -1498,8 +1498,14 @@ def _note_commit(path, state, done, now) -> None:
         return                          # off: not a git work tree, nothing to commit
     reason = str(done.get("reason") or "git refused the commit")
     previous = state.get("commitFailed") or {}
-    state["commitFailed"] = {"at": store.iso(now), "reason": reason}
-    if previous.get("reason") != reason:
+    same = previous.get("reason") == reason
+    # `since` is when this run of failures began: it changes only with the
+    # reason, so a hook that keeps refusing is one Telegram alert, not one
+    # per commit. A record written before `since` existed starts at its `at`.
+    since = (previous.get("since") or previous.get("at")) if same else None
+    state["commitFailed"] = {"at": store.iso(now), "since": since or store.iso(now),
+                             "reason": reason}
+    if not same:
         _quiet_event(path, "commit-failed", now, reason=reason)
 
 
@@ -1806,6 +1812,21 @@ STATUS_LOG_START = datetime(1970, 1, 1, tzinfo=timezone.utc)   # the shares read
 STATUS_LOG_END = datetime(9999, 1, 1, tzinfo=timezone.utc)     # month of the event log
 
 
+def board_entry(item: dict) -> dict:
+    """An item in the factory as status() shows it on the board: its id,
+    name, priority, stage times, attempts, last error, why it was parked,
+    and every record key it carries. factory_notify builds its board with
+    this too."""
+    state = item["factory"]
+    entry = {
+        "id": item.get("id"), "name": item.get("name"), "priority": item.get("priority"),
+        "stageSince": state.get("stageSince"), "attempts": state.get("attempts", {}),
+        "lastError": state.get("lastError"), "parkedFrom": state.get("parkedFrom"),
+        "parkedReason": state.get("parkedReason")}
+    entry.update({k: state[k] for k in core.FACTORY_RECORD_KEYS if k in state})
+    return entry
+
+
 def status(backlog_path, now: datetime | None = None) -> dict:
     """Everything the Factory tab and `factory status` show. Reads only.
 
@@ -1834,12 +1855,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         state = item.get("factory")
         if not state:
             continue
-        entry = {
-            "id": item["id"], "name": item["name"], "priority": item["priority"],
-            "stageSince": state["stageSince"], "attempts": state.get("attempts", {}),
-            "lastError": state.get("lastError"), "parkedFrom": state.get("parkedFrom"),
-            "parkedReason": state.get("parkedReason")}
-        entry.update({k: state[k] for k in core.FACTORY_RECORD_KEYS if k in state})
+        entry = board_entry(item)
         if state["stage"] in intake.WAITING_STAGES:
             entry["stale"] = intake.stale(item, cfg, data, root, now, git=git)
         board.setdefault(state["stage"], []).append(entry)

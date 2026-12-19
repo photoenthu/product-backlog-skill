@@ -43,8 +43,8 @@ import factory_stages as stages
 import factory_store as store
 import factory_windows as windows
 
-MESSAGE_MAX = 4096                 # Telegram's limit on a message's text
-DIGEST_MAX = 3900
+MESSAGE_MAX = 4096                 # Telegram's limit on a message's text, in UTF-16 units
+DIGEST_MAX = 3900                  # in UTF-16 units too
 ACTIONS_MAX = 10                   # calls to Telegram per send step
 NAME_MAX = 80                      # an item's name in a message
 PROJECT_MAX = 80                   # the project's folder name
@@ -66,9 +66,12 @@ DEADLINE_TEXTS = {
     "report-passed": "The deadline passed: the factory would have used {label}.",
     "waits": "Waits for your answer.",
 }
-# Bidirectional controls can make a line read as something else on a phone.
-_BIDI = set("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
-_DROPPED = ("Cs",)                 # a lone surrogate cannot be sent as UTF-8
+# Format characters (directional marks and overrides, tags, a byte-order
+# mark) can make a line read as something else on a phone, and a lone
+# surrogate cannot be sent as UTF-8. The two joiners stay: real scripts and
+# emoji need them.
+_DROPPED = ("Cf", "Cs")
+_JOINERS = ("\u200c", "\u200d")
 _SPACED = stages.NOT_ONE_LINE      # control characters, line and paragraph separators
 _ENDS = (".", "!", "?")
 NETWORK = ("send", "edit")         # a forget with a text is an edit too
@@ -79,16 +82,17 @@ NETWORK = ("send", "edit")         # a forget with a text is an edit too
 def plain(text, limit: int) -> str:
     """`text` as one plain line of at most `limit` characters: control and
     line-separator characters become spaces, runs of space one, a code
-    fence is broken, bidirectional controls and lone surrogates go, and a
-    longer text is cut, ending "..."."""
+    fence is broken, format characters (but the two joiners) and lone
+    surrogates go, a path that names a folder on this computer is cut to its
+    last segment (_short_paths), and a longer text is cut, ending "..."."""
     text = "" if text is None else str(text)
     out = []
     for char in text:
         category = unicodedata.category(char)
-        if category in _DROPPED or char in _BIDI:
+        if category in _DROPPED and char not in _JOINERS:
             continue
         out.append(" " if category in _SPACED else char)
-    text = " ".join("".join(out).split())
+    text = _short_paths(" ".join("".join(out).split()))
     while stages.FENCE in text:
         text = text.replace(stages.FENCE, "``")
     if len(text) <= limit:
@@ -96,15 +100,58 @@ def plain(text, limit: int) -> str:
     return text[:max(0, limit - 3)].rstrip() + "..."
 
 
+_LEADING = "(\"'[<"
+_TRAILING = ".,;:)!?\"']>"
+
+
+def _last_segment(word: str, cut) -> str:
+    """`word` with its path cut to the last segment when `cut(path)` says
+    so; the punctuation around it stays."""
+    body = word.strip(_LEADING).rstrip(_TRAILING)
+    if not body or not cut(body):
+        return word
+    start = word.index(body)
+    tail = body.rstrip("/").rsplit("/", 1)[-1]
+    return word[:start] + tail + word[start + len(body):] if tail else word
+
+
+def _deep(path: str) -> bool:
+    """A path that names a place on this computer: it starts at the root or
+    at home, or goes two folders down. "and/or", "A/B" and "scripts/x.py"
+    do not."""
+    return (path.startswith(("/", "~/")) and len(path) > 1) or path.count("/") >= 2
+
+
+def _short_paths(text: str) -> str:
+    """Every deep path in `text` (_deep) as its last segment."""
+    return " ".join(_last_segment(word, _deep) if "/" in word else word
+                    for word in text.split(" "))
+
+
 def _no_paths(text: str) -> str:
-    """Each word that holds a path, as its file name."""
-    words = []
-    for word in text.split(" "):
-        if "/" in word:
-            body = word.rstrip(".,;:)!?")
-            word = body.rstrip("/").rsplit("/", 1)[-1] + word[len(body):]
-        words.append(word)
-    return " ".join(w for w in words if w)
+    """Each word that holds a path at all, as its file name: for git's and
+    the governor's words, where even "a/b" is a path."""
+    return " ".join(_last_segment(word, lambda path: True) if "/" in word else word
+                    for word in text.split(" "))
+
+
+def units(text: str) -> int:
+    """The length of `text` as Telegram counts it: UTF-16 code units (a
+    character beyond U+FFFF is two)."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def cut_units(text: str, limit: int) -> str:
+    """The longest start of `text` within `limit` UTF-16 units. A Python
+    string holds whole characters, so no surrogate pair is ever split."""
+    if units(text) <= limit:
+        return text
+    size = 0
+    for n, char in enumerate(text):
+        size += 2 if ord(char) > 0xFFFF else 1
+        if size > limit:
+            return text[:n]
+    return text
 
 
 def _reason(text) -> str:
@@ -204,9 +251,9 @@ def decision_text(project, item: dict, decision: dict, mode, detail, tz, now=Non
 
     for leads, name in ((True, True), (False, True), (False, False)):
         text = build(leads, name)
-        if len(text) <= MESSAGE_MAX:
+        if units(text) <= MESSAGE_MAX:
             return text
-    return text[:MESSAGE_MAX]
+    return cut_units(text, MESSAGE_MAX)
 
 
 def decision_buttons(key: str, item_id: str, decision: dict, detail="full"):
@@ -247,7 +294,7 @@ def settled_text(project, item: dict, decision: dict, detail) -> str:
     lines = [_heading(project, item), plain(decision.get("question"), core.QUESTION_MAX),
              f"Answered: {plain(decisions.answer_text(decision), core.WRITTEN_ANSWER_MAX)} "
              f"({plain(decisions.who(answer), 60)})"]
-    return "\n".join(lines)[:MESSAGE_MAX]
+    return cut_units("\n".join(lines), MESSAGE_MAX)
 
 
 # -------------------------------------------------- what the factory is in ----
@@ -255,18 +302,15 @@ def settled_text(project, item: dict, decision: dict, detail) -> str:
 def status_like(data: dict, cfg: dict, state: dict, project="") -> dict:
     """What alerts and digest_text read, in the shape factory.status gives
     them: config, state, board (stage to entries) and decisions.mode, plus
-    the project's folder name. Pure."""
+    the project's folder name. Pure. Each board entry is built by
+    factory.board_entry, as status() builds it."""
+    from factory import board_entry          # here: factory.py imports this module
     board: dict = {}
     for item in data.get("items") or []:
         obj = item.get("factory") if isinstance(item, dict) else None
         if not isinstance(obj, dict) or not isinstance(obj.get("stage"), str):
             continue
-        entry = {"id": item.get("id"), "name": item.get("name"),
-                 "priority": item.get("priority"), "stageSince": obj.get("stageSince"),
-                 "attempts": obj.get("attempts", {}), "lastError": obj.get("lastError"),
-                 "parkedFrom": obj.get("parkedFrom"), "parkedReason": obj.get("parkedReason")}
-        entry.update({k: obj[k] for k in core.FACTORY_RECORD_KEYS if k in obj})
-        board.setdefault(obj["stage"], []).append(entry)
+        board.setdefault(obj["stage"], []).append(board_entry(item))
     return {"config": cfg, "state": state or {}, "board": board, "project": project,
             "decisions": {"mode": store.stage_mode(cfg, "questions")}}
 
@@ -285,7 +329,8 @@ def _operator_hold(state: dict):
 def alerts(like: dict) -> dict:
     """{key: text} of what should be said once: "parked:<item>:<stageSince>"
     for each parked item, "hold:<kind>:<since>" for a hold only the operator
-    can end, "commit:<at>" while the last launcher commit failed."""
+    can end, "commit:<since>" while launcher commits fail (since: when the
+    failures with this reason began; a record without it uses its at)."""
     project = plain(like.get("project"), PROJECT_MAX)
     minimal = _detail(like) == "minimal"
     state = like.get("state") or {}
@@ -314,8 +359,9 @@ def alerts(like: dict) -> dict:
                 text += " " + _sentence(detail[:1].upper() + detail[1:])
             found[key] = _prefixed(project, f"{text} {HELD_END}")
     failed = state.get("commitFailed")
-    if isinstance(failed, dict) and failed.get("at"):
-        key = f"commit:{failed['at']}"
+    if isinstance(failed, dict) and (failed.get("since") or failed.get("at")):
+        # When this run of failures began: one alert until the reason changes.
+        key = f"commit:{failed.get('since') or failed['at']}"
         if minimal:
             found[key] = "A commit failed."
         else:
@@ -339,20 +385,35 @@ def quiet(cfg: dict, now):
     return hit[1] if hit else None
 
 
-def digest_due(cfg: dict, notified, now):
-    """The local day ("YYYY-MM-DD", in notify.digest.tz, UTC when it cannot
-    be loaded) whose digest is due: its time has passed and that day has had
-    none. Else None."""
+def digest_days(cfg: dict, now) -> tuple:
+    """(today, yesterday, whether today's digest time has passed), the days
+    as "YYYY-MM-DD" in notify.digest.tz (UTC when it cannot be loaded)."""
     digest = (cfg.get("notify") or {}).get("digest") or {}
     local = now.astimezone(_zone(digest.get("tz")))
     at = digest.get("at") if isinstance(digest.get("at"), str) else "08:00"
-    if local.strftime("%H:%M") < at:
+    return (local.date().isoformat(), (local.date() - timedelta(days=1)).isoformat(),
+            local.strftime("%H:%M") >= at)
+
+
+def digest_due(cfg: dict, notified, now):
+    """The local day whose digest is due, or None. Nothing is due inside
+    quiet hours. Today is due once its time has passed and digestDay is
+    older; else yesterday is due while digestDay is older than it, so a
+    digest whose time fell inside quiet hours that crossed midnight goes out
+    at the first tick after them. When both are due, one digest goes out,
+    for today. A digestDay that is missing counts as yesterday (nothing is
+    owed before the first day; send_step stores it so). A day is never due
+    twice, even when the clock moves back."""
+    if quiet(cfg, now) is not None:
         return None
-    day = local.date().isoformat()
+    today, yesterday, passed = digest_days(cfg, now)
     last = notified.get("digestDay") if isinstance(notified, dict) else None
-    if isinstance(last, str) and last >= day:
-        return None
-    return day
+    last = last if isinstance(last, str) else yesterday
+    if passed and last < today:
+        return today
+    if last < yesterday:
+        return yesterday
+    return None
 
 
 # ------------------------------------------------------------------ digest ----
@@ -432,15 +493,17 @@ def digest_text(project, like: dict, found, detail) -> str:
 
 
 def _cut_lines(lines: list, limit: int) -> str:
+    """`lines` joined, within `limit` UTF-16 units; when cut, at a line's
+    end, and MORE is the last line."""
     text = "\n".join(lines)
-    if len(text) <= limit:
+    if units(text) <= limit:
         return text
-    kept, size = [], len(MORE)
+    kept, size = [], units(MORE)
     for line in lines:
-        if size + len(line) + 1 > limit:
+        if size + units(line) + 1 > limit:
             break
         kept.append(line)
-        size += len(line) + 1
+        size += units(line) + 1
     return "\n".join(kept + [MORE])
 
 
@@ -460,17 +523,26 @@ def clean_notified(notified) -> dict:
         kept[key] = {"digest": entry["digest"],
                      "messageId": message_id if _whole(message_id) else None,
                      "at": entry.get("at") if isinstance(entry.get("at"), str) else None,
-                     "closed": entry.get("closed") is True}
-    said = found.get("alerts")
-    alerted = {k: v for k, v in (said.items() if isinstance(said, dict) else ())
-               if isinstance(k, str) and isinstance(v, str)}
-    seen = found.get("quietSeen")
-    seen = [k for k in seen if isinstance(k, str)] if isinstance(seen, list) else []
+                     "closed": entry.get("closed") is True,
+                     "answerAt": entry.get("answerAt")
+                     if isinstance(entry.get("answerAt"), str) else None}
+
+    def stamps(name):
+        part = found.get(name)
+        return {k: v for k, v in (part.items() if isinstance(part, dict) else ())
+                if isinstance(k, str) and isinstance(v, str)}
+
+    def keys(name):
+        part = found.get(name)
+        return [k for k in part if isinstance(k, str)][-QUIET_SEEN_MAX:] \
+            if isinstance(part, list) else []
+
     day = found.get("digestDay")
     error = found.get("error")
-    return {"decisions": kept, "alerts": alerted,
+    return {"decisions": kept, "alerts": stamps("alerts"),
             "digestDay": day if isinstance(day, str) else None,
-            "quietSeen": seen[-QUIET_SEEN_MAX:],
+            "quietSeen": keys("quietSeen"), "pending": keys("pending"),
+            "refused": stamps("refused"),
             "error": error if isinstance(error, str) else None}
 
 
@@ -490,16 +562,21 @@ def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=Non
     "messageId" when the message is edited first. The rest change only
     state["notified"]: "close" (settled on Telegram: the reader already
     edited it), "hold-back" (first seen during quiet hours), "mark" (said
-    without a message) and "unquiet" (quietSeen emptied).
+    without a message), "unquiet" (quietSeen emptied) and "unrefuse" (a
+    refused send whose subject is gone or said). An edit of a settled
+    decision, and a close, carry the answer's "answerAt".
 
     The rules. An open decision with no entry, or whose entry's digest
     differs, is sent (the old message is edited to REPLACED first). A
     settled decision whose message still has buttons is edited to
     settled_text. An entry whose decision is gone, or no longer waits at
-    decide, is edited to GONE and forgotten. An alert is sent once and
+    decide, is edited to GONE and forgotten. A closed message whose decision
+    has an answer of another time (changed) is edited again. A send
+    Telegram refused (notified["refused"]) is tried last. An alert is sent once and
     forgotten when its condition ends; the digest once per local day. In a
     quiet window nothing is sent or edited, and each key first seen there is
-    held back; when it ends, each decision still open and each operator hold
+    held back (not a key already pending before it, notified["pending"]);
+    when it ends, each decision still open and each operator hold
     still in force is sent, while a parked item or a failed commit held back
     is marked as said. Order: what changes only the record, then edits and
     forgets, decisions, alerts, the digest."""
@@ -535,17 +612,23 @@ def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=Non
                               "buttons": None})
             continue
         if name in settled:
-            if entry["closed"]:
-                continue
             item, decision = settled[name]
+            answer_at = decision["answer"].get("at")
+            edit = {"do": "edit", "key": name, "kind": "settled", "item": item.get("id"),
+                    "decision": decision["id"], "messageId": entry["messageId"],
+                    "text": settled_text(project, item, decision, detail),
+                    "buttons": None, "answerAt": answer_at}
+            if entry["closed"]:
+                # The operator changed the answer since the message showed one.
+                if (entry["answerAt"] is not None and answer_at != entry["answerAt"]
+                        and entry["messageId"] is not None):
+                    edits.append(edit)
+                continue
             if decision["answer"].get("via") == "telegram" or entry["messageId"] is None:
-                book.append({"do": "close", "key": name, "kind": "decision"})
+                book.append({"do": "close", "key": name, "kind": "decision",
+                             "answerAt": answer_at})
             else:
-                edits.append({"do": "edit", "key": name, "kind": "settled",
-                              "item": item.get("id"), "decision": decision["id"],
-                              "messageId": entry["messageId"],
-                              "text": settled_text(project, item, decision, detail),
-                              "buttons": None})
+                edits.append(edit)
             continue
         if entry["closed"] or entry["messageId"] is None:
             book.append({"do": "forget", "key": name, "kind": "decision", "text": None})
@@ -579,8 +662,13 @@ def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=Non
                        "buttons": None,
                        "text": digest_text(project, status_like(data, cfg, state, project),
                                            events, detail)})
+    planned = {a["key"] for a in sends + said + digest}
+    book += [{"do": "unrefuse", "key": name, "kind": "refused"}
+             for name in sorted(notified["refused"]) if name not in planned]
     if quiet_now:
-        seen = set(notified["quietSeen"])
+        # Only what is first seen in the window is held back: a key that was
+        # already waiting to go out (its send failed) goes out after it.
+        seen = set(notified["quietSeen"]) | set(notified["pending"])
         book += [{"do": "hold-back", "key": a["key"], "kind": a["kind"]}
                  for a in sends + said if a["key"] not in seen]
         return book
@@ -591,7 +679,10 @@ def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=Non
         book += [{"do": "mark", "key": name, "kind": "alert"} for name in sorted(marked)]
         book.append({"do": "unquiet", "key": None, "kind": "quiet"})
         said = [a for a in said if a["key"] not in marked]
-    return book + edits + sends + said + digest
+    calls = edits + sends + said + digest
+    # A send Telegram refused (a 400) goes last, so it holds nothing up.
+    return (book + [a for a in calls if a["key"] not in notified["refused"]]
+            + [a for a in calls if a["key"] in notified["refused"]])
 
 
 def _alert_item(name: str):
@@ -613,7 +704,7 @@ def _record(notified: dict, action: dict, now, result) -> None:
         message_id = result.get("message_id") if isinstance(result, dict) else None
         entries[name] = {"digest": action["digest"],
                          "messageId": message_id if _whole(message_id) else None,
-                         "at": store.iso(now), "closed": False}
+                         "at": store.iso(now), "closed": False, "answerAt": None}
     elif do == "send" and kind == "alert":
         said[name] = store.iso(now)
     elif do == "send" and kind == "digest":
@@ -621,6 +712,8 @@ def _record(notified: dict, action: dict, now, result) -> None:
     elif do in ("edit", "close"):
         if name in entries:
             entries[name]["closed"] = True
+            if action.get("answerAt") is not None:
+                entries[name]["answerAt"] = action["answerAt"]
     elif do == "forget":
         (said if kind == "alert" else entries).pop(name, None)
     elif do == "mark":
@@ -629,6 +722,11 @@ def _record(notified: dict, action: dict, now, result) -> None:
         notified["quietSeen"] = (notified["quietSeen"] + [name])[-QUIET_SEEN_MAX:]
     elif do == "unquiet":
         notified["quietSeen"] = []
+    elif do == "unrefuse":
+        notified["refused"].pop(name, None)
+    if do == "send":
+        notified["refused"].pop(name, None)
+        notified["pending"] = [k for k in notified["pending"] if k != name]
 
 
 def _carry_out(client, secret: dict, action: dict):
@@ -681,7 +779,10 @@ def send_step(backlog_path, cfg: dict, state: dict, now, client=None, sleep=None
     when the entry is unchanged), carries out plan's actions: those that
     change only the record at once, then at most ACTIONS_MAX calls, one
     second apart, each recorded in state["notified"] only once it
-    succeeded. It stops at the first failure and keeps the reason in
+    succeeded. The stop switch is read before each call. A send Telegram
+    refuses with a 400 is skipped (it still counts), remembered in
+    notified["refused"] and tried last next time. Any other failure stops
+    the step. The reason is kept in
     notified["error"] (one notify-failed event when it changes); a clean
     step clears it. An edit Telegram refuses with a 400 is done: the
     message is gone or already says so. Each success is one notify-sent
@@ -701,6 +802,8 @@ def send_step(backlog_path, cfg: dict, state: dict, now, client=None, sleep=None
     client = client or telegram.call
     sleep = sleep or time.sleep
     notified = repaired(state)
+    if notified["digestDay"] is None:
+        notified["digestDay"] = digest_days(cfg, now)[1]    # nothing owed before today
     try:
         telegram.register(path, now)
     except OSError as e:
@@ -710,33 +813,43 @@ def send_step(backlog_path, cfg: dict, state: dict, now, client=None, sleep=None
     data = core.load(path)
     project = stages.project_root(path).name
     found = None
-    if quiet(cfg, now) is None and digest_due(cfg, notified, now) is not None:
+    if digest_due(cfg, notified, now) is not None:
         try:
             found = events.span(path, now - timedelta(hours=24), now + timedelta(seconds=1))
         except OSError:
             found = []
     actions = plan(data, cfg, state, now, project=project, key=store.project_key(path),
                    events=found)
-    calls, error = 0, None
+    if quiet(cfg, now) is None:
+        # What is waiting to go out, so quiet hours that begin before it does
+        # do not take it for something new.
+        notified["pending"] = [a["key"] for a in actions if a["do"] == "send"
+                               and a["kind"] in ("decision", "alert")][-QUIET_SEEN_MAX:]
+    calls, error, refused = 0, None, False
     for action in actions:
         if not _networked(action):
             _record(notified, action, now, None)
             continue
-        if calls >= ACTIONS_MAX:
-            break
+        if calls >= ACTIONS_MAX or store.stopped(path) is not None:
+            break                       # a stop that arrived during the step ends it
         if calls:
             sleep(1)
         calls += 1
         try:
             result = _carry_out(client, secret, action)
         except telegram.TelegramError as e:
-            if action["do"] != "send" and e.kind == "bad-request":
-                result = None           # gone, or it already says so
-            else:
+            if e.kind != "bad-request":
                 error = f"sending to Telegram: {e.kind}"
                 break
+            if action["do"] == "send":  # skipped this tick, tried last on the next
+                notified["refused"][action["key"]] = store.iso(now)
+                refused = True
+                continue
+            result = None               # an edit: the message is gone, or already says so
         _record(notified, action, now, result)
         _event(path, "notify-sent", now, kind=action["kind"], item=action.get("item"),
                decision=action.get("decision"))
+    if error is None and refused:
+        error = "sending to Telegram: bad-request"
     failed(path, state, now, error)
     return {"calls": calls, "error": error}

@@ -27,6 +27,7 @@ sys.path.insert(0, str(TESTS))
 os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
 import core  # noqa: E402
+import factory  # noqa: E402
 import factory_decisions as decisions  # noqa: E402
 import factory_events as events  # noqa: E402
 import factory_notify as notify  # noqa: E402
@@ -195,16 +196,37 @@ class DecisionTextTest(unittest.TestCase):
 class DeadlineWordingTest(unittest.TestCase):
     """The deadline sentence has the Decisions tab's words."""
 
-    def test_each_fixed_phrase_is_in_dxDeadlineText(self):
+    def block(self):
         html = EDITOR.read_text(encoding="utf-8")
-        block = html.split("// <dxDeadlineText>")[1].split("// </dxDeadlineText>")[0]
-        pieces = [p for template in notify.DEADLINE_TEXTS.values()
-                  for p in re.split(r"\{[a-z]+\}", template) if p]
-        self.assertGreater(len(pieces), 6)
-        for piece in pieces:
-            with self.subTest(piece=piece):
-                self.assertIn(piece, block)
+        return html.split("// <dxDeadlineText>")[1].split("// </dxDeadlineText>")[0]
+
+    def in_order(self, sentence, block):
+        """Whether the fragments of `sentence` of at least four characters
+        occur in `block` in the same order. Returns the missing one or None."""
+        at = 0
+        for piece in re.split(r"\{[a-z]+\}", sentence):
+            if len(piece) < 4:
+                continue
+            found = block.find(piece, at)
+            if found < 0:
+                return piece
+            at = found + len(piece)
+        return None
+
+    def test_each_sentence_is_in_dxDeadlineText_in_order(self):
+        block = self.block()
+        for name, sentence in notify.DEADLINE_TEXTS.items():
+            with self.subTest(name=name):
+                self.assertIsNone(self.in_order(sentence, block))
         self.assertIn(notify.DOOR_END.split(":")[0] + ":", block)
+
+    def test_the_check_sees_a_changed_or_reordered_sentence(self):
+        block = self.block()
+        self.assertEqual(self.in_order("If nobody replies by {when}, the factory uses {label}.",
+                                       block), "If nobody replies by ")
+        self.assertEqual(self.in_order("If nobody answers by {when}. The deadline passed: the "
+                                       "factory uses {label}.", block),
+                         ". The deadline passed: the factory uses ")
 
 
 class ButtonsTest(unittest.TestCase):
@@ -639,7 +661,7 @@ class SendStepTest(Sending):
         d = core.get_item(core.load(self.path), a)["factory"]["decisions"][0]
         self.assertEqual(self.state["notified"]["decisions"], {f"{a}:Q1": {
             "digest": decisions.digest(d), "messageId": sent["message_id"],
-            "at": store.iso(NOW), "closed": False}})
+            "at": store.iso(NOW), "closed": False, "answerAt": None}})
         self.assertEqual([(e["kind"], e["item"], e["decision"]) for e in
                           self.logged("notify-sent")], [("decision", a, "Q1")])
         self.step(NOW + timedelta(minutes=10))
@@ -775,7 +797,7 @@ class SendStepTest(Sending):
         self.assertEqual(notified["readError"], "r")
         self.assertEqual(len(notified["decisions"]), 1)
         self.assertEqual((notified["alerts"], notified["quietSeen"], notified["digestDay"]),
-                         ({}, [], None))
+                         ({}, [], "2026-12-18"))     # nothing is owed before today
 
     def test_the_token_and_the_texts_are_in_no_event(self):
         self.put()
@@ -837,6 +859,340 @@ class ImportTest(unittest.TestCase):
         out = subprocess.run([sys.executable, "-c", code, str(SCRIPTS)], capture_output=True,
                              text=True, timeout=60, check=True).stdout
         self.assertEqual(out.strip(), "[]")
+
+
+# ------------------------------------------------- the review's fix round ----
+
+def units(text) -> int:
+    """A text's length as Telegram counts it: UTF-16 code units."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+class Recorder:
+    """A client that accepts every call and remembers (now, method, params)."""
+
+    def __init__(self):
+        self.calls = []
+        self.now = None
+
+    def __call__(self, secret, method, params):
+        self.calls.append((self.now, method, params))
+        return {"message_id": len(self.calls)}
+
+    def texts(self, word):
+        return [(at, p["text"]) for at, method, p in self.calls
+                if method == "sendMessage" and word in p["text"]]
+
+
+class DigestQuietTest(Sending):
+    """I1: a digest whose time falls inside quiet hours goes out at the first
+    tick after them, once a day."""
+    START = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+
+    def simulate(self, quiet, at, hours=48):
+        self.cfg = config(quiet=quiet, digest={"at": at, "tz": "UTC"})
+        client = Recorder()
+        when = self.START
+        while when < self.START + timedelta(hours=hours):
+            client.now = when
+            self.step(when, client=client)
+            when += timedelta(minutes=10)
+        return [at for at, _ in client.texts("daily digest")]
+
+    def test_quiet_hours_across_midnight_send_one_digest_a_day_after_them(self):
+        night = [{"days": list(notify.windows.DAYS), "start": "22:00", "end": "07:00",
+                  "tz": "UTC"}]
+        self.assertEqual(self.simulate(night, "23:00"),
+                         [datetime(2026, 12, 20, 7, 0, tzinfo=timezone.utc),
+                          datetime(2026, 12, 21, 7, 0, tzinfo=timezone.utc)])
+        self.assertEqual(self.state["notified"]["digestDay"], "2026-12-20")
+
+    def test_a_window_that_does_not_cross_midnight_is_unchanged(self):
+        noon = [{"days": list(notify.windows.DAYS), "start": "12:30", "end": "14:00",
+                 "tz": "UTC"}]
+        self.assertEqual(self.simulate(noon, "13:00"),
+                         [datetime(2026, 12, 19, 14, 0, tzinfo=timezone.utc),
+                          datetime(2026, 12, 20, 14, 0, tzinfo=timezone.utc)])
+
+    def test_no_quiet_hours_one_digest_a_day_at_its_time(self):
+        self.assertEqual(self.simulate([], "13:00"),
+                         [datetime(2026, 12, 19, 13, 0, tzinfo=timezone.utc),
+                          datetime(2026, 12, 20, 13, 0, tzinfo=timezone.utc)])
+
+    def test_the_previous_day_is_due_and_both_days_give_one_digest_for_today(self):
+        cfg = config(digest={"at": "08:00", "tz": "UTC"})
+        early = NOW.replace(hour=7)
+        self.assertEqual(notify.digest_due(cfg, {"digestDay": "2026-12-17"}, early),
+                         "2026-12-18")
+        self.assertEqual(notify.digest_due(cfg, {"digestDay": "2026-12-17"}, NOW), "2026-12-19")
+        self.assertIsNone(notify.digest_due(cfg, {"digestDay": "2026-12-18"}, early))
+        self.assertIsNone(notify.digest_due(cfg, {}, early))       # nothing owed yet
+
+    def test_a_clock_moved_back_never_sends_a_second_digest_for_a_day(self):
+        cfg = config(digest={"at": "08:00", "tz": "UTC"})
+        said = {"digestDay": "2026-12-19"}
+        for when in (NOW, NOW.replace(hour=7), NOW - timedelta(days=1),
+                     NOW - timedelta(days=1, hours=8)):
+            with self.subTest(when=when):
+                self.assertIsNone(notify.digest_due(cfg, said, when))
+
+    def test_nothing_is_due_inside_quiet_hours(self):
+        cfg = config(quiet=QuietPlanTest.NIGHT, digest={"at": "08:00", "tz": "UTC"})
+        self.assertIsNone(notify.digest_due(cfg, {"digestDay": "2026-12-10"}, NOW))
+
+
+class CommitAlertTest(Sending):
+    """I2: a hook that keeps refusing is one alert until its reason changes."""
+
+    def refuse(self, reason, at):
+        factory._note_commit(self.path, self.state, {"state": "held", "reason": reason}, at)
+
+    def test_five_failures_with_one_reason_are_one_alert(self):
+        client = Recorder()
+        for n in range(5):
+            at = NOW + timedelta(minutes=10 * n)
+            self.refuse("lint: refused", at)
+            self.step(at, client=client)
+        self.assertEqual(len(client.texts("commit failed")), 1)
+        fact = self.state["commitFailed"]
+        self.assertEqual((fact["since"], fact["at"]),
+                         (store.iso(NOW), store.iso(NOW + timedelta(minutes=40))))
+        later = NOW + timedelta(hours=1)
+        self.refuse("hook timed out", later)
+        self.step(later, client=client)
+        self.assertEqual(len(client.texts("commit failed")), 2)
+        self.assertEqual(self.state["commitFailed"]["since"], store.iso(later))
+        factory._note_commit(self.path, self.state, {"state": "clean"}, later)
+        self.step(later + timedelta(minutes=10), client=client)
+        self.assertEqual(self.state["notified"]["alerts"], {})
+        self.refuse("hook timed out", later + timedelta(minutes=20))
+        self.step(later + timedelta(minutes=20), client=client)
+        self.assertEqual(len(client.texts("commit failed")), 3)
+
+    def test_the_key_is_the_failures_since_else_its_at(self):
+        old = board_like([], a_state(commitFailed={"at": SINCE, "reason": "r"}))
+        self.assertEqual(list(notify.alerts(old)), [f"commit:{SINCE}"])
+        new = board_like([], a_state(commitFailed={"at": SINCE, "since": RAISED,
+                                                   "reason": "r"}))
+        self.assertEqual(list(notify.alerts(new)), [f"commit:{RAISED}"])
+
+
+class RefusedSendTest(Sending):
+    """M1: a send Telegram refuses with a 400 is skipped, remembered and
+    tried last; it is never recorded as said."""
+
+    def test_a_refused_send_is_skipped_and_tried_last_next_time(self):
+        a = self.put()
+        b = self.put()
+        self.fake.fail_next("sendMessage", 400, "Bad Request: something about the text")
+        self.step()
+        self.assertEqual(len(self.fake.sent), 1)
+        self.assertIn(b, self.fake.sent[0]["text"])
+        notified = self.state["notified"]
+        self.assertNotIn(f"{a}:Q1", notified["decisions"])        # not recorded as done
+        self.assertEqual(notified["refused"], {f"{a}:Q1": store.iso(NOW)})
+        self.assertEqual(notified["error"], "sending to Telegram: bad-request")
+        c = self.put()
+        self.step(NOW + timedelta(minutes=10))
+        self.assertEqual([s["text"].split("\n")[0] for s in self.fake.sent[1:]],
+                         [f"proj: {c} Export the report", f"proj: {a} Export the report"])
+        self.assertEqual(self.state["notified"]["refused"], {})
+        self.assertIsNone(self.state["notified"]["error"])
+        self.assertEqual([e["reason"] for e in self.logged("notify-failed")],
+                         ["sending to Telegram: bad-request"])
+
+    def test_a_refused_send_counts_toward_the_ten(self):
+        for n in range(11):
+            self.put()
+        self.fake.fail_next("sendMessage", 400, "Bad Request: no")
+        result = self.step()
+        self.assertEqual((result["calls"], len(self.fake.sent)), (10, 9))
+
+    def test_a_refused_key_whose_subject_is_gone_is_dropped(self):
+        a = self.put()
+        self.fake.fail_next("sendMessage", 400, "Bad Request: no")
+        self.step()
+        data = core.load(self.path)
+        core.set_factory(data, a, None)
+        core.save(self.path, data)
+        self.step(NOW + timedelta(minutes=10))
+        self.assertEqual(self.state["notified"]["refused"], {})
+        self.assertEqual(self.fake.sent, [])
+
+    def test_a_refused_edit_is_done_but_a_refused_send_is_not(self):
+        a = self.put()
+        self.step()
+        self.answer(a, "tab")
+        self.fake.fail_next("editMessageText", 400, "Bad Request: message to edit not found")
+        self.step(NOW + timedelta(minutes=5))
+        self.assertTrue(self.state["notified"]["decisions"][f"{a}:Q1"]["closed"])
+        self.assertEqual(self.state["notified"]["refused"], {})
+
+
+class StopMidStepTest(Sending):
+    def test_a_stop_that_arrives_during_the_step_ends_it(self):
+        for n in range(3):
+            self.put()
+
+        def client(secret, method, params):
+            done = telegram.call(secret, method, params)
+            store.set_machine_stop("telegram", NOW)
+            return done
+
+        self.step(client=client)
+        self.assertEqual(len(self.fake.sent), 1)
+        self.assertEqual(len(self.state["notified"]["decisions"]), 1)
+
+
+class PendingBeforeQuietTest(Sending):
+    """M3: an alert already pending when quiet hours begin is sent after
+    them, not marked as said."""
+
+    def test_a_pending_alert_is_sent_after_quiet_hours(self):
+        self.cfg = config(quiet=QuietPlanTest.NIGHT, digest={"at": "23:00", "tz": "UTC"})
+        data = core.load(self.path)
+        added = core.add_item(data, name="Import")
+        core.set_factory(data, added["id"], {"stage": "parked", "stageSince": SINCE,
+                                             "attempts": {}, "parkedFrom": "groom",
+                                             "parkedReason": "failed three times"})
+        core.save(self.path, data)
+        key = f"parked:{added['id']}:{SINCE}"
+        self.fake.fail_next("sendMessage", 500, "Internal Server Error")
+        self.step(NOW.replace(hour=8))                    # before quiet hours: it fails
+        self.assertNotIn(key, self.state["notified"]["alerts"])
+        self.step(NOW)                                    # inside: not held back as new
+        self.assertNotIn(key, self.state["notified"]["quietSeen"])
+        self.assertEqual(self.fake.sent, [])
+        self.step(QuietPlanTest.AFTER)
+        self.assertEqual(len(self.fake.sent), 1)
+        self.assertIn("is parked", self.fake.sent[0]["text"])
+        self.assertIn(key, self.state["notified"]["alerts"])
+
+
+class ChangedAnswerTest(Sending):
+    """M4: a changed answer edits the message again."""
+
+    def change(self, item_id, option, at):
+        with core.write_lock(self.path):
+            decisions.answer(self.path, item_id, "Q1", at, "tab", option=option)
+
+    def test_a_changed_answer_is_shown(self):
+        a = self.put()
+        self.step()
+        self.answer(a, "tab")
+        self.step(NOW + timedelta(minutes=5))
+        self.assertEqual(len(self.fake.edits), 1)
+        self.assertEqual(self.state["notified"]["decisions"][f"{a}:Q1"]["answerAt"],
+                         store.iso(NOW))
+        self.change(a, "a", NOW + timedelta(hours=1))
+        self.step(NOW + timedelta(hours=1, minutes=5))
+        self.assertEqual(len(self.fake.edits), 2)
+        self.assertTrue(self.fake.edits[1]["text"].endswith(
+            "Answered: Option a. The build does a. (you)"))
+        self.step(NOW + timedelta(hours=1, minutes=10))
+        self.assertEqual(len(self.fake.edits), 2)
+
+    def test_an_answer_by_telegram_needs_no_edit_until_it_changes(self):
+        a = self.put()
+        self.step()
+        d = core.get_item(core.load(self.path), a)["factory"]["decisions"][0]
+        with core.write_lock(self.path):
+            decisions.answer(self.path, a, "Q1", NOW, "telegram", option="b",
+                             digest=decisions.digest(d), expect_open=True)
+        self.step(NOW + timedelta(minutes=5))
+        self.assertEqual(self.fake.edits, [])
+        entry = self.state["notified"]["decisions"][f"{a}:Q1"]
+        self.assertEqual((entry["closed"], entry["answerAt"]), (True, store.iso(NOW)))
+        self.change(a, "a", NOW + timedelta(hours=1))
+        self.step(NOW + timedelta(hours=1, minutes=5))
+        self.assertEqual(len(self.fake.edits), 1)
+
+
+class BoardEntryTest(Sending):
+    """M5: status_like and factory.status build the board entry the same way."""
+
+    def test_status_and_status_like_agree_for_every_record_key(self):
+        obj = {"stage": "parked", "stageSince": SINCE, "attempts": {"groom": 3},
+               "lastError": "e", "parkedFrom": "groom", "parkedReason": "r"}
+        obj.update({k: f"value of {k}" for k in core.FACTORY_RECORD_KEYS})
+        data = {"items": [{"id": "BL-001", "name": "N", "status": "new",
+                           "priority": "high", "factory": obj}]}
+        with mock.patch.object(core, "load", return_value=copy.deepcopy(data)):
+            shown = factory.status(self.path, now=NOW)["board"]["parked"][0]
+        like = notify.status_like(data, self.cfg, a_state(), "proj")["board"]["parked"][0]
+        self.assertEqual(like, shown)
+        for k in core.FACTORY_RECORD_KEYS:
+            self.assertEqual(like[k], f"value of {k}")
+
+
+class FormatCharacterTest(unittest.TestCase):
+    """M6: format characters do not reach the phone, except the joiners."""
+
+    def test_cf_is_dropped_but_the_two_joiners(self):
+        self.assertEqual(notify.plain("a\u200eb\u200fc\ufeffd\U000e0041e\u2066f\xadg", 50),
+                         "abcdefg")
+        family = "\U0001F468\u200d\U0001F469"
+        self.assertEqual(notify.plain(family, 50), family)
+        self.assertEqual(notify.plain("a\u200cb", 50), "a\u200cb")
+
+
+class Utf16Test(Sending):
+    """M7: limits are counted in UTF-16 code units, as Telegram counts them."""
+
+    def test_a_digest_of_parked_items_with_emoji_names_fits_and_is_accepted(self):
+        many = [item(f"BL-{n:03d}", "\U0001F680" * 80, stage="parked")
+                for n in range(100, 200)]
+        text = notify.digest_text("proj", board_like(many), [], "full")
+        self.assertLessEqual(units(text), notify.DIGEST_MAX)
+        self.assertGreater(units(text), notify.DIGEST_MAX - 200)
+        self.assertTrue(text.endswith("\nMore in the editor."))
+        telegram.call(self.secret, "sendMessage", {"chat_id": 4242, "text": text})
+        self.assertEqual(len(self.fake.sent), 1)
+
+    def test_the_fake_counts_utf16_units(self):
+        with self.assertRaises(telegram.TelegramError) as ctx:
+            telegram.call(self.secret, "sendMessage",
+                          {"chat_id": 4242, "text": "\U0001F680" * 2049})
+        self.assertEqual(ctx.exception.kind, "bad-request")
+        telegram.call(self.secret, "sendMessage", {"chat_id": 4242, "text": "\U0001F680" * 2048})
+
+    def test_a_decision_text_cut_to_the_limit_in_units(self):
+        astral = item(name="\U0001F680" * 80)
+        d = decision(question="\U0001F680" * 160, options=[
+            {"key": k, "label": "\U0001F680" * 60, "leadsTo": "\U0001F680" * 160}
+            for k in core.OPTION_KEYS])
+        text = notify.decision_text("proj", astral, d, "on", "full", "UTC", now=NOW)
+        self.assertLessEqual(units(text), notify.MESSAGE_MAX)
+        with mock.patch.object(notify, "MESSAGE_MAX", 101):
+            text = notify.decision_text("proj", astral, d, "on", "full", "UTC", now=NOW)
+            settled = notify.settled_text("proj", astral, dict(d, answer={
+                "text": "\U0001F680" * 900, "by": "operator", "at": SINCE}), "full")
+        self.assertLessEqual(units(text), 101)
+        self.assertLessEqual(units(settled), 101)
+
+
+class PathTest(unittest.TestCase):
+    """M8: an absolute or deep path in what a model or the operator wrote is
+    cut to its last segment; "and/or", "A/B" and "scripts/x.py" stay."""
+
+    def test_each_kind_of_text(self):
+        it = item(name="Fix /Users/me/secret/report.md and/or A/B")
+        d = decision(question="Read ~/notes/plan.txt or scripts/x.py first?", options=[
+            {"key": "a", "label": "Use a/b/c.py", "leadsTo": "It writes /etc/x.conf."},
+            {"key": "b", "label": "Keep A/B", "leadsTo": "Nothing in docs/deep/more/y.md."}],
+            answer={"text": "Look in /Users/me/proj/notes.txt (it says so).",
+                    "by": "operator", "at": SINCE})
+        text = notify.decision_text("proj", it, dict(d, answer=None), "on", "full", "UTC")
+        settled = notify.settled_text("proj", it, d, "full")
+        for shown in (text, settled):
+            self.assertNotIn("/Users", shown)
+            self.assertNotIn("~/", shown)
+            self.assertIn("Fix report.md and/or A/B", shown)
+            self.assertIn("Read plan.txt or scripts/x.py first?", shown)
+        self.assertIn("A: Use c.py. It writes x.conf.", text)
+        self.assertIn("B: Keep A/B. Nothing in y.md.", text)
+        self.assertIn("Answered: Look in notes.txt (it says so). (you)", settled)
+        self.assertEqual(notify.plain("(/Users/me/x/y.json)", 50), "(y.json)")
 
 
 if __name__ == "__main__":

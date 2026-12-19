@@ -10,7 +10,8 @@ message_id it was given), `.edits` (every editMessageText) and `.answers`
 was created with is answered 401 and recorded nowhere. Nothing is logged.
 
 The limits are the ones Telegram documents: a message holds 1 to 4,096
-characters and a button's callback_data 1 to 64 bytes.
+characters, counted as UTF-16 code units (an emoji beyond U+FFFF is two), and
+a button's callback_data 1 to 64 bytes.
 """
 from __future__ import annotations
 
@@ -167,7 +168,7 @@ class FakeTelegram:
         text = params.get("text")
         if not isinstance(text, str) or not text:
             return "Bad Request: message text is empty"
-        if len(text) > MESSAGE_MAX:
+        if len(text.encode("utf-16-le")) // 2 > MESSAGE_MAX:
             return "Bad Request: message is too long"
         markup = params.get("reply_markup")
         if markup is not None:
