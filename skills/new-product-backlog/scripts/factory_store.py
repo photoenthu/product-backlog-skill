@@ -626,7 +626,7 @@ def _read_stop(path: Path):
         return {"at": None, "by": "file"}
     try:
         info = json.loads(text)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):    # RecursionError: nested too deeply to decode
         info = None
     if not isinstance(info, dict):
         return {"at": None, "by": "file"}
@@ -670,10 +670,11 @@ def _clear(path: Path, what: str) -> bool:
         raise core.BacklogError(f"could not clear {what} at {path} ({e}); remove it by hand")
 
 
-def _machine_escaped() -> bool:
+def machine_escaped() -> bool:
     """True in a test process (NO_REAL_RUNS_ENV set) that named no machine
-    folder: the real one is then never read or written. A test that wants the
-    machine's stop sets MACHINE_ENV to a temporary folder."""
+    folder: the real one is then never read or written. A test that wants a
+    machine-folder file (the stop, the Telegram files) sets MACHINE_ENV to a
+    temporary folder."""
     return bool(os.environ.get(NO_REAL_RUNS_ENV)) and not os.environ.get(MACHINE_ENV)
 
 
@@ -681,14 +682,14 @@ def machine_stopped():
     """{"at", "by"} while the stop for every factory on this computer is set
     (the machine folder's `stop`), else None. The rules of the project's own
     stop: only a missing file means "not stopped"."""
-    if _machine_escaped():
+    if machine_escaped():
         return None
     return _read_stop(machine_stop_path())
 
 
 def set_machine_stop(by: str, now: datetime | None = None) -> dict:
     """Stop every factory on this computer. Creates the machine folder."""
-    if _machine_escaped():
+    if machine_escaped():
         raise RuntimeError(f"refusing to write the machine's stop file: {NO_REAL_RUNS_ENV} "
                            f"is set and {MACHINE_ENV} is not")
     directory = machine_dir()
@@ -701,7 +702,7 @@ def set_machine_stop(by: str, now: datetime | None = None) -> dict:
 def clear_machine_stop() -> bool:
     """Clear the stop for every factory on this computer. True if it was set;
     anything there that cannot be removed raises BacklogError naming the path."""
-    if _machine_escaped():
+    if machine_escaped():
         return False
     return _clear(machine_stop_path(), "the stop for every factory on this computer")
 

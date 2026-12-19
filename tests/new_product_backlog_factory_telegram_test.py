@@ -33,6 +33,8 @@ import factory_telegram as telegram  # noqa: E402
 from fake_telegram import FakeTelegram, TOKEN  # noqa: E402
 
 NOW = datetime(2026, 12, 19, 9, 0, 0, tzinfo=timezone.utc)
+# A JSON text nested too deeply to decode: json.loads raises RecursionError.
+DEEP = b"[" * 1_000_000
 # A separate process that takes the reader's lock and sits on it until killed.
 HOLDER = """
 import sys, time
@@ -148,7 +150,7 @@ class SecretTest(Machine):
         self.assertIsNone(telegram.load_secret())                  # no folder
         self.dir.mkdir()
         path = telegram.secret_path()
-        cases = [b"", b"{not json", b"[]", b"\xff\xfe",
+        cases = [b"", b"{not json", b"[]", b"\xff\xfe", DEEP,
                  json.dumps(secret(version=2)).encode(),
                  json.dumps({k: v for k, v in secret().items() if k != "token"}).encode(),
                  json.dumps(secret(token="")).encode(),
@@ -251,6 +253,29 @@ class CallTest(Fake):
         self.secret = secret(api=f"http://127.0.0.1:{sock.getsockname()[1]}")
         self.assertEqual(self.failing("getMe", timeout=0.3).kind, "network")
 
+    def test_an_address_with_userinfo_a_query_or_a_fragment_is_refused(self):
+        port = self.fake.api.rsplit(":", 1)[1]
+        for api in (f"http://user@127.0.0.1:{port}", f"http://user:pw@127.0.0.1:{port}",
+                    f"http://@127.0.0.1:{port}", f"http://127.0.0.1:{port}/?x=1",
+                    f"http://127.0.0.1:{port}?", f"http://127.0.0.1:{port}/#top",
+                    f"http://127.0.0.1:{port}#"):
+            with self.subTest(api=api):
+                self.secret = secret(api=api)
+                self.assertEqual(self.failing("getMe").kind, "other")
+        self.assertEqual((self.fake.sent, self.fake.answers), ([], []))
+
+    def test_no_proxy_is_ever_used(self):
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        closed = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        sock.close()
+        proxies = {name: closed for name in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY",
+                                             "https_proxy", "http_proxy", "all_proxy")}
+        proxies.update(NO_PROXY="", no_proxy="")
+        with mock.patch.dict(os.environ, proxies):
+            self.assertEqual(telegram.call(self.secret, "getMe")["username"],
+                             "factory_test_bot")
+
     def test_a_method_that_is_not_a_plain_name_is_refused(self):
         for method in ("../getMe", "getMe?x=1", "", "get Me"):
             with self.subTest(method=method):
@@ -310,6 +335,10 @@ class OddReplyTest(Raw):
 
 
 class GuardTest(Machine):
+    def test_deep_is_a_recursion_error(self):
+        with self.assertRaises(RecursionError):
+            json.loads(DEEP)
+
     def test_the_real_address_is_refused_while_the_guard_is_set(self):
         self.assertTrue(os.environ.get(store.NO_REAL_RUNS_ENV))
         with mock.patch("urllib.request.OpenerDirector.open",
@@ -433,13 +462,35 @@ class ReaderStateTest(Machine):
     def test_a_damaged_file_is_survived(self):
         self.dir.mkdir()
         path = self.dir / "telegram-state.json"
-        for raw in (b"{not json", b"[]", b"\xff", b'{"offset": "x", "projects": []}'):
-            with self.subTest(raw=raw):
+        for raw in (b"{not json", b"[]", b"\xff", b'{"offset": "x", "projects": []}',
+                    DEEP):
+            with self.subTest(raw=raw[:20]):
                 path.write_bytes(raw)
                 self.assertEqual(telegram.load_reader_state(), telegram.EMPTY_READER_STATE)
         path.write_bytes(b"{not json")
         telegram.update_reader_state(lambda state: state.update(offset=3))
         self.assertEqual(telegram.load_reader_state()["offset"], 3)
+
+    def test_a_damaged_file_is_set_aside_before_it_is_replaced(self):
+        self.dir.mkdir()
+        path = self.dir / "telegram-state.json"
+        for n, raw in enumerate((b"{not json", b"[1]", b"\xff", DEEP), start=1):
+            with self.subTest(raw=raw[:20]):
+                path.write_bytes(raw)
+                telegram.update_reader_state(lambda state: state.update(offset=3))
+                self.assertEqual(telegram.load_reader_state()["offset"], 3)
+                kept = sorted(self.dir.glob("telegram-state.json.*.bad"))
+                self.assertEqual(len(kept), n)             # never over an earlier one
+                self.assertIn(raw, [p.read_bytes() for p in kept])
+        for p in self.dir.glob("telegram-state.json.*.bad"):
+            self.assertRegex(p.name, r"^telegram-state\.json\.\d{8}T\d{6}Z(-\d+)?\.bad$")
+
+    def test_a_readable_file_with_bad_parts_is_cleaned_not_set_aside(self):
+        self.dir.mkdir()
+        (self.dir / "telegram-state.json").write_text('{"offset": "x", "projects": []}')
+        telegram.update_reader_state(lambda state: state.update(offset=4))
+        self.assertEqual(list(self.dir.glob("*.bad")), [])
+        self.assertEqual(telegram.load_reader_state()["offset"], 4)
 
     def test_malformed_parts_are_dropped(self):
         self.dir.mkdir()
@@ -476,6 +527,68 @@ class ReaderStateTest(Machine):
         self.assertEqual(entry, {"path": str(path), "name": "My Project",
                                  "at": "2026-12-19T09:00:00Z"})
         self.assertEqual(telegram.load_reader_state()["projects"], {key: entry})
+
+
+class EscapeTest(unittest.TestCase):
+    """A test process that names no machine folder never reads or writes the
+    real Telegram files. HOME points at a temporary folder holding a secret
+    and a reader state, so a read would show."""
+
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.home = Path(self._dir.name).resolve() / "home"
+        self.real = self.home / ".claude" / "product-backlog-factory"
+        self.real.mkdir(parents=True)
+        (self.real / "telegram.json").write_text(json.dumps(secret()))
+        os.chmod(self.real / "telegram.json", 0o600)
+        (self.real / "telegram-state.json").write_text(json.dumps({"offset": 9}))
+        self.before = sorted(p.name for p in self.real.iterdir())
+        env = {k: v for k, v in os.environ.items() if k != store.MACHINE_ENV}
+        env["HOME"] = str(self.home)
+        env[store.NO_REAL_RUNS_ENV] = "1"
+        patcher = mock.patch.dict(os.environ, env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self._dir.cleanup)
+
+    def test_nothing_is_read(self):
+        self.assertEqual(store.machine_dir(), self.real)
+        real_read = Path.read_bytes
+        home = self.home
+
+        def read_bytes(path, *args, **kw):
+            if home in path.parents:
+                raise AssertionError(f"read {path}")
+            return real_read(path, *args, **kw)
+
+        with mock.patch.object(Path, "read_bytes", read_bytes):
+            self.assertIsNone(telegram.load_secret())
+            self.assertEqual(telegram.load_reader_state(), telegram.EMPTY_READER_STATE)
+            self.assertIsNone(telegram.secret_problem())
+
+    def test_nothing_is_written(self):
+        for write in (lambda: telegram.save_secret(secret()),
+                      lambda: telegram.update_reader_state(lambda state: None),
+                      lambda: telegram.register(self.home / "p" / "product-backlog.json")):
+            with self.assertRaises(RuntimeError) as ctx:
+                write()
+            self.assertIn(store.MACHINE_ENV, str(ctx.exception))
+        with self.assertRaises(RuntimeError):
+            with telegram.reader_lock():
+                pass
+        self.assertEqual(sorted(p.name for p in self.real.iterdir()), self.before)
+        self.assertEqual(json.loads((self.real / "telegram-state.json").read_text()),
+                         {"offset": 9})
+
+
+class ImportTest(unittest.TestCase):
+    def test_no_factory_module_is_imported_at_load(self):
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import factory_telegram; "
+                "print(sorted(m for m in sys.modules if m in ('factory', 'factory_stages', "
+                "'factory_decisions', 'factory_intake')))")
+        out = subprocess.run([sys.executable, "-c", code, str(SCRIPTS)], capture_output=True,
+                             text=True, timeout=60, check=True).stdout
+        self.assertEqual(out.strip(), "[]")
 
 
 # -------------------------------------------------------------- button data ----

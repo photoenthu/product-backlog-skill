@@ -22,6 +22,9 @@ import core  # noqa: E402
 import factory_runner  # noqa: E402
 import factory_store as store  # noqa: E402
 
+# A JSON text nested too deeply to decode: json.loads raises RecursionError.
+DEEP = b"[" * 1_000_000
+
 
 class _Project(unittest.TestCase):
     def setUp(self):
@@ -662,6 +665,11 @@ class StopFailsClosedTest(_Project):
         store.stop_path(self.path).write_bytes(b"\xff\xfe\x00\x80garbage")
         self.assertEqual(store.stopped(self.path), {"at": None, "by": "file"})
 
+    def test_a_stop_nested_too_deeply_to_decode_means_stopped(self):
+        store.ensure_dir(self.path)
+        store.stop_path(self.path).write_bytes(DEEP)
+        self.assertEqual(store.stopped(self.path), {"at": None, "by": "file"})
+
     def test_clearing_a_stop_that_is_a_directory_is_one_clear_error(self):
         store.ensure_dir(self.path)
         store.stop_path(self.path).mkdir()
@@ -726,8 +734,8 @@ class MachineStopTest(_Machine):
         self.machine.mkdir()
         stop = self.machine / "stop"
         for content in (b"", b"{not json", b"[]", b"3", b'"x"', b"null",
-                        b"\xff\xfe\x00\x80garbage"):
-            with self.subTest(content=content):
+                        b"\xff\xfe\x00\x80garbage", DEEP):
+            with self.subTest(content=content[:20]):
                 stop.write_bytes(content)
                 self.assertEqual(store.machine_stopped(), {"at": None, "by": "file"})
         stop.write_text('{"at": "2026-12-14T15:00:00Z"}')

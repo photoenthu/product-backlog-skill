@@ -18,7 +18,9 @@ TelegramError whose description is scrubbed of the token, raised outside the
 handler of the error it replaces, so nothing is chained to it.
 
 While BACKLOG_FACTORY_NO_REAL_RUNS is set (every test sets it), `call`
-refuses any address that is not on this computer.
+refuses any address that is not on this computer, and while it is set with
+no BACKLOG_FACTORY_MACHINE_DIR nothing here reads or writes the real machine
+folder: the loads give nothing, the writes and the lock raise RuntimeError.
 """
 from __future__ import annotations
 
@@ -39,7 +41,6 @@ from pathlib import Path
 import core
 import factory_machine as machine
 import factory_store as store
-from factory_stages import project_root
 
 try:
     import fcntl
@@ -96,14 +97,33 @@ def _clean_secret(data):
     return found
 
 
+def _refuse_escape(what: str) -> None:
+    """Raise RuntimeError in a test process that named no machine folder, so
+    a test that forgot it can never write the maintainer's real files."""
+    if store.machine_escaped():
+        raise RuntimeError(f"refusing to {what}: {store.NO_REAL_RUNS_ENV} is set and "
+                           f"{store.MACHINE_ENV} is not")
+
+
+def _parse(raw: bytes):
+    """The JSON value of `raw`, or None for anything that does not decode:
+    not UTF-8, not JSON, or nested too deeply (RecursionError)."""
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+
+
 def load_secret():
     """The secret, or None when it is missing, unreadable, malformed or
     lacks the token, the sender or the chat. Never raises."""
-    try:
-        data = json.loads(secret_path().read_bytes().decode("utf-8"))
-    except (OSError, ValueError):
+    if store.machine_escaped():
         return None
-    return _clean_secret(data)
+    try:
+        raw = secret_path().read_bytes()
+    except OSError:
+        return None
+    return _clean_secret(_parse(raw))
 
 
 def save_secret(secret: dict) -> None:
@@ -111,6 +131,7 @@ def save_secret(secret: dict) -> None:
     umask). The temporary file is created 0600 and exclusive, then replaces
     the old file; it is removed if anything fails. A malformed secret raises
     ValueError, whose text never holds the token."""
+    _refuse_escape("write the Telegram secret")
     found = _clean_secret(secret)
     if found is None:
         raise ValueError("the Telegram secret needs version 1, a token, a numeric senderId "
@@ -142,6 +163,8 @@ def save_secret(secret: dict) -> None:
 def secret_problem():
     """One line naming what is wrong with the secret file, or None when it
     is fine or there is none."""
+    if store.machine_escaped():
+        return None
     path = secret_path()
     try:
         info = os.stat(str(path))
@@ -232,6 +255,11 @@ def call(secret: dict, method: str, params=None, timeout=10):
             parts.scheme == "https" or (parts.scheme == "http" and local)):
         raise TelegramError("other", "the Telegram address must be https, or http on "
                                      "this computer")
+    if "@" in parts.netloc or "?" in api or "#" in api:
+        # The token is appended to the address: after a query or a fragment
+        # it would not be the path, and userinfo would be sent elsewhere.
+        raise TelegramError("other", "the Telegram address must have no user, query or "
+                                     "fragment")
     if not isinstance(method, str) or not _METHOD_RE.fullmatch(method):
         raise TelegramError("other", "the method must be a plain name")
     url = f"{api.rstrip('/')}/bot{token}/{method}"
@@ -302,6 +330,7 @@ def reader_lock():
     False when another process is. One non-blocking flock, held for the
     block; never waits. The kernel frees it when the holder dies, and the
     descriptor is not inherited by a child process."""
+    _refuse_escape("take the Telegram reader's lock")
     directory = store.machine_dir()
     directory.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(directory / LOCK_NAME), os.O_RDWR | os.O_CREAT, 0o600)
@@ -326,11 +355,13 @@ def reader_state_path() -> Path:
 def load_reader_state() -> dict:
     """telegram-state.json, cleaned: a missing, unreadable or damaged file
     is the empty state, and a malformed part is dropped. Never raises."""
-    try:
-        data = json.loads(reader_state_path().read_bytes().decode("utf-8"))
-    except (OSError, ValueError):
+    if store.machine_escaped():
         return copy.deepcopy(EMPTY_READER_STATE)
-    return _clean_reader_state(data)
+    try:
+        raw = reader_state_path().read_bytes()
+    except OSError:
+        return copy.deepcopy(EMPTY_READER_STATE)
+    return _clean_reader_state(_parse(raw))
 
 
 def _clean_reader_state(data) -> dict:
@@ -351,15 +382,45 @@ def _clean_reader_state(data) -> dict:
     return state
 
 
+def _set_aside(path: Path) -> None:
+    """Rename a damaged file to <name>.<UTC stamp>.bad, never over an earlier
+    one, as the tick sets a damaged state.json aside. Raises OSError if it
+    cannot."""
+    stamp = store.now_utc().strftime("%Y%m%dT%H%M%SZ")
+    target = path.with_name(f"{path.name}.{stamp}.bad")
+    n = 1
+    while target.exists():
+        n += 1
+        target = path.with_name(f"{path.name}.{stamp}-{n}.bad")
+    os.replace(path, target)
+
+
+def _damaged(path: Path) -> bool:
+    """True when the file at `path` is there and readable but is not a JSON
+    object. A missing or unreadable file is not damaged: there is nothing to
+    keep, or nothing that could be moved."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return False
+    return not isinstance(_parse(raw), dict)
+
+
 def update_reader_state(change) -> dict:
     """Read the reader's state, let `change(state)` mutate it, write it back
-    and return it, all under a lock held for milliseconds. Raises
-    factory_machine.QueueBusy (an OSError) when the lock stays held."""
+    and return it, all under a lock held for milliseconds. A file that is
+    not a JSON object is set aside first (telegram-state.json.<stamp>.bad).
+    Raises factory_machine.QueueBusy (an OSError) when the lock stays held,
+    and RuntimeError in a test that named no machine folder."""
+    _refuse_escape("write the Telegram reader's state")
     directory = store.machine_dir()
     with machine._locked(directory, STATE_LOCK_NAME):
+        path = directory / STATE_NAME
+        if _damaged(path):
+            _set_aside(path)
         state = load_reader_state()
         change(state)
-        store.write_json(directory / STATE_NAME, state)
+        store.write_json(path, state)
     return state
 
 
@@ -367,6 +428,7 @@ def register(backlog_path, now: datetime | None = None) -> dict:
     """Record the project in the reader's state, under its project key, so a
     button press names a backlog the reader can find. Returns the entry.
     Raises what update_reader_state raises."""
+    from factory_stages import project_root    # here, not at load: no factory module at load
     path = Path(backlog_path).resolve()
     entry = {"path": str(path), "name": project_root(path).name,
              "at": store.iso(now or store.now_utc())}
