@@ -487,7 +487,7 @@ python3 "$B" factory precedents "$F" --retire D-004
 
 Telegram is optional and ships switched off. One bot serves every project's factory on the computer. Use one bot per computer: with the same token on two Macs, a press or a `/stop` goes to whichever Mac reads first, and the other answers "this project is not on this computer". It sends a message for each decision with a button per option, an alert when something needs you, and a daily digest, and it takes a `/stop` command. Free-text answers, and any other command, are not taken over Telegram.
 
-**Not yet tried against the real service.** At this release the Telegram feature has been built and tested only against a local stand-in for Telegram, never against Telegram itself. Before you rely on it, run `factory telegram "$F" test` (below): it tries a message, a button press and an edit on your own bot and prints what worked.
+**Tried against the real service in part.** The automated tests use a local stand-in for Telegram. On 2026-12-20 set-up, all eight checks of `factory telegram "$F" test` and the reader job were run on a real bot and passed. A decision message from a tick, an answer by button to a real decision, an alert, the digest and `/stop` have not yet been seen on the real service. Before you rely on it, run `factory telegram "$F" test` (below): it tries a message, a button press and an edit on your own bot and prints what worked.
 
 **Create the bot (once per computer).**
 
@@ -561,7 +561,7 @@ What `detail: "full"` can send: the project's folder name; item ids and names; q
 - **The questions and screen stages** and decisions, settled by you, a precedent or a deadline ([Decisions](#decisions)). The stage ships `off`.
 - **A Decisions tab** in the editor, and `factory decisions`, `factory decide` and `factory precedents` on the command line.
 - **Precedents**, in the committed `docs/backlog/factory/precedents.json`.
-- **Telegram**, switched off: `factory telegram <path> setup | test | status | install | uninstall | poll`, the reader job, alerts, the digest and `/stop` for every factory on the computer ([Telegram](#telegram)). Not yet tried against the real Telegram service.
+- **Telegram**, switched off: `factory telegram <path> setup | test | status | install | uninstall | poll`, the reader job, alerts, the digest and `/stop` for every factory on the computer ([Telegram](#telegram)). Released before it had been tried against the real Telegram service; the first live test, on 2026-12-20, passed.
 - `factory doctor` gains the `telegram` and `stop-everywhere` lines. `factory status` gains a `telegram:` line, a `decisions:` line while the questions stage is not `off`, a `stop:` line for the stop for every factory while the project's own stop is also set, and with `--json` a `decisions` object (the mode, the open and overdue counts, the two shares), the `precedents`, `telegram` (Telegram's state as this project sees it, no token and no ids) and `stoppedEverywhere`.
 - The Factory tab's health area shows Telegram's standing troubles (the last send and read errors, the reader job's error, refused messages, a reader that has gone quiet, or no bot set up) and names the stop for every factory beside the project's own.
 - `factory config --set` refuses a file that gives a key twice in one object.

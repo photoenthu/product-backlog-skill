@@ -444,7 +444,7 @@ python3 <skill-dir>/scripts/backlog.py factory precedents "$F" --retire D-004
 
 ### Telegram
 
-Optional, off by default, one bot per computer shared by every project's factory (with one token on two Macs, a press or a `/stop` goes to whichever reads first, and the other answers "this project is not on this computer"). **Not yet tried against the real Telegram service at this release**: built and tested against a local stand-in only. `factory telegram <path> test` is how the operator checks it on their own bot. Paste the token only at the prompt of `setup`, in your own terminal. Do not paste it into Claude, a chat or a file.
+Optional, off by default, one bot per computer shared by every project's factory (with one token on two Macs, a press or a `/stop` goes to whichever reads first, and the other answers "this project is not on this computer"). **Tried against the real Telegram service in part**: the tests use a local stand-in; on 2026-12-20 set-up, the eight checks of `test` and the reader job passed on a real bot, while a decision message from a tick, a button answer to a real decision, an alert, the digest and `/stop` have not yet been seen there. `factory telegram <path> test` is how the operator checks it on their own bot. Paste the token only at the prompt of `setup`, in your own terminal. Do not paste it into Claude, a chat or a file.
 
 The operator creates the bot: in Telegram, open a chat with @BotFather, send `/newbot`, give a display name and a username ending in `bot`, and copy the token. Then, **in the operator's own terminal** (set-up refuses without a terminal; never run it for them or ask for the token):
 

@@ -672,10 +672,15 @@ sub-projects 5 and 6.
   `backlog._shown`** (`store.one_line`, 1000 characters). Why: core accepts control
   characters in a name, and both files can arrive with a pull, so a raw print could move the
   cursor or forge a line.
-- **Not yet tried against the real Telegram service** at 0.16.0. The facts it rests on are
-  from Telegram's documentation; `factory telegram <path> test` measures them on the
-  operator's bot and keeps the result under `measured` in the reader state. Re-read them
-  there before changing a limit.
+- **Tried against the real Telegram service in part.** 0.16.0 shipped on facts from
+  Telegram's documentation. On 2026-12-20 the maintainer's bot passed all eight checks of
+  `factory telegram <path> test` (64 bytes of button data accepted and 65 refused with
+  `BUTTON_DATA_INVALID`; a press read and acknowledged; an edit; an unchanged edit refused
+  as "message is not modified"; of two `getUpdates` at once the first refused with
+  "Conflict: terminated by other getUpdates request"), and set-up and the reader job ran.
+  Not yet seen on the real service: a decision message from `send_step`, a button answer
+  to a real decision, an alert, the digest, `/stop`. `test` keeps its result under
+  `measured` in the reader state. Re-read it there before changing a limit.
 
 ## `gitsync.py`: commit by explicit path, only ever
 
