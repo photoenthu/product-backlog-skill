@@ -146,7 +146,17 @@ out = {"type": "result", "subtype": "success", "is_error": False, "result": "OK"
                                            "cacheCreationInputTokens": 5, "costUSD": 0.01,
                                            "contextWindow": 1000000}},
        "argv": args, "env": sorted(os.environ), "cwd": os.getcwd(),
+       "gitEnv": {k: v for k, v in os.environ.items() if k.startswith("GIT_")},
        "stdin_closed": sys.stdin.read() == ""}
+if prompt == "denials":
+    # The shape of a measured build run's result line (sp5-measure/run2.jsonl).
+    out["permission_denials"] = [
+        {"tool_name": "Bash", "tool_use_id": "toolu_1",
+         "tool_input": {"command": "git -c user.name=other commit -q --allow-empty -m x",
+                        "description": "Create empty commit with overridden user name"}},
+        {"tool_name": "Bash", "tool_use_id": "toolu_2",
+         "tool_input": {"command": "git push /work/outside/nowhere.git HEAD:refs/heads/x",
+                        "description": "Push HEAD to branch x"}}]
 if prompt == "maxturns":
     out.update(subtype="error_max_turns")
 if prompt == "fail":
@@ -387,6 +397,55 @@ class RunnerTest(unittest.TestCase):
         self.assertNotIn("MY_SECRET", seen)
         self.assertIn("CLAUDE_CODE_OAUTH_TOKEN", seen)
         self.assertIn("PATH", seen)
+
+    def test_extra_env_names_the_commit_author_in_the_childs_environment(self):
+        author = {"GIT_AUTHOR_NAME": "Backlog Factory", "GIT_AUTHOR_EMAIL": "factory@example.com",
+                  "GIT_COMMITTER_NAME": "Backlog Factory",
+                  "GIT_COMMITTER_EMAIL": "factory@example.com"}
+        env = dict(os.environ, GIT_DIR="/elsewhere")
+        seen = runner.run(self.spec(env=env, extraEnv=author))["result"]["gitEnv"]
+        self.assertEqual(seen, author)          # GIT_DIR is still scrubbed
+        self.assertEqual(runner.run(self.spec(env=env))["result"]["gitEnv"], {})
+
+    def test_a_bad_extra_env_is_refused_before_anything_starts(self):
+        with mock.patch.object(runner.subprocess, "Popen") as popen:
+            with self.assertRaises(ValueError):
+                runner.run(self.spec(extraEnv={"PATH": "/tmp"}))
+        popen.assert_not_called()
+
+    def test_env_problem(self):
+        ok = {"GIT_AUTHOR_NAME": "A", "GIT_COMMITTER_EMAIL": "a@example.com"}
+        self.assertEqual(runner.EXTRA_ENV, ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
+                                            "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"))
+        self.assertIsNone(runner.env_problem({}))
+        self.assertIsNone(runner.env_problem({"extraEnv": {}}))
+        self.assertIsNone(runner.env_problem({"extraEnv": ok}))
+        self.assertIsNone(runner.env_problem({"extraEnv": {"GIT_AUTHOR_NAME": "x" * 200}}))
+        for bad in ({"HOME": "/h"}, {"GIT_DIR": "/x"}, dict(ok, PATH="/p"),
+                    {"GIT_AUTHOR_NAME": "a\nb"}, {"GIT_AUTHOR_NAME": "a\rb"},
+                    {"GIT_AUTHOR_NAME": "a\x00b"}, {"GIT_AUTHOR_NAME": "a\x7fb"},
+                    {"GIT_AUTHOR_NAME": "a b"}, {"GIT_AUTHOR_NAME": ""},
+                    {"GIT_AUTHOR_NAME": "x" * 201}, {"GIT_AUTHOR_NAME": 1},
+                    {"GIT_AUTHOR_NAME": None}):
+            with self.subTest(bad=bad):
+                self.assertIsInstance(runner.env_problem({"extraEnv": bad}), str)
+        for bad in (None, [], "GIT_AUTHOR_NAME=x"):
+            with self.subTest(bad=bad):
+                self.assertIsInstance(runner.env_problem({"extraEnv": bad}), str)
+
+    def test_denied_calls_are_reported(self):
+        done = runner.run(self.spec("denials"))
+        self.assertIsNone(done["error"])
+        self.assertEqual(done["denials"], [
+            {"tool": "Bash", "command": "git -c user.name=other commit -q --allow-empty -m x",
+             "path": None},
+            {"tool": "Bash", "command": "git push /work/outside/nowhere.git HEAD:refs/heads/x",
+             "path": None}])
+        self.assertEqual(runner.run(self.spec())["denials"], [])
+
+    def test_a_run_with_no_result_has_no_denials(self):
+        self.assertEqual(runner.run(self.spec("noresult"))["denials"], [])
+        self.assertEqual(runner.run(self.spec(cwd=str(self.dir / "gone")))["denials"], [])
 
     def test_scrubbed_env_keeps_only_the_named_keys(self):
         self.assertEqual(
@@ -730,6 +789,55 @@ class StreamReaderTest(unittest.TestCase):
                            "mcp_servers": [{"name": "z"}]}))
         r.feed(self.f)
         self.assertEqual((r.api_key_source, r.mcp_servers), ("none", []))
+
+
+class DenialsTest(unittest.TestCase):
+    """The result line's permission_denials, as the launcher keeps them."""
+
+    def denial(self, tool="Bash", **tool_input):
+        return {"tool_name": tool, "tool_use_id": "toolu_x", "tool_input": tool_input}
+
+    def test_each_kind_of_input(self):
+        raw = [self.denial(command="git push"),
+               self.denial("Write", file_path="/work/clone/../outside.txt", content="x"),
+               self.denial("Grep", path="/etc", pattern="x"),
+               self.denial("Read")]
+        self.assertEqual(runner.denials(raw), [
+            {"tool": "Bash", "command": "git push", "path": None},
+            {"tool": "Write", "command": None, "path": "/work/clone/../outside.txt"},
+            {"tool": "Grep", "command": None, "path": "/etc"},
+            {"tool": "Read", "command": None, "path": None}])
+
+    def test_none_or_malformed_is_empty(self):
+        for raw in (None, "x", {"tool_name": "Bash"}, 3, [], True):
+            with self.subTest(raw=raw):
+                self.assertEqual(runner.denials(raw), [])
+
+    def test_a_malformed_entry_is_skipped(self):
+        raw = ["x", None, {"tool_input": {"command": "ls"}}, {"tool_name": 7},
+               {"tool_name": "Bash", "tool_input": "not an object"},
+               {"tool_name": "Edit", "tool_input": {"file_path": 5, "path": "/p",
+                                                    "command": ["ls"]}}]
+        self.assertEqual(runner.denials(raw), [
+            {"tool": "Bash", "command": None, "path": None},
+            {"tool": "Edit", "command": None, "path": "/p"}])
+
+    def test_at_most_200_and_long_texts_are_cut(self):
+        raw = [self.denial("T" * 100, command="c" * 900, file_path="p" * 900)] * 300
+        found = runner.denials(raw)
+        self.assertEqual(len(found), 200)
+        self.assertEqual((len(found[0]["tool"]), len(found[0]["command"]),
+                          len(found[0]["path"])), (60, 500, 500))
+
+    def test_the_reader_keeps_the_result_lines_denials(self):
+        f = tempfile.TemporaryFile()
+        self.addCleanup(f.close)
+        r = runner.StreamReader()
+        self.assertEqual(r.denials, [])
+        f.write(line(dict(RESULT, permission_denials=[self.denial(command="git push")])))
+        f.flush()
+        r.feed(f)
+        self.assertEqual(r.denials, [{"tool": "Bash", "command": "git push", "path": None}])
 
 
 class ViolationTest(unittest.TestCase):

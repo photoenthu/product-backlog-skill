@@ -196,6 +196,20 @@ class Committer:
         return {"state": state, "branch": self._branch(), "commit": commit,
                 "pending": pending, "reason": reason}
 
+    def pending(self):
+        """True when an owned path has a change to commit, False when none
+        has, None when that cannot be told (not a git work tree, git failed).
+        Commits nothing and takes no lock."""
+        if self._root is None:
+            return None
+        if not self._owned:
+            return False        # a status with no paths would read the whole tree
+        try:
+            changed, _err = self._changed()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return None if changed is None else bool(changed)
+
     def close(self) -> None:
         """Stop the timer and make a last commit. Called on server shutdown."""
         with self._mutex:

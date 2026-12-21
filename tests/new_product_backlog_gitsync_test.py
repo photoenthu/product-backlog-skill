@@ -286,6 +286,33 @@ class CloseTest(_Repo):
         self.assertEqual(self.c.status()["pending"], 1)
 
 
+class PendingTest(_Repo):
+    """Whether any owned path has a change to commit, asked without committing."""
+
+    def test_a_clean_tree_has_nothing_pending(self):
+        self.assertIs(self.c.pending(), False)
+
+    def test_an_owned_change_is_pending(self):
+        self.edit_backlog()
+        self.assertIs(self.c.pending(), True)
+        self.assertEqual(self.commits(), 1)             # asking commits nothing
+
+    def test_an_untracked_owned_file_is_pending(self):
+        prioritize.write_goals(self.path, "Goal.")
+        self.assertIs(self.c.pending(), True)
+
+    def test_another_sessions_changes_are_not_pending(self):
+        (self.root / "src" / "a.py").write_text("two\n")
+        git(self.root, "add", "src/a.py")                    # staged
+        (self.root / "src" / "b.py").write_text("two\n")     # modified, unstaged
+        (self.root / "src" / "c.py").write_text("new\n")     # untracked
+        self.assertIs(self.c.pending(), False)
+
+    def test_git_failing_cannot_tell(self):
+        with mock.patch.object(gitsync.subprocess, "run", side_effect=OSError("no git")):
+            self.assertIsNone(self.c.pending())
+
+
 class OffTest(unittest.TestCase):
     def setUp(self):
         self._dir = tempfile.TemporaryDirectory()
@@ -305,6 +332,12 @@ class OffTest(unittest.TestCase):
         self.assertEqual(status["state"], "off")
         self.assertIn("git", status["reason"])
         self.assertEqual(status["pending"], 0)
+
+    def test_outside_a_git_tree_pending_cannot_tell(self):
+        with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(self.path.parent.parent.parent.parent)}):
+            c = gitsync.Committer(self.path.parent, prioritize.owned_paths(self.path))
+            self.assertIsNone(c.pending())
+            c.close()
 
     def test_disabled_never_runs_git(self):
         with mock.patch.object(gitsync.subprocess, "run",

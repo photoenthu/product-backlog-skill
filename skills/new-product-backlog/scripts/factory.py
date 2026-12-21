@@ -11,14 +11,16 @@ code that a test can drive with a fake.
   3. refuse if the factory is switched off or stopped; then, in code, move
      shipped items to done and let discarded ones leave (factory_intake.py);
      settle decisions past their deadline (mode on) and move items ready
-     to leave decide to build (factory_decisions.py)
+     to leave decide to build (factory_decisions.py); forget a commit
+     failure once nothing owned is left to commit
   4. find work: the login probe when it is due (daily, on a hold's schedule,
      to read a stale meter before an item runs, or to judge an item run that
      failed without saying why), else a job that is due today (a run that
      belongs to no item, factory_jobs.py), else the next item whose stage has
-     a handler and is not switched off. Before the items, once a UTC day and
-     once the day's jobs are settled, the daily selection takes open items
-     into the factory at groom (factory_intake.py). An item a handler's
+     a handler and is not switched off, the furthest along first. Before
+     the items, once a UTC day and once the day's jobs are settled, the
+     daily selection takes open items into the factory at groom
+     (factory_intake.py). An item a handler's
      shortcut can settle in code is settled on the way, with no run.
      The probe for a hold an item run raised, or for that unexplained failure,
      runs on the item run's model, until that model answers; otherwise on
@@ -100,9 +102,16 @@ mode in cfg["stages"] is off has no handler for the tick, so its items wait.
 A handler is a dict of three callables and three optional keys:
 
   "spec":     (item: dict, cfg: dict, result_path: Path) -> dict
-              The run to start: prompt, model, maxTurns, maxBudgetUsd and
-              timeoutSeconds, plus optional cwd, tools, settings,
-              permissionMode and jsonSchema (see factory_runner).
+              The run to start: prompt, model, maxTurns, maxBudgetUsd,
+              timeoutSeconds and tools (a string; "" means no tools), plus
+              optional cwd, settings, permissionMode (one of
+              factory_runner.PERMISSION_MODES), extraEnv (the commit
+              author, factory_runner.EXTRA_ENV), jsonSchema (see
+              factory_runner), settingsJson (an object, written to the run
+              folder as settings.json and passed as settings; not with
+              settings) and inputCopy (an absolute path inside cwd where a
+              copy of input.json is written; outside it, or not writable, is
+              a failed attempt with no run).
   "result":   optional. "structured": the result is the run's
               structured_output (the spec sets jsonSchema). Absent: the
               prompt must tell the skill to write its result as JSON to
@@ -113,13 +122,16 @@ A handler is a dict of three callables and three optional keys:
   "next":     (item: dict, result: dict) -> str | dict
               The stage the item moves to, or {"stage": name, "factory":
               {...}, "edits": {...}, "event": [type, fields], "events":
-              [[type, fields], ...]}: "factory" sets keys in HANDLER_KEYS on
-              the row's factory object (None removes one), "edits" changes the
-              item fields in HANDLER_EDITS. Both are written with the stage
-              change, in one save. "event" is one more event and "events" up
-              to MAX_HANDLER_EVENTS more, written after the save in that
-              order, each with the item's id added. Anything else is a failed
-              attempt, and then no event is written.
+              [[type, fields], ...]}, with "park": reason in place of
+              "stage" to park the item from its stage, as its last failed
+              attempt would (no attempt is counted). "factory" sets keys
+              in HANDLER_KEYS on the row's factory object (None removes
+              one), "edits" changes the item fields in HANDLER_EDITS. Both
+              are written with the stage change, in one save. "event" is one
+              more event and "events" up to MAX_HANDLER_EVENTS more, written
+              after the save in that order, each with the item's id added.
+              Anything else is a failed attempt, and then no event is
+              written.
   "input":    optional. (item, cfg, data) -> dict, asked after admission
               and written as input.json beside result_path before the run
               starts; a refused tick never asks it. A raise, or a value
@@ -137,12 +149,14 @@ A handler is a dict of three callables and three optional keys:
               stopped.
   "context":  optional. True: input, validate and next each get one more,
               last argument, ctx = {"cfg", "data", "backlog_path", "root",
-              "now", "run"}. "data" is a deep copy of the backlog as the
-              engine holds it then (as the run was chosen, for input and
-              validate; as loaded for the write, for next), "root" is the
-              project root and "run" the run id (for input, of the run about
-              to start). next runs inside core.write_lock: it must not take
-              the lock, run git or do slow work.
+              "now", "run"}; validate's also has "denials", the run's denied
+              tool calls (factory_runner.denials). "data" is a deep copy of
+              the backlog as the engine holds it then (as the run was
+              chosen, for input and validate; as loaded for the write, for
+              next), "root" is the project root and "run" the run id (for
+              input, of the run about to start). next runs inside
+              core.write_lock: it must not take the lock, run git or do slow
+              work.
 """
 JOBS: dict = factory_stages.JOBS       # see factory_jobs for a job's shape
 JOB_STATE_KEYS = factory_jobs.JOB_STATE_KEYS
@@ -571,6 +585,7 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
         events.append(path, type_, now=now, **fields)
     if step["line"]:
         _commit(path, [step["line"]], state, now)
+    _forget_commit_failure(path, state)
     work = _next_work(path, cfg, state, now, *handlers)
     if work is None:
         state["refused"] = None
@@ -698,8 +713,8 @@ def _with_context(handler, args, path, cfg, data, now, run) -> tuple:
 
 def _next_work(path, cfg, state, now, stages, jobs):
     """The probe when it is due; else a job that is due today; else the
-    first item whose stage has a handler, highest priority first, then
-    lowest id. Job and item work carry the meter they were judged by, read
+    first item whose stage has a handler, furthest along first, then highest
+    priority, then lowest id. Job and item work carry the meter they were judged by, read
     once here."""
     work = _next_job(path, cfg, state, now, jobs)
     if work is None:
@@ -820,7 +835,9 @@ def _next_item(path, cfg, now, stages, state=None):
              and item["factory"]["stage"] in stages
              and item["factory"]["stage"] not in SKIP_STAGES
              and item.get("status") not in ("shipped", "discarded")]
-    ready.sort(key=lambda item: (core.PRIORITIES.index(item["priority"]),
+    # Furthest along first: an item near merge finishes before new work starts.
+    ready.sort(key=lambda item: (-_stage_rank(item["factory"]["stage"]),
+                                 core.PRIORITIES.index(item["priority"]),
                                  int(core.ID_RE.match(item["id"]).group(1))))
     for item in ready:
         stage = item["factory"]["stage"]
@@ -841,6 +858,14 @@ def _next_item(path, cfg, now, stages, state=None):
                 "handler": handler, "resultPath": str(result_path), "spec": spec,
                 "row": item, "data": data}
     return None
+
+
+def _stage_rank(stage) -> int:
+    """How far along `stage` is: its place in core.FACTORY_STAGES (-1 if none)."""
+    try:
+        return core.FACTORY_STAGES.index(stage)
+    except ValueError:
+        return -1
 
 
 def _shortcut(path, cfg, handler, item, data, now, state=None) -> bool:
@@ -941,39 +966,96 @@ def _bad_spec_key(spec: dict):
     if not (isinstance(budget, (int, float)) and not isinstance(budget, bool)
             and math.isfinite(budget) and budget > 0):
         return "maxBudgetUsd"
-    if "jsonSchema" in spec:
-        schema = spec["jsonSchema"]
-        if not isinstance(schema, dict):
-            return "jsonSchema"
-        try:                        # build_argv serialises it: a set or a NaN would fail there
-            json.dumps(schema, allow_nan=False)
-        except (TypeError, ValueError, RecursionError):
-            return "jsonSchema"
+    if "jsonSchema" in spec and not _plain_object(spec["jsonSchema"]):
+        return "jsonSchema"         # build_argv serialises it: a set or a NaN would fail there
+    if not isinstance(spec.get("tools"), str):
+        return "tools"              # without --tools a run gets every tool the CLI has
+    if "permissionMode" in spec and spec["permissionMode"] not in factory_runner.PERMISSION_MODES:
+        return "permissionMode"
+    if factory_runner.env_problem(spec) is not None:
+        return "extraEnv"
+    if "settingsJson" in spec and ("settings" in spec or not _plain_object(spec["settingsJson"])):
+        return "settingsJson"
     return None
+
+
+def _plain_object(value) -> bool:
+    """True for a dict that plain JSON can carry."""
+    if not isinstance(value, dict):
+        return False
+    try:
+        json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return True
+
+
+def _input_copy_target(value, cwd):
+    """(resolved path, None) for a spec's inputCopy, else (None, why): it
+    must be an absolute path that resolves inside the run's working folder."""
+    if not (isinstance(value, str) and os.path.isabs(value)):
+        return None, "inputCopy must be an absolute path"
+    try:
+        target, root = Path(value).resolve(), Path(cwd).resolve()
+    except (OSError, RuntimeError, ValueError) as e:
+        return None, f"inputCopy could not be resolved: {e}"
+    if root not in target.parents:
+        return None, "inputCopy must be inside the run's working directory"
+    return target, None
+
+
+def _write_input_copy(source: Path, target: Path):
+    """None once `source` (input.json) is copied to `target`, else why not."""
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    except OSError as e:
+        return f"inputCopy could not be written: {e}"
+    return None
+
+
+def _denials(done) -> list:
+    """The runner's denied tool calls for a finished run ([] if none)."""
+    found = done.get("denials")
+    return copy.deepcopy(found) if isinstance(found, list) else []
 
 
 def _run(path, cfg, state, runner, clock, work, now) -> dict:
     spec = dict(work["spec"])
+    settings_json = spec.pop("settingsJson", None)     # the runner gets its path instead
     spec["sessionId"] = factory_runner.new_session_id()
     is_item, is_job = work["kind"] == "item", work["kind"] == "job"
     if is_item or is_job:
         # Asked only now, after every admission check, so a refused tick
         # stays cheap. Before the folder and the run record: an input that
         # fails is the item's (or the job's) failed attempt, with no run and
-        # nothing left behind, and the tick ends here.
+        # nothing left behind, and the tick ends here. So is an inputCopy
+        # that is outside the run's working folder or cannot be written.
         payload, why = _prepared_input(path, cfg, work, now, state)
+        copy_to = None
+        if why is None and payload is not None and "inputCopy" in spec:
+            copy_to, why = _input_copy_target(spec["inputCopy"], spec["cwd"])
+        folder = Path(work["resultPath"]).parent
+        if why is None:
+            # Made only now, so a refused tick leaves no empty folder and no
+            # input behind. An input or settings file that cannot be written
+            # fails the tick.
+            folder.mkdir(parents=True, exist_ok=True)
+            if payload is not None:
+                store.write_json(folder / "input.json", payload)
+                if copy_to is not None:
+                    why = _write_input_copy(folder / "input.json", copy_to)
+                    if why is not None:
+                        shutil.rmtree(folder, ignore_errors=True)
         if why is not None:
             if is_job:
                 _job_failed(path, cfg, state, work["stage"], why, now)
             else:
                 _item_failed(path, cfg, work["stage"], work["item"], why, now, state)
             return {"outcome": "idle"}
-        # Made only now, so a refused tick leaves no empty folder and no
-        # input behind. An input that cannot be written fails the tick.
-        folder = Path(work["resultPath"]).parent
-        folder.mkdir(parents=True, exist_ok=True)
-        if payload is not None:
-            store.write_json(folder / "input.json", payload)
+        if settings_json is not None:
+            store.write_json(folder / "settings.json", settings_json)
+            spec["settings"] = str(folder / "settings.json")
     state["run"] = {"id": work["runId"], "stage": work["stage"], "item": work["item"],
                     "startedAt": store.iso(now), "heartbeat": store.iso(now), "pid": None,
                     "timeoutSeconds": spec["timeoutSeconds"], "sessionId": spec["sessionId"],
@@ -1077,7 +1159,8 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
                  usage=factory_runner.usage(result) or None,
                  costUsd=result.get("total_cost_usd"),
                  capUsd=spec["maxBudgetUsd"] if started else None,    # never started: no cost
-                 hold=hold["kind"] if hold else None)
+                 hold=hold["kind"] if hold else None,
+                 denials=len(_denials(done)) if isinstance(done.get("result"), dict) else None)
     store.save_state(path, state)
     if dropped is not None:
         _quiet_event(path, "attempt-dropped", finished, **dropped)
@@ -1203,6 +1286,8 @@ def _judge(path, work, done, cfg, now):
         if work["kind"] == "item":
             args = _with_context(work["handler"], args, path, cfg, work["data"], now,
                                  work["runId"])
+            if work["handler"].get("context") is True:
+                args[-1]["denials"] = _denials(done)
         problems = work["handler"]["validate"](*args)
     except Exception as e:
         return "invalid-result", f"validate raised: {type(e).__name__}: {e}", None
@@ -1257,9 +1342,20 @@ def _cap(text: str) -> str:
     return text if len(text) <= MAX_ROW_TEXT else text[:MAX_ROW_TEXT] + "..."
 
 
+def _parked(obj, stage, reason, now) -> dict:
+    """The factory object `obj` parked from `stage` for `reason` (cut by
+    _cap), as a new dict. The one place a parked object is built: a last
+    failed attempt, a handler's park, and the merge step."""
+    out = dict(obj)
+    out.update(stage="parked", stageSince=store.iso(now), parkedFrom=stage,
+               parkedReason=_cap(reason))
+    return out
+
+
 def _settle(path, cfg, work, outcome, error, stage_result, now):
     """Write what a finished run means for its item: the next stage, one more
-    failed attempt, or parked. A run ended by the stop switch changes nothing.
+    failed attempt, or parked (by its last failed attempt, or by a handler's
+    answer). A run ended by the stop switch changes nothing.
     `work` needs only "stage" and "item" unless the outcome is ok.
 
     `work["who"]` names what answered, for the error ("next" unless a
@@ -1293,35 +1389,42 @@ def _settle(path, cfg, work, outcome, error, stage_result, now):
                 outcome, error = "invalid-result", f"next raised: {type(e).__name__}: {e}"
             else:
                 try:
-                    target, record, edits, found = _read_answer(answer, stage,
-                                                                work.get("who", "next"))
+                    target, record, edits, found, park = _read_answer(
+                        answer, stage, work.get("who", "next"))
                 except _BadAnswer as e:
                     outcome, error = "invalid-result", str(e)
         attempts = dict(state.get("attempts") or {})
         if outcome == "ok":
             # Applied to a copy, so that a change the core refuses writes nothing.
             trial = copy.deepcopy(data)
+            if park is None:
+                after = _entered(state, target, record, now)
+            else:   # the record keys first, then parked as a last failed attempt would be
+                after = _parked(_merged(state, record), stage, park, now)
             try:
                 if edits:
                     core.edit_item(trial, item_id, **edits)
-                core.set_factory(trial, item_id, _entered(state, target, record, now))
+                core.set_factory(trial, item_id, after)
             except core.BacklogError as e:
                 outcome = "invalid-result"
                 error = "the handler's result was refused: " + " ".join(str(e).split())
             else:
                 data = trial
-                kind, extra, also = "stage-advanced", {"to": target}, found
-                line = f"factory: {item_id} {stage} -> {target}"
+                if park is None:
+                    kind, extra, also = "stage-advanced", {"to": target}, found
+                    line = f"factory: {item_id} {stage} -> {target}"
+                else:
+                    kind, extra, also = "item-parked", {"reason": after["parkedReason"]}, found
+                    line = f"factory: {item_id} parked at {stage}"
         if outcome != "ok":
             why, also = _cap(error or outcome), []
             attempts[stage] = attempts.get(stage, 0) + 1
             state["attempts"] = attempts
             state["lastError"] = why
             if attempts[stage] >= cfg["maxAttempts"]:
-                reason = _cap(f"{stage} failed {attempts[stage]} times: {why}")
-                state.update(stage="parked", stageSince=store.iso(now),
-                             parkedFrom=stage, parkedReason=reason)
-                kind, extra = "item-parked", {"reason": reason}
+                state = _parked(state, stage, f"{stage} failed {attempts[stage]} times: {why}",
+                                now)
+                kind, extra = "item-parked", {"reason": state["parkedReason"]}
                 line = f"factory: {item_id} parked at {stage}"
             else:
                 kind, extra = "stage-failed", {"attempts": attempts[stage], "error": why}
@@ -1338,18 +1441,28 @@ class _BadAnswer(Exception):
 MAX_HANDLER_EVENTS = 20     # the "events" of one answer, beside its "event"
 
 
+ANSWER_KEYS = ("stage", "park", "factory", "edits", "event", "events")
+
+
 def _read_answer(answer, stage, who="next"):
-    """(target, record, edits, events) from what a handler's next (or its
-    shortcut, `who`) returned: a stage name, or {"stage", "factory",
-    "edits", "event", "events"}. `events` is the list of (type, fields) to
-    write, "event" first. Raises _BadAnswer naming what is wrong; the core
-    judges the values themselves when they are written."""
-    record, edits, found = {}, {}, []
+    """(target, record, edits, events, park) from what a handler's next (or
+    its shortcut, `who`) returned: a stage name, or {"stage" or "park",
+    "factory", "edits", "event", "events"}. `events` is the list of (type,
+    fields) to write, "event" first. `park` is the reason to park the item
+    (a non-empty string), and then `target` is None; else `park` is None.
+    Raises _BadAnswer naming what is wrong; the core judges the values
+    themselves when they are written."""
+    record, edits, found, park = {}, {}, [], None
     if isinstance(answer, dict):
-        unknown = [str(k) for k in answer
-                   if k not in ("stage", "factory", "edits", "event", "events")]
+        unknown = [str(k) for k in answer if k not in ANSWER_KEYS]
         if unknown:
             raise _BadAnswer(f"{who} returned unknown key(s): " + ", ".join(unknown))
+        if ("stage" in answer) == ("park" in answer):
+            raise _BadAnswer(f"{who} must return exactly one of stage and park")
+        if "park" in answer:
+            park = answer["park"]
+            if not (isinstance(park, str) and park.strip()):
+                raise _BadAnswer(f"{who}'s park must be a reason (a non-empty string)")
         record = answer.get("factory", {})
         edits = answer.get("edits", {})
         if not isinstance(record, dict):
@@ -1382,6 +1495,8 @@ def _read_answer(answer, stage, who="next"):
             record, edits = json.loads(json.dumps([record, edits], allow_nan=False))
         except (TypeError, ValueError, RecursionError):
             raise _BadAnswer(f"{who} returned data that is not plain JSON") from None
+        if park is not None:
+            return None, record, edits, found, park
         target = answer.get("stage")
     else:
         target = answer
@@ -1389,7 +1504,7 @@ def _read_answer(answer, stage, who="next"):
         raise _BadAnswer(f"the handler named an unknown stage: {target!r}")
     if target == stage:
         raise _BadAnswer(f"{who} returned the item's own stage")
-    return target, record, edits, found
+    return target, record, edits, found, None
 
 
 def _entered(state, target, record, now):
@@ -1401,6 +1516,12 @@ def _entered(state, target, record, now):
     if target in attempts:
         attempts[target] = 0
     out.update(stage=target, stageSince=store.iso(now), attempts=attempts)
+    return _merged(out, record)
+
+
+def _merged(obj, record) -> dict:
+    """`obj` with a handler's record keys merged in (None removes one)."""
+    out = dict(obj)
     for key, value in record.items():
         if value is None:
             out.pop(key, None)
@@ -1518,6 +1639,23 @@ def _commit(path: Path, lines: list, state=None, now=None) -> dict:
     if state is not None:
         _note_commit(path, state, done, now or store.now_utc())
     return done
+
+
+def _forget_commit_failure(path, state) -> None:
+    """Clear state["commitFailed"] once no owned path has a change left to
+    commit: the operator committed by hand, or a later commit took the
+    changes. Once per tick, before work is chosen. Never raises; a tree that
+    cannot be read (pending() is None) clears nothing."""
+    if not state.get("commitFailed"):
+        return
+    try:
+        import gitsync
+        import prioritize
+        pending = gitsync.Committer(path.parent, prioritize.owned_paths(path)).pending()
+    except Exception:               # bookkeeping: never the tick's failure
+        return
+    if pending is False:
+        state["commitFailed"] = None
 
 
 def _note_commit(path, state, done, now) -> None:

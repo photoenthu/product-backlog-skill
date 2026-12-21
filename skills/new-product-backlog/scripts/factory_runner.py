@@ -45,6 +45,10 @@ Checked on 2026-12-17, same version:
     "permission_denied", ...} and a tool result with is_error; the run went on
     and ended "success", with the calls listed in the result line's
     "permission_denials". A file inside the working directory was read.
+Checked on 2026-12-20, same version, in a build-like run: permission_denials
+  is a list of {"tool_name": "Bash", "tool_use_id": "...", "tool_input":
+  {"command": "git push ...", "description": "..."}}; a file tool's input names
+  "file_path" (or "path"). The runner reports them as `denials`.
 
 Three things here keep a run on the subscription and under control:
   - the environment is rebuilt from a short allow-list, so ANTHROPIC_API_KEY
@@ -71,6 +75,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import unicodedata
 import uuid
 from decimal import Decimal
 from pathlib import Path
@@ -79,6 +84,13 @@ import factory_store as store
 
 ENV_KEEP = ("HOME", "PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE",
             "TMPDIR", "TERM", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR")
+# The only variables a spec may add (its extraEnv): who a build's commits are by.
+EXTRA_ENV = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")
+EXTRA_ENV_MAX = 200                    # characters in one extraEnv value
+PERMISSION_MODES = ("manual", "dontAsk")   # the modes a spec may name; "manual" by default
+DENIALS_MAX = 200                      # denied calls kept from one run
+DENIAL_TOOL_MAX = 60                   # characters of a denied call's tool name
+DENIAL_TEXT_MAX = 500                  # characters of its command or path
 # Tests set this (to anything non-empty) before they import the factory. While it
 # is set, `run` starts nothing unless the spec names the binary, so a test that
 # forgets to pass a fake cannot start a paid run with the real claude.
@@ -101,6 +113,54 @@ def scrubbed_env(environ=None) -> dict:
     env = {k: environ[k] for k in ENV_KEEP if k in environ}
     env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"   # no claude.ai connectors
     return env
+
+
+def env_problem(spec: dict):
+    """Why the spec's extraEnv cannot be used, or None (also when it has
+    none). It must be an object whose keys are in EXTRA_ENV and whose values
+    are one line of 1 to EXTRA_ENV_MAX characters, with no control character."""
+    if "extraEnv" not in spec:
+        return None
+    extra = spec["extraEnv"]
+    if not isinstance(extra, dict):
+        return "extraEnv must be an object"
+    for key, value in extra.items():
+        if key not in EXTRA_ENV:
+            return f"extraEnv may not set {key!r}"
+        if not (isinstance(value, str) and 1 <= len(value) <= EXTRA_ENV_MAX):
+            return f"extraEnv {key} must be a string of 1 to {EXTRA_ENV_MAX} characters"
+        if any(unicodedata.category(c) in ("Cc", "Zl", "Zp") for c in value):
+            return f"extraEnv {key} must be one line with no control character"
+    return None
+
+
+def _text(value, limit):
+    return value[:limit] if isinstance(value, str) else None
+
+
+def denials(raw) -> list:
+    """The denied tool calls of a result line's permission_denials, at most
+    DENIALS_MAX of {"tool", "command", "path"}. `command` is the input's
+    command and `path` its file_path or path, each cut to DENIAL_TEXT_MAX
+    characters, None when it has none. An entry without a string tool name is
+    skipped; anything but a list gives []."""
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for entry in raw:
+        if len(out) >= DENIALS_MAX:
+            break
+        if not (isinstance(entry, dict) and isinstance(entry.get("tool_name"), str)):
+            continue
+        given = entry.get("tool_input")
+        given = given if isinstance(given, dict) else {}
+        path = given.get("file_path")
+        if not isinstance(path, str):
+            path = given.get("path")
+        out.append({"tool": entry["tool_name"][:DENIAL_TOOL_MAX],
+                    "command": _text(given.get("command"), DENIAL_TEXT_MAX),
+                    "path": _text(path, DENIAL_TEXT_MAX)})
+    return out
 
 
 def find_binary():
@@ -162,6 +222,7 @@ class StreamReader:
         self.retries = 0             # api_retry lines since the last assistant line
         self.retry_status = None     # the last api_retry line's error_status
         self.assistant_error = None  # the last assistant line's error name, if it had one
+        self.denials = []            # the result line's denied tool calls (see denials())
         self._offset = 0
         self._partial = b""
         self._skipping = False       # inside a line that passed MAX_LINE_BYTES
@@ -231,6 +292,7 @@ class StreamReader:
             self.assistant_error = error if isinstance(error, str) else None
         elif kind == "result":
             self.result = obj
+            self.denials = denials(obj.get("permission_denials"))
             structured = obj.get("structured_output")
             self.structured = structured if isinstance(structured, dict) else None
 
@@ -322,10 +384,18 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
     "other"; None once it has started. `structured` is the result line's
     structured_output (an object, else None); `apiRetries` counts the
     api_retry lines since the last assistant line (still retrying at the end),
-    `apiRetryStatus` is the last one's error_status, and
-    `assistantError` is the last assistant line's error name."""
+    `apiRetryStatus` is the last one's error_status,
+    `assistantError` is the last assistant line's error name, and `denials`
+    the result line's denied tool calls ([] without a result line).
+
+    `extraEnv` adds the commit author's variables (EXTRA_ENV) to the scrubbed
+    environment; a spec whose extraEnv env_problem refuses raises ValueError
+    before anything starts."""
     if os.environ.get(NO_REAL_RUNS_ENV) and not spec.get("binary"):
         raise RuntimeError(f"refusing to start a real run: {NO_REAL_RUNS_ENV} is set")
+    problem = env_problem(spec)
+    if problem is not None:
+        raise ValueError(problem)
     started = time.monotonic()
 
     reader = StreamReader()
@@ -339,7 +409,7 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
                 "violation": found, "tooLarge": too_large, "startError": start_error,
                 "structured": reader.structured, "apiRetries": reader.retries,
                 "apiRetryStatus": reader.retry_status,
-                "assistantError": reader.assistant_error}
+                "assistantError": reader.assistant_error, "denials": list(reader.denials)}
 
     if not os.path.isdir(str(spec["cwd"])):
         return done(None, False, None,
@@ -347,6 +417,7 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
                     start_error="cwd")
     argv = build_argv(spec)
     env = scrubbed_env(spec.get("env"))
+    env.update(spec.get("extraEnv") or {})
     too_big = "the run's output passed 200 MB"
     # Files, not pipes: the run is over when the process is, whatever a
     # descendant that kept an inherited descriptor does afterwards. The reader

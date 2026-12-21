@@ -631,7 +631,7 @@ def handler(target="triage", problems=None):
     return {
         "spec": lambda item, cfg, result_path: {
             "prompt": f"groom {item['id']} and write {result_path}", "model": "opus",
-            "maxTurns": 40, "maxBudgetUsd": 5, "timeoutSeconds": 900},
+            "maxTurns": 40, "maxBudgetUsd": 5, "timeoutSeconds": 900, "tools": "Read"},
         "validate": lambda result, item: list(problems or []),
         "next": lambda item, result: target,
     }
@@ -897,6 +897,44 @@ class CommitFailedTest(Project):
         self.assertTrue(any(line.startswith("commit: FAILED") and "lint: refused" in line
                             for line in lines), lines)
 
+    def put_failed(self):
+        state = self.state()
+        state["commitFailed"] = {"at": "2026-12-14T14:00:00Z", "since": "2026-12-14T14:00:00Z",
+                                 "reason": "lint: refused"}
+        store.save_state(self.path, state)
+
+    def test_a_tick_clears_the_fact_when_nothing_is_left_to_commit(self):
+        # The operator committed by hand (or the hook was fixed and a later
+        # commit went through): the tree is clean, so the fact is stale.
+        self.put_failed()
+        self.assertEqual(self.tick()["outcome"], "idle")
+        self.assertIsNone(self.state()["commitFailed"])
+
+    def test_a_tick_leaves_the_fact_while_an_owned_change_waits(self):
+        self.put_failed()
+        data = core.load(self.path)
+        core.edit_item(data, self.a, notes="not committed")
+        core.save(self.path, data)
+        (self.root / "notes.txt").write_text("another session's\n")
+        self.assertEqual(self.tick()["outcome"], "idle")
+        self.assertEqual(self.state()["commitFailed"]["reason"], "lint: refused")
+
+    def test_a_tree_that_cannot_be_read_leaves_the_fact(self):
+        self.put_failed()
+        import gitsync
+        with mock.patch.object(gitsync.Committer, "pending", return_value=None):
+            self.assertEqual(self.tick()["outcome"], "idle")
+        self.assertIsNotNone(self.state()["commitFailed"])
+        with mock.patch.object(gitsync.Committer, "pending", side_effect=RuntimeError("x")):
+            self.assertEqual(self.tick(now=NOW + timedelta(minutes=10))["outcome"], "idle")
+        self.assertIsNotNone(self.state()["commitFailed"])
+
+    def test_a_switched_off_factory_leaves_the_fact(self):
+        self.put_failed()
+        self.configure(enabled=False)
+        self.assertEqual(self.tick()["outcome"], "disabled")
+        self.assertIsNotNone(self.state()["commitFailed"])
+
     def test_a_fact_the_state_cannot_hold_is_dropped(self):
         state = store.load_state(self.path)
         state["commitFailed"] = "garbage"
@@ -1015,7 +1053,19 @@ class HandlerFailureTest(Project):
                  ("maxBudgetUsd", lambda o: o.update(maxBudgetUsd=True)),
                  ("maxBudgetUsd", lambda o: o.update(maxBudgetUsd=0)),
                  ("jsonSchema", lambda o: o.update(jsonSchema='{"type": "object"}')),
-                 ("jsonSchema", lambda o: o.update(jsonSchema=None)))
+                 ("jsonSchema", lambda o: o.update(jsonSchema=None)),
+                 ("tools", lambda o: o.pop("tools")),
+                 ("tools", lambda o: o.update(tools=None)),
+                 ("tools", lambda o: o.update(tools=["Read"])),
+                 ("permissionMode", lambda o: o.update(permissionMode="bypassPermissions")),
+                 ("permissionMode", lambda o: o.update(permissionMode=None)),
+                 ("extraEnv", lambda o: o.update(extraEnv={"PATH": "/tmp"})),
+                 ("extraEnv", lambda o: o.update(extraEnv={"GIT_AUTHOR_NAME": "a\nb"})),
+                 ("extraEnv", lambda o: o.update(extraEnv="GIT_AUTHOR_NAME=a")),
+                 ("settingsJson", lambda o: o.update(settingsJson="{}")),
+                 ("settingsJson", lambda o: o.update(settingsJson={"x": {1, 2}})),
+                 ("settingsJson", lambda o: o.update(settingsJson={"x": float("nan")})),
+                 ("settingsJson", lambda o: o.update(settingsJson={}, settings="/s.json")))
         for n, (key, mutate) in enumerate(cases):
             with self.subTest(key=key, n=n):
                 data = core.load(self.path)
@@ -1354,7 +1404,8 @@ class RecordTest(Project):
             ({"stage": "triage", "edits": {"status": None}}, "status"),
             ({"stage": "triage", "edits": "rename"}, "edits"),
             ({"stage": "triage", "verdict": "stands"}, "verdict"),
-            ({"factory": {"groom": GROOM}}, "unknown stage"),
+            ({"factory": {"groom": GROOM}}, "exactly one of stage and park"),
+            ({"stage": None}, "unknown stage"),
             ({"stage": "groom"}, "own stage"),
         )
         for n, (answer, named) in enumerate(cases):
@@ -3235,7 +3286,7 @@ def a_job(due=None, problems=None, model="opus", finish=None, **extra):
     """A job as a later task would register it: due unless `due` is a reason."""
     def spec(cfg, result_path):
         return {"prompt": f"score the backlog and write {result_path}", "model": model,
-                "maxTurns": 30, "maxBudgetUsd": 3.0, "timeoutSeconds": 600}
+                "maxTurns": 30, "maxBudgetUsd": 3.0, "timeoutSeconds": 600, "tools": "Read"}
 
     def done(path, cfg, result, now, run_id):
         return {"events": [["prioritize-proposed", {"changes": 2, "run": run_id}]],
@@ -3421,8 +3472,9 @@ class InputTest(Engine):
         # What launchd runs prints nothing: no error: line.
         factory.set_stage(self.path, self.a, "groom")
         out, err = io.StringIO(), io.StringIO()
-        # The real prioritize job is registered and on here: left out on purpose.
-        with mock.patch.dict(factory_stages.STAGES, {"groom": h}), \
+        # The real prioritize job is registered and on here: left out on purpose,
+        # and so are the real handlers (B waits at triage, a later stage).
+        with mock.patch.dict(factory_stages.STAGES, {"groom": h}, clear=True), \
                 mock.patch.dict(factory_stages.JOBS, {}, clear=True), \
                 mock.patch.object(factory_runner, "run", self.writes()), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -3733,7 +3785,9 @@ class ContextTest(Engine):
         for name in ("input", "validate", "next"):
             with self.subTest(name):
                 ctx = seen[name]
-                self.assertEqual(set(ctx), self.CONTEXT_KEYS)
+                # validate also gets the run's denied tool calls
+                extra = {"denials"} if name == "validate" else set()
+                self.assertEqual(set(ctx), self.CONTEXT_KEYS | extra)
                 self.assertEqual(ctx["backlog_path"], self.path)
                 self.assertEqual(ctx["root"], self.root)
                 self.assertEqual(ctx["now"], NOW)
@@ -3759,6 +3813,291 @@ class ContextTest(Engine):
         result = self.tick(self.writes(), stages={"groom": h})
         self.assertEqual(result["result"], "ok")
         self.assertEqual(counts, {"input": 3, "validate": 2, "next": 2})
+
+
+DENIALS = [{"tool": "Bash", "command": "git push origin HEAD", "path": None},
+           {"tool": "Write", "command": None, "path": "/work/outside.txt"}]
+
+
+def with_spec(base=None, **changes):
+    """`base` (a handler), its spec changed by `changes`."""
+    base = base or handler()
+    return dict(base, spec=lambda item, cfg, result_path: dict(
+        base["spec"](item, cfg, result_path), **changes))
+
+
+class SpecRulesTest(Engine):
+    """What the engine asks of every spec, and what it does with extraEnv,
+    settingsJson and inputCopy."""
+
+    def test_every_registered_handler_and_job_passes_the_spec_rules(self):
+        cfg = store.load_config(self.path)
+        result_path = store.runs_dir(self.path) / "r-1" / "result.json"
+        item = {"id": "BL-001", "name": "A", "description": "", "priority": "medium"}
+        self.assertTrue(factory_stages.STAGES)
+        for name, h in factory_stages.STAGES.items():
+            with self.subTest(stage=name):
+                spec = h["spec"](copy.deepcopy(item), copy.deepcopy(cfg), result_path)
+                self.assertIsNone(factory._bad_spec_key(spec))
+                self.assertEqual(factory._checked_spec(lambda: spec, h)[1], None)
+        self.assertTrue(factory_stages.JOBS)
+        for name, job in factory_stages.JOBS.items():
+            with self.subTest(job=name):
+                spec = job["spec"](copy.deepcopy(cfg), result_path)
+                self.assertIsNone(factory._bad_spec_key(spec))
+        self.assertIsNone(factory._bad_spec_key(factory.probe_spec(self.path, cfg)))
+
+    def test_the_permission_modes(self):
+        self.assertEqual(factory_runner.PERMISSION_MODES, ("manual", "dontAsk"))
+        for mode in factory_runner.PERMISSION_MODES:
+            with self.subTest(mode=mode):
+                result = self.tick(self.writes(), stages={"groom": with_spec(permissionMode=mode)},
+                                   now=NOW + timedelta(minutes=10 * len(self.specs)))
+                self.assertEqual(result["result"], "ok")
+                self.assertEqual(self.specs[-1]["permissionMode"], mode)
+                self.add("B" + mode)
+
+    def test_extra_env_goes_to_the_runner(self):
+        author = {"GIT_AUTHOR_NAME": "Backlog Factory", "GIT_AUTHOR_EMAIL": "f@example.com"}
+        result = self.tick(self.writes(), stages={"groom": with_spec(extraEnv=author)})
+        self.assertEqual(result["result"], "ok")
+        self.assertEqual(self.specs[0]["extraEnv"], author)
+
+    def test_settings_json_is_written_to_the_run_folder_and_passed_as_settings(self):
+        block = {"sandbox": {"enabled": True}, "permissions": {"deny": ["Bash(git push:*)"]}}
+        seen = []
+
+        def during(spec, on_start, on_heartbeat):
+            seen.append(json.loads(Path(spec["settings"]).read_text()))
+            Path(spec["resultPath"]).write_text("{}")
+
+        result = self.tick(self.runner(during=during),
+                           stages={"groom": with_spec(settingsJson=block)})
+        self.assertEqual(result["result"], "ok")
+        spec = self.specs[0]
+        self.assertNotIn("settingsJson", spec)
+        self.assertEqual(Path(spec["settings"]), Path(spec["resultPath"]).parent / "settings.json")
+        self.assertEqual(seen, [block])
+
+    def test_a_spec_without_settings_json_passes_no_settings(self):
+        self.tick(self.writes(), stages={"groom": handler()})
+        self.assertNotIn("settings", self.specs[0])
+        self.assertFalse((Path(self.specs[0]["resultPath"]).parent / "settings.json").exists())
+
+    def input_handler(self, copy_to, cwd=None):
+        changes = {"inputCopy": str(copy_to)}
+        if cwd is not None:
+            changes["cwd"] = str(cwd)
+        return dict(with_spec(**changes),
+                    input=lambda item, cfg, data: {"id": item["id"], "text": "café"})
+
+    def test_input_copy_inside_the_working_folder_has_the_same_bytes(self):
+        work = self.root / "clone"
+        work.mkdir()
+        target = work / ".factory" / "input.json"
+        seen = []
+
+        def during(spec, on_start, on_heartbeat):
+            seen.append(target.read_bytes())
+            Path(spec["resultPath"]).write_text("{}")
+
+        result = self.tick(self.runner(during=during),
+                           stages={"groom": self.input_handler(target, cwd=work)})
+        self.assertEqual(result["result"], "ok")
+        original = (Path(self.specs[0]["resultPath"]).parent / "input.json").read_bytes()
+        self.assertEqual(seen, [original])
+        self.assertEqual(target.read_bytes(), original)
+
+    def test_input_copy_with_no_input_writes_nothing(self):
+        target = self.root / "copy" / "input.json"
+        result = self.tick(self.writes(), stages={"groom": with_spec(inputCopy=str(target))})
+        self.assertEqual(result["result"], "ok")
+        self.assertFalse(target.exists())
+
+    def assert_failed_before_the_run(self, result, why_starts):
+        self.assertEqual(result["outcome"], "idle")
+        self.assertEqual(self.specs, [])
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["attempts"]), ("groom", {"groom": 1}))
+        self.assertTrue(state["lastError"].startswith(why_starts), state["lastError"])
+        self.assertEqual(self.types(), ["stage-failed"])
+
+    def test_input_copy_outside_the_working_folder_is_a_failed_attempt(self):
+        work = self.root / "clone"
+        work.mkdir()
+        outside = (self.root / "elsewhere.json", work / ".." / "escape.json", "relative.json")
+        for n, target in enumerate(outside):
+            with self.subTest(target=str(target)):
+                self.put_groom()
+                result = self.tick(self.writes(),
+                                   stages={"groom": self.input_handler(target, cwd=work)},
+                                   now=NOW + timedelta(minutes=10 * n))
+                self.assertEqual(result["outcome"], "idle")
+                self.assertEqual(self.specs, [])
+                state = self.factory_of(self.a)
+                self.assertEqual(state["attempts"], {"groom": 1})
+                self.assertTrue(state["lastError"].startswith("inputCopy"), state["lastError"])
+                self.assertFalse((self.root / "elsewhere.json").exists())
+                self.assertFalse((self.root / "escape.json").exists())
+
+    def test_input_copy_that_cannot_be_written_is_a_failed_attempt(self):
+        (self.root / "afile").write_text("x")
+        target = self.root / "afile" / "input.json"
+        result = self.tick(self.writes(), stages={"groom": self.input_handler(target)})
+        self.assert_failed_before_the_run(result, "inputCopy")
+        self.assertEqual(list(store.runs_dir(self.path).glob("*/input.json")), [])
+
+    def put_groom(self):
+        data = core.load(self.path)
+        core.set_factory(data, self.a, {"stage": "groom", "stageSince": "x", "attempts": {}})
+        core.save(self.path, data)
+
+    def test_denials_reach_validate_and_the_run_finished_event(self):
+        seen = []
+
+        def validate(result, item, ctx):
+            seen.append(ctx["denials"])
+            return []
+
+        h = dict(handler(), context=True, validate=validate,
+                 next=lambda item, result, ctx: "triage")
+        result = self.tick(self.writes(done=good(denials=copy.deepcopy(DENIALS))),
+                           stages={"groom": h})
+        self.assertEqual(result["result"], "ok")
+        self.assertEqual(seen, [DENIALS])
+        self.assertEqual(self.of_type("run-finished")[-1]["denials"], 2)
+
+    def test_a_result_with_no_denials_counts_zero_and_no_result_counts_none(self):
+        seen = []
+
+        def validate(result, item, ctx):
+            seen.append(ctx["denials"])
+            return []
+
+        h = dict(handler(), context=True, validate=validate,
+                 next=lambda item, result, ctx: "triage")
+        result = self.tick(self.writes(), stages={"groom": h})     # good(): no denials key
+        self.assertEqual(result["result"], "ok")
+        self.assertEqual(seen, [[]])
+        self.assertEqual(self.of_type("run-finished")[-1]["denials"], 0)
+        self.put_groom()
+        failed = self.tick(self.writes(done=bad()), stages={"groom": h},
+                           now=NOW + timedelta(minutes=10))
+        self.assertEqual(failed["result"], "failed")
+        finished = self.of_type("run-finished")
+        self.assertEqual(len(finished), 2)
+        self.assertNotIn("denials", finished[-1])       # null: left out
+
+
+class OrderTest(Engine):
+    def test_later_stages_go_first(self):
+        self.set_modes(build="on")          # review follows build's mode
+        b = self.add("B", priority="low", stage="review")
+        c = self.add("C", priority="high", stage="triage")
+        d = self.add("D", priority="critical")
+        stages = {"groom": handler("decide"), "triage": handler("questions"),
+                  "review": handler("merge")}
+        order = [self.tick(self.writes(), stages=stages,
+                           now=NOW + timedelta(minutes=10 * n))["item"] for n in range(4)]
+        self.assertEqual(order, [b, c, d, self.a])
+
+    def test_within_a_stage_priority_then_id(self):
+        b = self.add("B", priority="high")
+        c = self.add("C", priority="high")
+        stages = {"groom": handler()}
+        self.assertEqual(self.tick(self.writes(), stages=stages)["item"], b)
+        self.assertEqual(self.tick(self.writes(), stages=stages,
+                                   now=NOW + timedelta(minutes=10))["item"], c)
+
+
+class ParkTest(Engine):
+    """A handler's or a shortcut's answer may park its item."""
+
+    def commits(self):
+        lines = []
+        real = factory._commit
+
+        def record(path, new_lines, state=None, now=None):
+            lines.extend(new_lines)
+            return real(path, new_lines, state, now)
+
+        patcher = mock.patch.object(factory, "_commit", record)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return lines
+
+    def test_an_answer_with_park_parks_the_item(self):
+        lines = self.commits()
+        h = dict(handler(), next=lambda item, result: {"park": "the clone is gone"})
+        result = self.tick(self.writes(), stages={"groom": h})
+        self.assertEqual(result["result"], "ok")
+        self.assertEqual(self.factory_of(self.a), {
+            "stage": "parked", "stageSince": "2026-12-14T15:00:00Z", "attempts": {},
+            "parkedFrom": "groom", "parkedReason": "the clone is gone"})
+        parked = self.of_type("item-parked")
+        self.assertEqual(len(parked), 1)
+        self.assertEqual((parked[0]["item"], parked[0]["stage"], parked[0]["reason"]),
+                         (self.a, "groom", "the clone is gone"))
+        self.assertEqual(lines, [f"factory: {self.a} parked at groom"])
+        self.assertEqual(self.tick(self.writes(), stages={"groom": h},
+                                   now=NOW + timedelta(minutes=10))["outcome"], "idle")
+
+    def test_park_merges_record_keys_edits_and_events_first(self):
+        h = dict(handler(), next=lambda item, result: {
+            "park": "x" * 900, "factory": {"groom": GROOM},
+            "edits": {"notes": "parked by the handler"},
+            "event": ["build-gave-up", {"why": "x"}]})
+        self.tick(self.writes(), stages={"groom": h})
+        item = core.get_item(core.load(self.path), self.a)
+        state = item["factory"]
+        self.assertEqual((state["stage"], state["parkedFrom"], state["groom"]),
+                         ("parked", "groom", GROOM))
+        self.assertEqual(len(state["parkedReason"]), factory.MAX_ROW_TEXT + 3)
+        self.assertEqual(item["notes"], "parked by the handler")
+        self.assertEqual(self.types()[-2:], ["item-parked", "build-gave-up"])
+
+    def test_a_shortcut_may_park(self):
+        h = dict(handler(), shortcut=lambda *args: {"park": "nothing to build"})
+        self.assertEqual(self.tick(self.writes(), stages={"groom": h})["outcome"], "idle")
+        self.assertEqual(self.specs, [])
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["parkedFrom"], state["parkedReason"]),
+                         ("parked", "groom", "nothing to build"))
+        self.assertEqual(self.types(), ["item-parked"])
+
+    def test_stage_and_park_together_or_neither_or_an_empty_reason_is_invalid(self):
+        answers = ({"stage": "triage", "park": "why"}, {"factory": {"groom": GROOM}},
+                   {"park": ""}, {"park": "  "}, {"park": 3}, {"park": None})
+        self.configure(maxAttempts=len(answers) + 1)
+        for n, answer in enumerate(answers):
+            with self.subTest(answer=answer):
+                h = dict(handler(), next=lambda item, result, _a=answer: _a)
+                result = self.tick(self.writes(), stages={"groom": h},
+                                   now=NOW + timedelta(minutes=10 * n))
+                self.assertEqual(result["result"], "invalid-result")
+                state = self.factory_of(self.a)
+                self.assertEqual((state["stage"], state["attempts"]), ("groom", {"groom": n + 1}))
+                self.assertNotIn("groom", state)
+
+    def test_the_failure_path_still_parks_through_the_same_object(self):
+        stages = {"groom": handler()}
+        self.tick(stages=stages)
+        self.tick(stages=stages, now=NOW + timedelta(minutes=10))
+        state = self.factory_of(self.a)
+        self.assertEqual(state, {
+            "stage": "parked", "stageSince": "2026-12-14T15:10:00Z", "attempts": {"groom": 2},
+            "lastError": "the run wrote no result file", "parkedFrom": "groom",
+            "parkedReason": "groom failed 2 times: the run wrote no result file"})
+
+    def test_parked_builds_the_parked_object(self):
+        obj = {"stage": "build", "stageSince": "x", "attempts": {"build": 1}, "groom": GROOM}
+        out = factory._parked(obj, "build", "y" * 900, NOW)
+        self.assertEqual(out["stage"], "parked")
+        self.assertEqual(out["stageSince"], "2026-12-14T15:00:00Z")
+        self.assertEqual(out["parkedFrom"], "build")
+        self.assertEqual(out["parkedReason"], "y" * factory.MAX_ROW_TEXT + "...")
+        self.assertEqual((out["attempts"], out["groom"]), ({"build": 1}, GROOM))
+        self.assertEqual(obj["stage"], "build")             # a new object
 
 
 class JobTest(Engine):
@@ -4517,7 +4856,7 @@ class JobHoldBoundTest(Engine):
         self.jobs = {"prioritize": dict(a_job(), due=lambda *args: due["now"])}
         on_sonnet = dict(handler(), spec=lambda item, cfg, result_path: {
             "prompt": f"groom {item['id']} and write {result_path}", "model": "sonnet",
-            "maxTurns": 40, "maxBudgetUsd": 5, "timeoutSeconds": 900})
+            "maxTurns": 40, "maxBudgetUsd": 5, "timeoutSeconds": 900, "tools": "Read"})
         self.stages = {"groom": on_sonnet}
         self.ticks(self.route(overloaded), 1)
         self.assertEqual(self.state()["heldItems"], self.COUNT_1)
