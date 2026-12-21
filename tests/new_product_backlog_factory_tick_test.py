@@ -36,7 +36,7 @@ import factory_stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_telegram as telegram  # noqa: E402
 from fake_telegram import FakeTelegram, TOKEN as TELEGRAM_TOKEN  # noqa: E402
-from support import requires_ps  # noqa: E402
+from support import requires_ps, temporary_work_dir  # noqa: E402
 
 NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)   # a Monday; 10:00 in New York
 MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
@@ -89,6 +89,7 @@ class Project(unittest.TestCase):
         self.machine_dir = Path(self._machine_tmp.name).resolve() / "machine"
         self._machine_before = os.environ.get(machine.ENV)
         os.environ[machine.ENV] = str(self.machine_dir)
+        self.work_dir = temporary_work_dir(self)     # never the real work folders
         # The stand-in handlers below run at groom and triage, whose modes
         # are off by default: switch them on, as an operator would.
         self.set_modes(groom="on", triage="on")
@@ -1695,6 +1696,10 @@ class MachineTest(Project):
 
     def test_the_real_machine_folder_is_never_used(self):
         self.assertEqual(machine.machine_dir(), self.machine_dir)
+
+    def test_the_real_work_folder_is_never_used(self):
+        self.assertEqual(str(store.work_dir()), self.work_dir)
+        self.assertFalse(store.work_escaped())
 
 
 class MachineRunTest(Sleeper):
@@ -5523,6 +5528,7 @@ class InterruptTest(Clocked):
         self.addCleanup(fake.unlink)
         return fake
 
+    @requires_ps
     def test_a_run_whose_time_limit_passed_by_the_wall_clock_is_interrupted(self):
         fake = self.sleeping_binary()
         pids = []
@@ -5623,7 +5629,7 @@ class InterruptTest(Clocked):
             self.tick(self.runner(during=during), stages={"groom": handler()})
         state = self.state()
         self.assertIsNone(state["run"])
-        self.assertEqual(state["lastOutcome"], "error")
+        self.assertEqual(state["lastOutcome"], "ended")
         finished = self.finished()[-1]
         self.assertEqual((finished["outcome"], finished["error"], finished["item"]),
                          ("interrupted", "the launcher was told to end", self.a))
@@ -5998,6 +6004,216 @@ class CodeStageProcessTest(Sleeper):
 
     def of_type(self, kind):
         return [e for e in reversed(events.recent(self.path, 500)) if e["type"] == kind]
+
+
+# ------------------------------- a run's clock, recovery and SIGTERM's safe points ----
+
+class RunClockTest(Clocked):
+    """A run's wall-clock limit counts from the run's start, not from admission."""
+
+    def test_the_time_prepare_takes_does_not_count_against_a_run(self):
+        with self.moving_clock() as current:
+            def prepare(item, cfg, ctx):
+                current[0] = NOW + timedelta(minutes=10)    # a slow clone and set-up
+
+            def during(spec, on_start, on_heartbeat):
+                Path(spec["resultPath"]).write_text(json.dumps({"verdict": "stands"}))
+                current[0] = NOW + timedelta(minutes=10, seconds=500)   # 500 s of 900
+                on_heartbeat()
+
+            result = self.clocked_tick(self.runner(during=during),
+                                       stages={"groom": preparing(prepare)})
+        self.assertEqual(result["result"], "ok")
+        # The run id and its folder keep the admission time; the record and
+        # run-started take the run's own start.
+        self.assertEqual(Path(self.specs[0]["resultPath"]).parent.name,
+                         f"20261214T150000Z-groom-{self.a}")
+        self.assertEqual(self.of_type("run-started")[0]["ts"], "2026-12-14T15:10:00Z")
+
+    def test_the_run_record_starts_after_prepare(self):
+        seen = []
+        with self.moving_clock() as current:
+            def prepare(item, cfg, ctx):
+                current[0] = NOW + timedelta(minutes=10)
+
+            def during(spec, on_start, on_heartbeat):
+                seen.append(copy.deepcopy(self.state()["run"]))
+                Path(spec["resultPath"]).write_text(json.dumps({"verdict": "stands"}))
+
+            self.clocked_tick(self.runner(during=during), stages={"groom": preparing(prepare)})
+        self.assertEqual((seen[0]["startedAt"], seen[0]["heartbeat"]),
+                         ("2026-12-14T15:10:00Z", "2026-12-14T15:10:00Z"))
+
+    def test_the_time_prepare_takes_does_not_count_against_a_code_stage(self):
+        with self.moving_clock() as current:
+            def prepare(item, cfg, ctx):
+                current[0] = NOW + timedelta(minutes=10)
+
+            def run(item, cfg, ctx):
+                current[0] = NOW + timedelta(minutes=10, seconds=500)
+                ctx["on_heartbeat"]()
+                return {"passed": True}
+
+            result = self.clocked_tick(never_called, stages={
+                "groom": code_handler(run, limit=900, prepare=prepare)})
+        self.assertEqual(result["result"], "ok")
+        self.assertEqual(self.factory_of(self.a)["stage"], "triage")
+
+    def test_past_its_own_limit_after_prepare_a_run_is_still_interrupted(self):
+        with self.moving_clock() as current:
+            def prepare(item, cfg, ctx):
+                current[0] = NOW + timedelta(minutes=10)
+
+            def during(spec, on_start, on_heartbeat):
+                current[0] = NOW + timedelta(minutes=10, seconds=900 + factory.WALL_GRACE_SECONDS
+                                             + 1)
+                on_heartbeat()
+
+            result = self.clocked_tick(self.runner(during=during),
+                                       stages={"groom": preparing(prepare)})
+        self.assertEqual(result["result"], "interrupted")
+
+
+class RecoverInterruptedTest(Engine):
+    """A run the heartbeat marked interrupted, whose tick died before judging it."""
+
+    def leave_run(self, **changes):
+        run = {"id": "20261214T140000Z-groom-" + self.a, "stage": "groom", "item": self.a,
+               "startedAt": "2026-12-14T14:00:00Z", "heartbeat": "2026-12-14T14:20:00Z",
+               "pid": None, "timeoutSeconds": 900, "sessionId": "x", "model": "opus",
+               "capUsd": 5, "interrupted": "a blackout window opened"}
+        run.update(changes)
+        state = self.state()
+        state["run"] = run
+        store.save_state(self.path, state)
+
+    def test_an_item_run_counts_no_attempt(self):
+        self.leave_run()
+        self.tick()
+        self.assertEqual(self.factory_of(self.a), {
+            "stage": "groom", "stageSince": "2026-12-14T00:00:00Z", "attempts": {}})
+        abandoned = self.of_type("run-abandoned")
+        self.assertEqual([(e["item"], e["interrupted"]) for e in abandoned],
+                         [(self.a, "a blackout window opened")])
+        self.assertIsNone(self.state()["run"])
+        self.assertNotIn("stage-failed", self.types())
+
+    def test_a_job_run_counts_no_attempt_for_the_day(self):
+        self.leave_run(id="20261214T140000Z-prioritize", stage="prioritize", item=None,
+                       job="prioritize")
+        self.tick()
+        self.assertIsNone(self.state()["daily"].get("prioritize"))
+        self.assertEqual(len(self.of_type("run-abandoned")), 1)
+
+    def test_a_run_not_marked_is_still_an_attempt(self):
+        self.leave_run(interrupted=None)
+        self.tick()
+        self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
+
+
+class JobSettleTest(Engine):
+    def test_an_interrupted_job_run_changes_nothing(self):
+        cfg, state = store.load_config(self.path), self.state()
+        work = {"stage": "prioritize", "handler": a_job(), "runId": "r-1"}
+        for outcome in ("stopped", "interrupted"):
+            with self.subTest(outcome=outcome):
+                self.assertEqual(
+                    factory_jobs.settle(self.path, cfg, state, work, outcome, "why", None, NOW),
+                    (outcome, "why", None))
+                self.assertIsNone((state.get("daily") or {}).get("prioritize"))
+
+
+class SigtermSafePointTest(Clocked):
+    """SIGTERM raises only while a run is going. Elsewhere it is noted, and the
+    tick ends at its next safe point, with nothing left half done."""
+
+    def setUp(self):
+        super().setUp()
+        previous = factory.install_sigterm()
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+
+    def sigterm(self):
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(0.2)                 # the handler runs here, or raises here in a run
+
+    def test_a_sigterm_during_a_commit_lets_it_finish(self):
+        committed = []
+
+        def commit(path, lines, state=None, now=None):
+            self.sigterm()
+            committed.append(lines)
+            return {"committed": True}
+
+        with mock.patch.object(factory.intake, "close_finished",
+                               return_value=[("item-done", {"item": self.a})]), \
+                mock.patch.object(factory.intake, "closed_line", return_value="factory: closed"), \
+                mock.patch.object(factory, "_commit", side_effect=commit):
+            with self.assertRaises(factory.Terminated):
+                self.tick(self.writes(), stages={"groom": handler()})
+        self.assertEqual(committed, [["factory: closed"]])
+        self.assertEqual(self.specs, [])
+        self.assertNotIn("run-started", self.types())
+        state = self.state()
+        self.assertEqual((state["run"], state["lastOutcome"]), (None, "ended"))
+
+    def test_a_sigterm_during_prepare_ends_the_tick_before_the_run(self):
+        prepared = []
+
+        def prepare(item, cfg, ctx):
+            self.sigterm()
+            prepared.append(item["id"])
+
+        with self.assertRaises(factory.Terminated):
+            self.tick(self.writes(), stages={"groom": preparing(prepare)})
+        self.assertEqual(prepared, [self.a])
+        self.assertEqual(self.specs, [])
+        self.assertNotIn("run-started", self.types())
+        self.assertFalse(store.runs_dir(self.path).exists())
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        self.assertEqual(self.state()["lastOutcome"], "ended")
+
+    def test_a_sigterm_after_the_run_returned_lets_it_settle(self):
+        def next_(item, result):
+            self.sigterm()
+            return "triage"
+
+        with self.assertRaises(factory.Terminated):
+            self.tick(self.writes(), stages={"groom": dict(handler(), next=next_)})
+        self.assertEqual(self.factory_of(self.a)["stage"], "triage")
+        self.assertEqual([e["outcome"] for e in self.finished()], ["ok"])
+        state = self.state()
+        self.assertEqual((state["run"], state["lastOutcome"]), (None, "ended"))
+        self.assertEqual(self.of_type("run-abandoned"), [])
+
+    def test_a_sigterm_during_the_run_ends_it_as_interrupted(self):
+        def during(spec, on_start, on_heartbeat):
+            on_start(4242)
+            self.sigterm()
+            raise AssertionError("SIGTERM did not end the run")
+
+        with self.assertRaises(factory.Terminated):
+            self.tick(self.runner(during=during), stages={"groom": handler()})
+        self.assertEqual([(e["outcome"], e["error"]) for e in self.finished()],
+                         [("interrupted", "the launcher was told to end")])
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        state = self.state()
+        self.assertEqual((state["run"], state["lastOutcome"]), (None, "ended"))
+
+    def test_a_sigterm_during_a_code_stage_ends_it_as_interrupted(self):
+        def run(item, cfg, ctx):
+            self.sigterm()
+            raise AssertionError("SIGTERM did not end the stage")
+
+        with self.assertRaises(factory.Terminated):
+            self.tick(never_called, stages={"groom": code_handler(run)})
+        self.assertEqual([e["outcome"] for e in self.finished()], ["interrupted"])
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+
+    def test_a_noted_sigterm_ends_nothing_once_the_handler_is_gone(self):
+        self.sigterm()                  # outside a run: only noted
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        result = self.tick(self.writes(), stages={"groom": handler()})
+        self.assertEqual(result["result"], "ok")
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ from unittest import mock
 REPO = Path(__file__).resolve().parent.parent
 SCRIPTS = REPO / "skills" / "new-product-backlog" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
 
 # A test process can never start the real claude: see factory_runner.NO_REAL_RUNS_ENV.
 os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
@@ -28,6 +29,7 @@ import factory_machine as machine  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_triage as triage  # noqa: E402
+from support import temporary_work_dir  # noqa: E402
 
 NOW = datetime(2026, 12, 20, 15, 0, 0, tzinfo=timezone.utc)
 SPEC = REPO / "docs" / "superpowers" / "specs" / "2026-12-17-factory-front-half-design.md"
@@ -873,6 +875,7 @@ class Tick(Backlog):
         self._machine_tmp = tempfile.TemporaryDirectory()
         self._machine_before = os.environ.get(machine.ENV)
         os.environ[machine.ENV] = str(Path(self._machine_tmp.name).resolve() / "machine")
+        temporary_work_dir(self)     # every test that ticks: never the real work folders
         cfg = store.load_config(self.path)
         cfg.update(enabled=True, probe=dict(cfg["probe"], enabled=False))
         cfg["stages"]["groom"]["mode"] = "on"

@@ -56,6 +56,7 @@ Most ticks find nothing to do and use no tokens.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import math
@@ -224,24 +225,60 @@ class NotNow(Exception):
 class Terminated(BaseException):
     """SIGTERM reached a tick that called install_sigterm (backlog.py's
     `factory tick`, as launchd runs it). A BaseException, so no `except
-    Exception` swallows it. The runner ends the run's process group on it,
-    and _run records the run as interrupted before it goes on up."""
+    Exception` swallows it. Raised in a run, the runner (or factory_exec)
+    ends the run's process group on it, and _run records the run as
+    interrupted before it goes on up; noted elsewhere, the tick raises it
+    at its next safe point (_safe_point)."""
+
+
+ENDED_TICK = "ended"        # lastOutcome of a tick SIGTERM ended: no failure
+
+# What install_sigterm set up: its two handlers, whether a SIGTERM was noted
+# outside a run, and whether a run is going (_running).
+_sigterm = {"handlers": (), "noted": False, "running": False}
 
 
 def install_sigterm():
-    """Make SIGTERM raise Terminated in the main thread, once: a second
-    SIGTERM, while the run is being recorded, is ignored (the handler stays a
-    Python function, so a child started later gets the default again).
-    Returns the previous handler. Only the command line calls this: a tick
-    called from a test keeps the default."""
+    """Handle SIGTERM in the main thread, once. While a run is going (the
+    runner's call, a code stage's run: _running) it raises Terminated there.
+    At any other time (a git commit, a Telegram send, the row's write) it
+    only notes it, and the tick raises Terminated itself at its next safe
+    point, so no step is cut off half done. A second SIGTERM, while the run
+    is being recorded, is ignored (the handler stays a Python function, so a
+    child started later gets the default again). Returns the previous
+    handler. Only the command line calls this: a tick called from a test
+    keeps the default."""
     def ignore(signum, frame):
         pass
 
     def terminated(signum, frame):
         signal.signal(signal.SIGTERM, ignore)
+        if _sigterm["running"]:
+            raise Terminated()
+        _sigterm["noted"] = True
+
+    _sigterm.update(handlers=(terminated, ignore), noted=False, running=False)
+    return signal.signal(signal.SIGTERM, terminated)
+
+
+def _safe_point() -> None:
+    """Raise Terminated if a SIGTERM was noted outside a run, while this
+    module's handler is still the one installed. Called before work is
+    chosen, before prepare, before a run starts, and once _tick returned."""
+    if _sigterm["noted"] and signal.getsignal(signal.SIGTERM) in _sigterm["handlers"]:
         raise Terminated()
 
-    return signal.signal(signal.SIGTERM, terminated)
+
+@contextlib.contextmanager
+def _running():
+    """The span in which SIGTERM raises Terminated at once: a run's work.
+    One noted just before it starts ends it before anything runs."""
+    _sigterm["running"] = True
+    try:
+        _safe_point()
+        yield
+    finally:
+        _sigterm["running"] = False
 
 
 def probe_spec(backlog_path, cfg: dict, model: str | None = None) -> dict:
@@ -597,6 +634,9 @@ def tick(backlog_path, runner=None, now: datetime | None = None,
         result = {"outcome": "error"}
         try:
             result = _tick(path, cfg, state, runner, clock, work)
+            # A SIGTERM noted after the run returned: the run is settled and
+            # recorded, and nothing is sent.
+            _safe_point()
             # The state is saved before anything is sent: a state that cannot
             # be written fails the tick here, with nothing sent, so a full
             # disk cannot send the same messages again on every tick.
@@ -606,6 +646,9 @@ def tick(backlog_path, runner=None, now: datetime | None = None,
             # lock and the machine's run slot are not, and the state is saved
             # again after it, with what was said.
             _telegram_send(path, cfg, state, clock())
+        except Terminated:
+            result = {"outcome": ENDED_TICK}
+            raise
         finally:
             state["lastOutcome"] = result["outcome"]
             store.save_state(path, state)
@@ -666,6 +709,7 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
     if step["line"]:
         _commit(path, [step["line"]], state, now)
     _forget_commit_failure(path, state)
+    _safe_point()                       # before work is chosen
     work = _next_work(path, cfg, state, now, *handlers)
     if work is None:
         state["refused"] = None
@@ -1184,12 +1228,13 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
     begun, early = _begin(path, cfg, state, clock, work, now)
     if early is not None:
         return early
-    spec, on_start, on_heartbeat = begun
+    spec, on_start, on_heartbeat, now = begun      # now: the run's own start
     if work.get("code") is True:
         return _run_code(path, cfg, state, clock, work, now, spec, on_start, on_heartbeat)
     is_item, is_job = work["kind"] == "item", work["kind"] == "job"
     try:
-        done = runner(spec, on_start=on_start, on_heartbeat=on_heartbeat)
+        with _running():
+            done = runner(spec, on_start=on_start, on_heartbeat=on_heartbeat)
     except Terminated:
         # The runner has ended the run's group. Recorded as interrupted, as
         # the heartbeat would: never an attempt, the row left alone.
@@ -1271,14 +1316,18 @@ def _begin(path, cfg, state, clock, work, now):
     """Everything between admission and the start of the work, for a model
     run and a stage done by code alike: the handler's prepare, the input
     file (and its copy), the settings file, the run record, run-started, and
-    the callbacks the work is given. ((spec, on_start, on_heartbeat), None)
-    when the work may start, else (None, the tick's result): a refusal, or a
-    failed attempt found before any run."""
+    the callbacks the work is given. ((spec, on_start, on_heartbeat, now),
+    None) when the work may start, else (None, the tick's result): a
+    refusal, or a failed attempt found before any run. `now` is the work's
+    start: taken again once a prepare has passed, so the time prepare took
+    (a clone, set-up commands) never counts against the run's wall-clock
+    limit. The run id and the run folder keep the admission time."""
     spec = dict(work["spec"])
     settings_json = spec.pop("settingsJson", None)     # the runner gets its path instead
     spec["sessionId"] = factory_runner.new_session_id()
     is_item, is_job = work["kind"] == "item", work["kind"] == "job"
     code = work.get("code") is True
+    _safe_point()                       # before prepare
     if is_item and "prepare" in work["handler"]:
         # After every admission check and inside the machine's run slot, before
         # input and before the run folder exists. A refusal is no attempt and
@@ -1292,6 +1341,8 @@ def _begin(path, cfg, state, clock, work, now):
             _admitted(state, work)
             _item_failed(path, cfg, work["stage"], work["item"], why, now, state)
             return None, {"outcome": "idle"}
+        now = clock()
+    _safe_point()                       # before the run starts: nothing of it is written yet
     _admitted(state, work)
     if is_item or is_job:
         # Asked only now, after every admission check, so a refused tick
@@ -1364,7 +1415,7 @@ def _begin(path, cfg, state, clock, work, now):
         _end_if_interrupted(cfg, state, clock)
         store.save_state(path, state)
 
-    return (spec, on_start, on_heartbeat), None
+    return (spec, on_start, on_heartbeat, now), None
 
 
 def _run_code(path, cfg, state, clock, work, now, spec, on_start, on_heartbeat) -> dict:
@@ -1379,7 +1430,8 @@ def _run_code(path, cfg, state, clock, work, now, spec, on_start, on_heartbeat) 
                on_heartbeat=on_heartbeat, deadline=began + spec["timeoutSeconds"])
     returned = failure = None
     try:                                # a copy: a handler is foreign code
-        returned = work["handler"]["run"](copy.deepcopy(work["row"]), cfg, ctx)
+        with _running():
+            returned = work["handler"]["run"](copy.deepcopy(work["row"]), cfg, ctx)
     except Terminated:
         # Its command's group was ended by factory_exec.run on the way out.
         _terminated(path, state, work, spec, clock())
@@ -2041,19 +2093,26 @@ def _recover(path, cfg, state, now) -> None:
     """A run still recorded while a new tick holds the lock was left by a tick
     that died. End it and say so. An item's run is a failed attempt of the
     item; a job's (state["run"]["job"]) one failed attempt of the job today,
-    unless it started on an earlier UTC day: then nothing is counted."""
+    unless it started on an earlier UTC day, or a heartbeat had marked it
+    interrupted: then nothing is counted."""
     run = state.get("run")
     if not run:
         state["run"] = None
         return
     killed = _kill_run(run, now)
     info = run if isinstance(run, dict) else {}
+    # A heartbeat marked it interrupted, and the tick died before judging it:
+    # never an attempt, as it would not have been one.
+    interrupted = info.get("interrupted") if isinstance(info.get("interrupted"), str) else None
     events.append(path, "run-abandoned", now=now, run=info.get("id"),
                   stage=info.get("stage"), item=info.get("item"), killed=killed,
-                  model=info.get("model"), capUsd=info.get("capUsd"))   # the ledger charges the cap
+                  model=info.get("model"), capUsd=info.get("capUsd"),  # the ledger charges the cap
+                  interrupted=interrupted)
     item, stage, job = info.get("item"), info.get("stage"), info.get("job")
     note = gave_up = None
-    if isinstance(item, str) and item and isinstance(stage, str) and stage:
+    if interrupted:
+        pass                            # the row and the day's job record are left alone
+    elif isinstance(item, str) and item and isinstance(stage, str) and stage:
         # Not wrapped, by design: if settling raises, the run record stays and
         # the next tick tries again, so the attempt is never lost.
         note = _settle(path, cfg, {"stage": stage, "item": item},

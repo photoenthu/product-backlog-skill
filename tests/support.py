@@ -10,10 +10,12 @@ there, and run everywhere else."""
 import functools
 import os
 import subprocess
+import tempfile
 import unittest
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 TRY_SECONDS = 10
+WORK_ENV = "BACKLOG_FACTORY_WORK_DIR"     # factory_store.WORK_ENV
 
 
 @functools.lru_cache(maxsize=None)
@@ -42,3 +44,22 @@ requires_ps = unittest.skipUnless(
     ps_works(), "ps cannot be started here (a sandbox will not run a setuid program)")
 requires_sandbox = unittest.skipUnless(
     sandbox_works(), "sandbox-exec cannot be applied here (sandboxes do not nest)")
+
+
+def temporary_work_dir(test: unittest.TestCase) -> str:
+    """Point the factory's work root at a temporary folder for `test`, and
+    put the environment back after it. Every test that ticks calls this from
+    its setUp, so no tick can reach the real work folders."""
+    folder = tempfile.TemporaryDirectory()
+    before = os.environ.get(WORK_ENV)
+    os.environ[WORK_ENV] = os.path.realpath(folder.name)
+
+    def restore():
+        if before is None:
+            os.environ.pop(WORK_ENV, None)
+        else:
+            os.environ[WORK_ENV] = before
+        folder.cleanup()
+
+    test.addCleanup(restore)
+    return os.environ[WORK_ENV]

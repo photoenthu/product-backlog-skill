@@ -39,7 +39,9 @@ class _Cli(unittest.TestCase):
         self.root = Path(self._dir.name).resolve()
         self.path = self.root / "docs" / "backlog" / "product-backlog.json"
         # Never the real machine folder: a tick would queue behind a real factory.
-        self.env = dict(os.environ, BACKLOG_FACTORY_MACHINE_DIR=str(self.root / "machine"))
+        # Nor the real work folders.
+        self.env = dict(os.environ, BACKLOG_FACTORY_MACHINE_DIR=str(self.root / "machine"),
+                        BACKLOG_FACTORY_WORK_DIR=str(self.root / "work"))
         r = _run("init", str(self.path), env=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
 
@@ -120,6 +122,28 @@ class FactoryCliTest(_Cli):
         self.assertEqual(code, 143)
         self.assertEqual(installed, [True])
         self.assertEqual(err.getvalue(), "factory: ended by SIGTERM\n")
+
+    def test_tick_puts_the_previous_sigterm_handler_back(self):
+        def previous(signum, frame):
+            pass
+
+        for outcome in (factory.Terminated(), {"outcome": "idle"}):
+            with self.subTest(outcome=type(outcome).__name__):
+                tick = ({"side_effect": outcome} if isinstance(outcome, BaseException)
+                        else {"return_value": outcome})
+                with mock.patch.object(factory, "install_sigterm", return_value=previous), \
+                        mock.patch.object(factory, "tick", **tick), \
+                        mock.patch.object(backlog.signal, "signal") as put, \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    backlog.main(["factory", "tick", str(self.path)])
+                put.assert_called_once_with(signal.SIGTERM, previous)
+
+    def test_a_tick_ended_by_sigterm_is_not_reported_as_a_failure(self):
+        self.ok("enable")
+        state = self.path.parent / "factory" / "state.json"
+        state.write_text(json.dumps({"lastTick": "2026-12-14T15:00:00Z",
+                                     "lastOutcome": "ended"}))
+        self.assertEqual(self.ok("status").splitlines()[0], "factory: idle")
 
     def test_the_handler_is_installed_before_the_tick(self):
         order = []

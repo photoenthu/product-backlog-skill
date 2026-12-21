@@ -505,6 +505,10 @@ const h1 = factoryHealth(fx({ state: failedTick }), T);
 assert.equal(h1.state, "error");
 assert.equal(h1.label, "The last tick failed");
 assert.match(h1.detail, /launchd\.log/);
+// A tick ended by SIGTERM (launchd unloading the job, say) is no failure.
+const endedTick = factoryHealth(fx({ state: Object.assign({}, failedTick, { lastOutcome: "ended" }) }), T);
+assert.equal(endedTick.state, "idle");
+assert.equal(endedTick.label, "Idle");
 const badLogin = { lastTick: "2026-12-14T14:55:00Z", run: null,
   probe: { at: "x", ok: false, error: "not logged in" } };
 const h2 = factoryHealth(fx({ state: badLogin }), T);

@@ -131,12 +131,13 @@ def settle(path, cfg: dict, state: dict, work: dict, outcome, error, result, now
     """What a finished job run means for the day. ok: finish applies the
     result, and the job is done for today. Anything else an item run would
     count as an attempt (a finish that raises or returns something unusable
-    included): one failed attempt of the job. A stopped run changes nothing.
+    included): one failed attempt of the job. A stopped run, and an
+    interrupted one (factory.ENDED_OUTCOMES), changes nothing.
     The caller has already handled a hold.
 
     Returns (outcome, error, note): note is (events, commit line) to write
     once the state is saved, or None. Mutates `state`; the caller saves it."""
-    if outcome == "stopped":
+    if outcome in ("stopped", "interrupted"):
         return outcome, error, None
     name = work["stage"]
     if outcome == "ok":

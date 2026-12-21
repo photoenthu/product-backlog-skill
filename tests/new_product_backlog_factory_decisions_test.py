@@ -16,6 +16,7 @@ from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
 
 # A test process can never start the real claude: see factory_runner.NO_REAL_RUNS_ENV.
 os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
@@ -30,6 +31,7 @@ import factory_notify  # noqa: E402
 import factory_precedents as precedents  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
+from support import temporary_work_dir  # noqa: E402
 
 NOW = datetime(2026, 12, 20, 15, 0, 0, tzinfo=timezone.utc)
 RAISED = store.iso(NOW)
@@ -764,6 +766,7 @@ class Disk(unittest.TestCase):
         self.set_mode("report")
         self._machine = os.environ.get(machine.ENV)
         os.environ[machine.ENV] = str(self.root / "machine")    # status reads the meter
+        temporary_work_dir(self)     # every test that ticks: never the real work folders
 
     def tearDown(self):
         if self._machine is None:

@@ -43,6 +43,7 @@ import gitsync  # noqa: E402
 import prioritize  # noqa: E402
 import server  # noqa: E402
 from fake_telegram import FakeTelegram, TOKEN  # noqa: E402
+from support import temporary_work_dir  # noqa: E402
 
 DAY = datetime(2026, 12, 18, 0, 5, 0, tzinfo=timezone.utc)
 SCORES = ("selfContained", "narrow", "unambiguous", "checkable")
@@ -93,6 +94,7 @@ class FullDayIsolationTest(unittest.TestCase):
         tmp = Path(self._dir.name).resolve()
         self._env = {k: os.environ.get(k) for k in (machine.ENV, "HOME")}
         os.environ[machine.ENV] = str(tmp / "machine")
+        temporary_work_dir(self)     # every test that ticks: never the real work folders
         (tmp / "home").mkdir()
         os.environ["HOME"] = str(tmp / "home")
         self.root = tmp / "repo"

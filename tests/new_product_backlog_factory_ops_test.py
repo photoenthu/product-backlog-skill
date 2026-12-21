@@ -345,18 +345,35 @@ def _gone(pid) -> bool:
 
 
 class SigtermTest(Project):
-    def test_install_sigterm_raises_terminated_once(self):
+    def test_install_sigterm_raises_terminated_only_during_a_run(self):
         previous = factory.install_sigterm()
         try:
             with self.assertRaises(factory.Terminated):
-                os.kill(os.getpid(), signal.SIGTERM)
-                time.sleep(5)
+                with factory._running():
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    time.sleep(5)
             # A second one, while the run is being recorded, changes nothing.
             os.kill(os.getpid(), signal.SIGTERM)
             time.sleep(0.2)
         finally:
             signal.signal(signal.SIGTERM, previous)
         self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+
+    def test_outside_a_run_sigterm_is_noted_for_the_next_safe_point(self):
+        previous = factory.install_sigterm()
+        try:
+            factory._safe_point()                       # nothing noted yet
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(0.2)                             # no raise here
+            with self.assertRaises(factory.Terminated):
+                factory._safe_point()
+            with self.assertRaises(factory.Terminated):
+                with factory._running():                # a run never starts after it
+                    self.fail("the run started")
+            factory.install_sigterm()                   # a new install forgets it
+            factory._safe_point()
+        finally:
+            signal.signal(signal.SIGTERM, previous)
 
     def test_terminated_is_not_an_exception(self):
         self.assertTrue(issubclass(factory.Terminated, BaseException))
