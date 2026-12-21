@@ -6,6 +6,7 @@ A test that applies a real profile carries requires_sandbox (sandboxes do not
 nest, and this suite is itself run inside one), and a test that starts `ps`
 carries requires_ps."""
 import os
+import pwd
 import signal
 import socket
 import subprocess
@@ -14,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
@@ -36,6 +38,11 @@ DEVICES = ('(literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelp
            '(literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$") (regex #"^/dev/fd/")')
 KEYCHAIN = ('(deny mach-lookup (global-name "com.apple.SecurityServer") '
             '(global-name "com.apple.securityd") (global-name "com.apple.secd"))\n')
+DENIED = ('(deny job-creation)\n(deny lsopen)\n(deny appleevent-send)\n'
+          '(deny mach-lookup (global-name "com.apple.cfprefsd.agent") '
+          '(global-name "com.apple.cfprefsd.daemon") (global-name "com.apple.pasteboard.1") '
+          '(global-name "com.apple.DiskArbitration.diskarbitrationd"))\n')
+TAIL = KEYCHAIN + DENIED
 
 
 class Folder(unittest.TestCase):
@@ -52,7 +59,7 @@ class ProfileTest(Folder):
         self.assertEqual(fexec.profile([work], []), (
             "(version 1)\n(allow default)\n" + NETWORK_LINES
             + "(deny file-write*)\n"
-            + f'(allow file-write* (subpath "{work}") {DEVICES})\n' + KEYCHAIN))
+            + f'(allow file-write* (subpath "{work}") {DEVICES})\n' + TAIL))
 
     def test_two_write_folders_with_the_network(self):
         a, b = self.dir / "a", self.dir / "b"
@@ -61,7 +68,7 @@ class ProfileTest(Folder):
         text = fexec.profile([a, str(b)], [], network=True)
         self.assertEqual(text, (
             "(version 1)\n(allow default)\n(deny file-write*)\n"
-            + f'(allow file-write* (subpath "{a}") (subpath "{b}") {DEVICES})\n' + KEYCHAIN))
+            + f'(allow file-write* (subpath "{a}") (subpath "{b}") {DEVICES})\n' + TAIL))
         self.assertNotIn("network", text)
 
     def test_a_hidden_folder_a_hidden_file_and_a_missing_path(self):
@@ -71,7 +78,16 @@ class ProfileTest(Folder):
         text = fexec.profile([self.dir], [folder, file, missing])
         self.assertIn(f'(deny file-read* (subpath "{folder}") (literal "{file}") '
                       f'(subpath "{missing}"))\n', text)
-        self.assertTrue(text.endswith(KEYCHAIN))
+        self.assertTrue(text.endswith(TAIL))
+
+    def test_the_ways_out_through_other_processes_are_denied(self):
+        # job-creation is checked here only: no test may call launchctl.
+        text = fexec.profile([self.dir], [], network=True)
+        for line in ("(deny job-creation)", "(deny lsopen)", "(deny appleevent-send)",
+                     '(global-name "com.apple.cfprefsd.agent")',
+                     '(global-name "com.apple.cfprefsd.daemon")',
+                     '(global-name "com.apple.pasteboard.1")'):
+            self.assertIn(line, text)
 
     def test_no_hidden_path_writes_no_read_rule(self):
         self.assertNotIn("file-read", fexec.profile([self.dir], []))
@@ -98,13 +114,25 @@ class ProfileTest(Folder):
 class HiddenTest(unittest.TestCase):
     def test_the_secrets_under_home_then_the_extras(self):
         home = "/h/me"
-        self.assertEqual(fexec.hidden(home, ["~/.docker", "/opt/keys", "~"]), [
-            "/h/me/.ssh", "/h/me/.aws", "/h/me/.config/gh", "/h/me/.netrc", "/h/me/.npmrc",
+        self.assertEqual(fexec.hidden(home, ["~/.vault", "/opt/keys", "~"]), [
+            "/h/me/.ssh", "/h/me/.aws", "/h/me/.azure", "/h/me/.config/gh",
+            "/h/me/.config/gcloud", "/h/me/.netrc", "/h/me/.npmrc", "/h/me/.pypirc",
+            "/h/me/.git-credentials", "/h/me/.gnupg", "/h/me/.docker", "/h/me/.kube",
             "/h/me/.claude", "/h/me/Library/Keychains",
-            "/h/me/.docker", "/opt/keys", "/h/me"])
+            "/h/me/.vault", "/opt/keys", "/h/me"])
 
-    def test_no_extras(self):
-        self.assertEqual(len(fexec.hidden(Path("/h/me"))), 7)
+    def test_no_extras_and_the_git_config_stays_readable(self):
+        found = fexec.hidden(Path("/h/me"))
+        self.assertEqual(len(found), 14)
+        self.assertNotIn("/h/me/.gitconfig", found)
+        self.assertNotIn("/h/me/.config/git", found)
+
+    def test_a_relative_extra_is_refused(self):
+        for entry in (".ssh", "keys/x", "~user/x", "", "./a"):
+            with self.subTest(entry=entry):
+                with self.assertRaises(ValueError) as caught:
+                    fexec.hidden("/h/me", [entry])
+                self.assertIn(repr(entry), str(caught.exception))
 
 
 class SandboxProblemTest(unittest.TestCase):
@@ -269,6 +297,16 @@ class RunTest(Folder):
         self.assertEqual((done["exit"], done["timedOut"], done["tooLarge"]), (None, False, True))
         self.assertTrue(done["tail"].endswith("y\n") or done["tail"].endswith("y"))
 
+    def test_the_shells_own_errors_name_sh(self):
+        done = self.run_line("no-such-command-here")
+        self.assertEqual(done["exit"], 127)
+        self.assertTrue(done["tail"].startswith("sh: "), done["tail"])
+        self.assertNotIn("--session-id", done["tail"])
+
+    def test_a_child_killed_by_a_signal_gives_128_plus_its_number(self):
+        done = self.run_line("sh -c 'kill -9 $$'")
+        self.assertEqual((done["exit"], done["timedOut"]), (137, False))
+
     def test_a_command_killed_by_a_signal_has_no_exit_code(self):
         done = self.run_line("kill -9 $$")
         self.assertIsNone(done["exit"])
@@ -278,7 +316,8 @@ class RunTest(Folder):
         # sh execs a lone simple command in place of itself, which would take
         # the mark off the group leader's command line: the line keeps it.
         self.assertEqual(fexec.argv("sleep 1", "m-1"),
-                         ["/bin/sh", "-c", fexec.KEEP_SHELL + "sleep 1", "--session-id", "m-1"])
+                         ["/bin/sh", "-c", fexec.KEEP_SHELL + "sleep 1", "sh", "--session-id",
+                          "m-1"])
         self.assertEqual(fexec.argv("true", "m-1", profile="/p.sb")[:3],
                          [fexec.SANDBOX_EXEC, "-f", "/p.sb"])
 
@@ -382,6 +421,46 @@ class SandboxTest(Folder):
         done = self.run_line(f"{sys.executable} opens_pty.py")
         self.assertEqual((done["exit"], done["tail"]), (0, "tty True\n"), done)
 
+
+    @requires_sandbox
+    def test_preferences_cannot_be_written_through_cfprefsd(self):
+        domain = f"com.example.factory-exec-test.{uuid.uuid4().hex}"
+        plist = Path(pwd.getpwuid(os.getuid()).pw_dir) / "Library" / "Preferences" / (
+            domain + ".plist")
+
+        def cleanup():                  # only if the rule ever regresses
+            if plist.exists():
+                subprocess.run(["defaults", "delete", domain], capture_output=True, timeout=10)
+                plist.unlink(missing_ok=True)
+
+        self.addCleanup(cleanup)
+        done = self.run_line(f"defaults write {domain} k v")
+        self.assertNotEqual(done["exit"], 0)
+        self.assertIn("Could not write domain", done["tail"])
+        time.sleep(0.5)                 # cfprefsd writes its file a moment later
+        self.assertFalse(plist.exists())
+
+    @requires_sandbox
+    def test_open_is_refused(self):
+        (self.work / "note.txt").write_text("hi")
+        done = self.run_line("open note.txt")
+        self.assertNotEqual(done["exit"], 0)
+        self.assertIn("-54", done["tail"])
+
+    @requires_sandbox
+    def test_an_apple_event_is_refused_at_once(self):
+        done = self.run_line(
+            "osascript -e 'tell application \"Finder\" to get name of startup disk'", timeout=20)
+        self.assertFalse(done["timedOut"], done)
+        self.assertNotEqual(done["exit"], 0)
+        self.assertIn("-600", done["tail"])
+
+    @requires_sandbox
+    def test_the_pasteboard_and_disk_arbitration_are_out_of_reach(self):
+        done = self.run_line("echo factory-exec-test | pbcopy -pboard ruler")
+        self.assertNotEqual(done["exit"], 0)
+        done = self.run_line("diskutil list")
+        self.assertNotEqual(done["exit"], 0)
 
 if __name__ == "__main__":
     unittest.main()

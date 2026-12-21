@@ -1418,16 +1418,47 @@ def _begin(path, cfg, state, clock, work, now):
     return (spec, on_start, on_heartbeat, now), None
 
 
+class _CodeEnded(BaseException):
+    """Raised by a code stage's callbacks once the stop switch is set or the
+    run is interrupted. factory_exec.run ends the command's process group on
+    any BaseException, so the command ends at once, whether or not `ps` can
+    find its mark; and a BaseException goes through a handler's `except
+    Exception`, so no further command starts."""
+
+
 def _run_code(path, cfg, state, clock, work, now, spec, on_start, on_heartbeat) -> dict:
     """Do the work of a stage done by code: call its handler's run and judge
     what it returns as a run's result is judged. No hold, no suspect, no
-    held-item count and no meter come from it: it used no model."""
+    held-item count and no meter come from it: it used no model.
+
+    The handler gets the shared callbacks wrapped: after each, a stop or an
+    interruption raises _CodeEnded, which ends the running command through
+    factory_exec.run. A stop seen there is `stopped` even if the handler
+    caught the exception and returned, or the switch was cleared since."""
     folder = Path(work["resultPath"]).parent
     folder.mkdir(parents=True, exist_ok=True)
     began = time.monotonic()
+    stopped = []                        # the stop that ended it, once seen
+
+    def end_if_due():
+        stop = store.stopped(path)
+        if stop is not None:
+            stopped.append(stop_summary(stop))
+            raise _CodeEnded()
+        if state["run"].get("interrupted"):
+            raise _CodeEnded()
+
+    def code_start(pid):
+        on_start(pid)
+        end_if_due()
+
+    def code_heartbeat():
+        on_heartbeat()
+        end_if_due()
+
     ctx = _context(path, cfg, work["data"], now, work["runId"])
-    ctx.update(runDir=folder, mark=spec["sessionId"], on_start=on_start,
-               on_heartbeat=on_heartbeat, deadline=began + spec["timeoutSeconds"])
+    ctx.update(runDir=folder, mark=spec["sessionId"], on_start=code_start,
+               on_heartbeat=code_heartbeat, deadline=began + spec["timeoutSeconds"])
     returned = failure = None
     try:                                # a copy: a handler is foreign code
         with _running():
@@ -1436,6 +1467,8 @@ def _run_code(path, cfg, state, clock, work, now, spec, on_start, on_heartbeat) 
         # Its command's group was ended by factory_exec.run on the way out.
         _terminated(path, state, work, spec, clock())
         raise
+    except _CodeEnded:
+        pass                            # judged below: stopped, or interrupted
     except factory_exec.TimedOut as e:
         failure = ("timeout", str(e) or "the stage passed its time limit")
     except Exception as e:
@@ -1444,6 +1477,8 @@ def _run_code(path, cfg, state, clock, work, now, spec, on_start, on_heartbeat) 
         if state["run"] is not None:
             state["run"]["pid"] = None  # factory_exec.run ends and reaps each command
     finished = clock()
+    if stopped:
+        failure = ("stopped", stopped[0])
     outcome, error, stage_result = _judge_code(path, work, cfg, finished,
                                                state["run"].get("interrupted"), failure, returned)
     note = None
@@ -1627,10 +1662,11 @@ def _judge(path, work, done, cfg, now, interrupted=None):
 
 def _judge_code(path, work, cfg, now, interrupted, failure, returned):
     """(outcome, error, stage_result) for a stage done by code, in the order
-    _judge keeps: the stop switch, an interruption, then `failure` (its run
+    _judge keeps: the stop switch (set now, or `failure` is ("stopped",
+    why): its callbacks saw it), an interruption, then `failure` (its run
     raised: ("timeout" or "failed", error)), then what it returned (an
     object, at most MAX_RESULT_BYTES as JSON), then validate."""
-    if store.stopped(path) is not None:
+    if store.stopped(path) is not None or (failure is not None and failure[0] == "stopped"):
         return "stopped", failure[1] if failure else None, None
     if interrupted:
         return "interrupted", interrupted, None

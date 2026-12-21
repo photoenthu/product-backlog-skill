@@ -8,10 +8,12 @@ claude. A model is started in exactly one place, factory_runner.run.
 `run` starts one shell line in a process group of its own, with no stdin,
 the environment it is given and nothing else, both outputs appended to a log
 file, a time limit and a heartbeat. With a profile it runs under
-/usr/bin/sandbox-exec. Its command line ends with `--session-id <mark>` (the
-shell's $0 and $1, harmless to the line), the one form
-factory._is_the_run looks for, so the stop switch and a later tick's recovery
-recognise and end a command by the same rule as a model run.
+/usr/bin/sandbox-exec. Its command line ends with `sh --session-id <mark>`
+(the shell's $0, $1 and $2, harmless to the line; $0 is `sh`, so the shell's
+own errors read "sh: line 1: ..."), the form factory._is_the_run looks for,
+so a later tick's recovery recognises and ends a command by the same rule as
+a model run. While the tick is alive it does not need `ps`: the engine's
+callbacks raise through `run`, which ends the group itself.
 
 Checked on macOS 27.2 on 2026-12-21:
   /bin/sh (bash 3.2) execs a lone simple command in place of itself, and the
@@ -28,6 +30,20 @@ Checked on macOS 27.2 on 2026-12-21:
     and a listener on 127.0.0.1, ::1 or a unix socket is reachable.
   pty.openpty() needs a write of /dev/ptmx and of the /dev/ttys* device it
     hands out. `(allow pseudo-tty)` changes nothing under (allow default).
+    No narrower rule names only the pty a command opened, so a command can
+    also write to (and read from) the operator's open terminals. It cannot
+    push input into one (TIOCSTI needs the tty to be its controlling
+    terminal, and a command runs in a session of its own).
+  `(allow default)` leaves mach services open, and some write outside the
+    sandbox for the caller: `defaults write` wrote a plist under
+    ~/Library/Preferences through cfprefsd, `pbcopy` reached the pasteboard,
+    `diskutil` reached DiskArbitration, and an Apple event to Finder had no
+    answer in 15 seconds (it waited, perhaps on the operator's consent). DENY_RULES closes these: with them
+    `defaults write` fails ("Could not write domain"), `pbcopy` and
+    `diskutil list` fail, `open` fails (error -54), and the Apple event fails
+    at once (-600). job-creation (asking launchd to start a job, which would
+    run unconfined) is denied too; it was not tried, as no test may call
+    launchctl. hdiutil create outside the write folders already failed.
   A sandbox cannot run a setuid program (ps), and sandbox-exec inside
     sandbox-exec fails with "sandbox_apply: Operation not permitted".
 """
@@ -51,7 +67,10 @@ KEEP_SHELL = "trap : EXIT; "        # keeps the shell as the group leader (see a
 DEFAULT_LANG = "en_US.UTF-8"
 # Under the operator's home: never readable by a command (with what the
 # config's stages.verify.hide adds).
-HIDDEN = (".ssh", ".aws", ".config/gh", ".netrc", ".npmrc", ".claude", "Library/Keychains")
+# A command's kept output can reach a committed record, so its secrets stay out.
+HIDDEN = (".ssh", ".aws", ".azure", ".config/gh", ".config/gcloud", ".netrc", ".npmrc",
+          ".pypirc", ".git-credentials", ".gnupg", ".docker", ".kube", ".claude",
+          "Library/Keychains")
 MDNS_SOCKET = "/private/var/run/mDNSResponder"
 NETWORK_RULES = (
     "(deny network*)",
@@ -64,6 +83,16 @@ DEVICES = ('(literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelp
            '(literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$") (regex #"^/dev/fd/")')
 KEYCHAIN_RULE = ('(deny mach-lookup (global-name "com.apple.SecurityServer") '
                  '(global-name "com.apple.securityd") (global-name "com.apple.secd"))')
+# The ways out through other processes (see above), each accepted by
+# sandbox-exec on this macOS.
+DENY_RULES = (
+    "(deny job-creation)",
+    "(deny lsopen)",
+    "(deny appleevent-send)",
+    '(deny mach-lookup (global-name "com.apple.cfprefsd.agent") '
+    '(global-name "com.apple.cfprefsd.daemon") (global-name "com.apple.pasteboard.1") '
+    '(global-name "com.apple.DiskArbitration.diskarbitrationd"))',
+)
 
 
 class TimedOut(Exception):
@@ -100,12 +129,15 @@ def profile(write_dirs, hide, network=False) -> str:
     if reads:
         lines.append("(deny file-read* " + " ".join(reads) + ")")
     lines.append(KEYCHAIN_RULE)
+    lines.extend(DENY_RULES)
     return "\n".join(lines) + "\n"
 
 
 def hidden(home, extra=()) -> list:
     """The paths a command may not read: HIDDEN under `home`, then `extra`,
-    with a leading ~/ expanded against `home`."""
+    with a leading ~/ expanded against `home`. An extra entry that is not
+    `~`, `~/...` or absolute raises ValueError: it would be read against
+    whatever folder the launcher runs in."""
     home = os.fspath(home)
     out = [os.path.join(home, rel) for rel in HIDDEN]
     for entry in extra:
@@ -113,8 +145,10 @@ def hidden(home, extra=()) -> list:
             out.append(home)
         elif entry.startswith("~/"):
             out.append(os.path.join(home, entry[2:]))
-        else:
+        elif os.path.isabs(entry):
             out.append(entry)
+        else:
+            raise ValueError(f"a hidden path must be ~/..., or absolute: {entry!r}")
     return out
 
 
@@ -152,7 +186,7 @@ def command_env(work) -> dict:
 
 def argv(line: str, mark: str, profile=None) -> list:
     """The argument list `run` starts."""
-    out = ["/bin/sh", "-c", KEEP_SHELL + line, "--session-id", mark]
+    out = ["/bin/sh", "-c", KEEP_SHELL + line, "sh", "--session-id", mark]
     if profile is not None:
         out = [SANDBOX_EXEC, "-f", os.fspath(profile)] + out
     return out
@@ -193,9 +227,13 @@ def run(line, *, cwd, env, timeout, log, mark, profile=None, on_start=None,
     (`timeout` seconds, by time.monotonic) and say what happened:
     {"exit", "seconds", "timedOut", "tooLarge", "tail"}.
 
-    `exit` is the exit code, or None for a command that died of a signal or
-    that this function ended (for its time or for output past
-    MAX_LOG_BYTES). `tail` is the end of what this command wrote to `log`.
+    `exit` is the shell's exit code. The shell never execs (KEEP_SHELL), so
+    a command in the line that a signal killed gives 128 + the signal's
+    number (137 for SIGKILL), as the shell reports it. `exit` is None only
+    when the shell itself died of a signal, or when this function ended the
+    group: at the time limit (`timedOut`), or once the output written since
+    the start passed MAX_LOG_BYTES (`tooLarge`), whatever code the shell
+    then exited with. `tail` is the end of what this command wrote to `log`.
     `on_start(pid)` is called once the process exists, `on_heartbeat()` every
     `heartbeat_seconds`. An exception from either, or any BaseException in
     the wait, ends the process group and propagates. After the command

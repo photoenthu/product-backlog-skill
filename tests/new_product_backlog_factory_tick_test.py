@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -5961,15 +5962,17 @@ class CodeStageProcessTest(Sleeper):
         def run(item, cfg, ctx):
             store.set_stop(self.path, "test", NOW)
             start = time.monotonic()
-            done.append(self.command(ctx))
-            done.append(time.monotonic() - start)
+            try:
+                done.append(self.command(ctx))      # raises: the stop ends the command
+            finally:
+                done.append(time.monotonic() - start)
             return {"passed": True}
 
         with mock.patch.object(factory, "KILL_GRACE_SECONDS", 0.5):
             result = self.tick(never_called, stages={"groom": code_handler(run)})
         self.assertEqual(result["result"], "stopped")
-        self.assertIsNone(done[0]["exit"])
-        self.assertLess(done[1], 20)
+        self.assertEqual(len(done), 1)
+        self.assertLess(done[0], 20)
         self.assertEqual(self.of_type("run-finished")[-1]["outcome"], "stopped")
 
     @requires_ps
@@ -6215,6 +6218,103 @@ class SigtermSafePointTest(Clocked):
         result = self.tick(self.writes(), stages={"groom": handler()})
         self.assertEqual(result["result"], "ok")
 
+
+class CodeStageEndTest(Clocked):
+    """A code stage's stop and interruption end its command through
+    factory_exec.run, with no `ps`: a line that drops the mark (exec) is
+    ended as promptly as any other."""
+
+    def setUp(self):
+        super().setUp()
+        self.work = self.root.parent / (self.root.name + "-work")
+        self.work.mkdir()
+        self.addCleanup(shutil.rmtree, self.work, True)
+
+    def command(self, ctx, line):
+        return factory_exec.run(line, cwd=self.work, env=factory_exec.command_env(self.work),
+                                timeout=60, log=ctx["runDir"] / "log.txt", mark=ctx["mark"],
+                                on_start=ctx["on_start"], on_heartbeat=ctx["on_heartbeat"],
+                                heartbeat_seconds=0.1)
+
+    def test_a_stop_before_the_command_ends_it_at_once(self):
+        took = []
+
+        def run(item, cfg, ctx):
+            store.set_stop(self.path, "test", NOW)
+            start = time.monotonic()
+            try:
+                self.command(ctx, "exec sleep 30")
+            finally:
+                took.append(time.monotonic() - start)
+            return {"passed": True}
+
+        with mock.patch.object(factory, "_is_the_run", return_value=False):   # as with no ps
+            result = self.tick(never_called, stages={"groom": code_handler(run)})
+        self.assertEqual(result["result"], "stopped")
+        self.assertLess(took[0], 10)
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+
+    def test_a_stop_during_the_command_ends_it_promptly(self):
+        took = []
+
+        def run(item, cfg, ctx):
+            timer = threading.Timer(0.3, store.set_stop, (self.path, "test", NOW))
+            timer.start()
+            self.addCleanup(timer.cancel)
+            start = time.monotonic()
+            try:
+                self.command(ctx, "exec sleep 30")
+            finally:
+                took.append(time.monotonic() - start)
+            return {"passed": True}
+
+        with mock.patch.object(factory, "_is_the_run", return_value=False):
+            result = self.tick(never_called, stages={"groom": code_handler(run)})
+        self.assertEqual(result["result"], "stopped")
+        self.assertLess(took[0], 10)
+        self.assertEqual(self.of_type("run-finished")[-1]["outcome"], "stopped")
+
+    def test_a_stop_the_handler_swallows_is_still_stopped(self):
+        def run(item, cfg, ctx):
+            store.set_stop(self.path, "test", NOW)
+            try:
+                self.command(ctx, "exec sleep 30")
+            except BaseException:
+                pass
+            store.clear_stop(self.path)         # cleared before the run returns
+            return {"passed": True}
+
+        result = self.tick(never_called, stages={"groom": code_handler(run)})
+        self.assertEqual(result["result"], "stopped")
+        self.assertEqual(self.factory_of(self.a), {
+            "stage": "groom", "stageSince": "2026-12-14T00:00:00Z", "attempts": {}})
+
+    def test_an_interruption_ends_the_command_and_no_further_command_runs(self):
+        marker = self.work / "second-ran"
+        took = []
+        with self.moving_clock() as current:
+            def run(item, cfg, ctx):
+                current[0] = NOW + timedelta(seconds=600 + factory.WALL_GRACE_SECONDS + 1)
+                start = time.monotonic()
+                try:
+                    self.command(ctx, "exec sleep 30")
+                except BaseException:
+                    pass                    # a careless handler goes on
+                took.append(time.monotonic() - start)
+                start = time.monotonic()
+                self.command(ctx, f"sleep 1; touch {marker}")
+                took.append(time.monotonic() - start)
+                return {"passed": True}
+
+            with mock.patch.object(factory, "_is_the_run", return_value=False):
+                result = factory.tick(self.path, runner=never_called,
+                                      stages={"groom": code_handler(run)})
+        self.assertEqual(result["result"], "interrupted")
+        self.assertLess(took[0], 10)
+        self.assertEqual(len(took), 1)              # the second command raised at its start
+        time.sleep(1.5)
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
 
 if __name__ == "__main__":
     unittest.main()
