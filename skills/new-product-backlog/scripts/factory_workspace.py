@@ -1,0 +1,329 @@
+# skills/new-product-backlog/scripts/factory_workspace.py
+"""The work folder of an item: <work root>/<project key>/<BL-NNN>/, with
+
+  repo/     the build's private clone and working folder;
+  verify/   a checkout made by code, for verification and review;
+  home/     the HOME of the commands the launcher runs;
+  tmp/      their TMPDIR;
+  meta.json {"item", "branch", "base", "madeAt"}, written by make.
+
+A clone is made with --no-hardlinks (an object file shared with the main
+repository could be damaged from inside the clone), and has no remote. Git
+runs in a clone only before anything from the built tree ran there: after
+a build run started, the launcher reads the branch with `collect`, a fetch
+from the clone's path into the main repository, and inspects it there.
+
+Every function that touches a folder refuses (RuntimeError) in a test
+process that named no work root (store.work_escaped), so a test can never
+reach the real work folders.
+"""
+from __future__ import annotations
+
+import json
+import os
+import pwd
+import re
+import shutil
+import stat
+import time
+from pathlib import Path
+
+import core
+import factory_exec as fexec
+import factory_git as fgit
+import factory_store as store
+
+CLAIMING_STAGES = ("build", "verify", "review", "merge")
+SLUG_MAX = 40
+EXCLUDE_LINE = ".factory/"
+CLONE_TIMEOUT = 600
+CHECKOUT_TIMEOUT = 300
+COLLECT_TIMEOUT = 300
+SETUP_HEARTBEAT_SECONDS = 5.0
+PROFILE_NAME = "setup.sb"
+_SLUG_RUN = re.compile(r"[^a-z0-9]+")
+_HEX40 = re.compile(r"[0-9a-f]{40}")
+
+
+# --------------------------------------------------------------- names ----
+
+def slug(name) -> str:
+    """`name` in lower case, each run of other characters one "-", at most
+    SLUG_MAX characters, "item" when nothing is left."""
+    text = _SLUG_RUN.sub("-", str(name or "").lower()).strip("-")
+    return text[:SLUG_MAX].rstrip("-") or "item"
+
+
+def branch_name(item) -> str:
+    """The item's branch: the one recorded on the row (pr.branch, then
+    build.branch), else factory/<id>-<slug of its name>."""
+    factory = item.get("factory") or {}
+    for key in ("pr", "build"):
+        record = factory.get(key)
+        if isinstance(record, dict) and isinstance(record.get("branch"), str) \
+                and record["branch"]:
+            return record["branch"]
+    return f"factory/{item['id']}-{slug(item.get('name'))}"
+
+
+def claims(item) -> bool:
+    """Whether the item's stage is one that keeps a work folder."""
+    factory = item.get("factory")
+    return isinstance(factory, dict) and factory.get("stage") in CLAIMING_STAGES
+
+
+def under_claude(path) -> bool:
+    """Whether any part of `path`'s real path is a .claude folder (a work
+    folder there cannot be used: Claude Code guards it)."""
+    return ".claude" in Path(os.path.realpath(os.fspath(path))).parts
+
+
+# --------------------------------------------------------------- paths ----
+
+def _project_dir(backlog_path) -> Path:
+    if store.work_escaped():
+        raise RuntimeError(f"refusing to use the real work folders: {store.NO_REAL_RUNS_ENV} "
+                           f"is set and {store.WORK_ENV} is not")
+    return store.work_dir() / store.project_key(backlog_path)
+
+
+def paths(backlog_path, item_id) -> dict:
+    """{"dir", "repo", "verify", "home", "tmp", "meta"} of the item's work
+    folder."""
+    _project_dir(backlog_path)
+    d = store.item_work_dir(backlog_path, item_id)
+    return {"dir": d, "repo": d / "repo", "verify": d / "verify", "home": d / "home",
+            "tmp": d / "tmp", "meta": d / "meta.json"}
+
+
+def exists(backlog_path, item_id) -> bool:
+    return paths(backlog_path, item_id)["dir"].exists()
+
+
+def read_meta(backlog_path, item_id) -> dict | None:
+    """meta.json, or None when it is missing or not a JSON object."""
+    try:
+        meta = json.loads(paths(backlog_path, item_id)["meta"].read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return meta if isinstance(meta, dict) else None
+
+
+def _root(backlog_path) -> Path:
+    import factory_stages                 # a heavy import, taken only where needed
+    return factory_stages.project_root(backlog_path)
+
+
+# ---------------------------------------------------------- the clones ----
+
+def _rmtree(path: Path) -> None:
+    """Remove `path` (a folder, not a link), read-only files and folders
+    included. A link inside is removed, never followed."""
+    for top, dirs, _files in os.walk(path):
+        for name in dirs:
+            sub = os.path.join(top, name)
+            if not os.path.islink(sub):
+                os.chmod(sub, stat.S_IRWXU)
+    os.chmod(path, stat.S_IRWXU)
+    shutil.rmtree(path)
+
+
+def _clone(root, target: Path, commit: str, branch=None) -> None:
+    """A private clone of the main repository at `target`: --no-hardlinks,
+    no checkout; then, before anything else touches it, `commit` checked out
+    (on `branch`, made there, or detached), the remote removed, and
+    .factory/ excluded."""
+    if not (isinstance(commit, str) and _HEX40.fullmatch(commit)):
+        raise ValueError(f"not a commit: {commit!r}")
+    if target.exists() or target.is_symlink():
+        if target.is_symlink():
+            target.unlink()
+        else:
+            _rmtree(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fgit.run(target.parent, ["clone", "--quiet", "--no-hardlinks", "--no-checkout", "--",
+                             str(root), str(target)], timeout=CLONE_TIMEOUT)
+    if branch is None:
+        where = ["--detach", "--end-of-options", commit]
+    else:
+        fgit.check_factory_branch(branch)
+        where = ["-B", branch, "--end-of-options", commit]
+    # -f: a --no-checkout clone's index is empty, and without it git would
+    # carry that emptiness over as staged deletions.
+    fgit.run(target, ["checkout", "--quiet", "-f", *where], timeout=CHECKOUT_TIMEOUT)
+    fgit.run(target, ["remote", "remove", "origin"])
+    exclude = target / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    text = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+    if text and not text.endswith("\n"):
+        text += "\n"
+    exclude.write_text(text + EXCLUDE_LINE + "\n", encoding="utf-8")
+
+
+def make(backlog_path, item, base) -> dict:
+    """The item's work folder made afresh: whatever was there removed, then
+    repo/ a private clone on the item's branch at `base`. Writes meta.json.
+    Returns {"repo", "branch", "base"}. Raises GitError (or ValueError for a
+    base that is not a commit)."""
+    p = paths(backlog_path, item["id"])
+    if not (isinstance(base, str) and _HEX40.fullmatch(base)):
+        raise ValueError(f"not a commit: {base!r}")
+    remove(backlog_path, item["id"])
+    branch = branch_name(item)
+    p["dir"].mkdir(parents=True)
+    _clone(_root(backlog_path), p["repo"], base, branch)
+    store.write_json(p["meta"], {"item": item["id"], "branch": branch, "base": base,
+                                 "madeAt": store.iso(store.now_utc())})
+    return {"repo": p["repo"], "branch": branch, "base": base}
+
+
+def checkout(backlog_path, item, commit) -> Path:
+    """verify/ made afresh: a private clone detached at `commit`, replacing
+    what was there. Returns its path."""
+    p = paths(backlog_path, item["id"])
+    _clone(_root(backlog_path), p["verify"], commit)
+    return p["verify"]
+
+
+def restore(backlog_path, item_id, base, files) -> None:
+    """In a verify/ that checkout has just made, before any command ran in
+    it: each of `files` put back as it was at `base`."""
+    if not (isinstance(base, str) and _HEX40.fullmatch(base)):
+        raise ValueError(f"not a commit: {base!r}")
+    files = [fgit.check_path(f) for f in files]
+    if files:
+        fgit.run(paths(backlog_path, item_id)["verify"],
+                 ["--literal-pathspecs", "checkout", "--quiet", base, "--", *files],
+                 timeout=CHECKOUT_TIMEOUT)
+
+
+def collect(backlog_path, item, branch) -> str:
+    """The build's branch fetched from repo/ into the main repository's
+    branch of the same name, received objects checked. Returns its commit.
+    A branch checked out in the main repository is a GitError (git refuses
+    to fetch into it)."""
+    fgit.check_factory_branch(branch)
+    repo = paths(backlog_path, item["id"])["repo"]
+    root = _root(backlog_path)
+    ref = f"refs/heads/{branch}"
+    fgit.run(root, ["-c", "fetch.fsckObjects=true", "fetch", "--quiet", "--no-tags",
+                    "--no-recurse-submodules", "--", str(repo), f"+{ref}:{ref}"],
+             timeout=COLLECT_TIMEOUT)
+    head = fgit.head_of(root, ref)
+    if head is None:
+        raise fgit.GitError("other", f"{branch} has no commit after the fetch")
+    return head
+
+
+# ---------------------------------------------------------- set-up ----
+
+def _real_home() -> str:
+    """The account's home from the password database: HOME may point into a
+    work folder."""
+    try:
+        return pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        return str(Path.home())
+
+
+def _inside(path: Path, folder: Path) -> bool:
+    real, top = os.path.realpath(path), os.path.realpath(folder)
+    return real == top or real.startswith(top.rstrip("/") + "/")
+
+
+def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
+          on_heartbeat=None, heartbeat_seconds=SETUP_HEARTBEAT_SECONDS) -> dict | None:
+    """Run each workspace.setup command in `where`, in order, and return the
+    first that failed as {"name", "exit", "seconds", "tail", "timedOut"},
+    else None.
+
+    With stages.verify.sandbox `on`, every command runs under one profile
+    written beside `log` (never where a command can write, so no command can
+    change the rules the next runs under): the verification sandbox with the
+    network allowed, writes only under the item's work folder, and the
+    hidden paths of factory_exec.hidden and stages.verify.hide. With the
+    sandbox `off` there is no profile at all.
+
+    `deadline` (a time.monotonic value) bounds the whole set: a command gets
+    the less of its own timeoutSeconds and what is left, and one that would
+    start past it is reported as timed out without starting. `on_start` and
+    `on_heartbeat` go to factory_exec.run, which ends the command's process
+    group on any exception and lets it out; nothing here catches it. A
+    command that cannot be started is a failure (exit None)."""
+    commands = cfg["workspace"]["setup"]
+    if not commands:
+        return None
+    p = paths(backlog_path, item_id)
+    profile = None
+    if cfg["stages"]["verify"]["sandbox"] == "on":
+        profile = Path(log).parent / PROFILE_NAME
+        if _inside(profile, p["dir"]) or _inside(profile, where):
+            raise ValueError("the set-up profile must not be written where a command can write")
+        text = fexec.profile([p["dir"]], fexec.hidden(_real_home(),
+                                                      cfg["stages"]["verify"]["hide"]),
+                             network=True)
+        profile.write_text(text, encoding="utf-8")
+    env = fexec.command_env(p["dir"])
+    for command in commands:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return {"name": command["name"], "exit": None, "seconds": 0, "tail": "",
+                    "timedOut": True}
+        try:
+            done = fexec.run(command["run"], cwd=where, env=env,
+                             timeout=min(float(command["timeoutSeconds"]), left), log=log,
+                             mark=mark, profile=profile, on_start=on_start,
+                             on_heartbeat=on_heartbeat, heartbeat_seconds=heartbeat_seconds)
+        except OSError as e:
+            return {"name": command["name"], "exit": None, "seconds": 0,
+                    "tail": fgit.clean(f"could not be started: {e}"), "timedOut": False}
+        if done["exit"] != 0:
+            return {"name": command["name"], "exit": done["exit"], "seconds": done["seconds"],
+                    "tail": done["tail"], "timedOut": done["timedOut"]}
+    return None
+
+
+# ------------------------------------------------------------- removal ----
+
+def remove(backlog_path, item_id) -> bool:
+    """Remove the item's work folder, read-only files included. False when
+    there was none. Refuses (RuntimeError) in a test process that named no
+    work root, and for a folder that is not directly under
+    <work root>/<project key> (a link to elsewhere, say)."""
+    project = _project_dir(backlog_path)
+    folder = store.item_work_dir(backlog_path, item_id)
+    if not folder.exists() and not folder.is_symlink():
+        return False
+    if folder.is_symlink() or not folder.is_dir() \
+            or os.path.realpath(folder.parent) != os.path.realpath(project) \
+            or os.path.realpath(folder) != os.path.join(os.path.realpath(project), item_id):
+        raise RuntimeError(f"refusing to remove {fgit.clean(str(folder))}: it is not a work "
+                           "folder directly under the project's work root")
+    _rmtree(folder)
+    return True
+
+
+def orphans(backlog_path, data) -> list:
+    """The ids of this project's work folders that no item claims, sorted.
+    Nothing in a test process that named no work root."""
+    if store.work_escaped():
+        return []
+    project = _project_dir(backlog_path)
+    if not project.is_dir():
+        return []
+    claimed = {item.get("id") for item in data.get("items", []) if claims(item)}
+    return sorted(entry.name for entry in project.iterdir()
+                  if core.ID_RE.fullmatch(entry.name) and entry.name not in claimed)
+
+
+def sweep(backlog_path, data) -> list:
+    """Remove every orphan's work folder; return the ids removed. A folder
+    remove refuses, or cannot remove, is left and the rest still go."""
+    removed = []
+    for item_id in orphans(backlog_path, data):
+        try:
+            if remove(backlog_path, item_id):
+                removed.append(item_id)
+        except (RuntimeError, OSError):
+            continue                         # left for the operator; the rest still go
+    return removed

@@ -63,3 +63,83 @@ def temporary_work_dir(test: unittest.TestCase) -> str:
 
     test.addCleanup(restore)
     return os.environ[WORK_ENV]
+
+
+GH_ENV = "BACKLOG_FACTORY_GH_BINARY"      # factory_git.GH_ENV
+GIT_TIMEOUT = 60
+
+
+def _set_env(test: unittest.TestCase, name: str, value: str) -> None:
+    """Set one environment variable for `test`, and put it back after it."""
+    before = os.environ.get(name)
+    os.environ[name] = value
+
+    def restore():
+        if before is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = before
+
+    test.addCleanup(restore)
+
+
+def fixture_git(root, *args) -> str:
+    """Run git in `root` to build a fixture, and return its output. The
+    environment is the test's own, which git_project has cut off from this
+    computer's global and system git settings."""
+    done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
+                          timeout=GIT_TIMEOUT, stdin=subprocess.DEVNULL)
+    if done.returncode != 0:
+        raise AssertionError(f"git {' '.join(args)} failed: {done.stderr.strip()}")
+    return done.stdout
+
+
+def git_project(test: unittest.TestCase) -> dict:
+    """A temporary project for `test`: a git repository on `main` with one
+    commit holding a README and an empty backlog at docs/backlog/, and a
+    local bare repository as `origin`, pushed. Returns {"root", "backlog",
+    "remote"} (real paths). For the rest of the test, git reads no global or
+    system settings (an empty GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM), so a
+    hook, a signing rule or a template on this computer cannot change a
+    result; the identity is set in the repository's own config."""
+    import core                       # the test module put the scripts on sys.path
+
+    folder = tempfile.TemporaryDirectory()
+    test.addCleanup(folder.cleanup)
+    base = os.path.realpath(folder.name)
+    empty = os.path.join(base, "gitconfig")
+    open(empty, "w").close()
+    _set_env(test, "GIT_CONFIG_GLOBAL", empty)
+    _set_env(test, "GIT_CONFIG_NOSYSTEM", "1")
+    root = os.path.join(base, "project")
+    remote = os.path.join(base, "remote.git")
+    os.mkdir(root)
+    fixture_git(root, "init", "-q", "-b", "main")
+    fixture_git(root, "config", "user.name", "Test")
+    fixture_git(root, "config", "user.email", "test@example.invalid")
+    with open(os.path.join(root, "README.md"), "w") as f:
+        f.write("# Project\n")
+    backlog = os.path.join(root, "docs", "backlog", "product-backlog.json")
+    core.init(backlog)
+    fixture_git(root, "add", "--", "README.md", "docs/backlog/product-backlog.json")
+    fixture_git(root, "commit", "-q", "-m", "first")
+    fixture_git(base, "init", "-q", "--bare", "-b", "main", remote)
+    fixture_git(root, "remote", "add", "origin", remote)
+    fixture_git(root, "push", "-q", "origin", "main")
+    fixture_git(root, "fetch", "-q", "origin")
+    from pathlib import Path
+    return {"root": Path(root), "backlog": Path(backlog), "remote": Path(remote)}
+
+
+def fake_gh(test: unittest.TestCase, script: str) -> str:
+    """An executable standing in for gh, whose text is `script` (a shell
+    script; #!/bin/sh is put first when it names no interpreter), named by
+    BACKLOG_FACTORY_GH_BINARY for the rest of `test`. Returns its path."""
+    folder = tempfile.TemporaryDirectory()
+    test.addCleanup(folder.cleanup)
+    path = os.path.join(os.path.realpath(folder.name), "gh")
+    with open(path, "w") as f:
+        f.write(script if script.startswith("#!") else "#!/bin/sh\n" + script)
+    os.chmod(path, 0o755)
+    _set_env(test, GH_ENV, path)
+    return path
