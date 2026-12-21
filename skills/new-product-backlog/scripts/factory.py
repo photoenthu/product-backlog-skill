@@ -252,16 +252,18 @@ def install_sigterm():
     (both write atomically). A prepare's `check` raises a noted one too. A
     second SIGTERM, while the run is being recorded, is ignored (the handler
     stays a Python function, so a child started later gets the default
-    again). Returns the previous handler. Only the command line calls this:
+    again). It is noted on the running path too: a code stage's handler that
+    catches the raise around one command meets it again at its next command
+    start or heartbeat. Returns the previous handler. Only the command line calls this:
     a tick called from a test keeps the default."""
     def ignore(signum, frame):
         pass
 
     def terminated(signum, frame):
         signal.signal(signal.SIGTERM, ignore)
+        _sigterm["noted"] = True        # a code stage that swallows the raise sees it again
         if _sigterm["running"]:
             raise Terminated()
-        _sigterm["noted"] = True
 
     _sigterm.update(handlers=(terminated, ignore), noted=False, running=False)
     return signal.signal(signal.SIGTERM, terminated)
@@ -1460,15 +1462,22 @@ def _run_code(path, cfg, state, clock, work, now, spec, on_start, on_heartbeat) 
     held-item count and no meter come from it: it used no model.
 
     The handler gets the shared callbacks wrapped: after each, a stop or an
-    interruption raises _CodeEnded, which ends the running command through
-    factory_exec.run. A stop seen there is `stopped` even if the handler
-    caught the exception and returned, or the switch was cleared since."""
+    interruption raises _CodeEnded, and a noted SIGTERM raises Terminated,
+    either of which ends the running command through factory_exec.run. A
+    stop seen there is `stopped` even if the handler caught the exception
+    and returned, or the switch was cleared since."""
     folder = Path(work["resultPath"]).parent
     folder.mkdir(parents=True, exist_ok=True)
     began = time.monotonic()
     stopped = []                        # the stop that ended it, once seen
 
     def end_if_due():
+        # At every command start and heartbeat. Between two short commands no
+        # heartbeat of the shared kind runs, so the wall clock and the
+        # blackout are checked here too, and a SIGTERM the handler swallowed
+        # is raised again.
+        _safe_point()
+        _end_if_interrupted(cfg, state, clock)
         stop = store.stopped(path)
         if stop is not None:
             stopped.append(stop_summary(stop))
@@ -1493,6 +1502,7 @@ def _run_code(path, cfg, state, clock, work, now, spec, on_start, on_heartbeat) 
         with _running():
             entered.append(True)
             returned = work["handler"]["run"](copy.deepcopy(work["row"]), cfg, ctx)
+            _safe_point()               # a SIGTERM it swallowed and then returned
     except Terminated:
         # Its command's group was ended by factory_exec.run on the way out.
         _terminated(path, state, work, spec, clock(), bool(entered))

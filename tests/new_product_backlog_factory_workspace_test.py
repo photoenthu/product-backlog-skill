@@ -363,6 +363,9 @@ class SetupTest(Project):
         for rule in fexec.DENY_RULES:
             self.assertIn(rule, text)
         self.assertIn(".ssh", text)
+        # Every editor port is closed to set-up too, network or not: the last rule.
+        self.assertIn('(remote tcp "localhost:8765")', text.splitlines()[-1])
+        self.assertTrue(text.splitlines()[-1].startswith("(deny network-outbound "))
 
     def test_the_profile_may_not_sit_where_a_command_can_write(self):
         cfg = self.with_setup([{"name": "one", "run": "true", "timeoutSeconds": 30}])

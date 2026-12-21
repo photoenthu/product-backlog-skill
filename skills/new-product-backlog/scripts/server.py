@@ -80,6 +80,7 @@ import errno
 import json
 import mimetypes
 import subprocess
+import sys
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -766,11 +767,17 @@ def _interrupt_on_sigterm() -> None:
         pass
 
 
-def run_server(path: Path, port: int = 8765, host: str = HOST,
+def run_server(path: Path, port: int = factory_store.EDITOR_PORT, host: str = HOST,
                commit: bool = True, commit_delay: float = 15.0) -> None:
     """Serve the editor. With `commit` on (the default) the editor's own files
     are committed `commit_delay` seconds after the last edit, and once more on
-    shutdown; see gitsync.py."""
+    shutdown; see gitsync.py.
+
+    While it serves, the port is noted in the machine folder
+    (factory_store.register_editor), so the factory's verification sandbox
+    refuses connections to it: a command a build wrote must not drive the
+    editor. A note that cannot be written is reported and the editor serves
+    anyway."""
     import gitsync
 
     path = Path(path)
@@ -793,9 +800,13 @@ def run_server(path: Path, port: int = 8765, host: str = HOST,
     print(f"open {url} (Ctrl-C to stop)")
     _interrupt_on_sigterm()
     try:
+        if not factory_store.register_editor(actual) and not factory_store.machine_escaped():
+            print(f"could not note port {actual} in the machine folder: the factory's "
+                  "verification sandbox will not refuse it", file=sys.stderr)
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\nstopped")
         httpd.shutdown()
     finally:
+        factory_store.unregister_editor(actual)
         committer.close()

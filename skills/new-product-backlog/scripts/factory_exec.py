@@ -31,9 +31,11 @@ Checked on macOS 27.2 on 2026-12-21:
   pty.openpty() needs a write of /dev/ptmx and of the /dev/ttys* device it
     hands out. `(allow pseudo-tty)` changes nothing under (allow default).
     No narrower rule names only the pty a command opened, so a command can
-    also write to (and read from) the operator's open terminals. It cannot
-    push input into one (TIOCSTI needs the tty to be its controlling
-    terminal, and a command runs in a session of its own).
+    also write to the operator's open terminals. Known limit: it can read
+    them too, and that comes from (allow default), not from this rule, which
+    adds only writes. It cannot push input into one (TIOCSTI needs the tty
+    to be its controlling terminal, and a command runs in a session of its
+    own).
   `(allow default)` leaves mach services open, and some write outside the
     sandbox for the caller: `defaults write` wrote a plist under
     ~/Library/Preferences through cfprefsd, `pbcopy` reached the pasteboard,
@@ -44,6 +46,24 @@ Checked on macOS 27.2 on 2026-12-21:
     at once (-600). job-creation (asking launchd to start a job, which would
     run unconfined) is denied too; it was not tried, as no test may call
     launchctl. hdiutil create outside the write folders already failed.
+    `shortcuts list` printed the operator's shortcuts; with
+    com.apple.siri.VoiceShortcuts.xpc denied it fails ("Couldn't communicate
+    with a helper application"). Denying com.apple.siriactionsd does not.
+  A command could signal any of the operator's processes (`kill -0` of a
+    process started outside the sandbox succeeded; `kill -STOP $PPID` would
+    freeze the tick, which holds the tick lock and the machine's run slot).
+    `(deny signal (target others))` changes nothing. `(deny signal)` then
+    `(allow signal (target same-sandbox))` refuses both ("Operation not
+    permitted") while a command still signals itself and its own children,
+    and `run`, outside the sandbox, still ends the group.
+  The backlog editor (server.py) answers a request from this computer, so a
+    command could drive it. Every port in factory_store.editor_ports() (the
+    default and every editor that noted its port) is closed with
+    `(deny network-outbound (remote tcp "localhost:<port>") ...)`, after the
+    allow rules so it wins. Measured with a listener on 127.0.0.1 and ::1 on
+    one port: 127.0.0.1, ::1, "localhost" and ::ffff:127.0.0.1 are all
+    refused (EPERM) and another local port stays reachable, with the network
+    rules in place and with the network allowed alike.
   A sandbox cannot run a setuid program (ps), and sandbox-exec inside
     sandbox-exec fails with "sandbox_apply: Operation not permitted".
 """
@@ -55,6 +75,8 @@ import subprocess
 import time
 import unicodedata
 from pathlib import Path
+
+import factory_store as store
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 SANDBOX_CHECK = "(version 1)(allow default)"
@@ -91,7 +113,10 @@ DENY_RULES = (
     "(deny appleevent-send)",
     '(deny mach-lookup (global-name "com.apple.cfprefsd.agent") '
     '(global-name "com.apple.cfprefsd.daemon") (global-name "com.apple.pasteboard.1") '
-    '(global-name "com.apple.DiskArbitration.diskarbitrationd"))',
+    '(global-name "com.apple.DiskArbitration.diskarbitrationd") '
+    '(global-name "com.apple.siri.VoiceShortcuts.xpc"))',
+    "(deny signal)",
+    "(allow signal (target same-sandbox))",
 )
 
 
@@ -110,12 +135,15 @@ def _real(path) -> str:
     return real
 
 
-def profile(write_dirs, hide, network=False) -> str:
+def profile(write_dirs, hide, network=False, closed_ports=None) -> str:
     """The sandbox-exec profile for a command: writes only under
     `write_dirs` (and a few devices), no reads of `hide`, the keychain
-    services out of reach, and no network but this computer's unless
-    `network`. A hidden path that is a file is a literal, anything else (a
-    folder, or a path that does not exist yet) a subpath."""
+    services and the other ways out above out of reach, no signal to a
+    process outside the sandbox, no network but this computer's unless
+    `network`, and no connection to a port in `closed_ports` on this
+    computer in any case. A hidden path that is a file is a literal,
+    anything else (a folder, or a path that does not exist yet) a subpath.
+    `closed_ports` None means factory_store.editor_ports(): every editor's."""
     lines = ["(version 1)", "(allow default)"]
     if not network:
         lines.extend(NETWORK_RULES)
@@ -130,6 +158,14 @@ def profile(write_dirs, hide, network=False) -> str:
         lines.append("(deny file-read* " + " ".join(reads) + ")")
     lines.append(KEYCHAIN_RULE)
     lines.extend(DENY_RULES)
+    ports = store.editor_ports() if closed_ports is None else closed_ports
+    closed = []
+    for port in ports:
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise ValueError(f"not a port: {port!r}")
+        closed.append(f'(remote tcp "localhost:{port}")')
+    if closed:
+        lines.append("(deny network-outbound " + " ".join(closed) + ")")
     return "\n".join(lines) + "\n"
 
 
@@ -200,14 +236,18 @@ def _killpg(pid, sig) -> None:
 
 
 def _end(proc) -> None:
-    """End the command's whole process group and reap the leader."""
-    _killpg(proc.pid, signal.SIGTERM)
+    """End the command's whole process group and reap the leader. The
+    SIGKILL is sent whatever interrupts the grace (a SIGTERM to the tick,
+    say), so a member that ignored SIGTERM never outlives it."""
     try:
-        proc.wait(timeout=KILL_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        pass
-    _killpg(proc.pid, signal.SIGKILL)      # also ends anything that ignored SIGTERM
-    proc.wait()
+        _killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=KILL_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        _killpg(proc.pid, signal.SIGKILL)  # also ends anything that ignored SIGTERM
+        proc.wait()
 
 
 def _tail(log, offset: int) -> str:

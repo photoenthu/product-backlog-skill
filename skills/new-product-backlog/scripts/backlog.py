@@ -690,6 +690,13 @@ def _telegram(op: str, path: Path) -> int:
     return 0
 
 
+def _editor_port() -> int:
+    """`serve`'s default port: factory_store.EDITOR_PORT, the one the factory's
+    verification sandbox always refuses."""
+    import factory_store
+    return factory_store.EDITOR_PORT
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="backlog.py")
     p.add_argument("--version", action="version", version=f"new-product-backlog {__version__}")
@@ -715,7 +722,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("validate"); sp.add_argument("path")
     sp = sub.add_parser("next-id"); sp.add_argument("path")
     sub.add_parser("now")
-    sp = sub.add_parser("serve"); sp.add_argument("path"); sp.add_argument("--port", type=int, default=8765)
+    sp = sub.add_parser("serve"); sp.add_argument("path"); sp.add_argument("--port", type=int, default=_editor_port())
     sp.add_argument("--no-commit", action="store_true",
                     help="do not commit the editor's own files after edits")
     sp.add_argument("--commit-delay", type=float, default=15.0,

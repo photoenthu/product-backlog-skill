@@ -29,7 +29,6 @@ import core  # noqa: E402
 import factory  # noqa: E402
 import factory_events as events  # noqa: E402
 import factory_exec  # noqa: E402
-import factory_exec  # noqa: E402
 import factory_governor as governor  # noqa: E402
 import factory_jobs  # noqa: E402
 import factory_machine as machine  # noqa: E402
@@ -6400,6 +6399,135 @@ class CodeStageEndTest(Clocked):
         time.sleep(1.5)
         self.assertFalse(marker.exists())
         self.assertEqual(self.factory_of(self.a)["attempts"], {})
+
+    def short_commands(self, marker, move):
+        """A handler that runs three short commands, each over before any
+        heartbeat, calling `move` after the first; the third leaves `marker`."""
+        ran = []
+
+        def run(item, cfg, ctx):
+            self.command(ctx, "true")
+            ran.append(1)
+            move()
+            self.command(ctx, "true")
+            ran.append(2)
+            self.command(ctx, f"sleep 1; touch {marker}")
+            ran.append(3)
+            return {"passed": True}
+        return run, ran
+
+    def test_the_wall_clock_past_the_limit_ends_it_between_short_commands(self):
+        marker = self.work / "third-ran"
+        with self.moving_clock() as current:
+            def move():
+                current[0] = NOW + timedelta(seconds=600 + factory.WALL_GRACE_SECONDS + 1)
+
+            run, ran = self.short_commands(marker, move)
+            with mock.patch.object(factory, "_is_the_run", return_value=False):
+                result = factory.tick(self.path, runner=never_called,
+                                      stages={"groom": code_handler(run)})
+        self.assertEqual(result["result"], "interrupted")
+        self.assertEqual(ran, [1])                  # the second command raised at its start
+        time.sleep(1.5)
+        self.assertFalse(marker.exists())
+        finished = self.of_type("run-finished")[-1]
+        self.assertEqual((finished["outcome"], finished["error"]),
+                         ("interrupted", "its time limit passed while the computer slept"))
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        self.assertNotIn("stage-failed", self.types())
+
+    def test_a_blackout_window_opening_ends_it_between_short_commands(self):
+        self.configure(blackout=LATE_WINDOW)
+        marker = self.work / "third-ran"
+        with self.moving_clock() as current:
+            def move():
+                current[0] = NOW + timedelta(minutes=20, seconds=30)
+
+            run, ran = self.short_commands(marker, move)
+            # 1150 s: admitted at 15:00 (ends before 15:20), and at 15:20:30 the
+            # wall clock is still inside the limit and its grace.
+            with mock.patch.object(factory, "_is_the_run", return_value=False):
+                result = factory.tick(self.path, runner=never_called,
+                                      stages={"groom": code_handler(run, limit=1150)})
+        self.assertEqual(result["result"], "interrupted")
+        self.assertEqual(ran, [1])
+        time.sleep(1.5)
+        self.assertFalse(marker.exists())
+        finished = self.of_type("run-finished")[-1]
+        self.assertEqual((finished["outcome"], finished["error"]),
+                         ("interrupted", "a blackout window opened"))
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        self.assertNotIn("stage-failed", self.types())
+
+
+class CodeStageSigtermTest(Clocked):
+    """A SIGTERM during a code stage ends it even when the handler catches
+    the raise around its command: it is noted, and comes back at the next
+    command start, heartbeat or return."""
+
+    command = CodeStageEndTest.command
+
+    def setUp(self):
+        super().setUp()
+        self.work = self.root.parent / (self.root.name + "-work")
+        self.work.mkdir()
+        self.addCleanup(shutil.rmtree, self.work, True)
+        previous = factory.install_sigterm()
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+
+    def sigterm_soon(self):
+        timer = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM))
+        timer.start()
+        self.addCleanup(timer.cancel)
+
+    def assert_ended_as_a_sigterm_tick(self):
+        finished = self.of_type("run-finished")
+        self.assertEqual([(e["outcome"], e["error"]) for e in finished],
+                         [("interrupted", factory.TERMINATED_REASON)])
+        self.assertEqual(self.factory_of(self.a), {
+            "stage": "groom", "stageSince": "2026-12-14T00:00:00Z", "attempts": {}})
+        state = self.state()
+        self.assertEqual((state["run"], state["lastOutcome"]), (None, "ended"))
+
+    def test_a_swallowed_sigterm_ends_it_at_the_next_command(self):
+        marker = self.work / "second-ran"
+        caught, ran = [], []
+
+        def run(item, cfg, ctx):
+            self.sigterm_soon()
+            start = time.monotonic()
+            try:
+                self.command(ctx, "sleep 30")
+            except BaseException as e:      # a careless handler goes on
+                caught.append((type(e).__name__, time.monotonic() - start))
+            self.command(ctx, f"sleep 1; touch {marker}")
+            ran.append(True)
+            return {"passed": True}
+
+        with mock.patch.object(factory, "_is_the_run", return_value=False), \
+                self.assertRaises(factory.Terminated):
+            self.tick(never_called, stages={"groom": code_handler(run)})
+        self.assertEqual([name for name, _ in caught], ["Terminated"])
+        self.assertLess(caught[0][1], 10)
+        self.assertEqual(ran, [])
+        time.sleep(1.5)
+        self.assertFalse(marker.exists())
+        self.assert_ended_as_a_sigterm_tick()
+
+    def test_a_swallowed_sigterm_ends_it_when_the_handler_returns(self):
+        def run(item, cfg, ctx):
+            self.sigterm_soon()
+            try:
+                self.command(ctx, "sleep 30")
+            except BaseException:
+                pass
+            return {"passed": True}
+
+        with mock.patch.object(factory, "_is_the_run", return_value=False), \
+                self.assertRaises(factory.Terminated):
+            self.tick(never_called, stages={"groom": code_handler(run)})
+        self.assert_ended_as_a_sigterm_tick()
+
 
 if __name__ == "__main__":
     unittest.main()

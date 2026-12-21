@@ -17,6 +17,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -26,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
 os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
 import factory_exec as fexec  # noqa: E402
+import factory_store as store  # noqa: E402
 from support import requires_ps, requires_sandbox  # noqa: E402
 
 NETWORK_LINES = (
@@ -41,15 +43,24 @@ KEYCHAIN = ('(deny mach-lookup (global-name "com.apple.SecurityServer") '
 DENIED = ('(deny job-creation)\n(deny lsopen)\n(deny appleevent-send)\n'
           '(deny mach-lookup (global-name "com.apple.cfprefsd.agent") '
           '(global-name "com.apple.cfprefsd.daemon") (global-name "com.apple.pasteboard.1") '
-          '(global-name "com.apple.DiskArbitration.diskarbitrationd"))\n')
-TAIL = KEYCHAIN + DENIED
+          '(global-name "com.apple.DiskArbitration.diskarbitrationd") '
+          '(global-name "com.apple.siri.VoiceShortcuts.xpc"))\n'
+          '(deny signal)\n(allow signal (target same-sandbox))\n')
+CLOSED = '(deny network-outbound (remote tcp "localhost:8765"))\n'   # the default editor port
+TAIL = KEYCHAIN + DENIED + CLOSED
 
 
 class Folder(unittest.TestCase):
+    """A temporary folder, and a machine folder of its own inside it, so the
+    editor ports a profile closes are only the ones a test registers."""
+
     def setUp(self):
         self._dir = tempfile.TemporaryDirectory()
         self.dir = Path(os.path.realpath(self._dir.name))
         self.addCleanup(self._dir.cleanup)
+        machine = mock.patch.dict(os.environ, {store.MACHINE_ENV: str(self.dir / "machine")})
+        machine.start()
+        self.addCleanup(machine.stop)
 
 
 class ProfileTest(Folder):
@@ -69,7 +80,7 @@ class ProfileTest(Folder):
         self.assertEqual(text, (
             "(version 1)\n(allow default)\n(deny file-write*)\n"
             + f'(allow file-write* (subpath "{a}") (subpath "{b}") {DEVICES})\n' + TAIL))
-        self.assertNotIn("network", text)
+        self.assertNotIn("network", text[:-len(CLOSED)])    # only the editor port's rule
 
     def test_a_hidden_folder_a_hidden_file_and_a_missing_path(self):
         folder, file, missing = self.dir / "keys", self.dir / ".netrc", self.dir / "nowhere"
@@ -88,6 +99,32 @@ class ProfileTest(Folder):
                      '(global-name "com.apple.cfprefsd.daemon")',
                      '(global-name "com.apple.pasteboard.1")'):
             self.assertIn(line, text)
+
+    def test_the_default_editor_port_is_closed_with_an_empty_registry(self):
+        self.assertEqual(store.editor_ports(), [8765])
+        for network in (False, True):
+            with self.subTest(network=network):
+                self.assertTrue(fexec.profile([self.dir], [], network=network).endswith(CLOSED))
+
+    def test_every_registered_editor_port_is_closed_last(self):
+        self.assertTrue(store.register_editor(9100))
+        self.assertTrue(store.register_editor(80))
+        self.assertTrue(fexec.profile([self.dir], []).endswith(
+            '(deny network-outbound (remote tcp "localhost:80") (remote tcp "localhost:8765") '
+            '(remote tcp "localhost:9100"))\n'))
+
+    def test_closed_ports_given_are_used_as_given(self):
+        self.assertTrue(store.register_editor(9100))
+        self.assertTrue(fexec.profile([self.dir], [], closed_ports=[9001, 9002]).endswith(
+            DENIED + '(deny network-outbound (remote tcp "localhost:9001") '
+            '(remote tcp "localhost:9002"))\n'))
+        self.assertTrue(fexec.profile([self.dir], [], closed_ports=[]).endswith(DENIED))
+
+    def test_a_closed_port_that_is_not_one_is_refused(self):
+        for port in (0, 65536, "8765", 8765.0, True, None):
+            with self.subTest(port=port):
+                with self.assertRaises(ValueError):
+                    fexec.profile([self.dir], [], closed_ports=[port])
 
     def test_no_hidden_path_writes_no_read_rule(self):
         self.assertNotIn("file-read", fexec.profile([self.dir], []))
@@ -283,6 +320,29 @@ class RunTest(Folder):
             self.run_line("sleep 60", on_start=start)
         self.assertTrue(gone(pids[-1]))
 
+    def test_a_raise_during_the_grace_still_kills_the_group(self):
+        # A group that ignores SIGTERM, and a wait that is interrupted (as a
+        # SIGTERM to the tick would): the SIGKILL is still sent.
+        proc = subprocess.Popen(["/bin/sh", "-c", "trap '' TERM; sleep 60 & sleep 60"],
+                                start_new_session=True, stdin=subprocess.DEVNULL)
+        self.addCleanup(lambda: proc.poll() is None and os.killpg(proc.pid, signal.SIGKILL))
+        time.sleep(0.3)                     # the trap is set
+
+        class Interrupted(BaseException):
+            pass
+
+        class Proc:
+            pid = proc.pid
+
+            def wait(self, timeout=None):
+                if timeout is not None:
+                    raise Interrupted()
+                return proc.wait()
+
+        with self.assertRaises(Interrupted):
+            fexec._end(Proc())
+        self.assertTrue(gone(proc.pid))
+
     def test_the_heartbeat_is_called(self):
         beats = []
         self.run_line("sleep 1.5", on_heartbeat=lambda: beats.append(1), heartbeat_seconds=0.2)
@@ -359,9 +419,10 @@ class SandboxTest(Folder):
         self.sb = self.dir / "profile.sb"
         self.sb.write_text(fexec.profile([self.work], [self.secret]))
 
-    def run_line(self, line, timeout=30):
+    def run_line(self, line, timeout=30, profile=None, **kw):
         return fexec.run(line, cwd=self.work, env=fexec.command_env(self.work), timeout=timeout,
-                         log=self.work / "log.txt", mark="m-sandbox", profile=self.sb)
+                         log=self.work / "log.txt", mark="m-sandbox", profile=profile or self.sb,
+                         **kw)
 
     @requires_sandbox
     def test_a_write_inside_the_work_folder_works_and_one_outside_fails(self):
@@ -461,6 +522,115 @@ class SandboxTest(Folder):
         self.assertNotEqual(done["exit"], 0)
         done = self.run_line("diskutil list")
         self.assertNotEqual(done["exit"], 0)
+
+    @requires_sandbox
+    def test_shortcuts_cannot_be_listed(self):
+        if not os.path.exists("/usr/bin/shortcuts"):
+            self.skipTest("no shortcuts command here")
+        done = self.run_line("shortcuts list", timeout=20)    # never `shortcuts run`
+        self.assertFalse(done["timedOut"], done)
+        self.assertTrue(done["exit"] != 0 or done["tail"] == "", done)
+
+    @requires_sandbox
+    def test_a_process_outside_the_sandbox_cannot_be_signalled(self):
+        outside = subprocess.Popen(["sleep", "60"], stdin=subprocess.DEVNULL)
+        self.addCleanup(outside.wait)
+        self.addCleanup(outside.kill)
+        done = self.run_line(f"kill -0 {outside.pid}")
+        self.assertNotEqual(done["exit"], 0, done)
+        self.assertIn("Operation not permitted", done["tail"])
+        done = self.run_line(f"kill -TERM {outside.pid}")
+        self.assertNotEqual(done["exit"], 0, done)
+        self.assertIsNone(outside.poll())       # still running
+
+    @requires_sandbox
+    def test_a_command_still_signals_its_own_child_and_itself(self):
+        done = self.run_line("sleep 60 & kill $!; wait $! 2>/dev/null; echo child $?; "
+                             "kill -0 $$ && echo self")
+        self.assertEqual(done["exit"], 0, done)
+        self.assertTrue(done["tail"].endswith("child 143\nself\n"), done)
+
+    @requires_sandbox
+    def test_run_still_ends_the_group_under_the_profile(self):
+        pids = []
+        start = time.monotonic()
+        done = self.run_line("sleep 60 & sleep 60", timeout=1, on_start=pids.append)
+        self.assertLess(time.monotonic() - start, 15)
+        self.assertEqual((done["exit"], done["timedOut"]), (None, True))
+        self.assertTrue(gone(pids[0]))
+
+    def listener(self, host, family):
+        """A listener outside the sandbox on an ephemeral port of `host`,
+        answering every connection; its port."""
+        server = socket.socket(family)
+        server.bind((host, 0))
+        server.listen(8)
+        self.addCleanup(server.close)
+
+        def answer():
+            while True:
+                try:
+                    conn, _ = server.accept()
+                except OSError:
+                    return
+                conn.close()
+
+        threading.Thread(target=answer, daemon=True).start()
+        return server.getsockname()[1]
+
+    def reach(self, profile, *targets):
+        """For each (host, port), what a connection from inside the sandbox
+        under `profile` gave: "open" or the errno."""
+        (self.work / "reach.py").write_text(
+            "import socket, sys\n"
+            "for target in sys.argv[1:]:\n"
+            "    host, port = target.rsplit(':', 1)\n"
+            "    try:\n"
+            "        socket.create_connection((host, int(port)), timeout=5).close()\n"
+            "        print('open')\n"
+            "    except OSError as e:\n"
+            "        print(e.errno)\n")
+        sb = self.dir / "reach.sb"
+        sb.write_text(profile)
+        line = " ".join([sys.executable, "reach.py"] + [f"{h}:{p}" for h, p in targets])
+        done = self.run_line(line, profile=sb)
+        self.assertEqual(done["exit"], 0, done)
+        return done["tail"].split()
+
+    @requires_sandbox
+    def test_an_editor_port_is_refused_once_closed_and_another_stays_reachable(self):
+        port = self.listener("127.0.0.1", socket.AF_INET)
+        other = self.listener("127.0.0.1", socket.AF_INET)
+        targets = [("127.0.0.1", port), ("localhost", port), ("127.0.0.1", other)]
+        if socket.has_ipv6:
+            try:
+                v6 = self.listener("::1", socket.AF_INET6)
+            except OSError:
+                v6 = None
+            if v6 is not None:
+                targets.append(("::1", v6))
+        for network in (False, True):
+            with self.subTest(network=network):
+                self.assertEqual(
+                    self.reach(fexec.profile([self.work], [], network, closed_ports=[]), *targets),
+                    ["open"] * len(targets))
+                closed = [port] + [t[1] for t in targets[3:]]
+                self.assertEqual(
+                    self.reach(fexec.profile([self.work], [], network, closed_ports=closed),
+                               *targets),
+                    ["1", "1", "open"] + ["1"] * len(targets[3:]))
+
+    @requires_sandbox
+    def test_a_registered_editor_port_is_refused_through_the_default(self):
+        port = self.listener("127.0.0.1", socket.AF_INET)
+        other = self.listener("127.0.0.1", socket.AF_INET)
+        targets = [("127.0.0.1", port), ("127.0.0.1", other)]
+        self.assertEqual(self.reach(fexec.profile([self.work], []), *targets), ["open", "open"])
+        self.assertTrue(store.register_editor(port))
+        self.assertEqual(self.reach(fexec.profile([self.work], []), *targets), ["1", "open"])
+        self.assertTrue(store.unregister_editor(port))
+        self.assertEqual(self.reach(fexec.profile([self.work], []), *targets), ["open", "open"])
+
 
 if __name__ == "__main__":
     unittest.main()

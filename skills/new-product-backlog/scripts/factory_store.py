@@ -17,6 +17,7 @@ With D = the directory holding the backlog JSON:
 and, in the machine folder that every factory on this computer shares
 (~/.claude/product-backlog-factory, or $BACKLOG_FACTORY_MACHINE_DIR):
   <machine dir>/stop               the stop for every factory: exists means stopped
+  <machine dir>/editors/<port>     an editor serving on that port (its pid inside)
 
 and, outside every project, in the work root
 (~/.product-backlog-factory/work, or $BACKLOG_FACTORY_WORK_DIR):
@@ -56,6 +57,8 @@ NO_REAL_RUNS_ENV = "BACKLOG_FACTORY_NO_REAL_RUNS"
 # The root of the execution stages' work folders. Every test that ticks or
 # touches a work folder sets this variable to a temporary folder.
 WORK_ENV = "BACKLOG_FACTORY_WORK_DIR"
+EDITOR_PORT = 8765          # `backlog.py serve`'s default port
+EDITORS_MAX = 64            # registered editor ports read at most
 
 VERSION = 1
 MODES = ("off", "report", "on")
@@ -932,6 +935,75 @@ def machine_escaped() -> bool:
     machine-folder file (the stop, the Telegram files) sets MACHINE_ENV to a
     temporary folder."""
     return bool(os.environ.get(NO_REAL_RUNS_ENV)) and not os.environ.get(MACHINE_ENV)
+
+
+def editors_dir() -> Path:
+    return machine_dir() / "editors"
+
+
+def _port(value):
+    """`value` as a port (a whole number from 1 to 65535), else None."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
+        return None
+    return value
+
+
+def register_editor(port) -> bool:
+    """Note that an editor serves on `port` on this computer: the file
+    <machine dir>/editors/<port>, holding the pid, written atomically. The
+    verification sandbox refuses connections to every port noted here
+    (factory_exec.profile). False, and nothing written, for a port that is
+    not one, in a test process that named no machine folder
+    (machine_escaped), or when the write fails. Never raises."""
+    if _port(port) is None or machine_escaped():
+        return False
+    target = editors_dir() / str(port)
+    tmp = target.with_name(f".{port}.{os.getpid()}.tmp")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return False
+    return True
+
+
+def unregister_editor(port) -> bool:
+    """Remove the note register_editor wrote for `port`. False when there
+    was none, it could not be removed, or in a test process that named no
+    machine folder. Never raises. A note left by an editor that was killed
+    is harmless: it closes a port nobody listens on."""
+    if _port(port) is None or machine_escaped():
+        return False
+    try:
+        (editors_dir() / str(port)).unlink()
+    except OSError:
+        return False
+    return True
+
+
+def editor_ports() -> list:
+    """The ports an editor may serve on here, sorted: EDITOR_PORT and every
+    name in <machine dir>/editors that is a whole number from 1 to 65535
+    (written without a sign or a leading zero). At most EDITORS_MAX noted
+    ports are used, the lowest first. Never raises: a folder that is missing
+    or cannot be read, and a test process that named no machine folder, give
+    EDITOR_PORT alone."""
+    found = set()
+    if not machine_escaped():
+        try:
+            names = os.listdir(editors_dir())
+        except OSError:
+            names = []
+        for name in names:
+            if name.isascii() and name.isdigit() and str(int(name)) == name \
+                    and _port(int(name)) is not None:
+                found.add(int(name))
+    return sorted({EDITOR_PORT} | set(sorted(found)[:EDITORS_MAX]))
 
 
 def machine_stopped():

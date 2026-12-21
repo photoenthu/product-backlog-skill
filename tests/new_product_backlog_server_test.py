@@ -1626,5 +1626,88 @@ class DecisionCommitTest(_Waiting):
         self.assertEqual(self.git("status", "--porcelain").strip(), "")
 
 
+
+class RunServerRegistryTest(unittest.TestCase):
+    """run_server notes its port in the machine folder while it serves, so the
+    factory's command sandbox refuses it, and removes the note when it stops.
+    Never on port 8770, 8780 or 8765: an ephemeral port, and a machine folder
+    of the test's own."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.root = Path(self.dir.name).resolve()
+        self.path = self.root / "docs" / "backlog" / "product-backlog.json"
+        self.machine = self.root / "machine"
+        env = mock.patch.dict(os.environ, {factory_store.MACHINE_ENV: str(self.machine)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def serve(self, register=None):
+        """Run run_server in a thread on an ephemeral port; (its httpd, the
+        thread, what it printed to stderr)."""
+        bound, errors = [], []
+        real_bind = server.bind_server
+
+        def bind(handler, port, host=server.HOST):
+            httpd = real_bind(handler, 0, host)         # the system's choice of port
+            bound.append(httpd)
+            return httpd
+
+        def say(*args, file=None, **kw):
+            if file is sys.stderr:
+                errors.append(" ".join(str(a) for a in args))
+
+        patches = [mock.patch.object(server, "bind_server", bind),
+                   mock.patch.object(server, "print", say, create=True)]
+        if register is not None:
+            patches.append(mock.patch.object(factory_store, "register_editor", register))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        thread = threading.Thread(target=server.run_server, args=(self.path,),
+                                  kwargs={"port": 0, "commit": False}, daemon=True)
+        thread.start()
+        deadline = time.time() + 10
+        while not bound and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(bound, "the server never bound")
+        return bound[0], thread, errors
+
+    def wait_for(self, condition):
+        deadline = time.time() + 10
+        while not condition() and time.time() < deadline:
+            time.sleep(0.02)
+        return condition()
+
+    def test_the_port_is_noted_while_it_serves_and_removed_after(self):
+        httpd, thread, errors = self.serve()
+        port = httpd.server_address[1]
+        self.assertNotIn(port, (8765, 8770, 8780))
+        note = self.machine / "editors" / str(port)
+        self.assertTrue(self.wait_for(note.exists))
+        self.assertEqual(note.read_text(), f"{os.getpid()}\n")
+        self.assertIn(port, factory_store.editor_ports())
+        httpd.shutdown()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(note.exists())
+        self.assertEqual(factory_store.editor_ports(), [8765])
+        self.assertEqual(errors, [])
+        httpd.server_close()
+
+    def test_a_note_that_cannot_be_written_is_reported_and_it_serves_anyway(self):
+        httpd, thread, errors = self.serve(register=lambda port: False)
+        port = httpd.server_address[1]
+        self.assertTrue(self.wait_for(lambda: errors))
+        self.assertEqual(len(errors), 1)
+        self.assertIn(str(port), errors[0])
+        status, body = _req("GET", f"http://127.0.0.1:{port}/api/backlog")
+        self.assertEqual(status, 200)
+        httpd.shutdown()
+        thread.join(10)
+        httpd.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

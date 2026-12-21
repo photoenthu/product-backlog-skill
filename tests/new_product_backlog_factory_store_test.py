@@ -1204,6 +1204,83 @@ class MachineStopTest(_Machine):
         self.assertEqual(store.machine_stopped()["by"], "telegram")
 
 
+class EditorRegistryTest(_Machine):
+    """The ports editors note in <machine dir>/editors, which the command
+    sandbox closes (factory_exec.profile)."""
+
+    def test_the_default_alone_with_no_folder(self):
+        self.assertEqual(store.EDITOR_PORT, 8765)
+        self.assertFalse((self.machine / "editors").exists())
+        self.assertEqual(store.editor_ports(), [8765])
+
+    def test_register_and_unregister(self):
+        self.assertTrue(store.register_editor(9100))
+        self.assertEqual((self.machine / "editors" / "9100").read_text(), f"{os.getpid()}\n")
+        self.assertTrue(store.register_editor(80))
+        self.assertTrue(store.register_editor(8765))
+        self.assertEqual(store.editor_ports(), [80, 8765, 9100])
+        self.assertEqual(sorted(os.listdir(self.machine / "editors")), ["80", "8765", "9100"])
+        self.assertTrue(store.unregister_editor(9100))
+        self.assertFalse(store.unregister_editor(9100))     # gone already
+        self.assertEqual(store.editor_ports(), [80, 8765])
+
+    def test_a_port_that_is_not_one_is_refused(self):
+        for port in (0, 65536, -1, "9100", 9100.0, True, None):
+            with self.subTest(port=port):
+                self.assertFalse(store.register_editor(port))
+                self.assertFalse(store.unregister_editor(port))
+        self.assertFalse((self.machine / "editors").exists())
+
+    def test_a_name_that_is_not_a_port_is_ignored(self):
+        folder = self.machine / "editors"
+        folder.mkdir(parents=True)
+        for name in ("9100", "abc", "0", "65536", "99999", "-5", "+80", "080", "80.5",
+                     ".9200.1.tmp", "\u0663", "1e3", " 81"):
+            (folder / name).write_text("1")
+        (folder / "9300").mkdir()                   # a folder by a port's name still counts
+        self.assertEqual(store.editor_ports(), [8765, 9100, 9300])
+
+    def test_at_most_64_noted_ports_the_lowest_first(self):
+        folder = self.machine / "editors"
+        folder.mkdir(parents=True)
+        for port in range(20000, 20100):
+            (folder / str(port)).write_text("1")
+        self.assertEqual(store.EDITORS_MAX, 64)
+        self.assertEqual(store.editor_ports(), [8765] + list(range(20000, 20064)))
+
+    def test_an_unreadable_folder_gives_the_default(self):
+        (self.machine).mkdir(parents=True)
+        (self.machine / "editors").write_text("not a folder")
+        self.assertEqual(store.editor_ports(), [8765])
+        self.assertFalse(store.register_editor(9100))   # the write fails: False, no raise
+        self.assertFalse(store.unregister_editor(9100))
+        with mock.patch.object(os, "listdir", side_effect=PermissionError("no")):
+            self.assertEqual(store.editor_ports(), [8765])
+
+
+class EditorRegistryEscapeTest(_Project):
+    """A test process that names no machine folder neither writes nor reads
+    the real editors folder."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = Path(self._dir.name).resolve() / "home"
+        self.folder = self.home / ".claude" / "product-backlog-factory" / "editors"
+        self.folder.mkdir(parents=True)
+        (self.folder / "9400").write_text("1")
+
+    def test_under_the_guard_nothing_is_written_or_read(self):
+        env = {k: v for k, v in os.environ.items() if k != store.MACHINE_ENV}
+        env["HOME"] = str(self.home)
+        env[store.NO_REAL_RUNS_ENV] = "1"
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertTrue(store.machine_escaped())
+            self.assertFalse(store.register_editor(9100))
+            self.assertFalse(store.unregister_editor(9400))
+            self.assertEqual(store.editor_ports(), [8765])
+        self.assertEqual(sorted(os.listdir(self.folder)), ["9400"])
+
+
 class MachineStopEscapeTest(_Project):
     """A test process that names no machine folder never reads the real one.
     HOME points at a temporary folder holding a stop file, so a read would show."""
