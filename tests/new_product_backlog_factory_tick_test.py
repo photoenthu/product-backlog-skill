@@ -1,10 +1,13 @@
 """factory.tick: admission, the daily probe, recovery, upkeep and the stage
-engine. No real run is ever started: every test hands tick a fake runner."""
+engine. No real run is ever started: every test hands tick a fake runner, or
+the real runner with a fake binary that only sleeps."""
 import contextlib
 import copy
 import io
 import json
 import os
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -4979,7 +4982,9 @@ class TelegramReadTest(Project):
         self.fake.push_message(4242, 4242, "/stop")
 
         def during(current, on_heartbeat):
-            for seconds in (61, 125, 300):
+            # Inside the probe's limit and grace (120 + 120 s): past it, the
+            # wall clock would interrupt the run.
+            for seconds in (61, 125, 200):
                 current[0] = NOW + timedelta(seconds=seconds)
                 on_heartbeat()
 
@@ -5303,6 +5308,325 @@ class TelegramSendTest(Project):
         self.assertEqual(self.state()["notified"]["error"], "sending failed (ValueError)")
         raw = "".join(p.read_text() for p in store.factory_dir(self.path).glob("events-*"))
         self.assertNotIn(TELEGRAM_TOKEN, raw + err.getvalue())
+
+
+# ------------------------------------- prepare, NotNow and interrupted runs ----
+
+LATE_WINDOW = [{"days": ["mon"], "start": "15:20", "end": "16:00", "tz": "UTC"}]  # NOW is 15:00
+SLEEPING_CLAUDE = "#!{python}\nimport time\ntime.sleep(60)\n"
+
+
+def preparing(prepare, base=None):
+    """`base` (a handler) with a prepare."""
+    return dict(base or handler(), prepare=prepare)
+
+
+class Clocked(Engine):
+    """A tick whose clock the test moves while it runs."""
+
+    @contextlib.contextmanager
+    def moving_clock(self, start=NOW):
+        current = [start]
+        with mock.patch.object(store, "now_utc", lambda: current[0]):
+            yield current
+
+    def clocked_tick(self, runner, stages=None, jobs=None):
+        return factory.tick(self.path, runner=runner, stages=stages or {}, jobs=jobs or {})
+
+    def finished(self):
+        return self.of_type("run-finished")
+
+
+class PrepareTest(Clocked):
+    def test_a_prepare_that_returns_lets_the_run_go_on(self):
+        seen = []
+
+        def prepare(item, cfg, ctx):
+            seen.append(dict(ctx, item=item["id"], attempts=cfg["maxAttempts"],
+                             existed=ctx["runDir"].exists()))
+            ctx["spec"]["prompt"] = "changed"           # a copy: changes nothing
+            ctx["check"]()                              # nothing stops it
+
+        result = self.tick(self.writes(), stages={"groom": preparing(prepare)})
+        self.assertEqual(result["result"], "ok")
+        ctx = seen[0]
+        self.assertEqual((ctx["item"], ctx["attempts"], ctx["existed"]), (self.a, 2, False))
+        self.assertIsInstance(ctx["runDir"], Path)
+        self.assertEqual(ctx["runDir"], Path(self.specs[0]["resultPath"]).parent)
+        self.assertEqual(ctx["run"], ctx["runDir"].name)
+        self.assertEqual(ctx["root"], self.root)
+        self.assertTrue(callable(ctx["check"]))
+        self.assertTrue(self.specs[0]["prompt"].startswith(f"groom {self.a}"))
+        self.assertEqual(self.factory_of(self.a)["stage"], "triage")
+
+    def test_not_now_is_a_refusal_logged_once_and_never_an_attempt(self):
+        asked = []
+
+        def prepare(item, cfg, ctx):
+            asked.append(item["id"])
+            raise factory.NotNow("workspace", "the remote could not be reached")
+
+        stages = {"groom": preparing(prepare, dict(handler(), input=lambda *a: {"x": 1}))}
+        for i in range(3):
+            result = self.tick(self.writes(), stages=stages, now=NOW + timedelta(minutes=10 * i))
+            self.assertEqual(result, {"outcome": "workspace",
+                                      "detail": "the remote could not be reached"})
+        self.assertEqual(asked, [self.a] * 3)
+        self.assertEqual(self.types().count("tick-refused"), 1)
+        self.assertNotIn("run-started", self.types())
+        self.assertEqual(self.specs, [])
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        self.assertFalse(store.runs_dir(self.path).exists())
+        state = self.state()
+        self.assertIsNone(state["run"])
+        self.assertEqual((state["refused"]["check"], state["lastOutcome"]),
+                         ("workspace", "workspace"))
+        # The machine's slot is given back and the queue is left clean.
+        queue = json.loads((self.machine_dir / "queue.json").read_text())
+        self.assertEqual((queue["waiting"], queue["running"]), ({}, {}))
+
+    def test_a_refusal_clears_once_prepare_passes(self):
+        refuse = [True]
+
+        def prepare(item, cfg, ctx):
+            if refuse[0]:
+                raise factory.NotNow("workspace", "not yet")
+
+        stages = {"groom": preparing(prepare)}
+        self.assertEqual(self.tick(self.writes(), stages=stages)["outcome"], "workspace")
+        refuse[0] = False
+        later = self.tick(self.writes(), stages=stages, now=NOW + timedelta(minutes=10))
+        self.assertEqual(later["result"], "ok")
+        self.assertIsNone(self.state()["refused"])
+
+    def test_a_prepare_that_raises_is_a_failed_attempt(self):
+        def prepare(item, cfg, ctx):
+            raise ValueError("the clone failed")
+
+        result = self.tick(self.writes(), stages={"groom": preparing(prepare)})
+        self.assertEqual(result, {"outcome": "idle"})
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["attempts"], state["lastError"]),
+                         ("groom", {"groom": 1}, "prepare raised: ValueError: the clone failed"))
+        self.assertEqual(self.specs, [])
+        self.assertIsNone(self.state()["run"])
+        self.assertEqual(list(store.runs_dir(self.path).glob("*")), [])
+
+    def test_a_not_now_without_a_name_or_a_detail_is_a_failed_attempt(self):
+        for check, detail in (("", "why"), ("x", ""), (None, "why"), ("x", 5), ("   ", "why")):
+            with self.subTest(check=check, detail=detail):
+                data = core.load(self.path)
+                core.set_factory(data, self.a, {"stage": "groom", "attempts": {},
+                                                "stageSince": "2026-12-14T00:00:00Z"})
+                core.save(self.path, data)
+
+                def prepare(item, cfg, ctx, _c=check, _d=detail):
+                    raise factory.NotNow(_c, _d)
+
+                result = self.tick(self.writes(), stages={"groom": preparing(prepare)})
+                self.assertEqual(result, {"outcome": "idle"})
+                state = self.factory_of(self.a)
+                self.assertEqual(state["attempts"], {"groom": 1})
+                self.assertTrue(state["lastError"].startswith("prepare raised: NotNow"),
+                                state["lastError"])
+
+    def test_a_prepare_may_make_the_working_directory(self):
+        folder = self.root.parent / (self.root.name + "-work") / "repo"
+        self.addCleanup(shutil.rmtree, folder.parent, True)
+
+        def prepare(item, cfg, ctx):
+            folder.mkdir(parents=True)
+
+        stages = {"groom": preparing(prepare, with_spec(cwd=str(folder)))}
+        result = self.tick(self.writes(), stages=stages)
+        self.assertEqual(result["result"], "ok")
+        self.assertEqual(self.specs[0]["cwd"], str(folder))
+
+    def test_a_working_directory_prepare_did_not_make_is_a_failed_attempt(self):
+        stages = {"groom": preparing(lambda item, cfg, ctx: None,
+                                     with_spec(cwd=str(self.root / "nowhere")))}
+        self.assertEqual(self.tick(self.writes(), stages=stages), {"outcome": "idle"})
+        state = self.factory_of(self.a)
+        self.assertEqual((state["attempts"], state["lastError"]),
+                         ({"groom": 1}, "prepare left no working directory"))
+        self.assertEqual(self.specs, [])
+
+    def test_without_prepare_a_missing_working_directory_still_fails_at_spec_time(self):
+        stages = {"groom": with_spec(cwd=str(self.root / "nowhere"))}
+        self.assertEqual(self.tick(self.writes(), stages=stages)["outcome"], "idle")
+        self.assertEqual(self.factory_of(self.a)["lastError"],
+                         "spec names a working directory that does not exist")
+
+    def test_check_refuses_under_the_projects_stop(self):
+        def prepare(item, cfg, ctx):
+            store.set_stop(self.path, "test", NOW)
+            ctx["check"]()
+
+        result = self.tick(self.writes(), stages={"groom": preparing(prepare)})
+        self.assertEqual(result["outcome"], "stopped")
+        self.assertEqual(result["detail"], factory.stop_summary(store.stopped(self.path)))
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        self.assertEqual(self.specs, [])
+
+    def test_check_refuses_under_the_stop_for_every_factory(self):
+        def prepare(item, cfg, ctx):
+            store.set_machine_stop("telegram", NOW)
+            ctx["check"]()
+
+        result = self.tick(self.writes(), stages={"groom": preparing(prepare)})
+        self.assertEqual(result["outcome"], "stopped")
+        self.assertIn("every factory", result["detail"])
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+
+    def test_check_refuses_once_a_blackout_window_is_open_and_reads_the_clock_itself(self):
+        self.configure(blackout=LATE_WINDOW)
+
+        with self.moving_clock() as current:
+            def prepare(item, cfg, ctx):
+                ctx["check"]()                      # 15:00: still outside
+                current[0] = NOW + timedelta(minutes=21)
+                ctx["check"]()
+
+            result = self.clocked_tick(self.writes(), stages={"groom": preparing(prepare)})
+        self.assertEqual(result, {"outcome": "blackout",
+                                  "detail": "in a blackout window until 2026-12-14T16:00:00Z"})
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        self.assertEqual(self.specs, [])
+
+    def test_a_job_and_the_probe_never_ask_prepare(self):
+        asked = []
+        jobs = {"prioritize": dict(a_job(), prepare=lambda *a: asked.append(a))}
+        self.assertEqual(self.tick(self.writes(), jobs=jobs)["result"], "ok")
+        self.configure(probe=store.DEFAULT_CONFIG["probe"])
+        self.assertEqual(self.tick(self.writes(), now=NOW + timedelta(minutes=10))["stage"],
+                         "probe")
+        self.assertEqual(asked, [])
+
+
+class InterruptTest(Clocked):
+    def sleeping_binary(self):
+        fake = self.root.parent / (self.root.name + "-claude")
+        fake.write_text(SLEEPING_CLAUDE.replace("{python}", sys.executable))
+        fake.chmod(0o755)
+        self.addCleanup(fake.unlink)
+        return fake
+
+    def test_a_run_whose_time_limit_passed_by_the_wall_clock_is_interrupted(self):
+        fake = self.sleeping_binary()
+        pids = []
+        with self.moving_clock() as current:
+            def runner(spec, on_start=None, on_heartbeat=None):
+                self.specs.append(spec)
+
+                def started(pid):
+                    pids.append(pid)
+                    on_start(pid)
+                    # The computer slept: the wall clock moved, the monotonic one did not.
+                    current[0] = NOW + timedelta(seconds=900 + factory.WALL_GRACE_SECONDS + 1)
+
+                return factory_runner.run(spec, on_start=started, on_heartbeat=on_heartbeat,
+                                          heartbeat_seconds=0.1)
+
+            with mock.patch.object(factory, "KILL_GRACE_SECONDS", 0.5):
+                result = self.clocked_tick(runner, stages={"groom": with_spec(binary=str(fake))})
+        self.assertEqual((result["outcome"], result["result"]), ("ran", "interrupted"))
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(pids[0], 0)                   # nothing of its group is left
+        self.assertEqual(self.factory_of(self.a), {
+            "stage": "groom", "stageSince": "2026-12-14T00:00:00Z", "attempts": {}})
+        finished = self.finished()[-1]
+        self.assertEqual((finished["outcome"], finished["error"]),
+                         ("interrupted", "its time limit passed while the computer slept"))
+        self.assertNotIn("stage-failed", self.types())
+        state = self.state()
+        self.assertIsNone(state["run"])
+        self.assertIsNone(state["suspect"])
+
+    def test_the_wall_clock_within_the_grace_does_not_interrupt(self):
+        with self.moving_clock() as current:
+            def during(spec, on_start, on_heartbeat):
+                Path(spec["resultPath"]).write_text(json.dumps({"verdict": "stands"}))
+                current[0] = NOW + timedelta(seconds=900 + factory.WALL_GRACE_SECONDS)
+                on_heartbeat()
+
+            result = self.clocked_tick(self.runner(during=during), stages={"groom": handler()})
+        self.assertEqual(result["result"], "ok")
+
+    def test_a_blackout_window_that_opens_during_the_run_interrupts_it(self):
+        self.configure(blackout=LATE_WINDOW)
+        with self.moving_clock() as current:
+            def during(spec, on_start, on_heartbeat):
+                on_start(4242)                      # not a real run: nothing is signalled
+                Path(spec["resultPath"]).write_text(json.dumps({"verdict": "stands"}))
+                current[0] = NOW + timedelta(minutes=20, seconds=30)
+                on_heartbeat()
+
+            # 1150 s: admitted at 15:00 (ends before 15:20), and at 15:20:30 the
+            # wall clock is still inside the run's limit and grace.
+            result = self.clocked_tick(self.runner(during=during),
+                                       stages={"groom": with_spec(timeoutSeconds=1150)})
+        self.assertEqual(result["result"], "interrupted")
+        self.assertEqual(self.factory_of(self.a), {
+            "stage": "groom", "stageSince": "2026-12-14T00:00:00Z", "attempts": {}})
+        finished = self.finished()[-1]
+        self.assertEqual((finished["outcome"], finished["error"]),
+                         ("interrupted", "a blackout window opened"))
+        self.assertNotIn("stage-advanced", self.types())
+
+    def test_an_interrupted_job_run_counts_no_attempt_for_the_day(self):
+        with self.moving_clock() as current:
+            def during(spec, on_start, on_heartbeat):
+                Path(spec["resultPath"]).write_text(json.dumps({"verdict": "stands"}))
+                current[0] = NOW + timedelta(seconds=600 + factory.WALL_GRACE_SECONDS + 1)
+                on_heartbeat()
+
+            result = self.clocked_tick(self.runner(during=during), jobs={"prioritize": a_job()})
+        self.assertEqual((result["stage"], result["result"]), ("prioritize", "interrupted"))
+        record = self.state()["daily"].get("prioritize") or {}
+        self.assertEqual(record.get("attempts", 0), 0)
+        self.assertNotEqual(record.get("outcome"), "ok")
+        self.assertEqual(self.of_type("prioritize-proposed"), [])
+
+    def test_an_interrupted_probe_records_no_verdict(self):
+        self.configure(probe=store.DEFAULT_CONFIG["probe"])
+        with self.moving_clock() as current:
+            def during(spec, on_start, on_heartbeat):
+                current[0] = NOW + timedelta(seconds=spec["timeoutSeconds"]
+                                             + factory.WALL_GRACE_SECONDS + 1)
+                on_heartbeat()
+
+            result = self.clocked_tick(self.runner(during=during))
+        self.assertEqual((result["stage"], result["result"]), ("probe", "interrupted"))
+        state = self.state()
+        self.assertIsNone(state["probe"])
+        self.assertIsNone(state["lastProbeDay"])
+        self.assertIsNone(state["hold"])
+
+    def test_terminated_records_the_run_as_interrupted_and_propagates(self):
+        def during(spec, on_start, on_heartbeat):
+            on_start(4242)
+            raise factory.Terminated()
+
+        with self.assertRaises(factory.Terminated):
+            self.tick(self.runner(during=during), stages={"groom": handler()})
+        state = self.state()
+        self.assertIsNone(state["run"])
+        self.assertEqual(state["lastOutcome"], "error")
+        finished = self.finished()[-1]
+        self.assertEqual((finished["outcome"], finished["error"], finished["item"]),
+                         ("interrupted", "the launcher was told to end", self.a))
+        self.assertEqual(self.factory_of(self.a), {
+            "stage": "groom", "stageSince": "2026-12-14T00:00:00Z", "attempts": {}})
+        # The tick lock and the machine's slot were given back.
+        later = self.tick(self.writes(), stages={"groom": handler()},
+                          now=NOW + timedelta(minutes=10))
+        self.assertEqual(later["result"], "ok")
+        self.assertEqual(self.of_type("run-abandoned"), [])
+
+    def test_a_tick_keeps_the_default_sigterm_handler(self):
+        before = signal.getsignal(signal.SIGTERM)
+        self.tick(self.writes(), stages={"groom": handler()})
+        self.assertIs(signal.getsignal(signal.SIGTERM), before)
 
 
 if __name__ == "__main__":

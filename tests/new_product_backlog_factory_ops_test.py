@@ -297,6 +297,129 @@ class StopTest(Project):
         child.wait()
 
 
+# A tick in its own process, as launchd runs it. The real stage registry would
+# ask the real handlers, so the driver hands tick a stand-in whose spec names a
+# fake binary; and it ends the way backlog.py's `factory tick` does.
+SIGTERM_DRIVER = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import factory
+path, binary = sys.argv[2], sys.argv[3]
+handler = {
+    "spec": lambda item, cfg, result_path: {
+        "prompt": "groom " + item["id"], "model": "opus", "maxTurns": 5,
+        "maxBudgetUsd": 1, "timeoutSeconds": 600, "tools": "Read", "binary": binary},
+    "validate": lambda result, item: [],
+    "next": lambda item, result: "triage",
+}
+factory.install_sigterm()
+try:
+    factory.tick(path, stages={"groom": handler}, jobs={})
+except factory.Terminated:
+    print("factory: ended by SIGTERM", file=sys.stderr)
+    sys.exit(143)
+"""
+# A stand-in for claude that starts a child in its own group, says both pids
+# and sleeps. Never the real binary.
+SLEEPING_CLAUDE = """#!{python}
+import os, subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+with open("fake.pid.tmp", "w") as f:
+    f.write("%d %d" % (os.getpid(), child.pid))
+os.rename("fake.pid.tmp", "fake.pid")
+time.sleep(60)
+"""
+
+
+def _gone(pid) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
+class SigtermTest(Project):
+    def test_install_sigterm_raises_terminated_once(self):
+        previous = factory.install_sigterm()
+        try:
+            with self.assertRaises(factory.Terminated):
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(5)
+            # A second one, while the run is being recorded, changes nothing.
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(0.2)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+
+    def test_terminated_is_not_an_exception(self):
+        self.assertTrue(issubclass(factory.Terminated, BaseException))
+        self.assertFalse(issubclass(factory.Terminated, Exception))
+
+    def test_a_tick_sent_sigterm_ends_its_run_and_records_it(self):
+        cfg = store.load_config(self.path)
+        cfg.update(enabled=True, probe=dict(cfg["probe"], enabled=False))
+        cfg["stages"]["groom"]["mode"] = "on"
+        store.save_config(self.path, cfg)
+        a = self.add("A")
+        data = core.load(self.path)
+        core.set_factory(data, a, {"stage": "groom", "stageSince": "2026-12-14T00:00:00Z",
+                                   "attempts": {}})
+        core.save(self.path, data)
+        fake = self.root / "fake-claude"
+        fake.write_text(SLEEPING_CLAUDE.replace("{python}", sys.executable))
+        fake.chmod(0o755)
+        driver = self.root / "driver.py"
+        driver.write_text(SIGTERM_DRIVER)
+        env = dict(os.environ, BACKLOG_FACTORY_NO_REAL_RUNS="1",
+                   BACKLOG_FACTORY_MACHINE_DIR=str(self.root / "machine"),
+                   BACKLOG_FACTORY_WORK_DIR=str(self.root / "work"))
+        proc = subprocess.Popen([sys.executable, str(driver), str(SCRIPTS), str(self.path),
+                                 str(fake)], env=env, stderr=subprocess.PIPE, text=True)
+        pids = []
+
+        def cleanup():
+            for pid in pids:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate()
+
+        self.addCleanup(cleanup)
+        noted = self.root / "fake.pid"
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            run = store.load_state(self.path).get("run") or {}
+            if noted.exists() and run.get("pid"):
+                break
+            time.sleep(0.05)
+        leader, child = (int(p) for p in noted.read_text().split())
+        pids.append(leader)
+        self.assertEqual(store.load_state(self.path)["run"]["pid"], leader)
+        proc.send_signal(signal.SIGTERM)
+        _, err = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 143, err)
+        self.assertIn("factory: ended by SIGTERM", err)
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(leader, 0)                    # nothing of the fake's group is left
+        deadline = time.time() + 5
+        while not _gone(child) and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(_gone(child))
+        state = store.load_state(self.path)
+        self.assertIsNone(state["run"])
+        finished = [e for e in events.recent(self.path, 50) if e["type"] == "run-finished"]
+        self.assertEqual([(e["outcome"], e["error"]) for e in finished],
+                         [("interrupted", "the launcher was told to end")])
+        self.assertEqual(self.item(a)["factory"]["attempts"], {})
+
+
 class StageTest(Project):
     def test_set_stage_enters_moves_and_unparks(self):
         a = self.add("A")

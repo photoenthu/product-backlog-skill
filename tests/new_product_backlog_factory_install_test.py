@@ -138,6 +138,11 @@ class PlistTest(Project):
         self.assertIs(job["RunAtLoad"], False)
         plistlib.dumps(job)                                  # it serialises
 
+    def test_the_tick_job_runs_at_standard_priority(self):
+        # Background throttles a build and its tests; the reader stays Background.
+        self.assertEqual(install.plist(self.path)["ProcessType"], "Standard")
+        self.assertEqual(install.reader_plist(self.path)["ProcessType"], "Background")
+
     def test_defaults_point_at_this_checkout(self):
         job = install.plist(self.path)
         python = job["ProgramArguments"][0]
@@ -288,6 +293,21 @@ class DoctorTest(DoctorBase):
         check = self.doctor()["launchd"]
         self.assertFalse(check["ok"])
         self.assertIn("older version", check["detail"])
+
+    def test_a_job_installed_at_background_priority_is_out_of_date(self):
+        for value in ("Background", "Adaptive", None):
+            with self.subTest(value=value):
+                target = self.installed()
+                job = plistlib.loads(target.read_bytes())
+                if value is None:
+                    del job["ProcessType"]
+                else:
+                    job["ProcessType"] = value
+                target.write_bytes(plistlib.dumps(job))
+                check = self.doctor()["launchd"]
+                self.assertFalse(check["ok"])
+                self.assertIn("older version", check["detail"])
+                self.assertTrue(check["detail"].endswith("install it again"), check["detail"])
 
     def test_a_missing_or_outdated_launcher_file(self):
         self.installed()

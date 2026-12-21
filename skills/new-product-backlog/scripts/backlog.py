@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -460,11 +461,20 @@ def _factory(args, path: Path) -> int:
     action = args.action
 
     if action == "tick":
+        # SIGTERM (launchd unloading the job, say) ends the run and records it
+        # as interrupted instead of leaving it to the next tick's recovery.
+        previous = factory.install_sigterm()
         try:
             result = factory.tick(path)
+        except factory.Terminated:
+            print("factory: ended by SIGTERM", file=sys.stderr)
+            return 143
         except OSError as e:                # unattended: one line for launchd's log
             print(f"error: {e}", file=sys.stderr)
             return 1
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGTERM, previous)
         if result["outcome"] == "ran":      # quiet otherwise: launchd logs every line
             print(json.dumps(result))
         return 0

@@ -1,7 +1,10 @@
 """`backlog.py factory ...` as a subprocess. No test here switches the factory
 on and then ticks, because that would start a real probe run."""
+import contextlib
+import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -101,6 +104,33 @@ class FactoryCliTest(_Cli):
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stderr.strip().splitlines(), [f"error: no backlog at {gone}"])
         self.assertFalse(gone.parent.exists())
+
+    def test_tick_handles_sigterm_and_ends_with_143(self):
+        installed = []
+
+        def install():
+            installed.append(True)
+            return signal.getsignal(signal.SIGTERM)
+
+        err = io.StringIO()
+        with mock.patch.object(factory, "install_sigterm", side_effect=install), \
+                mock.patch.object(factory, "tick", side_effect=factory.Terminated()), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = backlog.main(["factory", "tick", str(self.path)])
+        self.assertEqual(code, 143)
+        self.assertEqual(installed, [True])
+        self.assertEqual(err.getvalue(), "factory: ended by SIGTERM\n")
+
+    def test_the_handler_is_installed_before_the_tick(self):
+        order = []
+        with mock.patch.object(factory, "install_sigterm",
+                               side_effect=lambda: order.append("install")
+                               or signal.getsignal(signal.SIGTERM)), \
+                mock.patch.object(factory, "tick",
+                                  side_effect=lambda path: order.append("tick")
+                                  or {"outcome": "idle"}):
+            self.assertEqual(backlog.main(["factory", "tick", str(self.path)]), 0)
+        self.assertEqual(order, ["install", "tick"])
 
     def test_status_names_the_machine_stop_beside_the_projects_own(self):
         self.ok("enable")                                   # enable and status only: no tick

@@ -40,6 +40,7 @@ import prioritize
 LABEL_PREFIX = "com.product-backlog.factory."
 _SYSTEM_PATH = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin",
                 "/usr/sbin", "/sbin")
+TICK_PROCESS_TYPE = "Standard"      # the tick job's; doctor reports a job with any other
 
 
 LAUNCHER_VERSION = 1
@@ -245,7 +246,8 @@ def plist(backlog_path, tick_minutes: int = 10, script=None, python=None, claude
         "EnvironmentVariables": job_env(claude),
         "StandardOutPath": log,
         "StandardErrorPath": log,
-        "ProcessType": "Background",
+        # Standard, not Background: Background throttles a build and its tests.
+        "ProcessType": TICK_PROCESS_TYPE,
         "RunAtLoad": False,
     }
 
@@ -629,6 +631,9 @@ def _check_job(add, run, path, cfg, target, home=None) -> None:
         add("launchd", False, "the job was installed by an older version; install it again")
     elif launcher_text is None or f"LAUNCHER_VERSION = {LAUNCHER_VERSION}\n" not in launcher_text:
         add("launchd", False, "the launcher file is missing or out of date; install it again")
+    elif installed.get("ProcessType") != TICK_PROCESS_TYPE:
+        add("launchd", False, "the job was installed by an older version (it does not run "
+                              "at standard priority); install it again")
     elif len(args) < 4:
         add("launchd", False, "the job's arguments are incomplete; install it again")
     elif choose_copy(args[3], home) is None:
