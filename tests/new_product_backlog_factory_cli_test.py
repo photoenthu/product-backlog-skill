@@ -657,7 +657,9 @@ class FactoryReviewCliTest(_Cli):
 
 SINCE = "2026-12-18T10:00:00Z"
 RAISED = "2026-12-18T10:00:00Z"
-DEADLINE = "2026-12-20T10:00:00Z"
+# Far ahead on purpose: the command line reads the real clock, and a deadline
+# that had passed would turn "not yet due" cases into "overdue" ones.
+DEADLINE = "2099-12-20T10:00:00Z"
 FORMATS = [{"key": "a", "label": "CSV", "leadsTo": "Spreadsheets open it."},
            {"key": "b", "label": "JSON", "leadsTo": "Scripts read it."}]
 ASSUMED = {"question": "Where does the export live?", "answer": "Beside the report module.",
