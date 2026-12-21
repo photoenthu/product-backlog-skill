@@ -27,7 +27,9 @@ code that a test can drive with a fake.
      the configured probe model
   5. refuse while the factory is on hold, except for the probe that can end
      the hold (with the probe switched off, an item run stands in for it
-     once the probe would have been due)
+     once the probe would have been due). A stage done by code (a handler
+     with `run`, factory_exec.py) uses no model: no hold, no budget and no
+     meter reading apply to it
   6. refuse if a blackout window is open, or would open during the run
   7. for an item or a job: refuse if the account's reserve is reached, or
      the project's share of it is spent (factory_governor.py)
@@ -70,6 +72,7 @@ from pathlib import Path
 import core
 import factory_decisions as decisions
 import factory_events as events
+import factory_exec
 import factory_intake as intake
 import factory_governor as governor
 import factory_machine as machine
@@ -102,11 +105,13 @@ HANDLER_KEYS = core.FACTORY_RECORD_KEYS     # factory keys a handler's next may 
 HANDLER_EDITS = ("name", "description", "dependencies", "notes", "status", "artifacts")
 STAGE_KEYS = ("lastError", "parkedFrom", "parkedReason", "review")   # cleared on leaving a stage
 MAX_RESULT_BYTES = 256 * 1024   # a stage result, as a file or as compact JSON
+CODE_LIMIT_MIN = 30             # seconds: the shortest time limit a stage done by code may ask
+CODE_LIMIT_MAX = 14_400         # and the longest (4 hours)
 
 STAGES: dict = factory_stages.STAGES    # the production registry lives there
 """Stage name -> handler, registered in factory_stages.py. A stage whose
 mode in cfg["stages"] is off has no handler for the tick, so its items wait.
-A handler is a dict of three callables and three optional keys:
+A handler is a dict of three callables and some optional keys:
 
   "spec":     (item: dict, cfg: dict, result_path: Path) -> dict
               The run to start: prompt, model, maxTurns, maxBudgetUsd,
@@ -119,6 +124,23 @@ A handler is a dict of three callables and three optional keys:
               settings) and inputCopy (an absolute path inside cwd where a
               copy of input.json is written; outside it, or not writable, is
               a failed attempt with no run).
+              A stage done by code gives "run" and "limit" in its place
+              (below); a handler with both spec and run, or with neither,
+              is a failed attempt of its item.
+  "run":      (item, cfg, ctx) -> dict, for a stage done by code. Started
+              where a model run would be, after the same checks less the
+              hold and the budget (it uses no model), with the same run
+              record (model and capUsd null), events (no model, no cost)
+              and stop switch. ctx is the context below plus "runDir" (a
+              Path, made), "mark" (the run's session id, which
+              factory_exec.run puts on each command's command line),
+              "on_start" (call it with each command's pid), "on_heartbeat"
+              and "deadline" (a time.monotonic value). What it returns is
+              the stage result, judged by validate. factory_exec.TimedOut
+              is a timeout, anything else it raises a failed attempt.
+  "limit":    (item, cfg) -> seconds, with "run": the stage's time limit, a
+              whole number from CODE_LIMIT_MIN to CODE_LIMIT_MAX. One that
+              raises or is out of range is a failed attempt.
   "result":   optional. "structured": the result is the run's
               structured_output (the spec sets jsonSchema). Absent: the
               prompt must tell the skill to write its result as JSON to
@@ -648,8 +670,9 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
     if work is None:
         state["refused"] = None
         return {"outcome": "idle"}
+    code = work.get("code") is True     # a stage done by code: no model, no hold, no budget
     hold = state.get("hold")
-    if hold is not None and not _passes_hold(cfg, hold, work, now):
+    if hold is not None and not code and not _passes_hold(cfg, hold, work, now):
         return _refuse(path, state, now, "hold", f"{hold.get('kind')}: {hold.get('detail')}")
     block = windows.blocks(cfg["blackout"], now, work["spec"]["timeoutSeconds"])
     if block is not None:
@@ -658,7 +681,7 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
         else:
             detail = "a blackout window opens at " + store.iso(block["startsAt"])
         return _refuse(path, state, now, "blackout", detail)
-    if work["kind"] != "probe":
+    if work["kind"] != "probe" and not code:
         refused = _budget(path, cfg, state, now, work)
         if refused is not None:
             return refused
@@ -801,7 +824,8 @@ def _probe_due(cfg, state, now, item_work) -> bool:
     replaces the daily one. Otherwise: once a day, and before an item whose
     governing readings are stale, unless a probe ran lately (a meter that
     cannot be read must not keep the queue waiting). An unexplained failure
-    waiting for its verdict (state["suspect"]) makes it due at once."""
+    waiting for its verdict (state["suspect"]) makes it due at once. Work
+    done by code uses no model, so it never needs a fresh reading."""
     if state.get("suspect"):
         return True
     hold = state.get("hold")
@@ -809,7 +833,7 @@ def _probe_due(cfg, state, now, item_work) -> bool:
         return _hold_probe_due(hold, now)
     if state.get("lastProbeDay") != store.iso(now)[:10]:
         return True
-    if item_work is None or hold is not None:
+    if item_work is None or hold is not None or item_work.get("code") is True:
         return False
     meter, model = item_work["meter"], item_work["spec"]["model"]
     max_age = cfg["governor"]["meterMaxAgeMinutes"]
@@ -911,18 +935,26 @@ def _next_item(path, cfg, now, stages, state=None):
             continue
         run_id = _run_id(now, stage, item["id"])
         result_path = store.runs_dir(path) / run_id / "result.json"
-        # A handler with prepare may make its working folder there.
-        spec, why = _checked_spec(lambda: handler["spec"](item, cfg, result_path), handler,
-                                  cwd_later="prepare" in handler)
+        code = "run" in handler or "spec" not in handler
+        if code:
+            spec, why = _code_spec(handler, item, cfg)
+        else:
+            # A handler with prepare may make its working folder there.
+            spec, why = _checked_spec(lambda: handler["spec"](item, cfg, result_path), handler,
+                                      cwd_later="prepare" in handler)
         if why is not None:         # a handler is foreign code: its failure is the item's
             _item_failed(path, cfg, stage, item["id"], why, now, state)
             data = core.load(path)
             continue
-        spec.setdefault("cwd", str(_project_root(path)))
-        spec["resultPath"] = str(result_path)
-        return {"kind": "item", "stage": stage, "item": item["id"], "runId": run_id,
+        work = {"kind": "item", "stage": stage, "item": item["id"], "runId": run_id,
                 "handler": handler, "resultPath": str(result_path), "spec": spec,
                 "row": item, "data": data}
+        if code:
+            work["code"] = True
+        else:
+            spec.setdefault("cwd", str(_project_root(path)))
+            spec["resultPath"] = str(result_path)
+        return work
     return None
 
 
@@ -952,6 +984,28 @@ def _shortcut(path, cfg, handler, item, data, now, state=None) -> bool:
     note = _settle(path, cfg, work, "ok", None, None, now)[2]
     _announce(path, note, item_id, stage, now, state)
     return True
+
+
+def _code_spec(handler, item, cfg):
+    """(spec, None) for a stage done by code, else (None, why): the handler
+    gives both spec and run, or neither, has no limit, or its limit raised
+    or is not a whole number of seconds in range. The spec carries what
+    admission reads: the time limit, and no model and no cap."""
+    if "spec" in handler and "run" in handler:
+        return None, "a handler gives both spec and run"
+    if "run" not in handler:
+        return None, "a handler gives neither spec nor run"
+    if "limit" not in handler:
+        return None, "a stage done by code needs a limit"
+    try:                            # a copy: a handler is foreign code
+        seconds = handler["limit"](copy.deepcopy(item), cfg)
+    except Exception as e:
+        return None, f"limit raised: {type(e).__name__}: {e}"
+    if not (isinstance(seconds, int) and not isinstance(seconds, bool)
+            and CODE_LIMIT_MIN <= seconds <= CODE_LIMIT_MAX):
+        return None, (f"limit must be a whole number of seconds from {CODE_LIMIT_MIN} "
+                      f"to {CODE_LIMIT_MAX}")
+    return {"timeoutSeconds": seconds, "model": None, "maxBudgetUsd": None}, None
 
 
 def _item_failed(path, cfg, stage, item_id, why, now, state=None) -> None:
@@ -1124,95 +1178,16 @@ def _prepare(path, cfg, clock, work, now):
 
 
 def _run(path, cfg, state, runner, clock, work, now) -> dict:
-    spec = dict(work["spec"])
-    settings_json = spec.pop("settingsJson", None)     # the runner gets its path instead
-    spec["sessionId"] = factory_runner.new_session_id()
+    """Start the admitted work and settle it. What a model run and a stage
+    done by code share is in _begin (before) and _finished_run (after); a
+    stage done by code goes to _run_code, which has no governor's part."""
+    begun, early = _begin(path, cfg, state, clock, work, now)
+    if early is not None:
+        return early
+    spec, on_start, on_heartbeat = begun
+    if work.get("code") is True:
+        return _run_code(path, cfg, state, clock, work, now, spec, on_start, on_heartbeat)
     is_item, is_job = work["kind"] == "item", work["kind"] == "job"
-    if is_item and "prepare" in work["handler"]:
-        # After every admission check and inside the machine's run slot, before
-        # input and before the run folder exists. A refusal is no attempt and
-        # leaves the standing refusal as it was, so a repeated one is one line.
-        refusal, why = _prepare(path, cfg, clock, work, now)
-        if refusal is not None:
-            return _refuse(path, state, clock(), refusal.check, refusal.detail)
-        if why is None and not os.path.isdir(spec["cwd"]):
-            why = "prepare left no working directory"
-        if why is not None:
-            _admitted(state, work)
-            _item_failed(path, cfg, work["stage"], work["item"], why, now, state)
-            return {"outcome": "idle"}
-    _admitted(state, work)
-    if is_item or is_job:
-        # Asked only now, after every admission check, so a refused tick
-        # stays cheap. Before the folder and the run record: an input that
-        # fails is the item's (or the job's) failed attempt, with no run and
-        # nothing left behind, and the tick ends here. So is an inputCopy
-        # that is outside the run's working folder or cannot be written.
-        payload, why = _prepared_input(path, cfg, work, now, state)
-        copy_to = None
-        if why is None and payload is not None and "inputCopy" in spec:
-            copy_to, why = _input_copy_target(spec["inputCopy"], spec["cwd"])
-        folder = Path(work["resultPath"]).parent
-        if why is None:
-            # Made only now, so a refused tick leaves no empty folder and no
-            # input behind. An input or settings file that cannot be written
-            # fails the tick.
-            folder.mkdir(parents=True, exist_ok=True)
-            if payload is not None:
-                store.write_json(folder / "input.json", payload)
-                if copy_to is not None:
-                    why = _write_input_copy(folder / "input.json", copy_to)
-                    if why is not None:
-                        shutil.rmtree(folder, ignore_errors=True)
-        if why is not None:
-            if is_job:
-                _job_failed(path, cfg, state, work["stage"], why, now)
-            else:
-                _item_failed(path, cfg, work["stage"], work["item"], why, now, state)
-            return {"outcome": "idle"}
-        if settings_json is not None:
-            store.write_json(folder / "settings.json", settings_json)
-            spec["settings"] = str(folder / "settings.json")
-    state["run"] = {"id": work["runId"], "stage": work["stage"], "item": work["item"],
-                    "startedAt": store.iso(now), "heartbeat": store.iso(now), "pid": None,
-                    "timeoutSeconds": spec["timeoutSeconds"], "sessionId": spec["sessionId"],
-                    "model": spec["model"], "capUsd": spec["maxBudgetUsd"]}
-    if is_job:
-        state["run"]["job"] = work["stage"]     # so _recover counts it against the job
-    store.save_state(path, state)
-    events.append(path, "run-started", now=now, run=work["runId"], stage=work["stage"],
-                  item=work["item"], model=spec["model"], capUsd=spec["maxBudgetUsd"])
-
-    def on_start(pid):
-        state["run"]["pid"] = pid
-        store.save_state(path, state)
-        try:
-            machine.note_run(path, pid, spec["sessionId"])
-        except OSError:
-            # The note is a second line of defence; failing to write it must
-            # not end a run that has just started.
-            pass
-        _end_if_stopped(path, state, clock)
-
-    last_read = [now]                   # the tick read Telegram just before
-
-    def on_heartbeat():
-        beat = clock()
-        state["run"]["heartbeat"] = store.iso(beat)
-        if (beat - last_read[0]).total_seconds() >= TELEGRAM_READ_SECONDS:
-            last_read[0] = beat
-            try:                        # a heartbeat must never end a run
-                # Inside the runner's wait loop: its time, size and billing
-                # checks must not wait long behind the socket. A fresh /stop
-                # ends the read before the rest of its batch is handled.
-                _telegram_read(path, cfg, state, beat, timeout=HEARTBEAT_READ_TIMEOUT,
-                               end_on_stop=True)
-            except Exception as e:
-                print(f"factory: reading Telegram failed ({type(e).__name__})", file=sys.stderr)
-        _end_if_stopped(path, state, clock)     # as soon as the read returns: a /stop ends the run
-        _end_if_interrupted(cfg, state, clock)
-        store.save_state(path, state)
-
     try:
         done = runner(spec, on_start=on_start, on_heartbeat=on_heartbeat)
     except Terminated:
@@ -1274,20 +1249,14 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
         state["lastProbeDay"] = store.iso(now)[:10]
         state["probe"] = probe_record(done, finished, error)
         verdict, dropped = _judge_suspect(path, cfg, state, hold, finished, spec["model"])
-    state["run"] = None
     started = not (done.get("exitCode") is None and not done.get("timedOut"))
-    # Before the state write that clears the run record: a tick that dies in
-    # between leaves the record, and the recovery charges the run again. Both
-    # the ledger and the attempts err that way, never toward forgetting a run.
-    _quiet_event(path, "run-finished", finished, run=work["runId"], stage=work["stage"],
-                 item=work["item"], model=spec["model"], outcome=outcome, error=error,
-                 durationMs=done.get("durationMs"),
-                 usage=factory_runner.usage(result) or None,
-                 costUsd=result.get("total_cost_usd"),
-                 capUsd=spec["maxBudgetUsd"] if started else None,    # never started: no cost
-                 hold=hold["kind"] if hold else None,
-                 denials=len(_denials(done)) if isinstance(done.get("result"), dict) else None)
-    store.save_state(path, state)
+    _finished_run(path, state, work, finished, model=spec["model"], outcome=outcome,
+                  error=error, durationMs=done.get("durationMs"),
+                  usage=factory_runner.usage(result) or None,
+                  costUsd=result.get("total_cost_usd"),
+                  capUsd=spec["maxBudgetUsd"] if started else None,    # never started: no cost
+                  hold=hold["kind"] if hold else None,
+                  denials=len(_denials(done)) if isinstance(done.get("result"), dict) else None)
     if dropped is not None:
         _quiet_event(path, "attempt-dropped", finished, **dropped)
     if verdict is not None:
@@ -1298,17 +1267,164 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
             "item": work["item"], "result": outcome}
 
 
+def _begin(path, cfg, state, clock, work, now):
+    """Everything between admission and the start of the work, for a model
+    run and a stage done by code alike: the handler's prepare, the input
+    file (and its copy), the settings file, the run record, run-started, and
+    the callbacks the work is given. ((spec, on_start, on_heartbeat), None)
+    when the work may start, else (None, the tick's result): a refusal, or a
+    failed attempt found before any run."""
+    spec = dict(work["spec"])
+    settings_json = spec.pop("settingsJson", None)     # the runner gets its path instead
+    spec["sessionId"] = factory_runner.new_session_id()
+    is_item, is_job = work["kind"] == "item", work["kind"] == "job"
+    code = work.get("code") is True
+    if is_item and "prepare" in work["handler"]:
+        # After every admission check and inside the machine's run slot, before
+        # input and before the run folder exists. A refusal is no attempt and
+        # leaves the standing refusal as it was, so a repeated one is one line.
+        refusal, why = _prepare(path, cfg, clock, work, now)
+        if refusal is not None:
+            return None, _refuse(path, state, clock(), refusal.check, refusal.detail)
+        if why is None and not code and not os.path.isdir(spec["cwd"]):
+            why = "prepare left no working directory"
+        if why is not None:
+            _admitted(state, work)
+            _item_failed(path, cfg, work["stage"], work["item"], why, now, state)
+            return None, {"outcome": "idle"}
+    _admitted(state, work)
+    if is_item or is_job:
+        # Asked only now, after every admission check, so a refused tick
+        # stays cheap. Before the folder and the run record: an input that
+        # fails is the item's (or the job's) failed attempt, with no run and
+        # nothing left behind, and the tick ends here. So is an inputCopy
+        # that is outside the run's working folder or cannot be written.
+        payload, why = _prepared_input(path, cfg, work, now, state)
+        copy_to = None
+        if why is None and payload is not None and "inputCopy" in spec:
+            copy_to, why = _input_copy_target(spec["inputCopy"], spec["cwd"])
+        folder = Path(work["resultPath"]).parent
+        if why is None:
+            # Made only now, so a refused tick leaves no empty folder and no
+            # input behind. An input or settings file that cannot be written
+            # fails the tick.
+            folder.mkdir(parents=True, exist_ok=True)
+            if payload is not None:
+                store.write_json(folder / "input.json", payload)
+                if copy_to is not None:
+                    why = _write_input_copy(folder / "input.json", copy_to)
+                    if why is not None:
+                        shutil.rmtree(folder, ignore_errors=True)
+        if why is not None:
+            if is_job:
+                _job_failed(path, cfg, state, work["stage"], why, now)
+            else:
+                _item_failed(path, cfg, work["stage"], work["item"], why, now, state)
+            return None, {"outcome": "idle"}
+        if settings_json is not None:
+            store.write_json(folder / "settings.json", settings_json)
+            spec["settings"] = str(folder / "settings.json")
+    state["run"] = {"id": work["runId"], "stage": work["stage"], "item": work["item"],
+                    "startedAt": store.iso(now), "heartbeat": store.iso(now), "pid": None,
+                    "timeoutSeconds": spec["timeoutSeconds"], "sessionId": spec["sessionId"],
+                    "model": spec["model"], "capUsd": spec["maxBudgetUsd"]}
+    if is_job:
+        state["run"]["job"] = work["stage"]     # so _recover counts it against the job
+    store.save_state(path, state)
+    events.append(path, "run-started", now=now, run=work["runId"], stage=work["stage"],
+                  item=work["item"], model=spec["model"], capUsd=spec["maxBudgetUsd"])
+
+    def on_start(pid):
+        state["run"]["pid"] = pid
+        store.save_state(path, state)
+        try:
+            machine.note_run(path, pid, spec["sessionId"])
+        except OSError:
+            # The note is a second line of defence; failing to write it must
+            # not end a run that has just started.
+            pass
+        _end_if_stopped(path, state, clock)
+
+    last_read = [now]                   # the tick read Telegram just before
+
+    def on_heartbeat():
+        beat = clock()
+        state["run"]["heartbeat"] = store.iso(beat)
+        if (beat - last_read[0]).total_seconds() >= TELEGRAM_READ_SECONDS:
+            last_read[0] = beat
+            try:                        # a heartbeat must never end a run
+                # Inside the runner's wait loop: its time, size and billing
+                # checks must not wait long behind the socket. A fresh /stop
+                # ends the read before the rest of its batch is handled.
+                _telegram_read(path, cfg, state, beat, timeout=HEARTBEAT_READ_TIMEOUT,
+                               end_on_stop=True)
+            except Exception as e:
+                print(f"factory: reading Telegram failed ({type(e).__name__})", file=sys.stderr)
+        _end_if_stopped(path, state, clock)     # as soon as the read returns: a /stop ends the run
+        _end_if_interrupted(cfg, state, clock)
+        store.save_state(path, state)
+
+    return (spec, on_start, on_heartbeat), None
+
+
+def _run_code(path, cfg, state, clock, work, now, spec, on_start, on_heartbeat) -> dict:
+    """Do the work of a stage done by code: call its handler's run and judge
+    what it returns as a run's result is judged. No hold, no suspect, no
+    held-item count and no meter come from it: it used no model."""
+    folder = Path(work["resultPath"]).parent
+    folder.mkdir(parents=True, exist_ok=True)
+    began = time.monotonic()
+    ctx = _context(path, cfg, work["data"], now, work["runId"])
+    ctx.update(runDir=folder, mark=spec["sessionId"], on_start=on_start,
+               on_heartbeat=on_heartbeat, deadline=began + spec["timeoutSeconds"])
+    returned = failure = None
+    try:                                # a copy: a handler is foreign code
+        returned = work["handler"]["run"](copy.deepcopy(work["row"]), cfg, ctx)
+    except Terminated:
+        # Its command's group was ended by factory_exec.run on the way out.
+        _terminated(path, state, work, spec, clock())
+        raise
+    except factory_exec.TimedOut as e:
+        failure = ("timeout", str(e) or "the stage passed its time limit")
+    except Exception as e:
+        failure = ("failed", f"run raised: {type(e).__name__}: {e}")
+    finally:
+        if state["run"] is not None:
+            state["run"]["pid"] = None  # factory_exec.run ends and reaps each command
+    finished = clock()
+    outcome, error, stage_result = _judge_code(path, work, cfg, finished,
+                                               state["run"].get("interrupted"), failure, returned)
+    note = None
+    if outcome not in ENDED_OUTCOMES:
+        outcome, error, note = _settle(path, cfg, work, outcome, error, stage_result, finished)
+    _finished_run(path, state, work, finished, model=None, outcome=outcome, error=error,
+                  durationMs=int((time.monotonic() - began) * 1000), usage=None, costUsd=None,
+                  capUsd=None, hold=None, denials=None)
+    _announce(path, note, work["item"], work["stage"], finished, state)  # commit last: git is slow
+    return {"outcome": "ran", "run": work["runId"], "stage": work["stage"],
+            "item": work["item"], "result": outcome}
+
+
+def _finished_run(path, state, work, finished, **fields) -> None:
+    """Clear the run record, write run-finished (the work's run, stage and
+    item, then `fields`), and save the state. The event comes before the
+    save: a tick that dies in between leaves the record, and the recovery
+    charges the run again. Both the ledger and the attempts err that way,
+    never toward forgetting a run."""
+    state["run"] = None
+    _quiet_event(path, "run-finished", finished, run=work["runId"], stage=work["stage"],
+                 item=work["item"], **fields)
+    store.save_state(path, state)
+
+
 def _terminated(path, state, work, spec, now) -> None:
     """Record a run that SIGTERM ended (Terminated): interrupted, with nothing
     absorbed and nothing counted, the run record cleared, the state saved.
     The cap is charged: the run may have started, and the ledger errs that
-    way. The event comes before the save, as for any finished run."""
-    state["run"] = None
-    _quiet_event(path, "run-finished", now, run=work["runId"], stage=work["stage"],
-                 item=work["item"], model=spec["model"], outcome="interrupted",
-                 error=TERMINATED_REASON, durationMs=None, usage=None, costUsd=None,
-                 capUsd=spec["maxBudgetUsd"], hold=None, denials=None)
-    store.save_state(path, state)
+    way (a stage done by code has none)."""
+    _finished_run(path, state, work, now, model=spec["model"], outcome="interrupted",
+                  error=TERMINATED_REASON, durationMs=None, usage=None, costUsd=None,
+                  capUsd=spec["maxBudgetUsd"], hold=None, denials=None)
 
 
 def _announce_job(path, note, now, state=None) -> None:
@@ -1454,13 +1570,39 @@ def _judge(path, work, done, cfg, now, interrupted=None):
         stage_result, why = None, f"the handler names an unknown result kind: {kind!r}"
     if why is not None:
         return "invalid-result", why, None
+    return _validated(path, work, cfg, now, stage_result, _denials(done))
+
+
+def _judge_code(path, work, cfg, now, interrupted, failure, returned):
+    """(outcome, error, stage_result) for a stage done by code, in the order
+    _judge keeps: the stop switch, an interruption, then `failure` (its run
+    raised: ("timeout" or "failed", error)), then what it returned (an
+    object, at most MAX_RESULT_BYTES as JSON), then validate."""
+    if store.stopped(path) is not None:
+        return "stopped", failure[1] if failure else None, None
+    if interrupted:
+        return "interrupted", interrupted, None
+    if failure is not None:
+        return failure[0], failure[1], None
+    if not isinstance(returned, dict):
+        return "invalid-result", "run must return an object", None
+    stage_result, why = _structured_result({"structured": returned})
+    if why is not None:
+        return "invalid-result", why, None
+    return _validated(path, work, cfg, now, stage_result, None)
+
+
+def _validated(path, work, cfg, now, stage_result, denials):
+    """(outcome, error, stage_result) once the handler's validate has looked
+    at `stage_result`. An item handler with context gets it last, with the
+    run's denied calls as "denials" (None for a stage done by code: none)."""
     try:
         args = (stage_result, work["row"])
         if work["kind"] == "item":
             args = _with_context(work["handler"], args, path, cfg, work["data"], now,
                                  work["runId"])
-            if work["handler"].get("context") is True:
-                args[-1]["denials"] = _denials(done)
+            if work["handler"].get("context") is True and denials is not None:
+                args[-1]["denials"] = denials
         problems = work["handler"]["validate"](*args)
     except Exception as e:
         return "invalid-result", f"validate raised: {type(e).__name__}: {e}", None

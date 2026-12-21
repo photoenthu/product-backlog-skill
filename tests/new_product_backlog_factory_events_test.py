@@ -88,6 +88,17 @@ class DaysTest(_Project):
         self.assertEqual(model["cacheCreationInputTokens"], 10)
         self.assertAlmostEqual(model["costUSD"], 0.51)
 
+    def test_a_run_without_a_model_counts_its_outcome_and_stage_and_no_model(self):
+        events.append(self.path, "run-finished", now=utc(2026, 12, 14, 1), run="r",
+                      stage="verify", item="BL-001", model=None, outcome="failed",
+                      usage=None, costUsd=None, capUsd=None)
+        finished(self.path, utc(2026, 12, 14, 2))
+        day = events.days(self.path, 14, now=utc(2026, 12, 14, 12))["2026-12-14"]
+        self.assertEqual(day["runs"], 2)
+        self.assertEqual(day["outcomes"], {"failed": 1, "ok": 1})
+        self.assertEqual(day["stages"], {"verify": 1, "probe": 1})
+        self.assertEqual(list(day["models"]), ["claude-haiku-5-5"])
+
     def test_only_the_last_n_days(self):
         finished(self.path, utc(2026, 12, 1, 1))
         finished(self.path, utc(2026, 12, 14, 1))

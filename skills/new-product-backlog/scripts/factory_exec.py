@@ -1,0 +1,248 @@
+# skills/new-product-backlog/scripts/factory_exec.py
+"""Start the operator's own commands for a stage done by code. Pure stdlib.
+
+The only shell lines this module runs are the operator's: the verification
+commands and the set-up commands of the factory's config. It is never given
+claude. A model is started in exactly one place, factory_runner.run.
+
+`run` starts one shell line in a process group of its own, with no stdin,
+the environment it is given and nothing else, both outputs appended to a log
+file, a time limit and a heartbeat. With a profile it runs under
+/usr/bin/sandbox-exec. Its command line ends with `--session-id <mark>` (the
+shell's $0 and $1, harmless to the line), the one form
+factory._is_the_run looks for, so the stop switch and a later tick's recovery
+recognise and end a command by the same rule as a model run.
+
+Checked on macOS 27.2 on 2026-12-21:
+  /bin/sh (bash 3.2) execs a lone simple command in place of itself, and the
+    group leader's command line then no longer carries the mark. A shell
+    with an EXIT trap never does that, so every line starts with KEEP_SHELL.
+    Under sandbox-exec the leader is sandbox-exec, which execs the shell: the
+    same pid, the same command line.
+  The measured verify profile's `(allow network* (local ip "localhost:*") ...)`
+    let a connect to a public address through (the local end of an outgoing
+    socket matched), and its unix-socket rule let names resolve through
+    mDNSResponder. Below, binding and accepting are allowed on localhost,
+    connecting only to localhost, and unix sockets except mDNSResponder's:
+    a connect to a public address fails with EPERM, a name does not resolve,
+    and a listener on 127.0.0.1, ::1 or a unix socket is reachable.
+  pty.openpty() needs a write of /dev/ptmx and of the /dev/ttys* device it
+    hands out. `(allow pseudo-tty)` changes nothing under (allow default).
+  A sandbox cannot run a setuid program (ps), and sandbox-exec inside
+    sandbox-exec fails with "sandbox_apply: Operation not permitted".
+"""
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import time
+import unicodedata
+from pathlib import Path
+
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+SANDBOX_CHECK = "(version 1)(allow default)"
+SANDBOX_CHECK_SECONDS = 10
+MAX_LOG_BYTES = 50 * 1024 * 1024    # a command whose output passes this is ended
+TAIL_CHARS = 2000                   # the output kept with a command's result
+POLL_SECONDS = 1.0                  # how often the wait loop looks
+KILL_GRACE_SECONDS = 5.0            # SIGTERM to SIGKILL
+KEEP_SHELL = "trap : EXIT; "        # keeps the shell as the group leader (see above)
+DEFAULT_LANG = "en_US.UTF-8"
+# Under the operator's home: never readable by a command (with what the
+# config's stages.verify.hide adds).
+HIDDEN = (".ssh", ".aws", ".config/gh", ".netrc", ".npmrc", ".claude", "Library/Keychains")
+MDNS_SOCKET = "/private/var/run/mDNSResponder"
+NETWORK_RULES = (
+    "(deny network*)",
+    '(allow network-bind network-inbound (local ip "localhost:*"))',
+    '(allow network-outbound (remote ip "localhost:*"))',
+    "(allow network* (remote unix-socket) (local unix-socket))",
+    f'(deny network-outbound (remote unix-socket (path-literal "{MDNS_SOCKET}")))',
+)
+DEVICES = ('(literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelper") '
+           '(literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$") (regex #"^/dev/fd/")')
+KEYCHAIN_RULE = ('(deny mach-lookup (global-name "com.apple.SecurityServer") '
+                 '(global-name "com.apple.securityd") (global-name "com.apple.secd"))')
+
+
+class TimedOut(Exception):
+    """Raised by a code stage whose own time limit has passed. The engine
+    records it as `timeout`, a failed attempt."""
+
+
+def _real(path) -> str:
+    """`path` made real, for a profile. One a profile string cannot hold
+    safely (a double quote, a backslash, a control character) raises
+    ValueError."""
+    real = os.path.realpath(os.fspath(path))
+    if any(c in '"\\' or unicodedata.category(c) == "Cc" for c in real):
+        raise ValueError(f"a sandbox profile cannot name this path: {real!r}")
+    return real
+
+
+def profile(write_dirs, hide, network=False) -> str:
+    """The sandbox-exec profile for a command: writes only under
+    `write_dirs` (and a few devices), no reads of `hide`, the keychain
+    services out of reach, and no network but this computer's unless
+    `network`. A hidden path that is a file is a literal, anything else (a
+    folder, or a path that does not exist yet) a subpath."""
+    lines = ["(version 1)", "(allow default)"]
+    if not network:
+        lines.extend(NETWORK_RULES)
+    writes = [f'(subpath "{_real(d)}")' for d in write_dirs]
+    lines.append("(deny file-write*)")
+    lines.append("(allow file-write* " + " ".join(writes + [DEVICES]) + ")")
+    reads = []
+    for path in hide:
+        real = _real(path)
+        reads.append(f'(literal "{real}")' if os.path.isfile(real) else f'(subpath "{real}")')
+    if reads:
+        lines.append("(deny file-read* " + " ".join(reads) + ")")
+    lines.append(KEYCHAIN_RULE)
+    return "\n".join(lines) + "\n"
+
+
+def hidden(home, extra=()) -> list:
+    """The paths a command may not read: HIDDEN under `home`, then `extra`,
+    with a leading ~/ expanded against `home`."""
+    home = os.fspath(home)
+    out = [os.path.join(home, rel) for rel in HIDDEN]
+    for entry in extra:
+        if entry == "~":
+            out.append(home)
+        elif entry.startswith("~/"):
+            out.append(os.path.join(home, entry[2:]))
+        else:
+            out.append(entry)
+    return out
+
+
+def sandbox_problem(run=subprocess.run):
+    """None when sandbox-exec applies a profile here, else one line saying
+    why not. `run` stands in for subprocess.run in tests."""
+    argv = [SANDBOX_EXEC, "-p", SANDBOX_CHECK, "/usr/bin/true"]
+    try:
+        done = run(argv, capture_output=True, timeout=SANDBOX_CHECK_SECONDS)
+    except subprocess.TimeoutExpired:
+        return f"sandbox-exec did not finish within {SANDBOX_CHECK_SECONDS} seconds"
+    except OSError as e:
+        return f"sandbox-exec cannot be started: {e}"
+    if done.returncode == 0:
+        return None
+    err = done.stderr or b""
+    if isinstance(err, bytes):
+        err = err.decode("utf-8", "replace")
+    first = (err.strip().splitlines() or [""])[0].strip()
+    return f"sandbox-exec exited {done.returncode}" + (f": {first}" if first else "")
+
+
+def command_env(work) -> dict:
+    """The whole environment of a command run for the item whose work folder
+    is `work`: PATH and LANG from the launcher, HOME and TMPDIR inside the
+    work folder (both made here)."""
+    work = Path(work)
+    home, tmp = work / "home", work / "tmp"
+    home.mkdir(parents=True, exist_ok=True)
+    tmp.mkdir(parents=True, exist_ok=True)
+    return {"PATH": os.environ.get("PATH", os.defpath),
+            "LANG": os.environ.get("LANG") or DEFAULT_LANG,
+            "HOME": str(home), "TMPDIR": str(tmp)}
+
+
+def argv(line: str, mark: str, profile=None) -> list:
+    """The argument list `run` starts."""
+    out = ["/bin/sh", "-c", KEEP_SHELL + line, "--session-id", mark]
+    if profile is not None:
+        out = [SANDBOX_EXEC, "-f", os.fspath(profile)] + out
+    return out
+
+
+def _killpg(pid, sig) -> None:
+    try:
+        os.killpg(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _end(proc) -> None:
+    """End the command's whole process group and reap the leader."""
+    _killpg(proc.pid, signal.SIGTERM)
+    try:
+        proc.wait(timeout=KILL_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
+    _killpg(proc.pid, signal.SIGKILL)      # also ends anything that ignored SIGTERM
+    proc.wait()
+
+
+def _tail(log, offset: int) -> str:
+    """The last TAIL_CHARS characters written to `log` after `offset`, with
+    every control character but a line break and a tab replaced by ?."""
+    with open(log, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        start = max(offset, size - (TAIL_CHARS * 4 + 4))
+        f.seek(start)
+        text = f.read(size - start).decode("utf-8", "replace")[-TAIL_CHARS:]
+    return "".join(c if c in "\n\t" or unicodedata.category(c) != "Cc" else "?" for c in text)
+
+
+def run(line, *, cwd, env, timeout, log, mark, profile=None, on_start=None,
+        on_heartbeat=None, heartbeat_seconds=30.0) -> dict:
+    """Run the shell line `line` in `cwd` to its end or its time limit
+    (`timeout` seconds, by time.monotonic) and say what happened:
+    {"exit", "seconds", "timedOut", "tooLarge", "tail"}.
+
+    `exit` is the exit code, or None for a command that died of a signal or
+    that this function ended (for its time or for output past
+    MAX_LOG_BYTES). `tail` is the end of what this command wrote to `log`.
+    `on_start(pid)` is called once the process exists, `on_heartbeat()` every
+    `heartbeat_seconds`. An exception from either, or any BaseException in
+    the wait, ends the process group and propagates. After the command
+    exits its group gets SIGKILL, so a background child does not outlive it.
+    A command that cannot be started raises OSError. `mark` is the stage
+    run's session id and must be one word."""
+    if not (isinstance(mark, str) and mark and mark.split() == [mark]):
+        raise ValueError("mark must be one word")
+    started = time.monotonic()
+    timed_out = too_large = False
+    with open(log, "ab") as out:
+        offset = os.fstat(out.fileno()).st_size
+        proc = subprocess.Popen(argv(line, mark, profile), cwd=os.fspath(cwd), env=dict(env),
+                                stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                start_new_session=True)   # its own group, ended whole
+        try:
+            if on_start is not None:
+                on_start(proc.pid)
+            deadline = started + float(timeout)
+            beat = max(float(heartbeat_seconds), 0.1)
+            next_beat = time.monotonic() + beat
+            while True:
+                now = time.monotonic()
+                if now >= deadline:
+                    _end(proc)
+                    timed_out = True
+                    break
+                try:
+                    proc.wait(timeout=max(0.01, min(POLL_SECONDS, deadline - now,
+                                                    next_beat - now)))
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if os.fstat(out.fileno()).st_size - offset > MAX_LOG_BYTES:
+                    _end(proc)
+                    too_large = True
+                    break
+                if on_heartbeat is not None and time.monotonic() >= next_beat:
+                    next_beat = time.monotonic() + beat
+                    on_heartbeat()
+            # The leader is reaped; a group id outlives its leader while any
+            # member remains, so this reaches a background child and nothing else.
+            _killpg(proc.pid, signal.SIGKILL)
+        except BaseException:
+            _end(proc)
+            raise
+    code = proc.returncode
+    return {"exit": None if timed_out or too_large or code is None or code < 0 else code,
+            "seconds": round(time.monotonic() - started, 3),
+            "timedOut": timed_out, "tooLarge": too_large, "tail": _tail(log, offset)}

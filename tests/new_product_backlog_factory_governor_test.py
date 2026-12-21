@@ -220,6 +220,20 @@ class LedgerTest(_Machine):
         events.append(self.path, "item-parked", now=utc(2026, 12, 15, 3), capUsd=5, model="opus")
         self.assertEqual(gov.ledger(self.path, utc(2026, 12, 14), utc(2026, 12, 21)), {})
 
+    def test_a_stage_done_by_code_is_charged_nothing(self):
+        # Its events carry no model and no cost (a None field is left out).
+        events.append(self.path, "run-started", now=utc(2026, 12, 15, 1), stage="verify",
+                      item="BL-001", model=None, capUsd=None)
+        events.append(self.path, "run-finished", now=utc(2026, 12, 15, 2), stage="verify",
+                      item="BL-001", model=None, outcome="ok", usage=None, costUsd=None,
+                      capUsd=None)
+        events.append(self.path, "run-abandoned", now=utc(2026, 12, 15, 3), stage="verify",
+                      item="BL-001", killed=True, model=None, capUsd=None)
+        # A cap with no model to charge it to is not charged either.
+        events.append(self.path, "run-abandoned", now=utc(2026, 12, 15, 4), stage="verify",
+                      model=None, capUsd=2.0)
+        self.assertEqual(gov.ledger(self.path, utc(2026, 12, 14), utc(2026, 12, 21)), {})
+
     def test_outside_the_span_is_ignored(self):
         events.append(self.path, "run-finished", now=utc(2026, 12, 13, 23), model="opus",
                       usage=self.usage(opus=9.0))

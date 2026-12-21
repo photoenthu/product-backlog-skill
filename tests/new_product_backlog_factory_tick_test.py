@@ -19,7 +19,7 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
-sys.path.insert(0, str(Path(__file__).resolve().parent))     # fake_telegram
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # fake_telegram, support
 
 # A test process can never start the real claude: see factory_runner.NO_REAL_RUNS_ENV.
 os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
@@ -27,6 +27,7 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 import core  # noqa: E402
 import factory  # noqa: E402
 import factory_events as events  # noqa: E402
+import factory_exec  # noqa: E402
 import factory_governor as governor  # noqa: E402
 import factory_jobs  # noqa: E402
 import factory_machine as machine  # noqa: E402
@@ -35,6 +36,7 @@ import factory_stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_telegram as telegram  # noqa: E402
 from fake_telegram import FakeTelegram, TOKEN as TELEGRAM_TOKEN  # noqa: E402
+from support import requires_ps  # noqa: E402
 
 NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)   # a Monday; 10:00 in New York
 MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
@@ -461,6 +463,7 @@ class RecoverProcessTest(Sleeper):
         super().setUp()
         self.configure(enabled=True, probe=NO_PROBE)
 
+    @requires_ps
     def test_a_live_run_far_past_its_limit_is_ended(self):
         proc = self.sleeper("aaaa-1111")
         self.leave_run(pid=proc.pid, sessionId="aaaa-1111")
@@ -477,6 +480,7 @@ class RecoverProcessTest(Sleeper):
         self.assertIsNone(self.state()["run"])
         self.assertTrue(self.alive(proc))
 
+    @requires_ps
     def test_the_identity_check(self):
         mine = self.sleeper("aaaa-1111")
         other = self.sleeper("bbbb-2222")
@@ -493,6 +497,7 @@ class RecoverProcessTest(Sleeper):
         for huge in (2**31, 2**40, 2**63):
             self.assertFalse(factory._is_the_run(huge, "aaaa-1111"))
 
+    @requires_ps
     def test_the_session_id_is_matched_as_a_whole_token(self):
         longer = self.sleeper("abcd")
         self.assertFalse(factory._is_the_run(longer.pid, "abc"))
@@ -501,6 +506,7 @@ class RecoverProcessTest(Sleeper):
         self.assertFalse(factory._is_the_run(shorter.pid, "abcd"))
         self.assertTrue(factory._is_the_run(shorter.pid, "abc"))
 
+    @requires_ps
     def test_the_process_must_lead_its_own_group(self):
         proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)",
                                  "--session-id", "cccc-3333"])      # same group as the test
@@ -515,6 +521,7 @@ class RecoverProcessTest(Sleeper):
         self.assertIn("--session-id cccc-3333", shown)      # the command line matches...
         self.assertFalse(factory._is_the_run(proc.pid, "cccc-3333"))   # ...only the group fails
 
+    @requires_ps
     def test_a_process_that_ignores_sigterm_is_still_ended(self):
         proc = self.sleeper("dddd-4444", ignore_term=True)
         self.leave_run(pid=proc.pid, sessionId="dddd-4444")
@@ -523,6 +530,7 @@ class RecoverProcessTest(Sleeper):
         self.assertTrue(self.abandoned()[0]["killed"])
         proc.wait(timeout=10)
 
+    @requires_ps
     def test_a_group_member_that_ignores_sigterm_does_not_outlive_recovery(self):
         code = ("import subprocess, sys, time\n"
                 "c = subprocess.Popen([sys.executable, '-c', 'import signal, time; "
@@ -1544,6 +1552,7 @@ class StopRaceTest(Sleeper):
     def writes_result(self, spec):
         Path(spec["resultPath"]).write_text(json.dumps({"verdict": "stands"}))
 
+    @requires_ps
     def test_a_stop_before_on_start_ends_the_run_at_once(self):
         procs = []
 
@@ -1560,6 +1569,7 @@ class StopRaceTest(Sleeper):
         self.assertEqual(self.factory_of()["stage"], "groom")
         self.assertEqual(self.factory_of()["attempts"], {})
 
+    @requires_ps
     def test_a_stop_before_a_heartbeat_ends_the_run(self):
         procs = []
 
@@ -1577,6 +1587,7 @@ class StopRaceTest(Sleeper):
         self.assertIsNotNone(procs[0].wait(timeout=10))
         self.assertEqual(self.factory_of()["stage"], "groom")
 
+    @requires_ps
     def test_the_stop_for_every_factory_ends_the_run_on_its_heartbeat(self):
         procs = []
 
@@ -1706,6 +1717,7 @@ class MachineRunTest(Sleeper):
         self.assertEqual(running["1"]["path"], str(self.path))
         self.assertEqual((running["1"]["pid"], running["1"]["sessionId"]), (4321, session_id))
 
+    @requires_ps
     def test_an_orphaned_run_of_another_factory_blocks_the_tick(self):
         self.configure(enabled=True)
         proc = self.sleeper("orph-1111")
@@ -5627,6 +5639,365 @@ class InterruptTest(Clocked):
         before = signal.getsignal(signal.SIGTERM)
         self.tick(self.writes(), stages={"groom": handler()})
         self.assertIs(signal.getsignal(signal.SIGTERM), before)
+
+
+# ------------------------------------------------------- a stage done by code ----
+
+def code_handler(run=None, limit=600, target="triage", problems=None, **extra):
+    """A handler whose stage is done by code: `run` in place of `spec`."""
+    out = {"run": run or (lambda item, cfg, ctx: {"passed": True}),
+           "limit": limit if callable(limit) else (lambda item, cfg: limit),
+           "validate": lambda result, item: list(problems or []),
+           "next": lambda item, result: target}
+    out.update(extra)
+    return out
+
+
+def never_called(*args, **kwargs):
+    raise AssertionError("a code stage must not start a model run")
+
+
+class CodeStageTest(Clocked):
+    def code_tick(self, h, now=NOW):
+        return self.tick(never_called, stages={"groom": h}, now=now)
+
+    def test_the_run_record_and_the_context_during_run(self):
+        seen = []
+
+        def run(item, cfg, ctx):
+            seen.append({"record": copy.deepcopy(self.state()["run"]), "ctx": ctx,
+                         "item": item["id"], "attempts": cfg["maxAttempts"],
+                         "left": ctx["deadline"] - time.monotonic()})
+            return {"passed": True}
+
+        h = code_handler(run, context=True, validate=lambda result, item, ctx: [],
+                         next=lambda item, result, ctx: "triage")
+        result = self.code_tick(h)
+        self.assertEqual(result, {"outcome": "ran", "run": result["run"], "stage": "groom",
+                                  "item": self.a, "result": "ok"})
+        record, ctx = seen[0]["record"], seen[0]["ctx"]
+        self.assertEqual((seen[0]["item"], seen[0]["attempts"]), (self.a, 2))
+        self.assertEqual((record["id"], record["stage"], record["item"]),
+                         (result["run"], "groom", self.a))
+        self.assertEqual((record["model"], record["capUsd"], record["timeoutSeconds"]),
+                         (None, None, 600))
+        self.assertEqual(record["sessionId"], ctx["mark"])
+        self.assertTrue(ctx["mark"])
+        self.assertIsInstance(ctx["runDir"], Path)
+        self.assertTrue(ctx["runDir"].is_dir())
+        self.assertEqual(ctx["runDir"].name, result["run"])
+        self.assertEqual(ctx["run"], result["run"])
+        self.assertEqual(ctx["root"], self.root)
+        self.assertTrue(callable(ctx["on_start"]) and callable(ctx["on_heartbeat"]))
+        self.assertTrue(590 < seen[0]["left"] <= 600)
+        self.assertNotIn("denials", ctx)
+        self.assertEqual(self.factory_of(self.a)["stage"], "triage")
+        state = self.state()
+        self.assertIsNone(state["run"])
+        self.assertEqual(state["lastOutcome"], "ran")
+
+    def test_the_result_goes_through_validate_and_next(self):
+        got = []
+
+        def validate(result, item):
+            got.append(("validate", result, item["id"]))
+            return []
+
+        def next_(item, result):
+            got.append(("next", result, item["id"]))
+            return {"stage": "triage", "event": ["verified", {"commands": 2}]}
+
+        h = code_handler(lambda item, cfg, ctx: {"commands": [1, 2]}, validate=validate,
+                         next=next_)
+        self.assertEqual(self.code_tick(h)["result"], "ok")
+        self.assertEqual(got, [("validate", {"commands": [1, 2]}, self.a),
+                               ("next", {"commands": [1, 2]}, self.a)])
+        self.assertEqual(self.of_type("verified")[0]["item"], self.a)
+
+    def test_problems_from_validate_are_a_failed_attempt(self):
+        result = self.code_tick(code_handler(problems=["the second command failed"]))
+        self.assertEqual(result["result"], "invalid-result")
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["attempts"], state["lastError"]),
+                         ("groom", {"groom": 1}, "the second command failed"))
+
+    def test_a_result_that_is_not_an_object_is_a_failed_attempt(self):
+        for value in (None, ["x"], "ok", {"x": {1, 2}}):
+            with self.subTest(value=value):
+                data = core.load(self.path)
+                core.set_factory(data, self.a, {"stage": "groom", "attempts": {},
+                                                "stageSince": "2026-12-14T00:00:00Z"})
+                core.save(self.path, data)
+                result = self.code_tick(code_handler(lambda item, cfg, ctx, _v=value: _v))
+                self.assertEqual(result["result"], "invalid-result")
+                self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
+
+    def test_the_events_carry_no_model_and_no_cost(self):
+        self.code_tick(code_handler())
+        # A field that is None is left out of an event.
+        started = self.of_type("run-started")[0]
+        self.assertEqual((started["stage"], started["item"]), ("groom", self.a))
+        self.assertFalse({"model", "capUsd"} & set(started))
+        finished = self.finished()[0]
+        self.assertEqual(finished["outcome"], "ok")
+        self.assertFalse({"model", "usage", "costUsd", "capUsd", "hold", "denials"}
+                         & set(finished))
+        self.assertIsInstance(finished["durationMs"], int)
+        self.assertEqual(governor.ledger(self.path, NOW - timedelta(days=1),
+                                         NOW + timedelta(days=1)), {})
+        day = events.days(self.path, now=NOW)["2026-12-14"]
+        self.assertEqual((day["runs"], day["outcomes"], day["stages"], day["models"]),
+                         (1, {"ok": 1}, {"groom": 1}, {}))
+
+    def test_input_and_prepare_work_as_for_a_run(self):
+        seen = []
+
+        def run(item, cfg, ctx):
+            seen.append(json.loads((ctx["runDir"] / "input.json").read_text()))
+            return {"passed": True}
+
+        h = code_handler(run, input=lambda item, cfg, data: {"id": item["id"]},
+                         prepare=lambda item, cfg, ctx: seen.append(("prepared",
+                                                                     ctx["spec"]["model"])))
+        self.assertEqual(self.code_tick(h)["result"], "ok")
+        self.assertEqual(seen, [("prepared", None), {"id": self.a}])
+
+    def test_a_prepare_that_refuses_starts_nothing(self):
+        def prepare(item, cfg, ctx):
+            raise factory.NotNow("sandbox", "sandbox-exec cannot be applied")
+
+        h = code_handler(never_called, prepare=prepare)
+        self.assertEqual(self.code_tick(h), {"outcome": "sandbox",
+                                             "detail": "sandbox-exec cannot be applied"})
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+
+    def test_a_hold_in_force_does_not_stop_it(self):
+        for kind in ("api-billing", "login"):
+            with self.subTest(kind=kind):
+                self.put_hold(kind, next_probe=NOW + timedelta(hours=1))
+                data = core.load(self.path)
+                core.set_factory(data, self.a, {"stage": "groom", "attempts": {},
+                                                "stageSince": "2026-12-14T00:00:00Z"})
+                core.save(self.path, data)
+                result = self.code_tick(code_handler())
+                self.assertEqual(result["result"], "ok")
+                state = self.state()
+                self.assertEqual(state["hold"]["kind"], kind)      # untouched
+                self.assertEqual(state["heldItems"], {})
+
+    def test_the_budget_is_not_asked(self):
+        with mock.patch.object(governor, "reserve_problem", return_value="seven_day is at 99%"):
+            self.assertEqual(self.tick(self.writes(), stages={"groom": handler()})["outcome"],
+                             "reserve")
+            self.assertEqual(self.code_tick(code_handler(), now=NOW + timedelta(minutes=10))
+                             ["result"], "ok")
+
+    def test_it_never_needs_a_fresh_meter(self):
+        self.configure(probe=store.DEFAULT_CONFIG["probe"])
+        self.probed(NOW - timedelta(hours=3))           # today's probe ran; no meter reading
+        self.assertEqual(self.code_tick(code_handler())["result"], "ok")
+
+    def test_the_daily_probe_still_goes_first(self):
+        self.configure(probe=store.DEFAULT_CONFIG["probe"])
+        result = self.tick(self.runner(good()), stages={"groom": code_handler()})
+        self.assertEqual(result["stage"], "probe")
+
+    def test_a_blackout_window_refuses_it(self):
+        self.configure(blackout=MARKET)
+        result = self.code_tick(code_handler(never_called))
+        self.assertEqual(result["outcome"], "blackout")
+
+    def test_a_window_that_opens_during_its_limit_refuses_it(self):
+        self.configure(blackout=LATE_WINDOW)          # opens in 20 minutes
+        self.assertEqual(self.code_tick(code_handler(never_called, limit=1800))["outcome"],
+                         "blackout")
+        self.assertEqual(self.code_tick(code_handler(limit=600))["result"], "ok")
+
+    def test_a_stop_during_it_is_stopped(self):
+        def run(item, cfg, ctx):
+            store.set_stop(self.path, "test", NOW)
+            return {"passed": True}
+
+        self.assertEqual(self.code_tick(code_handler(run))["result"], "stopped")
+        self.assertEqual(self.factory_of(self.a), {
+            "stage": "groom", "stageSince": "2026-12-14T00:00:00Z", "attempts": {}})
+
+    def test_timed_out_is_a_failed_attempt(self):
+        def run(item, cfg, ctx):
+            raise factory_exec.TimedOut("the stage's 600 seconds passed")
+
+        result = self.code_tick(code_handler(run))
+        self.assertEqual(result["result"], "timeout")
+        state = self.factory_of(self.a)
+        self.assertEqual((state["attempts"], state["lastError"]),
+                         ({"groom": 1}, "the stage's 600 seconds passed"))
+        self.assertIsNone(self.state()["suspect"])
+
+    def test_a_raise_is_a_failed_attempt(self):
+        def run(item, cfg, ctx):
+            raise ValueError("the checkout failed")
+
+        result = self.code_tick(code_handler(run))
+        self.assertEqual(result["result"], "failed")
+        state = self.factory_of(self.a)
+        self.assertEqual((state["attempts"], state["lastError"]),
+                         ({"groom": 1}, "run raised: ValueError: the checkout failed"))
+        self.assertIsNone(self.state()["suspect"])        # never waits for the probe
+
+    def test_a_run_the_heartbeat_interrupts_is_interrupted(self):
+        with self.moving_clock() as current:
+            def run(item, cfg, ctx):
+                current[0] = NOW + timedelta(seconds=600 + factory.WALL_GRACE_SECONDS + 1)
+                ctx["on_heartbeat"]()
+                return {"passed": True}
+
+            result = factory.tick(self.path, runner=never_called,
+                                  stages={"groom": code_handler(run)})
+        self.assertEqual(result["result"], "interrupted")
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+
+    def test_terminated_records_it_as_interrupted_and_propagates(self):
+        def run(item, cfg, ctx):
+            raise factory.Terminated()
+
+        with self.assertRaises(factory.Terminated):
+            self.code_tick(code_handler(run))
+        finished = self.finished()[-1]
+        self.assertEqual(finished["outcome"], "interrupted")
+        self.assertFalse({"model", "capUsd"} & set(finished))
+        self.assertIsNone(self.state()["run"])
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+
+    def test_on_start_records_the_pid_and_notes_the_run(self):
+        seen = []
+
+        def run(item, cfg, ctx):
+            ctx["on_start"](4242)
+            seen.append(self.state()["run"]["pid"])
+            seen.append(json.loads((self.machine_dir / "queue.json").read_text())["running"])
+            return {"passed": True}
+
+        self.code_tick(code_handler(run))
+        self.assertEqual(seen[0], 4242)
+        note = list(seen[1].values())[0]
+        self.assertEqual(note["pid"], 4242)
+
+    def test_a_handler_with_both_spec_and_run_or_neither_is_refused(self):
+        both = dict(handler(), run=lambda item, cfg, ctx: {}, limit=lambda item, cfg: 60)
+        neither = {k: v for k, v in handler().items() if k != "spec"}
+        no_limit = {k: v for k, v in code_handler().items() if k != "limit"}
+        for h, why in ((both, "a handler gives both spec and run"),
+                       (neither, "a handler gives neither spec nor run"),
+                       (no_limit, "a stage done by code needs a limit")):
+            with self.subTest(why=why):
+                data = core.load(self.path)
+                core.set_factory(data, self.a, {"stage": "groom", "attempts": {},
+                                                "stageSince": "2026-12-14T00:00:00Z"})
+                core.save(self.path, data)
+                self.assertEqual(self.tick(never_called, stages={"groom": h}),
+                                 {"outcome": "idle"})
+                state = self.factory_of(self.a)
+                self.assertEqual((state["attempts"], state["lastError"]), ({"groom": 1}, why))
+
+    def test_a_limit_out_of_range_or_that_raises_is_a_failed_attempt(self):
+        def boom(item, cfg):
+            raise KeyError("timeoutSeconds")
+
+        for limit, why in ((29, None), (14401, None), (True, None), (60.0, None), ("60", None),
+                           (None, None), (boom, "limit raised: KeyError: 'timeoutSeconds'")):
+            with self.subTest(limit=limit):
+                data = core.load(self.path)
+                core.set_factory(data, self.a, {"stage": "groom", "attempts": {},
+                                                "stageSince": "2026-12-14T00:00:00Z"})
+                core.save(self.path, data)
+                self.assertEqual(self.code_tick(code_handler(never_called, limit=limit)),
+                                 {"outcome": "idle"})
+                state = self.factory_of(self.a)
+                self.assertEqual(state["attempts"], {"groom": 1})
+                self.assertEqual(state["lastError"], why or
+                                 "limit must be a whole number of seconds from 30 to 14400")
+        for limit in (30, 14400):
+            data = core.load(self.path)
+            core.set_factory(data, self.a, {"stage": "groom", "attempts": {},
+                                            "stageSince": "2026-12-14T00:00:00Z"})
+            core.save(self.path, data)
+            self.assertEqual(self.code_tick(code_handler(limit=limit),
+                                            now=NOW + timedelta(minutes=limit // 60))["result"],
+                             "ok")
+
+
+class CodeStageProcessTest(Sleeper):
+    """A code stage's command is recognised and ended by the rule that ends a
+    model run: the run's id on the shell's command line."""
+
+    def setUp(self):
+        super().setUp()
+        self.configure(enabled=True, probe=NO_PROBE)
+        data = core.load(self.path)
+        self.a = core.add_item(data, name="A")["id"]
+        core.set_factory(data, self.a, {"stage": "groom", "stageSince": "2026-12-14T00:00:00Z",
+                                        "attempts": {}})
+        core.save(self.path, data)
+        self.work = self.root.parent / (self.root.name + "-work")
+        self.work.mkdir()
+        self.addCleanup(shutil.rmtree, self.work, True)
+
+    def command(self, ctx, line="sleep 60"):
+        return factory_exec.run(line, cwd=self.work, env=factory_exec.command_env(self.work),
+                                timeout=60, log=ctx["runDir"] / "log.txt", mark=ctx["mark"],
+                                on_start=ctx["on_start"], on_heartbeat=ctx["on_heartbeat"],
+                                heartbeat_seconds=0.1)
+
+    @requires_ps
+    def test_a_stop_ends_the_running_command(self):
+        done = []
+
+        def run(item, cfg, ctx):
+            store.set_stop(self.path, "test", NOW)
+            start = time.monotonic()
+            done.append(self.command(ctx))
+            done.append(time.monotonic() - start)
+            return {"passed": True}
+
+        with mock.patch.object(factory, "KILL_GRACE_SECONDS", 0.5):
+            result = self.tick(never_called, stages={"groom": code_handler(run)})
+        self.assertEqual(result["result"], "stopped")
+        self.assertIsNone(done[0]["exit"])
+        self.assertLess(done[1], 20)
+        self.assertEqual(self.of_type("run-finished")[-1]["outcome"], "stopped")
+
+    @requires_ps
+    def test_recovery_ends_a_code_stages_orphaned_command(self):
+        proc = subprocess.Popen(factory_exec.argv("sleep 60", "code-7777"),
+                                start_new_session=True)
+
+        def cleanup():
+            try:
+                os.killpg(proc.pid, 9)
+            except OSError:
+                pass
+            proc.wait()
+
+        self.addCleanup(cleanup)
+        deadline = time.time() + 5
+        while not factory._is_the_run(proc.pid, "code-7777") and time.time() < deadline:
+            time.sleep(0.05)
+        self.leave_run(id="20261214T060000Z-groom-" + self.a, stage="groom", item=self.a,
+                       pid=proc.pid, sessionId="code-7777", model=None, capUsd=None)
+        with mock.patch.object(factory, "KILL_GRACE_SECONDS", 0.5):
+            self.tick()
+        proc.wait(timeout=10)
+        abandoned = self.abandoned()[0]
+        self.assertTrue(abandoned["killed"])
+        self.assertFalse({"model", "capUsd"} & set(abandoned))
+        item = core.get_item(core.load(self.path), self.a)["factory"]
+        self.assertEqual((item["attempts"], item["lastError"]),
+                         ({"groom": 1}, "the launcher died during the run"))
+        self.assertEqual(governor.ledger(self.path, NOW - timedelta(days=1),
+                                         NOW + timedelta(days=1)), {})
+
+    def of_type(self, kind):
+        return [e for e in reversed(events.recent(self.path, 500)) if e["type"] == kind]
 
 
 if __name__ == "__main__":

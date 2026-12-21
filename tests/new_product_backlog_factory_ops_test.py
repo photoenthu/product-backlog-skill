@@ -14,6 +14,7 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
 
 # A test process can never start the real claude: see factory_runner.NO_REAL_RUNS_ENV.
 os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
@@ -23,6 +24,7 @@ import factory  # noqa: E402
 import factory_events as events  # noqa: E402
 import factory_machine as machine  # noqa: E402
 import factory_store as store  # noqa: E402
+from support import requires_ps  # noqa: E402
 
 NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)   # a Monday; 10:00 in New York
 MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
@@ -274,6 +276,7 @@ class StopTest(Project):
                           "everywhere": False})
         self.assertFalse(store.factory_dir(self.path).exists())
 
+    @requires_ps
     def test_stop_ends_the_current_run(self):
         child = subprocess.Popen(SLEEPER + ["--session-id", SID], start_new_session=True)
         self.addCleanup(self._reap, child)
