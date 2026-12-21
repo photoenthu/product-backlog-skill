@@ -18,6 +18,10 @@ and, in the machine folder that every factory on this computer shares
 (~/.claude/product-backlog-factory, or $BACKLOG_FACTORY_MACHINE_DIR):
   <machine dir>/stop               the stop for every factory: exists means stopped
 
+and, outside every project, in the work root
+(~/.product-backlog-factory/work, or $BACKLOG_FACTORY_WORK_DIR):
+  <work root>/<project key>/<BL-NNN>/   an item's work folder (item_work_dir)
+
 All times are UTC, written YYYY-MM-DDTHH:MM:SSZ.
 """
 from __future__ import annotations
@@ -49,6 +53,9 @@ MACHINE_ENV = "BACKLOG_FACTORY_MACHINE_DIR"
 # string; a test ties the two). Its own literal here: the store imports no
 # other factory module.
 NO_REAL_RUNS_ENV = "BACKLOG_FACTORY_NO_REAL_RUNS"
+# The root of the execution stages' work folders. Every test that ticks or
+# touches a work folder sets this variable to a temporary folder.
+WORK_ENV = "BACKLOG_FACTORY_WORK_DIR"
 
 VERSION = 1
 MODES = ("off", "report", "on")
@@ -56,6 +63,26 @@ TELEGRAM_MODES = ("off", "on")
 DETAIL_LEVELS = ("full", "minimal")
 _HHMM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 MODEL_ALIASES = ("fable", "opus", "sonnet", "haiku")
+SYNC_MODES = ("merge", "ff", "off")            # git.sync
+MERGE_METHODS = ("squash", "merge", "rebase")  # merge.method
+SANDBOX_MODES = ("on", "off")                  # stages.verify.sandbox
+# The stages with no mode of their own, and the stage whose mode they follow.
+FOLLOWS = {"screen": "questions", "verify": "build", "review": "build"}
+_REMOTE = re.compile(r"[A-Za-z0-9._-]{1,60}")      # fullmatch, as every pattern below
+_BRANCH = re.compile(r"[A-Za-z0-9._/-]{1,100}")
+_COMMAND_NAME = re.compile(r"[a-z0-9-]{1,40}")
+_CLASS_NAME = _COMMAND_NAME
+_HOST = re.compile(r"[A-Za-z0-9.*-]{1,200}")
+VERIFY_COMMANDS_MAX = 20       # stages.verify.commands
+SETUP_MAX = 10                 # workspace.setup
+RUN_MAX = 2000                 # a command's shell line
+PATTERNS_MAX = 100             # protected, stages.verify.testPaths
+PATTERN_MAX = 200
+HIDE_MAX = 50
+HIDE_TEXT_MAX = 300
+NETWORK_MAX = 20
+MERGE_CLASSES_MAX = 20         # merge.classes
+CLASS_PATTERNS_MAX = 50
 USAGE_KEYS = ("inputTokens", "outputTokens", "cacheReadInputTokens",
               "cacheCreationInputTokens", "costUSD")
 GITIGNORE = ("state.json\nsummary.json\nlocal.json\nevents-*.jsonl\nevents-*.jsonl.gz\n"
@@ -87,12 +114,12 @@ DEFAULT_CONFIG = {
     "governor": {"reserve": {"weekly": 80, "fiveHour": 90},
                  "share": {"mode": "report", "default": 20, "models": {}},
                  "ratePerPoint": {}, "meterMaxAgeMinutes": 30},
-    # The front half: each stage's mode and run limits. A missing key is filled
-    # from here on load, so a later release can add one.
+    # Each stage's mode and run limits. A missing key is filled from here on
+    # load, so a later release can add one.
     "stages": {
         "prioritize": {"mode": "off", "model": "opus", "maxTurns": 60,
                        "maxBudgetUsd": 3.0, "timeoutSeconds": 1800},
-        "select": {"mode": "off", "perDay": 3, "limit": 5, "exclude": []},
+        "select": {"mode": "off", "perDay": 3, "limit": 5, "exclude": [], "inFlight": 3},
         "groom": {"mode": "off", "model": "opus", "maxTurns": 60,
                   "maxBudgetUsd": 2.0, "timeoutSeconds": 1200, "regroomAfterDays": 3},
         "triage": {"mode": "off", "model": "opus", "maxTurns": 40,
@@ -102,6 +129,20 @@ DEFAULT_CONFIG = {
         # No mode of its own: screen follows questions (stage_mode).
         "screen": {"model": "opus", "maxTurns": 40, "maxBudgetUsd": 1.0,
                    "timeoutSeconds": 900},
+        # The execution stages. A build's model and limits follow the item's
+        # complexity; verify and review follow the mode of build (stage_mode).
+        "build": {"mode": "off", "maxRework": 1, "network": [], "byComplexity": {
+            "simple": {"model": "sonnet", "maxTurns": 150, "maxBudgetUsd": 6.0,
+                       "timeoutSeconds": 2700},
+            "moderate": {"model": "opus", "maxTurns": 250, "maxBudgetUsd": 15.0,
+                         "timeoutSeconds": 5400},
+            "complex": {"model": "fable", "maxTurns": 400, "maxBudgetUsd": 40.0,
+                        "timeoutSeconds": 9000}}},
+        "verify": {"commands": [], "testPaths": ["tests/**", "**/*_test.*", "**/*.test.*"],
+                   "sandbox": "on", "hide": [], "timeoutSeconds": 1800},
+        "review": {"model": "opus", "modelAfterOpus": "fable", "maxTurns": 60,
+                   "maxBudgetUsd": 3.0, "timeoutSeconds": 1200},
+        "merge": {"mode": "off"},
     },
     # One-way doors: [{"name", "words", "paths"}]. Empty means the built-in list.
     "oneWayDoors": [],
@@ -111,10 +152,24 @@ DEFAULT_CONFIG = {
     # blackout, and the daily digest's time.
     "notify": {"telegram": "off", "detail": "full", "quiet": [],
                "digest": {"at": "08:00", "tz": "America/New_York"}},
+    # The execution stages: the remote and branch a build starts from and a
+    # pull request targets, set-up commands for a fresh checkout, paths a
+    # build may not change, and the rules for merging without the operator.
+    "git": {"remote": "origin", "branch": "main", "sync": "merge"},
+    "workspace": {"setup": []},
+    "protected": [],
+    "merge": {"method": "squash", "auto": ["docs", "tests"],
+              "classes": {"docs": ["docs/**", "README.md", "CHANGELOG.md"]},
+              "maxLines": 300, "maxFiles": 10, "checksWaitMinutes": 60},
 }
 # The blocks inside which load_config fills a missing key from the defaults,
-# so a later release can add one.
-FILLED_BLOCKS = (("decisions",), ("notify",), ("notify", "digest"))
+# so a later release can add one. A parent comes before its child. The
+# stages are filled one level deep by load_config itself.
+FILLED_BLOCKS = (("decisions",), ("notify",), ("notify", "digest"), ("git",), ("workspace",),
+                 ("merge",), ("stages", "build", "byComplexity"),
+                 ("stages", "build", "byComplexity", "simple"),
+                 ("stages", "build", "byComplexity", "moderate"),
+                 ("stages", "build", "byComplexity", "complex"))
 DOORS_MAX = 50
 DOOR_LIST_MAX = 100
 DOOR_TEXT_MAX = 200
@@ -137,6 +192,8 @@ EMPTY_STATE = {
     "commitFailed": None,      # {"at", "reason"}: the last launcher commit git refused
     "notified": None,          # {"decisions": {...}, "alerts": {...}, ...}: what was sent
     "dueNoted": [],            # the decisions whose passed deadline was already logged
+    "mainBehind": None,        # {"by", "since", "reason"}: local main is behind the remote
+    "mergeError": None,        # {"reason", "since"}: the last failure to reach the remote
 }
 RESET_NOTE = "setAside"        # load_state(strict=True): the name a damaged file was set aside as
 
@@ -202,6 +259,27 @@ def machine_dir() -> Path:
 
 def machine_stop_path() -> Path:
     return machine_dir() / "stop"
+
+
+def work_dir() -> Path:
+    """The root of every work folder on this computer. Read from the
+    environment on every call, as machine_dir is."""
+    override = os.environ.get(WORK_ENV)
+    return Path(override) if override else Path.home() / ".product-backlog-factory" / "work"
+
+
+def work_escaped() -> bool:
+    """True in a test process (NO_REAL_RUNS_ENV set) that named no work root:
+    the real one must then never be read or written."""
+    return bool(os.environ.get(NO_REAL_RUNS_ENV)) and not os.environ.get(WORK_ENV)
+
+
+def item_work_dir(backlog_path, item_id) -> Path:
+    """The work folder of item `item_id` of this project. Raises ValueError for
+    anything that is not an item id, so no path can step outside the root."""
+    if not (isinstance(item_id, str) and core.ID_RE.fullmatch(item_id)):
+        raise ValueError(f"not an item id: {item_id!r}")
+    return work_dir() / project_key(backlog_path) / item_id
 
 
 # ----------------------------------------------------------------- time ----
@@ -327,6 +405,111 @@ def validate_config(cfg: object) -> list[str]:
     problems.extend(_validate_doors(cfg["oneWayDoors"]))
     problems.extend(_validate_decisions(cfg["decisions"]))
     problems.extend(_validate_notify(cfg["notify"]))
+    problems.extend(_validate_git(cfg["git"]))
+    workspace = cfg["workspace"]
+    if not isinstance(workspace, dict) or set(workspace) != set(DEFAULT_CONFIG["workspace"]):
+        problems.append("config.workspace: must have exactly setup")
+    else:
+        problems.extend(_validate_commands(workspace["setup"], "config.workspace.setup",
+                                           SETUP_MAX))
+    if not _strings(cfg["protected"], PATTERNS_MAX, PATTERN_MAX):
+        problems.append(f"config.protected: must be a list of at most {PATTERNS_MAX} "
+                        f"patterns of at most {PATTERN_MAX} characters")
+    problems.extend(_validate_merge(cfg["merge"]))
+    return problems
+
+
+def _strings(value, most: int, length: int | None = None) -> bool:
+    """A list of at most `most` strings, each of at most `length` characters
+    when a length is given."""
+    return (isinstance(value, list) and len(value) <= most
+            and all(isinstance(v, str) and (length is None or len(v) <= length)
+                    for v in value))
+
+
+def _one_line(text) -> bool:
+    """A non-empty line of plain text: no line break, control or separator
+    character other than a tab."""
+    return (isinstance(text, str) and text.strip() != ""
+            and all(c == "\t" or unicodedata.category(c) not in ("Cc", "Zl", "Zp")
+                    for c in text))
+
+
+def _validate_git(git) -> list[str]:
+    if not isinstance(git, dict) or set(git) != set(DEFAULT_CONFIG["git"]):
+        return ["config.git: must have exactly remote, branch and sync"]
+    problems: list[str] = []
+    remote, branch = git["remote"], git["branch"]
+    if not (isinstance(remote, str) and _REMOTE.fullmatch(remote)
+            and not remote.startswith("-")):
+        problems.append("config.git.remote: must be 1 to 60 letters, digits, '.', '_' or '-', "
+                        "not starting with '-'")
+    if not (isinstance(branch, str) and _BRANCH.fullmatch(branch) and ".." not in branch
+            and not branch.startswith(("-", "/"))):
+        problems.append("config.git.branch: must be 1 to 100 letters, digits, '.', '_', '/' "
+                        "or '-', with no '..' and not starting with '-' or '/'")
+    if git["sync"] not in SYNC_MODES:
+        problems.append(f"config.git.sync: must be one of {', '.join(SYNC_MODES)}")
+    return problems
+
+
+def _validate_commands(commands, p: str, most: int) -> list[str]:
+    """A list of at most `most` commands, each exactly {name, run,
+    timeoutSeconds}, names unique."""
+    if not isinstance(commands, list) or len(commands) > most:
+        return [f"{p}: must be a list of at most {most} commands"]
+    problems: list[str] = []
+    names: set = set()
+    for n, command in enumerate(commands):
+        q = f"{p}[{n}]"
+        if not (isinstance(command, dict) and set(command) == {"name", "run", "timeoutSeconds"}):
+            problems.append(f"{q}: must have exactly name, run and timeoutSeconds")
+            continue
+        name = command["name"]
+        if not (isinstance(name, str) and _COMMAND_NAME.fullmatch(name)):
+            problems.append(f"{q}.name: must be 1 to 40 lower-case letters, digits or '-'")
+        elif name in names:
+            problems.append(f"{q}.name: {name!r} is used twice")
+        else:
+            names.add(name)
+        if not (_one_line(command["run"]) and len(command["run"]) <= RUN_MAX):
+            problems.append(f"{q}.run: must be one non-empty line of at most "
+                            f"{RUN_MAX} characters")
+        if not _whole(command["timeoutSeconds"], 5, 7200):
+            problems.append(f"{q}.timeoutSeconds: must be a whole number from 5 to 7200")
+    return problems
+
+
+def _validate_merge(merge) -> list[str]:
+    defaults = DEFAULT_CONFIG["merge"]
+    if not isinstance(merge, dict) or set(merge) != set(defaults):
+        return ["config.merge: must have exactly " + ", ".join(defaults)]
+    problems: list[str] = []
+    if merge["method"] not in MERGE_METHODS:
+        problems.append(f"config.merge.method: must be one of {', '.join(MERGE_METHODS)}")
+    classes = merge["classes"]
+    if not (isinstance(classes, dict) and len(classes) <= MERGE_CLASSES_MAX and all(
+            isinstance(k, str) and _CLASS_NAME.fullmatch(k) and k != "tests" for k in classes)):
+        problems.append(f"config.merge.classes: must map at most {MERGE_CLASSES_MAX} "
+                        "class names (1 to 40 lower-case letters, digits or '-', not 'tests') "
+                        "to lists of patterns")
+        classes = None              # auto is then checked for shape only
+    for name, patterns in (classes or {}).items():
+        if not _strings(patterns, CLASS_PATTERNS_MAX):
+            problems.append(f"config.merge.classes.{name}: must be a list of at most "
+                            f"{CLASS_PATTERNS_MAX} patterns")
+    auto = merge["auto"]
+    if not (isinstance(auto, list) and all(
+            isinstance(a, str) and (a == "tests" or classes is None or a in classes)
+            for a in auto)):
+        problems.append("config.merge.auto: must be a list of names, each tests or a "
+                        "class of merge.classes")
+    if not _whole(merge["maxLines"], 1, 100000):
+        problems.append("config.merge.maxLines: must be a whole number from 1 to 100000")
+    if not _whole(merge["maxFiles"], 1, 1000):
+        problems.append("config.merge.maxFiles: must be a whole number from 1 to 1000")
+    if not _whole(merge["checksWaitMinutes"], 0, 1440):
+        problems.append("config.merge.checksWaitMinutes: must be a whole number from 0 to 1440")
     return problems
 
 
@@ -367,10 +550,11 @@ def _validate_notify(notify) -> list[str]:
 
 def stage_mode(cfg: dict, name: str) -> str:
     """The mode of stage or job `name`: its own; for screen, the mode of
-    questions; "on" for a name the config has no entry for."""
+    questions; for verify and review, the mode of build (FOLLOWS); "on" for a
+    name the config has no entry for."""
     stages = cfg.get("stages") if isinstance(cfg, dict) else None
     stages = stages if isinstance(stages, dict) else {}
-    entry = stages.get("questions" if name == "screen" else name)
+    entry = stages.get(FOLLOWS.get(name, name))
     return entry.get("mode", "on") if isinstance(entry, dict) else "on"
 
 
@@ -413,6 +597,57 @@ def _validate_stages(stages) -> list[str]:
                     isinstance(i, str) and core.ID_RE.fullmatch(i) for i in ex)
                     and len(set(ex)) == len(ex)):
                 problems.append(f"{p}.exclude: must be a list of item ids with no duplicates")
+        if "inFlight" in keys and not _whole(stage["inFlight"], 1, 50):
+            problems.append(f"{p}.inFlight: must be a whole number from 1 to 50")
+        if "modelAfterOpus" in keys and stage["modelAfterOpus"] not in MODEL_ALIASES:
+            problems.append(f"{p}.modelAfterOpus: must be one of {', '.join(MODEL_ALIASES)} "
+                            "(a bare alias, not a versioned id)")
+        if "maxRework" in keys and not _whole(stage["maxRework"], 0, 5):
+            problems.append(f"{p}.maxRework: must be a whole number from 0 to 5")
+        if "network" in keys:
+            hosts = stage["network"]
+            if not (isinstance(hosts, list) and len(hosts) <= NETWORK_MAX and all(
+                    isinstance(h, str) and _HOST.fullmatch(h) for h in hosts)):
+                problems.append(f"{p}.network: must be a list of at most {NETWORK_MAX} host "
+                                "names of letters, digits, '.', '*' or '-'")
+        if "byComplexity" in keys:
+            problems.extend(_validate_levels(stage["byComplexity"], f"{p}.byComplexity",
+                                             defaults[name]["byComplexity"]))
+        if "commands" in keys:
+            problems.extend(_validate_commands(stage["commands"], f"{p}.commands",
+                                               VERIFY_COMMANDS_MAX))
+        if "testPaths" in keys and not _strings(stage["testPaths"], PATTERNS_MAX, PATTERN_MAX):
+            problems.append(f"{p}.testPaths: must be a list of at most {PATTERNS_MAX} "
+                            f"patterns of at most {PATTERN_MAX} characters")
+        if "hide" in keys and not _strings(stage["hide"], HIDE_MAX, HIDE_TEXT_MAX):
+            problems.append(f"{p}.hide: must be a list of at most {HIDE_MAX} strings "
+                            f"of at most {HIDE_TEXT_MAX} characters")
+        if "sandbox" in keys and stage["sandbox"] not in SANDBOX_MODES:
+            problems.append(f"{p}.sandbox: must be on or off")
+    return problems
+
+
+def _validate_levels(levels, p: str, defaults: dict) -> list[str]:
+    """A build's byComplexity: exactly one block per complexity, each exactly
+    a model and run limits, under the rules of every stage."""
+    if not isinstance(levels, dict) or set(levels) != set(core.COMPLEXITIES):
+        return [f"{p}: must have exactly " + ", ".join(core.COMPLEXITIES)]
+    problems: list[str] = []
+    for level in core.COMPLEXITIES:
+        q = f"{p}.{level}"
+        block, keys = levels[level], defaults[level]
+        if not isinstance(block, dict) or set(block) != set(keys):
+            problems.append(f"{q}: must have exactly " + ", ".join(keys))
+            continue
+        if block["model"] not in MODEL_ALIASES:
+            problems.append(f"{q}.model: must be one of {', '.join(MODEL_ALIASES)} "
+                            "(a bare alias, not a versioned id)")
+        if not _whole(block["maxTurns"], 1, 500):
+            problems.append(f"{q}.maxTurns: must be a whole number from 1 to 500")
+        if not _number(block["maxBudgetUsd"], 100):
+            problems.append(f"{q}.maxBudgetUsd: must be a finite number above 0, at most 100")
+        if not _whole(block["timeoutSeconds"], 30, 14400):
+            problems.append(f"{q}.timeoutSeconds: must be a whole number from 30 to 14400")
     return problems
 
 
@@ -596,6 +831,14 @@ def load_state(backlog_path, strict: bool = False) -> dict:
     due = state["dueNoted"]
     if not (isinstance(due, list) and all(isinstance(d, str) for d in due)):
         state["dueNoted"] = []
+    behind = state["mainBehind"]
+    if not (isinstance(behind, dict) and _whole(behind.get("by"), 0, 10**9)
+            and isinstance(behind.get("since"), str) and isinstance(behind.get("reason"), str)):
+        state["mainBehind"] = None
+    error = state["mergeError"]
+    if not (isinstance(error, dict) and isinstance(error.get("reason"), str)
+            and isinstance(error.get("since"), str)):
+        state["mergeError"] = None
     return state
 
 

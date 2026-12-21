@@ -1611,7 +1611,8 @@ class StageChecksTest(DoctorBase):
         check = self.doctor()["stages"]
         self.assertTrue(check["ok"])
         self.assertEqual(check["detail"],
-                         "prioritize off, select off, groom off, triage off, questions off")
+                         "prioritize off, select off, groom off, triage off, questions off, "
+                         "build off, merge off")
         self.modes(prioritize="report", select="on", groom="report", triage="report")
         self.git_beside_claude()
         self.goals("Grow the user base.")
@@ -1619,7 +1620,7 @@ class StageChecksTest(DoctorBase):
         self.assertTrue(check["ok"])
         self.assertEqual(check["detail"],
                          "prioritize report, select on, groom report, triage report, "
-                         "questions off")
+                         "questions off, build off, merge off")
 
     def test_a_mode_combination_that_waits_silently_is_noted_without_failing(self):
         self.git_beside_claude()
@@ -1627,7 +1628,8 @@ class StageChecksTest(DoctorBase):
         check = self.doctor()["stages"]
         self.assertTrue(check["ok"])
         self.assertEqual(check["detail"],
-                         "prioritize off, select on, groom off, triage off, questions off; "
+                         "prioritize off, select on, groom off, triage off, questions off, "
+                         "build off, merge off; "
                          "note: selected items wait at groom while groom is off")
         for groom in ("report", "on"):
             with self.subTest(groom=groom):
@@ -1636,7 +1638,7 @@ class StageChecksTest(DoctorBase):
                 self.assertTrue(check["ok"])
                 self.assertEqual(check["detail"],
                                  f"prioritize off, select on, groom {groom}, triage off, "
-                                 "questions off; "
+                                 "questions off, build off, merge off; "
                                  "note: items groomed as stands or revise wait at triage "
                                  "while triage is off, with no review card")
         self.modes(select="off", groom="off", triage="report")

@@ -60,17 +60,27 @@ class RegistryTest(unittest.TestCase):
                          ["prioritize"])
 
     def test_a_stage_or_job_that_is_off_is_left_out(self):
-        registry = {"prioritize": 1, "groom": 2, "triage": 3, "build": 4}
-        self.assertEqual(stages.switched_on(config(), registry), {"build": 4})
+        registry = {"prioritize": 1, "groom": 2, "triage": 3, "docs": 4}
+        self.assertEqual(stages.switched_on(config(), registry), {"docs": 4})
         self.assertEqual(stages.switched_on(config(groom="report", triage="on"), registry),
-                         {"groom": 2, "triage": 3, "build": 4})
+                         {"groom": 2, "triage": 3, "docs": 4})
         self.assertEqual(stages.switched_on({}, registry), registry)
 
     def test_screen_follows_the_mode_of_questions(self):
-        registry = {"questions": 1, "screen": 2, "build": 3}
-        self.assertEqual(stages.switched_on(config(), registry), {"build": 3})
+        registry = {"questions": 1, "screen": 2, "docs": 3}
+        self.assertEqual(stages.switched_on(config(), registry), {"docs": 3})
         for mode in ("report", "on"):
             self.assertEqual(stages.switched_on(config(questions=mode), registry), registry)
+        self.assertEqual(stages.switched_on({}, registry), registry)
+
+    def test_verify_and_review_follow_build_and_merge_has_its_own_mode(self):
+        registry = {"build": 1, "verify": 2, "review": 3, "merge": 4, "docs": 5}
+        self.assertEqual(stages.switched_on(config(), registry), {"docs": 5})
+        for mode in ("report", "on"):
+            self.assertEqual(stages.switched_on(config(build=mode), registry),
+                             {"build": 1, "verify": 2, "review": 3, "docs": 5})
+        self.assertEqual(stages.switched_on(config(merge="on"), registry),
+                         {"merge": 4, "docs": 5})
         self.assertEqual(stages.switched_on({}, registry), registry)
 
 

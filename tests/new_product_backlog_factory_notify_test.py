@@ -1510,7 +1510,8 @@ class StatusShapeTest(Sending):
         self.assertEqual(sorted(shown), sorted([
             "id", "name", "priority", "stageSince", "attempts", "lastError", "parkedFrom",
             "parkedReason", "selectedAt", "groom", "triage", "review", "sentBack", "concern",
-            "questions", "decisions", "assumptions", "confirmedAt", "tooVague"]))
+            "questions", "decisions", "assumptions", "confirmedAt", "tooVague", "build",
+            "verify", "reviewed", "pr", "rework"]))
 
 TOKEN2 = "987654321:BBB-second_TOKEN-for-tests-only-4567"
 BOT2 = {"id": 987654321, "is_bot": True, "first_name": "Two", "username": "second_bot"}

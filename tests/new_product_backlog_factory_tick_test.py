@@ -843,6 +843,7 @@ class CommitFailedTest(Project):
 
     def setUp(self):
         super().setUp()
+        self.set_modes(build="on")      # move("build") then runs a stand-in at build
         git(self.root, "init", "-q", "-b", "main")
         git(self.root, "config", "user.email", "factory@example.com")
         git(self.root, "config", "user.name", "Factory Test")
@@ -1227,6 +1228,7 @@ class RecordTest(Project):
 
     def setUp(self):
         Project.setUp(self)
+        self.set_modes(build="on")      # a stand-in handler runs at build too
         self.configure(enabled=True, probe=NO_PROBE)
         self.a = self.add("A")
 
@@ -3288,8 +3290,8 @@ class ModeTest(Engine):
         self.assertEqual((later["item"], later["result"]), (self.a, "ok"))
 
     def test_a_stage_the_config_does_not_name_is_always_on(self):
-        b = self.add("B", priority="critical", stage="build")
-        self.assertEqual(self.tick(self.writes(), stages={"build": handler("verify")})["item"], b)
+        b = self.add("B", priority="critical", stage="docs")
+        self.assertEqual(self.tick(self.writes(), stages={"docs": handler("done")})["item"], b)
 
     def test_a_job_whose_mode_is_off_is_never_asked(self):
         asked = []
@@ -4156,7 +4158,7 @@ class IntakeTickTest(Engine):
         c = self.add("C", stage=None)
         self.configure(stages=dict(store.load_config(self.path)["stages"],
                                    select={"mode": "on", "perDay": 1, "limit": 5,
-                                           "exclude": []}))
+                                           "exclude": [], "inFlight": 3}))
         self.tick()
         self.assertEqual(self.factory_of(b)["stage"], "groom")
         self.tick(now=NOW + timedelta(hours=1))

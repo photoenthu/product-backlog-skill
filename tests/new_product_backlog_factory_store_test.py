@@ -142,7 +142,20 @@ class StagesConfigTest(_Project):
                       "timeoutSeconds": 1200},
         "screen": {"model": "opus", "maxTurns": 40, "maxBudgetUsd": 1.0,
                    "timeoutSeconds": 900},
+        "build": {"mode": "off", "maxRework": 1, "network": [], "byComplexity": {
+            "simple": {"model": "sonnet", "maxTurns": 150, "maxBudgetUsd": 6.0,
+                       "timeoutSeconds": 2700},
+            "moderate": {"model": "opus", "maxTurns": 250, "maxBudgetUsd": 15.0,
+                         "timeoutSeconds": 5400},
+            "complex": {"model": "fable", "maxTurns": 400, "maxBudgetUsd": 40.0,
+                        "timeoutSeconds": 9000}}},
+        "verify": {"commands": [], "testPaths": ["tests/**", "**/*_test.*", "**/*.test.*"],
+                   "sandbox": "on", "hide": [], "timeoutSeconds": 1800},
+        "review": {"model": "opus", "modelAfterOpus": "fable", "maxTurns": 60,
+                   "maxBudgetUsd": 3.0, "timeoutSeconds": 1200},
+        "merge": {"mode": "off"},
     }
+    STAGES["select"] = dict(STAGES["select"], inFlight=3)
 
     def write(self, cfg):
         store.ensure_dir(self.path)
@@ -367,9 +380,394 @@ class StageModeTest(unittest.TestCase):
             self.assertEqual(store.stage_mode(cfg, "screen"), mode)
 
     def test_a_name_with_no_entry_is_on(self):
-        self.assertEqual(store.stage_mode(store.DEFAULT_CONFIG, "build"), "on")
+        self.assertEqual(store.stage_mode(store.DEFAULT_CONFIG, "docs"), "on")
         self.assertEqual(store.stage_mode({}, "groom"), "on")
         self.assertEqual(store.stage_mode({}, "screen"), "on")
+        for name in ("build", "verify", "review", "merge"):
+            self.assertEqual(store.stage_mode({}, name), "on")
+
+    def test_verify_and_review_follow_build_and_merge_has_its_own(self):
+        cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+        for name in ("build", "verify", "review", "merge"):
+            self.assertEqual(store.stage_mode(cfg, name), "off")
+        for mode in ("report", "on"):
+            cfg["stages"]["build"]["mode"] = mode
+            for name in ("build", "verify", "review"):
+                self.assertEqual(store.stage_mode(cfg, name), mode)
+            self.assertEqual(store.stage_mode(cfg, "merge"), "off")
+        cfg["stages"]["build"]["mode"] = "off"
+        cfg["stages"]["merge"]["mode"] = "on"
+        self.assertEqual(store.stage_mode(cfg, "merge"), "on")
+        self.assertEqual(store.stage_mode(cfg, "verify"), "off")
+
+
+class ExecutionConfigTest(_Project):
+    GIT = {"remote": "origin", "branch": "main", "sync": "merge"}
+    MERGE = {"method": "squash", "auto": ["docs", "tests"],
+             "classes": {"docs": ["docs/**", "README.md", "CHANGELOG.md"]},
+             "maxLines": 300, "maxFiles": 10, "checksWaitMinutes": 60}
+    COMMAND = {"name": "test", "run": "make test", "timeoutSeconds": 600}
+
+    write = StagesConfigTest.write
+
+    def with_(self, *path, value):
+        """The default config with the value at `path` replaced."""
+        cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+        node = cfg
+        for key in path[:-1]:
+            node = node[key]
+        node[path[-1]] = value
+        return cfg
+
+    def test_the_defaults(self):
+        self.assertEqual(store.DEFAULT_CONFIG["git"], self.GIT)
+        self.assertEqual(store.DEFAULT_CONFIG["workspace"], {"setup": []})
+        self.assertEqual(store.DEFAULT_CONFIG["protected"], [])
+        self.assertEqual(store.DEFAULT_CONFIG["merge"], self.MERGE)
+        for name in ("build", "verify", "review", "merge", "select"):
+            self.assertEqual(store.DEFAULT_CONFIG["stages"][name],
+                             StagesConfigTest.STAGES[name])
+        self.assertEqual(store.validate_config(store.DEFAULT_CONFIG), [])
+
+    def test_a_config_written_by_0_16_0_loads_with_the_defaults(self):
+        old = copy.deepcopy(store.DEFAULT_CONFIG)
+        for key in ("git", "workspace", "protected", "merge"):
+            del old[key]
+        for name in ("build", "verify", "review", "merge"):
+            del old["stages"][name]
+        del old["stages"]["select"]["inFlight"]
+        old["stages"]["questions"]["mode"] = "on"
+        self.write(old)
+        cfg = store.load_config(self.path)
+        self.assertEqual(cfg, dict(copy.deepcopy(store.DEFAULT_CONFIG), stages=dict(
+            store.DEFAULT_CONFIG["stages"],
+            questions=dict(store.DEFAULT_CONFIG["stages"]["questions"], mode="on"))))
+        store.save_config(self.path, cfg)
+        self.assertEqual(store.load_config(self.path), cfg)
+
+    def test_partial_blocks_are_filled(self):
+        cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+        cfg["git"] = {"branch": "trunk"}
+        cfg["workspace"] = {}
+        cfg["merge"] = {"maxLines": 50, "classes": {"api": ["api/**"]}, "auto": ["api"]}
+        cfg["stages"]["build"] = {"mode": "report",
+                                  "byComplexity": {"simple": {"model": "haiku"}}}
+        cfg["stages"]["verify"] = {"sandbox": "off"}
+        self.write(cfg)
+        loaded = store.load_config(self.path)
+        self.assertEqual(loaded["git"], dict(self.GIT, branch="trunk"))
+        self.assertEqual(loaded["workspace"], {"setup": []})
+        self.assertEqual(loaded["merge"], dict(self.MERGE, maxLines=50,
+                                               classes={"api": ["api/**"]}, auto=["api"]))
+        build = StagesConfigTest.STAGES["build"]
+        self.assertEqual(loaded["stages"]["build"], dict(build, mode="report", byComplexity=dict(
+            build["byComplexity"], simple=dict(build["byComplexity"]["simple"], model="haiku"))))
+        self.assertEqual(loaded["stages"]["verify"],
+                         dict(StagesConfigTest.STAGES["verify"], sandbox="off"))
+        store.save_config(self.path, loaded)
+        self.assertEqual(store.load_config(self.path), loaded)
+
+    def test_a_by_complexity_with_only_one_level_is_filled(self):
+        cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+        cfg["stages"]["build"]["byComplexity"] = {
+            "simple": {"model": "opus", "maxTurns": 10, "maxBudgetUsd": 1.0,
+                       "timeoutSeconds": 60}}
+        self.write(cfg)
+        levels = store.load_config(self.path)["stages"]["build"]["byComplexity"]
+        self.assertEqual(levels["simple"]["model"], "opus")
+        self.assertEqual(levels["moderate"],
+                         StagesConfigTest.STAGES["build"]["byComplexity"]["moderate"])
+        self.assertEqual(levels["complex"],
+                         StagesConfigTest.STAGES["build"]["byComplexity"]["complex"])
+
+    def test_save_still_wants_exact_key_sets(self):
+        for path, value in (
+                (("stages", "build", "byComplexity"), {"simple": {"model": "opus"}}),
+                (("stages", "build", "byComplexity", "simple"), {"model": "opus"}),
+                (("git",), {"branch": "main"}),
+                (("merge",), {"method": "squash"}),
+                (("workspace",), {})):
+            with self.subTest(path=path):
+                with self.assertRaises(core.BacklogError):
+                    store.save_config(self.path, self.with_(*path, value=value))
+        self.assertFalse(store.config_path(self.path).exists())
+
+    def test_good_values_are_accepted(self):
+        command = self.COMMAND
+        cases = [
+            (("git",), {"remote": "up_stream.1", "branch": "release/2.x", "sync": "ff"}),
+            (("git",), {"remote": "o" * 60, "branch": "b" * 100, "sync": "off"}),
+            (("workspace", "setup"), [dict(command, name=f"s{n}") for n in range(10)]),
+            (("protected",), ["p" * 200] * 100),
+            (("merge",), {"method": "rebase", "auto": ["tests"], "classes": {},
+                          "maxLines": 100000, "maxFiles": 1000, "checksWaitMinutes": 0}),
+            (("merge",), {"method": "merge", "auto": [], "maxLines": 1, "maxFiles": 1,
+                          "classes": {f"c-{n}": ["x"] * 50 for n in range(20)},
+                          "checksWaitMinutes": 1440}),
+            (("merge", "classes"), {"a" * 40: ["docs/**"], "docs": []}),
+            (("stages", "build", "maxRework"), 0),
+            (("stages", "build", "maxRework"), 5),
+            (("stages", "build", "network"), ["registry.npmjs.org", "*.pypi.org"] * 10),
+            (("stages", "build", "network"), ["a" * 200]),
+            (("stages", "build", "byComplexity", "complex"),
+             {"model": "haiku", "maxTurns": 500, "maxBudgetUsd": 100, "timeoutSeconds": 14400}),
+            (("stages", "build", "byComplexity", "simple"),
+             {"model": "opus", "maxTurns": 1, "maxBudgetUsd": 0.01, "timeoutSeconds": 30}),
+            (("stages", "verify", "commands"),
+             [dict(command, name=f"c{n}", timeoutSeconds=5 + n) for n in range(19)]
+             + [dict(command, name="c-last", run="x" * 2000, timeoutSeconds=7200)]),
+            (("stages", "verify", "commands"), [dict(command, run="pytest -q\t-x")]),
+            (("stages", "verify", "testPaths"), []),
+            (("stages", "verify", "hide"), ["h" * 300] * 50),
+            (("stages", "verify", "sandbox"), "off"),
+            (("stages", "verify", "timeoutSeconds"), 30),
+            (("stages", "verify", "timeoutSeconds"), 14400),
+            (("stages", "review", "model"), "sonnet"),
+            (("stages", "review", "modelAfterOpus"), "opus"),
+            (("stages", "merge", "mode"), "on"),
+            (("stages", "build", "mode"), "report"),
+            (("stages", "select", "inFlight"), 1),
+            (("stages", "select", "inFlight"), 50),
+        ]
+        for path, value in cases:
+            with self.subTest(path=path, value=str(value)[:60]):
+                self.assertEqual(store.validate_config(self.with_(*path, value=value)), [])
+
+    def test_bad_values_are_refused_naming_the_key(self):
+        c = self.COMMAND
+        m = self.MERGE
+        level = {"model": "opus", "maxTurns": 10, "maxBudgetUsd": 1.0, "timeoutSeconds": 60}
+        bad = [
+            ("config.git", ("git",), "x"),
+            ("config.git", ("git",), dict(self.GIT, extra=1)),
+            ("config.git", ("git",), {"remote": "origin", "branch": "main"}),
+            ("config.git.remote", ("git", "remote"), "-origin"),
+            ("config.git.remote", ("git", "remote"), "o" * 61),
+            ("config.git.remote", ("git", "remote"), ""),
+            ("config.git.remote", ("git", "remote"), "my remote"),
+            ("config.git.remote", ("git", "remote"), "a/b"),
+            ("config.git.remote", ("git", "remote"), "origin\n"),
+            ("config.git.remote", ("git", "remote"), 5),
+            ("config.git.branch", ("git", "branch"), "-main"),
+            ("config.git.branch", ("git", "branch"), "/main"),
+            ("config.git.branch", ("git", "branch"), "a..b"),
+            ("config.git.branch", ("git", "branch"), "b" * 101),
+            ("config.git.branch", ("git", "branch"), ""),
+            ("config.git.branch", ("git", "branch"), "main\n"),
+            ("config.git.branch", ("git", "branch"), "ma in"),
+            ("config.git.branch", ("git", "branch"), None),
+            ("config.git.sync", ("git", "sync"), "rebase"),
+            ("config.workspace", ("workspace",), []),
+            ("config.workspace", ("workspace",), {"setup": [], "x": 1}),
+            ("config.workspace.setup", ("workspace", "setup"), "make"),
+            ("config.workspace.setup", ("workspace", "setup"),
+             [dict(c, name=f"s{n}") for n in range(11)]),
+            ("config.workspace.setup[0]", ("workspace", "setup"), [{"name": "a", "run": "b"}]),
+            ("config.workspace.setup[1].name", ("workspace", "setup"), [c, c]),
+            ("config.protected", ("protected",), "x"),
+            ("config.protected", ("protected",), ["p"] * 101),
+            ("config.protected", ("protected",), ["p" * 201]),
+            ("config.protected", ("protected",), [5]),
+            ("config.merge", ("merge",), "x"),
+            ("config.merge", ("merge",), dict(m, extra=1)),
+            ("config.merge.method", ("merge", "method"), "fast-forward"),
+            ("config.merge.classes", ("merge", "classes"), []),
+            ("config.merge.classes", ("merge", "classes"),
+             {f"c{n}": [] for n in range(21)}),
+            ("config.merge.classes", ("merge", "classes"), {"Docs": []}),
+            ("config.merge.classes", ("merge", "classes"), {"a" * 41: []}),
+            ("config.merge.classes", ("merge", "classes"), {"": []}),
+            ("config.merge.classes", ("merge", "classes"), {"tests": ["t/**"]}),
+            ("config.merge.classes.docs", ("merge", "classes"), {"docs": "docs/**"}),
+            ("config.merge.classes.docs", ("merge", "classes"), {"docs": ["x"] * 51}),
+            ("config.merge.classes.docs", ("merge", "classes"), {"docs": [5]}),
+            ("config.merge.auto", ("merge", "auto"), "docs"),
+            ("config.merge.auto", ("merge", "auto"), ["docs", "chores"]),
+            ("config.merge.auto", ("merge", "auto"), [5]),
+            ("config.merge.maxLines", ("merge", "maxLines"), 0),
+            ("config.merge.maxLines", ("merge", "maxLines"), 100001),
+            ("config.merge.maxFiles", ("merge", "maxFiles"), 0),
+            ("config.merge.maxFiles", ("merge", "maxFiles"), 1001),
+            ("config.merge.maxFiles", ("merge", "maxFiles"), True),
+            ("config.merge.checksWaitMinutes", ("merge", "checksWaitMinutes"), -1),
+            ("config.merge.checksWaitMinutes", ("merge", "checksWaitMinutes"), 1441),
+            ("config.stages.build", ("stages", "build"), {"mode": "off"}),
+            ("config.stages.build.mode", ("stages", "build", "mode"), "maybe"),
+            ("config.stages.build.maxRework", ("stages", "build", "maxRework"), -1),
+            ("config.stages.build.maxRework", ("stages", "build", "maxRework"), 6),
+            ("config.stages.build.maxRework", ("stages", "build", "maxRework"), 1.5),
+            ("config.stages.build.network", ("stages", "build", "network"), "x"),
+            ("config.stages.build.network", ("stages", "build", "network"), ["a"] * 21),
+            ("config.stages.build.network", ("stages", "build", "network"), ["a" * 201]),
+            ("config.stages.build.network", ("stages", "build", "network"), ["a b"]),
+            ("config.stages.build.network", ("stages", "build", "network"), ["a/b"]),
+            ("config.stages.build.network", ("stages", "build", "network"), [""]),
+            ("config.stages.build.network", ("stages", "build", "network"), ["a.org\n"]),
+            ("config.stages.build.byComplexity", ("stages", "build", "byComplexity"), "x"),
+            ("config.stages.build.byComplexity", ("stages", "build", "byComplexity"),
+             {"simple": level, "moderate": level}),
+            ("config.stages.build.byComplexity", ("stages", "build", "byComplexity"),
+             {"simple": level, "moderate": level, "complex": level, "huge": level}),
+            ("config.stages.build.byComplexity.simple",
+             ("stages", "build", "byComplexity", "simple"), {"model": "opus"}),
+            ("config.stages.build.byComplexity.simple",
+             ("stages", "build", "byComplexity", "simple"), dict(level, mode="on")),
+            ("config.stages.build.byComplexity.simple.model",
+             ("stages", "build", "byComplexity", "simple", "model"), "claude-opus-4-1"),
+            ("config.stages.build.byComplexity.moderate.maxTurns",
+             ("stages", "build", "byComplexity", "moderate", "maxTurns"), 501),
+            ("config.stages.build.byComplexity.complex.maxBudgetUsd",
+             ("stages", "build", "byComplexity", "complex", "maxBudgetUsd"), 0),
+            ("config.stages.build.byComplexity.complex.timeoutSeconds",
+             ("stages", "build", "byComplexity", "complex", "timeoutSeconds"), 29),
+            ("config.stages.verify", ("stages", "verify"), dict(
+                StagesConfigTest.STAGES["verify"], mode="on")),
+            ("config.stages.verify.commands", ("stages", "verify", "commands"), "x"),
+            ("config.stages.verify.commands", ("stages", "verify", "commands"),
+             [dict(c, name=f"c{n}") for n in range(21)]),
+            ("config.stages.verify.commands[0]", ("stages", "verify", "commands"), ["make"]),
+            ("config.stages.verify.commands[0]", ("stages", "verify", "commands"),
+             [dict(c, extra=1)]),
+            ("config.stages.verify.commands[0].name", ("stages", "verify", "commands"),
+             [dict(c, name="Test")]),
+            ("config.stages.verify.commands[0].name", ("stages", "verify", "commands"),
+             [dict(c, name="t" * 41)]),
+            ("config.stages.verify.commands[0].name", ("stages", "verify", "commands"),
+             [dict(c, name="")]),
+            ("config.stages.verify.commands[0].name", ("stages", "verify", "commands"),
+             [dict(c, name="a b")]),
+            ("config.stages.verify.commands[0].name", ("stages", "verify", "commands"),
+             [dict(c, name="test\n")]),
+            ("config.stages.verify.commands[1].name", ("stages", "verify", "commands"),
+             [c, dict(c, run="other")]),
+            ("config.stages.verify.commands[0].run", ("stages", "verify", "commands"),
+             [dict(c, run="")]),
+            ("config.stages.verify.commands[0].run", ("stages", "verify", "commands"),
+             [dict(c, run="   ")]),
+            ("config.stages.verify.commands[0].run", ("stages", "verify", "commands"),
+             [dict(c, run="make\nrm -rf x")]),
+            ("config.stages.verify.commands[0].run", ("stages", "verify", "commands"),
+             [dict(c, run="make test\n")]),
+            ("config.stages.verify.commands[0].run", ("stages", "verify", "commands"),
+             [dict(c, run="make\rtest")]),
+            ("config.stages.verify.commands[0].run", ("stages", "verify", "commands"),
+             [dict(c, run="make test")]),
+            ("config.stages.verify.commands[0].run", ("stages", "verify", "commands"),
+             [dict(c, run="make\x00")]),
+            ("config.stages.verify.commands[0].run", ("stages", "verify", "commands"),
+             [dict(c, run="x" * 2001)]),
+            ("config.stages.verify.commands[0].run", ("stages", "verify", "commands"),
+             [dict(c, run=5)]),
+            ("config.stages.verify.commands[0].timeoutSeconds",
+             ("stages", "verify", "commands"), [dict(c, timeoutSeconds=4)]),
+            ("config.stages.verify.commands[0].timeoutSeconds",
+             ("stages", "verify", "commands"), [dict(c, timeoutSeconds=7201)]),
+            ("config.stages.verify.commands[0].timeoutSeconds",
+             ("stages", "verify", "commands"), [dict(c, timeoutSeconds=True)]),
+            ("config.stages.verify.testPaths", ("stages", "verify", "testPaths"), "tests/**"),
+            ("config.stages.verify.testPaths", ("stages", "verify", "testPaths"), ["t"] * 101),
+            ("config.stages.verify.testPaths", ("stages", "verify", "testPaths"), ["t" * 201]),
+            ("config.stages.verify.sandbox", ("stages", "verify", "sandbox"), "report"),
+            ("config.stages.verify.sandbox", ("stages", "verify", "sandbox"), True),
+            ("config.stages.verify.hide", ("stages", "verify", "hide"), ["h"] * 51),
+            ("config.stages.verify.hide", ("stages", "verify", "hide"), ["h" * 301]),
+            ("config.stages.verify.hide", ("stages", "verify", "hide"), [None]),
+            ("config.stages.verify.timeoutSeconds", ("stages", "verify", "timeoutSeconds"), 29),
+            ("config.stages.verify.timeoutSeconds",
+             ("stages", "verify", "timeoutSeconds"), 14401),
+            ("config.stages.review.model", ("stages", "review", "model"), "opus-4"),
+            ("config.stages.review.modelAfterOpus", ("stages", "review", "modelAfterOpus"),
+             "claude-fable"),
+            ("config.stages.review.modelAfterOpus", ("stages", "review", "modelAfterOpus"),
+             None),
+            ("config.stages.review.maxTurns", ("stages", "review", "maxTurns"), 0),
+            ("config.stages.merge", ("stages", "merge"), {}),
+            ("config.stages.merge.mode", ("stages", "merge", "mode"), "auto"),
+            ("config.stages.select.inFlight", ("stages", "select", "inFlight"), 0),
+            ("config.stages.select.inFlight", ("stages", "select", "inFlight"), 51),
+            ("config.stages.select.inFlight", ("stages", "select", "inFlight"), "3"),
+        ]
+        for name, path, value in bad:
+            with self.subTest(path=path, value=str(value)[:60]):
+                cfg = self.with_(*path, value=value)
+                problems = store.validate_config(cfg)
+                self.assertTrue(problems, value)
+                self.assertTrue(all(p.startswith(name) for p in problems), problems)
+                with self.assertRaises(core.BacklogError):
+                    store.save_config(self.path, cfg)
+        self.assertFalse(store.config_path(self.path).exists())
+
+
+class ExecutionStateTest(_Project):
+    def put(self, **stored):
+        store.ensure_dir(self.path)
+        store.state_path(self.path).write_text(json.dumps(stored))
+        return store.load_state(self.path)
+
+    def test_the_empty_state(self):
+        self.assertIsNone(store.EMPTY_STATE["mainBehind"])
+        self.assertIsNone(store.EMPTY_STATE["mergeError"])
+
+    def test_good_records_are_kept(self):
+        behind = {"by": 3, "since": "2026-12-21T10:00:00Z", "reason": "local changes"}
+        error = {"reason": "network", "since": "2026-12-21T10:05:00Z"}
+        state = self.put(mainBehind=behind, mergeError=error)
+        self.assertEqual(state["mainBehind"], behind)
+        self.assertEqual(state["mergeError"], error)
+        store.save_state(self.path, state)
+        again = store.load_state(self.path, strict=True)
+        self.assertEqual((again["mainBehind"], again["mergeError"]), (behind, error))
+
+    def test_malformed_records_are_dropped(self):
+        behind = {"by": 3, "since": "2026-12-21T10:00:00Z", "reason": "local changes"}
+        for bad in ("x", [], 5, {}, dict(behind, by=-1), dict(behind, by=True),
+                    dict(behind, by="3"), dict(behind, since=None), dict(behind, reason=5),
+                    {"by": 3, "since": "t"}):
+            with self.subTest(bad=bad):
+                self.assertIsNone(self.put(mainBehind=bad)["mainBehind"])
+        for bad in ("x", [], 5, {}, {"reason": "network"}, {"since": "t"},
+                    {"reason": 5, "since": "t"}, {"reason": "network", "since": None}):
+            with self.subTest(bad=bad):
+                self.assertIsNone(self.put(mergeError=bad)["mergeError"])
+
+
+class WorkFolderTest(_Project):
+    def environ(self, **values):
+        env = {k: v for k, v in os.environ.items()
+               if k not in (store.WORK_ENV, store.NO_REAL_RUNS_ENV)}
+        env.update({k: v for k, v in values.items() if v is not None})
+        return mock.patch.dict(os.environ, env, clear=True)
+
+    def test_the_variable(self):
+        self.assertEqual(store.WORK_ENV, "BACKLOG_FACTORY_WORK_DIR")
+
+    def test_work_dir_follows_the_variable(self):
+        work = Path(self._dir.name).resolve() / "work"
+        home = Path(self._dir.name).resolve() / "home"
+        with self.environ(BACKLOG_FACTORY_WORK_DIR=str(work), HOME=str(home)):
+            self.assertEqual(store.work_dir(), work)
+        with self.environ(HOME=str(home)):
+            self.assertEqual(store.work_dir(), home / ".product-backlog-factory" / "work")
+
+    def test_work_escaped_in_each_combination(self):
+        work = str(Path(self._dir.name).resolve() / "work")
+        for guard, folder, escaped in ((None, None, False), (None, work, False),
+                                       ("1", None, True), ("1", work, False)):
+            with self.subTest(guard=guard, folder=folder):
+                with self.environ(BACKLOG_FACTORY_NO_REAL_RUNS=guard,
+                                  BACKLOG_FACTORY_WORK_DIR=folder):
+                    self.assertIs(store.work_escaped(), escaped)
+
+    def test_item_work_dir(self):
+        work = Path(self._dir.name).resolve() / "work"
+        with self.environ(BACKLOG_FACTORY_WORK_DIR=str(work)):
+            self.assertEqual(store.item_work_dir(self.path, "BL-007"),
+                             work / store.project_key(self.path) / "BL-007")
+            for bad in ("../x", "BL-007/..", "BL-7", "bl-007", "", "BL-007\n", None, 7,
+                        "/BL-007"):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        store.item_work_dir(self.path, bad)
 
 
 class ProjectKeyTest(_Project):

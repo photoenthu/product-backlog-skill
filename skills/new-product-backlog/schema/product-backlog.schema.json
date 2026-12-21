@@ -6,7 +6,7 @@
   "additionalProperties": false,
   "required": ["schemaVersion", "items"],
   "properties": {
-    "schemaVersion": { "type": "integer", "enum": [1, 2, 3, 4] },
+    "schemaVersion": { "type": "integer", "enum": [1, 2, 3, 4, 5] },
     "items": {
       "type": "array",
       "items": { "$ref": "#/$defs/item" }
@@ -193,7 +193,196 @@
               "items": { "$ref": "#/$defs/assumption" }
             },
             "confirmedAt": { "type": "string", "minLength": 1 },
-            "tooVague": { "type": "integer", "minimum": 0 }
+            "tooVague": { "type": "integer", "minimum": 0 },
+            "build": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["at", "run", "outcome", "model"],
+              "if": { "properties": { "outcome": { "const": "blocked" } } },
+              "then": { "required": ["blocked"] },
+              "else": { "not": { "required": ["blocked"] } },
+              "properties": {
+                "at": { "type": "string" },
+                "run": { "type": "string" },
+                "outcome": { "type": "string", "enum": ["built", "blocked"] },
+                "model": { "type": "string" },
+                "complexity": { "type": "string", "enum": ["simple", "moderate", "complex"] },
+                "branch": { "type": "string", "maxLength": 120 },
+                "base": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+                "head": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+                "files": { "type": "integer", "minimum": 0 },
+                "lines": { "type": "integer", "minimum": 0 },
+                "classes": { "type": "array", "maxItems": 20,
+                             "items": { "type": "string", "maxLength": 40 } },
+                "summary": { "type": "string", "maxLength": 2000 },
+                "choices": {
+                  "type": "array", "maxItems": 20,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["question", "choice", "why"],
+                    "properties": {
+                      "question": { "type": "string", "maxLength": 160 },
+                      "choice": { "type": "string", "maxLength": 300 },
+                      "why": { "type": "string", "maxLength": 300 }
+                    }
+                  }
+                },
+                "checks": {
+                  "type": "array", "maxItems": 20,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["command", "passed"],
+                    "properties": {
+                      "command": { "type": "string", "maxLength": 300 },
+                      "passed": { "type": "boolean" }
+                    }
+                  }
+                },
+                "followUps": { "type": "array", "maxItems": 10,
+                               "items": { "type": "string", "maxLength": 300 } },
+                "door": {
+                  "type": ["object", "null"],
+                  "additionalProperties": false,
+                  "required": ["name", "matched"],
+                  "properties": {
+                    "name": { "type": "string" },
+                    "matched": { "type": "string" }
+                  }
+                },
+                "testsChanged": { "type": "array", "maxItems": 50,
+                                  "items": { "type": "string", "maxLength": 300 } },
+                "triedToPush": { "type": "boolean" },
+                "denials": { "type": "integer", "minimum": 0 },
+                "blocked": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["question", "tried"],
+                  "properties": {
+                    "question": { "type": "string", "maxLength": 300 },
+                    "tried": { "type": "string", "maxLength": 600 }
+                  }
+                }
+              }
+            },
+            "verify": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["at", "run", "head", "passed"],
+              "properties": {
+                "at": { "type": "string" },
+                "run": { "type": "string" },
+                "head": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+                "passed": { "type": "boolean" },
+                "sandbox": { "type": "string", "enum": ["on", "off"] },
+                "baseTests": { "type": "string", "enum": ["pass", "fail"] },
+                "commands": {
+                  "type": "array", "maxItems": 40,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["name", "exit", "seconds"],
+                    "properties": {
+                      "name": { "type": "string" },
+                      "exit": { "type": ["integer", "null"], "minimum": 0 },
+                      "seconds": { "type": "number", "minimum": 0 },
+                      "timedOut": { "type": "boolean" },
+                      "output": { "type": "string", "maxLength": 2000 }
+                    }
+                  }
+                }
+              }
+            },
+            "reviewed": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["at", "run", "head", "verdict", "model"],
+              "properties": {
+                "at": { "type": "string" },
+                "run": { "type": "string" },
+                "head": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+                "verdict": { "type": "string", "enum": ["pass", "changes", "escalate"] },
+                "model": { "type": "string" },
+                "reason": { "type": "string", "maxLength": 1000 },
+                "acceptance": {
+                  "type": "array", "maxItems": 20,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["criterion", "status", "where"],
+                    "properties": {
+                      "criterion": { "type": "string", "maxLength": 300 },
+                      "status": { "type": "string", "enum": ["met", "not-met", "unclear"] },
+                      "where": { "type": "string", "maxLength": 300 }
+                    }
+                  }
+                },
+                "findings": {
+                  "type": "array", "maxItems": 20,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["severity", "file", "text"],
+                    "properties": {
+                      "severity": { "type": "string", "enum": ["blocker", "should", "note"] },
+                      "file": { "type": "string", "maxLength": 300 },
+                      "text": { "type": "string", "maxLength": 500 },
+                      "line": { "type": ["integer", "null"], "minimum": 0 }
+                    }
+                  }
+                }
+              }
+            },
+            "pr": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["state", "since"],
+              "properties": {
+                "state": { "type": "string", "enum": ["local", "open", "merged", "closed"] },
+                "since": { "type": "string" },
+                "branch": { "type": "string", "maxLength": 120 },
+                "number": { "type": "integer", "minimum": 0 },
+                "url": { "type": "string", "maxLength": 300 },
+                "head": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+                "who": { "type": "string", "enum": ["operator", "factory"] },
+                "why": {
+                  "type": "array", "maxItems": 13, "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "enum": ["mode", "route", "class", "door", "tests-changed", "escalated",
+                             "tried-to-push", "size", "verify", "review", "checks-timeout",
+                             "taken-over", "refused"]
+                  }
+                },
+                "seen": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["mergeable", "checks", "failed"],
+                  "properties": {
+                    "mergeable": { "type": ["string", "null"] },
+                    "checks": { "type": "string", "enum": ["none", "pending", "passed", "failed"] },
+                    "failed": { "type": "array", "maxItems": 10,
+                                "items": { "type": "string", "maxLength": 100 } }
+                  }
+                },
+                "checksSince": { "type": "string" },
+                "mergeAsked": { "type": "string" },
+                "takenOver": { "type": "boolean" },
+                "wouldMerge": { "type": "boolean" }
+              }
+            },
+            "rework": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["count", "from", "at", "evidence"],
+              "properties": {
+                "count": { "type": "integer", "minimum": 0, "maximum": 10 },
+                "from": { "type": "string", "enum": ["verify", "review", "merge", "operator"] },
+                "at": { "type": "string" },
+                "evidence": { "type": "string", "maxLength": 4000 }
+              }
+            }
           }
         }
       }

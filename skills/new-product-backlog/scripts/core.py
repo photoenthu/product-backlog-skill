@@ -8,6 +8,7 @@ Python 3.9+ (zoneinfo).
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from contextlib import contextmanager
@@ -25,8 +26,9 @@ SCHEMA_VERSION = 1            # what a new file is created with
 FACTORY_SCHEMA_VERSION = 2    # required once any item carries a factory object
 FRONT_HALF_SCHEMA_VERSION = 3  # required once a factory object carries a record key
 DECISIONS_SCHEMA_VERSION = 4   # required once one carries a decision record or is at screen
+EXECUTION_SCHEMA_VERSION = 5   # required once one carries an execution record
 SCHEMA_VERSIONS = (SCHEMA_VERSION, FACTORY_SCHEMA_VERSION, FRONT_HALF_SCHEMA_VERSION,
-                   DECISIONS_SCHEMA_VERSION)
+                   DECISIONS_SCHEMA_VERSION, EXECUTION_SCHEMA_VERSION)
 STATUSES = ("new", "pending", "shipped", "discarded")
 PRIORITIES = ("critical", "high", "medium", "low")
 DEFAULT_STATUS = "new"
@@ -50,7 +52,10 @@ FACTORY_REQUIRED = ("stage", "stageSince", "attempts")
 FRONT_HALF_RECORD_KEYS = ("selectedAt", "groom", "triage", "review", "sentBack", "concern")
 # The decisions' records. Any of them, or the stage screen, makes it version 4.
 DECISION_RECORD_KEYS = ("questions", "decisions", "assumptions", "confirmedAt", "tooVague")
-FACTORY_RECORD_KEYS = FRONT_HALF_RECORD_KEYS + DECISION_RECORD_KEYS
+# The execution stages' records. Any of them makes it version 5. `review` is
+# the operator's card, so the review stage's record is `reviewed`.
+EXECUTION_RECORD_KEYS = ("build", "verify", "reviewed", "pr", "rework")
+FACTORY_RECORD_KEYS = FRONT_HALF_RECORD_KEYS + DECISION_RECORD_KEYS + EXECUTION_RECORD_KEYS
 FACTORY_OPTIONAL = ("lastError", "parkedFrom", "parkedReason") + FACTORY_RECORD_KEYS
 GROOM_VERDICTS = ("stands", "revise", "done", "retire", "split", "merge")
 ROUTES = ("hands-off", "operator-merges", "needs-decisions")
@@ -88,6 +93,51 @@ NOTE_MAX = 500
 ENTRY_ID_RE = re.compile(r"^E([1-9]|1[0-2])$")
 DECISION_ID_RE = re.compile(r"^Q([1-9]|1[0-2])$")
 PRECEDENT_ID_RE = re.compile(r"^D-\d{3,}$")
+# Execution: the build, verify, review, pull-request and rework records.
+BUILD_OUTCOMES = ("built", "blocked")
+REVIEW_VERDICTS = ("pass", "changes", "escalate")
+SEVERITIES = ("blocker", "should", "note")
+ACCEPTANCE = ("met", "not-met", "unclear")
+PR_STATES = ("local", "open", "merged", "closed")
+PR_WHO = ("operator", "factory")
+PR_REASONS = ("mode", "route", "class", "door", "tests-changed", "escalated",
+              "tried-to-push", "size", "verify", "review", "checks-timeout",
+              "taken-over", "refused")
+REWORK_FROM = ("verify", "review", "merge", "operator")
+CHECK_STATES = ("none", "pending", "passed", "failed")   # pr.seen.checks
+VERIFY_SANDBOX = ("on", "off")
+BASE_TESTS = ("pass", "fail")
+COMMIT_RE = re.compile(r"[0-9a-f]{40}")     # used with fullmatch
+SUMMARY_MAX = 2000             # build.summary
+CHOICES_MAX = 20               # build.choices; a choice's question is QUESTION_MAX
+CHOICE_MAX = 300
+WHY_MAX = 300
+FOLLOW_UPS_MAX = 10
+FOLLOW_UP_MAX = 300
+BLOCKED_QUESTION_MAX = 300
+BLOCKED_TRIED_MAX = 600
+BRANCH_MAX = 120
+CLASSES_MAX = 20
+CLASS_NAME_MAX = 40
+CHECKS_MAX = 20                # build.checks
+COMMAND_MAX = 300              # a build check's command
+TESTS_CHANGED_MAX = 50
+PATH_MAX = 300                 # a path in testsChanged, a finding's file
+COMMANDS_MAX = 40              # verify.commands
+OUTPUT_MAX = 2000              # a command's kept output; may hold line breaks
+FINDINGS_MAX = 20
+FINDING_TEXT_MAX = 500
+REVIEWED_REASON_MAX = 1000
+CRITERIA_MAX = 20              # reviewed.acceptance
+CRITERION_MAX = 300
+WHERE_MAX = 300
+URL_MAX = 300
+FAILED_CHECKS_MAX = 10         # pr.seen.failed
+CHECK_NAME_MAX = 100
+REWORK_MAX = 10                # rework.count
+EVIDENCE_MAX = 4000            # rework.evidence; may hold line breaks
+SEND_BACK_NOTE_MAX = 1000      # the operator's note when sending a pull request back
+REVIEW_DIFF_MAX = 200_000      # bytes of diff given to the review run
 
 
 class BacklogError(Exception):
@@ -344,6 +394,11 @@ def _validate_factory_records(factory: dict, p: str) -> list[str]:
         problems.extend(_validate_decisions(factory["decisions"], f"{p}.decisions"))
     if "assumptions" in factory:
         problems.extend(_validate_assumptions(factory["assumptions"], f"{p}.assumptions"))
+    for key, check in (("build", _validate_build), ("verify", _validate_verify),
+                       ("reviewed", _validate_reviewed), ("pr", _validate_pr),
+                       ("rework", _validate_rework)):
+        if key in factory:
+            problems.extend(check(factory[key], f"{p}.{key}"))
     if not problems:
         size = len(json.dumps(factory, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
         if size > FACTORY_MAX_BYTES:
@@ -639,6 +694,236 @@ def _validate_assumptions(assumptions, p: str) -> list[str]:
     return problems
 
 
+def _is_commit(value) -> bool:
+    return isinstance(value, str) and COMMIT_RE.fullmatch(value) is not None
+
+
+def _is_seconds(value) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value >= 0)
+
+
+def _texts(value, most_items: int, most: int) -> bool:
+    """A list of at most `most_items` strings, each at most `most` characters."""
+    return _is_str_list(value, most_items) and all(len(v) <= most for v in value)
+
+
+def _each(records, p: str, most: int, check) -> list[str]:
+    """A list of at most `most` records, each checked by `check(record, name)`."""
+    if not (isinstance(records, list) and len(records) <= most):
+        return [f"{p}: must be a list of at most {most}"]
+    problems: list[str] = []
+    for n, record in enumerate(records):
+        problems.extend(check(record, f"{p}[{n}]"))
+    return problems
+
+
+def _exact(record, p: str, keys: tuple, texts: dict) -> list[str]:
+    """`record` has exactly `keys`; those in `texts` are strings within their
+    limits."""
+    if not (isinstance(record, dict) and set(record) == set(keys)):
+        return [f"{p}: must have exactly {', '.join(keys)}"]
+    return _text_problems(record, p, texts)
+
+
+def _strings(record: dict, p: str, keys: tuple) -> list[str]:
+    return [f"{p}.{k}: must be a string" for k in keys if k in record and not _is_str(record[k])]
+
+
+def _commits(record: dict, p: str, keys: tuple) -> list[str]:
+    return [f"{p}.{k}: must be a commit id of 40 lower-case hex characters"
+            for k in keys if k in record and not _is_commit(record[k])]
+
+
+def _bools(record: dict, p: str, keys: tuple) -> list[str]:
+    return [f"{p}.{k}: must be true or false"
+            for k in keys if k in record and not isinstance(record[k], bool)]
+
+
+def _wholes(record: dict, p: str, keys: tuple) -> list[str]:
+    return [f"{p}.{k}: must be a whole number, 0 or more"
+            for k in keys if k in record and not _is_whole(record[k])]
+
+
+def _validate_build(build, p: str) -> list[str]:
+    problems = _object_problems(
+        build, p, ("at", "run", "outcome", "model"),
+        ("complexity", "branch", "base", "head", "files", "lines", "classes", "summary",
+         "choices", "checks", "followUps", "door", "testsChanged", "triedToPush", "denials",
+         "blocked"))
+    if problems:
+        return problems
+    problems.extend(_strings(build, p, ("at", "run", "model")))
+    if build["outcome"] not in BUILD_OUTCOMES:
+        problems.append(f"{p}.outcome: must be one of {', '.join(BUILD_OUTCOMES)}")
+    if "complexity" in build and build["complexity"] not in COMPLEXITIES:
+        problems.append(f"{p}.complexity: must be one of {', '.join(COMPLEXITIES)}")
+    problems.extend(_text_problems(build, p, {"branch": BRANCH_MAX, "summary": SUMMARY_MAX}))
+    problems.extend(_commits(build, p, ("base", "head")))
+    problems.extend(_wholes(build, p, ("files", "lines", "denials")))
+    problems.extend(_bools(build, p, ("triedToPush",)))
+    if "classes" in build and not _texts(build["classes"], CLASSES_MAX, CLASS_NAME_MAX):
+        problems.append(f"{p}.classes: must be a list of at most {CLASSES_MAX} strings "
+                        f"of at most {CLASS_NAME_MAX} characters")
+    if "followUps" in build and not _texts(build["followUps"], FOLLOW_UPS_MAX, FOLLOW_UP_MAX):
+        problems.append(f"{p}.followUps: must be a list of at most {FOLLOW_UPS_MAX} strings "
+                        f"of at most {FOLLOW_UP_MAX} characters")
+    if "testsChanged" in build and not _texts(build["testsChanged"], TESTS_CHANGED_MAX,
+                                              PATH_MAX):
+        problems.append(f"{p}.testsChanged: must be a list of at most {TESTS_CHANGED_MAX} "
+                        f"paths of at most {PATH_MAX} characters")
+    if "choices" in build:
+        problems.extend(_each(build["choices"], f"{p}.choices", CHOICES_MAX, lambda c, q: _exact(
+            c, q, ("question", "choice", "why"),
+            {"question": QUESTION_MAX, "choice": CHOICE_MAX, "why": WHY_MAX})))
+    if "checks" in build:
+        def check(c, q):
+            found = _exact(c, q, ("command", "passed"), {"command": COMMAND_MAX})
+            return found or _bools(c, q, ("passed",))
+        problems.extend(_each(build["checks"], f"{p}.checks", CHECKS_MAX, check))
+    if "door" in build:
+        d = build["door"]
+        if not (d is None or (isinstance(d, dict) and set(d) == {"name", "matched"}
+                              and _is_str(d["name"]) and _is_str(d["matched"]))):
+            problems.append(f"{p}.door: must be null or {{name, matched}} strings")
+    if build["outcome"] == "blocked":
+        if "blocked" not in build:
+            problems.append(f"{p}.blocked: is required when the outcome is blocked")
+        else:
+            problems.extend(_exact(build["blocked"], f"{p}.blocked", ("question", "tried"),
+                                   {"question": BLOCKED_QUESTION_MAX,
+                                    "tried": BLOCKED_TRIED_MAX}))
+    elif "blocked" in build:
+        problems.append(f"{p}.blocked: is only for an outcome of blocked")
+    return problems
+
+
+def _validate_command_record(command, p: str) -> list[str]:
+    problems = _object_problems(command, p, ("name", "exit", "seconds"), ("timedOut", "output"))
+    if problems:
+        return problems
+    problems.extend(_strings(command, p, ("name",)))
+    if command["exit"] is not None and not _is_whole(command["exit"]):
+        problems.append(f"{p}.exit: must be a whole number or null")
+    if not _is_seconds(command["seconds"]):
+        problems.append(f"{p}.seconds: must be a finite number, 0 or more")
+    problems.extend(_bools(command, p, ("timedOut",)))
+    problems.extend(_text_problems(command, p, {"output": OUTPUT_MAX}))
+    return problems
+
+
+def _validate_verify(verify, p: str) -> list[str]:
+    problems = _object_problems(verify, p, ("at", "run", "head", "passed"),
+                                ("sandbox", "baseTests", "commands"))
+    if problems:
+        return problems
+    problems.extend(_strings(verify, p, ("at", "run")))
+    problems.extend(_commits(verify, p, ("head",)))
+    problems.extend(_bools(verify, p, ("passed",)))
+    if "sandbox" in verify and verify["sandbox"] not in VERIFY_SANDBOX:
+        problems.append(f"{p}.sandbox: must be one of {', '.join(VERIFY_SANDBOX)}")
+    if "baseTests" in verify and verify["baseTests"] not in BASE_TESTS:
+        problems.append(f"{p}.baseTests: must be one of {', '.join(BASE_TESTS)}")
+    if "commands" in verify:
+        problems.extend(_each(verify["commands"], f"{p}.commands", COMMANDS_MAX,
+                              _validate_command_record))
+    return problems
+
+
+def _validate_criterion(criterion, p: str) -> list[str]:
+    problems = _exact(criterion, p, ("criterion", "status", "where"),
+                      {"criterion": CRITERION_MAX, "where": WHERE_MAX})
+    if not problems and criterion["status"] not in ACCEPTANCE:
+        problems.append(f"{p}.status: must be one of {', '.join(ACCEPTANCE)}")
+    return problems
+
+
+def _validate_finding(finding, p: str) -> list[str]:
+    problems = _object_problems(finding, p, ("severity", "file", "text"), ("line",))
+    if problems:
+        return problems
+    if finding["severity"] not in SEVERITIES:
+        problems.append(f"{p}.severity: must be one of {', '.join(SEVERITIES)}")
+    problems.extend(_text_problems(finding, p, {"file": PATH_MAX, "text": FINDING_TEXT_MAX}))
+    if "line" in finding and not (finding["line"] is None or _is_whole(finding["line"])):
+        problems.append(f"{p}.line: must be a whole number or null")
+    return problems
+
+
+def _validate_reviewed(reviewed, p: str) -> list[str]:
+    problems = _object_problems(reviewed, p, ("at", "run", "head", "verdict", "model"),
+                                ("reason", "acceptance", "findings"))
+    if problems:
+        return problems
+    problems.extend(_strings(reviewed, p, ("at", "run", "model")))
+    problems.extend(_commits(reviewed, p, ("head",)))
+    if reviewed["verdict"] not in REVIEW_VERDICTS:
+        problems.append(f"{p}.verdict: must be one of {', '.join(REVIEW_VERDICTS)}")
+    problems.extend(_text_problems(reviewed, p, {"reason": REVIEWED_REASON_MAX}))
+    if "acceptance" in reviewed:
+        problems.extend(_each(reviewed["acceptance"], f"{p}.acceptance", CRITERIA_MAX,
+                              _validate_criterion))
+    if "findings" in reviewed:
+        problems.extend(_each(reviewed["findings"], f"{p}.findings", FINDINGS_MAX,
+                              _validate_finding))
+    return problems
+
+
+def _validate_pr(pr, p: str) -> list[str]:
+    problems = _object_problems(
+        pr, p, ("state", "since"),
+        ("branch", "number", "url", "head", "who", "why", "seen", "checksSince",
+         "mergeAsked", "takenOver", "wouldMerge"))
+    if problems:
+        return problems
+    if pr["state"] not in PR_STATES:
+        problems.append(f"{p}.state: must be one of {', '.join(PR_STATES)}")
+    problems.extend(_strings(pr, p, ("since", "checksSince", "mergeAsked")))
+    problems.extend(_text_problems(pr, p, {"branch": BRANCH_MAX, "url": URL_MAX}))
+    problems.extend(_wholes(pr, p, ("number",)))
+    problems.extend(_commits(pr, p, ("head",)))
+    problems.extend(_bools(pr, p, ("takenOver", "wouldMerge")))
+    if "who" in pr and pr["who"] not in PR_WHO:
+        problems.append(f"{p}.who: must be one of {', '.join(PR_WHO)}")
+    if "why" in pr:
+        why = pr["why"]
+        if not (isinstance(why, list) and all(isinstance(w, str) and w in PR_REASONS
+                                              for w in why)
+                and len(set(why)) == len(why)):
+            problems.append(f"{p}.why: must be a list of distinct reasons from "
+                            + ", ".join(PR_REASONS))
+    if "seen" in pr:
+        seen = pr["seen"]
+        if not (isinstance(seen, dict) and set(seen) == {"mergeable", "checks", "failed"}
+                and (seen["mergeable"] is None or _is_str(seen["mergeable"]))
+                and seen["checks"] in CHECK_STATES
+                and _texts(seen["failed"], FAILED_CHECKS_MAX, CHECK_NAME_MAX)):
+            problems.append(f"{p}.seen: must be {{mergeable, checks, failed}}: a string or "
+                            f"null, one of {', '.join(CHECK_STATES)}, and a list of at most "
+                            f"{FAILED_CHECKS_MAX} strings of at most {CHECK_NAME_MAX} "
+                            "characters")
+    return problems
+
+
+def _validate_rework(rework, p: str) -> list[str]:
+    problems = _exact(rework, p, ("count", "from", "at", "evidence"),
+                      {"evidence": EVIDENCE_MAX})
+    if not isinstance(rework, dict) or set(rework) != {"count", "from", "at", "evidence"}:
+        return problems
+    if not (_is_whole(rework["count"]) and rework["count"] <= REWORK_MAX):
+        problems.append(f"{p}.count: must be a whole number from 0 to {REWORK_MAX}")
+    if rework["from"] not in REWORK_FROM:
+        problems.append(f"{p}.from: must be one of {', '.join(REWORK_FROM)}")
+    problems.extend(_strings(rework, p, ("at",)))
+    return problems
+
+
+def _needs_version_5(factory) -> bool:
+    """A factory object that only schema version 5 can hold: one that carries
+    an execution record."""
+    return isinstance(factory, dict) and any(k in factory for k in EXECUTION_RECORD_KEYS)
+
+
 def _needs_version_4(factory) -> bool:
     """A factory object that only schema version 4 can hold: one that carries
     a decision record, or is at the stage screen."""
@@ -657,7 +942,7 @@ def validate(data: object) -> list[str]:
         return ["top level: must be an object"]
     version = data.get("schemaVersion")
     if version not in SCHEMA_VERSIONS:
-        problems.append("schemaVersion: must be 1, 2, 3 or 4")
+        problems.append("schemaVersion: must be 1, 2, 3, 4 or 5")
     items = data.get("items")
     if not isinstance(items, list):
         return problems + ["items: must be an array"]
@@ -675,6 +960,10 @@ def validate(data: object) -> list[str]:
             isinstance(it, dict) and _needs_version_4(it.get("factory")) for it in items):
         problems.append("schemaVersion: must be 4 when a factory object has questions, "
                         "decisions, assumptions, confirmedAt or tooVague, or is at screen")
+    if version in SCHEMA_VERSIONS[:-1] and any(
+            isinstance(it, dict) and _needs_version_5(it.get("factory")) for it in items):
+        problems.append("schemaVersion: must be 5 when a factory object has build, verify, "
+                        "reviewed, pr or rework")
     problems.extend(_validate_integrity(items))
     return problems
 
@@ -846,8 +1135,8 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
                 _updated_at: str | None = None) -> dict:
     """Set an item's factory object, or remove it with None. Setting one makes
     the file schema version 2, 3 if the object carries a front-half record key,
-    or 4 if it carries a decision record key or is at the stage screen. A
-    version is never lowered. Raises (leaving `data` untouched) if the result
+    4 if it carries a decision record key or is at the stage screen, or 5 if
+    it carries an execution record key. A version is never lowered. Raises (leaving `data` untouched) if the result
     would be invalid. Returns the item."""
     idx = _find_index(data, item_id)
     current = dict(data["items"][idx])
@@ -856,7 +1145,9 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
         current.pop("factory", None)
     else:
         current["factory"] = factory
-        if _needs_version_4(factory):
+        if _needs_version_5(factory):
+            wanted = EXECUTION_SCHEMA_VERSION
+        elif _needs_version_4(factory):
             wanted = DECISIONS_SCHEMA_VERSION
         elif isinstance(factory, dict) and any(k in factory for k in FACTORY_RECORD_KEYS):
             wanted = FRONT_HALF_SCHEMA_VERSION

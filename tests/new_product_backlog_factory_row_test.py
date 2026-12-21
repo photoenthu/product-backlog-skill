@@ -32,10 +32,11 @@ class FactoryRowTest(unittest.TestCase):
         self.assertEqual(core.validate({"schemaVersion": 2, "items": []}), [])
 
     def test_unknown_version_is_a_problem(self):
-        problems = core.validate({"schemaVersion": 5, "items": []})
-        self.assertIn("schemaVersion: must be 1, 2, 3 or 4", problems)
-        self.assertEqual(core.validate({"schemaVersion": 3, "items": []}), [])
-        self.assertEqual(core.validate({"schemaVersion": 4, "items": []}), [])
+        for version in (0, 6, "5", None):
+            problems = core.validate({"schemaVersion": version, "items": []})
+            self.assertIn("schemaVersion: must be 1, 2, 3, 4 or 5", problems)
+        for version in (3, 4, 5):
+            self.assertEqual(core.validate({"schemaVersion": version, "items": []}), [])
 
     def test_a_factory_object_needs_version_2(self):
         data = _data()
@@ -115,14 +116,15 @@ class FrontHalfRecordsTest(unittest.TestCase):
     def test_vocabulary(self):
         self.assertEqual(core.FACTORY_RECORD_KEYS,
                          ("selectedAt", "groom", "triage", "review", "sentBack", "concern",
-                          "questions", "decisions", "assumptions", "confirmedAt", "tooVague"))
+                          "questions", "decisions", "assumptions", "confirmedAt", "tooVague",
+                          "build", "verify", "reviewed", "pr", "rework"))
         self.assertEqual(core.GROOM_VERDICTS,
                          ("stands", "revise", "done", "retire", "split", "merge"))
         self.assertEqual(core.ROUTES, ("hands-off", "operator-merges", "needs-decisions"))
         self.assertEqual(core.TASK_TYPES, ("docs", "test", "chore", "bugfix", "feature",
                                            "refactor", "performance", "ui"))
         self.assertEqual(core.COMPLEXITIES, ("simple", "moderate", "complex"))
-        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4))
+        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5))
         self.assertEqual(core.FRONT_HALF_SCHEMA_VERSION, 3)
         for k in core.FACTORY_RECORD_KEYS:
             self.assertIn(k, core.FACTORY_OPTIONAL)
@@ -498,6 +500,321 @@ class DecisionRecordsTest(unittest.TestCase):
         data = self.set(stage="decide", **DECISION_RECORDS)
         item = core.edit_item(data, "BL-001", priority="high")
         self.assertEqual(item["factory"]["decisions"], DECISIONS)
+        self.assertEqual(core.validate(data), [])
+
+
+
+C1 = "a" * 40
+C2 = "0123456789abcdef0123456789abcdef01234567"
+BUILD = {"at": "2026-12-21T10:00:00Z", "run": "r-5", "outcome": "built", "model": "sonnet",
+         "complexity": "simple", "branch": "factory/BL-001-a", "base": C1, "head": C2,
+         "files": 3, "lines": 40, "classes": ["docs", "other"], "summary": "Added a page.",
+         "choices": [{"question": "Where?", "choice": "docs/", "why": "Others are there."}],
+         "checks": [{"command": "make test", "passed": True}],
+         "followUps": ["Link it from the README."],
+         "door": {"name": "schema", "matched": "db/"}, "testsChanged": ["tests/a_test.py"],
+         "triedToPush": False, "denials": 0}
+BLOCKED = {"at": "2026-12-21T10:00:00Z", "run": "r-5", "outcome": "blocked", "model": "opus",
+           "blocked": {"question": "Which table?", "tried": "Read the schema."}}
+VERIFY = {"at": "2026-12-21T10:30:00Z", "run": "r-6", "head": C2, "passed": False,
+          "sandbox": "on", "baseTests": "fail",
+          "commands": [{"name": "setup:deps", "exit": 0, "seconds": 2},
+                       {"name": "test", "exit": 1, "seconds": 12.5, "timedOut": False,
+                        "output": "FAILED a_test\nexpected 2, got 3"},
+                       {"name": "slow", "exit": None, "seconds": 60, "timedOut": True}]}
+REVIEWED = {"at": "2026-12-21T11:00:00Z", "run": "r-7", "head": C2, "verdict": "changes",
+            "model": "opus", "reason": "One criterion is not met.",
+            "acceptance": [{"criterion": "A page exists.", "status": "met",
+                            "where": "docs/a.md"},
+                           {"criterion": "It is linked.", "status": "not-met", "where": ""}],
+            "findings": [{"severity": "blocker", "file": "docs/a.md", "line": 3,
+                          "text": "A broken link."},
+                         {"severity": "note", "file": "README.md", "line": None,
+                          "text": "Could mention it."},
+                         {"severity": "should", "file": "docs/b.md", "text": "Typo."}]}
+PR = {"state": "open", "since": "2026-12-21T11:05:00Z", "branch": "factory/BL-001-a",
+      "number": 12, "url": "https://github.com/o/r/pull/12", "head": C2, "who": "operator",
+      "why": ["class", "door"],
+      "seen": {"mergeable": "MERGEABLE", "checks": "failed", "failed": ["lint"]},
+      "checksSince": "2026-12-21T11:06:00Z", "mergeAsked": "2026-12-21T11:10:00Z",
+      "takenOver": False, "wouldMerge": True}
+REWORK = {"count": 1, "from": "verify", "at": "2026-12-21T10:31:00Z",
+          "evidence": "test failed:\nexpected 2, got 3"}
+EXECUTION_RECORDS = {"build": BUILD, "verify": VERIFY, "reviewed": REVIEWED, "pr": PR,
+                     "rework": REWORK}
+
+
+class ExecutionRecordsTest(unittest.TestCase):
+    set = DecisionRecordsTest.set
+    refused = DecisionRecordsTest.refused
+
+    def test_vocabulary_and_limits(self):
+        self.assertEqual(core.EXECUTION_RECORD_KEYS,
+                         ("build", "verify", "reviewed", "pr", "rework"))
+        self.assertEqual(core.FACTORY_RECORD_KEYS[-5:], core.EXECUTION_RECORD_KEYS)
+        self.assertEqual(core.EXECUTION_SCHEMA_VERSION, 5)
+        for k in core.EXECUTION_RECORD_KEYS:
+            self.assertIn(k, core.FACTORY_OPTIONAL)
+        self.assertEqual(core.BUILD_OUTCOMES, ("built", "blocked"))
+        self.assertEqual(core.REVIEW_VERDICTS, ("pass", "changes", "escalate"))
+        self.assertEqual(core.SEVERITIES, ("blocker", "should", "note"))
+        self.assertEqual(core.ACCEPTANCE, ("met", "not-met", "unclear"))
+        self.assertEqual(core.PR_STATES, ("local", "open", "merged", "closed"))
+        self.assertEqual(core.PR_WHO, ("operator", "factory"))
+        self.assertEqual(core.PR_REASONS,
+                         ("mode", "route", "class", "door", "tests-changed", "escalated",
+                          "tried-to-push", "size", "verify", "review", "checks-timeout",
+                          "taken-over", "refused"))
+        self.assertEqual(core.REWORK_FROM, ("verify", "review", "merge", "operator"))
+        self.assertEqual(core.CHECK_STATES, ("none", "pending", "passed", "failed"))
+        self.assertEqual(core.VERIFY_SANDBOX, ("on", "off"))
+        self.assertEqual(core.BASE_TESTS, ("pass", "fail"))
+        self.assertEqual(
+            (core.SUMMARY_MAX, core.CHOICES_MAX, core.QUESTION_MAX, core.CHOICE_MAX,
+             core.WHY_MAX, core.FOLLOW_UPS_MAX, core.FOLLOW_UP_MAX, core.BLOCKED_QUESTION_MAX,
+             core.BLOCKED_TRIED_MAX, core.FINDINGS_MAX, core.FINDING_TEXT_MAX,
+             core.REVIEWED_REASON_MAX, core.CRITERIA_MAX, core.OUTPUT_MAX, core.EVIDENCE_MAX,
+             core.SEND_BACK_NOTE_MAX, core.REVIEW_DIFF_MAX),
+            (2000, 20, 160, 300, 300, 10, 300, 300, 600, 20, 500, 1000, 20, 2000, 4000, 1000,
+             200_000))
+        self.assertEqual(
+            (core.BRANCH_MAX, core.CLASSES_MAX, core.CLASS_NAME_MAX, core.CHECKS_MAX,
+             core.COMMAND_MAX, core.TESTS_CHANGED_MAX, core.PATH_MAX, core.COMMANDS_MAX,
+             core.CRITERION_MAX, core.WHERE_MAX, core.URL_MAX, core.FAILED_CHECKS_MAX,
+             core.CHECK_NAME_MAX, core.REWORK_MAX),
+            (120, 20, 40, 20, 300, 50, 300, 40, 300, 300, 300, 10, 100, 10))
+
+    def test_every_record_is_accepted_and_writes_version_5(self):
+        for key, value in dict(EXECUTION_RECORDS, build=BLOCKED).items():
+            with self.subTest(key=key):
+                data = self.set(**{key: value})
+                self.assertEqual(data["schemaVersion"], 5)
+                self.assertEqual(data["items"][0]["factory"][key], value)
+                self.assertEqual(core.validate(data), [])
+        for key, value in EXECUTION_RECORDS.items():
+            with self.subTest(key=key):
+                self.assertEqual(self.set(**{key: value})["schemaVersion"], 5)
+        data = self.set(stage="merge", **EXECUTION_RECORDS, **DECISION_RECORDS, **GOOD_RECORDS)
+        self.assertEqual(data["schemaVersion"], 5)
+        self.assertEqual(core.validate(data), [])
+
+    def test_the_smallest_records_are_accepted(self):
+        smallest = {
+            "build": {k: BUILD[k] for k in ("at", "run", "outcome", "model")},
+            "verify": {k: VERIFY[k] for k in ("at", "run", "head", "passed")},
+            "reviewed": {k: REVIEWED[k] for k in ("at", "run", "head", "verdict", "model")},
+            "pr": {"state": "local", "since": "2026-12-21T11:05:00Z"},
+        }
+        for key, value in smallest.items():
+            with self.subTest(key=key):
+                self.assertEqual(self.set(**{key: value})["schemaVersion"], 5)
+        self.assertEqual(self.set(build=dict(BUILD, door=None), pr=dict(PR, why=[]),
+                                  verify=dict(VERIFY, commands=[]),
+                                  reviewed=dict(REVIEWED, acceptance=[], findings=[]))
+                         ["schemaVersion"], 5)
+        self.assertEqual(self.set(pr=dict(PR, seen={"mergeable": None, "checks": "none",
+                                                    "failed": []}))["schemaVersion"], 5)
+
+    def test_version_5_is_kept_when_the_keys_go_and_never_lowered(self):
+        data = self.set(rework=REWORK)
+        core.set_factory(data, "BL-001", dict(F, tooVague=1))
+        self.assertEqual(data["schemaVersion"], 5)
+        core.set_factory(data, "BL-001", dict(F))
+        self.assertEqual(data["schemaVersion"], 5)
+        core.set_factory(data, "BL-001", None)
+        self.assertEqual(data["schemaVersion"], 5)
+        self.assertEqual(core.validate(data), [])
+
+    def test_the_earlier_records_still_write_their_own_versions(self):
+        self.assertEqual(self.set(selectedAt="2026-12-17T09:00:00Z")["schemaVersion"], 3)
+        self.assertEqual(self.set(tooVague=1)["schemaVersion"], 4)
+        self.assertEqual(self.set(stage="build")["schemaVersion"], 2)
+
+    def test_an_execution_key_below_version_5_is_a_problem(self):
+        for key, value in EXECUTION_RECORDS.items():
+            for version in (1, 2, 3, 4):
+                with self.subTest(key=key, version=version):
+                    data = self.set(**{key: value})
+                    data["schemaVersion"] = version
+                    problems = core.validate(data)
+                    self.assertIn("schemaVersion: must be 5 when a factory object has "
+                                  "build, verify, reviewed, pr or rework", problems)
+        data = self.set(rework=REWORK)
+        data["schemaVersion"] = 4
+        self.assertFalse(any("must be 4" in p or "must be 3" in p for p in core.validate(data)))
+
+    def test_limits_are_inclusive(self):
+        build = dict(
+            BUILD, branch="b" * 120, classes=["c" * 40] * 20, summary="s" * 2000,
+            choices=[{"question": "q" * 160, "choice": "c" * 300, "why": "w" * 300}] * 20,
+            checks=[{"command": "c" * 300, "passed": False}] * 20,
+            followUps=["f" * 300] * 10, testsChanged=["p" * 300] * 50)
+        blocked = dict(BLOCKED, blocked={"question": "q" * 300, "tried": "t" * 600})
+        verify = dict(VERIFY, commands=[{"name": "n", "exit": 0, "seconds": 0}] * 39
+                      + [{"name": "n", "exit": 0, "seconds": 0, "output": "o" * 2000}])
+        reviewed = dict(REVIEWED, reason="r" * 1000,
+                        acceptance=[{"criterion": "c" * 300, "status": "unclear",
+                                     "where": "w" * 300}] * 20,
+                        findings=[{"severity": "should", "file": "f" * 300, "line": 0,
+                                   "text": "t" * 500}] * 20)
+        pr = dict(PR, url="u" * 300, why=list(core.PR_REASONS),
+                  seen={"mergeable": "UNKNOWN", "checks": "pending",
+                        "failed": ["f" * 100] * 10})
+        rework = dict(REWORK, count=10, evidence="e" * 4000)
+        for key, value in (("build", build), ("build", blocked), ("verify", verify),
+                           ("reviewed", reviewed), ("pr", pr), ("rework", rework),
+                           ("rework", dict(REWORK, count=0))):
+            with self.subTest(key=key):
+                self.assertEqual(self.set(**{key: value})["schemaVersion"], 5)
+
+    def test_bad_builds_are_refused_naming_the_key(self):
+        b = BUILD
+        bad = [
+            "x", [], _with(b, at=DROP), _with(b, run=DROP), _with(b, outcome=DROP),
+            _with(b, model=DROP), _with(b, extra=1), _with(b, at=5), _with(b, run=None),
+            _with(b, outcome="done"), _with(b, model=5), _with(b, complexity="huge"),
+            _with(b, branch="b" * 121), _with(b, branch=5),
+            dict(b, base="A" * 40), dict(b, base="a" * 39), dict(b, base="a" * 41),
+            dict(b, base="g" * 40), dict(b, base=C1 + "\n"), dict(b, base=None),
+            _with(b, head="abc"), _with(b, files=-1), _with(b, files=True),
+            _with(b, files=1.5), _with(b, lines="3"), _with(b, classes="docs"),
+            _with(b, classes=["c" * 41]), _with(b, classes=["c"] * 21), _with(b, classes=[1]),
+            _with(b, summary="s" * 2001), _with(b, summary=5),
+            _with(b, choices="x"), _with(b, choices=[b["choices"][0]] * 21),
+            _with(b, choices=[{"question": "q", "choice": "c"}]),
+            _with(b, choices=[dict(b["choices"][0], extra=1)]),
+            _with(b, choices=[dict(b["choices"][0], question="q" * 161)]),
+            _with(b, choices=[dict(b["choices"][0], choice="c" * 301)]),
+            _with(b, choices=[dict(b["choices"][0], why="w" * 301)]),
+            _with(b, choices=[dict(b["choices"][0], why=5)]),
+            _with(b, checks=[{"command": "c"}]), _with(b, checks=[b["checks"][0]] * 21),
+            _with(b, checks=[{"command": "c" * 301, "passed": True}]),
+            _with(b, checks=[{"command": "c", "passed": "yes"}]),
+            _with(b, checks=[{"command": "c", "passed": True, "x": 1}]),
+            _with(b, followUps=["f"] * 11), _with(b, followUps=["f" * 301]),
+            _with(b, followUps="f"),
+            _with(b, door={"name": "a"}), _with(b, door="schema"),
+            _with(b, door={"name": "a", "matched": 5}),
+            _with(b, testsChanged=["p"] * 51), _with(b, testsChanged=["p" * 301]),
+            _with(b, testsChanged=[None]),
+            _with(b, triedToPush="no"), _with(b, triedToPush=None),
+            _with(b, denials=-1), _with(b, denials=True),
+            _with(b, blocked={"question": "q", "tried": "t"}),
+        ]
+        for build in bad:
+            with self.subTest(build=str(build)[:100]):
+                self.refused("build", build)
+        k = BLOCKED
+        for build in [_with(k, blocked=DROP), _with(k, blocked=None), _with(k, blocked="q"),
+                      _with(k, blocked={"question": "q"}),
+                      _with(k, blocked={"question": "q", "tried": "t", "x": 1}),
+                      _with(k, blocked={"question": "q" * 301, "tried": "t"}),
+                      _with(k, blocked={"question": "q", "tried": "t" * 601}),
+                      _with(k, blocked={"question": 5, "tried": "t"})]:
+            with self.subTest(build=str(build)[:100]):
+                self.assertIn("factory.build.blocked", self.refused("build", build))
+
+    def test_bad_verifies_are_refused_naming_the_key(self):
+        v = VERIFY
+        c = {"name": "test", "exit": 1, "seconds": 1}
+        bad = [
+            "x", _with(v, at=DROP), _with(v, run=DROP), _with(v, head=DROP),
+            _with(v, passed=DROP), _with(v, extra=1), _with(v, at=5), _with(v, head="abc"),
+            _with(v, head=None), _with(v, passed="yes"), _with(v, passed=None),
+            _with(v, sandbox="maybe"), _with(v, sandbox=True), _with(v, baseTests="ok"),
+            _with(v, commands="x"), _with(v, commands=[c] * 41),
+            _with(v, commands=[_with(c, name=DROP)]), _with(v, commands=[_with(c, exit=DROP)]),
+            _with(v, commands=[_with(c, seconds=DROP)]), _with(v, commands=[_with(c, x=1)]),
+            _with(v, commands=[_with(c, name=5)]), _with(v, commands=[_with(c, exit=-1)]),
+            _with(v, commands=[_with(c, exit=True)]), _with(v, commands=[_with(c, exit="1")]),
+            _with(v, commands=[_with(c, seconds=-1)]),
+            _with(v, commands=[_with(c, seconds=True)]),
+            _with(v, commands=[_with(c, seconds=float("nan"))]),
+            _with(v, commands=[_with(c, seconds=float("inf"))]),
+            _with(v, commands=[_with(c, seconds=None)]),
+            _with(v, commands=[_with(c, timedOut="no")]),
+            _with(v, commands=[_with(c, output="o" * 2001)]),
+            _with(v, commands=[_with(c, output=5)]),
+        ]
+        for verify in bad:
+            with self.subTest(verify=str(verify)[:100]):
+                self.refused("verify", verify)
+
+    def test_bad_reviews_are_refused_naming_the_key(self):
+        r = REVIEWED
+        a = {"criterion": "c", "status": "met", "where": "w"}
+        f = {"severity": "note", "file": "a.py", "text": "t"}
+        bad = [
+            "x", _with(r, at=DROP), _with(r, run=DROP), _with(r, head=DROP),
+            _with(r, verdict=DROP), _with(r, model=DROP), _with(r, extra=1),
+            _with(r, head="x" * 40), _with(r, verdict="fine"), _with(r, model=None),
+            _with(r, reason="r" * 1001), _with(r, reason=5),
+            _with(r, acceptance="x"), _with(r, acceptance=[a] * 21),
+            _with(r, acceptance=[_with(a, where=DROP)]), _with(r, acceptance=[_with(a, x=1)]),
+            _with(r, acceptance=[_with(a, status="done")]),
+            _with(r, acceptance=[_with(a, criterion="c" * 301)]),
+            _with(r, acceptance=[_with(a, where="w" * 301)]),
+            _with(r, acceptance=[_with(a, criterion=5)]),
+            _with(r, findings="x"), _with(r, findings=[f] * 21),
+            _with(r, findings=[_with(f, severity=DROP)]), _with(r, findings=[_with(f, file=DROP)]),
+            _with(r, findings=[_with(f, text=DROP)]), _with(r, findings=[_with(f, x=1)]),
+            _with(r, findings=[_with(f, severity="minor")]),
+            _with(r, findings=[_with(f, file="f" * 301)]),
+            _with(r, findings=[_with(f, text="t" * 501)]),
+            _with(r, findings=[_with(f, line=-1)]), _with(r, findings=[_with(f, line="3")]),
+            _with(r, findings=[_with(f, line=True)]),
+        ]
+        for reviewed in bad:
+            with self.subTest(reviewed=str(reviewed)[:100]):
+                self.refused("reviewed", reviewed)
+
+    def test_bad_pull_requests_are_refused_naming_the_key(self):
+        p = PR
+        s = PR["seen"]
+        bad = [
+            "x", _with(p, state=DROP), _with(p, since=DROP), _with(p, extra=1),
+            _with(p, state="draft"), _with(p, since=5), _with(p, branch=5),
+            _with(p, branch="b" * 121), _with(p, number=-1), _with(p, number=True),
+            _with(p, number="12"), _with(p, url="u" * 301), _with(p, url=5),
+            _with(p, head="abc"), _with(p, who="bot"), _with(p, why="class"),
+            _with(p, why=["class", "class"]), _with(p, why=["nope"]),
+            _with(p, why=list(core.PR_REASONS) + ["mode"]),
+            _with(p, seen="x"), _with(p, seen=_with(s, failed=DROP)),
+            _with(p, seen=_with(s, x=1)), _with(p, seen=_with(s, mergeable=5)),
+            _with(p, seen=_with(s, checks="ok")), _with(p, seen=_with(s, failed="lint")),
+            _with(p, seen=_with(s, failed=["f"] * 11)),
+            _with(p, seen=_with(s, failed=["f" * 101])),
+            _with(p, checksSince=5), _with(p, mergeAsked=None),
+            _with(p, takenOver="no"), _with(p, wouldMerge=None),
+        ]
+        for pr in bad:
+            with self.subTest(pr=str(pr)[:100]):
+                self.refused("pr", pr)
+
+    def test_bad_reworks_are_refused_naming_the_key(self):
+        w = REWORK
+        bad = ["x", _with(w, count=DROP), _with(w, evidence=DROP), _with(w, x=1),
+               _with(w, count=11), _with(w, count=-1), _with(w, count=True),
+               _with(w, count=1.0), _with(w, **{"from": "groom"}), _with(w, at=5),
+               _with(w, evidence="e" * 4001), _with(w, evidence=None)]
+        for rework in bad:
+            with self.subTest(rework=str(rework)[:100]):
+                self.refused("rework", rework)
+
+    def test_the_execution_records_share_the_64_kib_limit(self):
+        build = dict(BUILD, summary="s" * 2000,
+                     choices=[{"question": "q" * 160, "choice": "c" * 300,
+                               "why": "w" * 300}] * 20)
+        verify = dict(VERIFY, commands=[{"name": "n", "exit": 1, "seconds": 1,
+                                         "output": "o" * 2000}] * 40)
+        with self.assertRaises(core.BacklogError) as ctx:
+            core.set_factory(_data(), "BL-001", dict(F, build=build, verify=verify))
+        self.assertIn("65536", str(ctx.exception))
+
+    def test_edit_keeps_the_execution_records(self):
+        data = self.set(stage="merge", **EXECUTION_RECORDS)
+        item = core.edit_item(data, "BL-001", priority="high")
+        self.assertEqual(item["factory"]["pr"], PR)
         self.assertEqual(core.validate(data), [])
 
 

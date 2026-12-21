@@ -151,6 +151,137 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         self.assertEqual(assumption["properties"]["question"]["maxLength"], core.QUESTION_MAX)
         self.assertEqual(assumption["properties"]["answer"]["maxLength"], core.ENTRY_ANSWER_MAX)
 
+    def test_execution_records_match_core(self):
+        props = ITEM["properties"]["factory"]["properties"]
+        commit = {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+        text = lambda most: {"type": "string", "maxLength": most}  # noqa: E731
+
+        build = props["build"]
+        self.assertIs(build["additionalProperties"], False)
+        self.assertEqual(set(build["required"]), {"at", "run", "outcome", "model"})
+        self.assertEqual(set(build["properties"]),
+                         {"at", "run", "outcome", "model", "complexity", "branch", "base",
+                          "head", "files", "lines", "classes", "summary", "choices", "checks",
+                          "followUps", "door", "testsChanged", "triedToPush", "denials",
+                          "blocked"})
+        bp = build["properties"]
+        self.assertEqual(bp["outcome"]["enum"], list(core.BUILD_OUTCOMES))
+        self.assertEqual(bp["complexity"]["enum"], list(core.COMPLEXITIES))
+        self.assertEqual(bp["branch"], text(core.BRANCH_MAX))
+        self.assertEqual(bp["base"], commit)
+        self.assertEqual(bp["head"], commit)
+        self.assertEqual(bp["files"], {"type": "integer", "minimum": 0})
+        self.assertEqual(bp["lines"], {"type": "integer", "minimum": 0})
+        self.assertEqual(bp["classes"], {"type": "array", "maxItems": core.CLASSES_MAX,
+                                         "items": text(core.CLASS_NAME_MAX)})
+        self.assertEqual(bp["summary"], text(core.SUMMARY_MAX))
+        self.assertEqual(bp["choices"]["maxItems"], core.CHOICES_MAX)
+        choice = bp["choices"]["items"]
+        self.assertIs(choice["additionalProperties"], False)
+        self.assertEqual(set(choice["required"]), {"question", "choice", "why"})
+        self.assertEqual(choice["properties"], {"question": text(core.QUESTION_MAX),
+                                                "choice": text(core.CHOICE_MAX),
+                                                "why": text(core.WHY_MAX)})
+        self.assertEqual(bp["checks"]["maxItems"], core.CHECKS_MAX)
+        check = bp["checks"]["items"]
+        self.assertIs(check["additionalProperties"], False)
+        self.assertEqual(set(check["required"]), {"command", "passed"})
+        self.assertEqual(check["properties"], {"command": text(core.COMMAND_MAX),
+                                               "passed": {"type": "boolean"}})
+        self.assertEqual(bp["followUps"], {"type": "array", "maxItems": core.FOLLOW_UPS_MAX,
+                                           "items": text(core.FOLLOW_UP_MAX)})
+        self.assertEqual(bp["door"], props["triage"]["properties"]["door"])
+        self.assertEqual(bp["testsChanged"], {"type": "array",
+                                              "maxItems": core.TESTS_CHANGED_MAX,
+                                              "items": text(core.PATH_MAX)})
+        self.assertEqual(bp["triedToPush"], {"type": "boolean"})
+        self.assertEqual(bp["denials"], {"type": "integer", "minimum": 0})
+        blocked = bp["blocked"]
+        self.assertIs(blocked["additionalProperties"], False)
+        self.assertEqual(set(blocked["required"]), {"question", "tried"})
+        self.assertEqual(blocked["properties"], {"question": text(core.BLOCKED_QUESTION_MAX),
+                                                 "tried": text(core.BLOCKED_TRIED_MAX)})
+        # blocked: required with outcome blocked, refused with built.
+        self.assertEqual(build["if"], {"properties": {"outcome": {"const": "blocked"}}})
+        self.assertEqual(build["then"], {"required": ["blocked"]})
+        self.assertEqual(build["else"], {"not": {"required": ["blocked"]}})
+
+        verify = props["verify"]
+        self.assertIs(verify["additionalProperties"], False)
+        self.assertEqual(set(verify["required"]), {"at", "run", "head", "passed"})
+        self.assertEqual(set(verify["properties"]),
+                         {"at", "run", "head", "passed", "sandbox", "baseTests", "commands"})
+        vp = verify["properties"]
+        self.assertEqual(vp["head"], commit)
+        self.assertEqual(vp["sandbox"]["enum"], list(core.VERIFY_SANDBOX))
+        self.assertEqual(vp["baseTests"]["enum"], list(core.BASE_TESTS))
+        self.assertEqual(vp["commands"]["maxItems"], core.COMMANDS_MAX)
+        command = vp["commands"]["items"]
+        self.assertIs(command["additionalProperties"], False)
+        self.assertEqual(set(command["required"]), {"name", "exit", "seconds"})
+        self.assertEqual(set(command["properties"]),
+                         {"name", "exit", "seconds", "timedOut", "output"})
+        self.assertEqual(command["properties"]["output"], text(core.OUTPUT_MAX))
+
+        reviewed = props["reviewed"]
+        self.assertIs(reviewed["additionalProperties"], False)
+        self.assertEqual(set(reviewed["required"]), {"at", "run", "head", "verdict", "model"})
+        self.assertEqual(set(reviewed["properties"]),
+                         {"at", "run", "head", "verdict", "model", "reason", "acceptance",
+                          "findings"})
+        rp = reviewed["properties"]
+        self.assertEqual(rp["head"], commit)
+        self.assertEqual(rp["verdict"]["enum"], list(core.REVIEW_VERDICTS))
+        self.assertEqual(rp["reason"], text(core.REVIEWED_REASON_MAX))
+        self.assertEqual(rp["acceptance"]["maxItems"], core.CRITERIA_MAX)
+        criterion = rp["acceptance"]["items"]
+        self.assertIs(criterion["additionalProperties"], False)
+        self.assertEqual(set(criterion["required"]), {"criterion", "status", "where"})
+        self.assertEqual(criterion["properties"]["criterion"], text(core.CRITERION_MAX))
+        self.assertEqual(criterion["properties"]["where"], text(core.WHERE_MAX))
+        self.assertEqual(criterion["properties"]["status"]["enum"], list(core.ACCEPTANCE))
+        self.assertEqual(rp["findings"]["maxItems"], core.FINDINGS_MAX)
+        finding = rp["findings"]["items"]
+        self.assertIs(finding["additionalProperties"], False)
+        self.assertEqual(set(finding["required"]), {"severity", "file", "text"})
+        self.assertEqual(set(finding["properties"]), {"severity", "file", "text", "line"})
+        self.assertEqual(finding["properties"]["severity"]["enum"], list(core.SEVERITIES))
+        self.assertEqual(finding["properties"]["file"], text(core.PATH_MAX))
+        self.assertEqual(finding["properties"]["text"], text(core.FINDING_TEXT_MAX))
+
+        pr = props["pr"]
+        self.assertIs(pr["additionalProperties"], False)
+        self.assertEqual(set(pr["required"]), {"state", "since"})
+        self.assertEqual(set(pr["properties"]),
+                         {"state", "since", "branch", "number", "url", "head", "who", "why",
+                          "seen", "checksSince", "mergeAsked", "takenOver", "wouldMerge"})
+        pp = pr["properties"]
+        self.assertEqual(pp["state"]["enum"], list(core.PR_STATES))
+        self.assertEqual(pp["who"]["enum"], list(core.PR_WHO))
+        self.assertEqual(pp["branch"], text(core.BRANCH_MAX))
+        self.assertEqual(pp["url"], text(core.URL_MAX))
+        self.assertEqual(pp["head"], commit)
+        self.assertEqual(pp["why"], {"type": "array", "maxItems": len(core.PR_REASONS),
+                                     "uniqueItems": True,
+                                     "items": {"type": "string",
+                                               "enum": list(core.PR_REASONS)}})
+        seen = pp["seen"]
+        self.assertIs(seen["additionalProperties"], False)
+        self.assertEqual(set(seen["required"]), {"mergeable", "checks", "failed"})
+        self.assertEqual(seen["properties"]["checks"]["enum"], list(core.CHECK_STATES))
+        self.assertEqual(seen["properties"]["failed"],
+                         {"type": "array", "maxItems": core.FAILED_CHECKS_MAX,
+                          "items": text(core.CHECK_NAME_MAX)})
+
+        rework = props["rework"]
+        self.assertIs(rework["additionalProperties"], False)
+        self.assertEqual(set(rework["required"]), {"count", "from", "at", "evidence"})
+        self.assertEqual(set(rework["properties"]), {"count", "from", "at", "evidence"})
+        self.assertEqual(rework["properties"]["count"],
+                         {"type": "integer", "minimum": 0, "maximum": core.REWORK_MAX})
+        self.assertEqual(rework["properties"]["from"]["enum"], list(core.REWORK_FROM))
+        self.assertEqual(rework["properties"]["evidence"], text(core.EVIDENCE_MAX))
+
     def option(self):
         return {"type": "object", "additionalProperties": False,
                 "required": ["key", "label", "leadsTo"],
