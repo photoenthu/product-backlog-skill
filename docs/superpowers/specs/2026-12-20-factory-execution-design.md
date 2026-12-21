@@ -1,6 +1,8 @@
 # The backlog factory, sub-project 5: execution
 
-**Status:** written on 2026-12-20, waiting for the maintainer's review.
+**Status:** approved by the maintainer on 2026-12-21, all fifteen decisions as recommended.
+**Plan:** `docs/superpowers/plans/2026-12-21-factory-execution.md`. The section "Settled while
+planning" at the end overrides the text above it where they differ.
 **Umbrella spec:** `2026-12-14-agentic-factory-design.md` (row 5 of its sub-project table,
 and its section "Isolation, verification and merging").
 **Builds on:** 0.16.0 (core loop, governor, front half, decisions and Telegram).
@@ -623,3 +625,67 @@ New, for later:
 - `gh` and `git push` from a launchd job on this Mac. `doctor`'s `gh` and `remote` lines
   measure it.
 - Whether `fable` answers a headless run on this account.
+
+## Settled while planning
+
+Written on 2026-12-21, with the plan. Where an item differs from the text above, the item
+holds.
+
+1. **A handler can refuse a tick.** A handler may give `prepare`, asked after every
+   admission check and before the run folder exists. It may raise `NotNow(check, detail)`:
+   a refusal, logged when the reason changes, never an attempt. The build's `prepare` is
+   where the sandbox check, the fetch, the clone and the set-up commands happen.
+2. **A run in a work folder reads a copy of its input.** The build and the review cannot
+   read the project's run folder, so the engine also writes `input.json` to
+   `.factory/input.json` inside the working folder. `.factory/` is excluded from git in
+   every clone the launcher makes and is a protected path. `validate` reads the run
+   folder's copy, which the run cannot reach.
+3. **Every build run starts from a fresh clone**, a retry and a rebuild included. Nothing
+   of an earlier attempt is carried over except the evidence in `input.json`.
+4. **The settings file is written by the engine** from the spec (`settingsJson`) into the
+   run folder. The hook is a file that ships with the plugin.
+5. **A code stage's commands carry the run's id** as `--session-id <id>` at the end of the
+   shell's command line, so the rule that recognises and ends a model run does the same
+   for them.
+6. **`interrupted` also covers SIGTERM.** A tick told to end records its run as
+   interrupted, never as an attempt.
+7. **A handler can park its item** (`park` in its answer). That is how a second rework
+   parks with its evidence as the reason.
+8. **"A build that changes a version field fails" is two checks:** the project's
+   `protected` list, and a look at the changed lines of the common manifest files
+   (`package.json`, `pyproject.toml`, `Cargo.toml`, `setup.py`, `setup.cfg`, `plugin.json`,
+   `marketplace.json`, `VERSION`, `version.txt`).
+9. **In flight and waiting.** An item is in flight when its stage has a switched-on
+   handler, or it is at `merge` and the factory is to merge it. Every other item in the
+   factory that is not `done` waits on the operator. With the later stages off, the count
+   is what it was in 0.16.0.
+10. **`gh` is always given `--repo`**, taken from the remote's address, so it never runs
+    git in the operator's checkout. A remote that is not on GitHub gets no pull request
+    and says so.
+11. **A merge of `origin/main` that stops on a conflict is aborted** (`git merge --abort`),
+    which puts the tree back; the result is "main is behind". Still no rebase, no stash,
+    no push of `main`.
+12. **The second verification pass and the review each get a new checkout.** Git is never
+    run in a checkout after a command from the built tree ran there.
+13. **The branch name is fixed at the first build** and kept on the row (`pr.branch`), so
+    a renamed item goes back onto its own pull request.
+14. **`rework` is a record**: the count, where the item came back from, when, and the
+    evidence (at most 4,000 characters).
+15. **The auto-merge class is recorded at build time** (`build.classes`), from the
+    finished diff, so the gates are a pure function of the row and the config.
+16. **An open pull request is watched in every mode**, also after build is switched off.
+    Pushing needs build mode `on` or the operator's button; merging needs merge mode `on`.
+17. **Text put into a pull request is made safe**: one line, no `@name` that would notify
+    someone, no `#12` that would link an issue, no HTML.
+18. **"After the build started"** (decision 14) means: the row carries a `build` or
+    `rework` record, or the item's work folder exists.
+19. **`stages.verify.timeoutSeconds` is the whole stage's limit.** Each command has its
+    own `timeoutSeconds` (5 to 7,200 seconds).
+20. **The measurement kit prepares and reads; a person runs the one command.** No file in
+    the repository starts `claude` besides the runner.
+21. **Three guards for tests:** the work root (`BACKLOG_FACTORY_WORK_DIR`), the `gh`
+    binary (`BACKLOG_FACTORY_GH_BINARY`), and remotes that must be local paths while
+    `BACKLOG_FACTORY_NO_REAL_RUNS` is set.
+22. **Stated limit:** a set-up command running during `prepare` has no run record. A tick
+    that dies there leaves the command to its own time limit.
+23. **A re-groom clears the build, verify, review and rework records and keeps `pr`.**
