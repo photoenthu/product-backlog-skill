@@ -185,7 +185,11 @@ A handler is a dict of three callables and some optional keys:
               spec: changing it changes nothing) and "check" (no argument;
               raises NotNow("stopped", ...) while the stop switch is set and
               NotNow("blackout", ...) while a blackout window is open, read
-              from the clock each time). Raising NotNow(check, detail) refuses
+              from the clock each time; and Terminated once a SIGTERM was
+              noted, which prepare must let pass: never catch BaseException
+              there). Pass check as the heartbeat of a command prepare runs
+              (factory_exec.run): it then ends the command at once. Raising
+              NotNow(check, detail) refuses
               the tick with that check: no attempt, no run folder, no run
               record, logged when the reason changes. Anything else it raises
               (a NotNow without a name or a detail included) is a failed
@@ -243,11 +247,13 @@ def install_sigterm():
     runner's call, a code stage's run: _running) it raises Terminated there.
     At any other time (a git commit, a Telegram send, the row's write) it
     only notes it, and the tick raises Terminated itself at its next safe
-    point, so no step is cut off half done. A second SIGTERM, while the run
-    is being recorded, is ignored (the handler stays a Python function, so a
-    child started later gets the default again). Returns the previous
-    handler. Only the command line calls this: a tick called from a test
-    keeps the default."""
+    point, so no step outside a run's work is cut off half done. Inside the
+    span the heartbeat's Telegram read and state save can still be cut off
+    (both write atomically). A prepare's `check` raises a noted one too. A
+    second SIGTERM, while the run is being recorded, is ignored (the handler
+    stays a Python function, so a child started later gets the default
+    again). Returns the previous handler. Only the command line calls this:
+    a tick called from a test keeps the default."""
     def ignore(signum, frame):
         pass
 
@@ -718,13 +724,9 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
     hold = state.get("hold")
     if hold is not None and not code and not _passes_hold(cfg, hold, work, now):
         return _refuse(path, state, now, "hold", f"{hold.get('kind')}: {hold.get('detail')}")
-    block = windows.blocks(cfg["blackout"], now, work["spec"]["timeoutSeconds"])
-    if block is not None:
-        if block["reason"] == "inside":
-            detail = "in a blackout window until " + store.iso(block["until"])
-        else:
-            detail = "a blackout window opens at " + store.iso(block["startsAt"])
-        return _refuse(path, state, now, "blackout", detail)
+    refused = _blackout(path, cfg, state, now, work["spec"]["timeoutSeconds"])
+    if refused is not None:
+        return refused
     if work["kind"] != "probe" and not code:
         refused = _budget(path, cfg, state, now, work)
         if refused is not None:
@@ -738,6 +740,20 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
         # The standing refusal is cleared in _run, once a handler's prepare
         # has not refused the tick.
         return _run(path, cfg, state, runner, clock, work, now)
+
+
+def _blackout(path, cfg, state, now, seconds):
+    """The refusal for a run of up to `seconds` starting at `now` while a
+    blackout window is open or would open during it, else None. Asked at
+    admission, and again once a prepare has passed, with the clock then."""
+    block = windows.blocks(cfg["blackout"], now, seconds)
+    if block is None:
+        return None
+    if block["reason"] == "inside":
+        detail = "in a blackout window until " + store.iso(block["until"])
+    else:
+        detail = "a blackout window opens at " + store.iso(block["startsAt"])
+    return _refuse(path, state, now, "blackout", detail)
 
 
 def _admitted(state, work) -> None:
@@ -1188,10 +1204,14 @@ def _denials(done) -> list:
 
 
 def _prepare_check(path, cfg, clock):
-    """The `check` a prepare is given: NotNow while the stop switch is set
-    (the project's or the machine's) or a blackout window is open, read from
-    the clock each time it is called."""
+    """The `check` a prepare is given: Terminated once a SIGTERM was noted
+    (prepare runs outside a run's span, so the signal itself raises
+    nothing); NotNow while the stop switch is set (the project's or the
+    machine's) or a blackout window is open, read from the clock each time
+    it is called. Given as the heartbeat of a command (factory_exec.run),
+    either ends the command's group at once."""
     def check():
+        _safe_point()
         stop = store.stopped(path)
         if stop is not None:
             raise NotNow("stopped", stop_summary(stop))
@@ -1232,13 +1252,15 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
     if work.get("code") is True:
         return _run_code(path, cfg, state, clock, work, now, spec, on_start, on_heartbeat)
     is_item, is_job = work["kind"] == "item", work["kind"] == "job"
+    entered = []                        # set once the runner is called
     try:
         with _running():
+            entered.append(True)
             done = runner(spec, on_start=on_start, on_heartbeat=on_heartbeat)
     except Terminated:
         # The runner has ended the run's group. Recorded as interrupted, as
         # the heartbeat would: never an attempt, the row left alone.
-        _terminated(path, state, work, spec, clock())
+        _terminated(path, state, work, spec, clock(), bool(entered))
         raise
     finally:
         if state["run"] is not None:
@@ -1342,6 +1364,12 @@ def _begin(path, cfg, state, clock, work, now):
             _item_failed(path, cfg, work["stage"], work["item"], why, now, state)
             return None, {"outcome": "idle"}
         now = clock()
+        _safe_point()
+        # Admission's look ahead is stale after a long prepare: a window the
+        # run would now reach refuses the tick, as admission would have.
+        refused = _blackout(path, cfg, state, now, spec["timeoutSeconds"])
+        if refused is not None:
+            return None, refused
     _safe_point()                       # before the run starts: nothing of it is written yet
     _admitted(state, work)
     if is_item or is_job:
@@ -1460,12 +1488,14 @@ def _run_code(path, cfg, state, clock, work, now, spec, on_start, on_heartbeat) 
     ctx.update(runDir=folder, mark=spec["sessionId"], on_start=code_start,
                on_heartbeat=code_heartbeat, deadline=began + spec["timeoutSeconds"])
     returned = failure = None
+    entered = []                        # set once the handler's run is called
     try:                                # a copy: a handler is foreign code
         with _running():
+            entered.append(True)
             returned = work["handler"]["run"](copy.deepcopy(work["row"]), cfg, ctx)
     except Terminated:
         # Its command's group was ended by factory_exec.run on the way out.
-        _terminated(path, state, work, spec, clock())
+        _terminated(path, state, work, spec, clock(), bool(entered))
         raise
     except _CodeEnded:
         pass                            # judged below: stopped, or interrupted
@@ -1504,14 +1534,16 @@ def _finished_run(path, state, work, finished, **fields) -> None:
     store.save_state(path, state)
 
 
-def _terminated(path, state, work, spec, now) -> None:
+def _terminated(path, state, work, spec, now, entered) -> None:
     """Record a run that SIGTERM ended (Terminated): interrupted, with nothing
     absorbed and nothing counted, the run record cleared, the state saved.
-    The cap is charged: the run may have started, and the ledger errs that
-    way (a stage done by code has none)."""
+    Once the work was `entered` (the runner called) the cap is charged: the
+    run may have started, and the ledger errs that way (a stage done by code
+    has none). A SIGTERM noted before that, raised as the run's span opened,
+    charges nothing: no run was started."""
     _finished_run(path, state, work, now, model=spec["model"], outcome="interrupted",
                   error=TERMINATED_REASON, durationMs=None, usage=None, costUsd=None,
-                  capUsd=spec["maxBudgetUsd"], hold=None, denials=None)
+                  capUsd=spec["maxBudgetUsd"] if entered else None, hold=None, denials=None)
 
 
 def _announce_job(path, note, now, state=None) -> None:

@@ -29,6 +29,7 @@ import core  # noqa: E402
 import factory  # noqa: E402
 import factory_events as events  # noqa: E402
 import factory_exec  # noqa: E402
+import factory_exec  # noqa: E402
 import factory_governor as governor  # noqa: E402
 import factory_jobs  # noqa: E402
 import factory_machine as machine  # noqa: E402
@@ -6062,6 +6063,24 @@ class RunClockTest(Clocked):
         self.assertEqual(result["result"], "ok")
         self.assertEqual(self.factory_of(self.a)["stage"], "triage")
 
+    def test_a_window_the_run_would_now_reach_after_prepare_refuses_the_tick(self):
+        self.configure(blackout=LATE_WINDOW)        # opens at 15:20
+        with self.moving_clock() as current:
+            def prepare(item, cfg, ctx):
+                current[0] = NOW + timedelta(minutes=10)    # 15:10 + 900 s passes 15:20
+
+            result = self.clocked_tick(self.writes(), stages={"groom": preparing(prepare)})
+        self.assertEqual(result, {"outcome": "blackout",
+                                  "detail": "a blackout window opens at 2026-12-14T15:20:00Z"})
+        self.assertEqual(self.specs, [])
+        self.assertNotIn("run-started", self.types())
+        self.assertFalse(store.runs_dir(self.path).exists())
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        state = self.state()
+        self.assertIsNone(state["run"])
+        self.assertEqual(state["refused"]["check"], "blackout")
+        self.assertEqual([e["check"] for e in self.of_type("tick-refused")], ["blackout"])
+
     def test_past_its_own_limit_after_prepare_a_run_is_still_interrupted(self):
         with self.moving_clock() as current:
             def prepare(item, cfg, ctx):
@@ -6115,6 +6134,10 @@ class RecoverInterruptedTest(Engine):
 
 
 class JobSettleTest(Engine):
+    def test_the_jobs_ended_outcomes_are_the_engines(self):
+        # factory_jobs cannot import factory at load: its copy must not drift.
+        self.assertEqual(factory_jobs.ENDED_OUTCOMES, factory.ENDED_OUTCOMES)
+
     def test_an_interrupted_job_run_changes_nothing(self):
         cfg, state = store.load_config(self.path), self.state()
         work = {"stage": "prioritize", "handler": a_job(), "runId": "r-1"}
@@ -6196,8 +6219,8 @@ class SigtermSafePointTest(Clocked):
 
         with self.assertRaises(factory.Terminated):
             self.tick(self.runner(during=during), stages={"groom": handler()})
-        self.assertEqual([(e["outcome"], e["error"]) for e in self.finished()],
-                         [("interrupted", "the launcher was told to end")])
+        self.assertEqual([(e["outcome"], e["error"], e.get("capUsd")) for e in self.finished()],
+                         [("interrupted", "the launcher was told to end", 5)])
         self.assertEqual(self.factory_of(self.a)["attempts"], {})
         state = self.state()
         self.assertEqual((state["run"], state["lastOutcome"]), (None, "ended"))
@@ -6211,6 +6234,68 @@ class SigtermSafePointTest(Clocked):
             self.tick(never_called, stages={"groom": code_handler(run)})
         self.assertEqual([e["outcome"] for e in self.finished()], ["interrupted"])
         self.assertEqual(self.factory_of(self.a)["attempts"], {})
+
+    def test_check_ends_prepare_once_a_sigterm_is_noted(self):
+        returned = []
+
+        def prepare(item, cfg, ctx):
+            self.sigterm()                  # outside a run: only noted
+            ctx["check"]()
+            returned.append(True)
+
+        with self.assertRaises(factory.Terminated):
+            self.tick(self.writes(), stages={"groom": preparing(prepare)})
+        self.assertEqual(returned, [])
+        self.assertEqual(self.specs, [])
+        self.assertNotIn("run-started", self.types())
+        self.assertFalse(store.runs_dir(self.path).exists())
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        state = self.state()
+        self.assertEqual((state["run"], state["lastOutcome"]), (None, "ended"))
+
+    def test_a_noted_sigterm_ends_a_command_prepare_runs_with_check_as_its_heartbeat(self):
+        pids, took = [], []
+
+        def started(pid):
+            pids.append(pid)
+            self.sigterm()                  # outside a run: only noted
+
+        def prepare(item, cfg, ctx):
+            began = time.monotonic()
+            try:
+                factory_exec.run("sleep 30", cwd=self.root, env={"PATH": "/usr/bin:/bin"},
+                                 timeout=60, log=self.root / "setup.log", mark="m-1",
+                                 on_start=started, on_heartbeat=ctx["check"],
+                                 heartbeat_seconds=0.1)
+            finally:
+                took.append(time.monotonic() - began)
+
+        with self.assertRaises(factory.Terminated):
+            self.tick(self.writes(), stages={"groom": preparing(prepare)})
+        self.assertLess(took[0], 10)
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(pids[0], 0)           # nothing of the command's group is left
+        self.assertIsNone(self.state()["run"])
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+
+    def test_a_sigterm_noted_before_the_runner_is_called_charges_nothing(self):
+        def input_(item, cfg, data):
+            self.sigterm()                  # after prepare's safe point, before the run
+            return {"id": item["id"]}
+
+        with self.assertRaises(factory.Terminated):
+            self.tick(self.writes(), stages={"groom": dict(handler(), input=input_)})
+        self.assertEqual(self.specs, [])    # the runner was never called
+        finished = self.finished()
+        self.assertEqual([(e["outcome"], e["error"]) for e in finished],
+                         [("interrupted", "the launcher was told to end")])
+        self.assertNotIn("capUsd", finished[0])
+        self.assertEqual(governor.ledger(self.path, NOW - timedelta(days=1),
+                                         NOW + timedelta(days=1)), {})
+        self.assertEqual(self.factory_of(self.a), {
+            "stage": "groom", "stageSince": "2026-12-14T00:00:00Z", "attempts": {}})
+        state = self.state()
+        self.assertEqual((state["run"], state["lastOutcome"]), (None, "ended"))
 
     def test_a_noted_sigterm_ends_nothing_once_the_handler_is_gone(self):
         self.sigterm()                  # outside a run: only noted

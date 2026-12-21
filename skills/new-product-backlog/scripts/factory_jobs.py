@@ -55,6 +55,9 @@ import factory_store as store
 
 JOB_STATE_KEYS = ("prioritizeHash",)     # state keys a job's finish may set
 SETTLED = ("ok", "skipped", "gave-up")   # today's work for the job is over
+# A run ended from outside changes nothing: factory.ENDED_OUTCOMES, which this
+# module cannot import at load (a test keeps the two equal).
+ENDED_OUTCOMES = ("stopped", "interrupted")
 MAX_ERROR = 500                          # as factory.MAX_ROW_TEXT
 RESERVED_FIELDS = ("ts", "type", "now", "type_")   # events.append owns these
 
@@ -132,12 +135,12 @@ def settle(path, cfg: dict, state: dict, work: dict, outcome, error, result, now
     result, and the job is done for today. Anything else an item run would
     count as an attempt (a finish that raises or returns something unusable
     included): one failed attempt of the job. A stopped run, and an
-    interrupted one (factory.ENDED_OUTCOMES), changes nothing.
+    interrupted one (ENDED_OUTCOMES), changes nothing.
     The caller has already handled a hold.
 
     Returns (outcome, error, note): note is (events, commit line) to write
     once the state is saved, or None. Mutates `state`; the caller saves it."""
-    if outcome in ("stopped", "interrupted"):
+    if outcome in ENDED_OUTCOMES:
         return outcome, error, None
     name = work["stage"]
     if outcome == "ok":
