@@ -13,16 +13,19 @@ commit author comes from the main repository's identity.
             temporary root that cannot be used, no sandbox, a fetch that
             fails, project settings a build cannot run beside, a copy that
             cannot be made, a set-up command that fails on the base), then
-            a fresh work folder on the fetched base, every time, and the
+            a new attempt on the fetched base, every time (a copy under a
+            fresh token the spec chose, factory_workspace.make), and the
             set-up commands;
   spec      the run: model and limits by the item's level, the settings
             block, the author, the copy of input.json inside the clone;
   input     the item, its decisions and assumptions, triage's facts, the
             verification commands, the protected patterns, the branch and
             base, any evidence from an earlier attempt;
-  validate  the model's claim decides nothing. The branch is collected
-            from the clone into the main repository (the one git contact
-            with a used clone), made one commit on the base, and every
+  validate  the model's claim decides nothing. The attempt's folder is
+            moved where no profile ever named (factory_workspace.hold), the
+            branch is collected from it into the main repository (the one
+            git contact with a used clone), made one commit on the base,
+            and every
             question about the change is answered there: commits on top of
             the base, protected paths, version fields; then the facts are
             written to the run folder as build.json;
@@ -40,6 +43,7 @@ call time.
 from __future__ import annotations
 
 import copy
+import fnmatch
 import hashlib
 import json
 import os
@@ -65,6 +69,7 @@ import factory_store as store
 import prioritize
 import factory_stages as stages     # first of the factory's modules: it loads the rest in order
 import factory_doors as doors
+import factory_events as events
 import factory_exec as fexec
 import factory_git as fgit
 import factory_runner
@@ -181,7 +186,7 @@ _SETTINGS_KINDS = {
 # case (macOS's default), so it is refused.
 _SETTINGS_NAMES = (".claude", "settings.json", "settings.local.json")
 SETTINGS_EXIT = "or switch the build stage off"
-HISTORY_GROWTH_MAX = 500 * 1024 * 1024   # bytes repo/.git may grow by during a build
+HISTORY_GROWTH_MAX = 500 * 1024 * 1024   # bytes the copy's .git may grow by during a build
 LINK_STEPS_MAX = 40             # links followed for one target, at most (as the kernel)
 FALLBACK_NAME = "backlog-factory"
 FALLBACK_EMAIL = "factory@localhost"
@@ -248,11 +253,6 @@ def _protected(path, patterns) -> bool:
     return any(doors.path_matches(pattern, path) for pattern in patterns)
 
 
-class LinkProblem(ValueError):
-    """A link at the base that does not resolve within LINK_STEPS_MAX steps
-    (a loop, or a chain that long). The base's fault, never the item's."""
-
-
 def _link_target(link, target):
     """`target` read relative to `link`'s folder, normalised, or None when it
     is absolute, empty or leaves the repository."""
@@ -263,68 +263,133 @@ def _link_target(link, target):
 
 
 def _through(path, targets):
-    """`path` with its longest leading part that is a link replaced by that
-    link's target; `path` itself when no part of it is a link; None when the
-    link leaves the repository."""
+    """(`path` with its longest leading part that is a link replaced by that
+    link's target, that link) ; (`path`, None) when no part of it is a link;
+    (None, the link) when the link leaves the repository."""
     parts = path.split("/")
     for n in range(len(parts), 0, -1):
         head = "/".join(parts[:n])
         if head in targets:
             target = targets[head]
             if target is None:
-                return None
+                return None, head
             rest = "/".join(parts[n:])
-            return posixpath.normpath(posixpath.join(target, rest)) if rest else target
-    return path
+            return (posixpath.normpath(posixpath.join(target, rest)) if rest else target), head
+    return path, None
 
 
 def base_links(root, base) -> list:
-    """[(link, target)] of every symbolic link at `base` whose target is
-    inside the repository, the target resolved through the other links until
-    it stops changing (a link to a link, a path through a linked folder).
-    factory_git.GitError when the links cannot be read (more than
-    factory_git.LINKS_MAX of them included), LinkProblem when one does not
-    resolve within LINK_STEPS_MAX steps."""
+    """[(link, stages, links)] for every symbolic link at `base`: `stages`
+    the paths its target goes through, in order, each one step further
+    resolved through the other links than the one before (the link's own
+    target first, a link to a link, a path through a linked folder), and
+    `links` every link met on the way (each one a stage is, or that stands
+    as a leading part of one). Changing any of them changes what the link
+    reads.
+
+    The walk ends at a path no link changes, at a target outside the
+    repository (left out: no commit can change it), at a path met before (a
+    loop reads nothing, so it is no refusal) or after LINK_STEPS_MAX steps,
+    with everything visited kept. factory_git.GitError when the links
+    cannot be read (more than factory_git.LINKS_MAX of them included)."""
     targets = {link: _link_target(link, target) for link, target in fgit.links(root, base).items()}
     out = []
     for link, path in targets.items():
+        stages, met, seen = [], [], {link}
         for _ in range(LINK_STEPS_MAX):
-            if path is None:
+            if path is None or path in seen:
                 break
-            following = _through(path, targets)
+            seen.add(path)
+            stages.append(path)
+            following, through = _through(path, targets)
+            if through is not None and through not in met:
+                met.append(through)
             if following == path:
                 break
             path = following
-        else:
-            raise LinkProblem(f"the link {store.one_line(link, 200)} at the base does not "
-                              f"resolve within {LINK_STEPS_MAX} steps")
-        if path is not None:
-            out.append((link, path))
+        out.append((link, stages, met))
     return out
+
+
+def _under_protected(path, patterns) -> bool:
+    """Whether some pattern can match a path strictly under `path` (as
+    factory_doors.path_matches reads a pattern: fnmatch per segment, in any
+    case, ** for any number of folders)."""
+    parts = [s for s in posixpath.normpath(path).lower().split("/") if s]
+    for pattern in patterns:
+        if not isinstance(pattern, str):
+            continue
+        pat = [s for s in pattern.lower().split("/") if s]
+        seen = {}
+
+        def walk(i, j):
+            key = (i, j)
+            if key not in seen:
+                if j == len(parts):
+                    seen[key] = i < len(pat)
+                elif i == len(pat):
+                    seen[key] = False
+                elif pat[i] == "**":
+                    seen[key] = walk(i + 1, j) or walk(i, j + 1)
+                else:
+                    try:
+                        ok = fnmatch.fnmatchcase(parts[j], pat[i])
+                    except (re.error, ValueError, TypeError):
+                        ok = False
+                    seen[key] = ok and walk(i + 1, j + 1)
+            return seen[key]
+
+        if walk(0, 0):
+            return True
+    return False
 
 
 def linked_protected(root, base, changed, patterns, links=None) -> list:
     """The changed paths (a rename's old name too) that a symbolic link at
-    `base` makes protected: for a link L whose target, resolved (base_links),
-    is T, a path P that is T or under T is read as L with P's rest, and P is
-    protected when that is. So a CLAUDE.md that links to docs/guide.md, or
-    to a link to it, protects docs/guide.md, and a .github that links to
-    ci/github protects ci/github/**. A target outside the repository is left
-    out (no commit can change it). Raises what base_links raises."""
+    `base` makes protected. For a link L whose walk (base_links) visits the
+    stages T1..Tn and meets the links K:
+      - a path strictly under a stage T is read as L with its rest, and is
+        protected when that is (a .github linked to ci/github protects
+        ci/github/**);
+      - a stage itself, and each K, changed, replaced or pointed elsewhere,
+        changes what L reads: it is protected when L is, or when L's walk
+        ends at a folder at the base and a pattern can match something
+        under L (a CLAUDE.md linked to a.md linked to docs/g.md protects
+        a.md and docs/g.md; one linked to shared/g.md, with shared linked to
+        vendor/common, protects shared, shared/g.md and vendor/common/g.md).
+    A target outside the repository is left out (no commit can change it).
+    Raises factory_git.GitError when the links or a mode cannot be read."""
     links = base_links(root, base) if links is None else links
+    folder_ends = {}
+
+    def ends_in_folder(stages):
+        end = stages[-1]
+        if end not in folder_ends:
+            folder_ends[end] = fgit.mode_of(root, base, end) == "040000"
+        return folder_ends[end]
+
     found = []
     for entry in changed:
         for path in (entry["path"], entry.get("old")):
             if not path or path in found:
                 continue
-            for link, target in links:
-                if target == ".":
-                    seen = f"{link}/{path}"
-                elif path == target or path.startswith(target + "/"):
-                    seen = link + path[len(target):]
+            for link, stages, met in links:
+                hit = False
+                if path in stages or path in met:
+                    hit = _protected(link, patterns) or (
+                        ends_in_folder(stages) and _under_protected(link, patterns))
                 else:
-                    continue
-                if _protected(seen, patterns):
+                    for stage in stages:
+                        if stage == ".":
+                            seen = f"{link}/{path}"
+                        elif path.startswith(stage + "/"):
+                            seen = link + path[len(stage):]
+                        else:
+                            continue
+                        if _protected(seen, patterns):
+                            hit = True
+                            break
+                if hit:
                     found.append(path)
                     break
     return found
@@ -481,32 +546,46 @@ def settings(repo, cfg, hook_command) -> dict:
     """The settings block of a build run in the clone `repo`, as measured
     (sp5-measure/settings2.json), with `R` the clone's real path. denyRead is
     the measured three, then factory_exec's hidden list in the same ~/ form,
-    then the real path of the items' temporary root (other items' temporary
-    files are there), then the item's own verify/ and home/, every other
-    entry of this project's folder in the work root (other items' folders),
-    and every other project's folder in the work root. Those last are the
-    entries there when the block is built: a folder that appears later (an
-    item that starts while this build runs) is not covered. The item folder
-    is the clone's parent, the project folder its parent, the work root
-    theirs. denyWrite is the measured three, then the temporary root.
+    then the real path of the items' temporary root (other items' and
+    passes' temporary files are there), then, at each level from the clone
+    up to the work root, every entry beside the one that leads to the clone:
+    the attempt's home/ and the item's meta.json, verify/ and collect/
+    (named whether or not they exist yet), then what is listed beside the
+    clone (<item>/build/<token>/), beside the attempt (other attempts'
+    folders, <item>/build/), beside build/ (<item>/), beside the item (other
+    items' folders) and beside the project (other projects' folders). Those
+    are the entries there when the block is built: a folder that appears
+    later (an item that starts while this build runs) is not covered.
+    denyWrite is the measured three (.claude, .git/hooks and .git/config
+    of the clone), then the temporary root.
 
-    What keeps a build out of the rest of its work folder (meta.json,
-    verify/, home/) and out of other items' folders: Bash runs in the
-    sandbox, which writes only the working folder (the clone) and its own
-    temporary folder, and the file tools are held to the working folder by
-    blockWritesOutsideWorkingDirectories; the one allow rule names the
-    clone, and nothing adds a directory."""
+    Not one rule for the whole work root: the format, as measured, has
+    denyRead and denyWrite and no rule that opens a folder again inside a
+    denied one, so denying the work root would deny the clone too. (Whether
+    a newer Claude Code has such a rule is a hand trial.)
+
+    What keeps a build out of the rest of its work folder and out of other
+    items' folders: Bash runs in the sandbox, which writes only the working
+    folder (the clone) and its own temporary folder, and the file tools are
+    held to the working folder by blockWritesOutsideWorkingDirectories; the
+    one allow rule names the clone, and nothing adds a directory."""
     real = os.path.realpath(os.fspath(repo))
     tmp = os.path.realpath(store.tmp_root())
-    item = os.path.dirname(real)
-    project = os.path.dirname(item)
-    work = os.path.dirname(project)
     deny_read = list(MEASURED_DENY_READ)
     for rel in fexec.HIDDEN:
         deny_read.append("~/" + rel)
-    deny_read += [tmp, os.path.join(item, "verify"), os.path.join(item, "home")]
-    deny_read += _others(project, os.path.basename(item))
-    deny_read += _others(work, os.path.basename(project))
+    deny_read.append(tmp)
+    attempt = os.path.dirname(real)                 # <item>/build/<token>
+    builds = os.path.dirname(attempt)               # <item>/build
+    item = os.path.dirname(builds)
+    project = os.path.dirname(item)
+    work = os.path.dirname(project)
+    deny_read.append(os.path.join(attempt, "home"))
+    deny_read += [os.path.join(item, name) for name in ("meta.json", "verify", "collect")]
+    for folder, mine in ((attempt, "repo"), (builds, os.path.basename(attempt)),
+                         (item, "build"), (project, os.path.basename(item)),
+                         (work, os.path.basename(project))):
+        deny_read += _others(folder, mine)
     deny_read = list(dict.fromkeys(deny_read))
     return {
         "permissions": {
@@ -650,8 +729,11 @@ def author(root) -> dict:
 
 
 def build_spec(item, cfg, result_path, ctx) -> dict:
+    """The run, in a new attempt's copy: a fresh token (factory_workspace
+    .new_token) names <item>/build/<token>/repo, which prepare makes. The
+    engine asks the spec once per run, so every run gets its own copy."""
     backlog = ctx["backlog_path"]
-    repo = os.path.realpath(ws.paths(backlog, item["id"])["repo"])
+    repo = os.path.realpath(ws.attempt_paths(backlog, item["id"], ws.new_token())["repo"])
     limits = cfg["stages"]["build"]["byComplexity"][level(item, cfg)]
     copy_path = os.path.join(repo, *INPUT_COPY)
     spec = {"prompt": stages.prompt("build").replace("{input}", copy_path)}
@@ -759,16 +841,21 @@ def git_bytes(folder):
 # What in a .git folder makes git read outside it (git help
 # repository-layout): commondir (the rest of the repository is there:
 # measured, a fetch followed it to another repository's refs and objects),
-# gitdir and worktrees/ (a linked worktree's pointers), the alternates
-# files (another object store), and info/grafts (another history over
-# the same objects).
-REDIRECTS = ("commondir", "gitdir", "worktrees", "objects/info/alternates",
+# gitdir (a linked worktree's pointer), the alternates files (another object
+# store), and info/grafts (another history over the same objects). Not
+# worktrees/: upload-pack given the main .git does not enter it, and an
+# ordinary `git worktree add` makes it (measured by the re-review).
+REDIRECTS = ("commondir", "gitdir", "objects/info/alternates",
              "objects/info/http-alternates", "info/grafts")
+HARD_LINK = ("the clone's .git holds a file with a second name: {path} (a local `git clone` of "
+             "the copy hard-links its objects: clone with --no-hardlinks)")
 
 
 def clone_history_problem(backlog_path, item_id, repo):
-    """Why the clone's .git cannot be collected from, read with os.lstat and
-    os.scandir and no git, or None. collect fetches from that folder itself,
+    """Why the held clone `repo`'s .git cannot be collected from, read with
+    os.lstat and os.scandir and no git, or None. `repo` is the copy after
+    factory_workspace.hold moved it, so no process the build left behind can
+    reach it by a path; collect fetches from that folder itself,
     strictly (factory_workspace.collect), so this is what git serves; what
     could send git elsewhere from it is refused: a .git or .git/objects
     that is not a real folder (a `gitdir:` file included), any of
@@ -795,7 +882,7 @@ def clone_history_problem(backlog_path, item_id, repo):
     if link is not None:
         return f"the clone's .git holds a symbolic link: {store.one_line(link, 200)}"
     if hard is not None:
-        return f"the clone's .git holds a file with a second name: {store.one_line(hard, 200)}"
+        return HARD_LINK.format(path=store.one_line(hard, 200))
     was = (ws.read_meta(backlog_path, item_id) or {}).get("gitBytes")
     was = was if isinstance(was, int) and not isinstance(was, bool) else 0
     if total - was > HISTORY_GROWTH_MAX:
@@ -874,7 +961,8 @@ def base_settings(root, base):
     """(problem, settings) of the project's committed settings at `base`:
     `problem` why a build cannot run beside them, or None; `settings`
     {".claude": whether it is there, path: its bytes or None} for each of
-    SETTINGS_FILES, what the clone must still hold after the set-up.
+    SETTINGS_FILES, as git holds them (a set-up is compared with the
+    checkout instead: settings_snapshot).
 
     Names are read first: an entry of the root or of .claude that is not
     `.claude`, `settings.json` or `settings.local.json` but equals one of
@@ -940,41 +1028,81 @@ def _read_plain(path: Path, most: int):
             os.close(fd)
 
 
-def settings_after_setup(repo, settings):
-    """The settings file the set-up changed in the clone `repo`, as a
-    refusal, else None. Read with os.lstat and plain reads, no git: .claude
-    must still be a real folder, or still absent, as at the base, and each
-    of SETTINGS_FILES still absent, or still a regular file holding the
-    base's bytes (`settings`, from base_settings)."""
-    repo = Path(repo)
+def _kind(path: Path) -> str | None:
+    """"folder", "file", "other" (a link included, by os.lstat), or None
+    when nothing is at `path`."""
     try:
-        st = os.lstat(repo / ".claude")
-        claude = "folder" if stat.S_ISDIR(st.st_mode) else "other"
+        mode = os.lstat(path).st_mode
     except FileNotFoundError:
-        claude = None
+        return None
     except OSError:
-        claude = "other"
-    changed = None
-    if claude != ("folder" if settings[".claude"] else None):
-        changed = ".claude"
-    else:
-        for path in SETTINGS_FILES:
-            wanted = settings.get(path)
-            there = os.path.lexists(repo / path)
-            if (wanted is None and there) or (wanted is not None and _read_plain(
-                    repo / path, SETTINGS_MAX) != wanted):
-                changed = path
-                break
+        return "other"
+    return "folder" if stat.S_ISDIR(mode) else "file" if stat.S_ISREG(mode) else "other"
+
+
+def settings_snapshot(repo) -> dict:
+    """What the clone `repo` holds of the project's settings, read with
+    os.lstat and plain reads, no git: {".claude": its kind, path: (its
+    kind, its bytes or None)} for each of SETTINGS_FILES. Taken right after
+    make, before the set-up, so the checkout (line endings a
+    .gitattributes asks for, say) is what a set-up is compared with; the
+    base's content is base_settings' to judge."""
+    repo = Path(repo)
+    out = {".claude": _kind(repo / ".claude")}
+    for path in SETTINGS_FILES:
+        kind = _kind(repo / path)
+        out[path] = (kind, _read_plain(repo / path, SETTINGS_MAX) if kind == "file" else None)
+    return out
+
+
+def settings_after_setup(repo, before):
+    """The settings the set-up changed in the clone `repo`, as a refusal,
+    else None: .claude or one of SETTINGS_FILES whose kind or bytes differ
+    from `before` (settings_snapshot, taken before the set-up)."""
+    now = settings_snapshot(repo)
+    changed = next((key for key in (".claude", *SETTINGS_FILES) if now[key] != before[key]),
+                   None)
     if changed is None:
         return None
     return (f"a set-up command changed the clone's {changed}, which a build would load: change "
             f"the set-up so it leaves {changed} as committed, {SETTINGS_EXIT}")
 
 
+HOLD_FAILED = ("the build's copy could not be moved aside to be read, so nothing was "
+               "collected: {why}")
+LINKS_UNREAD = ("the base's symbolic links could not be read ({why}): remove some of them, "
+                + SETTINGS_EXIT)
+SETUP_UNUSABLE = ("a set-up write folder or its sandbox profile could not be used (a work root "
+                  "path holding a quote or a backslash, or a folder replaced by a link): "
+                  "move the work root, or switch the build stage off")
+
+
+def _attempt_token(backlog, item_id, spec) -> str:
+    """The attempt token the build's spec chose (its working folder is
+    <item>/build/<token>/repo). ValueError when the spec names no such
+    folder: an engine that changed what it hands prepare, never the item."""
+    wanted = (spec or {}).get("cwd")
+    if not isinstance(wanted, str):
+        raise ValueError("the spec names no working folder for the build")
+    token = ws.check_token(Path(wanted).parent.name)
+    if os.path.realpath(ws.attempt_paths(backlog, item_id, token)["repo"]) \
+            != os.path.realpath(wanted):
+        raise ValueError("the spec's working folder is not one of this item's attempts")
+    return token
+
+
 def build_prepare(item, cfg, ctx) -> None:
     """Refuse the tick (factory.NotNow, never an attempt) when the build
-    cannot start now; else make the item's work folder afresh on the
-    fetched base and run the set-up commands there.
+    cannot start now; else make a new attempt on the fetched base and run
+    the set-up commands there.
+
+    Every attempt is new: the spec chose a fresh token (factory_workspace
+    .new_token) and named <item>/build/<token>/repo as the run's working
+    folder, and make removes whatever the item's work folder held and
+    makes that copy, its home and its TMPDIR, none of which an earlier
+    profile named. So a retry after a time-out, a stop or an interruption,
+    and a return from verify or review, each get a new copy, and a process
+    an earlier attempt left running cannot write where git runs.
 
     The set-up commands' log and profile go in ctx["runDir"], outside the
     work folder. Whatever leaves here by an exception (a refusal, a stop or
@@ -986,19 +1114,20 @@ def build_prepare(item, cfg, ctx) -> None:
     The project's committed settings are read at the base, in the main
     repository (base_settings): anything a build cannot run beside refuses
     the tick ("settings"), and so does git failing to read them. The base's
-    symbolic links are read and resolved (base_links): more than
-    factory_git.LINKS_MAX, or one that does not resolve, refuses the tick
-    ("workspace"), so no build is spent on a base validate cannot check. A
-    copy that moved or came empty is "fetch"; any other failure to make the
-    work folder is "workspace". The size of the copy's .git is recorded in
-    meta.json ("gitBytes", note_history) for validate.
+    symbolic links are read (base_links): more than factory_git.LINKS_MAX,
+    or a link git cannot read, refuses the tick ("workspace"), so no build
+    is spent on a base validate cannot check. A copy that moved or came
+    empty is "fetch"; any other failure to make the work folder, or to use
+    a set-up write folder or profile (a ValueError from the set-up, said
+    without its path), is "workspace". The size of the copy's .git is
+    recorded in meta.json ("gitBytes", note_history) for validate.
 
     A set-up that failed on a base, or that changed the clone's settings
-    (settings_after_setup), is remembered in meta.json ("setupFailed":
-    {"base", "at", "ran", "check", "detail"}, beside repo/; make rewrites
-    the file) and refused again at once, without a clone, while the base and
-    what the set-up runs (setup_digest) are the same and the refusal is less
-    than an hour old."""
+    (settings_after_setup, against a snapshot taken right after make), is
+    remembered in meta.json ("setupFailed": {"base", "at", "ran", "check",
+    "detail"}; make rewrites the file) and refused again at once, without a
+    clone, while the base and what the set-up runs (setup_digest) are the
+    same and the refusal is less than an hour old."""
     import factory                      # at call time: factory imports this module's registry
     NotNow = factory.NotNow
     backlog, root, now = ctx["backlog_path"], ctx["root"], ctx["now"]
@@ -1008,6 +1137,10 @@ def build_prepare(item, cfg, ctx) -> None:
     if ws.under_claude(p["dir"]):
         raise NotNow("workspace", "the work folder is under a .claude folder, where Claude "
                                   "Code refuses a build's writes")
+    token = _attempt_token(backlog, item["id"], ctx.get("spec"))
+    problem = ws.root_problem(backlog, root)
+    if problem is not None:
+        raise NotNow("workspace", problem)
     problem = fexec.sandbox_problem()
     if problem is not None:
         raise NotNow("sandbox", _one_line(problem))
@@ -1017,7 +1150,7 @@ def build_prepare(item, cfg, ctx) -> None:
     except fgit.GitError as e:
         raise NotNow("fetch", e.text or e.kind) from None
     try:
-        problem, settings_at_base = base_settings(root, base)
+        problem, _settings = base_settings(root, base)
     except fgit.GitError as e:
         raise NotNow("settings", f"the project's settings could not be read at the base: "
                                  f"{e.text or e.kind}") from None
@@ -1026,10 +1159,7 @@ def build_prepare(item, cfg, ctx) -> None:
     try:
         base_links(root, base)
     except fgit.GitError as e:
-        raise NotNow("workspace", f"the base's symbolic links could not be read: "
-                                  f"{e.text or e.kind}") from None
-    except LinkProblem as e:
-        raise NotNow("workspace", str(e)) from None
+        raise NotNow("workspace", LINKS_UNREAD.format(why=e.text or e.kind)) from None
     ran = setup_digest(cfg)
     remembered = _remembered(backlog, item["id"], base, ran, now)
     if remembered is not None:
@@ -1040,8 +1170,7 @@ def build_prepare(item, cfg, ctx) -> None:
     ready = False
     try:                                # never an except BaseException: Terminated passes
         try:
-            ws.ensure_tmp(backlog, item["id"])
-            made = ws.make(backlog, item, base, cfg)
+            made = ws.make(backlog, item, base, cfg, token)
             note_history(backlog, item["id"], made["repo"])
         except (ws.CopyMoved, ws.CopyEmpty) as e:    # the base moved: the next tick tries again
             raise NotNow("fetch", e.text or e.kind) from None
@@ -1050,24 +1179,27 @@ def build_prepare(item, cfg, ctx) -> None:
         except (RuntimeError, OSError) as e:     # a temporary root another user made, a full disk
             raise NotNow("workspace", _one_line(e)) from None
         ctx["check"]()
-        wanted = (ctx.get("spec") or {}).get("cwd")
-        if wanted is not None and os.path.realpath(wanted) != os.path.realpath(made["repo"]):
-            raise ValueError("the spec's working folder is not this item's clone")
         commands = cfg["workspace"]["setup"]
         if commands:
+            before = settings_snapshot(made["repo"])
             run_dir.mkdir(parents=True, exist_ok=True)
+            folders = {"checkout": made["repo"], "home": made["home"], "tmp": made["tmp"],
+                       "token": token}
             try:
                 failed = ws.setup(backlog, item["id"], cfg, made["repo"], run_dir / "setup.log",
                                   uuid.uuid4().hex,
                                   time.monotonic() + sum(c["timeoutSeconds"] for c in commands),
-                                  on_heartbeat=ctx["check"], heartbeat_seconds=HEARTBEAT_SECONDS)
+                                  on_heartbeat=ctx["check"], heartbeat_seconds=HEARTBEAT_SECONDS,
+                                  folders=folders)
             except RuntimeError as e:
                 raise NotNow("workspace", _one_line(e)) from None
+            except ValueError:
+                raise NotNow("workspace", SETUP_UNUSABLE) from None
             if failed is not None:
                 detail = f"{failed['name']} failed: {_failure_line(failed)}"
                 _remember(backlog, item["id"], base, ran, now, "setup", detail)
                 raise NotNow("setup", detail)
-            detail = settings_after_setup(made["repo"], settings_at_base)
+            detail = settings_after_setup(made["repo"], before)
             if detail is not None:
                 _remember(backlog, item["id"], base, ran, now, "settings", detail)
                 raise NotNow("settings", detail)
@@ -1185,10 +1317,17 @@ def squash_author(root) -> dict:
 def build_validate(result, item, ctx) -> list:
     """Problems with a build's result. The branch and the base are read
     from the run folder's input.json, never from the work folder. For
-    `built`, in this order: the clone's .git holds nothing a fetch would
-    follow elsewhere and has not grown by more than HISTORY_GROWTH_MAX
-    since prepare made it (clone_history_problem, no git); the branch is
-    collected from the clone (the one git contact with it); it has a commit
+    `built`, in this order: the attempt's folder (named by meta.json's
+    token, which no profile can write) is moved where no profile ever named
+    (factory_workspace.hold), and everything after reads it there, so a
+    process the build left behind cannot reach it by a path (a write through
+    a descriptor it opened before the move can change a file's content, but
+    cannot create a file, a link or a folder: a stated limit); a move that
+    fails is a problem and nothing is collected. Then the held clone's .git
+    holds nothing a fetch would follow elsewhere and has not grown by more
+    than HISTORY_GROWTH_MAX since prepare made it (clone_history_problem, no
+    git); the branch is collected from the held clone (the one git contact
+    with it); it has a commit
     on top of the base, which is its ancestor; it is made one commit on the
     base (factory_git.squash: the build's tree, the factory's author, a
     message built from the row), so nothing else the build's history holds
@@ -1198,18 +1337,50 @@ def build_validate(result, item, ctx) -> list:
     version changes. Every git call after the collect runs in the main repository on
     the kept commit: no git is ever run in the used clone, and uncommitted
     work there counts for nothing. Then the facts are written to the run
-    folder as build.json, its head the kept commit."""
+    folder as build.json, its head the kept commit.
+
+    The held folder, and the attempt's TMPDIR, are removed once validate is
+    done, whether it passed or not (factory_workspace.release; what cannot
+    be removed is a workspace-leftover event): nothing later reads a build's
+    copy (verify checks out the branch from the main repository, and a
+    return to build makes a new attempt)."""
     problems = _result_problems(result)
     if problems or result["outcome"] == "blocked":
         return problems
     backlog, root, cfg = ctx["backlog_path"], ctx["root"], ctx["cfg"]
     seen = _run_file(backlog, ctx["run"], "input.json")
     branch, base = seen.get("branch"), seen.get("base")
-    problem = clone_history_problem(backlog, item["id"], ws.paths(backlog, item["id"])["repo"])
+    token = (ws.read_meta(backlog, item["id"]) or {}).get("token")
+    try:
+        held = ws.hold(backlog, item["id"], token)
+    except OSError as e:
+        return [HOLD_FAILED.format(why=_one_line(e.strerror or e))]
+    except ValueError:
+        return [HOLD_FAILED.format(why="meta.json names no attempt")]
+    except RuntimeError:
+        return [HOLD_FAILED.format(why="its folder is not a real folder of this user's")]
+    try:
+        return _validate_held(result, item, ctx, branch, base, held / "repo")
+    finally:
+        left = ws.release(backlog, item["id"], held, token)
+        if left:
+            try:
+                events.append(backlog, "workspace-leftover", item=item["id"],
+                              left=[fgit.clean(f"{x['path']}: {x['reason']}", 300)
+                                    for x in left][:20])
+            except OSError:
+                pass
+
+
+def _validate_held(result, item, ctx, branch, base, repo) -> list:
+    """build_validate's checks from the held clone `repo` on."""
+    problems = []
+    backlog, root, cfg = ctx["backlog_path"], ctx["root"], ctx["cfg"]
+    problem = clone_history_problem(backlog, item["id"], repo)
     if problem is not None:
         return [problem]
     try:
-        head = ws.collect(backlog, item, branch)
+        head = ws.collect(backlog, item, branch, repo)
     except (fgit.GitError, ValueError, RuntimeError) as e:
         return [f"the branch {store.one_line(str(branch), 120)} could not be collected from the "
                 f"clone: {_one_line(e)}"]
@@ -1236,9 +1407,7 @@ def build_validate(result, item, ctx) -> list:
         hit += [path for path in linked_protected(root, base, changed, patterns)
                 if path not in hit]
     except fgit.GitError as e:
-        return [f"the base's symbolic links could not be read: {e.text or e.kind}"]
-    except LinkProblem as e:
-        return [str(e)]
+        return [LINKS_UNREAD.format(why=e.text or e.kind)]
     if hit:
         problems.append("the change touches protected paths: " + _named(hit))
     versions = [path + (TOML_BY_LINES if toml_by_lines(path) else "")

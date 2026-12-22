@@ -762,10 +762,9 @@ class FreshFoldersTest(Project):
         self.configure(commands=[command("where", f"echo \"$HOME $TMPDIR $PWD\" >> {self.out}")])
         self.changed_test()
         p = self.paths()
-        p["home"].mkdir(parents=True)
-        (p["home"] / "build-file").write_text("the build's\n")
-        build_tmp = ws.ensure_tmp(self.backlog, "BL-001")
-        (build_tmp / "build-tmp").write_text("the build's\n")
+        attempt = ws.attempt_paths(self.backlog, "BL-001", ws.new_token())
+        attempt["home"].mkdir(parents=True)
+        (attempt["home"] / "build-file").write_text("the build's\n")
         self.tick()
         lines = self.out.read_text().splitlines()
         self.assertEqual(len(lines), 2)
@@ -777,10 +776,10 @@ class FreshFoldersTest(Project):
             token = Path(home).parent.name
             self.assertEqual(Path(home), p["verify"] / token / "home")
             self.assertEqual(os.path.realpath(cwd), str(p["verify"] / token / "checkout"))
-            self.assertEqual(Path(tmp),
-                             build_tmp.with_name(f"{build_tmp.name}.{token}") / ws.PASS_TMP)
-        self.assertEqual((p["home"] / "build-file").read_text(), "the build's\n")
-        self.assertEqual((build_tmp / "build-tmp").read_text(), "the build's\n")
+            self.assertEqual(Path(tmp), ws._token_tmp(self.backlog, "BL-001", token))
+            self.assertEqual(Path(tmp).name, ws.PASS_TMP)
+            self.assertNotEqual(token, attempt["token"])
+        self.assertEqual((attempt["home"] / "build-file").read_text(), "the build's\n")
 
     def test_a_flagged_leftover_does_not_fail_the_next_pass(self):
         self.configure(commands=[command("flag", f"if {FIRST_PASS}; then "
@@ -1232,13 +1231,15 @@ class SandboxOnTest(Project):
         self.assertIn("Operation not permitted", output)
         self.assertFalse(target.exists())
 
-    def test_the_items_meta_repo_home_and_verify_folder_cannot_be_written(self):
+    def test_the_items_meta_build_attempt_and_verify_folder_cannot_be_written(self):
         p = self.paths()
-        for folder in (p["repo"], p["home"]):
+        attempt = ws.attempt_paths(self.backlog, "BL-001", ws.new_token())
+        for folder in (attempt["repo"], attempt["home"], p["collect"]):
             folder.mkdir(parents=True, exist_ok=True)
-        for target in (p["meta"], p["repo"] / "planted", p["home"] / "planted",
+        for target in (p["meta"], attempt["repo"] / "planted", attempt["home"] / "planted",
+                       p["build"] / "planted", p["collect"] / "planted",
                        p["verify"] / "planted"):
-            with self.subTest(target=target.name):
+            with self.subTest(target=str(target.relative_to(p["dir"]))):
                 stage, output = self.verdict(f"echo x > {shlex.quote(str(target))}")
                 self.assertEqual(stage, "build")
                 self.assertIn("Operation not permitted", output)
@@ -1313,6 +1314,21 @@ class PrepareTest(Project):
                              ("sandbox", "sandbox-exec exited 1: nope"))
             cfg = self.configure(sandbox="off")
             self.assertIsNone(self.prepare(cfg=cfg))
+
+    def test_a_relative_work_root_or_one_inside_the_repository_refuses_as_the_workspace(self):
+        self.make_branch({"src/thing.py": "THING = 1\n"})
+        for root, says in (("relative/work", "not an absolute path"),
+                           (str(self.root / "work"), "inside the project's repository")):
+            with self.subTest(root=root), \
+                    mock.patch.dict(os.environ, {"BACKLOG_FACTORY_WORK_DIR": root}):
+                with self.assertRaises(factory.NotNow) as caught:
+                    self.prepare()
+                self.assertEqual(caught.exception.check, "workspace")
+                self.assertIn(says, caught.exception.detail)
+                self.assertTrue(caught.exception.detail.endswith(
+                    "or switch the verify stage off"), caught.exception.detail)
+                self.assertNotIn(str(self.root), caught.exception.detail)
+        self.assertIsNone(self.prepare())
 
     def test_no_verification_command_refuses(self):
         self.make_branch({"src/thing.py": "THING = 1\n"})

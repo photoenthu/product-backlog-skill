@@ -94,7 +94,7 @@ A process a command leaves behind that started a session of its own
 and the launcher does not look for it. It lives on, inside its sandbox, with
 write access only to the write folders of its own profile, until it exits.
 That is why a write folder is never a path an earlier profile could name
-(factory_workspace.new_pass), why profile() and command_env() refuse a
+(factory_workspace.make and new_pass), why profile() and command_env() refuse a
 write folder that is a link, and why profile's `confine` exists: such a
 process can make names in the folders it could write (a link at its old
 TMPDIR, say), so a later profile never lists, resolves or tests anything
@@ -374,27 +374,21 @@ def sandbox_problem(run=subprocess.run):
     return f"sandbox-exec exited {done.returncode}" + (f": {first}" if first else "")
 
 
-def command_env(work, *, tmp, home=None) -> dict:
+def command_env(work, *, tmp, home) -> dict:
     """The whole environment of a command run for the item whose work folder
     is `work`: PATH (its absolute entries only: an empty or relative entry
     would let a program in the command's own folder win) and LANG from the
-    launcher, HOME, and TMPDIR `tmp`.
+    launcher, HOME `home`, and TMPDIR `tmp`.
 
-    HOME is `home` when given (a verification pass's own folder), else
-    <work>/home, made here when it is missing. Both HOME and TMPDIR must
-    then be real folders owned by this user (folder_problem), else
-    ValueError: a link there is never followed.
-
-    `tmp` is required, with no default inside the work folder: that path is
-    long, and a TMPDIR over about 71 characters breaks multiprocessing and
-    unix sockets (an AF_UNIX path holds 104 bytes), so a caller that forgot
-    it would fail far from here. It is the item's short folder
-    (factory_workspace.ensure_tmp) or a verification pass's."""
-    if home is None:
-        home = Path(work) / "home"
-        if not os.path.lexists(home):
-            home.parent.mkdir(parents=True, exist_ok=True)
-            os.mkdir(home, 0o700)
+    Both are required, and both are the folders of one build attempt
+    (factory_workspace.make) or one verification pass
+    (factory_workspace.new_pass), made under a fresh token: there is no
+    default, so no HOME or TMPDIR is ever shared by two of them. Both must
+    be real folders owned by this user (folder_problem), else ValueError: a
+    link there is never followed. `tmp` is short (<tmp root>/<12 hex>.<token>/t):
+    a TMPDIR over about 71 characters breaks multiprocessing and unix
+    sockets (an AF_UNIX path holds 104 bytes). `work` is not read; it names
+    the item the command runs for."""
     for name, folder in (("HOME", home), ("TMPDIR", tmp)):
         problem = folder_problem(folder)
         if problem is not None:         # no path: the message can reach a row

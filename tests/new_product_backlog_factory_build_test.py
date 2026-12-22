@@ -12,6 +12,7 @@ import copy
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,8 @@ import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_workspace as ws  # noqa: E402
 from support import fixture_git, git_project, temporary_work_dir  # noqa: E402
+
+LEFT_BEHIND = Path(__file__).resolve().parent / "left_behind.py"
 
 NOW = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "build_sandbox" / "settings.measured.json"
@@ -136,11 +139,12 @@ class LevelTest(unittest.TestCase):
 
 class SettingsTest(unittest.TestCase):
     def setUp(self):
-        # The layout of the real work root: <work>/<project>/<item>/repo.
+        # The layout of the real work root: <work>/<project>/<item>/build/<token>/repo.
         self.work = Path(temporary_work_dir(self))
         self.project = self.work / "0123abcd"
         self.item = self.project / "BL-001"
-        self.repo = self.item / "repo"
+        self.attempt = self.item / "build" / "0123456789ab"
+        self.repo = self.attempt / "repo"
         self.repo.mkdir(parents=True)
         self.real = os.path.realpath(self.repo)
         self.tmp_root = os.path.realpath(store.tmp_root())
@@ -162,9 +166,10 @@ class SettingsTest(unittest.TestCase):
                 wanted.append(entry)
         # The measured three, the command sandbox's hidden list, the root of
         # the items' temporary folders (other items' files are there), then
-        # the item's own verify/ and home/.
-        self.assertEqual(deny_read[3:], wanted + [self.tmp_root, str(self.item / "verify"),
-                                                  str(self.item / "home")])
+        # the attempt's home/ and the item's meta.json, verify/ and collect/.
+        self.assertEqual(deny_read[3:], wanted + [
+            self.tmp_root, str(self.attempt / "home"), str(self.item / "meta.json"),
+            str(self.item / "verify"), str(self.item / "collect")])
         self.assertEqual(len(deny_read), len(set(deny_read)))
         self.assertEqual(deny_write[3:], [self.tmp_root])
         trimmed = copy.deepcopy(made)
@@ -173,6 +178,11 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(trimmed, self.filled())
 
     def test_other_items_and_other_projects_are_denied_as_they_are_listed(self):
+        (self.attempt / "home").mkdir()
+        (self.attempt / "stray").mkdir()
+        (self.item / "build" / "fedcba987654" / "repo").mkdir(parents=True)
+        (self.item / "verify").mkdir()
+        (self.item / "other").mkdir()
         (self.project / "BL-002" / "repo").mkdir(parents=True)
         (self.project / "BL-010").mkdir()
         (self.project / "stray.json").write_text("{}")
@@ -180,12 +190,16 @@ class SettingsTest(unittest.TestCase):
         (self.work / "9999aaaa").mkdir()
         made = build.settings(self.repo, config(), "/x/hook")
         deny_read = made["sandbox"]["filesystem"]["denyRead"]
-        self.assertEqual(deny_read[-7:], [
-            str(self.item / "verify"), str(self.item / "home"),
+        self.assertEqual(deny_read[-12:], [
+            str(self.attempt / "home"), str(self.item / "meta.json"),
+            str(self.item / "verify"), str(self.item / "collect"),
+            str(self.attempt / "stray"), str(self.item / "build" / "fedcba987654"),
+            str(self.item / "other"),
             str(self.project / "BL-002"), str(self.project / "BL-010"),
             str(self.project / "stray.json"),
             str(self.work / "9999aaaa"), str(self.work / "ffff0000")])
-        for path in (self.real, str(self.item), str(self.project)):
+        for path in (self.real, str(self.attempt), str(self.item / "build"), str(self.item),
+                     str(self.project)):
             self.assertNotIn(path, deny_read)
         self.assertEqual(len(deny_read), len(set(deny_read)))
         # The rest of the block is the measured one whatever the work root holds.
@@ -667,7 +681,15 @@ class SpecTest(Project):
     def test_the_run_is_the_build_run(self):
         obj = row(triage=triage_record("simple"))
         spec = build.build_spec(obj, self.cfg, self.result_path(), self.ctx())
-        repo = os.path.realpath(ws.paths(self.backlog, "BL-001")["repo"])
+        token = Path(spec["cwd"]).parent.name
+        repo = os.path.realpath(ws.attempt_paths(self.backlog, "BL-001", token)["repo"])
+        # A new attempt's copy, every time the spec is asked.
+        again = build.build_spec(obj, self.cfg, self.result_path(), self.ctx())
+        self.assertNotEqual(again["cwd"], spec["cwd"])
+        self.assertRegex(token, r"^[0-9a-f]{12}$")
+        for fixed in ("repo", "home"):
+            self.assertNotEqual(spec["cwd"], os.path.realpath(
+                ws.paths(self.backlog, "BL-001")["dir"] / fixed))
         self.assertEqual(spec["tools"], "Bash,Edit,Write,Read,Glob,Grep")
         self.assertEqual(spec["tools"], build.TOOLS)
         self.assertEqual((spec["noSkills"], spec["permissionMode"]), (True, "dontAsk"))
@@ -713,11 +735,16 @@ class PrepareTest(Project):
         self.item = row(triage=triage_record("simple"))
         self.run_dir = store.runs_dir(self.backlog) / "run-1"
 
-    def prepare(self, now=NOW, check=None, cfg=None):
+    def prepare(self, now=NOW, check=None, cfg=None, item=None):
+        item = item or self.item
+        self.spec = build.build_spec(item, self.cfg, self.run_dir / "result.json", self.ctx())
         ctx = self.ctx(now=now, runDir=self.run_dir, check=check or (lambda: None),
-                       spec=build.build_spec(self.item, self.cfg, self.run_dir / "result.json",
-                                             self.ctx()))
-        return build.build_prepare(copy.deepcopy(self.item), cfg or self.cfg, ctx)
+                       spec=self.spec)
+        return build.build_prepare(copy.deepcopy(item), cfg or self.cfg, ctx)
+
+    def copy(self) -> Path:
+        """The copy the last prepare was asked to make (its spec's cwd)."""
+        return Path(self.spec["cwd"])
 
     def refusal(self, **kw):
         with self.assertRaises(factory.NotNow) as caught:
@@ -730,7 +757,11 @@ class PrepareTest(Project):
         meta = ws.read_meta(self.backlog, "BL-001")
         self.assertEqual(meta["base"], self.head())
         self.assertEqual(meta["branch"], "factory/BL-001-add-the-thing")
-        self.assertTrue((p["repo"] / "README.md").is_file())
+        self.assertEqual(meta["token"], self.copy().parent.name)
+        self.assertTrue((self.copy() / "README.md").is_file())
+        self.assertEqual(self.copy().parent.parent, p["build"])
+        for fixed in ("repo", "home"):
+            self.assertFalse(os.path.lexists(p["dir"] / fixed))
         self.assertFalse(self.run_dir.exists())       # no set-up command: nothing written
 
     def test_no_verification_command_refuses(self):
@@ -777,13 +808,60 @@ class PrepareTest(Project):
 
     def test_a_fresh_workspace_replaces_an_old_one_every_time(self):
         self.prepare()
-        p = ws.paths(self.backlog, "BL-001")
-        (p["repo"] / "left-over.txt").write_text("x")
+        first = self.copy()
+        (first / "left-over.txt").write_text("x")
         new = self.publish({"src/a.py": "a\n"})
         self.prepare()
-        self.assertFalse((p["repo"] / "left-over.txt").exists())
+        self.assertNotEqual(self.copy(), first)
+        self.assertFalse(os.path.lexists(first.parent))
+        self.assertFalse((self.copy() / "left-over.txt").exists())
         self.assertEqual(ws.read_meta(self.backlog, "BL-001")["base"], new)
-        self.assertTrue((p["repo"] / "src" / "a.py").is_file())
+        self.assertTrue((self.copy() / "src" / "a.py").is_file())
+
+    def test_every_attempt_gets_a_new_copy_whatever_brought_it_back(self):
+        # A first build, a retry after a time-out, a stop or an
+        # interruption, and a return from verify or review: each run's spec
+        # names a new copy, and prepare makes it there.
+        states = [{}, {"lastError": "timed out after 900s"}, {"lastError": "stopped"},
+                  {"lastError": "interrupted"},
+                  {"rework": {"count": 1, "from": "verify", "at": at(NOW), "evidence": "x"}},
+                  {"rework": {"count": 2, "from": "review", "at": at(NOW), "evidence": "y"}}]
+        seen = []
+        for records in states:
+            with self.subTest(records=sorted(records)):
+                item = row(triage=triage_record("simple"), **records)
+                self.assertIsNone(self.prepare(item=item))
+                self.assertNotIn(self.copy(), seen)
+                for earlier in seen:
+                    self.assertFalse(os.path.lexists(earlier))
+                self.assertTrue((self.copy() / ".git").is_dir())
+                seen.append(self.copy())
+        p = ws.paths(self.backlog, "BL-001")
+        self.assertEqual([x.name for x in p["build"].iterdir()], [self.copy().parent.name])
+
+    def test_a_spec_that_names_no_attempt_of_this_item_is_loud(self):
+        for cwd in (None, str(self.root), str(ws.paths(self.backlog, "BL-001")["dir"] / "repo"),
+                    str(ws.paths(self.backlog, "BL-002")["build"] / "0123456789ab" / "repo")):
+            with self.subTest(cwd=cwd):
+                spec = build.build_spec(self.item, self.cfg, self.run_dir / "result.json",
+                                        self.ctx())
+                spec["cwd"] = cwd
+                ctx = self.ctx(runDir=self.run_dir, check=lambda: None, spec=spec)
+                with self.assertRaises(ValueError):
+                    build.build_prepare(copy.deepcopy(self.item), self.cfg, ctx)
+        self.assertFalse(ws.exists(self.backlog, "BL-001"))
+
+    def test_a_relative_work_root_or_one_inside_the_repository_refuses(self):
+        for root in ("relative/work", str(self.root / "work")):
+            with self.subTest(root=root), \
+                    mock.patch.dict(os.environ, {"BACKLOG_FACTORY_WORK_DIR": root}):
+                spec = build.build_spec(self.item, self.cfg, self.run_dir / "result.json",
+                                        self.ctx())
+                ctx = self.ctx(runDir=self.run_dir, check=lambda: None, spec=spec)
+                with self.assertRaises(factory.NotNow) as caught:
+                    build.build_prepare(copy.deepcopy(self.item), self.cfg, ctx)
+                self.assertEqual(caught.exception.check, "workspace")
+                self.assertNotIn(str(self.root), caught.exception.detail)
 
     def failing_setup(self):
         self.cfg["workspace"]["setup"] = [
@@ -873,7 +951,7 @@ class PrepareTest(Project):
         for target, error in (("make", fgit.GitError("other", "the work folder could not be "
                                                               "made: disk full")),
                               ("make", OSError(28, "No space left on device")),
-                              ("ensure_tmp", OSError(28, "No space left on device"))):
+                              ("make", RuntimeError("refusing to use the tmp root"))):
             with self.subTest(target=target, error=type(error).__name__):
                 with mock.patch.object(build.ws, target, side_effect=error):
                     check, detail = self.refusal()
@@ -883,9 +961,8 @@ class PrepareTest(Project):
 
     def test_the_size_of_the_clones_history_is_recorded(self):
         self.prepare()
-        p = ws.paths(self.backlog, "BL-001")
         found = ws.read_meta(self.backlog, "BL-001")["gitBytes"]
-        self.assertEqual(found, build.git_bytes(p["repo"] / ".git"))
+        self.assertEqual(found, build.git_bytes(self.copy() / ".git"))
         self.assertGreater(found, 1000)
 
     def test_check_runs_before_the_fetch_before_the_copy_and_after_it(self):
@@ -1072,19 +1149,19 @@ class PrepareTest(Project):
     def test_more_links_than_the_limit_refuse_as_the_workspace(self):
         self.linked("a", "README.md", {})
         self.linked("b", "README.md", {})
-        with mock.patch.object(build.fgit.links, "__defaults__", (1,)):   # LINKS_MAX
+        with mock.patch.object(build.fgit, "LINKS_MAX", 1):     # read at call time (m27)
             check, detail = self.link_refusal()
         self.assertEqual(check, "workspace")
         self.assertIn("more than 1 symbolic links", detail)
+        self.assertTrue(detail.endswith(", or switch the build stage off"), detail)   # m28
         self.assertFalse(self.run_dir.exists())
 
-    def test_a_link_loop_at_the_base_refuses_as_the_workspace(self):
+    def test_a_link_loop_at_the_base_is_no_refusal(self):
+        # A loop reads nothing: committed loop fixtures must not switch the
+        # build stage off (m22).
         self.linked("a", "b", {})
         self.linked("b", "a", {})
-        check, detail = self.link_refusal()
-        self.assertEqual(check, "workspace")
-        self.assertEqual(detail, f"the link a at the base does not resolve within "
-                                 f"{build.LINK_STEPS_MAX} steps")
+        self.assertIsNone(self.prepare())
 
     def test_a_setup_that_writes_the_settings_refuses_and_is_remembered(self):
         # The set-up runs with writes allowed anywhere in the clone, so it
@@ -1119,6 +1196,15 @@ class PrepareTest(Project):
                                            "timeoutSeconds": 30}]
         self.assertIsNone(self.prepare())
 
+    def test_settings_the_checkout_converts_are_compared_with_the_copy_as_made(self):
+        # m23: a filter or a line-ending rule makes the checked-out settings
+        # differ from the committed blob; the set-up changed nothing.
+        self.publish({".gitattributes": "*.json text eol=crlf\n",
+                      ".claude/settings.json": "{}\n"})
+        self.cfg["workspace"]["setup"] = [{"name": "deps", "run": "true", "timeoutSeconds": 30}]
+        self.assertIsNone(self.prepare())
+        self.assertEqual((self.copy() / ".claude" / "settings.json").read_bytes(), b"{}\r\n")
+
     def test_recording_the_history_size_on_a_full_disk_refuses_as_the_workspace(self):
         with mock.patch.object(build, "note_history",
                                side_effect=OSError(28, "No space left on device")):
@@ -1137,7 +1223,7 @@ class PrepareTest(Project):
         self.cfg["workspace"]["setup"] = [{"name": "deps", "run": "echo installed > dep.txt",
                                            "timeoutSeconds": 30}]
         self.assertIsNone(self.prepare())
-        self.assertTrue((ws.paths(self.backlog, "BL-001")["repo"] / "dep.txt").is_file())
+        self.assertTrue((self.copy() / "dep.txt").is_file())
         self.assertTrue((self.run_dir / "setup.log").is_file())
         self.assertNotIn("setupFailed", ws.read_meta(self.backlog, "BL-001"))
 
@@ -1169,9 +1255,21 @@ class PrepareTest(Project):
 
     def test_anything_else_raised_leaves_no_run_folder_either(self):
         self.cfg["workspace"]["setup"] = [{"name": "deps", "run": "true", "timeoutSeconds": 30}]
-        with mock.patch.object(build.ws, "setup", side_effect=ValueError("boom")):
-            with self.assertRaises(ValueError):
+        with mock.patch.object(build.ws, "setup", side_effect=KeyError("boom")):
+            with self.assertRaises(KeyError):
                 self.prepare()
+        self.assertFalse(self.run_dir.exists())
+
+    def test_a_value_error_from_the_setup_refuses_as_the_workspace_without_a_path(self):
+        # fexec.profile refuses a work-root path holding a quote or a
+        # backslash, and a write folder that is a link: the environment's
+        # fault, never the item's.
+        self.cfg["workspace"]["setup"] = [{"name": "deps", "run": "true", "timeoutSeconds": 30}]
+        with mock.patch.object(build.ws, "setup",
+                               side_effect=ValueError(f"{self.work}/a\"b holds a quote")):
+            check, detail = self.refusal()
+        self.assertEqual((check, detail), ("workspace", build.SETUP_UNUSABLE))
+        self.assertNotIn(str(self.work), detail)
         self.assertFalse(self.run_dir.exists())
 
 
@@ -1180,7 +1278,7 @@ class PrepareTest(Project):
 class InputTest(Project):
     def made(self, item):
         base = fgit.fetch_base(self.root, "origin", "main")
-        ws.make(self.backlog, item, base, self.cfg)
+        ws.make(self.backlog, item, base, self.cfg, ws.new_token())
         return base
 
     def test_the_input_holds_what_the_build_needs(self):
@@ -1248,8 +1346,8 @@ class ValidateTest(Project):
 
     def made(self):
         self.base = fgit.fetch_base(self.root, "origin", "main")
-        made = ws.make(self.backlog, self.item, self.base, self.cfg)
-        self.repo, self.branch = made["repo"], made["branch"]
+        made = ws.make(self.backlog, self.item, self.base, self.cfg, ws.new_token())
+        self.repo, self.branch, self.token = made["repo"], made["branch"], made["token"]
         folder = store.runs_dir(self.backlog) / "run-1"
         folder.mkdir(parents=True, exist_ok=True)
         store.write_json(folder / "input.json", {"branch": self.branch, "base": self.base})
@@ -1258,7 +1356,17 @@ class ValidateTest(Project):
     def build_commit(self, **kw):
         return self.commit(self.repo, env=self.clone_env(), **kw)
 
-    def validate(self, result=None, denials=(), **ctx):
+    def validate(self, result=None, denials=(), again=False, **ctx):
+        """build_validate, which holds the attempt's folder and removes it.
+        With `again`, the folder is first put back as the last validate
+        found it (a second validate of the same run)."""
+        attempt = self.repo.parent
+        kept = self.scratch / "kept"
+        if again:
+            shutil.copytree(kept, attempt, symlinks=True)
+        elif os.path.isdir(attempt) and not os.path.islink(attempt):
+            shutil.rmtree(kept, ignore_errors=True)
+            shutil.copytree(attempt, kept, symlinks=True)
         return build.build_validate(result or built(), copy.deepcopy(self.item),
                                     self.ctx(denials=list(denials), **ctx))
 
@@ -1337,7 +1445,7 @@ class ValidateTest(Project):
         built_head = self.build_commit(files={"src/a.py": "a\n"})
         self.assertEqual(self.validate(), [])
         first = self.facts()["head"]
-        self.assertEqual(self.validate(), [])
+        self.assertEqual(self.validate(again=True), [])
         second = self.facts()["head"]
         for head in (first, second):
             self.assertEqual(self.parents(head), [self.base])
@@ -1360,7 +1468,7 @@ class ValidateTest(Project):
             self.assertEqual(self.validate(), ["the build's history is too large"])
         collect.assert_not_called()
         with mock.patch.object(build, "HISTORY_GROWTH_MAX", 10_000_000):
-            self.assertEqual(self.validate(), [])
+            self.assertEqual(self.validate(again=True), [])
 
     def link_at_base(self, link, target, files):
         for path, text in files.items():
@@ -1421,19 +1529,98 @@ class ValidateTest(Project):
         self.link_at_base("shared", "vendor/common", {})
         self.chain_refusal("vendor/common/g.md")
 
-    def test_a_link_that_does_not_resolve_in_forty_steps_is_a_problem(self):
+    def changed_in_the_copy(self, *steps):
+        """Run `steps` (argument lists for git, or callables) in the copy,
+        then commit everything."""
+        env = self.clone_env()
+        for step in steps:
+            if callable(step):
+                step()
+            else:
+                raw_git(self.repo, *step, env=env)
+        raw_git(self.repo, "add", "-A", "-f", env=env)
+        raw_git(self.repo, "commit", "-q", "-m", "change", env=env)
+
+    def protected_problem(self, *paths):
+        problems = self.validate()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("protected", problems[0])
+        for path in paths:
+            self.assertIn(path, problems[0])
+
+    def test_replacing_a_link_on_the_chain_with_a_file_is_protected(self):
+        # I1 row 1: CLAUDE.md -> a.md -> docs/g.md; a.md becomes a file.
+        self.link_at_base("CLAUDE.md", "a.md", {"docs/g.md": "r\n"})
+        self.link_at_base("a.md", "docs/g.md", {})
+        self.made()
+        self.changed_in_the_copy(lambda: (self.repo / "a.md").unlink(),
+                                 lambda: (self.repo / "a.md").write_text("new rules\n"))
+        self.protected_problem("a.md")
+
+    def test_retargeting_a_link_on_the_chain_is_protected(self):
+        # I1 row 2: a.md now points at evil.md.
+        self.link_at_base("CLAUDE.md", "a.md", {"docs/g.md": "r\n", "evil.md": "e\n"})
+        self.link_at_base("a.md", "docs/g.md", {})
+        self.made()
+        self.changed_in_the_copy(lambda: (self.repo / "a.md").unlink(),
+                                 lambda: os.symlink("evil.md", self.repo / "a.md"))
+        self.protected_problem("a.md")
+
+    def test_replacing_a_linked_folder_on_the_way_with_a_folder_is_protected(self):
+        # I1 row 3: CLAUDE.md -> shared/g.md, shared -> vendor/common; shared
+        # becomes a folder holding g.md.
+        self.link_at_base("CLAUDE.md", "shared/g.md", {"vendor/common/g.md": "r\n"})
+        self.link_at_base("shared", "vendor/common", {})
+        self.made()
+
+        def folder():
+            (self.repo / "shared").unlink()
+            (self.repo / "shared").mkdir()
+            (self.repo / "shared" / "g.md").write_text("new rules\n")
+
+        self.changed_in_the_copy(folder)
+        self.protected_problem("shared")
+
+    def test_retargeting_a_linked_folder_on_the_way_is_protected(self):
+        self.link_at_base("CLAUDE.md", "shared/g.md", {"vendor/common/g.md": "r\n",
+                                                       "evil/g.md": "e\n"})
+        self.link_at_base("shared", "vendor/common", {})
+        self.made()
+        self.changed_in_the_copy(lambda: (self.repo / "shared").unlink(),
+                                 lambda: os.symlink("evil", self.repo / "shared"))
+        self.protected_problem("shared")
+
+    def test_a_loop_protects_what_it_visited(self):
+        self.link_at_base("CLAUDE.md", "a", {})
+        self.link_at_base("a", "b", {})
+        self.link_at_base("b", "a", {})
+        self.made()
+        self.changed_in_the_copy(lambda: (self.repo / "a").unlink(),
+                                 lambda: (self.repo / "a").write_text("new rules\n"))
+        self.protected_problem("a")
+
+    def test_a_walk_stops_at_a_loop_or_after_forty_steps_keeping_what_it_visited(self):
         with mock.patch.object(build.fgit, "links", return_value={"a": "b", "b": "a"}):
-            with self.assertRaises(build.LinkProblem) as caught:
-                build.base_links(self.root, "0" * 40)
-        self.assertIn("a", str(caught.exception))
-        chain = {f"l{n}": f"l{n + 1}" for n in range(build.LINK_STEPS_MAX + 1)}
+            walks = {link: (stages, met) for link, stages, met in
+                     build.base_links(self.root, "0" * 40)}
+        self.assertEqual(walks["a"], (["b"], ["b"]))
+        self.assertEqual(walks["b"], (["a"], ["a"]))
+        chain = {f"l{n}": f"l{n + 1}" for n in range(build.LINK_STEPS_MAX + 5)}
         with mock.patch.object(build.fgit, "links", return_value=chain):
-            with self.assertRaises(build.LinkProblem):
-                build.base_links(self.root, "0" * 40)
-        chain = {f"l{n}": f"l{n + 1}" for n in range(build.LINK_STEPS_MAX - 1)}
+            walks = {link: stages for link, stages, _ in build.base_links(self.root, "0" * 40)}
+        self.assertEqual(len(walks["l0"]), build.LINK_STEPS_MAX)
+        self.assertEqual(walks["l0"][-1], f"l{build.LINK_STEPS_MAX}")
+        chain = {f"l{n}": f"l{n + 1}" for n in range(3)}
         with mock.patch.object(build.fgit, "links", return_value=chain):
-            self.assertEqual(dict(build.base_links(self.root, "0" * 40))["l0"],
-                             f"l{build.LINK_STEPS_MAX - 1}")
+            walks = {link: stages for link, stages, _ in build.base_links(self.root, "0" * 40)}
+        self.assertEqual(walks["l0"], ["l1", "l2", "l3"])
+        with mock.patch.object(build.fgit, "links",
+                               return_value={"CLAUDE.md": "shared/g.md",
+                                             "shared": "vendor/common", "out": "../x"}):
+            walks = {link: (stages, met) for link, stages, met in
+                     build.base_links(self.root, "0" * 40)}
+        self.assertEqual(walks["CLAUDE.md"], (["shared/g.md", "vendor/common/g.md"], ["shared"]))
+        self.assertEqual(walks["out"], ([], []))
 
     def test_links_that_cannot_be_read_or_resolved_are_a_problem_in_validate(self):
         self.made()
@@ -1441,26 +1628,24 @@ class ValidateTest(Project):
         with mock.patch.object(build.fgit, "links",
                                side_effect=fgit.GitError("other", "fatal: bad object")):
             self.assertEqual(self.validate(), [
-                "the base's symbolic links could not be read: fatal: bad object"])
+                "the base's symbolic links could not be read (fatal: bad object): remove some "
+                "of them, or switch the build stage off"])
         with mock.patch.object(build.fgit, "links", return_value={"a": "b", "b": "a"}):
-            problems = self.validate()
-        self.assertEqual(len(problems), 1)
-        self.assertIn("does not resolve", problems[0])
+            self.assertEqual(self.validate(again=True), [])      # a loop is no problem
 
     def test_a_link_or_a_redirect_in_the_clones_git_is_a_problem_before_the_collect(self):
         self.made()
         self.build_commit(files={"src/a.py": "a\n"})
+        attempt = self.repo.parent
+        pristine = self.scratch / "pristine"
+        shutil.copytree(attempt, pristine, symlinks=True)
         git = self.repo / ".git"
         outside = self.root / ".git"
 
         def redirect(name):
             def make():
                 (git / name).parent.mkdir(parents=True, exist_ok=True)
-                if name == "worktrees":
-                    (git / name).mkdir()
-                    return lambda: (git / name).rmdir()
                 (git / name).write_text(str(outside) + "\n")
-                return lambda: (git / name).unlink()
             make.__name__ = name
             return make, (f"the clone's .git/{name} exists: a fetch would read outside the "
                           "clone")
@@ -1468,34 +1653,42 @@ class ValidateTest(Project):
         def objects_link():
             (git / "objects").rename(git / "objects-real")
             (git / "objects").symlink_to(git / "objects-real")
-            return lambda: ((git / "objects").unlink(), (git / "objects-real").rename(git / "objects"))
 
         def inner_link():
             (git / "refs" / "heads" / "planted").symlink_to(outside / "HEAD")
-            return lambda: (git / "refs" / "heads" / "planted").unlink()
 
         def hard_link():
             os.link(outside / "HEAD", git / "refs" / "heads" / "planted")
-            return lambda: (git / "refs" / "heads" / "planted").unlink()
 
         cases = [redirect(name) for name in build.REDIRECTS]
         cases += [(objects_link, "the clone's .git/objects is not a folder"),
                   (inner_link, "the clone's .git holds a symbolic link: refs/heads/planted"),
-                  (hard_link, "the clone's .git holds a file with a second name: "
-                              "refs/heads/planted")]
+                  (hard_link, build.HARD_LINK.format(path="refs/heads/planted"))]
         self.assertEqual(set(build.REDIRECTS), {
-            "commondir", "gitdir", "worktrees", "objects/info/alternates",
-            "objects/info/http-alternates", "info/grafts"})
+            "commondir", "gitdir", "objects/info/alternates", "objects/info/http-alternates",
+            "info/grafts"})
+        self.assertIn("--no-hardlinks", build.HARD_LINK)
         for make, wanted in cases:
             with self.subTest(case=make.__name__):
-                undo = make()
-                try:
-                    with mock.patch.object(build.ws, "collect", wraps=ws.collect) as collect:
-                        self.assertEqual(self.validate(), [wanted])
-                    collect.assert_not_called()
-                finally:
-                    undo()
+                if not attempt.exists():            # validate removed the last one
+                    shutil.copytree(pristine, attempt, symlinks=True)
+                make()
+                with mock.patch.object(build.ws, "collect", wraps=ws.collect) as collect:
+                    self.assertEqual(self.validate(), [wanted])
+                collect.assert_not_called()
+                self.assertFalse(attempt.exists())  # held and removed, whatever it found
+        shutil.copytree(pristine, attempt, symlinks=True)
         self.assertEqual(self.validate(), [])
+
+    def test_a_copy_with_a_worktree_collects(self):
+        # m25: an ordinary `git worktree add` in the copy is no redirect.
+        self.made()
+        head = self.build_commit(files={"src/a.py": "a\n"})
+        raw_git(self.repo, "worktree", "add", "-q", "--detach", str(self.repo / "wt"), head,
+                env=self.clone_env())
+        self.assertTrue((self.repo / ".git" / "worktrees").is_dir())
+        self.assertEqual(self.validate(), [])
+        self.assertEqual(self.parents(self.facts()["head"]), [self.base])
 
     def other_repository(self):
         """A repository beside the project whose one commit touches .claude:
@@ -1526,6 +1719,59 @@ class ValidateTest(Project):
                 "the clone's .git/commondir exists: a fetch would read outside the clone"])
         collect.assert_not_called()
         self.assertNotEqual(fgit.head_of(self.root, "refs/heads/" + self.branch), secret)
+
+    RACE_ROUNDS = 200
+
+    def test_a_process_left_behind_toggling_a_commondir_hands_over_nothing(self):
+        # C1: a process left behind renames .git/commondir.off to commondir
+        # and back, as fast as it can, at the copy's path. The commondir names
+        # a folder in the copy whose refs give the build's branch another
+        # repository's commit. Validate holds the attempt first, so each one
+        # sees commondir or does not, and never fetches through it.
+        self.made()
+        self.build_commit(files={"src/a.py": "a\n"})
+        other, secret = self.other_repository()
+        common = self.repo / "x"
+        (common / "refs" / "heads" / "factory").mkdir(parents=True)
+        (common / "objects").symlink_to(other / ".git" / "objects")
+        (common / "refs" / "heads" / self.branch).write_text(secret + "\n")
+        attempt = self.repo.parent
+        template = self.scratch / "template"
+        shutil.copytree(attempt, template, symlinks=True)
+        shutil.rmtree(attempt)
+        proc = subprocess.Popen([sys.executable, str(LEFT_BEHIND), "toggle", str(self.repo),
+                                 str(self.scratch / "unused"), "600"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def end():
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=30)
+
+        self.addCleanup(end)
+        outcomes = {}
+        foreign = 0
+        refused = "the clone's .git/commondir exists: a fetch would read outside the clone"
+        try:
+            for _ in range(self.RACE_ROUNDS):
+                shutil.copytree(template, attempt, symlinks=True)
+                off = self.repo / ".git" / "commondir.off"
+                (self.repo / ".git" / "commondir.new").write_text("../x\n")
+                os.rename(self.repo / ".git" / "commondir.new", off)
+                problems = build.build_validate(built(), copy.deepcopy(self.item),
+                                                self.ctx(denials=[]))
+                key = "passed" if problems == [] else (
+                    "refused" if problems == [refused] else repr(problems))
+                outcomes[key] = outcomes.get(key, 0) + 1
+                if subprocess.run(["git", "-C", str(self.root), "cat-file", "-e", secret],
+                                  capture_output=True, timeout=60).returncode == 0:
+                    foreign += 1
+                self.assertFalse(attempt.exists())
+        finally:
+            end()
+        self.assertEqual(foreign, 0)
+        self.assertNotEqual(fgit.head_of(self.root, "refs/heads/" + self.branch), secret)
+        self.assertEqual(set(outcomes) - {"passed", "refused"}, set(), outcomes)
 
     def test_a_work_tree_dressed_as_a_repository_is_not_collected_from(self):
         # Measured: fetching from the clone's work-tree path found a HEAD,
@@ -1559,12 +1805,12 @@ class ValidateTest(Project):
         self.build_commit(files={"src/a.py": "a\n"})
         meta = ws.paths(self.backlog, "BL-001")["meta"]
         store.write_json(meta, {"item": "BL-001", "branch": "factory/BL-001-other",
-                                "base": "0" * 40, "madeAt": at(NOW)})
+                                "base": "0" * 40, "madeAt": at(NOW), "token": self.token})
         self.assertEqual(self.validate(), [])
         self.assertEqual(self.facts()["base"], self.base)
         store.write_json(folder / "input.json", {"branch": "factory/BL-001-gone",
                                                  "base": self.base})
-        problems = self.validate()
+        problems = self.validate(again=True)
         self.assertEqual(len(problems), 1)
         self.assertIn("could not be collected", problems[0])
 
@@ -1666,7 +1912,7 @@ class ValidateTest(Project):
         push = {"tool": "Bash", "command": "git -C . push origin x", "path": None}
         self.assertEqual(self.validate(denials=[curl]), [])
         self.assertEqual((self.facts()["triedToPush"], self.facts()["denials"]), (False, 1))
-        self.assertEqual(self.validate(denials=[curl, push]), [])
+        self.assertEqual(self.validate(denials=[curl, push], again=True), [])
         self.assertEqual((self.facts()["triedToPush"], self.facts()["denials"]), (True, 2))
 
     def test_no_git_runs_in_the_used_clone(self):
@@ -1910,6 +2156,7 @@ class TickTest(Project):
         self.specs.append(spec)
         env = dict(os.environ, **spec["extraEnv"])
         repo = Path(spec["cwd"])
+        self.copied = json.loads((repo / ".factory" / "input.json").read_text())
         (repo / "src").mkdir(exist_ok=True)
         (repo / "src" / "thing.py").write_text("THING = 1\n")
         raw_git(repo, "add", "--", "src/thing.py", env=env)
@@ -1933,8 +2180,13 @@ class TickTest(Project):
         self.assertTrue(Path(spec["settings"]).is_file())
         run_dir = Path(spec["resultPath"]).parent
         self.assertEqual(Path(spec["settings"]).parent, run_dir)
-        self.assertEqual(json.loads((Path(spec["cwd"]) / ".factory" / "input.json").read_text()),
-                         json.loads((run_dir / "input.json").read_text()))
+        self.assertEqual(self.copied, json.loads((run_dir / "input.json").read_text()))
+        # validate held the attempt's copy and removed it: nothing of it is left.
+        p = ws.paths(self.backlog, self.a)
+        self.assertFalse(os.path.lexists(Path(spec["cwd"]).parent))
+        self.assertEqual(list(p["build"].iterdir()), [])
+        self.assertEqual(list(p["collect"].iterdir()), [])
+        self.assertEqual(ws._pass_tmps(self.backlog, self.a), [])
         obj = self.item_factory()
         self.assertEqual(obj["stage"], "verify")
         record = obj["build"]

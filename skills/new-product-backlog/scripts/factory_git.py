@@ -604,12 +604,14 @@ def _batch(root, args, oids) -> bytes:
     return done.stdout
 
 
-def links(root, commit, limit=LINKS_MAX) -> dict:
+def links(root, commit, limit=None) -> dict:
     """{path: target} of every symbolic link in `commit`'s tree, the target
     as the link holds it (relative or absolute, never resolved). GitError
-    ("other") when there are more than `limit`, or when a link's blob is
+    ("other") when there are more than `limit` (LINKS_MAX, read when called,
+    when None), or when a link's blob is
     larger than LINK_TARGET_MAX bytes (its size is read from git's header
     first, so no such blob is read)."""
+    limit = LINKS_MAX if limit is None else limit
     listing = run(root, ["ls-tree", "-r", "-z", "--full-tree", "--end-of-options",
                          _commit_arg(commit)], timeout=120)
     found = []

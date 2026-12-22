@@ -238,7 +238,8 @@ class ProfileTest(Folder):
         bad.mkdir()
         for call in (lambda: fexec.profile([bad], []), lambda: fexec.profile([self.dir], [bad]),
                      lambda: fexec.profile([self.dir / "missing"], []),
-                     lambda: fexec.command_env(self.dir, tmp=self.dir / "missing")):
+                     lambda: fexec.command_env(self.dir, tmp=self.dir / "missing",
+                                               home=made(self.dir / "home"))):
             with self.assertRaises(ValueError) as caught:
                 call()
             self.assertNotIn("secret", str(caught.exception))
@@ -318,19 +319,19 @@ class SandboxProblemTest(unittest.TestCase):
 
 
 class CommandEnvTest(Folder):
-    def test_exactly_four_variables_and_home_made(self):
-        env = fexec.command_env(self.dir, tmp=made(self.dir / "tmp"))
+    def test_exactly_four_variables(self):
+        env = fexec.command_env(self.dir, tmp=made(self.dir / "tmp"), home=made(self.dir / "h"))
         self.assertEqual(sorted(env), ["HOME", "LANG", "PATH", "TMPDIR"])
-        self.assertEqual(env["HOME"], str(self.dir / "home"))
+        self.assertEqual(env["HOME"], str(self.dir / "h"))
         self.assertEqual(env["TMPDIR"], str(self.dir / "tmp"))
         self.assertEqual(env["PATH"], os.pathsep.join(
             p for p in os.environ["PATH"].split(os.pathsep) if p and os.path.isabs(p)))
-        self.assertTrue((self.dir / "home").is_dir())
-        self.assertTrue((self.dir / "tmp").is_dir())
+        self.assertFalse((self.dir / "home").exists())      # nothing made beside `work`
 
     def test_path_keeps_only_absolute_entries(self):
         with mock.patch.dict(os.environ, {"PATH": "::bin:./x:/usr/bin::/bin:"}):
-            env = fexec.command_env(self.dir, tmp=made(self.dir / "tmp"))
+            env = fexec.command_env(self.dir, tmp=made(self.dir / "tmp"),
+                                    home=made(self.dir / "home"))
         self.assertEqual(env["PATH"], "/usr/bin:/bin")
 
     def test_a_home_or_tmp_that_is_not_a_real_folder_is_refused(self):
@@ -344,42 +345,36 @@ class CommandEnvTest(Folder):
             fexec.command_env(self.dir, tmp=real, home=link)
         with self.assertRaises(ValueError):
             fexec.command_env(self.dir, tmp=real, home=self.dir / "missing")
-        # The default HOME (work/home) is refused as a link too, never followed.
-        work = made(self.dir / "work")
-        (work / "home").symlink_to(real)
         with self.assertRaises(ValueError):
-            fexec.command_env(work, tmp=real)
+            fexec.command_env(self.dir, tmp=self.dir / "missing", home=home)
         env = fexec.command_env(self.dir, tmp=real, home=home)
         self.assertEqual((env["HOME"], env["TMPDIR"]), (str(home), str(real)))
 
-    def test_a_tmp_folder_of_its_own(self):
-        tmp = self.dir / "short"
-        tmp.mkdir()
-        env = fexec.command_env(self.dir / "work", tmp=tmp)
-        self.assertEqual(env["TMPDIR"], str(tmp))
-        self.assertEqual(env["HOME"], str(self.dir / "work" / "home"))
-        self.assertFalse((self.dir / "work" / "tmp").exists())
-        with self.assertRaises(ValueError):
-            fexec.command_env(self.dir / "work", tmp=self.dir / "missing")
-
-    def test_a_tmp_folder_is_required(self):
-        # No fallback inside the work folder: that path is the long one.
-        with self.assertRaises(TypeError):
-            fexec.command_env(self.dir / "work")
-        with self.assertRaises(TypeError):
-            fexec.command_env(self.dir / "work", self.dir)
+    def test_a_tmp_and_a_home_are_required(self):
+        # No fallback inside the work folder: <work>/home was the fixed path a
+        # process left behind could reach (C1), and the work path is the long one.
+        work = made(self.dir / "work")
+        made(work / "home")
+        made(work / "tmp")
+        for call in (lambda: fexec.command_env(work),
+                     lambda: fexec.command_env(work, self.dir),
+                     lambda: fexec.command_env(work, tmp=work / "tmp")):
+            with self.assertRaises(TypeError):
+                call()
 
     def test_lang_falls_back(self):
         before = os.environ.pop("LANG", None)
         try:
-            self.assertEqual(fexec.command_env(self.dir, tmp=made(self.dir / "tmp"))["LANG"], "en_US.UTF-8")
+            env = fexec.command_env(self.dir, tmp=made(self.dir / "tmp"),
+                                    home=made(self.dir / "home"))
+            self.assertEqual(env["LANG"], "en_US.UTF-8")
         finally:
             if before is not None:
                 os.environ["LANG"] = before
 
 
 def made(folder: Path) -> Path:
-    """`folder`, made: a TMPDIR for command_env."""
+    """`folder`, made: a TMPDIR or a HOME for command_env."""
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
@@ -403,7 +398,9 @@ class RunTest(Folder):
     def run_line(self, line, **kw):
         kw.setdefault("timeout", 30)
         kw.setdefault("mark", "mark-1234")
-        return fexec.run(line, cwd=self.dir, env=fexec.command_env(self.dir, tmp=made(self.dir / "tmp")),
+        env = fexec.command_env(self.dir, tmp=made(self.dir / "tmp"),
+                                home=made(self.dir / "home"))
+        return fexec.run(line, cwd=self.dir, env=env,
                          log=self.dir / "log.txt", **kw)
 
     def test_cut_is_decided_before_the_cut(self):
@@ -582,7 +579,9 @@ class SandboxTest(Folder):
         self.sb.write_text(fexec.profile([self.work], [self.secret]))
 
     def run_line(self, line, timeout=30, profile=None, **kw):
-        return fexec.run(line, cwd=self.work, env=fexec.command_env(self.work, tmp=made(self.work / "tmp")),
+        env = fexec.command_env(self.work, tmp=made(self.work / "tmp"),
+                                home=made(self.work / "home"))
+        return fexec.run(line, cwd=self.work, env=env,
                          timeout=timeout,
                          log=self.work / "log.txt", mark="m-sandbox", profile=profile or self.sb,
                          **kw)
@@ -867,7 +866,8 @@ class SandboxTest(Folder):
 
     @requires_sandbox
     def test_a_unix_socket_in_a_write_folder_or_its_tmp_connects(self):
-        env = fexec.command_env(self.work, tmp=made(self.work / "tmp"))
+        env = fexec.command_env(self.work, tmp=made(self.work / "tmp"),
+                                home=made(self.work / "home"))
         tmp = Path(env["TMPDIR"])
         self.assertTrue(tmp.is_relative_to(self.work))
         targets = [self.unix_listener(self.work / "w.sock"),
@@ -889,7 +889,7 @@ class SandboxTest(Folder):
         self.addCleanup(shutil.rmtree, short, True)
         work = short / "work"
         work.mkdir()
-        env = fexec.command_env(work, tmp=made(work / "tmp"))
+        env = fexec.command_env(work, tmp=made(work / "tmp"), home=made(work / "home"))
         self.assertLess(len(env["TMPDIR"]) + 28, 92)
         (work / "mp.py").write_text(
             "import os\n"

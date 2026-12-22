@@ -25,7 +25,7 @@ checkout of what the build made, and the result decides the next stage.
 
 Every pass runs in folders nothing earlier could write. new_pass makes, under
 a fresh random token, the checkout and HOME (<item>/verify/<token>/checkout
-and /home) and the temporary folder (<tmp root>/<12 hex>.<token>), and does
+and /home) and the temporary folder (<tmp root>/<12 hex>.<token>/t), and does
 all its git there (the checkout, and on the second pass the restore) before
 any command runs in them. No profile of an earlier command, pass, attempt
 or stage names them. A process a command leaves behind (one that started
@@ -162,8 +162,10 @@ def _head(item):
 def verify_prepare(item, cfg, ctx) -> None:
     """Refuse the tick (NotNow, never an attempt) when no verification
     command is set ("verify"), when the sandbox is `on` and cannot be
-    applied ("sandbox"), or when the temporary root cannot be used
-    ("workspace"). Raise core.BacklogError (a failed attempt) for a row with
+    applied ("sandbox"), or when the work root or the temporary root cannot
+    be used (ws.root_problem: relative, or the work root inside the
+    repository; or a temporary root not this user's) ("workspace"), never
+    blamed on the build. Raise core.BacklogError (a failed attempt) for a row with
     no build head, a head that is not a commit of the main repository, or
     an item branch there that is missing or not at that head. Writes
     nothing in ctx["runDir"]."""
@@ -192,9 +194,12 @@ def verify_prepare(item, cfg, ctx) -> None:
         raise core.BacklogError(f"the branch {branch} is at {tip[:12]}, not the build's head "
                                 f"{head[:12]}")
     try:
+        problem = ws.root_problem(ctx["backlog_path"], root, "verify")
         ws.ready_tmp_root(ctx["backlog_path"])
     except (RuntimeError, OSError) as e:
         raise NotNow("workspace", fgit.clean(e, build.DETAIL_MAX)) from None
+    if problem is not None:
+        raise NotNow("workspace", problem)
 
 
 # ----------------------------------------------------------------- run ----
