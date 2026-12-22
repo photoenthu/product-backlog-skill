@@ -281,7 +281,7 @@ def _factory_lines(status: dict, path=None) -> list:
                      "changes stay uncommitted until a launcher commit succeeds)")
     for stage, record in sorted((status.get("notNow") or {}).items()):
         lines.append(f"not now: {_shown(stage)}: {_shown(record.get('check'))}: "
-                     f"{_shown(record.get('detail'))}" + _not_now_times(record, status))
+                     f"{_shown(record.get('detail'))}" + _not_now_times(record))
     lines += _telegram_line(status, path)
     lines += _decisions_line(status, path)
     counts = ", ".join(f"{stage} {len(items)}" for stage, items in status["board"].items())
@@ -289,26 +289,17 @@ def _factory_lines(status: dict, path=None) -> list:
     return lines
 
 
-def _not_now_times(record: dict, status: dict) -> str:
+def _not_now_times(record: dict) -> str:
     """The end of a `not now:` line: when the reason began, and, when no
-    prepare has given it for NOT_NOW_STALE_TICKS tick intervals (the
-    factory switched off, say, or every tick refused before choosing), that
-    the line is stale and when it was last confirmed."""
-    from datetime import timedelta
-    import factory
-    import factory_store
+    prepare has given it lately (status() works that out as `unchecked`:
+    the factory switched off, say, or every tick refused before choosing),
+    when it was last checked."""
     since, seen = record.get("since"), record.get("seen")
     if not isinstance(since, str):
         return ""
     seen = seen if isinstance(seen, str) else since
-    try:
-        age = factory_store.parse_iso(status["now"]) - factory_store.parse_iso(seen)
-        stale = age > timedelta(minutes=factory.NOT_NOW_STALE_TICKS
-                                * status["config"]["tickMinutes"])
-    except (KeyError, TypeError, ValueError):
-        stale = False
-    if stale:
-        return f" (since {_shown(since)}; stale, last confirmed {_shown(seen)})"
+    if record.get("unchecked") is True:
+        return f" (since {_shown(since)}; not checked since {_shown(seen)})"
     return f" (since {_shown(since)})"
 
 

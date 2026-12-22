@@ -154,8 +154,11 @@ class TakeTest(Backlog):
         self.assertEqual(self.ids(intake.take(self.data(), cfg, TODAY)), open_[:3])
         cfg = self.select_cfg(perDay=3, limit=3)
         self.assertEqual(self.ids(intake.take(self.data(), cfg, TODAY)), open_[:2])
-        cfg = self.select_cfg(perDay=10, limit=50)
+        cfg = self.select_cfg(perDay=10, limit=50, inFlight=50)
         self.assertEqual(self.ids(intake.take(self.data(), cfg, TODAY)), open_)
+        # The second limit: what may be in flight at once (3 by default).
+        cfg = self.select_cfg(perDay=10, limit=50, inFlight=3)
+        self.assertEqual(self.ids(intake.take(self.data(), cfg, TODAY)), open_[:3])
         cfg = self.select_cfg(perDay=0, limit=50)
         self.assertEqual(intake.take(self.data(), cfg, TODAY), [])
         cfg = self.select_cfg(perDay=3, limit=1)
@@ -176,8 +179,9 @@ class TakeTest(Backlog):
         for n in range(5):
             self.add(f"In{n}", stage="groom")
         self.add("Open")
+        # Every stage is off in the default config: the five at groom wait on the operator.
         self.assertEqual(intake.empty_reason(self.data(), cfg, TODAY),
-                         "the factory is full (5 of 5)")
+                         "5 items are waiting on you (the limit is 5)")
         cfg = self.select_cfg(perDay=0, limit=50)
         self.assertEqual(intake.empty_reason(self.data(), cfg, TODAY), "perDay is 0")
         data = core.load(self.path)
@@ -190,6 +194,118 @@ class TakeTest(Backlog):
         cfg = self.select_cfg(perDay=3, limit=50)
         self.assertEqual(intake.empty_reason(self.data(), cfg, TODAY, day="2026-12-14"),
                          "today's 3 are taken")
+
+
+PR = {"state": "open", "since": "2026-12-13T00:00:00Z", "branch": "factory/BL-099-x",
+      "base": "main", "number": 3, "url": "https://github.com/o/r/pull/3", "head": "2" * 40,
+      "who": "factory", "why": []}
+
+
+class CountsTest(Backlog):
+    """What waits on the operator and what is in flight (spec decision 13)."""
+
+    def setUp(self):
+        super().setUp()
+        for stage in core.FACTORY_STAGES:
+            extra = {"parkedFrom": "groom", "parkedReason": "x"} if stage == "parked" else {}
+            self.add(stage.title(), stage=stage, **extra)     # merge: no pull request yet
+        self.add("Merge, the factory's", stage="merge", pr=dict(PR))
+        self.add("Merge, the operator's", stage="merge",
+                 pr=dict(PR, who="operator", why=["route"]))
+        self.add("Merge, not pushed", stage="merge",
+                 pr={"state": "local", "since": "2026-12-13T00:00:00Z",
+                     "branch": "factory/BL-098-x", "who": "factory", "why": []})
+        self.add("Merge, taken over", stage="merge",
+                 pr=dict(PR, takenOver=True, who="operator", why=["taken-over"]))
+        self.add("Shipped by hand", status="shipped", stage="groom")
+
+    def modes(self, build="off", front="on"):
+        cfg = copy.deepcopy(self.cfg)
+        for name in ("groom", "triage", "questions"):
+            cfg["stages"][name]["mode"] = front
+        cfg["stages"]["build"]["mode"] = build
+        return cfg, stages.switched_on(cfg, stages.STAGES)
+
+    def counts(self, cfg, registry):
+        data = self.data()
+        return intake.waiting(data, cfg, registry), intake.in_flight(data, cfg, registry)
+
+    def test_the_two_counts_with_build_off_and_on(self):
+        # 16 items in the factory that are not done. In flight with build off:
+        # groom, triage, questions, screen and the open pull request the
+        # factory merges. With build on: build, verify, review too, and the
+        # factory's pull request that is not pushed yet (build on pushes it).
+        cfg, registry = self.modes(build="off")
+        self.assertEqual(self.counts(cfg, registry), (11, 5))
+        cfg, registry = self.modes(build="on")
+        self.assertEqual(self.counts(cfg, registry), (7, 9))
+        # Every stage off: only the open pull request the factory merges flies.
+        cfg, registry = self.modes(build="off", front="off")
+        self.assertEqual(self.counts(cfg, registry), (15, 1))
+        self.assertEqual(intake.in_factory(self.data()), 16)
+
+    def test_the_registry_defaults_to_the_stages_switched_on(self):
+        for build in ("off", "on"):
+            cfg, registry = self.modes(build=build)
+            data = self.data()
+            self.assertEqual((intake.waiting(data, cfg), intake.in_flight(data, cfg)),
+                             self.counts(cfg, registry))
+            self.assertEqual(intake.capacity(data, cfg), intake.capacity(data, cfg, registry))
+
+    def test_a_stage_that_never_runs_is_never_in_flight(self):
+        cfg, _ = self.modes(build="off", front="off")
+        registry = {name: {} for name in ("decide", "done", "parked")}
+        self.assertEqual(self.counts(cfg, registry), (15, 1))
+
+    def test_capacity_is_the_lesser_of_the_two_limits_left(self):
+        cfg, registry = self.modes(build="off")
+        cfg["stages"]["select"].update(limit=20, inFlight=10)
+        self.assertEqual(intake.capacity(self.data(), cfg, registry), 5)      # 10 - 5
+        cfg["stages"]["select"].update(limit=14, inFlight=10)
+        self.assertEqual(intake.capacity(self.data(), cfg, registry), 3)      # 14 - 11
+        cfg, registry = self.modes(build="on")
+        cfg["stages"]["select"].update(limit=20, inFlight=10)
+        self.assertEqual(intake.capacity(self.data(), cfg, registry), 1)      # 10 - 9
+        cfg["stages"]["select"].update(limit=5, inFlight=3)
+        self.assertEqual(intake.capacity(self.data(), cfg, registry), 0)      # never below 0
+
+    def test_the_reason_names_the_limit_reached(self):
+        cfg, registry = self.modes(build="off")
+        cfg["stages"]["select"].update(limit=5, inFlight=50)
+        self.assertEqual(intake.empty_reason(self.data(), cfg, TODAY, stages=registry),
+                         "11 items are waiting on you (the limit is 5)")
+        cfg["stages"]["select"].update(limit=50, inFlight=5)
+        self.assertEqual(intake.empty_reason(self.data(), cfg, TODAY, stages=registry),
+                         "5 items are in flight (the limit is 5)")
+        cfg, registry = self.modes(build="off", front="off")
+        cfg["stages"]["select"].update(limit=50, inFlight=1)
+        self.assertEqual(intake.empty_reason(self.data(), cfg, TODAY, stages=registry),
+                         "1 item is in flight (the limit is 1)")
+
+
+class SelectionCountsTest(Backlog):
+    """The selection counts with the registry the tick switched on."""
+
+    def setUp(self):
+        super().setUp()
+        self.add("At groom", stage="groom")
+        self.open_ = self.add("Open")
+        self.select_cfg(mode="on", perDay=3, limit=5, inFlight=1)
+
+    def test_an_item_at_a_stage_switched_on_is_in_flight(self):
+        self.assertIsNone(intake.select(self.path, self.cfg, {}, NOW, TODAY, jobs={},
+                                        stages={"groom": {}}))
+        self.assertNotIn("factory", self.item(self.open_))
+        picked = intake.select(self.path, self.cfg, {}, NOW, TODAY, jobs={}, stages={})
+        self.assertEqual(picked["ids"], [self.open_])
+
+    def test_the_tick_passes_its_own_registry(self):
+        state = {}
+        factory._select(self.path, self.cfg, state, NOW, {}, {"groom": {}})
+        self.assertNotIn("factory", self.item(self.open_))
+        state = {}
+        factory._select(self.path, self.cfg, state, NOW, {}, {})
+        self.assertEqual(self.item(self.open_)["factory"]["stage"], "groom")
 
 
 class SelectTest(Backlog):
@@ -984,6 +1100,162 @@ class AcceptTest(Review):
         factory.stop(self.path, "cli", NOW)
         self.review(a, "accept")
         self.assertEqual(self.item(a)["factory"]["stage"], "build")
+
+
+BLOCKED = {"at": "2026-12-12T10:00:00Z", "run": "r-build", "outcome": "blocked",
+           "model": "opus", "blocked": {"question": "Which export library?",
+                                        "tried": "Read the code; both are used."}}
+ALL_TWOS = {k: 2 for k in SCORES}
+
+
+class ExecutionAcceptTest(Review):
+    def set_records(self, item_id, **records):
+        data = self.data()
+        obj = dict(core.get_item(data, item_id)["factory"], **records)
+        core.set_factory(data, item_id, {k: v for k, v in obj.items() if v is not None})
+        core.save(self.path, data)
+
+    def test_a_build_blocked_card_is_refused(self):
+        a = self.waiting(reasons=("build-blocked",), pending={})
+        self.set_records(a, build=BLOCKED)
+        message = f"{a}: the build stopped on a question: send it back with a note, or remove it"
+        self.refused(a, "accept", message)
+        self.refused(a, "accept", message, groom=False)
+        self.refused(a, "accept", message, route="operator-merges")
+        self.review(a, "send-back", note="Use the csv module.")
+        obj = self.item(a)["factory"]
+        self.assertEqual((obj["stage"], obj["concern"]), ("groom", "Use the csv module."))
+
+    def test_without_the_groom_changes_hands_off_becomes_operator_merges(self):
+        stage_of = {"hands-off": "build", "operator-merges": "build",
+                    "needs-decisions": "questions"}
+        for route in core.ROUTES:
+            for groom in (True, False):
+                with self.subTest(route=route, groom=groom):
+                    a = self.waiting(triage=triage_record(route=route))
+                    result = self.review(a, "accept", groom=groom)
+                    want = "operator-merges" if route == "hands-off" and not groom else route
+                    obj = self.item(a)["factory"]
+                    self.assertEqual((result["route"], obj["triage"]["route"], obj["stage"]),
+                                     (want, want, stage_of[route]))
+        # A route the operator names is lowered the same way.
+        a = self.waiting(triage=triage_record(route="operator-merges"))
+        result = self.review(a, "accept", groom=False, route="hands-off")
+        self.assertEqual(result["route"], "operator-merges")
+        # With nothing waiting in the groom record, nothing is left unapplied.
+        a = self.waiting(triage=triage_record(route="hands-off"), pending={})
+        self.assertEqual(self.review(a, "accept", groom=False)["route"], "hands-off")
+
+
+class ClearDoorTest(Review):
+    DOOR = {"name": "money", "matched": 'word "invoice" in the name'}
+
+    def door_item(self, name="Export the invoice report", stage="build", **triage):
+        a = self.waiting(name=name, stage=stage, triage=triage_record(
+            **dict({"door": dict(self.DOOR), "scores": dict(ALL_TWOS)}, **triage)))
+        return a
+
+    def rename(self, item_id, name="Export the weekly report"):
+        data = self.data()
+        core.edit_item(data, item_id, name=name)
+        core.save(self.path, data)
+
+    def set_records(self, item_id, **records):
+        data = self.data()
+        obj = dict(core.get_item(data, item_id)["factory"], **records)
+        core.set_factory(data, item_id, obj)
+        core.save(self.path, data)
+
+    def clear(self, item_id, cfg=None, since=None):
+        with core.write_lock(self.path):
+            return intake.clear_door(self.path, item_id, cfg or self.cfg, NOW, since=since)
+
+    def refused(self, item_id, message, error=core.BacklogError, **kw):
+        before = self.path.read_bytes()
+        with self.assertRaises(error) as caught:
+            self.clear(item_id, **kw)
+        self.assertIn(message, str(caught.exception))
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_refused_while_the_door_check_still_finds_it(self):
+        a = self.door_item()
+        self.refused(a, f"{a}: the door check still finds money on this item: change the item "
+                        "or the project's oneWayDoors first")
+        # Another door found today refuses it too.
+        self.rename(a, "Purge the weekly report")
+        self.refused(a, "the door check still finds data-deletion on this item")
+
+    def test_cleared_once_the_check_no_longer_finds_it(self):
+        a = self.door_item()
+        self.rename(a)
+        since = self.item(a)["factory"]["stageSince"]
+        done = self.clear(a, since=since)
+        self.assertEqual(done, {"item": a, "line": f"factory: {a} door cleared",
+                                "events": [["door-cleared", {"item": a, "door": "money"}]]})
+        obj = self.item(a)["factory"]
+        self.assertIsNone(obj["triage"]["door"])
+        self.assertEqual((obj["stage"], obj["stageSince"]), ("build", since))
+        # The route is what the record decides without the door: hands-off here.
+        self.assertEqual(obj["triage"]["route"], "hands-off")
+
+    def test_a_cleared_door_is_not_thereby_hands_off(self):
+        # A route the operator confirmed stays; so does one the scores decide.
+        for name, triage in (("confirmed", {"confirmedBy": "cli"}),
+                             ("narrow 1", {"scores": dict(SCORES)})):
+            with self.subTest(case=name):
+                a = self.door_item(**triage)
+                self.rename(a)
+                self.clear(a)
+                self.assertEqual(self.item(a)["factory"]["triage"]["route"], "operator-merges")
+
+    def test_a_door_the_build_found_on_the_diff(self):
+        a = self.waiting(stage="build", triage=triage_record(scores=dict(ALL_TWOS)))
+        built = {"at": "2026-12-12T10:00:00Z", "run": "r-build", "outcome": "built",
+                 "model": "opus", "door": {"name": "schema",
+                                           "matched": "path db/migrations/001.sql"}}
+        self.set_records(a, build=built)
+        self.refused(a, f"{a}: the door check still finds schema on this item")
+        cfg = copy.deepcopy(self.cfg)
+        # The project's own schema door, which no longer names migrations.
+        cfg["oneWayDoors"] = [{"name": "schema", "words": ["schema"],
+                               "paths": ["**/alembic/**"]}]
+        self.assertEqual(self.clear(a, cfg=cfg)["events"],
+                         [["door-cleared", {"item": a, "door": "schema"}]])
+        obj = self.item(a)["factory"]
+        self.assertEqual((obj["build"]["door"], obj["triage"]["door"]), (None, None))
+
+    def test_a_pull_request_no_longer_names_the_door(self):
+        a = self.door_item(stage="merge")
+        self.rename(a)
+        built = {"at": "2026-12-12T10:00:00Z", "run": "r-build", "outcome": "built",
+                 "model": "opus", "door": None}
+        self.set_records(a, build=built, pr={
+            "state": "local", "since": "2026-12-12T11:00:00Z", "branch": "factory/x",
+            "who": "operator", "why": ["mode", "route", "door", "tip-moved"]})
+        self.clear(a)
+        pr = self.item(a)["factory"]["pr"]
+        # Only what the cleared door decided goes: the other reasons stay as they were.
+        self.assertEqual((pr["who"], pr["why"]), ("operator", ["mode", "tip-moved"]))
+
+    def test_no_recorded_door(self):
+        a = self.waiting(stage="build")
+        self.refused(a, f"{a} has no recorded door to clear")
+        b = self.add("Not in the factory")
+        self.refused(b, f"{b} is not in the factory")
+
+    def test_a_stale_since_changes_nothing(self):
+        a = self.door_item()
+        self.rename(a)
+        self.refused(a, f"{a} changed since you looked", error=intake.Changed,
+                     since="2026-01-01T00:00:00Z")
+
+    def test_it_takes_no_lock_of_its_own(self):
+        a = self.door_item()
+        self.rename(a)
+        with core.write_lock(self.path), \
+                mock.patch.object(intake.core, "write_lock") as lock:
+            intake.clear_door(self.path, a, self.cfg, NOW)
+        lock.assert_not_called()
 
 
 class SendBackAndRemoveTest(Review):

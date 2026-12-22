@@ -1928,5 +1928,287 @@ class SweepTest(Project):
         self.assertEqual(second, [])
 
 
+# ------------------------------------------------- the operator's actions ----
+
+class OpenPrTest(Project):
+    """The operator's "Push and open the pull request": push_and_open with
+    no lock; the caller then records it under the write lock."""
+
+    def refused(self, message, cfg=None, since=None):
+        before = self.backlog.read_bytes()
+        with self.assertRaises(core.BacklogError) as caught:
+            merge.open_pr(self.backlog, "BL-001", cfg or self.cfg, since=since)
+        self.assertIn(message, str(caught.exception))
+        self.assertEqual(self.backlog.read_bytes(), before)
+        return caught.exception
+
+    def test_a_local_record_is_pushed_and_opened_and_then_recorded(self):
+        for mode in ("on", "report", "off"):
+            with self.subTest(build_mode=mode):
+                self.set_row()
+                self.fake(self.opening())
+                before = self.backlog.read_bytes()
+                facts = merge.open_pr(self.backlog, "BL-001", config(merge_mode="off",
+                                                                     build_mode=mode))
+                self.assertEqual(facts, {"number": 5, "url": URL, "head": self.head,
+                                         "base": "main"})
+                self.assertEqual(self.backlog.read_bytes(), before)    # it writes no row
+                self.assertEqual(self.remote_head("refs/heads/" + BRANCH), self.head)
+                self.assertTrue(all(c["lockFree"] for c in self.calls()))
+                since = self.row()["factory"]["stageSince"]
+                with core.write_lock(self.backlog):
+                    done = merge.record_open(self.backlog, "BL-001", facts, NOW, since)
+                self.assertEqual(done["line"], "factory: BL-001 pull request #5 opened")
+                self.assertEqual(self.row()["factory"]["pr"]["state"], "open")
+                fixture_git(self.remote, "update-ref", "-d", "refs/heads/" + BRANCH)
+
+    def test_the_since_the_operator_saw_must_still_hold(self):
+        self.set_row()
+        self.fake(self.opening())
+        with self.assertRaises(intake.Changed):
+            merge.open_pr(self.backlog, "BL-001", self.cfg, since="2026-01-01T00:00:00Z")
+        self.assertEqual(self.calls(), [])
+        self.assertIsNone(self.remote_head("refs/heads/" + BRANCH))
+
+    def test_an_open_record_is_refused(self):
+        self.set_row(pr=open_pr(head=self.head))
+        self.fake(self.opening())
+        self.refused("BL-001's pull request is already open (#5): there is nothing to push")
+        self.assertEqual(self.calls(), [])
+        self.assertIsNone(self.remote_head("refs/heads/" + BRANCH))
+
+    def test_an_item_not_at_merge_is_refused(self):
+        self.set_row(stage="review")
+        self.fake(self.opening())
+        self.refused("BL-001 is at review, not at merge: nothing is pushed")
+        self.assertEqual(self.calls(), [])
+
+    def test_a_gh_that_fails_is_a_backlog_error_and_the_row_is_unchanged(self):
+        for answer, text in (
+                ({"err": "HTTP 502: Bad Gateway (https://api.github.com/graphql)\n", "code": 1},
+                 "HTTP 502"),
+                ({"err": "To get started with GitHub CLI, please run:  gh auth login\n",
+                  "code": 4}, "gh auth login")):
+            with self.subTest(text=text):
+                self.set_row()
+                self.fake({"pr list": answer})
+                error = self.refused(text)
+                self.assertNotIsInstance(error, fgit.GitError)
+                self.assertTrue(str(error).startswith("BL-001: "))
+                fixture_git(self.remote, "update-ref", "-d", "refs/heads/" + BRANCH)
+
+    def test_a_tip_that_moved_is_refused_and_nothing_is_pushed(self):
+        self.set_row()
+        other = plumbed_commit(self.root, self.base, {"docs/guide.md": "# Other\n"})
+        self.git("branch", "-f", BRANCH, other)
+        self.fake(self.opening())
+        self.refused(f"the branch {BRANCH} is not at the reviewed commit {self.head[:12]}: "
+                     "nothing is pushed")
+        self.assertIsNone(self.remote_head("refs/heads/" + BRANCH))
+        self.assertEqual(self.calls(), [])
+
+    def test_a_build_that_was_not_verified_and_reviewed_is_refused(self):
+        cases = {"verification failed": {"verify": verify_record(self.head, passed=False)},
+                 "verification of another commit": {"verify": verify_record(C3)},
+                 "no verification": {"verify": None},
+                 "review asked for changes": {
+                     "reviewed": reviewed_record(self.head, verdict="changes")},
+                 "review of another commit": {"reviewed": reviewed_record(C3)},
+                 "a blocked build": {"build": {"at": at(NOW), "run": "r", "outcome": "blocked",
+                                               "model": "sonnet", "blocked": {
+                                                   "question": "Which?", "tried": "Both."}}}}
+        for name, records in cases.items():
+            with self.subTest(case=name):
+                self.set_row(**records)
+                self.fake(self.opening())
+                self.refused("the row has no passing verification and review of one built "
+                             "commit: nothing is pushed")
+                self.assertIsNone(self.remote_head("refs/heads/" + BRANCH))
+                self.assertEqual(self.calls(), [])
+
+    def test_a_remote_that_is_not_on_github_is_refused(self):
+        self.slug.stop()
+        self.set_row()
+        self.fake(self.opening())
+        self.refused("BL-001: the remote is not a GitHub repository")
+        self.slug.start()
+        self.assertEqual(self.calls(), [])
+
+
+class Rows(unittest.TestCase):
+    """A backlog on disk with no git: the row writes alone."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(os.path.realpath(folder.name))
+        self.backlog = self.root / "docs" / "backlog" / "product-backlog.json"
+        core.init(self.backlog)
+
+    def put(self, **records):
+        """BL-001 at merge with its records; a record named None is left out."""
+        data = core.load(self.backlog)
+        if not data["items"]:
+            core.add_item(data, name="Add the guide", description="Add a guide.")
+        obj = item(**{k: v for k, v in records.items() if k in ("head", "base", "pr")})["factory"]
+        obj.update({k: v for k, v in records.items() if k not in ("head", "base", "pr")})
+        obj = {k: v for k, v in obj.items() if v is not None}
+        core.set_factory(data, "BL-001", obj)
+        core.save(self.backlog, data)
+
+    def row(self):
+        return core.get_item(core.load(self.backlog), "BL-001")
+
+
+class SendBackTest(Rows):
+    def send(self, note="Use the README's tone.", since=None, now=NOW):
+        with core.write_lock(self.backlog):
+            return merge.send_back(self.backlog, "BL-001", note, now, since=since)
+
+    def refused(self, message, error=core.BacklogError, **kw):
+        before = self.backlog.read_bytes()
+        with self.assertRaises(error) as caught:
+            self.send(**kw)
+        self.assertIn(message, str(caught.exception))
+        self.assertEqual(self.backlog.read_bytes(), before)
+
+    def test_from_each_pull_request_state_it_goes_to_build_with_the_note(self):
+        taken = open_pr(takenOver=True, who="operator", why=["taken-over"])
+        for name, pr in (("local", {"state": "local", "since": at(NOW), "branch": BRANCH}),
+                         ("open", open_pr()), ("taken over", taken)):
+            with self.subTest(pr=name):
+                self.put(pr=pr, attempts={"build": 1, "merge": 0})
+                later = NOW + timedelta(minutes=5)
+                done = self.send(now=later)
+                self.assertEqual(done, {"item": "BL-001",
+                                        "line": "factory: BL-001 sent back to build",
+                                        "events": [["pr-sent-back", {"item": "BL-001"}]]})
+                obj = self.row()["factory"]
+                self.assertEqual((obj["stage"], obj["stageSince"]), ("build", at(later)))
+                self.assertEqual(obj["rework"], {"count": 0, "from": "operator",
+                                                 "at": at(later),
+                                                 "evidence": "Use the README's tone."})
+                self.assertEqual(obj["pr"], pr)                 # kept as it was
+                self.assertEqual(obj["attempts"]["build"], 0)
+                self.assertEqual(obj["triage"], triage_record())
+
+    def test_the_operators_word_resets_the_count(self):
+        self.put(rework={"count": 1, "from": "verify", "at": at(NOW - timedelta(hours=3)),
+                         "evidence": "tests failed"})
+        self.send(note="Try again with the fixture.")
+        self.assertEqual(self.row()["factory"]["rework"]["count"], 0)
+        self.assertEqual(self.row()["factory"]["rework"]["from"], "operator")
+
+    def test_a_stale_since_changes_nothing(self):
+        self.put()
+        self.refused("BL-001 changed since you looked", error=intake.Changed,
+                     since="2026-01-01T00:00:00Z")
+        self.send(since=self.row()["factory"]["stageSince"])      # the right one works
+        self.assertEqual(self.row()["factory"]["stage"], "build")
+
+    def test_the_note_is_one_to_a_thousand_characters(self):
+        self.put()
+        self.refused("note: must not be empty", note="")
+        self.refused("note: must not be empty", note="   \n ")
+        self.refused("note: must be at most 1000 characters, not 1001", note="x" * 1001)
+        self.refused("note: must be text", note=None)
+        self.send(note="x" * 1000)
+        self.assertEqual(self.row()["factory"]["rework"]["evidence"], "x" * 1000)
+
+    def test_only_an_item_at_merge(self):
+        self.put(stage="review")
+        self.refused("BL-001 is at review: only an item at merge is sent back to build")
+        data = core.load(self.backlog)
+        core.edit_item(data, "BL-001", status="shipped")
+        core.set_factory(data, "BL-001", dict(self.row()["factory"], stage="merge"))
+        core.save(self.backlog, data)
+        self.refused("BL-001 is already shipped")
+
+
+class PullsTest(unittest.TestCase):
+    def data(self, *rows):
+        return {"items": list(rows)}
+
+    def row(self, item_id="BL-001", stage="merge", status="in-progress", since=None, **over):
+        it = item(**over)
+        it["id"], it["status"] = item_id, status
+        it["factory"]["stage"] = stage
+        if since:
+            it["factory"]["stageSince"] = since
+        return it
+
+    def test_a_local_record_waits_for_its_push(self):
+        it = self.row(pr={"state": "local", "since": at(NOW), "branch": BRANCH,
+                          "who": "operator", "why": ["mode"]})
+        [entry] = merge.pulls(self.data(it), config(merge_mode="off"))
+        self.assertEqual(entry, {
+            "id": "BL-001", "name": "Add the guide", "since": it["factory"]["stageSince"],
+            "state": "local", "number": None, "url": None, "branch": BRANCH,
+            "who": "operator", "why": ["mode"], "verify": "passed", "baseTests": None,
+            "review": "pass", "wouldMerge": False, "canPush": True})
+
+    def test_an_open_record_the_factory_merges(self):
+        it = self.row(pr=open_pr(), verify=verify_record(C2, baseTests="pass"))
+        [entry] = merge.pulls(self.data(it), config())
+        self.assertEqual({k: entry[k] for k in ("state", "number", "url", "who", "why",
+                                                "baseTests", "wouldMerge", "canPush")},
+                         {"state": "open", "number": 5, "url": URL, "who": "factory",
+                          "why": [], "baseTests": "pass", "wouldMerge": True,
+                          "canPush": False})
+
+    def test_a_taken_over_record_is_the_operators(self):
+        it = self.row(pr=open_pr(takenOver=True, who="operator", why=["taken-over"]))
+        [entry] = merge.pulls(self.data(it), config())
+        self.assertEqual((entry["who"], entry["why"], entry["wouldMerge"]),
+                         ("operator", ["taken-over"], False))
+        # Taken over, whatever who says.
+        it = self.row(pr=open_pr(takenOver=True))
+        self.assertIs(merge.pulls(self.data(it), config())[0]["wouldMerge"], False)
+
+    def test_every_reason_is_carried_as_it_is_and_none_would_merge(self):
+        self.assertEqual(len(core.PR_REASONS), 18)
+        for reason in core.PR_REASONS:
+            with self.subTest(reason=reason):
+                it = self.row(pr=open_pr(who="operator", why=[reason]))
+                [entry] = merge.pulls(self.data(it), config())
+                self.assertEqual(entry["why"], [reason])
+                self.assertIs(entry["wouldMerge"], False)
+        every = list(core.PR_REASONS)
+        it = self.row(pr=open_pr(who="operator", why=every))
+        self.assertEqual(merge.pulls(self.data(it), config())[0]["why"], every)
+
+    def test_would_merge_needs_the_gates_and_the_row(self):
+        # The gates pass, but the row says a person merges.
+        it = self.row(pr=open_pr(who="operator", why=[]))
+        self.assertIs(merge.pulls(self.data(it), config())[0]["wouldMerge"], False)
+        # The row says the factory, but a gate fails today (merge mode off).
+        it = self.row(pr=open_pr())
+        self.assertIs(merge.pulls(self.data(it), config(merge_mode="off"))[0]["wouldMerge"],
+                      False)
+        it = self.row(pr=open_pr(), triage=triage_record(route="operator-merges"))
+        self.assertIs(merge.pulls(self.data(it), config())[0]["wouldMerge"], False)
+
+    def test_what_verify_and_review_say(self):
+        it = self.row(verify=verify_record(C2, passed=False),
+                      reviewed=reviewed_record(C2, verdict="escalate"))
+        [entry] = merge.pulls(self.data(it), config())
+        self.assertEqual((entry["verify"], entry["review"]), ("failed", "escalate"))
+        it = self.row(verify=verify_record(C3))         # passed, on another commit
+        self.assertEqual(merge.pulls(self.data(it), config())[0]["verify"], "failed")
+        it = self.row(verify=None, reviewed=None)
+        [entry] = merge.pulls(self.data(it), config())
+        self.assertEqual((entry["verify"], entry["review"]), ("failed", None))
+
+    def test_only_open_items_at_merge_oldest_first(self):
+        old = self.row("BL-002", since=at(NOW - timedelta(days=2)))
+        new = self.row("BL-001", since=at(NOW - timedelta(days=1)))
+        elsewhere = self.row("BL-003", stage="review")
+        closed = self.row("BL-004", status="shipped")
+        found = merge.pulls(self.data(new, elsewhere, closed, old,
+                                      {"id": "BL-005", "name": "x", "status": "new"}),
+                            config())
+        self.assertEqual([entry["id"] for entry in found], ["BL-002", "BL-001"])
+
+
 if __name__ == "__main__":
     unittest.main()

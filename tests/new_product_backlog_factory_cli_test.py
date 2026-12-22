@@ -238,10 +238,15 @@ class FactoryCliTest(_Cli):
         self.assertEqual(shown, [
             f"not now: build: fetch: the remote could not be reached (since {began})",
             "not now: docs: x: no time",
-            f"not now: merge: gh: no login (since {began}; stale, last confirmed {began})",
-            f"not now: verify: setup: npm ci failed: [2Jgone (since {began}; stale, "
-            f"last confirmed {long_ago})"])
-        self.assertEqual(self.status()["notNow"], aside)
+            f"not now: merge: gh: no login (since {began}; not checked since {began})",
+            f"not now: verify: setup: npm ci failed: [2Jgone (since {began}; not checked "
+            f"since {long_ago})"])
+        self.assertEqual(self.status()["notNow"], {
+            "build": dict(aside["build"], unchecked=False),
+            "docs": dict(aside["docs"], unchecked=False),
+            "merge": dict(aside["merge"], unchecked=True),
+            "verify": dict(aside["verify"], unchecked=True)})
+        self.assertNotIn("stale", "\n".join(shown))
 
     @staticmethod
     def soon():

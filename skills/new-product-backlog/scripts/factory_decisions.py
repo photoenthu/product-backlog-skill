@@ -492,7 +492,8 @@ def _check_flags(since, precedent=True) -> None:
 def _loaded(path, item_id, since):
     """(cfg, data, item, factory object) of an item whose decisions may be
     answered: in the factory, where the operator saw it (`since`), open, and
-    at decide or build."""
+    at decide, or at build before its build started (factory_build.started:
+    a build or rework record, or its work folder)."""
     from factory_intake import Changed     # here: factory_intake imports this module
     cfg = store.load_config(path)
     data = core.load(path)
@@ -509,6 +510,14 @@ def _loaded(path, item_id, since):
     if obj.get("stage") not in SETTLE_STAGES:
         raise core.BacklogError(f"{item_id} is at {obj.get('stage')}: decisions are answered "
                                 "only while it is at decide or build")
+    if obj.get("stage") == "build":
+        import factory_build                # here: factory_stages loads it after this module
+        if factory_build.started(item, path):
+            # Decision 14: what was built was built from the earlier answer.
+            raise core.BacklogError(
+                f"{item_id} has started building. To change this answer, send the item back "
+                "with a note once its pull request is up, or put it back with: factory "
+                f"set-stage {shlex.quote(str(path))} {item_id} decide")
     return cfg, data, item, copy.deepcopy(obj)
 
 

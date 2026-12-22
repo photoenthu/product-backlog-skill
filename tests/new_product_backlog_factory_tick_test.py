@@ -5738,7 +5738,8 @@ class SetAsideTest(Clocked):
         # Only the groom's run folder: the build left none.
         self.assertEqual([p.name for p in store.runs_dir(self.path).iterdir()], [result["run"]])
         self.assertEqual((self.queue()["waiting"], self.queue()["running"]), ({}, {}))
-        self.assertEqual(factory.status(self.path, NOW)["notNow"], state["notNow"])
+        self.assertEqual(factory.status(self.path, NOW)["notNow"],
+                         {"build": dict(state["notNow"]["build"], unchecked=False)})
 
     def test_a_standing_refusal_is_one_event_until_its_detail_changes_and_clears_on_a_pass(self):
         stages = {"build": self.refusing(), "groom": handler()}

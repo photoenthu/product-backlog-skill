@@ -34,6 +34,7 @@ import factory_notify as notify  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_telegram as telegram  # noqa: E402
 from fake_telegram import FakeTelegram, TOKEN  # noqa: E402
+from support import temporary_work_dir  # noqa: E402
 
 NOW = datetime(2026, 12, 19, 15, 0, 0, tzinfo=timezone.utc)   # 10:00 in New York
 RAISED = store.iso(NOW - timedelta(hours=1))
@@ -636,6 +637,7 @@ class Sending(unittest.TestCase):
         self.base = Path(self._dir.name).resolve()
         self._before = os.environ.get(store.MACHINE_ENV)
         os.environ[store.MACHINE_ENV] = str(self.base / "machine")
+        temporary_work_dir(self)    # an answer at build looks for its work folder
         self.fake = FakeTelegram()
         self.addCleanup(self.fake.stop)
         self.secret = {"version": 1, "token": TOKEN, "senderId": 4242, "chatId": 4242,

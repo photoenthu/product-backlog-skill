@@ -1390,6 +1390,66 @@ class DisputeTest(Disk):
                 self.refused(lambda: self.dispute(item_id, **kw), message)
 
 
+class StartedBuildingTest(Disk):
+    """Decision 14: an answer changed after the build started is refused,
+    and the message names the way: send back, or set-stage decide."""
+
+    BLOCKED = {"at": RAISED, "run": "r-build", "outcome": "blocked", "model": "opus",
+               "blocked": {"question": "Which file?", "tried": "Both."}}
+    REWORK = {"count": 1, "from": "verify", "at": RAISED, "evidence": "tests failed"}
+
+    def at_build(self, **records):
+        a = self.put([waiting_decision(1, answer={"option": "a", "by": "operator",
+                                                  "via": "tab", "at": RAISED})],
+                     stage="build", confirmed=RAISED)
+        if records:
+            data = core.load(self.path)
+            core.set_factory(data, a, dict(self.obj(a), **records))
+            core.save(self.path, data)
+        return a
+
+    def message(self, item_id):
+        return (f"{item_id} has started building. To change this answer, send the item back "
+                "with a note once its pull request is up, or put it back with: factory "
+                f"set-stage {shlex.quote(str(self.path))} {item_id} decide")
+
+    def test_before_the_build_started_an_answer_and_a_dispute_are_allowed(self):
+        a = self.at_build()
+        self.answer(a, option="b", precedent=False)
+        self.assertEqual(self.decision(a)["answer"]["option"], "b")
+        self.dispute(a, precedent=False)
+        self.assertEqual(self.obj(a)["assumptions"], [])
+
+    def test_once_it_started_both_are_refused_and_the_row_is_unchanged(self):
+        for name, records in (("a build record", {"build": self.BLOCKED}),
+                              ("a rework record", {"rework": self.REWORK}),
+                              ("its work folder", {})):
+            with self.subTest(started=name):
+                a = self.at_build(**records)
+                if not records:
+                    store.item_work_dir(self.path, a).mkdir(parents=True)
+                self.refused(lambda: self.answer(a, option="b"), self.message(a))
+                self.refused(lambda: self.dispute(a), self.message(a))
+
+    def test_the_path_in_the_message_is_quoted(self):
+        folder = self.root / "a project" / "docs" / "backlog"
+        folder.mkdir(parents=True)
+        self.path = folder / "product-backlog.json"
+        core.init(self.path)
+        a = self.at_build(build=self.BLOCKED)
+        with self.assertRaises(core.BacklogError) as caught:
+            self.answer(a, option="b")
+        self.assertIn(f"factory set-stage '{self.path}' {a} decide", str(caught.exception))
+
+    def test_an_item_at_decide_is_not_refused_for_its_records(self):
+        a = self.put([waiting_decision(1)])
+        data = core.load(self.path)
+        core.set_factory(data, a, dict(self.obj(a), build=self.BLOCKED))
+        core.save(self.path, data)
+        self.answer(a, option="a", precedent=False)
+        self.assertEqual(self.decision(a)["answer"]["option"], "a")
+
+
 class DisputeQuestionTest(Disk):
     """dispute(..., question=...): the dispute names the assumption the operator
     looked at, so one that moved under it is never the one changed."""

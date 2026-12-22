@@ -39,6 +39,7 @@ import factory_store as store  # noqa: E402
 import factory_telegram as telegram  # noqa: E402
 import factory_telegram_setup as tsetup  # noqa: E402
 from fake_telegram import FakeTelegram, TOKEN  # noqa: E402
+from support import temporary_work_dir  # noqa: E402
 
 NOW = datetime(2026, 12, 19, 9, 0, 0, tzinfo=timezone.utc)
 # A JSON text nested too deeply to decode: json.loads raises RecursionError.
@@ -706,6 +707,7 @@ class Reader(Fake):
 
     def setUp(self):
         super().setUp()
+        temporary_work_dir(self)    # an answer at build looks for its work folder
         telegram.save_secret(self.secret)
         self.path = self.project("proj")
         self.key = store.project_key(self.path)

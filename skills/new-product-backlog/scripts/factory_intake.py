@@ -13,6 +13,10 @@
 - The operator's review of an item waiting at decide: accept, send back,
   remove (review), the "may be out of date" signal on a waiting item
   (stale), and the two shares of settled reviews (shares).
+- The two counts the selection's limits apply to: what waits on the
+  operator and what is in flight (waiting, in_flight, capacity).
+- The operator's removal of a door the door check no longer finds
+  (clear_door).
 
 The tick (factory.py) calls close_finished on every tick after the stop
 switch, and select once a day after the job. It writes their events and
@@ -32,6 +36,7 @@ from pathlib import Path
 
 import core
 import factory_decisions as decisions
+import factory_doors as doors
 import factory_events as events
 import factory_jobs
 import factory_stages as stages
@@ -69,16 +74,65 @@ def candidates(data: dict, cfg: dict, today) -> list:
     return found
 
 
+def _counted(item) -> bool:
+    return bool(item.get("factory")) and item["factory"].get("stage") != "done"
+
+
 def in_factory(data: dict) -> int:
     """Items in the factory that are not done."""
+    return sum(1 for item in data["items"] if _counted(item))
+
+
+NEVER_RUN = ("decide", "done", "parked")    # factory.SKIP_STAGES: no handler ever runs them
+
+
+def _registry(cfg: dict, registry) -> dict:
+    """The stage handlers that are switched on: `registry` as the tick gives
+    it, else factory_stages.STAGES under `cfg`."""
+    return stages.switched_on(cfg, stages.STAGES) if registry is None else registry
+
+
+def _flying(item, cfg: dict, registry: dict) -> bool:
+    """Whether `item` is in flight: open, and at a stage whose handler is
+    switched on, or at merge with a pull request the factory is to merge
+    (who factory, not taken over) and can move without the operator (open
+    on GitHub, or local while build mode on pushes it)."""
+    obj = item["factory"]
+    if item.get("status") in CLOSED_STATUSES:
+        return False                    # no tick runs it: the next one closes it
+    stage = obj.get("stage")
+    if stage == "merge":
+        pr = obj.get("pr") if isinstance(obj.get("pr"), dict) else {}
+        return (pr.get("who") == "factory" and pr.get("takenOver") is not True
+                and (pr.get("state") == "open"
+                     or (pr.get("state") == "local" and store.stage_mode(cfg, "build") == "on")))
+    return stage in registry and stage not in NEVER_RUN
+
+
+def in_flight(data: dict, cfg: dict, stages=None) -> int:
+    """Items in flight (the spec's decision 13): at a stage whose handler is
+    switched on (`stages`, the tick's registry; by default the real one
+    under `cfg`), or at merge with a pull request the factory merges."""
+    registry = _registry(cfg, stages)
+    return sum(1 for item in data["items"] if _counted(item) and _flying(item, cfg, registry))
+
+
+def waiting(data: dict, cfg: dict, stages=None) -> int:
+    """Items waiting on the operator: every other item in the factory that
+    is not done (at decide, parked, a pull request a person merges or
+    pushes, an item at a stage that is switched off)."""
+    registry = _registry(cfg, stages)
     return sum(1 for item in data["items"]
-               if item.get("factory") and item["factory"].get("stage") != "done")
+               if _counted(item) and not _flying(item, cfg, registry))
 
 
-def capacity(data: dict, cfg: dict) -> int:
-    """How many more items the factory takes: stages.select.limit less the
-    items in it that are not done, never below 0."""
-    return max(cfg["stages"]["select"]["limit"] - in_factory(data), 0)
+def capacity(data: dict, cfg: dict, stages=None) -> int:
+    """How many more items the factory takes: the lesser of
+    stages.select.limit less what waits on the operator and
+    stages.select.inFlight less what is in flight, never below 0."""
+    select = cfg["stages"]["select"]
+    return max(min(select["limit"] - waiting(data, cfg, stages),
+                   select["inFlight"] - in_flight(data, cfg, stages)), 0)
 
 
 def selected_on(data: dict, day) -> int:
@@ -89,22 +143,31 @@ def selected_on(data: dict, day) -> int:
                if str((item.get("factory") or {}).get("selectedAt") or "").startswith(day))
 
 
-def take(data: dict, cfg: dict, today, day=None) -> list:
+def take(data: dict, cfg: dict, today, day=None, stages=None) -> list:
     """The items a selection takes: the first candidates, as many as the
-    smallest of stages.select.perDay and the capacity. When `day` (a UTC
-    day, YYYY-MM-DD) is given, the items already selected on it count
-    against perDay, so a selection that died before its state was saved
-    does not take a second batch."""
+    smallest of stages.select.perDay and the capacity (`stages` as for
+    capacity). When `day` (a UTC day, YYYY-MM-DD) is given, the items
+    already selected on it count against perDay, so a selection that died
+    before its state was saved does not take a second batch."""
     allowed = cfg["stages"]["select"]["perDay"] - selected_on(data, day)
-    count = max(min(allowed, capacity(data, cfg)), 0)
+    count = max(min(allowed, capacity(data, cfg, stages)), 0)
     return candidates(data, cfg, today)[:count]
 
 
-def empty_reason(data: dict, cfg: dict, today, day=None) -> str:
-    """Why take() returns nothing, in a few plain words."""
+def _items_are(n: int) -> str:
+    return f"{n} item is" if n == 1 else f"{n} items are"
+
+
+def empty_reason(data: dict, cfg: dict, today, day=None, stages=None) -> str:
+    """Why take() returns nothing, in a few plain words. When the capacity
+    is 0 it names the limit reached, what waits on the operator first."""
     select = cfg["stages"]["select"]
-    if capacity(data, cfg) == 0:
-        return f"the factory is full ({in_factory(data)} of {select['limit']})"
+    if capacity(data, cfg, stages) == 0:
+        found = waiting(data, cfg, stages)
+        if found >= select["limit"]:
+            return f"{_items_are(found)} waiting on you (the limit is {select['limit']})"
+        return (f"{_items_are(in_flight(data, cfg, stages))} in flight "
+                f"(the limit is {select['inFlight']})")
     if select["perDay"] == 0:
         return "perDay is 0"
     if selected_on(data, day) >= select["perDay"]:
@@ -112,10 +175,11 @@ def empty_reason(data: dict, cfg: dict, today, day=None) -> str:
     return "no open item is ready"
 
 
-def select(backlog_path, cfg: dict, state: dict, now, today, jobs=None):
+def select(backlog_path, cfg: dict, state: dict, now, today, jobs=None, stages=None):
     """The day's selection. Runs at most once per UTC day (state["daily"]
     ["selected"]), and only once the day's jobs are settled (`jobs` as for
-    factory_jobs.day_settled).
+    factory_jobs.day_settled). `stages` is the registry the tick switched
+    on, for the two counts (capacity).
 
     Mode on: every item taken gets {"stage": "groom", "stageSince",
     "attempts": {}, "selectedAt"} plus the records remembered() returns,
@@ -137,11 +201,11 @@ def select(backlog_path, cfg: dict, state: dict, now, today, jobs=None):
     day = store.iso(now)[:10]
     ids = []
     if mode == "report":
-        ids = [item["id"] for item in take(core.load(backlog_path), cfg, today, day)]
+        ids = [item["id"] for item in take(core.load(backlog_path), cfg, today, day, stages)]
     elif mode == "on":
         with core.write_lock(backlog_path):
             data = core.load(backlog_path)
-            for item in take(data, cfg, today, day):
+            for item in take(data, cfg, today, day, stages):
                 _enter(backlog_path, data, item, now)
                 ids.append(item["id"])
             if ids:
@@ -311,6 +375,7 @@ def forget_closed(backlog_path, data: dict) -> list:
 # ------------------------------------------------------ the operator's review ----
 
 REVIEW_ACTIONS = ("accept", "send-back", "remove")
+BUILD_BLOCKED = "build-blocked"     # the review reason of a build that stopped on a question
 BY_HAND = ("split", "merge")        # groom verdicts the operator carries out by hand
 NO_ROUTE = ("done", "retire")       # groom verdicts that end the item's way, with no route
 
@@ -392,8 +457,12 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     leaves the factory. Split and merge are refused: they are done by hand.
     An item that matched a one-way door (in the triage record, the row
     before the accept or the row after it) is never routed hands-off, and
-    the door is written into the triage record. A groom record damaged so
-    that its changes cannot be applied is refused, naming the way past it.
+    the door is written into the triage record. An accept that does not
+    apply the groom's waiting changes lowers hands-off to operator-merges:
+    the route was scored on text that was not applied. A card the build
+    left (build-blocked) is refused: it is sent back with a note or removed.
+    A groom record damaged so that its changes cannot be applied is
+    refused, naming the way past it.
     So is a rewrite of the name or description when the item's text changed
     since the groom read it (its hash differs from the record's basis): the
     operator's change is never written over; accept without the groom
@@ -517,6 +586,9 @@ def _accept(data, item, cfg, now, by, route, groom, root) -> dict:
     if decisions.TOO_MANY in (obj["review"].get("reasons") or []):
         raise core.BacklogError(f"{item_id}: this item needs a rewrite: send it back with a "
                                 "note, or remove it")
+    if BUILD_BLOCKED in (obj["review"].get("reasons") or []):
+        raise core.BacklogError(f"{item_id}: the build stopped on a question: send it back "
+                                "with a note, or remove it")
     record = obj.get("groom")
     if not isinstance(record, dict):
         raise core.BacklogError(f"{item_id} has no groom record to accept; send it back or "
@@ -582,6 +654,10 @@ def _accept(data, item, cfg, now, by, route, groom, root) -> dict:
                 raise core.BacklogError(
                     f"{item_id} matched the one-way door {door['name']} ({door['matched']}): it "
                     "is never routed hands-off; choose operator-merges or needs-decisions")
+            chosen = "operator-merges"
+        if chosen == "hands-off" and not groom and record.get("pending"):
+            # The route was scored on the item as groomed, and that text was
+            # not applied: a person merges what is built from the rest.
             chosen = "operator-merges"
         fresh["triage"] = dict(triage, route=chosen, confirmedBy=by)
         if door:
@@ -687,6 +763,93 @@ def _refresh_basis(record, before_item, after_item, data, before) -> None:
     if (after_item.get("dependencies") != before_item.get("dependencies")
             and basis.get("neighbours") == before[1]):
         basis["neighbours"] = near
+
+
+# ---------------------------------------------------------------- doors ----
+
+def _door_of(record):
+    """The door a triage or build record holds, or None."""
+    door = record.get("door") if isinstance(record, dict) else None
+    return door if isinstance(door, dict) and door else None
+
+
+def _diff_door(built, cfg):
+    """The door the build found on its finished diff (build.door), while a
+    door in force under `cfg` still matches the path it named, else None.
+    A record whose path cannot be read still counts: it is never taken away
+    by a guess."""
+    door = _door_of(built)
+    if door is None:
+        return None
+    matched = door.get("matched")
+    if not (isinstance(matched, str) and matched.startswith("path ")):
+        return door
+    path = matched[len("path "):]
+    for found in doors.active(cfg):
+        if any(doors.path_matches(pattern, path) for pattern in found.get("paths") or []):
+            return {"name": str(found.get("name")), "matched": matched}
+    return None
+
+
+def clear_door(backlog_path, item_id: str, cfg: dict, now, since=None) -> dict:
+    """The operator removes a door recorded on an item: the triage record's
+    (and the build record's, found on the diff). Only a door the door check
+    no longer finds can go: today's check of the item as it is and as
+    groomed, and the build's door path against the doors in force. So the
+    exit is to change the item or the project's oneWayDoors first; nothing a
+    model wrote and no accept takes a door away.
+
+    The route is then what the triage record decides without the door: it
+    can only go from operator-merges to hands-off, and only when the record
+    itself says so (a route the operator confirmed stays). At merge, the
+    pull request's reasons lose door and route when the gates no longer give
+    them; every other reason stays as it is. The item stays where it is.
+
+    `since` as for review. The caller holds core.write_lock: this function
+    takes no lock. One save. Returns {"item", "line", "events"} for the
+    caller to write and commit; a refusal writes nothing."""
+    path = Path(backlog_path).resolve()
+    if since is not None and not isinstance(since, str):
+        raise core.BacklogError("since must be a string")
+    data = core.load(path)
+    item = core.get_item(data, item_id)
+    obj = item.get("factory")
+    if not obj:
+        raise core.BacklogError(f"{item_id} is not in the factory")
+    if since is not None and since != obj.get("stageSince"):
+        raise Changed(f"{item_id} changed since you looked (it is now at {obj.get('stage')} "
+                      f"since {obj.get('stageSince')}); look at it again before you clear "
+                      "its door")
+    triage = obj.get("triage") if isinstance(obj.get("triage"), dict) else None
+    built = obj.get("build") if isinstance(obj.get("build"), dict) else None
+    recorded = _door_of(triage) or _door_of(built)
+    if not recorded:
+        raise core.BacklogError(f"{item_id} has no recorded door to clear")
+    found = triage_stage.item_door(item, cfg) or _diff_door(built, cfg)
+    if found:
+        raise core.BacklogError(f"{item_id}: the door check still finds {found.get('name')} on "
+                                "this item: change the item or the project's oneWayDoors first")
+    after = dict(obj)
+    if triage is not None:
+        record = dict(triage, door=None)
+        decided = triage_stage.decision(dict(item, factory=dict(after, triage=record)), cfg)
+        if record.get("route") == "operator-merges" and decided == ("route", "hands-off"):
+            record["route"] = "hands-off"
+        after["triage"] = record
+    if _door_of(built) is not None:
+        after["build"] = dict(built, door=None)
+    pr = after.get("pr")
+    if obj.get("stage") == "merge" and isinstance(pr, dict) and pr.get("why"):
+        import factory_merge                # here: factory_merge imports this module
+        still = factory_merge.gates(dict(item, factory=after), cfg)
+        why = [r for r in pr["why"] if r in still or r not in ("door", "route")]
+        if why != pr["why"]:
+            after["pr"] = dict(pr, why=why, who="operator" if why else "factory")
+    core.set_factory(data, item_id, after)
+    core.save(path, data)
+    name = recorded.get("name") or decisions.UNNAMED
+    return {"item": item_id, "line": f"factory: {item_id} door cleared",
+            "events": [["door-cleared", {"item": item_id, "door": name}]]}
 
 
 # --------------------------------------------------------- out of date ----

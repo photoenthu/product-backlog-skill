@@ -23,6 +23,8 @@ Otherwise the pull request is the operator's, and the row says why.
               the launcher does about it (decide is pure);
   gh_class    whether a gh failure is GitHub's (transient), an answer
               about this pull request (refused), or not understood;
+  open_pr, send_back, pulls   the operator's push, the operator's send
+              back with a note, and the list of pull requests status shows;
   tick_step   the step itself.
 
 Merge only what was reviewed, where it was opened, as it was just seen. The
@@ -601,6 +603,111 @@ def record_open(backlog_path, item_id, facts, now, since=None) -> dict:
     core.save(path, data)
     return {"item": item_id, "line": f"factory: {item_id} pull request #{facts['number']} opened",
             "events": [["pr-opened", {"item": item_id, "number": facts["number"]}]]}
+
+
+# ------------------------------------------------- the operator's actions ----
+
+def _operators_row(data, item_id, since, what):
+    """(row, factory object) of an item the operator acts on at merge, as
+    the operator saw it (`since`, its stageSince). intake.Changed when it
+    moved; BacklogError when it is not at merge."""
+    if since is not None and not isinstance(since, str):
+        raise core.BacklogError("since must be a string")
+    row = core.get_item(data, item_id)
+    obj = _obj(row)
+    if not obj:
+        raise core.BacklogError(f"{item_id} is not in the factory")
+    if since is not None and since != obj.get("stageSince"):
+        raise intake.Changed(f"{item_id} changed since you looked (it is now at "
+                             f"{obj.get('stage')} since {obj.get('stageSince')}); look at it "
+                             f"again before you {what}")
+    if row.get("status") in ("shipped", "discarded"):
+        raise core.BacklogError(f"{item_id} is already {row['status']}")
+    return row, obj
+
+
+def open_pr(backlog_path, item_id, cfg, since=None) -> dict:
+    """The operator's "Push and open the pull request", in any build mode:
+    push_and_open for an item at merge whose pull-request record is local
+    (or missing, as the tick reads it). Takes no lock and writes no row: it
+    returns the facts, and the caller takes core.write_lock once and calls
+    record_open with them. Only what was reviewed is pushed: a row without
+    a passing verification and review of the built commit, or whose branch
+    moved, is refused before anything leaves the computer. Every git or gh
+    failure is a BacklogError with its text; the row is unchanged."""
+    path = Path(backlog_path).resolve()
+    row, obj = _operators_row(core.load(path), item_id, since, "push it")
+    if obj.get("stage") != "merge":
+        raise core.BacklogError(f"{item_id} is at {obj.get('stage')}, not at merge: "
+                                "nothing is pushed")
+    pr = _rec(obj, "pr")
+    state = pr.get("state", "local")
+    if state != "local":
+        number = f" (#{pr['number']})" if _whole(pr.get("number")) else ""
+        raise core.BacklogError(f"{item_id}'s pull request is already {state}{number}: there "
+                                "is nothing to push")
+    try:
+        return push_and_open(path, row, cfg)
+    except fgit.GitError as e:          # GhError, TipMoved, BranchMoved, Unreachable too
+        raise core.BacklogError(f"{item_id}: {e.text}") from None
+
+
+def send_back(backlog_path, item_id, note, now, since=None) -> dict:
+    """The operator's "Send back with a note": an item at merge goes back to
+    build with `note` (one line, 1 to core.SEND_BACK_NOTE_MAX characters)
+    as the rework's evidence. The operator's word resets the count:
+    rework = {count 0, from "operator", at, evidence}. The pull-request
+    record is kept, so the rebuild goes back onto its own pull request. The
+    caller holds core.write_lock. Returns {"item", "line", "events"} for the
+    caller to write and commit."""
+    from factory import _entered        # here: factory.py imports this module
+    if not isinstance(note, str):
+        raise core.BacklogError("note: must be text")
+    note = stages.operator_line("note", note, core.SEND_BACK_NOTE_MAX)
+    path = Path(backlog_path).resolve()
+    data = core.load(path)
+    row, obj = _operators_row(data, item_id, since, "send it back")
+    if obj.get("stage") != "merge":
+        raise core.BacklogError(f"{item_id} is at {obj.get('stage')}: only an item at merge is "
+                                "sent back to build")
+    rework = {"count": 0, "from": "operator", "at": store.iso(now), "evidence": note}
+    core.set_factory(data, item_id, _entered(obj, "build", {"rework": rework}, now))
+    core.save(path, data)
+    return {"item": item_id, "line": f"factory: {item_id} sent back to build",
+            "events": [["pr-sent-back", {"item": item_id}]]}
+
+
+def pulls(data, cfg) -> list:
+    """Every open item at merge, oldest stageSince first, as the operator's
+    list of pull requests: {"id", "name", "since" (its stageSince, which an
+    action names), "state", "number", "url", "branch", "who", "why" (the
+    row's reasons, as they are), "verify" (passed when the verification of
+    the built commit passed, else failed), "baseTests", "review" (the
+    verdict or None), "wouldMerge", "canPush" (the record is local)}.
+    wouldMerge is true only when every gate passes today and nothing on the
+    row says a person merges: who is factory, no reason, not taken over."""
+    out = []
+    rows = sorted((row for row in data.get("items") or [] if _at_merge(row)),
+                  key=lambda row: (str(row["factory"].get("stageSince") or ""), row["id"]))
+    for row in rows:
+        obj = row["factory"]
+        pr, built = _rec(obj, "pr"), _rec(obj, "build")
+        verified, reviewed = _rec(obj, "verify"), _rec(obj, "reviewed")
+        state = pr.get("state", "local")
+        why = list(pr.get("why") or [])
+        head = built.get("head") if _commit(built.get("head")) else None
+        passed = verified.get("passed") is True and head is not None \
+            and verified.get("head") == head
+        out.append({
+            "id": row["id"], "name": row.get("name"), "since": obj.get("stageSince"),
+            "state": state, "number": pr.get("number"), "url": pr.get("url"),
+            "branch": pr.get("branch") or ws.branch_name(row), "who": pr.get("who"),
+            "why": why, "verify": "passed" if passed else "failed",
+            "baseTests": verified.get("baseTests"), "review": reviewed.get("verdict"),
+            "wouldMerge": (not gates(row, cfg) and pr.get("who") == "factory" and not why
+                           and pr.get("takenOver") is not True),
+            "canPush": state == "local"})
+    return out
 
 
 # --------------------------------------------------------- watching one ----

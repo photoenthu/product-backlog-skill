@@ -997,7 +997,7 @@ def _next_work(path, cfg, state, now, stages, jobs, tried=None, again=False):
     work = None if again else _next_job(path, cfg, state, now, jobs)
     if work is None:
         if not again:
-            _select(path, cfg, state, now, jobs)
+            _select(path, cfg, state, now, jobs, stages)
         work = _next_item(path, cfg, now, stages, state, tried)
     if work is not None:
         try:
@@ -1042,12 +1042,13 @@ def _probe_due(cfg, state, now, item_work) -> bool:
     return now - last > timedelta(minutes=gap)
 
 
-def _select(path, cfg, state, now, jobs) -> None:
+def _select(path, cfg, state, now, jobs, stages) -> None:
     """The day's selection (factory_intake.select), once the day's jobs are
-    settled. The state that marks the day selected is saved before the event
-    and the commit, as for a run. `today` for do-not-build-before dates is
-    the computer's local date."""
-    picked = intake.select(path, cfg, state, now, now.astimezone().date(), jobs)
+    settled, counting with the tick's switched-on `stages`. The state that
+    marks the day selected is saved before the event and the commit, as for
+    a run. `today` for do-not-build-before dates is the computer's local
+    date."""
+    picked = intake.select(path, cfg, state, now, now.astimezone().date(), jobs, stages)
     if picked is None:
         return
     store.save_state(path, state)
@@ -2003,6 +2004,11 @@ MAX_ROW_TEXT = 500      # lastError and parkedReason are committed with the row
 
 
 def _cap(text: str) -> str:
+    """`text` as it is stored on the row (lastError, parkedReason): every
+    real absolute path cut to its last segment (a run's working folder, the
+    temporary root, a home folder are nobody's business in a committed
+    file), then cut to MAX_ROW_TEXT."""
+    text = factory_git.cut_paths(text)
     return text if len(text) <= MAX_ROW_TEXT else text[:MAX_ROW_TEXT] + "..."
 
 
@@ -2615,9 +2621,11 @@ def set_stage(backlog_path, item_id: str, stage: str, now: datetime | None = Non
     """Put an item at a stage: entering the factory, moving it, or unparking
     it. Attempt counts start again. The record (what the stages found) is
     kept; what belonged to the stage left, the review and the operator's
-    concern are cleared. An item with no decision record sheds the brief's
-    Decisions and Assumptions sections (intake.shed_sections). Returns the
-    item."""
+    concern are cleared, and at a stage before build the records of the
+    build that will be redone (_staged). An item with no decision record
+    sheds the brief's Decisions and Assumptions sections
+    (intake.shed_sections). Its work folder is left to the next tick's
+    sweep. Returns the item."""
     path = Path(backlog_path).resolve()
     now = now or store.now_utc()
     with core.write_lock(path):
@@ -2631,16 +2639,30 @@ def set_stage(backlog_path, item_id: str, stage: str, now: datetime | None = Non
     return item
 
 
+REBUILT_KEYS = ("build", "verify", "reviewed", "rework")    # cleared before a build is redone
+
+
+def _before_build(stage) -> bool:
+    return (stage in core.FACTORY_STAGES
+            and core.FACTORY_STAGES.index(stage) < core.FACTORY_STAGES.index("build"))
+
+
 def _staged(old: dict, stage: str, now) -> dict:
     """The factory object of an item the operator puts at `stage`: the
     record kept, what belonged to the stage left, the review, the concern
     and confirmedAt cleared, the deadline of every open decision cleared,
-    every attempt count started again. set_stage and the review's
-    send-back both use it."""
+    every attempt count started again. At a stage before build the build,
+    verify, reviewed and rework records go too (pr stays). set_stage, the
+    review's send-back and the reopening of a done item all use it."""
     # confirmedAt goes too: a confirmation belongs to the stay it was given
     # in, so an item put back at decide waits for Continue again.
     state = {k: v for k, v in old.items()
              if k not in STAGE_KEYS + ("concern", "confirmedAt")}
+    # A stage before build means the build will be done again: its records
+    # go (settled while planning, 23). pr stays, so the rebuild goes back
+    # onto its own pull request.
+    if _before_build(stage):
+        state = {k: v for k, v in state.items() if k not in REBUILT_KEYS}
     # So does a deadline: a default is applied only in the stay the screen
     # raised it in (decisions._takes_defaults), and with the deadline gone
     # Telegram, `factory decisions` and the tab all say the decision waits.
@@ -2751,9 +2773,27 @@ def status(backlog_path, now: datetime | None = None) -> dict:
     stop for every factory on this computer ({"at", "by"}, or None), so the
     tab and `factory status` can say it while the project's own hides it.
     `notNow` is state["notNow"]: {stage: {"check", "detail", "since",
-    "seen", "item"}} for each stage whose prepare said not now.
+    "seen", "item", "unchecked"}} for each stage whose prepare said not now;
+    `unchecked` says no prepare has given the reason for NOT_NOW_STALE_TICKS
+    tick intervals (seen, else since, older than that), so the tab and the
+    command line read one answer.
     `state` is state.json less the run record's `cwd` (the run's working
-    folder, under the work root), which only the tick's recovery reads."""
+    folder, under the work root), which only the tick's recovery reads.
+    `prs` is factory_merge.pulls: every item at merge. `main` is {"sync"
+    (git.sync), "behind" (state["mainBehind"], None while git.sync is off:
+    nothing brings main up to date then, so it is no warning), "unpushed"
+    (commits of local main outside the backlog's folder the remote lacks,
+    factory_git.unpushed_outside; None while build is off or when git
+    cannot tell)}. `mergeError` is state["mergeError"]. `counts` is
+    {"waiting", "inFlight", "limit", "inFlightLimit"}: the two counts of
+    the selection and their limits.
+
+    Nothing returned holds a real absolute path (a run's working folder,
+    the temporary root, a home folder): every text of the state, the
+    not-now records, the events, Telegram, the pull requests, main and the
+    board's lastError, parkedReason and execution records passes through
+    factory_git.cut_paths. The config is returned as it is: it is the
+    operator's own, and the tab saves it back."""
     path = Path(backlog_path).resolve()
     now = now or store.now_utc()
     cfg = store.load_config(path)
@@ -2765,12 +2805,13 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         data = {"items": []}
     root = factory_stages.project_root(path)
     git = intake.StaleGit(root)
+    on = factory_stages.switched_on(cfg, factory_stages.STAGES)
     board: dict = {}
     for item in data["items"]:
         state = item.get("factory")
         if not state:
             continue
-        entry = board_entry(item)
+        entry = _shown_entry(board_entry(item))
         if state["stage"] in intake.WAITING_STAGES:
             entry["stale"] = intake.stale(item, cfg, data, root, now, git=git)
         board.setdefault(state["stage"], []).append(entry)
@@ -2796,7 +2837,9 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         "budget": figures,
         "state": shown_state,
         "daily": state["daily"],
-        "notNow": state["notNow"],
+        "notNow": {stage: dict(record, unchecked=_unchecked(record, cfg, now))
+                   for stage, record in (state["notNow"] or {}).items()
+                   if isinstance(record, dict)},
         "stopped": store.stopped(path),
         "stoppedEverywhere": store.machine_stopped(),
         "blackout": {"active": hit is not None,
@@ -2814,7 +2857,79 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         "telegram": telegram_status(cfg, state, now),
         "recent": events.recent(path, 50),
         "days": events.days(path, 14, now=now),
+        "prs": factory_merge.pulls(data, cfg),
+        "main": _main_status(path, cfg, state),
+        "mergeError": state.get("mergeError"),
+        "counts": {"waiting": intake.waiting(data, cfg, on),
+                   "inFlight": intake.in_flight(data, cfg, on),
+                   "limit": cfg["stages"]["select"]["limit"],
+                   "inFlightLimit": cfg["stages"]["select"]["inFlight"]},
     }
     if shown_error is not None:
         out["precedentsError"] = shown_error
+    for key in SHOWN_WITHOUT_PATHS:
+        if key in out:
+            out[key] = _no_paths(out[key])
     return out
+
+
+# What status() passes through factory_git.cut_paths: every key but the
+# config (the operator's own), the board (done per entry, _shown_entry, so
+# the decision texts the tab sends back stay as they are) and the figures.
+SHOWN_WITHOUT_PATHS = ("state", "notNow", "recent", "telegram", "precedentsError", "prs",
+                       "main", "mergeError")
+SHOWN_ENTRY_KEYS = ("lastError", "parkedReason") + core.EXECUTION_RECORD_KEYS
+UNPUSHED_SECONDS = 2            # what status() gives git to count unpushed commits
+
+
+def _no_paths(value):
+    """`value` with every real absolute path in its texts cut to its last
+    segment (factory_git.cut_paths), at any depth."""
+    if isinstance(value, str):
+        return factory_git.cut_paths(value)
+    if isinstance(value, list):
+        return [_no_paths(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _no_paths(v) for k, v in value.items()}
+    return value
+
+
+def _shown_entry(entry: dict) -> dict:
+    """A board entry with the paths cut from its free texts: lastError,
+    parkedReason and the execution records (a command's output, a rework's
+    evidence, what a build run wrote in its working folder)."""
+    return {k: _no_paths(v) if k in SHOWN_ENTRY_KEYS else v for k, v in entry.items()}
+
+
+def _unchecked(record: dict, cfg: dict, now) -> bool:
+    """Whether no prepare has given a not-now reason for NOT_NOW_STALE_TICKS
+    tick intervals: its `seen` (else its `since`) is older than that. False
+    when the record has no time to judge by."""
+    since, seen = record.get("since"), record.get("seen")
+    if not isinstance(since, str):
+        return False
+    seen = seen if isinstance(seen, str) else since
+    try:
+        age = now - store.parse_iso(seen)
+    except (TypeError, ValueError):
+        return False
+    return age > timedelta(minutes=NOT_NOW_STALE_TICKS * cfg["tickMinutes"])
+
+
+def _main_status(path: Path, cfg: dict, state: dict) -> dict:
+    """status()["main"]. Reads git only while build is not off, outside
+    every lock, within UNPUSHED_SECONDS; any failure is None, never an
+    error."""
+    git = cfg["git"]
+    unpushed = None
+    if store.stage_mode(cfg, "build") != "off":
+        root = factory_stages.project_root(path)
+        try:
+            folder = path.parent.relative_to(root).as_posix()
+            unpushed = factory_git.unpushed_outside(root, git["remote"], git["branch"], folder,
+                                                    timeout=UNPUSHED_SECONDS)
+        except (ValueError, OSError, factory_git.GitError):
+            unpushed = None
+    return {"sync": git["sync"],
+            "behind": state.get("mainBehind") if git["sync"] != "off" else None,
+            "unpushed": unpushed}
