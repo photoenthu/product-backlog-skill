@@ -228,8 +228,10 @@ class FactoryCliTest(_Cli):
         lines = self.ok("status").splitlines()
         self.assertEqual(lines[0], "factory: idle")
         shown = [line for line in lines if line.startswith("not now: ")]
-        self.assertEqual(shown, ["not now: build: fetch: the remote could not be reached",
-                                 "not now: verify: setup: npm ci failed: [2Jgone"])
+        self.assertEqual(shown, ["not now: build: fetch: the remote could not be reached "
+                                 "(since 2026-12-14T15:00:00Z)",
+                                 "not now: verify: setup: npm ci failed: [2Jgone "
+                                 "(since 2026-12-14T15:00:00Z)"])
         self.assertEqual(self.status()["notNow"], aside)
 
     @staticmethod

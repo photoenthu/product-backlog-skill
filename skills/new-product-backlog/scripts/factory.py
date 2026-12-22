@@ -734,7 +734,17 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
     again for the next work, by the same rule as any work: the slot is held
     only while one piece of work is prepared and run. A factory waiting in
     the machine's queue then goes first, and this tick is refused as
-    "machine". A tick that runs nothing leaves the slot free."""
+    "machine". A tick that runs nothing leaves the slot free.
+
+    Before each choice after the first, a noted SIGTERM ends the tick
+    (_safe_point) and the stop switch is read again (the project's and the
+    machine's): set, the tick is refused as "stopped". The stop is the
+    operator's brake, so it must hold before a shortcut or a run. The config,
+    `enabled` included, is read once per tick and not again: switching the
+    factory off is a standing choice that takes effect on the next tick, as
+    it always has for a tick under way (it never ended a run already
+    started either), and the stop is there for anything that must not
+    wait."""
     now = clock()
     _recover(path, cfg, state, now)
     _upkeep(path, cfg, state, now)
@@ -767,6 +777,12 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
     tried = set()                       # the items looked at in this tick
     while True:
         _safe_point()                   # before work is chosen
+        if set_aside:
+            # A prepare can take minutes, and the operator may press stop
+            # meanwhile: read again before any shortcut is asked or run started.
+            stop = store.stopped(path)
+            if stop is not None:
+                return _refuse(path, state, now, "stopped", stop_summary(stop))
         work = _next_work(path, cfg, state, now, stages, jobs, tried=tried,
                           again=bool(set_aside))
         if work is None:
@@ -1465,11 +1481,12 @@ def _begin(path, cfg, state, clock, work, now):
             raise _SetAside(refusal)    # _admit chooses again without this stage
         if why is None and not code and not os.path.isdir(spec["cwd"]):
             why = "prepare left no working directory"
+        # Passed or failed, the stage's standing reason no longer holds its item.
+        (state.get("notNow") or {}).pop(work["stage"], None)
         if why is not None:
             _admitted(state, work)
             _item_failed(path, cfg, work["stage"], work["item"], why, now, state)
             return None, {"outcome": "idle"}
-        (state.get("notNow") or {}).pop(work["stage"], None)    # it passed: not set aside
         now = clock()
         _safe_point()
         # Admission's look ahead is stale after a long prepare: a window the

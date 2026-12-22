@@ -5770,7 +5770,7 @@ class SetAsideTest(Clocked):
         self.assertNotIn("run-started", self.types())
         self.assertEqual(self.state()["lastOutcome"], factory.ENDED_TICK)
 
-    def test_the_daily_job_runs_while_a_stage_is_set_aside(self):
+    def test_a_standing_refusal_does_not_hold_the_daily_job_back(self):
         due = ["not yet"]
         calls = []
 
@@ -5830,6 +5830,132 @@ class SetAsideTest(Clocked):
         key = str(self.path.resolve())
         self.assertEqual(held, [[key], [key]])          # one slot each time, never two
         self.assertEqual((self.queue()["waiting"], self.queue()["running"]), ({}, {}))
+
+    def stop_inside_prepare(self, set_stop):
+        """A build prepare that sets a stop and says not now without calling
+        check, then a groom whose shortcut records being asked."""
+        shortcuts = []
+
+        def prepare(item, cfg, ctx):
+            self.asked.append(item["id"])
+            set_stop()
+            raise factory.NotNow("fetch", FETCH)
+
+        def shortcut(item, cfg, data, now, path):
+            shortcuts.append(item["id"])
+            return None
+
+        result = self.tick(self.writes(), stages={
+            "build": preparing(prepare, handler("verify")),
+            "groom": dict(handler(), shortcut=shortcut)})
+        self.assertEqual(result["outcome"], "stopped")
+        self.assertEqual(result["detail"], factory.stop_summary(store.stopped(self.path)))
+        self.assertEqual((self.asked, shortcuts, self.specs), ([self.b], [], []))
+        self.assertNotIn("run-started", self.types())
+        self.assertEqual(self.of_type("tick-refused")[-1]["check"], "stopped")
+        state = self.state()
+        self.assertEqual((state["run"], state["refused"]["check"], state["lastOutcome"]),
+                         (None, "stopped", "stopped"))
+        self.assertEqual(state["notNow"]["build"]["check"], "fetch")
+        self.assertEqual(self.not_now(), [{"stage": "build", "item": self.b, "check": "fetch",
+                                           "detail": FETCH}])
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+        self.assertFalse(store.runs_dir(self.path).exists())
+        self.assertEqual((self.queue()["waiting"], self.queue()["running"]), ({}, {}))
+        return result
+
+    def test_a_stop_set_inside_a_refusing_prepare_ends_the_tick_before_choosing_again(self):
+        self.stop_inside_prepare(lambda: store.set_stop(self.path, "test", NOW))
+
+    def test_the_stop_for_every_factory_set_inside_a_refusing_prepare_ends_the_tick(self):
+        result = self.stop_inside_prepare(lambda: store.set_machine_stop("telegram", NOW))
+        self.assertIn("every factory", result["detail"])
+
+    def test_a_prepare_that_fails_clears_its_stages_standing_refusal(self):
+        stages = {"build": self.refusing()}
+        self.tick(self.writes(), stages=stages)
+        self.assertIn("build", self.state()["notNow"])
+
+        def failing(item, cfg, ctx):
+            raise ValueError("the clone failed")
+
+        result = self.tick(self.writes(), stages={"build": preparing(failing, handler("verify"))},
+                           now=NOW + timedelta(minutes=10))
+        self.assertEqual(result, {"outcome": "idle"})
+        self.assertEqual(self.factory_of(self.b)["attempts"], {"build": 1})
+        self.assertEqual(self.state()["notNow"], {})
+
+    def code_build(self):
+        """A build done by code, so it passes the hold and the budget, whose
+        prepare says not now."""
+        def prepare(item, cfg, ctx):
+            self.asked.append(item["id"])
+            raise factory.NotNow("fetch", FETCH)
+        return dict(code_handler(target="verify"), prepare=prepare)
+
+    def refused_second(self, stages, check):
+        """The tick's second choice is refused by `check`: no run, the build's
+        record kept, the slot free."""
+        result = self.tick(self.writes(), stages=stages)
+        self.assertEqual(result["outcome"], check)
+        self.assertEqual(self.asked, [self.b])
+        self.assertEqual(self.specs, [])
+        self.assertNotIn("run-started", self.types())
+        state = self.state()
+        self.assertEqual((state["run"], state["refused"]["check"]), (None, check))
+        self.assertEqual(state["notNow"]["build"]["check"], "fetch")
+        self.assertFalse(store.runs_dir(self.path).exists())
+        self.assertEqual(self.queue()["running"], {})
+        return result
+
+    def test_a_second_choice_refused_by_a_hold(self):
+        self.put_hold("connectors")
+        result = self.refused_second({"build": self.code_build(), "groom": handler()}, "hold")
+        self.assertEqual(result["detail"], "connectors: by hand")
+
+    def test_a_second_choice_refused_by_a_blackout_window_it_would_reach(self):
+        self.configure(blackout=LATE_WINDOW)            # opens at 15:20; the build ends 15:15
+        result = self.refused_second({"build": self.refusing(),
+                                      "groom": with_spec(timeoutSeconds=1800)}, "blackout")
+        self.assertEqual(result["detail"], "a blackout window opens at 2026-12-14T15:20:00Z")
+
+    def test_a_second_choice_refused_by_the_budget(self):
+        Governed.put_meter(self, 0.85)
+        result = self.refused_second({"build": self.code_build(), "groom": handler()},
+                                     "reserve")
+        self.assertIn("seven_day is at 85%", result["detail"])
+
+    def test_a_second_choice_refused_by_the_machine_slot(self):
+        def prepare(item, cfg, ctx):
+            self.asked.append(item["id"])
+            # Another factory joins the queue while this one prepares.
+            queue = self.queue()
+            queue["waiting"]["/elsewhere/backlog.json"] = {
+                "name": "other", "since": store.iso(NOW - timedelta(minutes=1)),
+                "expires": store.iso(NOW + timedelta(hours=1))}
+            (self.machine_dir / "queue.json").write_text(json.dumps(queue))
+            raise factory.NotNow("fetch", FETCH)
+
+        result = self.refused_second({"build": preparing(prepare, handler("verify")),
+                                      "groom": handler()}, "machine")
+        self.assertEqual(result["detail"], "waiting for its turn on this machine, behind other")
+        self.assertEqual(sorted(self.queue()["waiting"]),
+                         ["/elsewhere/backlog.json", str(self.path.resolve())])
+
+    def test_a_set_aside_prepare_that_wrote_in_its_run_folder_leaves_none(self):
+        folders = []
+
+        def prepare(item, cfg, ctx):
+            ctx["runDir"].mkdir(parents=True)
+            (ctx["runDir"] / "setup.log").write_text("cloning\n")
+            folders.append(ctx["runDir"])
+            raise factory.NotNow("fetch", FETCH)
+
+        result = self.tick(self.writes(), stages={"build": preparing(prepare, handler("verify")),
+                                                  "groom": handler()})
+        self.assertEqual(result["stage"], "groom")
+        self.assertFalse(folders[0].exists())
+        self.assertEqual([p.name for p in store.runs_dir(self.path).iterdir()], [result["run"]])
 
     def test_a_stage_switched_off_or_with_no_item_left_is_forgotten(self):
         stages = {"build": self.refusing()}
