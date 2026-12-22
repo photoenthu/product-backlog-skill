@@ -301,11 +301,11 @@ verification commands, the protected patterns, the branch and base, and on a ret
 1. The branch, fetched from the clone, has at least one commit on top of the recorded
    base, and the base is its ancestor. Uncommitted work in the clone is ignored.
 2. **Protected paths** are untouched: the backlog's folder, `.claude/**`, every
-   `CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.github/**` and other CI files,
-   `.gitmodules`, `.gitattributes`, `.husky/**`, `.githooks/**`, and the project's own
-   list (`protected`; this repository adds `.claude-plugin/**`), and every file an
-   instruction file imports with `@` (item 59). A match is a failed attempt that names
-   the path.
+   `CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.github/**` and other CI files, `.gitmodules`,
+   `.gitattributes`, `.husky/**`, `.githooks/**`, and the project's own list
+   (`protected`; for this repository it would be `.claude-plugin/**`, to be added before
+   build is switched on here), and every file an instruction file imports with `@` (item
+   59). A match is a failed attempt that names the path.
 3. **The one-way-door check on the finished diff**, against the same `oneWayDoors` paths
    triage used. A match is recorded as `build.door`. It fails nothing and it ends
    auto-merge for this item.
@@ -674,16 +674,20 @@ state gains the merge step's keys (item 83).
 - Found while building, and accepted: a verification command can open and write the
   account's terminals (item 50) and read other processes' start-up environments; a local
   proxy or a browser's debugging port carries a connection to a closed port; a process
-  left behind can reach a later pass over local TCP; a process that starts its own session
-  is not found by the kill; git in a copy ignores the global config, so a repository that
-  needs a global `safe.directory` fails every copy; a set-up command's leftover process can
-  write the copy's settings after the check; `workspace.read` opens a folder whole except
-  the hidden files and accepts `~/Documents`, `~/Desktop`, `~/Downloads`, iCloud Drive and
-  a vendor's folder; PDM's `config.toml` is not hidden; a line that starts `env -i` or
-  `env -P` gets no preflight; a virtual environment's trampoline is checked, not the
-  interpreter behind it; only github.com remotes get a pull request; a moved base is never
-  merged hands-off (item 29); a pull request reopened after its record was closed is not
-  seen; the local branch of an item that left stays (item 77).
+  left behind can reach a later pass over local TCP; a process that starts its own
+  session is not found by the kill (the search for what was left behind can still find it
+  by its mark or folder), and one that replaced its environment, or whose environment the
+  system hides and that left the folders, is not found at all; git in a copy ignores the
+  global config, so a repository that needs a global `safe.directory` fails every copy; a
+  set-up command's leftover process can write the copy's settings after the check;
+  `workspace.read` opens a folder whole except the hidden files and accepts
+  `~/Documents`, `~/Desktop`, `~/Downloads`, iCloud Drive and a vendor's folder; PDM's
+  `config.toml` is not in `HIDDEN`, so it is readable once PDM's folder is opened; a line
+  that starts `env -i` or `env -P` gets no preflight; a virtual environment's launcher
+  program (not a link) is checked, not the interpreter behind it; only github.com remotes
+  get a pull request; a moved base is never merged hands-off (item 29); a pull request
+  reopened after its record was closed is not seen; the local branch of an item that left
+  stays (item 77).
 
 ## Install and doctor
 
@@ -697,7 +701,7 @@ state gains the merge step's keys (item 83).
 | `verify` | at least one command is set and every command's program would run in the sandbox (shown while build is `off` too, as a note, once a set-up or verification command is set) |
 | `main` | local `main` is not behind the remote; a note when it has unpushed commits outside the backlog folder |
 | `job` | a copy of the code can be found for the job, it is outside the repository it builds, and launchd has not disabled the job |
-| `workspace` | no work folder is left without an item (never a failure: a note, shown while build is `off` too) |
+| `workspace` | no work folder is left without an item (never a failure; while build is `off` only when a work folder is left over, as a note) |
 
 Every line but `verify` and `workspace` is shown only while build is not `off` (item 79).
 
@@ -961,16 +965,16 @@ item holds.
     `factory_notify.plain` drops a zero-width space. The address on the alert's second
     line, accepted by `factory_merge.pr_fact`, is the one link.
 
-40. **A stage that says not now is set aside for the tick, not the whole tick.** A
-    `NotNow` whose check is `stopped` or `blackout` refuses the tick. Any other sets that
-    stage aside (`state.notNow[stage]`: check, detail, since, seen, item), writes a
+40. **A stage that says not now is set aside for the tick, not the whole tick.** A `NotNow`
+    whose check is `stopped` or `blackout` refuses the tick. Any other sets that stage
+    aside (`state.notNow[stage]`: check, detail, since, seen, item), writes a
     `stage-not-now` event when the check or the detail changes, and the tick chooses again
     without that stage. When nothing else is due, the tick is refused with the first such
-    check. The record is dropped when the stage's prepare passes, when the stage is switched
-    off, or when no item waits at it. `factory status` prints it as `not now: <stage>:
-    <check>: <detail> (since S)`, with `; not checked since T` once the record is older than
-    three tick intervals (`NOT_NOW_STALE_TICKS`). A `NotNow` without a name or a detail is a
-    failed attempt.
+    check. The record is dropped when the stage's prepare passes or fails (a failed
+    attempt), when the stage is switched off, or when no item waits at it. `factory status`
+    prints it as `not now: <stage>: <check>: <detail> (since S)`, with `; not checked since
+    T` once the record is older than three tick intervals (`NOT_NOW_STALE_TICKS`). A
+    `NotNow` without a name or a detail is a failed attempt.
 41. **A run's clock starts after its prepare.** The wall-clock limit is taken from the time
     the prepare passed, so a clone or a set-up never counts against the run; the run id and
     the run folder keep the admission time. After prepare, before input is asked, three
@@ -982,20 +986,23 @@ item holds.
 42. **SIGTERM ends a tick only at a safe point or inside a run.** Between steps a noted
     SIGTERM ends the tick before the next choice; during a run it ends the run, which is
     recorded as `interrupted`. The tick records `lastOutcome: "ended"` (not a failure) and
-    the command exits 143 after printing `factory: ended by SIGTERM`. A second SIGTERM while
-    the run is being recorded is ignored.
+    the command exits 143 after printing `factory: ended by SIGTERM`. A second SIGTERM
+    while the run is being recorded is ignored.
 43. **A run past its limit by the wall clock is interrupted.** Past its limit by more than
     `WALL_GRACE_SECONDS` (120) on the wall clock (a computer that slept), a run is ended as
     `interrupted`, not an attempt, and the interruption is saved before the kill.
 44. **A stage done by code gives `run` and `limit`.** `limit` is a whole number of seconds
-    from 30 to 14,400. A handler that sets `"context": True` gets the tick's context (the
-    deadline, the heartbeat, the run's mark) in its `spec`, `run` and `limit`.
-45. **A run's environment additions are a closed list.** `extraEnv` accepts only the
-    commit author's four variables, `BACKLOG_FACTORY_RUN` (the run's mark, `<run id>.<16
-    hex>`) and the git pins (`core.fsmonitor=false`, `safe.bareRepository=explicit`, given
-    whole and exactly), each one line of at most 200 characters. A run's denied tool calls
-    are kept, at most 200, as `{tool, command, path}`; the `run-finished` event counts
-    every one.
+    from 30 to 14,400. `run(item, cfg, ctx)` always gets the run's context: the deadline,
+    `on_heartbeat`, `on_start`, the run's mark and `runDir`, besides the keys below. A
+    handler that sets `"context": True` also gets `{cfg, data, backlog_path, root, now,
+    run}` as the last argument of `spec` (or `limit`), `input`, `validate` and `next`;
+    validate's also carries the run's `denials`.
+45. **A run's environment additions are a closed list.** `extraEnv` accepts only the commit
+    author's four variables, `BACKLOG_FACTORY_RUN` (the run's mark, `<run id>.<16 hex>`)
+    and the git pins (`core.fsmonitor=false`, `safe.bareRepository=explicit`, given whole
+    and exactly), each one line of at most 200 characters. A run's denied tool calls are
+    kept, at most 200 (`DENIALS_MAX`), as `{tool, command, path}`; the `run-finished`
+    event's `denials` is the number kept.
 46. **No network means localhost only, and not every port of it.** The profile of
     2026-12-20 let a connect to a public IP address through. Inside the verification
     sandbox a command may reach TCP and UDP on this computer only; a set-up command also
@@ -1006,26 +1013,29 @@ item holds.
     port as `<machine folder>/editors/<port>` and removes it when it ends. A command is
     refused port 8765 and every registered port. A registry that cannot be read, or holds
     more than 1,024 entries, refuses every local TCP port.
-49. **A command cannot reach launchd or the desktop.** The profile refuses the mach
-    lookups that start jobs, open applications, send Apple events, write preferences
-    through `cfprefsd`, read the pasteboard, mount disks and run shortcuts, and refuses to
-    run `/bin/launchctl`. Measured on 2026-12-21: inside the profile `launchctl setenv`,
-    `bootstrap`, `submit`, `kill`, `kickstart` and `bootout` were refused but `disable`
-    worked, hence the exec rule. Signals are refused except to processes of the same
-    sandbox.
+49. **A command cannot start jobs or reach the desktop.** The profile denies the operations
+    `job-creation`, `lsopen` (opening applications) and `appleevent-send`; the mach lookups
+    of `cfprefsd` (preferences), the pasteboard, DiskArbitration (mounting disks) and
+    VoiceShortcuts (shortcuts); and running `/bin/launchctl`. A program that speaks to
+    launchd itself is not stopped (a stated limit). Measured on 2026-12-21: inside the
+    profile `launchctl setenv`, `bootstrap`, `submit`, `kill`, `kickstart` and `bootout`
+    were refused but `disable` worked, hence the exec rule. Signals are refused except to
+    processes of the same sandbox.
 50. **The devices a command needs are writable.** `/dev/null`, `/dev/tty`,
-    `/dev/dtracehelper`, `/dev/ptmx`, `/dev/ttys*` and `/dev/fd/`: `pty.openpty()` needs the
-    last three, and `(allow pseudo-tty)` changes nothing under the profile's `(allow
+    `/dev/dtracehelper`, `/dev/ptmx`, `/dev/ttys*` and `/dev/fd/`: `pty.openpty()` needs
+    the last three, and `(allow pseudo-tty)` changes nothing under the profile's `(allow
     default)`. The same rule lets a command open and write any terminal of the account (a
     stated limit).
 51. **A command line is run as `/bin/sh -c "trap : EXIT; <line>" sh --session-id <mark>`.**
-    The trap keeps the shell alive as the group's leader, so the run's mark stays on a
-    command line the kill can find. A command ended by signal n exits 128+n. The last
-    2,000 characters of its output are kept with its result.
-52. **A command's environment is four variables.** `HOME` (a folder of the pass),
-    `TMPDIR`, `PATH` and `LANG` (the launcher's, or `en_US.UTF-8`). `TMPDIR` is `<tmp root>/<12 hex>.<token>/t`, the tmp root
-    being `/private/tmp/pbf-<uid>` (or what `BACKLOG_FACTORY_TMP_DIR` names): short, as a
-    unix socket's path is limited to 104 bytes. `PATH` keeps only its absolute entries.
+    With the sandbox on, that is prefixed by `/usr/bin/sandbox-exec -f <profile>`. The trap
+    keeps the shell alive as the group's leader, so the run's mark stays on a command line
+    the kill can find. A command ended by signal n exits 128+n. The last 2,000 characters
+    of its output are kept with its result.
+52. **A command's environment is four variables.** `HOME` (a folder of the pass), `TMPDIR`,
+    `PATH` and `LANG` (the launcher's, or `en_US.UTF-8`). `TMPDIR` is `<tmp root>/<12
+    hex>.<token>/t`, the tmp root being `/private/tmp/pbf-<uid>` (or what
+    `BACKLOG_FACTORY_TMP_DIR` names): short, as a unix socket's path is limited to 104
+    bytes. `PATH` keeps only its absolute entries.
 53. **Every build attempt and every verification pass gets folders under a new token.**
     `build/<token>/repo` and `home`, `verify/<token>/checkout` and `home`, and a temporary
     folder under the tmp root. The item folder's `meta.json` holds the item, the branch,
@@ -1051,16 +1061,16 @@ item holds.
     the base fails as "the build changed nothing". A validate that fails keeps the branch.
 57. **A work folder is removed by renaming it aside first.** It is renamed to
     `<name>.gone-<16 hex>` and then deleted, so a half-removed folder is never taken for a
-    live one. The merge step's sweep runs on every tick that is not stopped or in a
-    blackout window. It removes every work folder whose item is not at `build`, `verify`,
-    `review` or `merge` (or is gone), and reports `workspace-swept`; a folder it cannot
-    remove is `workspace-leftover`, said once.
-58. **A process is read again before each signal.** Ending what a command left (the
-    sandbox bullets above) sends SIGTERM, then SIGKILL to what is left, and reads each
-    process again (its owner, its start time, the mark or the folder, its parent) right
-    before each signal, so a pid used again by another process is never signalled. The
-    whole is bounded in time. The sweep ends what an item's earlier folders still name
-    before it removes them.
+    live one. The merge step's sweep runs on every tick while the factory is switched on,
+    not stopped and not in a blackout window. It removes every work folder whose item is
+    not at `build`, `verify`, `review` or `merge` (or is gone), and reports
+    `workspace-swept`; a folder it cannot remove is `workspace-leftover`, said once.
+58. **A process is read again before each signal.** Ending what a command left (the sandbox
+    bullets above) sends SIGTERM, then SIGKILL to what is left, and reads each process
+    again (its owner, its start time, the mark or the folder, its parent) right before each
+    signal, so a pid used again by another process is never signalled. The whole is bounded
+    in time. The sweep ends what an item's earlier folders still name before it removes
+    them.
 59. **Protected paths are wider than the list above, and include what is imported.** As
     built: `.factory/**`, `.claude/**` and `**/.claude/**`, every `CLAUDE.md`,
     `CLAUDE.local.md` and `AGENTS.md` at any depth, `.mcp.json`, `.github/**` and the other
@@ -1078,38 +1088,39 @@ item holds.
 61. **A set-up that fails before a build is not the item's fault.** It is
     `NotNow("setup")`, remembered in `meta.json` for 60 minutes per base and set-up
     commands, so it is not tried again on every tick. A set-up that changed the copy's
-    Claude Code settings is `NotNow("settings")`, remembered the same way. In verify a set-up failure is the
-    build's failure, named `setup:<name>`.
-62. **The build's prepare refuses in a fixed order:** no verification command (`verify`),
-    a work folder under a `.claude` folder or a root that cannot be used (`workspace`), no
+    Claude Code settings is `NotNow("settings")`, remembered the same way. In verify a
+    set-up failure is the build's failure, named `setup:<name>`.
+62. **The build's prepare refuses in a fixed order:** no verification command (`verify`), a
+    work folder under a `.claude` folder or a root that cannot be used (`workspace`), no
     sandbox (`sandbox`), a set-up program that could not run in the sandbox (`setup`), the
     fetch (`fetch`), the base's settings (`settings`), the base's links (`workspace`), a
     remembered set-up failure, then the copy (a base that moved is `fetch`) and the set-up
     commands.
 63. **The settings block is the measured one, and a test compares the two.** Its read
     denials add the gh, ssh and netrc folders (`MEASURED_DENY_READ`); its push hook matches
-    `git push`, `gh` and the like (`PUSH_PATTERNS`). `tests/fixtures/build_sandbox/settings.measured.json`
-    is the copy the kit measured.
+    `git push`, `gh` and the like (`PUSH_PATTERNS`).
+    `tests/fixtures/build_sandbox/settings.measured.json` is the copy the kit measured.
 64. **A version check reads manifests by key.** `package.json`, `plugin.json` and
     `marketplace.json` (its three fields) are read as JSON; `pyproject.toml` and
     `Cargo.toml` by their version keys as TOML on Python 3.11 or later, else by lines;
     `setup.py` and `setup.cfg` by their changed lines. `VERSION` and `version.txt` fail on
     any change.
-65. **The build's input** also carries the profile's path (`.claude/backlog-helpers.yml`),
-    the execution skill's path when the project has it, the evidence and where it came
-    from, and the previous problem of a retry.
+65. **The build's input** also carries the profile's path (`.claude/backlog-helpers.yml`,
+    `profilePath`) and the execution skill's path (`skillPath`), each null when the file is
+    not at the base, the evidence and where it came from, and the previous problem of a
+    retry.
 66. **Verify's limits, as built.** A command past its own `timeoutSeconds` is the build's
     failure. The stage's own limit reached is a failed attempt, never the build's fault. In
     the second pass any failure but a command's own non-zero exit is "did not finish":
     `baseTests: "fail"` and a `verify-base-incomplete` event, never the item's failure. A
-    pass a command ended by replacing its work folder records a `check:work-folders`
-    entry. A command writes into a pipe the launcher copies into `verify.log`, so it holds
-    no descriptor to the log (measured on 2026-12-22: `cat`, `node` and `/usr/bin/python3`
+    pass a command ended by replacing its work folder records a `check:work-folders` entry.
+    A command writes into a pipe the launcher copies into `verify.log`, so it holds no
+    descriptor to the log (measured on 2026-12-22: `cat`, `node` and `/usr/bin/python3`
     refuse to write their output into a file they can read).
 67. **The review reads the diff from a file.** Prepare writes `.factory/diff.patch` in the
     review's checkout: at most 200,000 characters of diff in all, 500 files, a line cut at
-    2,000 characters, 300 seconds. What is left out is marked by a line that starts
-    `# withheld: `. The input names the file (`diffFile`); what prepare found is kept as
+    2,000 characters, 300 seconds. What is left out is marked by a line that starts `#
+    withheld: `. The input names the file (`diffFile`); what prepare found is kept as
     `review.json` in the run folder.
 68. **A file is shown whole only when it is.** A file's diff counts as whole only when its
     hunks' line counts equal what `--numstat` says; otherwise it is marked cut.
@@ -1119,21 +1130,22 @@ item holds.
 70. **The review's prepare checks before any run.** A passing verification for the same
     head, the branch still at that head, and the settings and imports at that head. The
     review gets a fresh checkout of the head, in which nothing of the build runs.
-71. **The review's result is checked.** Each `where` and each finding names a file that is
-    in the head's tree or was deleted, and a line from 1 to 10,000,000. A criterion `not
-    met` forbids a `pass`. Blockers in the evidence come first in its input.
+71. **The review's result is checked.** Each finding's `file` must be a file in the head's
+    tree or one the build deleted, and its `line`, when given, a whole number from 1 to
+    10,000,000. A criterion's `where` is checked only as one plain line within its limit. A
+    criterion `not-met` forbids a `pass`. When the review sends the item back, its findings
+    become the build's evidence ordered by severity, blockers first.
 72. **The in-flight limit applies only while build is not off.** With build `off` the
     intake counts what it did in 0.16.0, and `counts.inFlightLimit` is `null`.
 73. **Two rules say who moves a pull request.** `intake.factory_moves` (the factory's to
     merge, not taken over, open, or local while build is `on`) is what the in-flight count
-    and the command line read; `merge.tick_pushes` (build `on`, nothing holding it) is
-    what the step's push and Telegram read.
-74. **Clearing a door reads before it locks.** `intake.door_facts` runs its git outside
-    the write lock; `clear_door` runs none under it, and refuses while the item, as it is
-    or as its finished diff touches, still matches a door. It writes a `door-cleared`
-    event.
-75. **The operator's push records where the item is now.** The push button and `factory
-    pr --open` push the branch and open the pull request (`open_pr`), and `record_pushed`
+    and the command line read; `merge.tick_pushes` (build `on`, nothing holding it) is what
+    the step's push and Telegram read.
+74. **Clearing a door reads before it locks.** `intake.door_facts` runs its git outside the
+    write lock; `clear_door` runs none under it, and refuses while the item, as it is or as
+    its finished diff touches, still matches a door. It writes a `door-cleared` event.
+75. **The operator's push records where the item is now.** The push button and `factory pr
+    --open` push the branch and open the pull request (`open_pr`), and `record_pushed`
     saves it on the item wherever it has moved meanwhile. An "already exists" answer is
     adopted only for a pull request that is open, in the same repository, from the same
     head.
@@ -1148,14 +1160,15 @@ item holds.
     one alert, `merge:<since>`.
 79. **`doctor` shows the build's lines only while build is not `off`.** `verify` is shown
     while build is `off` too, as a note, once a set-up or verification command is set, and
-    `workspace` always, as a note. The `sandbox` line names `MEASURED_CLI` (2.1.327).
+    `workspace` while build is `off` only when a work folder is left over, as a note. The
+    `sandbox` line names `MEASURED_CLI` (2.1.327).
 80. **The measurement kit** is `tests/fixtures/build_sandbox/`: `attempts.txt` (46 steps),
     `measure.py prepare <folder>`, which prints the one `claude` command a person runs,
-    `measure.py listen <folder>` in another terminal for the listener steps, and `measure.py
-    read <stream file>`, which ends `all as measured` or names the steps that differ. It is
-    run after a Claude Code upgrade. Steps 42 to 46 (a local listener, a unix socket, a
-    signal, `defaults`, `launchctl`) are `observe`: nothing in the settings or the hook
-    decides them, so `read` lists them on their own line and they never differ.
+    `measure.py listen <folder>` in another terminal for the listener steps, and
+    `measure.py read <stream file>`, which ends `all as measured` or names the steps that
+    differ. It is run after a Claude Code upgrade. Steps 42 to 46 (a local listener, a unix
+    socket, a signal, `defaults`, `launchctl`) are `observe`: nothing in the settings or
+    the hook decides them, so `read` lists them on their own line and they never differ.
 81. **`/backlog-setup` proposes the build's settings in its own step** (Step 8): the
     verification commands, `workspace.setup` and `protected`. Its finish is Step 9.
 82. **The records and the config are checked by shape.** `core` checks the five records
@@ -1169,9 +1182,9 @@ item holds.
     you, <m> the factory will merge`, `main: behind <remote>/<branch>[ by N commits]
     (<reason>)` and `merge: <reason>`; `--json` adds `prs`, `main` (`sync`, `behind`,
     `unpushed`), `mergeError`, `notNow`, and `counts` (`waiting`, `inFlight`, `limit`,
-    `inFlightLimit`). The events are `stage-not-now`, `built`, `build-blocked`,
-    `verified`, `verify-leftover`, `verify-base-incomplete`, `reviewed`,
-    `sent-back-to-build`, `pr-opened`, `pr-updated`, `pr-refused`, `pr-merge-asked`,
-    `pr-merged`, `pr-closed`, `pr-left`, `pr-sent-back`, `merge-failed`, `main-behind`,
-    `main-updated`, `door-cleared`, `workspace-swept`, `workspace-leftover`,
-    `left-behind-ended` and `item-parked`.
+    `inFlightLimit`). The events are `stage-not-now`, `built`, `build-blocked`, `verified`,
+    `verify-leftover`, `verify-base-incomplete`, `reviewed`, `sent-back-to-build`,
+    `pr-opened`, `pr-updated`, `pr-refused`, `pr-merge-asked`, `pr-merged`, `pr-closed`,
+    `pr-left`, `pr-sent-back`, `merge-failed`, `main-behind`, `main-updated`,
+    `door-cleared`, `workspace-swept`, `workspace-leftover`, `left-behind-ended` and
+    `item-parked`.

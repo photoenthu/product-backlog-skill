@@ -280,13 +280,15 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
 - **Refusals are logged when the reason changes**, not per tick, and a tick that ran
   nothing prints nothing. Both keep the event log and `launchd.log` small; keep it so.
 - **The plist points at the launcher, not at `backlog.py`.** The job runs
-  `~/.claude/product-backlog-factory/tick-v<LAUNCHER_VERSION>.py` (`tick-v1.py`), which picks the copy of `backlog.py`: the one it
-  was installed from if that is outside the plugin cache, else the highest version in the cache.
-  A job installed by 0.13.0 points at `backlog.py` itself; `factory doctor` says to install it again.
-  The plist runs at `ProcessType: Standard` (`TICK_PROCESS_TYPE`, since 0.17.0): a model's run
-  and its commands inherit the job's priority, and `Background` throttles them. Doctor's `launchd` line fails a
-  job installed with any other value and says to install it again. The plist is not the
-  launcher: changing it needs no new `LAUNCHER_VERSION`, and `LAUNCHER_SOURCE` stays as pinned.
+  `~/.claude/product-backlog-factory/tick-v<LAUNCHER_VERSION>.py` (`tick-v1.py`), which
+  picks the copy of `backlog.py`: the one it was installed from if that is outside the
+  plugin cache, else the highest version in the cache. A job installed by 0.13.0 points at
+  `backlog.py` itself; `factory doctor` says to install it again. The plist runs at
+  `ProcessType: Standard` (`TICK_PROCESS_TYPE`, since 0.17.0): a model's run and its
+  commands inherit the job's priority, and `Background` throttles them. Doctor's `launchd`
+  line fails a job installed with any other value and says to install it again. The plist
+  is not the launcher: changing it needs no new `LAUNCHER_VERSION`, and `LAUNCHER_SOURCE`
+  stays as pinned.
 - **Every run is lean** (`factory_runner.py`). `build_argv` always passes
   `--setting-sources project` and `--strict-mcp-config` with an empty MCP config, and
   `scrubbed_env` sets `ENABLE_CLAUDEAI_MCP_SERVERS=false`. A stage that needs a plugin names
@@ -487,12 +489,13 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   so a run follows the newest release. The complexity scale is the execution skills' own:
   triage records `complexity` and decides nothing with it. Do not grow a second model table
   in the factory.
-- **Mode `off` means no handler for the tick** (`factory_stages.switched_on`). `screen` has no
-  mode of its own: `store.stage_mode` gives it the mode of `questions`. Select in mode
-  `off` does nothing and leaves the day unselected, so switching it on takes effect on the
-  next tick. A test that ticks with a mode switched on and no `stages=` or `jobs=` (or no
-  patch of `factory_stages.STAGES` / `JOBS`) asks the real handlers: keep the stage off, or
-  patch the registry on purpose.
+- **Mode `off` means no handler for the tick** (`factory_stages.switched_on`). `screen` has
+  no mode of its own: `store.stage_mode` gives it the mode of `questions`, and `verify` and
+  `review` take `build`'s (`store.FOLLOWS`; the config refuses a `mode` key on them).
+  Select in mode `off` does nothing and leaves the day unselected, so switching it on takes
+  effect on the next tick. A test that ticks with a mode switched on and no `stages=` or
+  `jobs=` (or no patch of `factory_stages.STAGES` / `JOBS`) asks the real handlers: keep
+  the stage off, or patch the registry on purpose.
 - **A launcher commit that git refuses is recorded, never raised.** `factory._commit` returns
   the committer's status and, given the tick's state, sets `state["commitFailed"]` and writes
   one `commit-failed` event when the reason changes; a clean commit clears it. Status, doctor
@@ -704,43 +707,43 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
 - **Where things live.** The build stage, its settings block, the push hook's patterns,
   protected paths, `@` imports, the version check and the settings check are in
   `factory_build.py`; verification in `factory_verify.py`; the review and its diff file in
-  `factory_review.py`; the gates, the pull request's text, the merge step
-  (`tick_step`), the operator's push and send-back, and `pulls` in `factory_merge.py`;
-  work folders, copies, passes, removal, the sweep and left-behind processes in
-  `factory_workspace.py`; commands, the sandbox profile and the process search in
-  `factory_exec.py`; every git and `gh` call in `factory_git.py`; the hook in
-  `factory_hooks/no_push.py`; the prompts in `factory_prompts/build.md` and `review.md`.
-  `factory_stages` imports build, verify and review at its end, and each of them imports
-  `factory_stages` first; none imports `factory.py` at load (they take `NotNow`,
-  `_entered` and the like inside functions). `tests/new_product_backlog_factory_modules_test.py`
-  imports each module alone. Keep it so, or the import cycles come back. `factory_store.INPUT_COPY`
-  (`.factory/input.json`) lives in the store, not in `factory.py`, for the same reason.
+  `factory_review.py`; the gates, the pull request's text, the merge step (`tick_step`),
+  the operator's push and send-back, and `pulls` in `factory_merge.py`; work folders,
+  copies, passes, removal, the sweep and left-behind processes in `factory_workspace.py`;
+  commands, the sandbox profile and the process search in `factory_exec.py`; every git and
+  `gh` call in `factory_git.py`; the hook in `factory_hooks/no_push.py`; the prompts in
+  `factory_prompts/build.md` and `review.md`. `factory_stages` imports build, verify and
+  review at its end, and each of them imports `factory_stages` first; none imports
+  `factory.py` at load (they take `NotNow`, `_entered` and the like inside functions).
+  `tests/new_product_backlog_factory_modules_test.py` imports each module alone. Keep it
+  so, or the import cycles come back. `factory_store.INPUT_COPY` (`.factory/input.json`)
+  lives in the store, not in `factory.py`, for the same reason.
 - **A handler may give more than `spec`, `validate`, `next`.** `prepare` runs after every
-  admission check and may raise `NotNow(check, detail)`, which is never an attempt: `stopped`
-  and `blackout` refuse the tick, any other check sets that stage aside for the tick
-  (`state.notNow`). A stage done by code gives `run` and `limit` instead of `spec`. A run's
-  clock starts after its prepare, and the stop, blackout and SIGTERM checks run again
-  before input is asked. Why: a clone and a set-up take minutes, and a refusal there is
-  not the item's fault.
+  admission check and may raise `NotNow(check, detail)`, which is never an attempt:
+  `stopped` and `blackout` refuse the tick, any other check sets that stage aside for the
+  tick (`state.notNow`). A stage done by code gives `run` and `limit` instead of `spec`. A
+  run's clock starts after its prepare, and the stop, blackout and SIGTERM checks run again
+  before input is asked. Why: a clone and a set-up take minutes, and a refusal there is not
+  the item's fault.
 - **The build is the only stage whose run writes, and its settings are pinned.** It runs
   with six tools and a settings block a test compares with
-  `tests/fixtures/build_sandbox/settings.measured.json`. Change one and you change the other,
-  after measuring again with the kit. The deny rules and the push hook are not what holds:
-  they miss simple variants. What holds is a copy with no remote, no credentials and no
-  network inside the CLI's sandbox, and code's checks on the finished branch. Why: measured
-  on 2026-12-20, rules and hooks alone let pushes through.
-- **A build starts from the remote's `main` in a new copy, every attempt.** A copy is a
-  new repository that fetched one commit (no remote, no alternates, no hard links), with
+  `tests/fixtures/build_sandbox/settings.measured.json`. Change one and you change the
+  other, after measuring again with the kit. The deny rules and the push hook are not what
+  holds: they miss simple variants. What holds is a copy with no remote, no credentials and
+  no network inside the CLI's sandbox, and code's checks on the finished branch. Why:
+  measured on 2026-12-20, rules and hooks alone let pushes through.
+- **A build starts from the remote's `main` in a new copy, every attempt.** A copy is a new
+  repository that fetched one commit (no remote, no alternates, no hard links), with
   folders under a fresh token. Nothing of an earlier attempt is reachable but the evidence
   in `input.json`. Why: a used copy can hold anything a run or a left-behind process put
   there.
 - **No git runs in a copy after a build or a command ran there.** Validate renames the copy
   aside, checks it without git (links, a second name for a file, git's redirect files,
-  growth), then fetches the branch into the main repository with `git-upload-pack
-  --strict` and a full object check: the one git contact with a used copy. The second
-  verification pass and the review get fresh checkouts for the same reason. Validate
-  reads the run folder's `input.json`, never the copy's. Why: git runs hooks, filters and
-  `fsmonitor` from a repository's own config, and a run can write that config.
+  growth), then fetches the branch into the main repository with `git-upload-pack --strict`
+  and a full object check: the one git contact with a used copy. The second verification
+  pass and the review get fresh checkouts for the same reason. Validate reads the run
+  folder's `input.json`, never the copy's. Why: git runs hooks, filters and `fsmonitor`
+  from a repository's own config, and a run can write that config.
 - **The commit is the launcher's, built from the row.** The build's commits are squashed
   into one, `<id>: <name>`, by the main repository's identity; a tree equal to the base is
   a failed attempt. The class, the door, the changed tests and the sizes are recorded from
@@ -748,12 +751,13 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   config.
 - **Verification runs in `sandbox-exec`, with four environment variables.** Writes only in
   the pass's checkout, HOME and TMPDIR; TCP and UDP to this computer only, and never to
-  port 8765 or a port in `<machine folder>/editors/` (an unknown registry closes every local
-  port); unix sockets only under the write folders; no launchd, no Apple events, no
-  pasteboard, no `/bin/launchctl`. Each command line runs under `/bin/sh -c "trap : EXIT;
-  …" sh --session-id <mark>`, so the kill finds it. Every pass gets freshly named folders.
-  Why: a command from the built tree is code nobody reviewed yet, and a local port is how
-  it would reach the editor or the launcher.
+  port 8765 or a port in `<machine folder>/editors/` (an unknown registry closes every
+  local port); unix sockets only under the write folders; no job creation, no opening
+  applications, no Apple events, no pasteboard or preferences service, no `/bin/launchctl`
+  (a program that speaks to launchd directly is not stopped: a stated limit). Each command
+  line runs under `/bin/sh -c "trap : EXIT; …" sh --session-id <mark>`, so the kill finds
+  it. Every pass gets freshly named folders. Why: a command from the built tree is code
+  nobody reviewed yet, and a local port is how it would reach the editor or the launcher.
 - **The home folder is closed, and nothing is opened through a link.** A command reads only
   the folders that hold the tools on `PATH` and what `workspace.read` names; a `TOO_WIDE`
   folder (`~/.local`, `~/.config`, `~/Library` and the like) is never opened or suggested,
@@ -765,46 +769,56 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
 - **Git is asked about a path literally** (`fgit.by_path`: `--literal-pathspecs`, paths as
   stored). A `factory_git` function that hands git a path (it calls `check_path`) may reach
   a process only through a by-path runner; an AST test in
-  `tests/new_product_backlog_factory_git_test.py` refuses any other route. Why: a model chose
-  the file names, and `:(exclude)` or `*` in one would make git answer about other files.
-- **A process left behind is ended.** After a build run, after each pass and in the sweep,
-  `end_left_behind` ends every process whose start-up environment holds that attempt's or
-  pass's `HOME` or `TMPDIR`, and a sandboxed orphan working in its folders, reading each
-  again before each signal, and says so (`left-behind-ended`). That is why every attempt
-  and pass gets its own HOME and TMPDIR.
+  `tests/new_product_backlog_factory_git_test.py` refuses any other route. Why: a model
+  chose the file names, and `:(exclude)` or `*` in one would make git answer about other
+  files.
+- **A process left behind is ended, by two marks.** After a build run (and, through
+  `_recover`, after a tick that died during one), `factory._end_run_left_behind` ends every
+  process whose start-up environment carries that run's `BACKLOG_FACTORY_RUN` value
+  (`factory_runner.RUN_ENV`, which `build_spec` puts in `extraEnv`). After the set-up
+  commands, after each verification pass and in the sweep,
+  `factory_workspace.end_left_behind` ends those whose environment holds that attempt's or
+  pass's `HOME` or `TMPDIR`. Both also end a sandboxed orphan working in the folders, read
+  each process again before each signal, and say so (`left-behind-ended`). Why: a build
+  run's commands get no HOME or TMPDIR of their own, so they are found only by the run's
+  own variable; drop `RUN_ENV` from `extraEnv` and what a build leaves running lives on.
+  Every attempt and pass gets its own HOME and TMPDIR for the same reason.
 - **The review sees what it is given, and says what it was not.** It reads
   `.factory/diff.patch` in a fresh checkout in which nothing runs, at most
   `core.REVIEW_DIFF_MAX` characters; what is cut is marked `# withheld: ` and recorded in
-  `reviewed.withheld`, which makes the pull request a person's (`escalated`). Why: a pass on
-  a diff the reviewer did not see whole is not a review.
+  `reviewed.withheld`, which makes the pull request a person's (`escalated`). A file counts
+  as shown whole (`full`) only when the added and deleted lines in its hunks equal git's
+  numstat for it (`_shown_whole`); anything else is marked cut. Why: a pass on a diff the
+  reviewer did not see whole is not a review.
 - **Protected paths include what instruction files import.** Every `CLAUDE.md`,
-  `CLAUDE.local.md`, `AGENTS.md`, `.claude/**`, CI file and `.gitattributes`, and every file
-  an instruction file imports with `@` (bounded, fail closed), checked in the build's
+  `CLAUDE.local.md`, `AGENTS.md`, `.claude/**`, CI file and `.gitattributes`, and every
+  file an instruction file imports with `@` (bounded, fail closed), checked in the build's
   validate and the review's prepare. Why: a build that edits what its reviewer loads could
   instruct the reviewer.
 - **`rework` bounds the loop.** Verify, review and the operator's send-back return an item
-  to build with evidence (at most 4,000 characters); past `stages.build.maxRework` it
-  parks with that evidence. A re-groom clears build, verify, review and rework, and keeps
-  `pr`.
+  to build with evidence (at most 4,000 characters); past `stages.build.maxRework` it parks
+  with that evidence. A re-groom clears build, verify, review and rework, and keeps `pr`.
 - **The gates are code, in the order of `core.PR_REASONS`.** A gate that cannot be read
   fails and names itself. A check passes by allow-list; `unknown` never merges. Every merge
   waits `SETTLE_MINUTES` (10); no checks needs two readings in two ticks. A base that moved
   since the build is a person's (`base-moved`): its merged tree was never verified.
-- **The intent is saved before the act.** Before `gh pr merge` the row gets
-  `pr.mergeAsked` under the write lock, after checking the row still decides to merge;
+- **The intent is saved before the act.** Before `gh pr merge` the row gets `pr.mergeAsked`
+  under the write lock, after checking the row still decides to merge;
   `--match-head-commit` makes a repeat safe. A merged pull request with that head is the
   factory's; any other is the operator's.
 - **No network call is made while the write lock is held.** Push, fetch and `gh` happen
   first; each row write then takes the lock once and checks the item is still at `merge`
   since the same moment. Status counts unpushed commits outside every lock, with 2 seconds
-  for git (`UNPUSHED_SECONDS`); `intake.door_facts` runs its git before `clear_door` takes the lock. Why: the editor
-  waits on that lock.
-- **`gh` always gets `--repo` and runs in `/`.** It never runs git in the operator's
-  checkout. Only github.com remotes get a pull request. Only a pull request the launcher
-  opened, against `pr.base`, from the same repository and not a draft, is merged by it;
-  anything else is taken over. `merge.pr_fact` is the strict check on a pull request's
-  number and its github.com address, made before either is stored or shown; that address
-  is the only link a Telegram message carries.
+  for git (`UNPUSHED_SECONDS`); `intake.door_facts` runs its git before `clear_door` takes
+  the lock. Why: the editor waits on that lock.
+- **Every `gh pr` call names `--repo`, and every `gh` call runs in `/`.** So `gh` never
+  runs git in the operator's checkout (doctor's `gh auth status` and `gh repo view <slug>`
+  name no `--repo`: the first has no repository, the second names it as its argument). Only
+  github.com remotes get a pull request. Only a pull request the launcher opened, against
+  `pr.base`, from the same repository and not a draft, is merged by it; anything else is
+  taken over. `merge.pr_fact` is the strict check on a pull request's number and its
+  github.com address, made before either is stored or shown; that address is the only link
+  a Telegram message carries.
 - **Only `factory/` branches are pushed, never `main`.** `fgit.push` refuses any other name
   before git is called. Local `main` is brought up by `fgit.sync_main`: a fast-forward, or
   with `git.sync: merge` a real merge, which git refuses while anything is staged; a merge
@@ -823,37 +837,39 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   `whyWords` come ready-made from `factory_merge.pulls`, so the tab never shows a button
   that always fails; the tab decides nothing. "Needs you" lists only the operator's pull
   requests. `backlog.REVIEW_WORDS` and the tab's `fxPullRows` say the same words
-  (`PullRequestWordingTest`). `factory leave` drops `pr` and deletes nothing on GitHub or locally (a
-  `pr-left` event names what was left). The in-flight limit (`select.inFlight`) applies only
-  while build is not `off`.
-- **Telegram says a pull request is the operator's once per stay** (`pr:<item>:<since>`), with
-  no buttons; a standing merge fault is one alert (`merge:<since>`).
+  (`PullRequestWordingTest`). `factory leave` drops `pr` and deletes nothing on GitHub or
+  locally (a `pr-left` event names what was left). The in-flight limit (`select.inFlight`)
+  applies only while build is not `off`.
+- **Telegram says a pull request is the operator's once per stay** (`pr:<item>:<since>`),
+  with no buttons; a standing merge fault is one alert (`merge:<since>`).
 - **Five guards keep tests off the real world.** `BACKLOG_FACTORY_WORK_DIR` and
-  `BACKLOG_FACTORY_TMP_DIR` (work folders and temporary folders: `support.temporary_work_dir`
-  sets both), `BACKLOG_FACTORY_GH_BINARY` (a fake `gh`: `support.planned_gh`, `gh_calls`),
-  remotes that must be local paths while `BACKLOG_FACTORY_NO_REAL_RUNS` is set, and
-  `BACKLOG_FACTORY_MACHINE_DIR` as before. With `NO_REAL_RUNS` set, the real `gh` and a
-  remote that is not a local path are refused. Tests that start `ps` or `sandbox-exec` use
-  `requires_ps` and `requires_sandbox` from `tests/support.py`, which skip and say so where
-  neither can start (inside a sandbox).
+  `BACKLOG_FACTORY_TMP_DIR` (work folders and temporary folders:
+  `support.temporary_work_dir` sets both), `BACKLOG_FACTORY_GH_BINARY` (a fake `gh`:
+  `support.planned_gh`, `gh_calls`), remotes that must be local paths while
+  `BACKLOG_FACTORY_NO_REAL_RUNS` is set, and `BACKLOG_FACTORY_MACHINE_DIR` as before. With
+  `NO_REAL_RUNS` set, the real `gh` and a remote that is not a local path are refused.
+  Tests that start `ps` or `sandbox-exec` use `requires_ps` and `requires_sandbox` from
+  `tests/support.py`, which skip and say so where neither can start (inside a sandbox).
 - **The isolation test walks one item through all of it**
-  (`tests/new_product_backlog_factory_isolation_test.py`): build, verify, review, a push to a
-  local bare remote, a fake `gh`, a merge, the item shipped and local `main` merged, with
+  (`tests/new_product_backlog_factory_isolation_test.py`): build, verify, review, a push to
+  a local bare remote, a fake `gh`, a merge, the item shipped and local `main` merged, with
   another session's staged, unstaged and untracked files present. It checks after every
   step that those files are as they were, that every path the launcher committed is owned,
   and that only the `factory/` branch was pushed. If it fails, stop and fix it first.
 - **This repository's own job must run from a separate clone before build is switched on
   here.** Doctor's `job` line fails while the job's copy of the code is inside the
   repository it builds. Why: the launcher would run whatever `factory.py` a merge just put
-  on disk.
+  on disk. Add `.claude-plugin/**` to `protected` in this repository's factory config at
+  the same time: it has no `protected` key yet, and a build must not touch the release
+  files.
 - **What was measured while building, and what is unseen.** Measured on this computer with
   no model run: the verification profile's network, socket, device and launchd rules
   (2026-12-20 to 2026-12-22), and a command's output through a pipe (2026-12-22); the
   build's settings on Claude Code 2.1.327 (`factory_build.MEASURED_CLI`). Re-run the kit
   (`tests/fixtures/build_sandbox/measure.py`) after a Claude Code upgrade and move
-  `MEASURED_CLI` only with it. Not yet seen on a real run or the real GitHub: a real build's
-  cost, length and blocked rate; `gh` and `git push` from the launchd job; `fable` headless;
-  kit steps 37 to 40 and 42 to 46; `gh`'s real error texts, JSON fields and
+  `MEASURED_CLI` only with it. Not yet seen on a real run or the real GitHub: a real
+  build's cost, length and blocked rate; `gh` and `git push` from the launchd job; `fable`
+  headless; kit steps 37 to 40 and 42 to 46; `gh`'s real error texts, JSON fields and
   `baseRefOid` after a base moves, and a repository with no checks; a real package install
   under the set-up profile; a linked `.claude`; `@` imports in a headless read-only run; a
   200,000-character diff read by the review. The spec's "Not yet measured" keeps the list.
