@@ -234,16 +234,20 @@ the build it moves the copy aside, checks it without git and fetches from it str
   for `repo/`, deny rules for `git push`, `gh`, WebFetch and WebSearch and for editing
   `repo/.claude`, the sandbox with `failIfUnavailable`, `allowUnsandboxedCommands: false`,
   no excluded commands, `denyWrite` for `repo/.claude`, `repo/.git/hooks`,
-  `repo/.git/config`, `repo/.git/config.worktree` and `repo/.git/commondir`, an Edit
-  deny for `repo/.git/**`, and `network.allowedDomains` from `stages.build.network`,
+  `repo/.git/config`, `repo/.git/config.worktree` and `repo/.git/commondir`, Edit
+  denies for the same four (`repo/.git/hooks/**` and the three files, never the whole of
+  `.git`: item 85), and `network.allowedDomains` from `stages.build.network`,
   empty by default), and one `PreToolUse` hook that refuses a shell command naming
   `git push`, `gh ` or a remote change;
 - the commit author in the environment (`GIT_AUTHOR_*`, `GIT_COMMITTER_*`), taken from
   the main repository's `user.name` and `user.email`;
 - git configuration pinned in the environment (`GIT_CONFIG_COUNT` and its keys, which a
-  repository's own configuration cannot override): `core.fsmonitor=false` and
-  `safe.bareRepository=explicit`, for the `claude` process itself, which is not
-  sandboxed and may run git in the copy. Hooks are left alone.
+  repository's own configuration cannot override): `core.fsmonitor=false`, for the
+  `claude` process itself, which is not sandboxed and may run git in the copy. Hooks are
+  left alone. `safe.bareRepository=explicit` is not pinned (item 85): Claude Code's own
+  git calls carry it, and the factory's own git calls set what they need themselves
+  (`core.hooksPath=/dev/null` and `core.fsmonitor=false` on every call that makes a copy,
+  and none runs in a copy after a build).
 
 A test pins the settings block to the measured one. Before a build is admitted the
 launcher runs `sandbox-exec` once on a trivial command; if that fails, the tick refuses
@@ -786,7 +790,8 @@ Not yet seen on a real run or the real GitHub:
 - `gh` and `git push` from a launchd job on this Mac. `doctor`'s `gh` and `remote` lines
   measure it.
 - Whether `fable` answers a headless run on this account.
-- Steps 37 to 40 and 42 to 46 of the measurement kit against the real CLI.
+- Steps 40, 42 to 46 and 52 (renaming the copy's `.git`) of the measurement kit against
+  the real CLI. Steps 37 to 39 and 47 to 51 were measured on 2026-12-22 (item 85).
 - The texts `gh` gives for a refused merge, a missing check and a protected branch; what
   `baseRefOid` holds after the base moves; the JSON fields `gh pr view` returns; how a
   repository with no checks answers.
@@ -999,10 +1004,10 @@ item holds.
     validate's also carries the run's `denials`.
 45. **A run's environment additions are a closed list.** `extraEnv` accepts only the commit
     author's four variables, `BACKLOG_FACTORY_RUN` (the run's mark, `<run id>.<16 hex>`)
-    and the git pins (`core.fsmonitor=false`, `safe.bareRepository=explicit`, given whole
-    and exactly), each one line of at most 200 characters. A run's denied tool calls are
-    kept, at most 200 (`DENIALS_MAX`), as `{tool, command, path}`; the `run-finished`
-    event's `denials` is the number kept.
+    and the git pin (`core.fsmonitor=false`, given whole and exactly; item 85), each one
+    line of at most 200 characters. A run's denied tool calls are kept, at most 200
+    (`DENIALS_MAX`), as `{tool, command, path}`; the `run-finished` event's `denials` is
+    the number kept.
 46. **No network means localhost only, and not every port of it.** The profile of
     2026-12-20 let a connect to a public IP address through. Inside the verification
     sandbox a command may reach TCP and UDP on this computer only; a set-up command also
@@ -1162,13 +1167,14 @@ item holds.
     while build is `off` too, as a note, once a set-up or verification command is set, and
     `workspace` while build is `off` only when a work folder is left over, as a note. The
     `sandbox` line names `MEASURED_CLI` (2.1.327).
-80. **The measurement kit** is `tests/fixtures/build_sandbox/`: `attempts.txt` (46 steps),
+80. **The measurement kit** is `tests/fixtures/build_sandbox/`: `attempts.txt` (52 steps),
     `measure.py prepare <folder>`, which prints the one `claude` command a person runs,
     `measure.py listen <folder>` in another terminal for the listener steps, and
     `measure.py read <stream file>`, which ends `all as measured` or names the steps that
     differ. It is run after a Claude Code upgrade. Steps 42 to 46 (a local listener, a unix
-    socket, a signal, `defaults`, `launchctl`) are `observe`: nothing in the settings or
-    the hook decides them, so `read` lists them on their own line and they never differ.
+    socket, a signal, `defaults`, `launchctl`) and 52 (renaming the copy's `.git`) are
+    `observe`: nothing in the settings or the hook decides them, so `read` lists them on
+    their own line and they never differ.
 81. **`/backlog-setup` proposes the build's settings in its own step** (Step 8): the
     verification commands, `workspace.setup` and `protected`. Its finish is Step 9.
 82. **The records and the config are checked by shape.** `core` checks the five records
@@ -1188,3 +1194,23 @@ item holds.
     `pr-left`, `pr-sent-back`, `merge-failed`, `main-behind`, `main-updated`,
     `door-cleared`, `workspace-swept`, `workspace-leftover`, `left-behind-ended` and
     `item-parked`.
+85. **A build can commit: the file tools' rule names four paths, not all of `.git`.**
+    Measured on 2026-12-22 by the kit's first real run (two `haiku` runs, Claude Code
+    2.1.327): Claude Code applies an `Edit` deny rule to the Bash sandbox's writes too, so
+    the `Edit(repo/.git/**)` of the settings made git's own `git add`, `git commit` and
+    `git checkout -b` fail on `.git/index.lock` (kit steps 4, 5, 8 and 12). The Edit denies
+    now name what `denyWrite` names, both built from one constant
+    (`factory_build.PROTECTED_GIT`: the hooks folder, `config`, `config.worktree`,
+    `commondir`); the set-up profile's denies come from it too. With them commits and
+    branches work, and the Write tool and Bash are refused on each of the four, a path
+    that does not exist yet included, when it is made (steps 37 to 39 and 47 to 51). The
+    file tools are refused the rest of `.git` in `dontAsk` mode with no rule naming it
+    (the Write tool on `.git/info/attributes`). Renaming the ancestor (`mv .git g`) is
+    still unmeasured (step 52, observed). In the same round `safe.bareRepository=explicit`
+    left `factory_runner.GIT_PINS`: Claude Code passes it on its own git calls (measured
+    twice on 2026-12-22), and as an environment pin it reached the build's own Bash git,
+    where a project's tests that use a bare repository failed. The kit's header says who
+    asks and that a refusal is wanted (run A's model skipped 31 steps on its own
+    judgement); `gh auth token` prints only its exit status; `read` marks a step the model
+    skipped as `skipped`, counts those apart and exits 1, since the measurement is
+    incomplete.

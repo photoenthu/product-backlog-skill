@@ -158,6 +158,13 @@ MEASURED_CLI = "2.1.327"
 # The measured block's denyRead; the command sandbox's hidden list and the
 # items' temporary root follow it (settings).
 MEASURED_DENY_READ = ("~/.config/gh", "~/.ssh", "~/.netrc")
+# The entries of a copy's .git that nothing run in it may write: the hooks
+# folder and the three files git reads configuration from (commondir names a
+# folder whose config git reads). One list for the build's denyWrite and its
+# Edit deny rules (settings), and the set-up's profile (SETUP_DENIED), so
+# they cannot drift apart: a "folder" is denied with all it holds.
+PROTECTED_GIT = (("hooks", "folder"), ("config", "file"), ("config.worktree", "file"),
+                 ("commondir", "file"))
 # The keys of a project's committed .claude/settings.json a build runs
 # beside. A build loads the project's settings (--setting-sources project),
 # merged with its own block, and those could add a hook, an allow rule, an
@@ -1012,17 +1019,24 @@ def settings(repo, cfg, hook_command) -> dict:
     items' folders) and beside the project (other projects' folders). Those
     are the entries there when the block is built: a folder that appears
     later (an item that starts while this build runs) is not covered.
-    denyWrite is the measured three (.claude, .git/hooks and .git/config
-    of the clone), then .git/config.worktree and .git/commondir (git reads
-    configuration from both, and from the folder commondir names), then the
-    temporary root. The measured format took a folder and a file that
-    existed; whether a path that does not exist yet (commondir,
-    config.worktree) is refused when it is made, and whether renaming an
-    ancestor (`mv .git g`) is, are hand trials: the format has no way to say
-    "this name only" for a folder, so .git itself cannot be denied without
-    denying every write under it. The file tools are denied the whole of
-    .git (Edit(/R/.git/**), the measured form of the .claude rule): a build
-    never edits .git with them.
+    denyWrite is .claude, then PROTECTED_GIT under the clone's .git (the
+    measured three were .claude, .git/hooks and .git/config; git reads
+    configuration from config.worktree and commondir too, and from the
+    folder commondir names), then the temporary root. The file tools get
+    an Edit deny rule for .claude (the measured form) and for each entry of
+    PROTECTED_GIT (Edit(/R/.git/hooks/**) for the folder, Edit(/R/.git/<name>)
+    for a file), and nothing wider. Measured on 2026-12-22 (the kit's first
+    real run): an Edit deny rule closes the path to Bash too, so the
+    Edit(/R/.git/**) this block once had made git add, commit and checkout
+    -b fail on .git/index.lock; with the four entries named, commits work
+    and the Write tool and Bash are refused on each, a path that does not
+    exist yet (commondir, config.worktree, the hooks folder) included, when
+    it is made. The file tools are refused the rest of .git in dontAsk mode
+    anyway (the Write tool on .git/info/attributes was denied with no rule
+    naming it). Whether renaming an ancestor (`mv .git g`) is refused is
+    still unmeasured: the format has no way to say "this name only" for a
+    folder, so .git itself cannot be denied without denying every write
+    under it, git's own included.
 
     Not one rule for the whole work root: the format, as measured, has
     denyRead and denyWrite and no rule that opens a folder again inside a
@@ -1052,6 +1066,7 @@ def settings(repo, cfg, hook_command) -> dict:
                          (work, os.path.basename(project))):
         deny_read += _others(folder, mine)
     deny_read = list(dict.fromkeys(deny_read))
+    git = [(f"{real}/.git/{name}", kind) for name, kind in PROTECTED_GIT]
     return {
         "permissions": {
             "defaultMode": "dontAsk",
@@ -1060,7 +1075,9 @@ def settings(repo, cfg, hook_command) -> dict:
             "blockWritesOutsideWorkingDirectories": True,
             "allow": [f"Edit(/{real}/**)", f"Read(/{real}/**)"],
             "deny": ["Bash(git push *)", "Bash(gh *)", "WebFetch", "WebSearch",
-                     f"Edit(/{real}/.claude/**)", f"Edit(/{real}/.git/**)"],
+                     f"Edit(/{real}/.claude/**)",
+                     *(f"Edit(/{path}/**)" if kind == "folder" else f"Edit(/{path})"
+                       for path, kind in git)],
         },
         "sandbox": {
             "enabled": True,
@@ -1069,8 +1086,7 @@ def settings(repo, cfg, hook_command) -> dict:
             "allowUnsandboxedCommands": False,
             "excludedCommands": [],
             "filesystem": {
-                "denyWrite": [f"{real}/.claude", f"{real}/.git/hooks", f"{real}/.git/config",
-                              f"{real}/.git/config.worktree", f"{real}/.git/commondir", tmp],
+                "denyWrite": [f"{real}/.claude", *(path for path, _ in git), tmp],
                 "denyRead": deny_read,
             },
             "network": {"allowedDomains": list(cfg["stages"]["build"]["network"])},
@@ -1204,7 +1220,7 @@ def build_spec(item, cfg, result_path, ctx) -> dict:
     dead tick (factory._end_run_left_behind, factory._recover),
     and the git pins (factory_runner.git_pins_env): the claude process is
     not sandboxed and may run git in the copy, whose own configuration then
-    cannot name an fsmonitor command or have a bare repository found."""
+    cannot name an fsmonitor command."""
     backlog = ctx["backlog_path"]
     repo = os.path.realpath(ws.attempt_paths(backlog, item["id"], ws.new_token())["repo"])
     limits = cfg["stages"]["build"]["byComplexity"][level(item, cfg)]
@@ -1560,8 +1576,8 @@ LINKS_UNREAD = ("the base's symbolic links could not be read ({why}): remove som
 # profile's deny_write): what the build's own claude process loads (.claude)
 # or what git run there reads (hooks, and configuration: commondir names a
 # folder whose config git reads, which is how a planted filter once ran).
-SETUP_DENIED = ((".claude", "subpath"), (".git/hooks", "subpath"), (".git/config", "literal"),
-                (".git/config.worktree", "literal"), (".git/commondir", "literal"))
+SETUP_DENIED = ((".claude", "subpath"),) + tuple(
+    (f".git/{name}", "subpath" if kind == "folder" else "literal") for name, kind in PROTECTED_GIT)
 SETUP_DENIED_NOTE = "Set-up commands may not write the copy's git configuration or .claude."
 SETUP_UNUSABLE = ("a set-up write folder or its sandbox profile could not be used (a work root "
                   "path holding a quote or a backslash, or a folder replaced by a link): "

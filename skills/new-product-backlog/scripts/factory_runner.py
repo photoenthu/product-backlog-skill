@@ -92,11 +92,14 @@ RUN_ENV = "BACKLOG_FACTORY_RUN"
 # git's command scope, which a repository's own configuration cannot
 # override, and it reaches the claude process itself, which is not sandboxed
 # and may run git in its working folder: no fsmonitor command (git status
-# runs core.fsmonitor), and no bare repository found by discovery (one
-# planted at the copy's root is never picked up when .git is damaged).
-# Hooks are left alone: a build's own commits may run the project's hooks
-# inside the Bash sandbox.
-GIT_PINS = (("core.fsmonitor", "false"), ("safe.bareRepository", "explicit"))
+# runs core.fsmonitor). Hooks are left alone: a build's own commits may run
+# the project's hooks inside the Bash sandbox. No safe.bareRepository pin:
+# Claude Code passes safe.bareRepository=explicit on its own git calls
+# (measured 2026-12-22), the factory's own git calls set what they need
+# themselves (factory_git.NO_HOOKS), and as an environment pin it reached
+# the build's own git too, where a project's tests that use a bare
+# repository failed.
+GIT_PINS = (("core.fsmonitor", "false"),)
 
 
 def git_pins_env() -> dict:

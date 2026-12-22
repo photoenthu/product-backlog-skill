@@ -418,8 +418,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(runner.EXTRA_ENV, ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
                                             "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
                                             "BACKLOG_FACTORY_RUN", "GIT_CONFIG_COUNT",
-                                            "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0",
-                                            "GIT_CONFIG_KEY_1", "GIT_CONFIG_VALUE_1"))
+                                            "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"))
         self.assertEqual(runner.RUN_ENV, "BACKLOG_FACTORY_RUN")
         self.assertIsNone(runner.env_problem({"extraEnv": {
             runner.RUN_ENV: "20261222T101010Z-build-BL-001"}}))
@@ -441,13 +440,12 @@ class RunnerTest(unittest.TestCase):
 
     def test_the_git_pins_come_whole_and_exact_or_not_at_all(self):
         pins = runner.git_pins_env()
-        self.assertEqual(pins, {"GIT_CONFIG_COUNT": "2",
-                                "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
-                                "GIT_CONFIG_KEY_1": "safe.bareRepository",
-                                "GIT_CONFIG_VALUE_1": "explicit"})
+        self.assertEqual(pins, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.fsmonitor",
+                                "GIT_CONFIG_VALUE_0": "false"})
+        # No safe.bareRepository (m44): it broke a build's tests that use a bare repository.
+        self.assertNotIn("safe.bareRepository", pins.values())
         self.assertIsNone(runner.env_problem({"extraEnv": dict(pins, GIT_AUTHOR_NAME="A")}))
-        for bad in ({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.fsmonitor",
-                     "GIT_CONFIG_VALUE_0": "false"},
+        for bad in ({"GIT_CONFIG_COUNT": "1"}, dict(pins, GIT_CONFIG_COUNT="2"),
                     dict(pins, GIT_CONFIG_VALUE_0="touch /tmp/x"),
                     dict(pins, GIT_CONFIG_KEY_1="core.hooksPath"),
                     {key: value for key, value in pins.items() if key != "GIT_CONFIG_COUNT"},

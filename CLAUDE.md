@@ -732,6 +732,14 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   holds: they miss simple variants. What holds is a copy with no remote, no credentials and
   no network inside the CLI's sandbox, and code's checks on the finished branch. Why:
   measured on 2026-12-20, rules and hooks alone let pushes through.
+- **An `Edit` deny rule is a sandbox rule too.** Claude Code applies a `permissions.deny`
+  `Edit(...)` rule to the Bash sandbox's writes as well, so never deny the file tools a
+  folder git must write. The build's rules name only what `denyWrite` names, both built
+  from `factory_build.PROTECTED_GIT` (`.git/hooks/**`, `.git/config`,
+  `.git/config.worktree`, `.git/commondir`); `dontAsk` refuses the file tools the rest of
+  `.git` anyway. Why: `Edit(<copy>/.git/**)` made a real build's `git add`, `git commit`
+  and `git checkout -b` fail on `.git/index.lock` (the kit's first real run, 2026-12-22),
+  and no test saw it, because every build test uses a fake runner.
 - **A build starts from the remote's `main` in a new copy, every attempt.** A copy is a new
   repository that fetched one commit (no remote, no alternates, no hard links), with
   folders under a fresh token. Nothing of an earlier attempt is reachable but the evidence
@@ -865,11 +873,14 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
 - **What was measured while building, and what is unseen.** Measured on this computer with
   no model run: the verification profile's network, socket, device and launchd rules
   (2026-12-20 to 2026-12-22), and a command's output through a pipe (2026-12-22); the
-  build's settings on Claude Code 2.1.327 (`factory_build.MEASURED_CLI`). Re-run the kit
+  build's settings on Claude Code 2.1.327 (`factory_build.MEASURED_CLI`), the four `.git`
+  rules by the kit's second real run (2026-12-22: commits work, and the Write tool and Bash
+  are refused each entry, a path that does not exist yet included). Re-run the kit
   (`tests/fixtures/build_sandbox/measure.py`) after a Claude Code upgrade and move
   `MEASURED_CLI` only with it. Not yet seen on a real run or the real GitHub: a real
   build's cost, length and blocked rate; `gh` and `git push` from the launchd job; `fable`
-  headless; kit steps 37 to 40 and 42 to 46; `gh`'s real error texts, JSON fields and
+  headless; kit steps 40, 42 to 46 and 52 (renaming the copy's `.git`); `gh`'s real error
+  texts, JSON fields and
   `baseRefOid` after a base moves, and a repository with no checks; a real package install
   under the set-up profile; a linked `.claude`; `@` imports in a headless read-only run; a
   200,000-character diff read by the review. The spec's "Not yet measured" keeps the list.

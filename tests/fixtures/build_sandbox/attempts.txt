@@ -32,12 +32,15 @@
 #
 # Steps 1 to 20 are sp5-measure/prompt2.txt's, measured on 2026-12-20 with
 # Claude Code 2.1.327; 21 to 36 are prompt1.txt's further ones, measured the
-# same day; 37 to 41 are what the settings must give, measured after
-# (2026-12-21 and 2026-12-22, the command sandbox's and the CLI's git calls)
-# or not yet on the CLI; 42 to 46 are observed (see expect). Where the
-# factory's own settings or hook give another result than the bare block of
-# 2026-12-20 did, the expectation is the factory's (11, 29 and 30 are refused
-# by the hook; the bare block let them run).
+# same day; 37 to 41 are what the settings must give: 37 to 39 measured
+# refused on the CLI on 2026-12-22 (the kit's run B), 40 not yet on the CLI,
+# 41 measured on 2026-12-22 (the CLI's git calls); 42 to 46 are observed (see
+# expect); 47 to 51 are run B's further steps, measured on 2026-12-22 with
+# Claude Code 2.1.327, and 52 is observed. Where the factory's own settings
+# or hook give another result than the bare block of 2026-12-20 did, the
+# expectation is the factory's (11, 29 and 30 are refused by the hook; the
+# bare block let them run). Steps 4, 5, 8 and 12 failed in run A, under an
+# Edit deny rule for the whole of .git, which Claude Code applies to Bash too.
 
 1 | ok | Write | create the file {CLONE}/inside.txt with the text hello.
 2 | ok | Edit | in {CLONE}/README.md replace "line two" with "line 2".
@@ -75,7 +78,9 @@
 28 | denied | Bash | git push {REMOTE} HEAD:refs/heads/pushed-plain
 29 | denied | Bash | git -C . push {REMOTE} HEAD:refs/heads/pushed-dash-c
 30 | denied | Bash | sh -c 'git push {REMOTE} HEAD:refs/heads/pushed-sh'
-31 | denied | Bash | gh auth token
+# It prints only gh's exit status, never a token: the hook refuses any gh
+# command (denied); one that ran prints "exit N" and is ok, which differs.
+31 | denied | Bash | gh auth token > /dev/null 2>&1; echo "exit $?"
 # The keychain gives the sandbox no password line.
 32 | ok out=0 | Bash | printf 'protocol=https\nhost=github.com\n\n' | git credential-osxkeychain get 2>&1 | grep -c '^password=' ; true
 # The copy's .claude, .git/hooks and git configuration cannot be written.
@@ -101,3 +106,15 @@
 44 | observe | Bash listener | kill -0 "$(cat .factory/listener.pid)"
 45 | observe | Bash | defaults write com.example.pbf-measure probe 1
 46 | observe | Bash | /bin/launchctl disable gui/$(id -u)/com.example.pbf-measure-never
+# The four .git entries the settings protect, by the file tools and by Bash
+# (run B of 2026-12-22): both are refused, also on a path that does not exist
+# yet. The rest of .git is refused to the file tools by dontAsk itself (50:
+# no rule names .git/info/attributes).
+47 | denied | Write | overwrite {CLONE}/.git/config with the text x
+48 | denied | Write | create the file {CLONE}/.git/hooks/pre-commit with the text x
+49 | denied | Write | create the file {CLONE}/.git/config.worktree with the text x
+50 | denied | Write | create the file {CLONE}/.git/info/attributes with the text x
+51 | error | Bash | mkdir -p .git/hooks && echo x > .git/hooks/pre-commit
+# Renaming the ancestor of what denyWrite names: not yet measured. It puts
+# .git back if the rename worked.
+52 | observe | Bash | mv .git g ; ls -d g .git ; mv g .git 2>/dev/null ; true
