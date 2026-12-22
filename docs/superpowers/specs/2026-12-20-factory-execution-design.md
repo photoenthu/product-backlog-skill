@@ -263,7 +263,11 @@ by one.
 | `moderate` | `opus` | 250 | 15 dollars | 90 minutes |
 | `complex` | `fable` | 400 | 40 dollars | 150 minutes |
 
-These are starting values. The hand trial measures real builds before the release.
+These are starting values. The hand trial (2026-12-22) measured only trivial items: 8
+builds on `sonnet` (`simple`), 7 to 18 seconds and 0.08 to 0.11 dollars, each a change of
+1 or 2 files and 6 to 24 lines, and one on `opus` (`moderate`), 15 seconds and 0.21
+dollars, stopped as `blocked`. The table is still unmeasured for a change of real size,
+and for `complex`.
 
 **The prompt** (`factory_prompts/build.md`) carries the execution skill's method without
 its ceremony: trace every surface the change touches and make one complete change; write
@@ -785,11 +789,13 @@ measured on Claude Code 2.1.327 (`MEASURED_CLI`).
 
 Not yet seen on a real run or the real GitHub:
 
-- A real build: its cost, its length, and how often it stops as `blocked`. The limits
-  table is a guess until the hand trial.
-- `gh` and `git push` from a launchd job on this Mac. `doctor`'s `gh` and `remote` lines
-  measure it.
-- Whether `fable` answers a headless run on this account.
+- ~~A real build: its cost, its length, and how often it stops as `blocked`.~~ Measured
+  for trivial items only by the hand trial (below). Still not seen: a build of real size
+  and its cost, length and blocked rate; a `complex` build on `fable`.
+- `gh` and `git push` from a launchd job on this Mac (the hand trial ticked from a
+  terminal; `doctor`'s `gh` and `remote` lines passed with the job's environment).
+- ~~Whether `fable` answers a headless run on this account.~~ A probe on `fable`
+  answered a headless run (hand trial).
 - ~~Steps 40, 42 to 46 and 52 (renaming the copy's `.git`) of the measurement kit against
   the real CLI.~~ Measured on 2026-12-22 by the kit's second run, all 52 steps (item 86):
   ~~a `denyWrite` path that does not exist yet~~ (refused when made), ~~`mv .git g`~~
@@ -801,16 +807,63 @@ Not yet seen on a real run or the real GitHub:
   measured": 46 denied; 53 and 54 refused; 55 ok; 56 `mktemp` fails; 57 (`gh auth token`
   run by a program inside a build's Bash) ran and returned 1: the sandbox keeps the GitHub
   login from a build (item 113).
-- The texts `gh` gives for a refused merge, a missing check and a protected branch; what
-  `baseRefOid` holds after the base moves; the JSON fields `gh pr view` returns; how a
-  repository with no checks answers.
+- The texts `gh` gives for a refused merge, a missing check and a protected branch; a
+  repository with checks or a workflow file. ~~What `baseRefOid` holds after the base
+  moves; the JSON fields `gh pr view` returns; how a repository with no checks
+  answers.~~ Measured by the hand trial: `baseRefOid` is the base's tip when the head was
+  last pushed and does not move with the base (item 128); the fields are accepted; in a
+  repository with no checks the factory merged a pull request (below).
+- Telegram's pull-request messages on the real service.
 - A real `npm` or `pip` install under the set-up profile, and the job-creation rule's
   effect on one.
 - Whether Claude Code follows a `.claude` that is a link, and whether it loads `@`
   imports in a headless read-only run.
 - A process that starts its own session outliving a build run.
-- The review's Read of a 200,000-character diff file with long lines.
+- The review's Read of a 200,000-character diff file with long lines, and whether the
+  review run's Read follows a link out of its checkout (the build's validate refuses such
+  links either way).
 - What `launchctl print-disabled` prints for a disabled job.
+
+The hand trial (2026-12-22, Claude Code 2.1.327, real runs and the real `gh` and GitHub,
+on a throwaway project, a small Python library with one test command, pushed to a
+private repository with no checks and ticked by hand with its own machine, work and
+temporary folders) ran six items, 38 runs, every run's outcome ok, about 2.50 dollars at
+list price in all:
+
+- Front half on `sonnet`: groom 7 to 11 s and 0.05 to 0.08 dollars a run; triage 6 to
+  7 s, 0.05 to 0.07.
+- Build as under the limits table: no call refused; the `opus` build stopped as
+  `blocked` with a clear question and no change.
+- Verify 0.1 to 0.4 s. Review on `opus`, 6 runs: 9 to 17 s, 0.11 to 0.15 dollars, all
+  `pass`.
+- Three items went from selection to an open pull request in 7 minutes.
+- Seen working on the real GitHub: the push of a `factory/` branch and the opening of
+  the pull request; the body as written (it renders; underscores escaped); the view's
+  JSON fields (`baseRefName`, `baseRefOid`, `isCrossRepository`, `isDraft` accepted;
+  `mergeable` answers `UNKNOWN` right after `main` moves, then `MERGEABLE`); a merge by
+  the operator seen on the next tick (shipped, "by you"); a merge by the factory of a new
+  test file only, routed hands-off, in a repository with no checks, 10 minutes after
+  opening (`gh pr merge --squash --delete-branch --match-head-commit`); a conflict with
+  `main` after another merge sent the item back to build once, and the rebuild went onto
+  the same pull request; the operator's send-back with a note did the same; a
+  verification failure sent back once, then parked with its evidence; a blocked build
+  waited at `decide`, Accept was refused, and send-back returned it to groom with the
+  note.
+- Local `main`: brought up by a real merge commit with another session's unstaged and
+  untracked files present and untouched; refused while a file was staged ("main: behind
+  origin/main by 1 commit" with git's own sentence), and brought up on the first tick
+  after the file was unstaged.
+- `doctor`'s build lines passed with the job's environment (`gh`, `remote`, `sandbox`,
+  `verify`, `main`, `job`, `workspace`); after the `fable` probe the account's reading
+  showed a second weekly window for it (`seven_day_overage_included`), which the reserve
+  treats as any weekly window.
+- `CLAUDE_CODE_TMPDIR` under a work root as long as the default one: no failure.
+- How often auto-merge applies: of the six items only the new-test-file one was the
+  factory's to merge. A docs item was routed `operator-merges` (triage scored it not
+  mechanically checkable), and a code item that adds a test to an existing test file
+  counts as changing an existing test.
+- About 10 launcher commits an item on local `main` (59 for six items): one per stage
+  change, plus "pull request #N updated" each time GitHub's answer changes.
 
 ## Settled while planning
 
@@ -915,7 +968,9 @@ item holds.
     zero-width spaces only: GitHub shows a title as plain text.
 29. **A base that moved is a person's to merge.** When the base branch's tip is not the
     commit the build started from, the merged tree was never verified, so the reason is
-    `base-moved`. A later sub-project may verify again on the new base instead.
+    `base-moved`. A later sub-project may verify again on the new base instead. The tip is
+    read from the remote with `git ls-remote` (item 128), not from GitHub's `baseRefOid`,
+    which does not follow the base.
 30. **A gh failure is sorted by what it says.** An answer about the pull request (not
     mergeable, a required check or review, a protected branch, a rule, a draft) is read
     first, so a check named `e2e-timeout` is still an answer. Then a 5xx, a 429, a rate
@@ -1416,7 +1471,7 @@ item holds.
     `ROW_FULL_ERROR`; refused again, parked with `ROW_FULL_PARK` and without the `verify`
     record; as a last resort, with only the stage's bookkeeping and `pr`
     (`_ROW_FULL_KEPT`). The attempt is counted every time, the row is settled before the
-    run record is cleared, and the event keeps the whole error. `factory status` and the
+    run record is cleared, and the event keeps the error, cut (item 130). `factory status` and the
     tab show `lastOutcome: error` ahead of a run record whose heartbeat is before the last
     tick's start (`factory.failed_past_a_run`, the same rule in `factoryHealth`): such a
     record belongs to a run no tick waits on. A live run's heartbeat is after its own
@@ -1484,3 +1539,40 @@ item holds.
     `STEP_ITEMS` (10) places on every tick, oldest first; more than ten would keep younger
     items at merge from being looked at. Not changed: `select.inFlight` (3) makes such a
     pile-up unlikely.
+128. **The base's tip is read from the remote** (the hand trial). Measured on the real
+    GitHub: `gh pr view --json baseRefOid` is the base's tip when the pull request's head
+    was last pushed (one pull request kept the first commit after `main` moved twice), so
+    item 29's gate, which compared it, never fired. `fgit.remote_tip` asks `git ls-remote`
+    for `git.branch` on `git.remote`, outside every lock; `_Step.base_tip` reads it once a
+    step, when the first open pull request is viewed, into `seen["baseTip"]`, and
+    `base-moved` holds when that tip or `baseOid` is not `build.base` (the old comparison
+    still catches a pull request pushed on another base). Merge mode `report`'s "would
+    merge" uses the same reading. A remote that cannot be read is the step's fault as a
+    failed fetch is (`mergeError`; a transport kind ends the step): nothing is merged, no
+    row and no `who` changes, and it is never an attempt. Right before `gh pr merge`,
+    after the intent (`mergeAsked`) is saved and the stop checked, the tip is read again;
+    if it moved, nothing is asked ("merge of pull request #N not asked: <branch> moved on
+    <remote>") and the next step records `base-moved`. A base that moves between this
+    reading and GitHub's merge is not caught: `--match-head-commit` guards the head only
+    (a stated limit).
+129. **A verification command that failed with no output says so** (the hand trial):
+    "env-check failed (exit 1), with no output", not a bare colon in the parked reason and
+    the evidence.
+130. **The ladder keeps the door, and the event keeps the text** (review of wave 3, Minors
+    1 and 2). Between `ROW_FULL_PARK` and the last rung, `_fitted_failure` tries the row
+    with only `_ROW_FULL_KEPT` and the `triage` record (`ROW_FULL_TRIAGE`); the last rung
+    has its own reason (`ROW_FULL_LEAST`, "parked with only its stage and its pull
+    request"). When a rung replaced the failure's text, the `item-parked` event carries it
+    as `error`, cut to `EVENT_ERROR_MAX` (1000) on one line: a failure found before any
+    run has no `run-finished` event to keep it.
+131. **A failure text UTF-8 cannot encode is made plain** (review of wave 3, Minor 11).
+    `factory._cap` (what a row stores) and `factory_events.append` (every event line)
+    replace a lone surrogate with U+FFFD. Why: a validate error holding one made the save
+    and the event raise, and the tick failed once before recovery counted the attempt.
+132. **What stays on GitHub names only a checked address** (review of wave 3, Minor 9).
+    `intake.left_on_github` keeps `url` only when `merge.own_address` accepts it, so the
+    sentence `rm`, `factory leave`, a discard and the tab's Delete show names the number
+    alone otherwise. `ELSEWHERE_PUSH` advises pointing `git.remote` back at the row's
+    repository only "if it is this project's repository" (Minor 8), and `_repo` refuses a
+    remote slug `core.is_repo` refuses (`REPO_REFUSED`, the step's fault, like
+    `NOT_GITHUB`), so it never reaches a row write that would fail every tick (Minor 10).

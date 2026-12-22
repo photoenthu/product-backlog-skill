@@ -238,10 +238,15 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   or status goes back to saying "idle" (or "running") while every tick fails.
 - **A failed attempt always fits its row** (`_fitted_failure`). At the 64 KiB bound its
   `lastError` becomes `ROW_FULL_ERROR`; refused again, the item is parked with
-  `ROW_FULL_PARK` and without its `verify` record; last, with only `_ROW_FULL_KEPT`. The
-  attempt is counted every time and the row settled before the run record is cleared.
-  Why: the refused write left the run record, and every later tick failed in recovery,
-  the queue behind the item, the merge step and Telegram included (re-review C-1).
+  `ROW_FULL_PARK` and without its `verify` record; then with only `_ROW_FULL_KEPT` and its
+  `triage` record (the recorded door, `ROW_FULL_TRIAGE`); last, with only `_ROW_FULL_KEPT`
+  (`ROW_FULL_LEAST`). Each rung's reason says what it dropped, and an `item-parked` event
+  written on a rung carries the original text as `error` (one line, `EVENT_ERROR_MAX`).
+  The attempt is counted every time and the row settled before the run record is cleared.
+  `_cap` and `events.append` replace a lone surrogate with U+FFFD, so a text UTF-8 cannot
+  encode fails neither the save nor the event. Why: the refused write left the run
+  record, and every later tick failed in recovery, the queue behind the item, the merge
+  step and Telegram included (re-review C-1).
 - **Stop and resume do not take the write lock** (server routes and CLI). `factory.stop`
   can wait `KILL_GRACE_SECONDS` for a run to end, and neither writes the backlog. `resume`
   takes the tick lock (briefly, and only when a hold needs clearing), because the hold is in
@@ -887,7 +892,15 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
 - **The gates are code, in the order of `core.PR_REASONS`.** A gate that cannot be read
   fails and names itself. A check passes by allow-list; `unknown` never merges. Every merge
   waits `SETTLE_MINUTES` (10); no checks needs two readings in two ticks. A base that moved
-  since the build is a person's (`base-moved`): its merged tree was never verified.
+  since the build is a person's (`base-moved`): its merged tree was never verified. The
+  base's tip comes from the remote (`fgit.remote_tip`, `git ls-remote`, outside every
+  lock): `_Step.base_tip` reads it once a step, when the first open pull request is
+  viewed, into `seen["baseTip"]`, and again right before `gh pr merge`; a tip that moved
+  there stops the merge, and the next step records `base-moved`. `baseOid` must match as
+  well. A remote that cannot be read ends the step (`mergeError`), changes no row and
+  merges nothing. Why: GitHub's `baseRefOid` is the base's tip when the head was last
+  pushed, not now (hand trial, 2026-12-22), so the gate never fired on it alone. A base
+  that moves between the last reading and GitHub's merge is not caught (stated limit).
 - **The intent is saved before the act.** Before `gh pr merge` the row gets `pr.mergeAsked`
   under the write lock, after checking the row still decides to merge;
   `--match-head-commit` makes a repeat safe. A merged pull request with that head is the
@@ -913,17 +926,20 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   most `core.REPO_MAX`). `record_open` and `record_pushed` write it; for an older row
   `opened_in` reads it from `pr.url` when `pr_fact` passes, else the remote's slug at the
   next view is written silently. `core.is_repo` holds `pr.repo` to owner/name in
-  `REPO_PATTERN` (the schema has the pattern), and the step's line goes through
+  `REPO_PATTERN` (the schema has the pattern), `_repo` refuses a remote slug it would
+  refuse (`REPO_REFUSED`, the step's fault), and the step's line goes through
   `store.one_line`. While `git.remote` names another repository, nothing is viewed,
   pushed or merged for it: the row is the operator's with `repo-changed` (`_elsewhere`,
   one `pr-updated` event), doctor's `remote` line fails naming the item, and the
-  operator's push (`open_pr`) is refused with `ELSEWHERE_PUSH`. Put back, an open record
+  operator's push (`open_pr`) is refused with `ELSEWHERE_PUSH` (which advises pointing the
+  remote back only "if {where} is this project's repository": the row names it). Put back, an open record
   gets its reasons at the next view and a local one loses `repo-changed` at the next step
   (`_returned`). A repository renamed or transferred on GitHub holds every item with a
   pull request so once the remote is updated (a stated limit: `factory leave`, then mark
-  it shipped by hand). `pulls`, Telegram's `_address` and the shipped artifact take an
-  address only when `own_address` passes (`pr_fact`, and in `pr.repo` when the record
-  has one). No new schema version: 0.16.0 already refuses a version-5 file. Why: a number is only
+  it shipped by hand). `pulls`, Telegram's `_address`, the shipped artifact and
+  `intake.left_on_github` (the sentence `rm`, `leave`, a discard and the tab's Delete
+  show) take an address only when `own_address` passes (`pr_fact`, and in `pr.repo` when
+  the record has one); otherwise the number alone. No new schema version: 0.16.0 already refuses a version-5 file. Why: a number is only
   meaningful in its repository, and a remote pointed at a fork would merge someone else's
   pull request #5.
 - **A branch deleted on GitHub is pushed again, by asking first** (`_push`). When the
@@ -1022,25 +1038,28 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   on disk. Add `.claude-plugin/**` to `protected` in this repository's factory config at
   the same time: it has no `protected` key yet, and a build must not touch the release
   files.
-- **What was measured while building, and what is unseen.** Measured on this computer with
-  no model run: the verification profile's network, socket, device and launchd rules
-  (2026-12-20 to 2026-12-22), and a command's output through a pipe (2026-12-22); the
-  build's settings on Claude Code 2.1.327 (`factory_build.MEASURED_CLI`), the four `.git`
-  rules by the kit's second real run (2026-12-22, all 52 steps then: commits work, and the
-  Write tool and Bash are refused each entry, a path that does not exist yet included; a
-  local listener, a unix socket outside the copy, `kill -0`, `defaults write` and
-  `mv .git g` refused; `launchctl disable` worked, now denied as step 46; the shared
-  temporary folder readable), the four denied entries of that folder by a run beside
-  it (run E), and every one of the kit's 57 steps by its fourth run on the final code
-  (2026-12-22, "all as measured": step 46 denied; 53 and 54 refused; 55 ok; 56 `mktemp`
-  fails; 57, `gh auth token` run by a program, ran and returned 1, so the sandbox keeps
-  the GitHub login from a build). Re-run the kit (`tests/fixtures/build_sandbox/measure.py`) after a Claude
-  Code upgrade and move `MEASURED_CLI` only with it. Not yet seen on a real run or the real
-  GitHub: a real build's cost, length and blocked rate; `gh` and `git push` from the
-  launchd job; `fable` headless; `gh`'s real error texts, JSON fields and
-  `baseRefOid` after a base moves, and a repository with no checks; a real package install
-  under the set-up profile; a linked `.claude`; `@` imports in a headless read-only run; a
-  200,000-character diff read by the review. The spec's "Not yet measured" keeps the list.
+- **What was measured while building, and what is unseen.** With no model run: the
+  verification profile's rules (2026-12-20 to 2026-12-22), a command's output through a
+  pipe, and the build's settings on Claude Code 2.1.327 (`factory_build.MEASURED_CLI`),
+  by the kit's real runs (the fourth, on the final code, 2026-12-22: all 57 steps "all
+  as measured"; `launchctl disable` denied as step 46; `gh auth token` from a program
+  returns 1, so the sandbox keeps the GitHub login from a build) and run E beside it (the
+  shared temporary folder's four denied entries). Re-run the kit
+  (`tests/fixtures/build_sandbox/measure.py`) after a Claude Code upgrade and move
+  `MEASURED_CLI` only with it. The hand trial (2026-12-22, real runs, the real `gh` and
+  GitHub, a throwaway project ticked from a terminal, a private repository with no
+  checks: six items, 38 runs, all ok, about 2.50 dollars) measured trivial builds (`sonnet`
+  7 to 18 s, 0.08 to 0.11 dollars; review on `opus` 9 to 17 s), the push, the opening,
+  the view's fields, a merge by the operator and one by the factory, a conflict and a
+  send-back onto the same pull request, local `main` brought up by a real merge (refused
+  while a file was staged), doctor's build lines with the job's environment, `fable`
+  headless, and that `baseRefOid` does not follow the base. Not yet seen: a build of real
+  size and its cost, length and blocked rate; a `complex` build on `fable`; `gh` and
+  `git push` from the launchd job itself; `gh`'s real error texts; a repository with
+  checks or a workflow file; Telegram's pull-request messages on the real service; a real
+  package install under the set-up profile; a linked `.claude`; `@` imports in a headless
+  read-only run; a 200,000-character diff read by the review; whether the review's Read
+  follows a link out of its checkout. The spec's "Not yet measured" keeps the list.
 
 ## `gitsync.py`: commit by explicit path, only ever
 
