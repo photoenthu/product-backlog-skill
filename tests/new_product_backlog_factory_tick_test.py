@@ -5950,9 +5950,12 @@ class CodeStageProcessTest(Sleeper):
         self.work = self.root.parent / (self.root.name + "-work")
         self.work.mkdir()
         self.addCleanup(shutil.rmtree, self.work, True)
+        self.tmp = self.work / "tmp"
+        self.tmp.mkdir()
 
     def command(self, ctx, line="sleep 60"):
-        return factory_exec.run(line, cwd=self.work, env=factory_exec.command_env(self.work),
+        return factory_exec.run(line, cwd=self.work,
+                                env=factory_exec.command_env(self.work, tmp=self.tmp),
                                 timeout=60, log=ctx["runDir"] / "log.txt", mark=ctx["mark"],
                                 on_start=ctx["on_start"], on_heartbeat=ctx["on_heartbeat"],
                                 heartbeat_seconds=0.1)
@@ -6315,9 +6318,12 @@ class CodeStageEndTest(Clocked):
         self.work = self.root.parent / (self.root.name + "-work")
         self.work.mkdir()
         self.addCleanup(shutil.rmtree, self.work, True)
+        self.tmp = self.work / "tmp"
+        self.tmp.mkdir()
 
     def command(self, ctx, line):
-        return factory_exec.run(line, cwd=self.work, env=factory_exec.command_env(self.work),
+        return factory_exec.run(line, cwd=self.work,
+                                env=factory_exec.command_env(self.work, tmp=self.tmp),
                                 timeout=60, log=ctx["runDir"] / "log.txt", mark=ctx["mark"],
                                 on_start=ctx["on_start"], on_heartbeat=ctx["on_heartbeat"],
                                 heartbeat_seconds=0.1)
@@ -6502,6 +6508,8 @@ class CodeStageSigtermTest(Clocked):
         self.work = self.root.parent / (self.root.name + "-work")
         self.work.mkdir()
         self.addCleanup(shutil.rmtree, self.work, True)
+        self.tmp = self.work / "tmp"
+        self.tmp.mkdir()
         previous = factory.install_sigterm()
         self.addCleanup(signal.signal, signal.SIGTERM, previous)
 

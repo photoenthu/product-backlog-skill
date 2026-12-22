@@ -250,19 +250,20 @@ def sandbox_problem(run=subprocess.run):
     return f"sandbox-exec exited {done.returncode}" + (f": {first}" if first else "")
 
 
-def command_env(work, tmp=None) -> dict:
+def command_env(work, *, tmp) -> dict:
     """The whole environment of a command run for the item whose work folder
     is `work`: PATH and LANG from the launcher, HOME inside the work folder
-    (made here), and TMPDIR: `tmp` when given (an existing folder: the
-    item's short one, factory_workspace.paths()["tmp"]), else `work`/tmp
-    (made here)."""
+    (made here), and TMPDIR `tmp`, an existing folder (else ValueError):
+    the item's short one, factory_workspace.ensure_tmp().
+
+    `tmp` is required, with no default inside the work folder: that path is
+    long, and a TMPDIR over about 71 characters breaks multiprocessing and
+    unix sockets (an AF_UNIX path holds 104 bytes), so a caller that forgot
+    it would fail far from here."""
     work = Path(work)
     home = work / "home"
     home.mkdir(parents=True, exist_ok=True)
-    if tmp is None:
-        tmp = work / "tmp"
-        tmp.mkdir(parents=True, exist_ok=True)
-    elif not Path(tmp).is_dir():
+    if not Path(tmp).is_dir():
         raise ValueError(f"TMPDIR must be an existing folder: {tmp}")
     return {"PATH": os.environ.get("PATH", os.defpath),
             "LANG": os.environ.get("LANG") or DEFAULT_LANG,

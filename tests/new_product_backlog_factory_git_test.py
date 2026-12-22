@@ -740,6 +740,65 @@ class SyncTest(Project):
                                       (self.root / ".git" / "index").read_bytes(),
                                       self.message_files()), before)
 
+    def test_a_prepared_message_holds_back_a_fast_forward(self):
+        # origin/main strictly ahead and nothing of local's own: mode ff would
+        # fast-forward, and that fast-forward deleted the waiting MERGE_MSG.
+        fixture_git(self.root, "checkout", "-q", "-b", "topic")
+        topic = self.commit(files={"t.txt": "t\n"})
+        fixture_git(self.root, "checkout", "-q", "main")
+        head = self.advance_remote({"up.txt": "up\n"})
+        fixture_git(self.root, "cherry-pick", "-n", topic)
+        files = self.message_files()
+        self.assertIsNotNone(files["MERGE_MSG"])
+        before = (self.status(), (self.root / ".git" / "index").read_bytes(), files)
+        for mode in ("ff", "merge"):
+            with self.subTest(mode=mode):
+                got = fgit.sync_main(self.root, "origin", "main", mode)
+                self.assertEqual(got["result"], "behind")
+                self.assertEqual(got["by"], 1)
+                self.assertIn("a commit message is waiting in .git/MERGE_MSG", got["reason"])
+                self.assertEqual((self.status(), (self.root / ".git" / "index").read_bytes(),
+                                  self.message_files()), before)
+                self.assertEqual(fgit.head_of(self.root, "main"), self.first)
+        # The fast-forward path is open here: without the check it is taken.
+        with mock.patch.object(fgit, "MESSAGE_FILES", ()):
+            got = fgit.sync_main(self.root, "origin", "main", "ff")
+        self.assertEqual(got["result"], "fast-forward")
+        self.assertEqual(fgit.head_of(self.root, "main"), head)
+
+    def test_level_whatever_is_in_progress(self):
+        fixture_git(self.root, "checkout", "-q", "-b", "topic")
+        topic = self.commit(files={"t.txt": "t\n"})
+        fixture_git(self.root, "checkout", "-q", "main")
+        level = {"result": "level", "by": 0, "reason": None}
+
+        def files():
+            git = self.root / ".git"
+            return {name: (git / name).read_bytes() for name in sorted(os.listdir(git))
+                    if name.startswith(("BISECT_", "MERGE_", "SQUASH_", "CHERRY_PICK_"))}
+
+        def held(name):
+            before = (self.status(), (self.root / ".git" / "index").read_bytes(), files(),
+                      fgit.head_of(self.root, "HEAD"))
+            self.assertTrue(name == "detached" or before[2], name)
+            for mode in ("ff", "merge"):
+                with self.subTest(state=name, mode=mode):
+                    self.assertEqual(fgit.sync_main(self.root, "origin", "main", mode), level)
+                    self.assertEqual((self.status(),
+                                      (self.root / ".git" / "index").read_bytes(), files(),
+                                      fgit.head_of(self.root, "HEAD")), before)
+
+        fixture_git(self.root, "bisect", "start")
+        held("bisect")
+        fixture_git(self.root, "bisect", "reset")
+        fixture_git(self.root, "cherry-pick", "-n", topic)
+        self.assertTrue((self.root / ".git" / "MERGE_MSG").exists())
+        held("MERGE_MSG")
+        fixture_git(self.root, "reset", "-q", "--hard")
+        (self.root / ".git" / "MERGE_MSG").unlink(missing_ok=True)
+        fixture_git(self.root, "checkout", "-q", "--detach")
+        held("detached")
+
     def test_a_bisect_holds_main_back(self):
         self.advance_remote({"up.txt": "up\n"})
         second = self.commit(files={"a.txt": "a\n"})

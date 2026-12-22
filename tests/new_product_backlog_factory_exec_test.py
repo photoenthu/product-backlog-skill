@@ -241,8 +241,8 @@ class SandboxProblemTest(unittest.TestCase):
 
 
 class CommandEnvTest(Folder):
-    def test_exactly_four_variables_and_the_two_folders_made(self):
-        env = fexec.command_env(self.dir)
+    def test_exactly_four_variables_and_home_made(self):
+        env = fexec.command_env(self.dir, tmp=made(self.dir / "tmp"))
         self.assertEqual(sorted(env), ["HOME", "LANG", "PATH", "TMPDIR"])
         self.assertEqual(env["HOME"], str(self.dir / "home"))
         self.assertEqual(env["TMPDIR"], str(self.dir / "tmp"))
@@ -260,13 +260,26 @@ class CommandEnvTest(Folder):
         with self.assertRaises(ValueError):
             fexec.command_env(self.dir / "work", tmp=self.dir / "missing")
 
+    def test_a_tmp_folder_is_required(self):
+        # No fallback inside the work folder: that path is the long one.
+        with self.assertRaises(TypeError):
+            fexec.command_env(self.dir / "work")
+        with self.assertRaises(TypeError):
+            fexec.command_env(self.dir / "work", self.dir)
+
     def test_lang_falls_back(self):
         before = os.environ.pop("LANG", None)
         try:
-            self.assertEqual(fexec.command_env(self.dir)["LANG"], "en_US.UTF-8")
+            self.assertEqual(fexec.command_env(self.dir, tmp=made(self.dir / "tmp"))["LANG"], "en_US.UTF-8")
         finally:
             if before is not None:
                 os.environ["LANG"] = before
+
+
+def made(folder: Path) -> Path:
+    """`folder`, made: a TMPDIR for command_env."""
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
 
 
 def gone(pid) -> bool:
@@ -288,7 +301,7 @@ class RunTest(Folder):
     def run_line(self, line, **kw):
         kw.setdefault("timeout", 30)
         kw.setdefault("mark", "mark-1234")
-        return fexec.run(line, cwd=self.dir, env=fexec.command_env(self.dir),
+        return fexec.run(line, cwd=self.dir, env=fexec.command_env(self.dir, tmp=made(self.dir / "tmp")),
                          log=self.dir / "log.txt", **kw)
 
     def test_echo(self):
@@ -458,7 +471,8 @@ class SandboxTest(Folder):
         self.sb.write_text(fexec.profile([self.work], [self.secret]))
 
     def run_line(self, line, timeout=30, profile=None, **kw):
-        return fexec.run(line, cwd=self.work, env=fexec.command_env(self.work), timeout=timeout,
+        return fexec.run(line, cwd=self.work, env=fexec.command_env(self.work, tmp=made(self.work / "tmp")),
+                         timeout=timeout,
                          log=self.work / "log.txt", mark="m-sandbox", profile=profile or self.sb,
                          **kw)
 
@@ -742,7 +756,7 @@ class SandboxTest(Folder):
 
     @requires_sandbox
     def test_a_unix_socket_in_a_write_folder_or_its_tmp_connects(self):
-        env = fexec.command_env(self.work)
+        env = fexec.command_env(self.work, tmp=made(self.work / "tmp"))
         tmp = Path(env["TMPDIR"])
         self.assertTrue(tmp.is_relative_to(self.work))
         targets = [self.unix_listener(self.work / "w.sock"),
@@ -764,7 +778,7 @@ class SandboxTest(Folder):
         self.addCleanup(shutil.rmtree, short, True)
         work = short / "work"
         work.mkdir()
-        env = fexec.command_env(work)
+        env = fexec.command_env(work, tmp=made(work / "tmp"))
         self.assertLess(len(env["TMPDIR"]) + 28, 92)
         (work / "mp.py").write_text(
             "import os\n"

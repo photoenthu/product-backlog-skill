@@ -178,17 +178,130 @@ class TmpFolderTest(Project):
         self.assertEqual(tmp.parent, root)
         self.assertEqual(os.stat(root).st_mode & 0o777, 0o700)
 
-    def test_an_item_folder_that_is_a_link_is_never_followed(self):
+    def outside(self):
+        """A folder outside every root, with a file and a read-only folder,
+        and a snapshot of its modes and contents."""
         outside = self.scratch / "outside"
-        outside.mkdir()
+        (outside / "sub").mkdir(parents=True)
         (outside / "keep.txt").write_text("keep")
+        (outside / "sub" / "deep.txt").write_text("deep")
+        os.chmod(outside / "sub", 0o555)
+        os.chmod(outside, 0o755)
+        self.addCleanup(os.chmod, outside / "sub", 0o755)
+
+        def snapshot():
+            return {str(path.relative_to(outside)): (os.lstat(path).st_mode,
+                                                     path.read_bytes() if path.is_file() else None)
+                    for path in [outside, *sorted(outside.rglob("*"))]}
+
+        return outside, snapshot
+
+    def test_a_link_or_a_file_at_the_item_folder_is_unlinked_never_followed(self):
+        outside, snapshot = self.outside()
+        before = snapshot()
         tmp = ws.paths(self.backlog, "BL-001")["tmp"]
+        for kind in ("link", "file"):
+            for call in ("ensure_tmp", "remove"):
+                with self.subTest(kind=kind, call=call):
+                    if kind == "link":
+                        tmp.symlink_to(outside)
+                    else:
+                        tmp.write_text("planted")
+                    if call == "ensure_tmp":
+                        self.assertEqual(ws.ensure_tmp(self.backlog, "BL-001"), tmp)
+                        self.assertFalse(tmp.is_symlink())
+                        self.assertTrue(tmp.is_dir())
+                        self.assertEqual(os.lstat(tmp).st_mode & 0o777, 0o700)
+                        self.assertEqual(list(tmp.iterdir()), [])
+                        tmp.rmdir()
+                    else:
+                        self.assertTrue(ws.remove(self.backlog, "BL-001"))
+                        self.assertFalse(os.path.lexists(tmp))
+                    self.assertEqual(snapshot(), before)
+        # make, after a command planted a link: the item is not wedged.
+        ws.make(self.backlog, item(), self.base)
+        tmp.rmdir()
         tmp.symlink_to(outside)
-        for call in (lambda: ws.remove(self.backlog, "BL-001"),
-                     lambda: ws.ensure_tmp(self.backlog, "BL-001")):
-            with self.assertRaises(RuntimeError):
-                call()
-        self.assertEqual((outside / "keep.txt").read_text(), "keep")
+        ws.make(self.backlog, item(), self.base)
+        self.assertTrue(tmp.is_dir() and not tmp.is_symlink())
+        self.assertEqual(snapshot(), before)
+
+    def test_a_folder_swapped_for_a_link_during_removal_is_never_followed(self):
+        # A command's escaped descendant can swap the item's temporary folder
+        # for a link between the check and the removal: nothing outside moves.
+        outside, snapshot = self.outside()
+        before = snapshot()
+        ws.make(self.backlog, item(), self.base)
+        tmp = ws.paths(self.backlog, "BL-001")["tmp"]
+        real = ws._owned_folder
+
+        def swapped(path, mode=None):
+            real(path, mode)
+            if Path(path) == tmp:
+                tmp.rmdir()
+                tmp.symlink_to(outside)
+
+        with mock.patch.object(ws, "_owned_folder", swapped):
+            with self.assertRaises(OSError):
+                ws.remove(self.backlog, "BL-001")
+        self.assertFalse(ws.paths(self.backlog, "BL-001")["dir"].exists())
+        self.assertEqual(snapshot(), before)
+
+    def test_a_folder_inside_swapped_for_a_link_is_never_followed(self):
+        outside, snapshot = self.outside()
+        before = snapshot()
+        tree = self.scratch / "tree"
+        (tree / "a" / "b").mkdir(parents=True)
+        os.chmod(tree / "a", 0o555)
+        real = os.fchmod
+
+        def swap_then_fchmod(fd, mode):
+            real(fd, mode)
+            os.chmod(tree / "a", 0o755)
+            (tree / "a" / "b").rmdir()
+            (tree / "a").rmdir()
+            (tree / "a").symlink_to(outside)
+
+        with mock.patch.object(os, "fchmod", swap_then_fchmod):
+            ws._rmtree(tree)
+        self.assertFalse(os.path.lexists(tree))
+        self.assertEqual(snapshot(), before)
+        # A link given as the top is refused before anything is changed.
+        top = self.scratch / "top"
+        top.symlink_to(outside)
+        with self.assertRaises(OSError):
+            ws._rmtree(top)
+        self.assertEqual(snapshot(), before)
+
+    def test_a_bad_root_does_not_keep_the_work_folder(self):
+        ws.make(self.backlog, item(), self.base)
+        p = ws.paths(self.backlog, "BL-001")
+        root = Path(os.environ[store.TMP_ENV])
+        os.chmod(root, 0o755)
+        self.addCleanup(os.chmod, root, 0o700)
+        with self.assertRaises(RuntimeError) as caught:
+            ws.remove(self.backlog, "BL-001")
+        self.assertIn("refusing to use", str(caught.exception))
+        self.assertFalse(p["dir"].exists())
+        self.assertTrue(p["tmp"].is_dir())             # in a root that is not ours: left
+        ws.paths(self.backlog, "BL-002")["dir"].mkdir(parents=True)
+        problems = []
+        self.assertEqual(ws.sweep(self.backlog, {"items": []}, problems), [])
+        self.assertEqual([x["id"] for x in problems], ["BL-002"])
+        self.assertFalse(ws.paths(self.backlog, "BL-002")["dir"].exists())
+
+    def test_modes_are_0700_whatever_the_umask(self):
+        for mask in (0, 0o277):
+            with self.subTest(umask=oct(mask)):
+                root = self.scratch / f"root-{mask:o}"
+                previous = os.umask(mask)
+                try:
+                    with mock.patch.dict(os.environ, {store.TMP_ENV: str(root)}):
+                        tmp = ws.ensure_tmp(self.backlog, "BL-001")
+                finally:
+                    os.umask(previous)
+                self.assertEqual(os.stat(root).st_mode & 0o777, 0o700)
+                self.assertEqual(os.stat(tmp).st_mode & 0o777, 0o700)
 
     def test_the_production_path_is_at_most_40_characters(self):
         with mock.patch.dict(os.environ), \
@@ -420,6 +533,25 @@ class RemoveTest(Project):
         (p["dir"] / "link").symlink_to(outside)
         self.assertTrue(ws.remove(self.backlog, "BL-001"))
         self.assertEqual((outside / "keep.txt").read_text(), "keep")
+
+    def test_a_project_folder_that_is_a_link_is_refused(self):
+        elsewhere = self.scratch / "elsewhere"
+        (elsewhere / "BL-001" / "verify").mkdir(parents=True)
+        (elsewhere / "BL-001" / "verify" / "keep.txt").write_text("keep")
+        self.work.mkdir(parents=True, exist_ok=True)
+        (self.work / store.project_key(self.backlog)).symlink_to(elsewhere)
+        with self.assertRaises(RuntimeError) as caught:
+            ws.remove(self.backlog, "BL-001")
+        self.assertNotIn(str(Path.home()), str(caught.exception))
+        for call in (ws.make, ws.checkout):
+            with self.subTest(call=call.__name__):
+                with self.assertRaises(fgit.GitError):
+                    call(self.backlog, item(), self.base)
+        problems = []
+        self.assertEqual(ws.sweep(self.backlog, {"items": []}, problems), [])
+        self.assertEqual([x["id"] for x in problems], ["BL-001"])
+        self.assertEqual((elsewhere / "BL-001" / "verify" / "keep.txt").read_text(), "keep")
+        self.assertEqual(sorted(p.name for p in elsewhere.iterdir()), ["BL-001"])
 
     def test_refused_for_a_folder_that_is_not_directly_under_the_project(self):
         outside = self.scratch / "elsewhere"

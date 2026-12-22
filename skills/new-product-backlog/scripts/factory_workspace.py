@@ -140,44 +140,69 @@ def _owned_folder(path: Path, mode=None) -> None:
                            f"by this user{want}")
 
 
+def _made(folder: Path) -> None:
+    """Make `folder` with mode 0700 whatever the umask; one already there
+    is left as it is (its caller checks it)."""
+    try:
+        os.mkdir(folder, 0o700)
+    except FileExistsError:
+        return
+    os.chmod(folder, 0o700)
+
+
 def _tmp_root(create: bool) -> Path | None:
     """The checked tmp root, made (mode 0700) when `create`; None when it
     does not exist and `create` is false."""
     root = store.tmp_root()
     if create:
-        try:
-            os.mkdir(root, 0o700)
-        except FileExistsError:
-            pass
+        _made(root)
     elif not os.path.lexists(root):
         return None
     _owned_folder(root, 0o700)
     return root
 
 
+def _unlink_other(path: Path) -> bool:
+    """Unlink whatever is at `path` when it is not a folder (a link is
+    removed, never followed). Only for an entry of the checked tmp root:
+    that root is this user's with mode 0700, so nobody else put it there.
+    Whether something was removed."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISDIR(st.st_mode):
+        return False
+    os.unlink(path)
+    return True
+
+
 def ensure_tmp(backlog_path, item_id) -> Path:
     """The item's temporary folder, made (mode 0700) when it is missing, and
     checked: a real folder owned by this user, directly under the checked
-    tmp root. RuntimeError otherwise."""
+    tmp root. A link or a file at its path (a command can plant one) is
+    unlinked first. RuntimeError for a root that is not this user's with
+    mode 0700; OSError when one cannot be made."""
     _project_dir(backlog_path)
     _tmp_root(create=True)
     folder = store.item_tmp_dir(backlog_path, item_id)
-    try:
-        os.mkdir(folder, 0o700)
-    except FileExistsError:
-        pass
+    _unlink_other(folder)
+    _made(folder)
     _owned_folder(folder)
     return folder
 
 
 def _remove_tmp(backlog_path, item_id) -> bool:
-    """Remove the item's temporary folder. False when there was none."""
+    """Remove the item's temporary folder, or the link or file found at its
+    path. False when there was none."""
     if _tmp_root(create=False) is None:
         return False
     folder = store.item_tmp_dir(backlog_path, item_id)
     if not os.path.lexists(folder):
         return False
-    _owned_folder(folder)                    # never through a link
+    if _unlink_other(folder):                # never through a link
+        return True
+    _owned_folder(folder)
     _rmtree(folder)
     return True
 
@@ -204,13 +229,18 @@ def _root(backlog_path) -> Path:
 
 def _rmtree(path: Path) -> None:
     """Remove `path` (a folder, not a link), read-only files and folders
-    included. A link inside is removed, never followed."""
-    for top, dirs, _files in os.walk(path):
-        for name in dirs:
-            sub = os.path.join(top, name)
-            if not os.path.islink(sub):
-                os.chmod(sub, stat.S_IRWXU)
-    os.chmod(path, stat.S_IRWXU)
+    included. Nothing outside the tree is touched, even when a folder in it
+    is swapped for a link while this runs: the top is opened without
+    following a link (OSError for one), the walk follows none, and every
+    chmod is made relative to the open folder, never through a link."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(fd, stat.S_IRWXU)
+        for _top, dirs, _files, top_fd in os.fwalk(".", dir_fd=fd, follow_symlinks=False):
+            for name in dirs:
+                os.chmod(name, stat.S_IRWXU, dir_fd=top_fd, follow_symlinks=False)
+    finally:
+        os.close(fd)
     shutil.rmtree(path)
 
 
@@ -404,6 +434,11 @@ def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
     the hidden paths of factory_exec.hidden and stages.verify.hide. With the
     sandbox `off` there is no profile at all.
 
+    Before any command starts it can raise what ensure_tmp raises:
+    RuntimeError for a tmp root that is not this user's with mode 0700, and
+    OSError for a temporary folder that cannot be made. Neither is the
+    item's fault (the build's prepare turns the first into a refusal).
+
     `deadline` (a time.monotonic value) bounds the whole set: a command gets
     the less of its own timeoutSeconds and what is left, and one that would
     start past it is reported as timed out without starting. `on_start` and
@@ -450,10 +485,18 @@ def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
 # ------------------------------------------------------------- removal ----
 
 def _check_item_dir(backlog_path, item_id) -> bool:
-    """Whether the item's work folder exists. RuntimeError when it exists
-    but is not a real folder directly under <work root>/<project key> (a
-    link to elsewhere, say)."""
+    """Whether the item's work folder exists. RuntimeError when the project
+    folder <work root>/<project key> exists but is not a real folder of
+    this user's (a link to elsewhere, say), or when the item's folder exists
+    but is not a real folder directly under it."""
     project = _project_dir(backlog_path)
+    try:
+        st = os.lstat(project)
+    except FileNotFoundError:
+        st = None
+    if st is not None and (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid()):
+        raise RuntimeError(f"refusing to use {fgit.clean(str(project))}: it must be a folder "
+                           "(not a link) owned by this user")
     folder = store.item_work_dir(backlog_path, item_id)
     if not folder.exists() and not folder.is_symlink():
         return False
@@ -467,15 +510,23 @@ def _check_item_dir(backlog_path, item_id) -> bool:
 
 def remove(backlog_path, item_id) -> bool:
     """Remove the item's work folder and its temporary folder, read-only
-    files included. False when there was neither. Refuses (RuntimeError) in
-    a test process that named no work root or tmp root, for a work folder
-    that is not directly under <work root>/<project key> (a link to
-    elsewhere, say), and for a temporary folder that is not a real folder
-    of this user's (both checked before anything is removed)."""
+    files included. False when there was neither.
+
+    Refuses (RuntimeError) before removing anything in a test process that
+    named no work root or tmp root, and for a work folder or project folder
+    that is not a real folder where it should be (a link to elsewhere, say).
+    A tmp root that is not this user's with mode 0700, or a temporary folder
+    that cannot be removed, does not keep the work folder: that goes first,
+    and the problem is raised afterwards (RuntimeError or OSError)."""
     present = _check_item_dir(backlog_path, item_id)
-    removed = _remove_tmp(backlog_path, item_id)
+    try:
+        removed, problem = _remove_tmp(backlog_path, item_id), None
+    except (RuntimeError, OSError) as e:     # reported once the work folder is gone
+        removed, problem = False, e
     if present:
         _rmtree(store.item_work_dir(backlog_path, item_id))
+    if problem is not None:
+        raise problem
     return present or removed
 
 
@@ -496,7 +547,9 @@ def sweep(backlog_path, data, problems=None) -> list:
     """Remove every orphan's work folder; return the ids removed. A folder
     remove refuses, or cannot remove, is left and the rest still go; given
     a list as `problems`, each such folder is appended to it as {"id",
-    "reason"} (one clean line), for the caller's event."""
+    "reason"} (one clean line), for the caller's event. So is an orphan
+    whose work folder went but whose temporary folder did not (a tmp root
+    that is not this user's, say): it is not among the ids returned."""
     removed = []
     for item_id in orphans(backlog_path, data):
         try:

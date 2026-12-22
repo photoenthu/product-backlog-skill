@@ -74,10 +74,20 @@ NO_MAINTENANCE = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
 # authenticate, or where the per-user config is. A list of names to drop kept
 # missing one (GIT_CONFIG, GIT_ATTR_SOURCE and GIT_SHALLOW_FILE each changed a
 # result). (factory_runner.scrubbed_env keeps a list of what to keep; a run
-# needs no git variable at all.)
+# needs no git variable at all.) Left out on purpose, though they concern a
+# remote: GIT_ALLOW_PROTOCOL and GIT_PROTOCOL_FROM_USER (they can refuse the
+# local clones a build makes), GIT_PROTOCOL (git's own, between its
+# processes), and the connection tuning of GIT_HTTP_MAX_REQUESTS,
+# GIT_HTTP_KEEPALIVE_* and GIT_CURL_FTP_NO_EPSV (a connection works without
+# them). Under launchd none of these is set anyway (job_env).
 ENV_KEEP = ("GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT", "GIT_ASKPASS",
             "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
+            "GIT_PROXY_COMMAND", "GIT_HTTP_PROXY_AUTHMETHOD",
+            "GIT_PROXY_SSL_CAINFO", "GIT_PROXY_SSL_CERT", "GIT_PROXY_SSL_KEY",
+            "GIT_PROXY_SSL_CERT_PASSWORD_PROTECTED",
             "GIT_SSL_CAINFO", "GIT_SSL_CAPATH", "GIT_SSL_NO_VERIFY",
+            "GIT_SSL_CERT", "GIT_SSL_CERT_TYPE", "GIT_SSL_KEY", "GIT_SSL_KEY_TYPE",
+            "GIT_SSL_CERT_PASSWORD_PROTECTED", "GIT_SSL_VERSION", "GIT_SSL_CIPHER_LIST",
             "GIT_HTTP_LOW_SPEED_LIMIT", "GIT_HTTP_LOW_SPEED_TIME", "GIT_HTTP_USER_AGENT",
             "GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS")
 _HEX40 = re.compile(r"[0-9a-f]{40}")
@@ -644,7 +654,9 @@ def sync_main(root, remote, branch, mode) -> dict:
     """Bring local `branch` up to its remote-tracking ref, when `branch` is
     checked out: a fast-forward, or with mode `merge` a merge when the two
     have diverged. Returns {"result", "by", "reason"} (SYNC_RESULTS); the
-    reason is one clean line.
+    reason is one clean line. A `branch` the remote-tracking ref has no
+    commit beyond is `level`, whatever is in progress and even with HEAD
+    detached: nothing would be brought.
 
     Nothing is tried while a merge, a cherry-pick, a revert, a rebase, an am
     or a bisect is in progress (IN_PROGRESS), while a prepared commit
@@ -678,6 +690,8 @@ def _sync(root, remote, branch, mode) -> dict:
         by = commit_count(root, f"refs/heads/{branch}", tracking) if tip else None
     except GitError:
         by = None
+    if by == 0:                              # nothing to bring: whatever is in progress,
+        return {"result": "level", "by": 0, "reason": None}   # or a detached HEAD
     try:
         busy = _in_progress(root)            # a rebase detaches HEAD: asked first
     except GitError as e:
@@ -692,8 +706,6 @@ def _sync(root, remote, branch, mode) -> dict:
                 "reason": f"{remote}/{branch} is not known here"}
     if by is None:
         return {"result": "behind", "by": None, "reason": "git could not count the commits"}
-    if by == 0:
-        return {"result": "level", "by": 0, "reason": None}
     lock = _lock_exists(root)
     if lock is None:
         return {"result": "behind", "by": by,
