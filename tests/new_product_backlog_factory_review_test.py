@@ -839,6 +839,48 @@ class WithheldTest(Project):
         self.assertEqual(self.shown(payload), {"src/thing.py": "omitted"})
         self.assert_escalated(answer, "no diff")
 
+    def test_a_rename_to_a_name_git_cannot_be_given_back_is_withheld(self):
+        # Minor 1, the re-review's case: the new name is not valid UTF-8, so
+        # the diff matches only the old name and shows its deletion.
+        lines = "".join(f"line {n}\n" for n in range(40))
+        self.commit({"ok.py": lines}, message="at the base")
+        self.make_plumbed_branch({"bad\udcff.py": lines + "EVIL()\n"}, remove=("ok.py",))
+        view = review.change_view(self.root, self.base, self.head)
+        self.assertEqual([(f["status"], f["shown"]) for f in view["files"]], [("R", "omitted")])
+        self.assertNotIn("EVIL", view["patch"])
+        run_dir = store.runs_dir(self.backlog) / "run-1"       # as prepare writes the facts
+        run_dir.mkdir(parents=True)
+        facts = {"model": "opus", "base": self.base, "head": self.head}
+        facts.update({k: v for k, v in view.items() if k != "patch"})
+        store.write_json(run_dir / review.FACTS_FILE, facts)
+        self.assert_escalated(review.review_next(self.item(), passed(findings=[]), self.ctx()),
+                              "no diff")
+
+    def test_a_rename_to_a_name_git_quotes_is_shown_in_full(self):
+        # The "rename to" line names the new name in git's C-style quoting.
+        lines = "".join(f"line {n}\n" for n in range(40))
+        self.commit({"a.py": lines, "b.py": lines + "b\n"}, message="at the base")
+        self.make_plumbed_branch({"caf\u00e9 \u00fc.py": lines, 'say "hi".py': lines + "b\n"},
+                                 remove=("a.py", "b.py"))
+        view = review.change_view(self.root, self.base, self.head)
+        self.assertEqual(sorted((f["status"], f["shown"]) for f in view["files"]),
+                         [("R", "full"), ("R", "full")])
+        self.assertEqual(view["withheld"], [])
+
+    def test_a_diff_whose_lines_do_not_add_up_is_withheld(self):
+        # A partial diff: one added line is missing from it.
+        self.make_branch({"src/thing.py": "A = 1\nB = 2\n"}, remove=())
+        real = fgit.diff_file
+
+        def diff_file(*args):
+            text, cut = real(*args)
+            return text.replace("+B = 2\n", ""), cut
+
+        with mock.patch.object(fgit, "diff_file", diff_file):
+            payload, _patch, answer = self.run_review()
+        self.assertEqual(self.shown(payload), {"src/thing.py": "omitted"})
+        self.assert_escalated(answer, "no diff")
+
     def test_a_change_the_headers_show_whole_is_shown_in_full(self):
         # A mode change, an empty file added and a rename with no edit: git
         # prints header lines and no hunk, and that is the whole change.

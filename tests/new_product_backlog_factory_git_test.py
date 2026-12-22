@@ -463,6 +463,37 @@ class ChangedTest(Project):
         self.assertTrue(fgit.exists_in(self.root, head, folder))
         self.assertEqual(fgit.show(self.root, head, path, 100), b"two\n")
 
+    def test_the_tree_helpers_take_a_path_literally(self):
+        # Minor 4: a name that looks like pathspec magic or a glob is a name.
+        head = plumbed_commit(self.root, self.first, {":(top)z.py": "z\n", ":(icase)Q/in.txt": "q\n",
+                                                      "ab.py": "a\n"})
+        self.assertEqual(fgit.mode_of(self.root, head, ":(top)z.py"), "100644")
+        self.assertEqual(fgit.names(self.root, head, ":(icase)Q"), ["in.txt"])
+        self.assertIsNone(fgit.mode_of(self.root, head, "a*.py"))
+        self.assertIsNone(fgit.mode_of(self.root, head, ":(exclude)z.py"))
+
+    def test_every_helper_that_names_a_path_reads_it_as_stored_and_literally(self):
+        # Minor 6: a function of factory_git that hands git a path (it calls
+        # check_path) must go through a by-path runner, which adds AS_STORED
+        # and --literal-pathspecs, so neither can be forgotten.
+        import ast
+        tree = ast.parse(Path(fgit.__file__).read_text())
+        runners = {"_run_path", "_call_path", "_stream", "_bounded"}
+        exempt = {"check_path"}                 # the check itself
+        found = []
+        for node in tree.body:
+            if not isinstance(node, ast.FunctionDef) or node.name in exempt:
+                continue
+            called = {n.func.id for n in ast.walk(node)
+                      if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+            if "check_path" in called:
+                found.append(node.name)
+                self.assertTrue(called & runners, f"{node.name} names a path outside a runner")
+                self.assertFalse(called & {"run", "_call"},
+                                 f"{node.name} names a path through run or _call")
+        self.assertGreaterEqual(len(found), 6, found)
+        self.assertEqual(fgit.by_path(["x"]), [*fgit.AS_STORED, "--literal-pathspecs", "x"])
+
     def test_line_counts_says_how_many_lines_changed_and_which_are_binary(self):
         base = self.write_bytes({"a.txt": b"a\n", "bin.dat": b"x\n", "same.txt": b"s\n" * 9})
         fixture_git(self.root, "mv", "--", "same.txt", "moved.txt")
@@ -555,9 +586,9 @@ class ChangedTest(Project):
         calls = []
         real = fgit._batch
 
-        def batch(root, args, oids):
+        def batch(root, args, oids, *rest):
             calls.append(args)
-            return real(root, args, oids)
+            return real(root, args, oids, *rest)
 
         with mock.patch.object(fgit, "_batch", batch):
             with self.assertRaises(fgit.GitError) as caught:

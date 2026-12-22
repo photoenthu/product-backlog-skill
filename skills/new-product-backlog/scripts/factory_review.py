@@ -226,19 +226,67 @@ def _reason(text) -> str:
     return fgit.clean(text, core.WITHHELD_TEXT_MAX)
 
 
-def _shown_whole(text, counts) -> bool:
-    """Whether `text`, a file's diff from diff_file, shows its change: it
-    starts with git's "diff --git" header, and, when line_counts counted
-    lines (added or deleted), it holds a hunk (a line starting "@@"). A
-    change git counts no line for (a mode change, an empty file added or
-    deleted, a rename with no edit: measured on git 2.50.1) is shown whole
-    by its header lines. An empty diff is never a shown change (a name git
-    could not match, say)."""
-    if not text.startswith("diff --git "):
+_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def _unquoted(name) -> str:
+    """A name as git prints it in a diff's header, its C-style quoting
+    (core.quotePath) undone: the bytes it names, read as UTF-8 with each
+    byte that is not one a replacement character, as factory_git reads a
+    name. A name that is not quoted is returned as it is."""
+    if not (len(name) >= 2 and name.startswith('"') and name.endswith('"')):
+        return name
+    body, out, i = name[1:-1], bytearray(), 0
+    while i < len(body):
+        c = body[i]
+        if c == "\\" and i + 1 < len(body):
+            nxt = body[i + 1]
+            if nxt in _ESCAPES:
+                out.append(_ESCAPES[nxt])
+                i += 2
+                continue
+            digits = body[i + 1:i + 4]
+            if len(digits) == 3 and all(d in "01234567" for d in digits):
+                out.append(int(digits, 8) & 0xFF)
+                i += 4
+                continue
+        out += c.encode("utf-8", "surrogatepass")
+        i += 1
+    return out.decode("utf-8", "replace")
+
+
+def _shown_whole(text, counts, status=None, path=None) -> bool:
+    """Whether `text`, a file's diff from diff_file, shows its change. It
+    must start with git's "diff --git" header; the added and deleted lines
+    inside its hunks (after a line starting "@@", until the next header;
+    a MARK line and "\\ No newline" are not counted) must be exactly
+    `counts`, line_counts' (added, deleted) for the file; and for a rename
+    or a copy (`status` R or C) a "rename to" or "copy to" line must name
+    `path`, the new name. A change git counts no line for (a mode change, an
+    empty file added or deleted, a rename with no edit: measured on git
+    2.50.1) is shown whole by its header lines. Not shown: an empty diff, a
+    file line_counts did not count (`counts` None), and a diff that shows
+    other lines than the change has (git matched only the old name of a
+    rename to a name it cannot be given, and showed a deletion)."""
+    if not text.startswith("diff --git ") or counts is None:
         return False
-    if counts is None or counts == (0, 0):
-        return True
-    return text.startswith("@@") or "\n@@" in text
+    added = deleted = 0
+    in_hunk, named = False, status not in ("R", "C")
+    for line in text.split("\n"):
+        if line.startswith("diff --git "):
+            in_hunk = False
+        elif in_hunk:
+            if line.startswith(MARK):
+                continue
+            if line.startswith("+"):
+                added += 1
+            elif line.startswith("-"):
+                deleted += 1
+        elif line.startswith("@@"):
+            in_hunk = True
+        elif not named and line.startswith(("rename to ", "copy to ")):
+            named = _unquoted(line.split(" ", 2)[2]) == path
+    return named and (added, deleted) == tuple(counts)
 
 
 def change_view(root, base, head, check=None, clock=time.monotonic, entries=None) -> dict:
@@ -257,7 +305,8 @@ def change_view(root, base, head, check=None, clock=time.monotonic, entries=None
                fit in what was left, git took longer than its limit on it,
                the diffs together took longer than DIFF_SECONDS, git cannot
                be given its name, or git gave no diff that shows its change
-               (_shown_whole);
+               (_shown_whole: its lines must add up to line_counts', and a
+               rename's must name the new name);
       binary   git counts the change as binary (--numstat gives "-"),
                whatever the file was at the base: a MARK line in its place.
     A later file that fits is still shown. `patch` is at most DIFF_BUDGET
@@ -311,8 +360,9 @@ def change_view(root, base, head, check=None, clock=time.monotonic, entries=None
                 if e.kind != "timeout":
                     raise
                 why = "timeout"
-            # A path line_counts did not name is held to a hunk: fail closed.
-            if text is not None and not _shown_whole(text, counts.get(path, (1, 0))):
+            # A path line_counts did not count is never shown whole: fail closed.
+            if text is not None and not _shown_whole(text, counts.get(path),
+                                                     entry["status"], path):
                 text, why = None, "empty"
             if text is None:
                 held[why].append(path)
@@ -460,7 +510,8 @@ def review_prepare(item, cfg, ctx) -> None:
         except fgit.GitError as e:
             raise core.BacklogError("the change could not be read: "
                                     f"{e.text or e.kind}") from None
-        problem = build.imports_problem(root, base, head, changed, check=ctx["check"])
+        problem = build.imports_problem(root, base, head, changed, check=ctx["check"],
+                                         stage="review")
     if problem is not None:
         raise core.BacklogError("the build's head cannot be reviewed: "
                                 + fgit.clean(problem, DETAIL_MAX))

@@ -312,7 +312,7 @@ def _walk(link, targets, folded) -> tuple:
     return visited, ("/".join(folder) or ".")
 
 
-def base_links(root, base) -> list:
+def base_links(root, base, step=None) -> list:
     """[(link, visited, end)] for every symbolic link at `base` (_walk):
     `visited` every path looked up while resolving it, folded, and `end`
     where it leads as written ("." the root; None outside the repository,
@@ -320,8 +320,10 @@ def base_links(root, base) -> list:
     any visited path changes what the link reads. A loop is no refusal: it
     reads nothing, and its walk stops at the bound with everything visited
     kept. factory_git.GitError when the links cannot be read (more than
-    factory_git.LINKS_MAX of them included)."""
-    targets = fgit.links(root, base)
+    factory_git.LINKS_MAX of them included). `step` (no argument), when
+    given, is called first and returns the seconds left for the read."""
+    targets = fgit.links(root, base) if step is None else fgit.links(root, base,
+                                                                     timeout=step())
     folded = {}
     for link in targets:
         folded.setdefault(_fold(link), link)
@@ -335,12 +337,13 @@ def base_links(root, base) -> list:
 def _under_protected(path, patterns) -> bool:
     """Whether some pattern can match a path strictly under `path` (as
     factory_doors.path_matches reads a pattern: fnmatch per segment, in any
-    case, ** for any number of folders)."""
-    parts = [s for s in posixpath.normpath(path).lower().split("/") if s]
+    case and Unicode form, ** for any number of folders)."""
+    parts = [s for s in unicodedata.normalize("NFC", posixpath.normpath(path)).lower().split("/")
+             if s]
     for pattern in patterns:
         if not isinstance(pattern, str):
             continue
-        pat = [s for s in pattern.lower().split("/") if s]
+        pat = [s for s in unicodedata.normalize("NFC", pattern).lower().split("/") if s]
         seen = {}
 
         def walk(i, j):
@@ -365,7 +368,7 @@ def _under_protected(path, patterns) -> bool:
     return False
 
 
-def linked_protected(root, base, changed, patterns, links=None) -> list:
+def linked_protected(root, base, changed, patterns, links=None, step=None) -> list:
     """The changed paths (a rename's old name too) that a symbolic link at
     `base` makes protected. For a link L whose walk (base_links) visited the
     paths V and ends at E:
@@ -381,8 +384,9 @@ def linked_protected(root, base, changed, patterns, links=None) -> list:
     Near-linear in the number of changed paths and links: each changed path
     is looked up in a table of visited paths and in a table of ends, once
     per folder above it. Raises factory_git.GitError when the links or a
-    mode cannot be read."""
-    links = base_links(root, base) if links is None else links
+    mode cannot be read. `step` (no argument), when given, is called before
+    each git read and returns the seconds left for it."""
+    links = base_links(root, base, step) if links is None else links
     by_visited, by_end = {}, {}
     for n, (_link, visited, end) in enumerate(links):
         for key in visited:
@@ -397,7 +401,9 @@ def linked_protected(root, base, changed, patterns, links=None) -> list:
             ok = _protected(link, patterns)
             if not ok and end is not None and end != ".":
                 if end not in folder_ends:
-                    folder_ends[end] = fgit.mode_of(root, base, end) == "040000"
+                    mode = (fgit.mode_of(root, base, end) if step is None
+                            else fgit.mode_of(root, base, end, timeout=step()))
+                    folder_ends[end] = mode == "040000"
                 ok = folder_ends[end] and _under_protected(link, patterns)
             elif not ok and end == ".":
                 ok = _under_protected(link, patterns)
@@ -436,6 +442,20 @@ def linked_protected(root, base, changed, patterns, links=None) -> list:
 # imports away is not read; protecting it too is accepted). A file reached
 # that way is read as instructions too, so it is protected like them
 # (imports_problem).
+#
+# How the CLI reads a token (its import reader, same strings): the pattern
+# (?:^|\s)@((?:[^\s\\]|\\ )+), so a token ends at a space or at a backslash
+# that is not before a space; then the token is cut at its first "#"
+# (indexOf, substring) and skipped when that leaves nothing; then "\ " is read
+# as a space; then the path is resolved from the importing file's folder
+# ("/" absolute, "~/" the home folder). It takes no trailing punctuation off
+# and has no filter for a URL: "@https://x/y.md" is read as a relative path.
+# Not mirrored, since they only make it read less: it skips markdown code
+# spans and blocks and HTML comments, refuses a token whose first character
+# is not a letter, digit, ".", "_" or "-" (bar "./", "~/" and "/"), filters
+# some paths by type, and at read time skips a file whose extension is not
+# on its list of text extensions. Here every reading is protected: the token
+# whole, the CLI's reading, and each without trailing punctuation.
 INSTRUCTION_NAMES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md")
 RULES_FOLDER = (".claude", "rules")     # every .md file under it, in any folder
 IMPORT_DEPTH = 5                # steps of @ imports followed from an instruction file
@@ -447,15 +467,34 @@ IMPORT_SECONDS = 120            # the whole import check, its git calls together
 # the next space ("\ " is a space in the path). Inside a code span or a code
 # block it is taken as an import too: protecting too much is accepted.
 _IMPORT = re.compile(r"(?:^|(?<=\s))@((?:\\ |[^\s])+)", re.M)
+_CLI_TOKEN = re.compile(r"(?:[^\s\\]|\\ )+")      # what the CLI takes of a token
 _TRAILING = ".,;:!?)]}'\"`>*_"   # punctuation after a path in a sentence
-IMPORTS_EXIT = ("Build this item by hand, or bring the instruction files and the files they "
-                "import within that bound.")
+
+
+def imports_exit(stage="build") -> str:
+    """What the operator can do when the imports could not all be checked
+    within a bound, for the stage that checked (build or review)."""
+    verb = "Review" if stage == "review" else "Build"
+    return (f"{verb} this item by hand, or bring the instruction files and the files they "
+            "import within that bound.")
+
+
+def imports_timed_out(stage="build") -> str:
+    """The refusal when the import check passed IMPORT_SECONDS."""
+    verb = "review" if stage == "review" else "build"
+    return (f"the instruction files and the files they import could not all be checked: the "
+            f"check took longer than {IMPORT_SECONDS} seconds. Try again; if it happens "
+            f"again, {verb} this item by hand.")
 
 
 class ImportsUnread(Exception):
     """The instruction files' imports could not all be read (too many files,
     one too large, the time bound passed): validate refuses rather than
     guess. Its text names the bound and what was found."""
+
+
+class ImportsTimedOut(ImportsUnread):
+    """The import check passed IMPORT_SECONDS."""
 
 
 def starts_chain(path) -> bool:
@@ -471,24 +510,43 @@ def starts_chain(path) -> bool:
                                        for i in range(len(parts) - 2))
 
 
+def _readings(token) -> list:
+    """The paths one @ token (as _IMPORT takes it, "\\ " not yet read) may
+    name: the token whole, the CLI's reading of it (up to a backslash not
+    before a space, cut at the first "#"; none when that leaves nothing),
+    each with "\\ " read as a space, and each also without trailing
+    punctuation. In that order, once each."""
+    words = [token.replace("\\ ", " ")]
+    cli = _CLI_TOKEN.match(token)
+    if cli:
+        word = cli.group(0).split("#", 1)[0].replace("\\ ", " ")
+        if word:
+            words.append(word)
+    out = []
+    for word in words:
+        for each in (word, word.rstrip(_TRAILING)):
+            if each and each not in out:
+                out.append(each)
+    return out
+
+
 def _import_targets(text, folders) -> list:
-    """The repository paths the @ tokens of `text` name, read from a file in
-    each of `folders` (its own folder, and where it is read from when that
-    is reached through a link): relative to the folder. A token starting
-    with "/" is taken relative to the repository's root: the CLI reads it as
-    an absolute path on the disk, so this protects a path that may not be
-    the one read, which is accepted (an absolute path inside the project
-    names the same file only when the project sits at the disk's root). A
-    token starting with "~", holding "://" or leaving the repository is
-    ignored. A token is also taken without trailing punctuation."""
+    """The repository paths the @ tokens of `text` name (every reading,
+    _readings), read from a file in each of `folders` (its own folder, and
+    where it is read from when that is reached through a link): relative to
+    the folder. A token starting with "/" is taken relative to the
+    repository's root: the CLI reads it as an absolute path on the disk, so
+    this protects a path that may not be the one read, which is accepted (an
+    absolute path inside the project names the same file only when the
+    project sits at the disk's root). A token starting with "~" (the home
+    folder) or leaving the repository is ignored. A token that looks like a
+    URL is a path, as the CLI reads it."""
     out = []
     for match in _IMPORT.finditer(text):
-        token = match.group(1).replace("\\ ", " ")
-        if token.startswith("~") or "://" in token or token.lower().startswith("mailto:"):
+        token = match.group(1)
+        if token.startswith("~"):
             continue
-        for word in dict.fromkeys((token, token.rstrip(_TRAILING))):
-            if not word:
-                continue
+        for word in _readings(token):
             for folder in folders:
                 rel = word[1:] if word.startswith("/") else posixpath.join(folder, word)
                 path = posixpath.normpath(rel)
@@ -592,31 +650,29 @@ def instruction_imports(paths, read, ends=None) -> dict:
     return found
 
 
-def _tree(root, commit, links=None) -> tuple:
+def _tree(root, commit, links=None, step=None) -> tuple:
     """(paths, ends) of `commit`'s tree: every file and link git lists (no
     submodule), and {link: its end} (base_links, given as `links` when the
-    caller has it). factory_git.GitError when git cannot read it."""
-    links = base_links(root, commit) if links is None else links
-    paths = {path for mode, path in fgit.listing(root, commit) if mode != "160000"}
+    caller has it). `step` as base_links'. factory_git.GitError when git
+    cannot read it."""
+    links = base_links(root, commit, step) if links is None else links
+    listed = fgit.listing(root, commit) if step is None else fgit.listing(root, commit,
+                                                                          timeout=step())
+    paths = {path for mode, path in listed if mode != "160000"}
     return paths, {link: end for link, _visited, end in links}
 
 
-def imported_paths(root, base, links=None, step=None) -> dict:
-    """instruction_imports for the tree at `base`, read in the main
-    repository with git (factory_git.listing, show). `links` is base_links'
-    answer when the caller has it; `step` (no argument) is called before
-    each file is read, and may raise (a stop, the time bound).
-    factory_git.GitError when git cannot read the tree, ImportsUnread as
-    instruction_imports."""
-    paths, ends = _tree(root, base, links)
-
+def _imports_in(root, commit, paths, ends, step=None) -> dict:
+    """instruction_imports for the tree at `commit` (`paths` and `ends` from
+    _tree), each file read with git (factory_git.show). `step` (no
+    argument), when given, is called before each file is read, may raise (a
+    stop, the time bound) and returns the seconds left for the read."""
     def read(path):
         if path not in paths or path in ends:
             return None
-        if step is not None:
-            step()
-        data = fgit.show(root, base, path, IMPORT_READ_MAX)
-        if data is None and fgit.is_file(root, base, path):
+        left = {} if step is None else {"timeout": step()}
+        data = fgit.show(root, commit, path, IMPORT_READ_MAX, **left)
+        if data is None and fgit.is_file(root, commit, path, **left):
             raise ImportsUnread(f"{store.one_line(path, 200)} is larger than the bound of "
                                 f"{IMPORT_READ_MAX} bytes")
         return data
@@ -637,12 +693,12 @@ def _exists(path, paths, ends) -> bool:
     return real is not None and _fold(real) in paths
 
 
-def imports_problem(root, base, head, changed, links=None, check=None):
+def imports_problem(root, base, head, changed, links=None, check=None, stage="build"):
     """Why the change from `base` to `head` (`changed`, factory_git.changed)
-    touches a file the project's instructions import at `base`, or None.
-    Refused, each named with the file that imports it:
+    touches a file the project's instructions import, or None. Refused,
+    each named with the file that imports it:
       - a changed path (a rename's old name too) that is an imported path
-        or under one, a link at the head included;
+        at the base or under one, a link at the head included;
       - a changed path that is a folder above an imported path, at the base
         or the head (a file, a link or a submodule added, removed or changed
         in type where a folder of the import's path would be);
@@ -650,35 +706,52 @@ def imports_problem(root, base, head, changed, links=None, check=None):
         any route (an added file, a link added above it, a rename into
         place, a link at the base that now leads to a file);
       - a changed path that a symbolic link at `base` reads as an imported
-        path (linked_protected).
+        path (linked_protected);
+      - a path imported at the head and not at the base that is there at
+        the head: the change made it reachable (a link added to a folder
+        holding an instruction file, a file renamed into a rules folder), so
+        it would be read as instructions, whether the change also added or
+        changed it or not. Named with the instruction file that imports it
+        at the head, by its path through the link.
     Paths compare folded (case and Unicode form). `links` is base_links'
-    answer at the base when the caller has it. The whole check is bounded
-    by IMPORT_SECONDS, and `check` (no argument) is called before each git
-    read: what it raises passes through. A tree that cannot be read, or
-    imports that cannot all be read, are a problem too (validate fails
-    closed), saying what to do."""
+    answer at the base when the caller has it. The whole check, both trees'
+    links, listings and files and linked_protected's reads, is bounded by
+    IMPORT_SECONDS: each git call is given what is left of it. `check` (no
+    argument) is called before each git read: what it raises passes
+    through. A tree that cannot be read, or imports that cannot all be read,
+    are a problem too (it fails closed), saying which commit and what the
+    operator can do; `stage` ("build" or "review") is the stage asking."""
     deadline = time.monotonic() + IMPORT_SECONDS
+    side = ["base"]
 
     def step():
         if check is not None:
             check()
-        if time.monotonic() > deadline:
-            raise ImportsUnread(f"the check took longer than {IMPORT_SECONDS} seconds")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise ImportsTimedOut(f"the check took longer than {IMPORT_SECONDS} seconds")
+        return left
 
     try:
-        links = base_links(root, base) if links is None else links
-        found = imported_paths(root, base, links, step)
-        if not found:
-            return None
         step()
-        base_paths, base_ends = _tree(root, base, links)
-        step()
-        head_paths, head_ends = _tree(root, head)
+        links = base_links(root, base, step) if links is None else links
+        base_paths, base_ends = _tree(root, base, links, step)
+        found = _imports_in(root, base, base_paths, base_ends, step)
+        side[0] = "head"
+        head_paths, head_ends = _tree(root, head, None, step)
+        at_head = _imports_in(root, head, head_paths, head_ends, step)
+    except ImportsTimedOut:
+        return imports_timed_out(stage)
     except fgit.GitError as e:
-        return f"the instruction files' imports could not be read: {e.text or e.kind}"
+        if e.kind == "timeout":
+            return imports_timed_out(stage)
+        return (f"the instruction files' imports could not be read at the {side[0]}: "
+                f"{e.text or e.kind}")
     except ImportsUnread as e:
         return (f"the instruction files and the files they import could not all be checked "
-                f"at the base: {e}. {IMPORTS_EXIT}")
+                f"at the {side[0]}: {e}. {imports_exit(stage)}")
+    if not found and not at_head:
+        return None
     head_links = {_fold(link) for link in head_ends}
     by_target, above = {}, {}
     for target, importer in found.items():
@@ -714,16 +787,26 @@ def imports_problem(root, base, head, changed, links=None, check=None):
             hit.add(target)
             named.append(f"{target} (missing at the base and present at the head, imported by "
                          f"{importer})")
-    patterns = []
-    for target in found:
-        patterns += [_literal(target), _literal(target) + "/**"]
-    try:
-        for path in linked_protected(root, base, changed, patterns, links):
-            if path not in hit:
-                hit.add(path)
-                named.append(f"{path} (read through a link as an imported file)")
-    except fgit.GitError as e:
-        return LINKS_UNREAD.format(why=e.text or e.kind)
+    for target, importer in at_head.items():
+        if (target not in hit and _fold(target) not in by_target
+                and _exists(target, head_files, head_ends)):
+            hit.add(target)
+            named.append(f"{target} (imported at the head by {importer}, not at the base)")
+    if found:
+        patterns = []
+        for target in found:
+            patterns += [_literal(target), _literal(target) + "/**"]
+        try:
+            for path in linked_protected(root, base, changed, patterns, links, step):
+                if path not in hit:
+                    hit.add(path)
+                    named.append(f"{path} (read through a link as an imported file)")
+        except ImportsTimedOut:
+            return imports_timed_out(stage)
+        except fgit.GitError as e:
+            if e.kind == "timeout":
+                return imports_timed_out(stage)
+            return LINKS_UNREAD.format(why=e.text or e.kind)
     if not named:
         return None
     return "the change touches protected paths, imported by the project's instructions: " \

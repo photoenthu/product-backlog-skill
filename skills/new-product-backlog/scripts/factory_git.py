@@ -218,13 +218,19 @@ NO_REWRITES = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull}
 # names a path from git's own output passes AS_STORED (by_path), so the
 # name is read as it is. Not on a call that reads names from a working
 # tree's disk (status, add, merge), where the setting also decides how those
-# names are taken.
+# names are taken. by_path adds --literal-pathspecs too: a file named
+# ":(top)z.py" or "a*.py" is that name, never pathspec magic or a glob
+# (measured with ls-tree on git 2.50.1: without it the first matched
+# nothing and ":(icase)Q/" was refused as magic ls-tree does not support).
+# Every function here that names a path goes through _run_path, _call_path
+# or _stream, which apply it; a test reads this file to keep it so.
 AS_STORED = ("-c", "core.precomposeunicode=false")
 
 
 def by_path(args) -> list:
-    """`args` of a git call that names a path, read as stored (AS_STORED)."""
-    return [*AS_STORED, *args]
+    """`args` of a git call that names a path, read as stored (AS_STORED)
+    and literally (--literal-pathspecs)."""
+    return [*AS_STORED, "--literal-pathspecs", *args]
 
 
 def _git_env(extra=None) -> dict:
@@ -294,6 +300,16 @@ def run(root, args, timeout=30, check=True, input=None, env=None) -> str:
         # (publickey)" is not on a fatal: line.
         raise GitError(_kind(f"{done.stderr}\n{text}"), text)
     return done.stdout
+
+
+def _run_path(root, args, timeout=30, check=True) -> str:
+    """run() of a git call that names a path (by_path)."""
+    return run(root, by_path(args), timeout=timeout, check=check)
+
+
+def _call_path(root, args, timeout) -> subprocess.CompletedProcess:
+    """_call() of a git call that names a path (by_path)."""
+    return _call(root, by_path(args), timeout)
 
 
 def _commit_arg(value) -> str:
@@ -524,7 +540,8 @@ def _stream(root, args, timeout, take):
             proc.stdout.close()
             proc.wait()
         if fired and not early:
-            raise GitError("timeout", f"git {args[0]} took longer than {timeout:g} seconds")
+            what = next((a for a in args if not a.startswith("-") and "=" not in a), "")
+            raise GitError("timeout", f"git {what} took longer than {timeout:g} seconds")
         if not early and proc.returncode != 0:
             err.seek(0)
             text = _said(err.read().decode("utf-8", "replace"))
@@ -587,7 +604,7 @@ def diff_file(root, base, head, paths, limit, line_max, mark) -> tuple:
     `cut` is True. `text` is None when the whole is longer than `limit`
     characters (git is stopped as soon as it is). A line is never held whole
     in memory: past DIFF_READ bytes the rest is read and counted, not kept."""
-    args = ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+    args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color",
             "-M", "--end-of-options", _commit_arg(base), _commit_arg(head), "--",
             *[check_path(path) for path in paths]]
 
@@ -632,7 +649,7 @@ def changed_lines_cut(root, base, head, path) -> tuple:
     removed lines than CHANGED_LINES_MAX, so the list is not all of them."""
     # --text: an attribute of the operator's (`-diff`, a NUL in the file)
     # would otherwise turn the diff into "Binary files differ", no lines.
-    args = ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+    args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color",
             "--text", "--end-of-options", _commit_arg(base), _commit_arg(head), "--",
             check_path(path)]
 
@@ -652,13 +669,15 @@ def changed_lines_cut(root, base, head, path) -> tuple:
     return _stream(root, args, 30, take)
 
 
-def mode_of(root, commit, path) -> str | None:
+def mode_of(root, commit, path, timeout=None) -> str | None:
     """The mode of exactly `path` in `commit`'s tree ("040000" a folder,
     "100644" or "100755" a file, "120000" a symbolic link, "160000" a
     submodule), or None when it is not there. git never follows a link in a
-    tree, so a path under a linked folder is not there."""
-    out = run(root, by_path(["ls-tree", "-z", "--full-tree", "--end-of-options",
-                             _commit_arg(commit), "--", check_path(path)]), timeout=30)
+    tree, so a path under a linked folder is not there. `timeout` seconds
+    (30 when None)."""
+    out = _run_path(root, ["ls-tree", "-z", "--full-tree", "--end-of-options",
+                           _commit_arg(commit), "--", check_path(path)],
+                    timeout=30 if timeout is None else timeout)
     for record in out.split("\0"):
         meta, tab, name = record.partition("\t")
         if tab and name == path:
@@ -674,19 +693,19 @@ def names(root, commit, folder=None) -> list:
             _commit_arg(commit)]
     if folder is not None:
         args += ["--", check_path(folder).rstrip("/") + "/"]
-    out = run(root, by_path(args), timeout=30)
+    out = _run_path(root, args, timeout=30)
     prefix = "" if folder is None else folder.rstrip("/") + "/"
     return [name[len(prefix):] for name in out.split("\0") if name.startswith(prefix) and name]
 
 
-def _batch(root, args, oids) -> bytes:
+def _batch(root, args, oids, timeout=120) -> bytes:
     """git cat-file `args` (--batch or --batch-check) fed `oids`, as bytes."""
     argv = ["git", "-C", str(root), "cat-file", *args]
     try:
-        done = _run_group(argv, 120, _git_env(), "".join(o + "\n" for o in oids).encode(),
+        done = _run_group(argv, timeout, _git_env(), "".join(o + "\n" for o in oids).encode(),
                           binary=True)
     except subprocess.TimeoutExpired:
-        raise GitError("timeout", "git cat-file took longer than 120 seconds") from None
+        raise GitError("timeout", f"git cat-file took longer than {timeout:g} seconds") from None
     except OSError as e:
         raise GitError("missing", f"git could not be started: {e}") from None
     if done.returncode != 0:
@@ -694,11 +713,12 @@ def _batch(root, args, oids) -> bytes:
     return done.stdout
 
 
-def listing(root, commit) -> list:
+def listing(root, commit, timeout=None) -> list:
     """[(mode, path)] of every entry of `commit`'s tree, at any depth (a
-    blob, a link or a submodule: ls-tree -r), as git holds them."""
+    blob, a link or a submodule: ls-tree -r), as git holds them. `timeout`
+    seconds (120 when None)."""
     out = run(root, ["ls-tree", "-r", "-z", "--full-tree", "--end-of-options",
-                     _commit_arg(commit)], timeout=120)
+                     _commit_arg(commit)], timeout=120 if timeout is None else timeout)
     found = []
     for record in out.split("\0"):
         meta, tab, name = record.partition("\t")
@@ -707,16 +727,18 @@ def listing(root, commit) -> list:
     return found
 
 
-def links(root, commit, limit=None) -> dict:
+def links(root, commit, limit=None, timeout=None) -> dict:
     """{path: target} of every symbolic link in `commit`'s tree, the target
     as the link holds it (relative or absolute, never resolved). GitError
     ("other") when there are more than `limit` (LINKS_MAX, read when called,
     when None), or when a link's blob is
     larger than LINK_TARGET_MAX bytes (its size is read from git's header
-    first, so no such blob is read)."""
+    first, so no such blob is read). `timeout` bounds each of its three git
+    calls (120 seconds when None)."""
     limit = LINKS_MAX if limit is None else limit
+    timeout = 120 if timeout is None else timeout
     listing = run(root, ["ls-tree", "-r", "-z", "--full-tree", "--end-of-options",
-                         _commit_arg(commit)], timeout=120)
+                         _commit_arg(commit)], timeout=timeout)
     found = []
     for record in listing.split("\0"):
         meta, tab, name = record.partition("\t")
@@ -727,14 +749,14 @@ def links(root, commit, limit=None) -> dict:
         raise GitError("other", f"the tree holds more than {limit} symbolic links")
     if not found:
         return {}
-    headers = _batch(root, ["--batch-check"], [oid for _, oid in found]).split(b"\n")
+    headers = _batch(root, ["--batch-check"], [oid for _, oid in found], timeout).split(b"\n")
     for (name, oid), header in zip(found, headers):
         parts = header.decode("ascii", "replace").split(" ")
         if len(parts) != 3 or parts[1] != "blob" or not parts[2].isdigit():
             raise GitError("other", f"git cat-file gave no blob for the link {name}")
         if int(parts[2]) > LINK_TARGET_MAX:
             raise GitError("other", f"the link {name} holds more than {LINK_TARGET_MAX} bytes")
-    data, pos, out = _batch(root, ["--batch"], [oid for _, oid in found]), 0, {}
+    data, pos, out = _batch(root, ["--batch"], [oid for _, oid in found], timeout), 0, {}
     for name, oid in found:
         end = data.find(b"\n", pos)
         header = data[pos:end].decode("ascii", "replace").split(" ")
@@ -746,29 +768,29 @@ def links(root, commit, limit=None) -> dict:
     return out
 
 
-def is_file(root, commit, path) -> bool:
+def is_file(root, commit, path, timeout=30) -> bool:
     """Whether `path` is a file (a blob, a link's included) at `commit`."""
     spec = f"{_commit_arg(commit)}:{check_path(path)}"
-    done = _call(root, by_path(["cat-file", "-t", "--end-of-options", spec]), 30)
+    done = _call_path(root, ["cat-file", "-t", "--end-of-options", spec], timeout)
     return done.returncode == 0 and done.stdout.strip() == "blob"
 
 
 def exists_in(root, commit, path) -> bool:
     """Whether `path` exists (a file or a folder) at `commit`."""
     spec = f"{_commit_arg(commit)}:{check_path(path)}"
-    done = _call(root, by_path(["cat-file", "-e", "--end-of-options", spec]), 30)
+    done = _call_path(root, ["cat-file", "-e", "--end-of-options", spec], 30)
     return done.returncode == 0
 
 
-def show(root, commit, path, limit) -> bytes | None:
+def show(root, commit, path, limit, timeout=30) -> bytes | None:
     """The bytes of file `path` at `commit`, or None when it is not there,
     is not a file (a folder, a submodule) or is longer than `limit` bytes
-    (no more than that is read)."""
+    (no more than that is read). `timeout` bounds each of its two git calls."""
     spec = f"{_commit_arg(commit)}:{check_path(path)}"
-    done = _call(root, by_path(["cat-file", "-t", "--end-of-options", spec]), 30)
+    done = _call_path(root, ["cat-file", "-t", "--end-of-options", spec], timeout)
     if done.returncode != 0 or done.stdout.strip() != "blob":
         return None
-    return _bounded(root, ["cat-file", "blob", "--end-of-options", spec], limit)
+    return _bounded(root, ["cat-file", "blob", "--end-of-options", spec], limit, timeout)
 
 
 # ------------------------------------------------------------- writing ----

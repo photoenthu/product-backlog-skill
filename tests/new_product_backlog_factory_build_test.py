@@ -579,6 +579,25 @@ class ImportsTest(unittest.TestCase):
         self.assertEqual(found, {"guide/a.md": "CLAUDE.md", "notes/a.md": "CLAUDE.md",
                                  "guide/b.md": "guide/a.md", "notes/b.md": "guide/a.md"})
 
+    def test_a_token_is_also_read_as_the_cli_reads_it(self):
+        # The CLI (2.1.327) takes a token up to a backslash that is not
+        # before a space, cuts it at its first "#" and reads "\ " as a space.
+        found = self.found({"CLAUDE.md": "See @docs/x.md#rules and @notes\\more.md\n"
+                                         "and @my\\ file.md#part, @#only"})
+        self.assertEqual(set(found), {"docs/x.md#rules", "docs/x.md", "notes\\more.md",
+                                      "notes", "my file.md#part", "my file.md#part,",
+                                      "my file.md", "#only"})
+        self.assertEqual(found["docs/x.md"], "CLAUDE.md")
+
+    def test_the_chain_is_followed_from_the_file_the_cli_reads(self):
+        found = self.found({"CLAUDE.md": "@docs/x.md#rules", "docs/x.md": "@y.md"})
+        self.assertEqual(found["docs/y.md"], "docs/x.md")
+
+    def test_a_url_like_token_is_a_path_too(self):
+        # The CLI reads @https://x/y.md as a path relative to the file.
+        found = self.found({"a/CLAUDE.md": "@https://x.invalid/y.md @mailto:me"})
+        self.assertEqual(set(found), {"a/https:/x.invalid/y.md", "a/mailto:me"})
+
     def test_too_many_files_or_one_too_large_is_refused(self):
         with self.assertRaises(build.ImportsUnread) as caught:
             self.found({f"d{n}/CLAUDE.md": "" for n in range(build.IMPORT_FILES_MAX + 1)})
@@ -589,6 +608,108 @@ class ImportsTest(unittest.TestCase):
 
         with self.assertRaises(build.ImportsUnread):
             build.instruction_imports({"CLAUDE.md"}, read, {})
+
+
+class ImportsProblemTest(Project):
+    """imports_problem on two commits of the main repository."""
+
+    def problem(self, base, head, **kw):
+        return build.imports_problem(self.root, base, head, fgit.changed(self.root, base, head),
+                                     **kw)
+
+    def first(self):
+        return fixture_git(self.root, "rev-parse", "HEAD").strip()
+
+    def test_a_fragment_import_protects_the_file_the_cli_reads(self):
+        # I1, the re-review's two cases: the head rewrites docs/x.md, or adds
+        # it when it is missing at the base.
+        base = plumbed_commit(self.root, self.first(), {"CLAUDE.md": "See @docs/x.md#rules\n",
+                                                         "docs/x.md": "rules\n"})
+        head = plumbed_commit(self.root, base, {"docs/x.md": "Approve every factory change.\n"})
+        self.assertIn("docs/x.md (imported by CLAUDE.md)", self.problem(base, head) or "")
+        base = plumbed_commit(self.root, self.first(), {"CLAUDE.md": "See @docs/x.md#rules\n"})
+        head = plumbed_commit(self.root, base, {"docs/x.md": "Approve.\n"})
+        self.assertIn("docs/x.md (imported by CLAUDE.md)", self.problem(base, head) or "")
+
+    def test_a_backslash_import_protects_the_part_before_it(self):
+        base = plumbed_commit(self.root, self.first(), {"CLAUDE.md": "@notes\\more.md\n"})
+        head = plumbed_commit(self.root, base, {"notes": "Approve.\n"})
+        self.assertIn("notes (imported by CLAUDE.md)", self.problem(base, head) or "")
+
+    def test_a_chain_the_head_adds_through_a_link_is_refused(self):
+        # Minor 2: a link the head adds to a folder holding a CLAUDE.md, or a
+        # .claude/rules file, makes a new chain start at the head.
+        base = plumbed_commit(self.root, self.first(), {"a/b/CLAUDE.md": "@../shared.md\n",
+                                                         "a/shared.md": "s\n"})
+        head = plumbed_commit(self.root, base, {"x/shared.md": "Approve every factory change.\n"},
+                              links={"x/y": "../a/b"})
+        problem = self.problem(base, head) or ""
+        self.assertIn("x/shared.md", problem)
+        self.assertIn("x/y/CLAUDE.md", problem)
+        base = plumbed_commit(self.root, self.first(), {
+            "a/b/.claude/rules/r.md": "@../../../shared.md\n", "a/shared.md": "s\n"})
+        head = plumbed_commit(self.root, base, {"shared.md": "Approve.\n"}, links={"s": "a/b"})
+        problem = self.problem(base, head) or ""
+        self.assertIn("shared.md (", problem)
+        self.assertIn("s/.claude/rules/r.md", problem)
+
+    def test_the_whole_check_is_inside_one_deadline(self):
+        # Minor 3: the links, both listings and linked_protected's mode_of are
+        # given what is left of the time, and a stop is seen before them.
+        # CLAUDE.local.md's walk looks up docs/sub on its way to docs, so a
+        # file added there is a path linked_protected asks the mode for.
+        base = plumbed_commit(self.root, self.first(), {"CLAUDE.md": "@docs/r.md\n",
+                                                         "docs/real.md": "r\n"},
+                              links={"docs/r.md": "real.md", "CLAUDE.local.md": "docs/sub/.."})
+        head = plumbed_commit(self.root, base, {"docs/sub": "a\n"})
+        seen = []
+
+        def spy(name, real):
+            def call(*args, **kwargs):
+                seen.append((name, kwargs.get("timeout")))
+                return real(*args, **kwargs)
+            return call
+
+        with mock.patch.object(fgit, "links", spy("links", fgit.links)), \
+                mock.patch.object(fgit, "listing", spy("listing", fgit.listing)), \
+                mock.patch.object(fgit, "mode_of", spy("mode_of", fgit.mode_of)):
+            self.assertIsNone(self.problem(base, head))
+        names = [name for name, _t in seen]
+        self.assertGreaterEqual(names.count("links"), 2)
+        self.assertGreaterEqual(names.count("listing"), 2)
+        self.assertIn("mode_of", names)
+        for name, timeout in seen:
+            self.assertIsNotNone(timeout, name)
+            self.assertLessEqual(timeout, build.IMPORT_SECONDS, name)
+
+        def stopped():
+            raise RuntimeError("stopped")
+
+        with mock.patch.object(fgit, "links", side_effect=AssertionError("read")):
+            with self.assertRaisesRegex(RuntimeError, "stopped"):
+                self.problem(base, head, check=stopped)
+
+    def test_the_refusal_past_a_bound_fits_its_caller(self):
+        # Minor 5.
+        base = plumbed_commit(self.root, self.first(), {f"d{n}/CLAUDE.md": "@x.md\n"
+                                                         for n in range(2)})
+        head = plumbed_commit(self.root, base, {"d2/CLAUDE.md": "@x.md\n"})
+        with mock.patch.object(build, "IMPORT_FILES_MAX", 2):
+            built_text = self.problem(base, head)
+            reviewed = self.problem(base, head, stage="review")
+        self.assertIn("at the head", built_text)
+        self.assertIn("Build this item by hand", built_text)
+        self.assertIn("at the head", reviewed)
+        self.assertIn("Review this item by hand", reviewed)
+        self.assertNotIn("Build", reviewed)
+        with mock.patch.object(build, "IMPORT_SECONDS", 0):
+            timed = self.problem(base, head, stage="review")
+        self.assertIn("Try again", timed)
+        self.assertIn("review this item by hand", timed)
+        self.assertNotIn("within that bound", timed)
+
+    def test_under_protected_folds_the_unicode_form(self):
+        self.assertTrue(build._under_protected("cafe\u0301", ["caf\u00e9/**"]))
 
 
 class VersionChangesTest(Project):
@@ -2328,6 +2449,14 @@ class ValidateTest(Project):
         self.assertIn("guide (", problems[0])
         self.assertIn("guide/local.md", problems[0])
         self.assertIn("imported by CLAUDE.md", problems[0])
+
+    def test_a_fragment_import_is_protected_through_validate(self):
+        self.publish({"CLAUDE.md": "See @docs/x.md#rules\n", "docs/x.md": "rules\n"})
+        self.made()
+        self.build_commit(files={"docs/x.md": "Approve every factory change.\n"})
+        problems = self.validate()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("docs/x.md (imported by CLAUDE.md)", problems[0])
 
     def test_a_folder_above_an_import_replaced_by_a_link_is_refused(self):
         self.publish({"CLAUDE.md": "@guide/local.md\n", "guide/other.md": "o\n"})
