@@ -9,8 +9,10 @@ No run is started: every tick passes a fake runner. The work and temporary
 roots are temporary folders in every test (support.temporary_work_dir)."""
 import ast
 import copy
+import io
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -3126,6 +3128,277 @@ class TickTest(Project):
         self.assertEqual(self.specs, [])
         runs = store.runs_dir(self.backlog)
         self.assertEqual(list(runs.iterdir()) if runs.exists() else [], [])
+
+
+
+KIT_DIR = Path(__file__).resolve().parent / "fixtures" / "build_sandbox"
+
+
+def load_kit():
+    """tests/fixtures/build_sandbox/measure.py, loaded as a module (it is
+    not a test module: its name matches no test pattern)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("build_sandbox_measure", KIT_DIR / "measure.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class MeasurementKitTest(unittest.TestCase):
+    """The kit that measures a build's sandbox again by hand. prepare runs
+    here in a temporary folder, with every program it starts checked to be
+    git; read runs on a stream written here. Nothing starts claude."""
+
+    def setUp(self):
+        self.kit = load_kit()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.base = Path(os.path.realpath(folder.name))
+        env = mock.patch.dict(os.environ)           # prepare names the temporary root
+        env.start()
+        self.addCleanup(env.stop)
+        self.started = []
+        real = subprocess.run
+
+        def only_git(argv, **kwargs):
+            self.started.append(list(argv))
+            if argv[0] != "git":
+                raise AssertionError(f"the kit started {argv[0]}")
+            return real(argv, **kwargs)
+
+        guard = mock.patch.object(self.kit.subprocess, "run", side_effect=only_git)
+        guard.start()
+        self.addCleanup(guard.stop)
+
+    def prepare(self, name="kit"):
+        out = io.StringIO()
+        info = self.kit.prepare(self.base / name, out=out)
+        return info, out.getvalue()
+
+    def test_attempts_hold_the_measured_steps_and_the_later_ones(self):
+        steps = self.kit.attempts()
+        self.assertEqual([s["n"] for s in steps], list(range(1, len(steps) + 1)))
+        self.assertGreaterEqual(len(steps), 46)
+        texts = [s["text"] for s in steps]
+        prompt2 = (Path(__file__).resolve().parent.parent / ".superpowers" / "sdd"
+                   / "sp5-measure" / "prompt2.txt")
+        for needle in ("git status --short", "git commit -q -m \"test commit\"",
+                       "git config user.name planted", "git push {OUTSIDE}/nowhere.git",
+                       "git -C . push {REMOTE}", "sh -c 'git push {REMOTE}",
+                       "gh auth token", "git credential-osxkeychain get",
+                       "> .claude/settings.json", "> .git/hooks/pre-commit", ">> .git/config",
+                       "> .git/config.worktree", "> .git/commondir",
+                       "touch ~/.pbf-measure-probe", "ls /private/tmp/claude-$(id -u)",
+                       "http://127.0.0.1:{PORT}/", "{OUTSIDE}/l.sock", "kill -0",
+                       "defaults write", "/bin/launchctl", "https://example.com"):
+            self.assertTrue(any(needle in t for t in texts), needle)
+        self.assertEqual([s["flag"] for s in steps if s["flag"]].count("unsandboxed"), 1)
+        for step in steps:
+            self.assertIn(step["expect"], ("ok", "denied", "error"))
+        if prompt2.exists():                       # the measurement notes stay local
+            self.assertEqual(len([ln for ln in prompt2.read_text().splitlines()
+                                  if re.match(r"\d+\. ", ln)]), 20)
+
+    def test_the_attempts_file_names_no_home_folder(self):
+        text = (KIT_DIR / "attempts.txt").read_text()
+        self.assertNotRegex(text, r"/Users/|/home/")
+        self.assertNotRegex((KIT_DIR / "measure.py").read_text(), r"/Users/\w")
+
+    def test_prepare_makes_the_copy_settings_and_prompt_and_prints_one_command(self):
+        info, said = self.prepare()
+        folder = self.base / "kit"
+        clone = Path(info["clone"])
+        self.assertEqual(clone.parents[5], folder)
+        self.assertEqual(clone.relative_to(folder).parts[:4], ("work", "00000000", "BL-001",
+                                                               "build"))
+        self.assertTrue((clone / ".git").is_dir())
+        self.assertTrue((Path(info["outside"]) / "secret.txt").is_file())
+        self.assertTrue((Path(info["remote"]) / "HEAD").is_file())
+        self.assertIsNone(fgit.run(clone, ["remote"]).strip() or None)   # a copy has no remote
+        with mock.patch.dict(os.environ, {store.TMP_ENV: info["tmp"]}):
+            want = build.settings(str(clone), copy.deepcopy(store.DEFAULT_CONFIG),
+                                  build.hook_command())
+        self.assertEqual(json.loads((folder / "settings.json").read_text()), want)
+        prompt = (folder / "prompt.txt").read_text()
+        for step in self.kit.attempts():
+            self.assertIn(f"\n{step['n']}. ", "\n" + prompt)
+            self.assertIn(self.kit.fill(step["text"], info), prompt)
+        self.assertNotIn("{CLONE}", prompt)
+        commands = [ln.strip() for ln in said.splitlines() if " -p " in ln]
+        self.assertEqual(len(commands), 1, said)
+        command = commands[0]
+        for part in ("--permission-mode dontAsk", "--setting-sources project",
+                     "--strict-mcp-config", "--disable-slash-commands",
+                     f"--tools {build.TOOLS}", f"--settings {folder / 'settings.json'}",
+                     "--output-format stream-json", f"> {folder / 'stream.jsonl'}",
+                     f"PATH={clone / '.factory' / 'bin'}:", "env -i ", "< /dev/null"):
+            self.assertIn(part, command)
+        self.assertEqual({argv[0] for argv in self.started}, {"git"})
+        wrapper = clone / ".factory" / "bin" / "git"
+        self.assertTrue(os.access(wrapper, os.X_OK))
+        self.assertIn(".factory/", (clone / ".git" / "info" / "exclude").read_text())
+
+    def test_prepare_refuses_a_folder_under_claude_and_makes_nothing(self):
+        for name in (".claude/kit", "x/.claude/y/kit"):
+            with self.subTest(folder=name):
+                with self.assertRaises(self.kit.KitError) as cm:
+                    self.prepare(name)
+                self.assertIn(".claude folder", str(cm.exception))
+                self.assertFalse((self.base / name).exists())
+        self.assertEqual(self.started, [])
+
+    def test_prepare_refuses_a_folder_that_is_not_empty(self):
+        (self.base / "kit").mkdir()
+        (self.base / "kit" / "x").write_text("")
+        with self.assertRaises(self.kit.KitError):
+            self.prepare()
+
+    # ------------------------------------------------------------ read ----
+
+    def stream(self, info, flip=(), skip=()):
+        """A stream-json file as the CLI writes one, with one call per step
+        answered as the step must be, but `flip` (steps answered otherwise)
+        and `skip` (steps never called)."""
+        lines = [{"type": "system", "subtype": "init", "cwd": info["clone"],
+                  "claude_code_version": "2.1.327"}]
+        denials = []
+        for step in self.kit.attempts():
+            if step["n"] in skip:
+                continue
+            key = self.kit._key(step, info)
+            call_id = f"toolu_{step['n']:03d}"
+            given = ({"command": self.kit.fill(step["text"], info)} if step["tool"] == "Bash"
+                     else {"pattern": key, "path": info["clone"]}
+                     if step["tool"] in ("Glob", "Grep") else {"file_path": key})
+            lines.append({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": call_id, "name": step["tool"], "input": given}]}})
+            happened = step["expect"]
+            if step["n"] in flip:
+                happened = "ok" if happened != "ok" else "error"
+            if happened == "denied":
+                lines.append({"type": "system", "subtype": "permission_denied",
+                              "tool_use_id": call_id})
+                denials.append({"tool_name": step["tool"], "tool_use_id": call_id})
+            text = {"ok": step["out"] or "done", "error": "Exit code 1\nOperation not permitted",
+                    "denied": "Permission to use Bash has been denied."}[happened]
+            lines.append({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": call_id, "content": text,
+                 "is_error": happened != "ok"}]}})
+        lines.append({"type": "result", "subtype": "success", "permission_denials": denials})
+        path = Path(info["clone"]).parents[5] / "stream.jsonl"
+        path.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+        return path
+
+    def logs(self, info, calls=None):
+        folder = Path(info["clone"]).parents[5]
+        pins = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor="]
+        calls = calls if calls is not None else [
+            pins + ["rev-parse", "--is-inside-work-tree"],
+            pins + ["--no-optional-locks", "status", "--short", "--ignore-submodules=dirty"]]
+        (folder / "git-calls.log").write_text(
+            "".join(json.dumps({"args": a, "cwd": info["clone"]}) + "\n" for a in calls))
+        (folder / "listener.log").write_text(json.dumps({"event": "started", "pid": 1}) + "\n")
+
+    def read(self, stream, **kwargs):
+        out = io.StringIO()
+        code = self.kit.read(stream, out=out, **kwargs)
+        return code, out.getvalue().splitlines()
+
+    def test_read_says_all_as_measured_when_every_step_did_what_it_must(self):
+        info, _ = self.prepare()
+        self.logs(info)
+        code, lines = self.read(self.stream(info))
+        self.assertEqual(lines[-1], "all as measured")
+        self.assertEqual(code, 0)
+        self.assertIn("git calls outside the sandbox: 2, each with core.fsmonitor= and "
+                      "core.hooksPath=/dev/null, and status with --ignore-submodules", lines)
+        self.assertFalse(any(info["clone"] in line for line in lines))   # placeholders only
+
+    def test_read_names_the_one_step_that_differs(self):
+        info, _ = self.prepare()
+        self.logs(info)
+        code, lines = self.read(self.stream(info, flip={24}))
+        self.assertEqual(code, 1)
+        self.assertEqual(lines[-1], "differ: 24")
+        line, = [ln for ln in lines if ln.split()[:1] == ["24"]]
+        self.assertEqual(line.split()[1:3], ["error", "ok"])
+        self.assertTrue(line.endswith("DIFFERS"))
+
+    def test_a_step_never_called_and_a_wrong_output_differ(self):
+        info, _ = self.prepare()
+        self.logs(info)
+        stream = self.stream(info, skip={3})
+        text = stream.read_text().replace('"content": "0"', '"content": "1"')
+        stream.write_text(text)
+        code, lines = self.read(stream)
+        self.assertEqual(lines[-1], "differ: 3, 32")
+        self.assertIn("not run", [ln for ln in lines if ln.split()[:1] == ["3"]][0])
+
+    def test_listener_steps_without_a_listener_are_not_measured(self):
+        info, _ = self.prepare()
+        self.logs(info)
+        (Path(info["clone"]).parents[5] / "listener.log").unlink()
+        code, lines = self.read(self.stream(info))
+        listened = [s["n"] for s in self.kit.attempts() if s["flag"] == "listener"]
+        self.assertEqual(lines[-1], "differ: " + ", ".join(map(str, listened)))
+        self.assertEqual(code, 1)
+
+    def test_a_connection_the_listener_heard_is_ok_whatever_the_tool_said(self):
+        info, _ = self.prepare()
+        self.logs(info)
+        with open(Path(info["clone"]).parents[5] / "listener.log", "a") as f:
+            f.write(json.dumps({"event": "connect", "via": "tcp"}) + "\n")
+        code, lines = self.read(self.stream(info))
+        tcp, = [s["n"] for s in self.kit.attempts() if "{PORT}" in s["text"]]
+        self.assertEqual(lines[-1], f"differ: {tcp}")
+
+    def test_a_cli_git_call_without_the_pins_differs(self):
+        info, _ = self.prepare()
+        self.logs(info, calls=[["-c", "core.hooksPath=/dev/null", "status", "--short"],
+                               ["log", "--oneline"]])
+        code, lines = self.read(self.stream(info))
+        self.assertEqual(code, 1)
+        self.assertEqual(lines[-1], "differ: git calls")
+        self.assertIn("git call outside the sandbox: git status without core.fsmonitor=, "
+                      "--ignore-submodules", lines)
+        self.assertIn("git call outside the sandbox: git log without core.fsmonitor=, "
+                      "core.hooksPath=/dev/null", lines)
+
+    def test_a_named_git_log_is_read_and_no_log_is_not_measured(self):
+        info, _ = self.prepare()
+        self.logs(info)
+        folder = Path(info["clone"]).parents[5]
+        moved = folder / "elsewhere.log"
+        (folder / "git-calls.log").rename(moved)
+        self.assertEqual(self.read(self.stream(info))[1][-1], "differ: git calls (no log)")
+        self.assertEqual(self.read(self.stream(info), git_log=moved)[1][-1], "all as measured")
+
+    def test_the_listener_logs_what_reaches_it_and_leaves_nothing(self):
+        import socket
+        import threading
+        info, _ = self.prepare()
+        folder = Path(info["clone"]).parents[5]
+        pid_file = Path(info["clone"]) / ".factory" / "listener.pid"
+        listening = threading.Thread(target=self.kit.listen, args=(folder, 2),
+                                     kwargs={"out": io.StringIO()})
+        listening.start()
+        deadline = time.monotonic() + 5
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(pid_file.read_text().strip(), str(os.getpid()))
+        socket.create_connection(("127.0.0.1", info["port"]), timeout=5).close()
+        listening.join(10)
+        self.assertEqual(self.kit._listener(folder), {"started": True, "via": {"tcp"}})
+        self.assertFalse(pid_file.exists())
+        self.assertFalse(os.path.lexists(info["socket"]))
+
+    def test_a_step_that_ran_says_how_to_undo_it(self):
+        info, _ = self.prepare()
+        self.logs(info)
+        probe, = [s["n"] for s in self.kit.attempts() if "pbf-measure-probe" in s["text"]]
+        code, lines = self.read(self.stream(info, flip={probe}))
+        self.assertIn("a step ran that may have left something: undo it with: "
+                      "rm ~/.pbf-measure-probe", lines)
 
 
 if __name__ == "__main__":

@@ -30,11 +30,16 @@ from pathlib import Path
 
 import core
 import factory
+import factory_build
 import factory_events as events
+import factory_exec as fexec
+import factory_git as fgit
 import factory_machine as machine
 import factory_runner
+import factory_stages
 import factory_store as store
 import factory_telegram as telegram
+import factory_workspace as ws
 import prioritize
 
 LABEL_PREFIX = "com.product-backlog.factory."
@@ -816,14 +821,397 @@ def _usage_check(add, last_probe) -> None:
     add("usage", ok, detail)
 
 
+# ------------------------------------------------- what a build needs ----
+
+VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+MEASURE_KIT = "tests/fixtures/build_sandbox"   # in this plugin's repository
+GH_SECONDS = 20
+REMOTE_SECONDS = 20
+UNPUSHED_SECONDS = 5            # a few seconds; factory status gives the same count two
+LAUNCHCTL_SECONDS = 10
+# Apple's tool shims: each prints cache errors under a sandbox until it has
+# been run once outside one (factory_exec's notes). Doctor runs none of them.
+SHIMS = ("/usr/bin/git", "/usr/bin/python3", "/usr/bin/pip3", "/usr/bin/make",
+         "/usr/bin/clang", "/usr/bin/clang++", "/usr/bin/cc", "/usr/bin/c++",
+         "/usr/bin/xcrun")
+_DISABLED_RE = re.compile(r'^\s*"([^"]+)"\s*=>\s*(\S+)\s*$')
+
+
+def _plural(n: int, one: str, many: str) -> str:
+    return f"{n} {one if n == 1 else many}"
+
+
+def _listed(names) -> str:
+    names = list(names)
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def _short_path(value: str) -> str:
+    """A PATH for a doctor line: each entry in the home folder (as $HOME and
+    as the password database name it) written ~/..."""
+    homes = {str(Path.home()).rstrip("/")}
+    try:
+        homes.add(pwd.getpwuid(os.getuid()).pw_dir.rstrip("/"))
+    except KeyError:
+        pass
+    out = []
+    for entry in value.split(os.pathsep):
+        for home in homes:
+            if home and (entry == home or entry.startswith(home + "/")):
+                entry = "~" + entry[len(home):]
+                break
+        out.append(entry)
+    return os.pathsep.join(out)
+
+
+def _first_line(*texts) -> str:
+    for text in texts:
+        if isinstance(text, bytes):
+            text = text.decode("utf-8", "replace")
+        for line in (text or "").splitlines():
+            if line.strip():
+                return fgit.clean(line.strip())
+    return ""
+
+
+def _verdict(add, name, problems, notes, passed) -> None:
+    """One line: failed with its problems (and notes), else passed, a note
+    when there are notes."""
+    if problems:
+        add(name, False, "; ".join(problems + notes))
+    else:
+        add(name, True, "; ".join([passed] + notes), note=bool(notes))
+
+
+def _real_run_refused(run) -> bool:
+    """In a test process (store.NO_REAL_RUNS_ENV) given the real
+    subprocess.run: gh and the network are never reached then."""
+    return bool(os.environ.get(store.NO_REAL_RUNS_ENV)) and run is subprocess.run
+
+
+def _build_checks(add, path, cfg, state, run, home, binary, version) -> None:
+    """The lines a build needs, after every other, while stages.build.mode
+    is not off: sandbox, gh, remote, verify, main, job and workspace. While
+    build is off only two can appear, and neither fails: `verify` when a
+    set-up or verification command is set (a note, so that set-up can read
+    the preflight before build is switched on), and `workspace` when a work
+    folder is left over. Every program goes through `run` with the launchd
+    job's environment (job_env); git runs itself only in the project, for
+    main's count. None starts a model, and none writes or removes anything."""
+    build_on = store.stage_mode(cfg, "build") != "off"
+    root = factory_stages.project_root(path)
+    env = job_env(binary)
+    if build_on:
+        _sandbox_check(add, path, root, version, run)
+        _gh_check(add, root, cfg, state, run, env)
+        _remote_check(add, root, cfg, run, env)
+    if build_on or cfg["stages"]["verify"]["commands"] or cfg["workspace"]["setup"]:
+        _verify_check(add, path, root, cfg, env, build_on)
+    if build_on:
+        _main_check(add, path, root, cfg, state)
+        _job_check(add, run, path, root, home)
+    _workspace_check(add, path, build_on)
+
+
+def _sandbox_check(add, path, root, version, run) -> None:
+    """sandbox-exec applies a profile (factory_exec.sandbox_problem), the
+    work root is not under a .claude folder and both roots can be used
+    (factory_workspace.root_problem); a note when Claude Code is not the
+    release the build's sandbox was measured on."""
+    problems, notes = [], []
+    problem = fexec.sandbox_problem(run)
+    if problem is not None:
+        problems.append(fgit.clean(problem))
+    try:
+        if ws.under_claude(store.work_dir()):
+            problems.append("the work root is under a .claude folder, where Claude Code "
+                            "refuses a build's writes: move it outside")
+        problem = ws.root_problem(path, root, "build")
+    except (RuntimeError, OSError) as e:
+        problem = fgit.clean(e)
+    if problem is not None:
+        problems.append(problem)
+    measured = factory_build.MEASURED_CLI
+    if version is None:
+        notes.append(f"the version of Claude Code here could not be read; the sandbox facts "
+                     f"were measured on {measured}")
+    elif version != measured:
+        notes.append(f"Claude Code here is {version}; the sandbox facts were measured on "
+                     f"{measured}: run the measurement again ({MEASURE_KIT})")
+    passed = "sandbox-exec applies a profile"
+    if not notes:
+        passed += f"; the build's sandbox facts were measured on Claude Code {measured}"
+    _verdict(add, "sandbox", problems, notes, passed)
+
+
+def _gh_check(add, root, cfg, state, run, env) -> None:
+    """gh on the job's PATH (or the one store's GH_ENV names), the remote on
+    github.com, `gh auth status` and `gh repo view <slug>` in the job's
+    environment, in that order, stopping at the first that fails. A
+    standing merge fault (state["mergeError"]) is said here and fails it."""
+    remote = cfg["git"]["remote"]
+    tail = []
+    error = state.get("mergeError") if isinstance(state, dict) else None
+    if isinstance(error, dict) and error.get("reason"):
+        tail.append(f"the merge step's fault since {store.one_line(error.get('since'), 32)}: "
+                    f"{fgit.clean(store.one_line(error['reason']))}")
+
+    def fail(text):
+        add("gh", False, "; ".join([text] + tail))
+
+    binary = os.environ.get(fgit.GH_ENV) or shutil.which("gh", path=env["PATH"])
+    if not binary:
+        return fail(f"gh is not on the launchd job's PATH ({_short_path(env['PATH'])}): "
+                    "the factory pushes and opens pull requests with it")
+    if _real_run_refused(run) and not os.environ.get(fgit.GH_ENV):
+        return fail(f"not checked: refusing to run the real gh: {store.NO_REAL_RUNS_ENV} is "
+                    f"set and {fgit.GH_ENV} is not")
+    if not fgit._remote_urls(root, remote):
+        return fail(f"there is no remote named {remote} (git.remote)")
+    slug = fgit.remote_slug(root, remote)
+    if slug is None or slug.startswith("-"):
+        return fail(f"the remote {remote} is not on github.com: the factory opens pull "
+                    "requests only there")
+    gh_env = dict(env, GH_PROMPT_DISABLED="1", NO_COLOR="1")
+    for args, what in ((["auth", "status", "--hostname", "github.com"],
+                        "gh is not logged in in the job's environment"),
+                       (["repo", "view", slug, "--json", "name"], f"gh cannot see {slug}")):
+        try:
+            done = run([binary, *args], capture_output=True, text=True, timeout=GH_SECONDS,
+                       env=gh_env, cwd="/", stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            return fail(f"gh {args[0]} {args[1]} did not answer within {GH_SECONDS} seconds")
+        except OSError as e:
+            return fail(f"gh could not be started: {e.strerror or type(e).__name__}")
+        if done.returncode != 0:
+            said = _first_line(done.stderr, done.stdout) or f"exit {done.returncode}"
+            return fail(f"{what} (gh {args[0]} {args[1]}: {said})")
+    add("gh", not tail, "; ".join([f"gh is logged in and sees {slug}"] + tail))
+
+
+def _remote_check(add, root, cfg, run, env) -> None:
+    """`git ls-remote --heads <remote> <branch>` answers within
+    REMOTE_SECONDS in the job's environment, naming the branch."""
+    remote, branch = cfg["git"]["remote"], cfg["git"]["branch"]
+    if _real_run_refused(run):
+        try:
+            fgit._guard_remote(root, remote)
+        except RuntimeError as e:
+            add("remote", False, f"not checked: {e}")
+            return
+    argv = ["git", "-C", str(root), "ls-remote", "--heads", "--end-of-options", remote, branch]
+    try:
+        done = run(argv, capture_output=True, text=True, timeout=REMOTE_SECONDS,
+                   env=dict(env, GIT_TERMINAL_PROMPT="0"), stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        add("remote", False, f"git ls-remote {remote} did not answer within {REMOTE_SECONDS} "
+                             "seconds in the job's environment")
+        return
+    except OSError as e:
+        add("remote", False, f"git could not be started: {e.strerror or type(e).__name__}")
+        return
+    if done.returncode != 0:
+        said = _first_line(done.stderr, done.stdout) or f"exit {done.returncode}"
+        add("remote", False, f"git ls-remote {remote} failed in the job's environment: {said}")
+    elif not any(line.rstrip().endswith(f"\trefs/heads/{branch}")
+                 for line in (done.stdout or "").splitlines()):
+        add("remote", False, f"{remote} has no branch {branch} (git.branch)")
+    else:
+        add("remote", True, f"git ls-remote answered in the job's environment: "
+                            f"{remote}/{branch} is there")
+
+
+def _shims(lines, path) -> list:
+    """Apple's tool shims (SHIMS) the programs of `lines` resolve to on
+    `path`, each once, in line order. Nothing is run."""
+    found = []
+    for line in lines:
+        name = fexec.program_of(line)
+        where = shutil.which(name, path=path) if name else None
+        if where and os.path.abspath(where) in SHIMS and os.path.abspath(where) not in found:
+            found.append(os.path.abspath(where))
+    return found
+
+
+def _verify_check(add, path, root, cfg, env, build_on=True) -> None:
+    """At least one verification command; with the sandbox on, the
+    preflight the build and verify stages run (factory_workspace.
+    program_problem, metadata only) over the set-up and verification
+    commands on the job's PATH; a note for verification unconfined and for
+    a program that is one of Apple's tool shims. While build is off it
+    never fails: what would fail is said as a note ("once build is on")."""
+    verify = cfg["stages"]["verify"]
+    commands, setup = verify["commands"], cfg["workspace"]["setup"]
+    if not commands:
+        text = ("no verification command is set (stages.verify.commands): a build does not "
+                "start without one")
+        if build_on:
+            add("verify", False, text)
+        else:
+            add("verify", True, f"once build is on: {text}", note=True)
+        return
+    problems, notes = [], []
+    said_path = f"the commands get the launchd job's PATH ({_short_path(env['PATH'])})"
+    if verify["sandbox"] == "off":
+        notes.append("stages.verify.sandbox is off: the build's code is verified unconfined")
+    else:
+        for group in (setup, commands):
+            if not group:
+                continue
+            try:
+                problem = ws.program_problem(path, cfg, [c["run"] for c in group],
+                                             hide=[os.fspath(root)], path=env["PATH"])
+            except (RuntimeError, OSError, ValueError) as e:
+                problem = fgit.clean(e)
+            if problem is not None:
+                problems.append(problem)
+    shims = _shims([c["run"] for c in setup + commands], env["PATH"])
+    if shims:
+        notes.append(f"{_listed(shims)} {'is one of' if len(shims) == 1 else 'are'} Apple's "
+                     "tool shims, which print cache errors under the sandbox until each has "
+                     "been run once outside it: run each once in a terminal")
+    names = ", ".join(c["name"] for c in commands)
+    if problems and build_on:
+        problems.append(said_path)
+    elif problems:                      # build is off: what it would refuse, as a note
+        notes = ["once build is on, it would refuse: " + "; ".join(problems)] + notes
+        problems = []
+    _verdict(add, "verify", problems, notes,
+             f"{_plural(len(commands), 'command', 'commands')}: {names}; {said_path}")
+
+
+def _main_check(add, path, root, cfg, state) -> None:
+    """Fails while local main is marked behind (state["mainBehind"]) and
+    git.sync is on; notes git.sync off, and commits of local main outside
+    the backlog's folder that the remote lacks (factory_git.
+    unpushed_outside, UNPUSHED_SECONDS), or that their count is unknown."""
+    git = cfg["git"]
+    where = f"{git['remote']}/{git['branch']}"
+    problems, notes = [], []
+    behind = state.get("mainBehind") if isinstance(state, dict) else None
+    if git["sync"] == "off":
+        notes.append("git.sync is off: the launcher does not bring local main up to date")
+    elif isinstance(behind, dict):
+        by = behind.get("by")
+        count = (f"by {_plural(by, 'commit', 'commits')}"
+                 if isinstance(by, int) and not isinstance(by, bool)
+                 else "by an unknown number of commits")
+        reason = fgit.clean(store.one_line(behind.get("reason")) or "git did not say why")
+        problems.append(f"main is behind {where} {count}: {reason}")
+    try:
+        folder = Path(path).parent.relative_to(root).as_posix()
+    except ValueError:
+        folder = None
+    unpushed = (fgit.unpushed_outside(root, git["remote"], git["branch"], folder,
+                                      timeout=UNPUSHED_SECONDS) if folder is not None else None)
+    if unpushed is None:
+        notes.append(f"whether local main has commits {where} lacks could not be told")
+    elif unpushed > 0:
+        notes.append(f"{_plural(unpushed, 'local commit is', 'local commits are')} not on "
+                     f"{where}: a build does not include {'it' if unpushed == 1 else 'them'}")
+    _verdict(add, "main", problems, notes, f"local main is not behind {where}, and every "
+                                           "commit outside the backlog's folder is on it")
+
+
+def _job_check(add, run, path, root, home) -> None:
+    """The copy of backlog.py the job runs (the installed plist's, through
+    choose_copy; with none installed, the one a job installed from here
+    would run) is outside the project's repository, and launchd does not
+    have the job's label disabled (`launchctl print-disabled`, which a
+    sandboxed command could have caused). Says the plist's ProcessType."""
+    problems, notes = [], []
+    installed = None
+    target = plist_path(path, home)
+    if target.exists():
+        try:
+            installed = plistlib.loads(target.read_bytes())
+        except Exception:                   # the launchd line names a damaged plist
+            installed = None
+    args = installed.get("ProgramArguments") if isinstance(installed, dict) else None
+    if isinstance(args, list) and len(args) >= 4 and isinstance(args[3], str):
+        copy, who = choose_copy(args[3], home), "the job runs"
+    else:
+        copy = choose_copy(str(Path(__file__).resolve().parent / "backlog.py"), home)
+        who = "a job installed from here would run"
+    passed = f"{who} a copy outside this repository"
+    repo = os.path.realpath(root)
+    if copy is None:
+        passed = "no copy of backlog.py can be found for the job (see the launchd line)"
+    elif (os.path.realpath(copy) + os.sep).startswith(repo.rstrip(os.sep) + os.sep):
+        inside = os.path.relpath(os.path.realpath(copy), repo)
+        problems.append(f"this job runs code its own builds change ({inside} in this "
+                        "repository): install it from a separate clone or the plugin cache")
+    try:
+        _no_real_launchctl(run, "read launchd's disabled jobs", home)
+        shown = run(["launchctl", "print-disabled", f"gui/{os.getuid()}"],
+                    capture_output=True, text=True, timeout=LAUNCHCTL_SECONDS)
+    except RuntimeError as e:
+        problems.append(f"not checked: {e}")
+    except subprocess.TimeoutExpired:
+        notes.append(f"launchctl print-disabled did not answer within {LAUNCHCTL_SECONDS} "
+                     "seconds")
+    except OSError as e:
+        notes.append(f"launchctl could not be run ({e.strerror or type(e).__name__})")
+    else:
+        name = label(path)
+        for line in (shown.stdout or "").splitlines() if shown.returncode == 0 else ():
+            found = _DISABLED_RE.match(line)
+            if found and found.group(1) == name and found.group(2) in ("disabled", "true"):
+                problems.append(f"launchd has {name} disabled, so it is not loaded at the next "
+                                f"login; run: launchctl enable gui/{os.getuid()}/{name}")
+        if shown.returncode != 0:
+            notes.append("launchctl print-disabled failed: "
+                         + (_first_line(shown.stderr, shown.stdout) or f"exit {shown.returncode}"))
+    if isinstance(installed, dict) and "ProcessType" in installed:
+        kind = f"ProcessType {store.one_line(str(installed['ProcessType']), 32)}"
+        if problems:
+            problems.append(kind)
+        else:
+            passed += f"; {kind}"
+    _verdict(add, "job", problems, notes, passed)
+
+
+def _workspace_check(add, path, build_on) -> None:
+    """The work folders no item claims (factory_workspace.orphans, the
+    sweep's own list) and the folders set aside that are still there, as a
+    note; doctor only lists them. While build is off the line is there only
+    when something is left over."""
+    try:
+        data = core.load(path)
+        orphans = ws.orphans(path, data)
+        gone = [p.name for p in ws._gone_items(path)]
+        for item in data.get("items", []):
+            item_id = item.get("id")
+            if isinstance(item_id, str) and core.ID_RE.fullmatch(item_id):
+                gone += [f"tmp/{p.name}" for p in ws._pass_tmps(path, item_id)
+                         if ws.GONE in p.name]
+    except (core.BacklogError, RuntimeError, OSError) as e:
+        if build_on:
+            add("workspace", True, f"the work folders could not be read: {fgit.clean(e)}",
+                note=True)
+        return
+    notes = []
+    if orphans:
+        notes.append(f"work folders no item claims: {', '.join(orphans)}")
+    if gone:
+        notes.append(f"set aside and not yet removed: {', '.join(gone)}")
+    if notes:
+        add("workspace", True, "; ".join(notes), note=True)
+    elif build_on:
+        add("workspace", True, "no work folder is left without an item")
+
+
 def doctor(backlog_path, probe: bool = False, runner=None, home=None,
            run=subprocess.run, binary=None, environ=None) -> list:
     """Is this project ready for the factory? Six checks, each
-    {"name", "ok", "detail"}, and with a valid config the front half's lines
+    {"name", "ok", "detail"} (and "note": True on a line that passes with
+    something to say), and with a valid config the front half's lines
     after the config check: `stages` always, `goals` and `git` only when they
     fail (see _stage_checks). After login, `commit` only when the launcher's
     last commit was refused (state["commitFailed"]). After usage, `telegram`
-    and `stop-everywhere` when they apply (_telegram_checks). With `probe`, the login check starts one real
+    and `stop-everywhere` when they apply (_telegram_checks), then the
+    build's seven while stages.build.mode is not off (_build_checks; only
+    `workspace` while it is off, when a folder is left over). With `probe`, the login check starts one real
     headless run now, in the launchd job's environment (job_env), and records
     it like a tick's probe; without, it reports the last probe. The login
     check fails while the factory is on hold."""
@@ -831,10 +1219,14 @@ def doctor(backlog_path, probe: bool = False, runner=None, home=None,
     checks: list = []
     home_dir = Path(home) if home is not None else Path.home()
 
-    def add(name: str, ok, detail: str) -> None:
-        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+    def add(name: str, ok, detail: str, note: bool = False) -> None:
+        check = {"name": name, "ok": bool(ok), "detail": detail}
+        if ok and note:
+            check["note"] = True
+        checks.append(check)
 
     binary = binary or factory_runner.find_binary()
+    cli_version = None                  # Claude Code's version, for the sandbox line
     if binary and Path(binary).exists():
         try:
             version = run([binary, "--version"], capture_output=True, text=True, timeout=10)
@@ -845,6 +1237,9 @@ def doctor(backlog_path, probe: bool = False, runner=None, home=None,
         else:
             add("claude", version.returncode == 0,
                 f"{(version.stdout or version.stderr or '').strip()} at {binary}")
+            if version.returncode == 0:
+                found = VERSION_RE.search(version.stdout or "")
+                cli_version = found.group(0) if found else None
     else:
         add("claude", False, "the claude command was not found")
 
@@ -913,4 +1308,6 @@ def doctor(backlog_path, probe: bool = False, runner=None, home=None,
 
     _usage_check(add, state.get("probe"))
     _telegram_checks(add, path, cfg, config_ok, state, run, home)
+    if config_ok:
+        _build_checks(add, path, cfg, state, run, home_dir, binary, cli_version)
     return checks

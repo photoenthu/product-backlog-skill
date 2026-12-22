@@ -1787,5 +1787,549 @@ class UsageCheckTest(DoctorBase):
         self.assertTrue(checks[-1]["ok"])
 
 
+
+class BuildRun:
+    """A fake subprocess.run for the build's doctor lines: it answers
+    claude --version, sandbox-exec, gh, git ls-remote and launchctl from
+    its attributes and records every call with its keyword arguments. It
+    starts nothing."""
+
+    def __init__(self, claude):
+        self.claude = str(claude)
+        self.calls = []
+        self.version = "2.1.327 (Claude Code)"
+        self.sandbox = 0
+        self.gh_auth = (0, "", "")
+        self.gh_view = (0, '{"name":"repo"}', "")
+        self.ls_remote = (0, "0" * 40 + "\trefs/heads/main\n", "")
+        self.disabled = ""
+        self.timeout = None              # a program name whose call times out
+
+    def __call__(self, argv, **kwargs):
+        argv = list(argv)
+        self.calls.append((argv, kwargs))
+        name = os.path.basename(argv[0])
+        if self.timeout == name:
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+        if argv[0] == self.claude:
+            return subprocess.CompletedProcess(argv, 0, self.version + "\n", "")
+        if name == "sandbox-exec":
+            return subprocess.CompletedProcess(argv, self.sandbox, b"",
+                                               b"sandbox_apply: Operation not permitted\n"
+                                               if self.sandbox else b"")
+        if name == "gh":
+            code, out, err = self.gh_auth if argv[1:3] == ["auth", "status"] else self.gh_view
+            return subprocess.CompletedProcess(argv, code, out, err)
+        if name == "git" and "ls-remote" in argv:
+            code, out, err = self.ls_remote
+            return subprocess.CompletedProcess(argv, code, out, err)
+        if name == "launchctl" and argv[1] == "print-disabled":
+            return subprocess.CompletedProcess(argv, 0, self.disabled, "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def argvs(self, name):
+        return [argv for argv, _ in self.calls if os.path.basename(argv[0]) == name]
+
+
+BUILD_LINES = ["sandbox", "gh", "remote", "verify", "main", "job", "workspace"]
+
+
+class BuildDoctorTest(unittest.TestCase):
+    """The seven lines a build needs. Every program goes through the fake
+    run (BuildRun); git runs for real only in the temporary project."""
+
+    def setUp(self):
+        from support import fake_gh, git_project, temporary_work_dir
+        self.project = git_project(self)
+        self.root, self.path = self.project["root"], self.project["backlog"]
+        self.work = Path(temporary_work_dir(self))
+        self._dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._dir.cleanup)
+        base = Path(os.path.realpath(self._dir.name))
+        self.home = base / "home"
+        self.claude = base / "bin" / "claude"
+        self.claude.parent.mkdir()
+        self.claude.write_text("")
+        saved = os.environ.get("BACKLOG_FACTORY_MACHINE_DIR")
+        os.environ["BACKLOG_FACTORY_MACHINE_DIR"] = str(base / "machine")
+        self.addCleanup(lambda: os.environ.__setitem__("BACKLOG_FACTORY_MACHINE_DIR", saved)
+                        if saved is not None else os.environ.pop("BACKLOG_FACTORY_MACHINE_DIR"))
+        self.gh = fake_gh(self, "exit 0\n")
+        self.run = BuildRun(self.claude)
+        slug = mock.patch.object(install.fgit, "remote_slug", return_value="owner/repo")
+        slug.start()
+        self.addCleanup(slug.stop)
+        self.configure(build="report", commands=[{"name": "tests", "run": "pbf-no-such-tool",
+                                                  "timeoutSeconds": 60}])
+
+    def configure(self, build=None, commands=None, sandbox=None, setup=None, sync=None):
+        cfg = store.load_config(self.path)
+        if build is not None:
+            cfg["stages"]["build"]["mode"] = build
+        if commands is not None:
+            cfg["stages"]["verify"]["commands"] = commands
+        if sandbox is not None:
+            cfg["stages"]["verify"]["sandbox"] = sandbox
+        if setup is not None:
+            cfg["workspace"]["setup"] = setup
+        if sync is not None:
+            cfg["git"]["sync"] = sync
+        store.save_config(self.path, cfg)
+
+    def doctor(self, **kwargs):
+        kwargs.setdefault("run", self.run)
+        kwargs.setdefault("home", self.home)
+        kwargs.setdefault("binary", str(self.claude))
+        kwargs.setdefault("environ", {})
+        return install.doctor(self.path, **kwargs)
+
+    def line(self, name, **kwargs):
+        checks = {c["name"]: c for c in self.doctor(**kwargs)}
+        return checks[name]
+
+    def assertNote(self, check):
+        self.assertTrue(check["ok"], check)
+        self.assertIs(check.get("note"), True, check)
+
+    def assertPass(self, check):
+        self.assertTrue(check["ok"], check)
+        self.assertNotIn("note", check, check)
+
+    def set_state(self, **values):
+        state = store.load_state(self.path)
+        state.update(values)
+        store.save_state(self.path, state)
+
+    def as_the_real_run(self):
+        """doctor given subprocess.run itself (patched here, so the identity
+        holds and nothing starts): gh and launchctl must be refused before
+        they are asked; the rest is answered by the fake."""
+        def guard(argv, **kwargs):
+            if os.path.basename(argv[0]) in ("gh", "launchctl"):
+                raise AssertionError(f"{argv[0]} was started")
+            return self.run(argv, **kwargs)
+
+        with mock.patch.object(install.subprocess, "run", side_effect=guard):
+            return {c["name"]: c for c in install.doctor(
+                self.path, run=install.subprocess.run, home=self.home,
+                binary=str(self.claude), environ={})}
+
+    def orphan(self, item_id="BL-009"):
+        folder = self.work / store.project_key(self.path) / item_id
+        folder.mkdir(parents=True)
+        return folder
+
+    # ------------------------------------------------------ the lines ----
+
+    def test_the_seven_lines_come_last_in_order(self):
+        names = [c["name"] for c in self.doctor()]
+        self.assertEqual(names[-7:], BUILD_LINES)
+        self.assertEqual(names.index("sandbox"), names.index("usage") + 1)
+
+    def test_none_while_build_is_off_and_no_command_is_set(self):
+        self.configure(build="off", commands=[])
+        names = [c["name"] for c in self.doctor()]
+        for name in BUILD_LINES:
+            self.assertNotIn(name, names)
+        self.assertEqual(self.run.argvs("gh") + self.run.argvs("sandbox-exec"), [])
+        self.assertEqual([a for a in self.run.argvs("launchctl")], [])
+        self.assertEqual([c for c in self.run.calls if "ls-remote" in c[0]], [])
+
+    def test_only_workspace_while_build_is_off_and_a_folder_is_left_over(self):
+        self.configure(build="off", commands=[])
+        self.orphan()
+        names = [c["name"] for c in self.doctor()]
+        self.assertEqual([n for n in names if n in BUILD_LINES], ["workspace"])
+        self.assertEqual(names[-1], "workspace")
+
+    def test_while_build_is_off_a_set_command_shows_the_preflight_as_a_note(self):
+        # Set-up reads this line to propose workspace.read before build is on.
+        self.configure(build="off")
+        said = 'pbf-tool on PATH (~/x/pbf-tool) is in a folder the sandbox closes: add "~/x"'
+        with mock.patch.object(install.ws, "program_problem", return_value=said):
+            checks = self.doctor()
+        names = [c["name"] for c in checks]
+        self.assertEqual([n for n in names if n in BUILD_LINES], ["verify"])
+        check = {c["name"]: c for c in checks}["verify"]
+        self.assertNote(check)
+        self.assertIn("once build is on, it would refuse: " + said, check["detail"])
+        self.assertEqual(check["detail"].count("the commands get the launchd job's PATH"), 1)
+        self.configure(setup=[{"name": "install", "run": "true", "timeoutSeconds": 60}],
+                       commands=[])
+        check = self.line("verify")
+        self.assertNote(check)
+        self.assertEqual(check["detail"], "once build is on: no verification command is set "
+                         "(stages.verify.commands): a build does not start without one")
+
+    def test_a_note_never_fails_doctor(self):
+        self.run.version = "2.1.400 (Claude Code)"
+        checks = self.doctor()
+        self.assertTrue(all(c["ok"] for c in checks if c["name"] in BUILD_LINES), checks)
+
+    # --------------------------------------------------------- sandbox ----
+
+    def test_sandbox_passes_and_names_the_measured_cli(self):
+        check = self.line("sandbox")
+        self.assertPass(check)
+        self.assertEqual(install.factory_build.MEASURED_CLI, "2.1.327")
+        self.assertEqual(check["detail"], "sandbox-exec applies a profile; the build's sandbox "
+                         "facts were measured on Claude Code 2.1.327")
+        self.assertEqual(self.run.argvs("sandbox-exec"),
+                         [["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)",
+                           "/usr/bin/true"]])
+
+    def test_another_cli_version_is_a_note_to_measure_again(self):
+        self.run.version = "2.1.400 (Claude Code)"
+        check = self.line("sandbox")
+        self.assertNote(check)
+        self.assertEqual(check["detail"], "sandbox-exec applies a profile; Claude Code here "
+                         "is 2.1.400; the sandbox facts were measured on 2.1.327: run the "
+                         "measurement again (tests/fixtures/build_sandbox)")
+        # The version doctor already read: no second --version call.
+        self.assertEqual(len([a for a in self.run.argvs("claude") if a[-1] == "--version"]), 1)
+
+    def test_an_unreadable_version_is_a_note(self):
+        self.run.version = "something else"
+        check = self.line("sandbox")
+        self.assertNote(check)
+        self.assertIn("the version of Claude Code here could not be read; the sandbox facts "
+                      "were measured on 2.1.327", check["detail"])
+
+    def test_no_sandbox_fails(self):
+        self.run.sandbox = 71
+        check = self.line("sandbox")
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["detail"],
+                         "sandbox-exec exited 71: sandbox_apply: Operation not permitted")
+
+    def test_a_work_root_under_a_claude_folder_fails(self):
+        under = Path(os.path.realpath(self._dir.name)) / ".claude" / "work"
+        under.mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"BACKLOG_FACTORY_WORK_DIR": str(under)}):
+            check = self.line("sandbox")
+        self.assertFalse(check["ok"])
+        self.assertIn("the work root is under a .claude folder, where Claude Code refuses a "
+                      "build's writes", check["detail"])
+
+    def test_a_work_root_inside_the_repository_fails(self):
+        inside = self.root / "work"
+        with mock.patch.dict(os.environ, {"BACKLOG_FACTORY_WORK_DIR": str(inside)}):
+            check = self.line("sandbox")
+        self.assertFalse(check["ok"])
+        self.assertIn("the factory's work root is inside the project's repository",
+                      check["detail"])
+
+    # -------------------------------------------------------------- gh ----
+
+    def test_gh_passes_logged_in_and_seeing_the_repository(self):
+        check = self.line("gh")
+        self.assertPass(check)
+        self.assertEqual(check["detail"], "gh is logged in and sees owner/repo")
+        auth, view = self.run.argvs("gh")
+        self.assertEqual(auth, [self.gh, "auth", "status", "--hostname", "github.com"])
+        self.assertEqual(view, [self.gh, "repo", "view", "owner/repo", "--json", "name"])
+        for _, kwargs in [c for c in self.run.calls if os.path.basename(c[0][0]) == "gh"]:
+            self.assertEqual(set(kwargs["env"]) - {"GH_PROMPT_DISABLED", "NO_COLOR"},
+                             {"PATH", "HOME"})
+            self.assertEqual(kwargs["env"]["PATH"], install.job_env(str(self.claude))["PATH"])
+            self.assertEqual(kwargs["cwd"], "/")
+            self.assertTrue(kwargs["timeout"])
+
+    def test_gh_not_on_the_jobs_path_fails(self):
+        os.environ.pop("BACKLOG_FACTORY_GH_BINARY")
+        empty = Path(os.path.realpath(self._dir.name)) / "empty"
+        empty.mkdir()
+        with mock.patch.object(install, "_SYSTEM_PATH", (str(empty),)):
+            check = self.line("gh")
+        self.assertFalse(check["ok"])
+        self.assertIn("gh is not on the launchd job's PATH", check["detail"])
+        self.assertEqual(self.run.argvs("gh"), [])
+
+    def test_gh_not_logged_in_fails(self):
+        self.run.gh_auth = (1, "", "You are not logged into any GitHub hosts. To log in, "
+                                   "run: gh auth login\n")
+        check = self.line("gh")
+        self.assertFalse(check["ok"])
+        self.assertTrue(check["detail"].startswith("gh is not logged in in the job's "
+                                                   "environment (gh auth status: You are not "
+                                                   "logged into any GitHub hosts"), check)
+        self.assertEqual(len(self.run.argvs("gh")), 1)
+
+    def test_gh_that_cannot_see_the_repository_fails(self):
+        self.run.gh_view = (1, "", "GraphQL: Could not resolve to a Repository\n")
+        check = self.line("gh")
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["detail"], "gh cannot see owner/repo (gh repo view: GraphQL: "
+                                          "Could not resolve to a Repository)")
+
+    def test_gh_that_does_not_answer_fails(self):
+        self.run.timeout = "gh"
+        check = self.line("gh")
+        self.assertFalse(check["ok"])
+        self.assertIn("did not answer within 20 seconds", check["detail"])
+
+    def test_a_remote_off_github_fails(self):
+        with mock.patch.object(install.fgit, "remote_slug", return_value=None):
+            check = self.line("gh")
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["detail"], "the remote origin is not on github.com: the factory "
+                                          "opens pull requests only there")
+        self.assertEqual(self.run.argvs("gh"), [])
+
+    def test_a_missing_remote_fails(self):
+        fixture = __import__("support").fixture_git
+        fixture(self.root, "remote", "remove", "origin")
+        with mock.patch.object(install.fgit, "remote_slug", return_value=None):
+            check = self.line("gh")
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["detail"], "there is no remote named origin (git.remote)")
+
+    def test_a_standing_merge_fault_fails_the_gh_line(self):
+        self.set_state(mergeError={"reason": "gh: HTTP 502", "since": "2026-12-22T08:00:00Z",
+                                   "clean": 0})
+        check = self.line("gh")
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["detail"], "gh is logged in and sees owner/repo; the merge "
+                         "step's fault since 2026-12-22T08:00:00Z: gh: HTTP 502")
+
+    def test_the_real_gh_is_never_run_by_a_test(self):
+        os.environ.pop("BACKLOG_FACTORY_GH_BINARY")
+        checks = self.as_the_real_run()
+        self.assertFalse(checks["gh"]["ok"])
+        self.assertIn("not checked", checks["gh"]["detail"])
+
+    # ---------------------------------------------------------- remote ----
+
+    def test_remote_passes_when_ls_remote_answers(self):
+        check = self.line("remote")
+        self.assertPass(check)
+        self.assertEqual(check["detail"],
+                         "git ls-remote answered in the job's environment: origin/main is there")
+        (argv, kwargs), = [c for c in self.run.calls if "ls-remote" in c[0]]
+        self.assertEqual(argv, ["git", "-C", str(self.root), "ls-remote", "--heads",
+                                "--end-of-options", "origin", "main"])
+        self.assertEqual(kwargs["timeout"], 20)
+        self.assertEqual(kwargs["env"]["PATH"], install.job_env(str(self.claude))["PATH"])
+        self.assertEqual(kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+
+    def test_a_remote_without_the_branch_fails(self):
+        self.run.ls_remote = (0, "", "")
+        check = self.line("remote")
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["detail"], "origin has no branch main (git.branch)")
+
+    def test_a_remote_that_refuses_fails(self):
+        self.run.ls_remote = (128, "", "fatal: Authentication failed for 'https://x'\n")
+        check = self.line("remote")
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["detail"], "git ls-remote origin failed in the job's "
+                         "environment: fatal: Authentication failed for 'https://x'")
+
+    def test_a_remote_that_does_not_answer_fails(self):
+        self.run.timeout = "git"
+        check = self.line("remote")
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["detail"], "git ls-remote origin did not answer within 20 "
+                                          "seconds in the job's environment")
+
+    # ---------------------------------------------------------- verify ----
+
+    def test_verify_fails_with_no_command(self):
+        self.configure(commands=[])
+        check = self.line("verify")
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["detail"], "no verification command is set "
+                         "(stages.verify.commands): a build does not start without one")
+
+    def test_verify_passes_and_says_the_jobs_path(self):
+        check = self.line("verify")
+        self.assertPass(check)
+        path = install._short_path(install.job_env(str(self.claude))["PATH"])
+        self.assertEqual(check["detail"], f"1 command: tests; the commands get the launchd "
+                                          f"job's PATH ({path})")
+
+    def test_the_path_is_shortened_under_the_home_folder(self):
+        home = str(Path.home())
+        self.assertEqual(install._short_path(f"{home}/.local/bin:/usr/bin:{home}"),
+                         "~/.local/bin:/usr/bin:~")
+
+    def test_verify_unconfined_is_a_note(self):
+        self.configure(sandbox="off")
+        check = self.line("verify")
+        self.assertNote(check)
+        self.assertIn("stages.verify.sandbox is off: the build's code is verified unconfined",
+                      check["detail"])
+
+    def test_a_program_the_sandbox_closes_fails_with_the_stages_words(self):
+        self.configure(setup=[{"name": "install", "run": "pbf-tool install",
+                               "timeoutSeconds": 60}])
+        said = ('pbf-tool on PATH (~/.local/bin/pbf-tool) is in a folder the sandbox closes: '
+                'add "~/.local/share/pbf" to workspace.read')
+        with mock.patch.object(install.ws, "program_problem",
+                               side_effect=[said, None]) as preflight:
+            check = self.line("verify")
+        self.assertFalse(check["ok"])
+        self.assertTrue(check["detail"].startswith(said + "; the commands get the launchd "
+                                                          "job's PATH ("), check)
+        job_path = install.job_env(str(self.claude))["PATH"]
+        first, second = preflight.call_args_list
+        self.assertEqual(first.args[2], ["pbf-tool install"])
+        self.assertEqual(second.args[2], ["pbf-no-such-tool"])
+        for call in (first, second):
+            self.assertEqual(call.kwargs["path"], job_path)
+            self.assertEqual(call.kwargs["hide"], [str(self.root)])
+
+    def test_no_preflight_while_the_sandbox_is_off(self):
+        self.configure(sandbox="off")
+        with mock.patch.object(install.ws, "program_problem") as preflight:
+            self.line("verify")
+        preflight.assert_not_called()
+
+    def test_apples_tool_shims_are_noted_once(self):
+        self.configure(commands=[{"name": "tests", "run": "python3 -m unittest",
+                                  "timeoutSeconds": 60},
+                                 {"name": "lint", "run": "git diff --check",
+                                  "timeoutSeconds": 60},
+                                 {"name": "more", "run": "python3 -c pass",
+                                  "timeoutSeconds": 60}])
+        with mock.patch.object(install, "_SYSTEM_PATH", ("/usr/bin", "/bin")):
+            check = self.line("verify")
+        self.assertNote(check)
+        self.assertEqual(check["detail"].count("Apple's tool shims"), 1)
+        self.assertIn("/usr/bin/python3 and /usr/bin/git are Apple's tool shims, which print "
+                      "cache errors under the sandbox until each has been run once outside "
+                      "it: run each once in a terminal", check["detail"])
+
+    def test_program_problem_takes_the_path_it_is_given(self):
+        cfg = store.load_config(self.path)
+        with mock.patch.object(install.ws.fexec, "closed_programs", return_value=[]) as found:
+            self.assertIsNone(install.ws.program_problem(self.path, cfg, ["x"],
+                                                         path="/opt/pbf/bin:/usr/bin"))
+        self.assertEqual(found.call_args.kwargs["path"], "/opt/pbf/bin:/usr/bin")
+
+    # ------------------------------------------------------------ main ----
+
+    def test_main_passes_when_not_behind_and_nothing_unpushed(self):
+        check = self.line("main")
+        self.assertPass(check)
+        self.assertEqual(check["detail"], "local main is not behind origin/main, and every "
+                         "commit outside the backlog's folder is on it")
+
+    def test_main_behind_fails(self):
+        self.set_state(mainBehind={"by": 3, "since": "2026-12-22T08:00:00Z",
+                                   "reason": "the merge would conflict"})
+        check = self.line("main")
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["detail"], "main is behind origin/main by 3 commits: the merge "
+                                          "would conflict")
+        self.set_state(mainBehind={"by": 1, "since": "x", "reason": "r"})
+        self.assertIn("by 1 commit: r", self.line("main")["detail"])
+        self.set_state(mainBehind={"by": None, "since": "x", "reason": "r"})
+        self.assertIn("by an unknown number of commits: r", self.line("main")["detail"])
+
+    def test_main_behind_while_sync_is_off_is_a_note(self):
+        self.configure(sync="off")
+        self.set_state(mainBehind={"by": None, "since": "x", "reason": "not synced: "
+                                                                     "git.sync is off"})
+        check = self.line("main")
+        self.assertNote(check)
+        self.assertIn("git.sync is off: the launcher does not bring local main up to date",
+                      check["detail"])
+
+    def test_unpushed_commits_outside_the_backlog_are_a_note(self):
+        fixture = __import__("support").fixture_git
+        for n in (1, 2):
+            (self.root / f"code{n}.py").write_text("x\n")
+            fixture(self.root, "add", "--", f"code{n}.py")
+            fixture(self.root, "commit", "-q", "-m", f"code {n}")
+            check = self.line("main")
+            self.assertNote(check)
+            self.assertIn({1: "1 local commit is not on origin/main: a build does not "
+                               "include it",
+                           2: "2 local commits are not on origin/main: a build does not "
+                              "include them"}[n], check["detail"])
+
+    def test_an_unknown_count_is_a_note_never_a_failure(self):
+        with mock.patch.object(install.fgit, "unpushed_outside", return_value=None) as count:
+            check = self.line("main")
+        self.assertNote(check)
+        self.assertIn("whether local main has commits origin/main lacks could not be told",
+                      check["detail"])
+        self.assertEqual(count.call_args.kwargs["timeout"], install.UNPUSHED_SECONDS)
+        self.assertGreater(install.UNPUSHED_SECONDS, 2)
+
+    # ------------------------------------------------------------- job ----
+
+    def install_job(self, script):
+        target = install.plist_path(self.path, self.home)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        job = install.plist(self.path, script=str(script), python=sys.executable,
+                            claude=str(self.claude))
+        target.write_bytes(plistlib.dumps(job))
+        install._write_launcher()
+
+    def test_job_passes_for_a_copy_outside_the_repository(self):
+        check = self.line("job")
+        self.assertPass(check)
+        self.assertEqual(check["detail"], "a job installed from here would run a copy outside "
+                                          "this repository")
+        disabled, = self.run.argvs("launchctl")
+        self.assertEqual(disabled, ["launchctl", "print-disabled", f"gui/{os.getuid()}"])
+
+    def test_a_job_that_runs_this_repositorys_own_code_fails(self):
+        script = self.root / "tools" / "backlog.py"
+        script.parent.mkdir()
+        script.write_text("")
+        self.install_job(script)
+        check = self.line("job")
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["detail"], "this job runs code its own builds change "
+                         "(tools/backlog.py in this repository): install it from a separate "
+                         "clone or the plugin cache; ProcessType Standard")
+
+    def test_an_installed_job_outside_says_its_process_type(self):
+        self.install_job(SCRIPTS / "backlog.py")
+        check = self.line("job")
+        self.assertPass(check)
+        self.assertEqual(check["detail"], "the job runs a copy outside this repository; "
+                                          "ProcessType Standard")
+
+    def test_a_disabled_label_fails(self):
+        label = install.label(self.path)
+        self.run.disabled = ('disabled services = {\n\t"com.apple.x" => enabled\n'
+                             f'\t"{label}" => disabled\n}}\n')
+        check = self.line("job")
+        self.assertFalse(check["ok"])
+        self.assertIn(f"launchd has {label} disabled, so it is not loaded at the next login; "
+                      f"run: launchctl enable gui/{os.getuid()}/{label}", check["detail"])
+        self.run.disabled = f'disabled services = {{\n\t"{label}" => enabled\n}}\n'
+        self.assertPass(self.line("job"))
+        self.run.disabled = f'disabled services = {{\n\t"{label}" => true\n}}\n'
+        self.assertFalse(self.line("job")["ok"])
+
+    def test_the_real_launchctl_is_never_asked_by_a_test(self):
+        os.environ.pop("BACKLOG_FACTORY_GH_BINARY")
+        checks = self.as_the_real_run()
+        self.assertFalse(checks["job"]["ok"])
+        self.assertIn("refusing", checks["job"]["detail"])
+
+    # ------------------------------------------------------- workspace ----
+
+    def test_workspace_passes_with_nothing_left_over(self):
+        check = self.line("workspace")
+        self.assertPass(check)
+        self.assertEqual(check["detail"], "no work folder is left without an item")
+
+    def test_folders_no_item_claims_are_a_note_and_stay(self):
+        folder = self.orphan("BL-009")
+        gone = self.orphan("BL-002.gone-0123456789abcdef")
+        check = self.line("workspace")
+        self.assertNote(check)
+        self.assertEqual(check["detail"], "work folders no item claims: BL-009; set aside and "
+                         "not yet removed: BL-002.gone-0123456789abcdef")
+        self.assertTrue(folder.exists())              # doctor lists, it never removes
+        self.assertTrue(gone.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

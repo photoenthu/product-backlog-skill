@@ -2278,5 +2278,87 @@ class FactoryPrOpenCliTest(unittest.TestCase):
         commit.assert_not_called()
 
 
+
+class FactoryDoctorBuildCliTest(unittest.TestCase):
+    """`factory doctor` with the build's lines: each printed through
+    backlog._shown, a note marked `note`, and the exit code 1 when one
+    fails (the `job` line here). doctor runs in this process with a fake
+    run, a temporary home and a fake claude: nothing real is started."""
+
+    def setUp(self):
+        import factory_install
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        scratch = Path(os.path.realpath(folder.name))
+        patcher = mock.patch.dict(os.environ, {"BACKLOG_FACTORY_MACHINE_DIR":
+                                               str(scratch / "machine")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        temporary_work_dir(self)
+        p = git_project(self)
+        self.root, self.path = p["root"], p["backlog"]
+        slug = mock.patch.object(factory_git, "remote_slug", return_value="o/r")
+        slug.start()
+        self.addCleanup(slug.stop)
+        planned_gh(self, {}, self.path.parent)
+        cfg = factory_store.load_config(self.path)
+        cfg["stages"]["build"]["mode"] = "report"
+        cfg["stages"]["verify"]["commands"] = [{"name": "tests", "run": "pbf-no-such-tool",
+                                                "timeoutSeconds": 60}]
+        factory_store.save_config(self.path, cfg)
+        self.home = scratch / "home"
+        self.claude = scratch / "claude"
+        self.claude.write_text("")
+        script = self.root / "tools" / "backlog.py"
+        script.parent.mkdir()
+        script.write_text("")
+        target = factory_install.plist_path(self.path, self.home)
+        target.parent.mkdir(parents=True)
+        target.write_bytes(__import__("plistlib").dumps(factory_install.plist(
+            self.path, script=str(script), python=sys.executable, claude=str(self.claude))))
+        factory_install._write_launcher()
+
+        def run(argv, **kwargs):
+            out = "2.1.400 (Claude Code)\n" if argv[-1] == "--version" else ""
+            if "ls-remote" in argv:
+                out = C1 + "\trefs/heads/main\n"
+            return subprocess.CompletedProcess(argv, 0, out, "")
+
+        real = factory_install.doctor
+        doctor = mock.patch.object(factory_install, "doctor", side_effect=lambda path, probe:
+                                   real(path, probe=probe, run=run, home=self.home,
+                                        binary=str(self.claude), environ={}))
+        doctor.start()
+        self.addCleanup(doctor.stop)
+
+    def test_a_failing_job_line_makes_doctor_exit_1_and_a_note_is_marked(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = backlog.main(["factory", "doctor", str(self.path)])
+        self.assertEqual(code, 1)
+        lines = out.getvalue().splitlines()
+        job = [line for line in lines if line.startswith(("FAIL job:", "ok   job:"))]
+        self.assertEqual(job, ["FAIL job: this job runs code its own builds change "
+                               "(tools/backlog.py in this repository): install it from a "
+                               "separate clone or the plugin cache; ProcessType Standard"])
+        sandbox, = [line for line in lines if " sandbox: " in line]
+        self.assertTrue(sandbox.startswith("note sandbox: sandbox-exec applies a profile"),
+                        sandbox)
+        self.assertIn("run the measurement again (tests/fixtures/build_sandbox)", sandbox)
+        self.assertEqual([line.split(":")[0].split()[-1] for line in lines][-7:],
+                         ["sandbox", "gh", "remote", "verify", "main", "job", "workspace"])
+
+    def test_every_line_is_printed_through_shown(self):
+        import factory_install
+        checks = [{"name": "x", "ok": True, "detail": "a\x1b[2Jb\nforged"}]
+        with mock.patch.object(factory_install, "doctor", return_value=checks):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = backlog.main(["factory", "doctor", str(self.path)])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue().splitlines(), [backlog._shown("ok   x: a\x1b[2Jb\nforged")])
+        self.assertNotIn("\x1b", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

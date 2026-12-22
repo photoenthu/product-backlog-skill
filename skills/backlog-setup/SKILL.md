@@ -79,8 +79,10 @@ that applies:
 - goals `declined` ("auto-prioritize has no goals to rank against; ask set-up to add
   them, or write them in the editor's Auto-prioritize tab");
 - `missingBlocks`, by name (no question; the operator can ask for them);
+- a factory config (Step 8) with no `stages.verify.commands`: offer Step 8, and run it
+  on a yes;
 - `uncommitted` files: list them and offer to commit them, under the rules at the end of
-  Step 8.
+  Step 9.
 
 That is the whole run.
 
@@ -303,7 +305,64 @@ Compare `git status --porcelain` with the Step 1 baseline. Files the commands cr
 build output) are not set-up's: leave them in place, mention them in one line (a
 `.gitignore` entry may be worth suggesting), and keep them out of the commit list.
 
-## Step 8: finish
+## Step 8: the factory's build settings
+
+Only when the project has a factory config: `factory/config.json` in the store's folder
+(`docs/backlog/factory/config.json` for the usual store). Without one the factory was
+never set up here: skip this step and leave it out of the report. Run it after Step 7, so
+that only commands that ran are proposed. `<cli>` and `<store>` are as in Step 9 (the
+editor line).
+
+1. **Read the config as it is:** `python3 "<cli>" factory config "<store>"` prints it as
+   JSON. Keep that output: it is what you change and write back.
+2. **Propose three settings, from the profile's `verification:` block and the repo.**
+   Never invent one: an empty value is safe, a wrong command makes every build fail.
+   - `stages.verify.commands`: one entry per `verification:` command that passed in
+     Step 7 (`tests`, `lint`, `format_check`, `typecheck`, `build`, each `extra`), as
+     `{"name": ..., "run": ..., "timeoutSeconds": ...}`. The name is 1 to 40 lower-case
+     letters, digits or `-` (`format-check`, not `format_check`); `run` is the command,
+     one line, run from the repository's root; `timeoutSeconds` is a whole number from 5
+     to 7200, about three times what Step 7 took and at least 60. The factory runs them
+     on a fresh checkout of the build's branch, with no network and the home folder
+     closed: a command that downloads something, or needs a tool that is not on `PATH`,
+     fails there. Say so beside any command that looks like it would.
+   - `workspace.setup`: the install command a fresh checkout needs before the commands
+     can run (`npm ci`, `uv sync --frozen`, `pip install -e .`, `bundle install`), in the
+     same form, when the repo has a lock file or CI runs one. Empty when the project
+     needs none.
+   - `protected`: path patterns a build must never change, written as globs from the
+     repository's root: the files that carry a version the operator bumps by hand (the
+     ones a release changes), and deploy configuration (deploy workflows, `fly.toml`,
+     `vercel.json`, `netlify.toml`, `Procfile`, infrastructure folders). The factory
+     already protects `.github/**`, `.claude/**`, `CLAUDE.md`, `AGENTS.md`, `.mcp.json`
+     and its own `.factory/**`, and refuses a change to a common manifest's version field:
+     don't list those again.
+
+   Keep a value the operator already set unless they ask to change it; show it beside
+   your proposal instead.
+3. **Show them** as one JSON block, with the current value of each key beside it, and ask
+   whether to write them (all, none, or which).
+4. **On a yes, write only the approved keys:** take the whole config from 1, change those
+   keys and nothing else, write it to a temporary file outside the repository, and run
+   `python3 "<cli>" factory config "<store>" --set <file>`. It checks the whole config
+   first; when it refuses, show its message and change only what it names.
+5. **Read the preflight:** `python3 "<cli>" factory doctor "<store>"`. Its `verify` line
+   says whether each set-up and verification command's program can start under the
+   sandbox, with the launchd job's `PATH`. When it says a program is in a folder the
+   sandbox closes and names a `"~/..."` folder to add to `workspace.read`, propose that
+   entry, show it, and write it only on a yes, the same way as in 4. Never propose a
+   folder the config would refuse as too wide (the home folder itself, `~/Library`,
+   `~/.config`, `~/.local`, `~/.cache` and the other standard folders): when `--set`
+   refuses an entry, drop it and say why. When the line says no folder can open the
+   program ("install it elsewhere, or take its folder off PATH"), report that instead.
+   Doctor's other lines about a build appear only once build is switched on.
+6. **Never switch a stage on.** Say in the report that `stages.build.mode` and
+   `stages.merge.mode` stay `off` until the operator turns them on (in the editor's
+   Factory tab or with `factory config`), and that `factory doctor` checks the rest of
+   what a build needs (the sandbox, `gh`, the remote, local `main`, the job's copy of
+   the code) once build is on.
+
+## Step 9: finish
 
 Run `install` once more (it creates any folder the interview renamed, and otherwise
 changes nothing), then `inspect`:
@@ -316,7 +375,8 @@ python3 "$SETUP" inspect "$ROOT"
 Then report, briefly:
 
 - **Done:** skills copied, updated or reviewed (and which proposals were applied), the
-  profile fields written, the goals, the store.
+  profile fields written, the goals, the store, and the factory settings written in
+  Step 8 (with build and merge still `off`).
 - **Left empty, and why:** each profile field you didn't fill, goals if none were given.
 - **Kept with local changes:** each skill in state `kept`, any upstream suggestions from
   Step 4, and, for a kept copy that doesn't read the profile, where it and the profile

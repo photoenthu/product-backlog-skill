@@ -356,7 +356,7 @@ def home_rules(backlog_path, cfg, env) -> dict:
             "closed": fexec.shared_temp(), "caches": fexec.temp_caches()}
 
 
-def program_problem(backlog_path, cfg, lines, hide=()) -> str | None:
+def program_problem(backlog_path, cfg, lines, hide=(), path=None) -> str | None:
     """The preflight of a stage's prepare, with the sandbox on: why one of
     `lines` (command lines) would not run its program under the profile
     home_rules builds for the PATH the commands get
@@ -364,9 +364,11 @@ def program_problem(backlog_path, cfg, lines, hide=()) -> str | None:
     one line naming the program, the match that fails and the folders to
     add to workspace.read (factory_exec.closed_programs and
     closed_program_text), else None. `hide` adds absolute paths to the
-    hidden ones, as setup's does (the main repository). Run by the
-    launcher, outside any sandbox; reads no folder under a root."""
-    path = fexec.command_path()
+    hidden ones, as setup's does (the main repository). `path` stands for
+    the commands' PATH: factory doctor, run from a shell, gives the one the
+    launchd job gets. Run by the launcher, outside any sandbox; reads no
+    folder under a root."""
+    path = fexec.command_path() if path is None else path
     home = real_home()
     try:
         secret = fexec.hidden(home, [*cfg["stages"]["verify"]["hide"], *hide])

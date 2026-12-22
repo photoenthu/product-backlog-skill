@@ -818,7 +818,8 @@ def _factory(args, path: Path) -> int:
         import factory_install
         checks = factory_install.doctor(path, probe=args.probe)
         for check in checks:
-            print(f"{'ok  ' if check['ok'] else 'FAIL'} {check['name']}: {check['detail']}")
+            mark = ("note" if check.get("note") else "ok  ") if check["ok"] else "FAIL"
+            print(_shown(f"{mark} {check['name']}: {check['detail']}"))
         return 0 if all(check["ok"] for check in checks) else 1
 
     if action == "launchd":
