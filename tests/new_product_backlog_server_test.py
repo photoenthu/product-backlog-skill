@@ -704,6 +704,23 @@ class FactoryRoutesTest(_Served):
         self.assertEqual(factory_store.load_config(self.path), cfg)
         self.assertEqual(body["recent"][0]["type"], "config-changed")
 
+    def test_a_saved_config_answers_with_a_status_worked_out_after_the_lock(self):
+        # The status may spend seconds on git: never under the write lock the
+        # tick and the command line wait on.
+        cfg = self.config()
+        cfg["enabled"] = True
+        seen, real = [], factory.status
+
+        def status(*args, **kw):
+            seen.append(_flock_held(self.path.parent))
+            return real(*args, **kw)
+
+        with mock.patch.object(server.factory, "status", status):
+            code, body = self.req("PUT", "/api/factory/config", {"config": cfg})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(seen, [False])
+        self.assertEqual(body["config"], cfg)
+
     def test_save_a_changed_governor_block(self):
         cfg = self.config()
         cfg["governor"]["reserve"]["weekly"] = 70

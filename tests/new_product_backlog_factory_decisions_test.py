@@ -1420,6 +1420,16 @@ class StartedBuildingTest(Disk):
         self.dispute(a, precedent=False)
         self.assertEqual(self.obj(a)["assumptions"], [])
 
+    def test_a_work_folder_that_cannot_be_read_is_a_clear_refusal(self):
+        import factory_build
+        a = self.at_build()
+        denied = PermissionError(13, "Permission denied", str(self.path.parent / "work" / a))
+        with mock.patch.object(factory_build.ws, "exists", side_effect=denied):
+            self.refused(lambda: self.answer(a, option="b"),
+                         f"could not tell whether {a}'s build started: [Errno 13] Permission "
+                         f"denied: '\u2026/{a}'")
+            self.refused(lambda: self.dispute(a), f"could not tell whether {a}'s build started")
+
     def test_once_it_started_both_are_refused_and_the_row_is_unchanged(self):
         for name, records in (("a build record", {"build": self.BLOCKED}),
                               ("a rework record", {"rework": self.REWORK}),

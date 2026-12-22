@@ -498,7 +498,9 @@ class StageTest(Project):
     def test_leave(self):
         a = self.add("A")
         factory.set_stage(self.path, a, "groom", NOW)
-        self.assertNotIn("factory", factory.leave(self.path, a, NOW))
+        done = factory.leave(self.path, a, NOW)
+        self.assertNotIn("factory", done["item"])
+        self.assertEqual((done["line"], done["left"]), (f"{a}: left the factory", None))
         self.assertNotIn("factory", self.item(a))
         self.assertEqual(self.types(), ["stage-set", "left"])
 
@@ -534,16 +536,60 @@ class StageTest(Project):
     def test_leave_takes_every_record_with_the_item(self):
         a = self.add("A")
         self.put_built(a)
-        self.assertNotIn("factory", factory.leave(self.path, a, NOW))
+        self.assertNotIn("factory", factory.leave(self.path, a, NOW)["item"])
         self.assertNotIn("factory", self.item(a))
         # Its groom and triage are remembered, as before; nothing of the build is.
         self.assertEqual(sorted(store.load_groomed(self.path)[a]),
                          ["at", "createdAt", "groom", "triage"])
 
+    def test_leave_names_the_pull_request_it_leaves_open_on_github(self):
+        a = self.add("A")
+        self.put_built(a)
+        done = factory.leave(self.path, a, NOW)
+        self.assertEqual(done["left"], {"number": 4, "url": "https://github.com/o/r/pull/4",
+                                        "branch": "factory/BL-001-a"})
+        self.assertEqual(done["line"], (
+            f"{a}: left the factory. Its pull request #4 (https://github.com/o/r/pull/4) from "
+            "factory/BL-001-a stays open on GitHub: merge or close it there"))
+        found = [e for e in reversed(events.recent(self.path, 50))]
+        self.assertEqual([e["type"] for e in found], ["left", "pr-left"])
+        self.assertEqual({k: found[1][k] for k in ("item", "number", "url", "branch")},
+                         {"item": a, "number": 4, "url": "https://github.com/o/r/pull/4",
+                          "branch": "factory/BL-001-a"})
+
+    def test_leave_names_a_branch_it_pushed_with_no_pull_request(self):
+        a = self.add("A")
+        self.put_built(a)
+        data = core.load(self.path)
+        obj = core.get_item(data, a)["factory"]
+        core.set_factory(data, a, dict(obj, pr={
+            "state": "local", "since": "s", "branch": "factory/BL-001-a", "head": HEAD,
+            "who": "operator", "why": ["branch-exists"]}))
+        core.save(self.path, data)
+        done = factory.leave(self.path, a, NOW)
+        self.assertEqual(done["left"], {"number": None, "url": None,
+                                        "branch": "factory/BL-001-a"})
+        self.assertEqual(done["line"], f"{a}: left the factory. Its branch factory/BL-001-a "
+                                       "stays on GitHub: delete it there if you do not want it")
+
+    def test_leave_says_nothing_of_a_record_that_was_never_pushed_or_is_closed(self):
+        for pr in ({"state": "local", "since": "s", "branch": "factory/BL-001-a",
+                    "who": "factory", "why": []},
+                   dict(EXECUTION["pr"], state="closed"),
+                   dict(EXECUTION["pr"], state="merged")):
+            with self.subTest(state=pr["state"]):
+                a = self.add("A")
+                self.put_built(a)
+                data = core.load(self.path)
+                core.set_factory(data, a, dict(core.get_item(data, a)["factory"], pr=pr))
+                core.save(self.path, data)
+                done = factory.leave(self.path, a, NOW)
+                self.assertEqual((done["line"], done["left"]), (f"{a}: left the factory", None))
+
     def test_leave_on_an_item_not_in_the_factory_changes_nothing(self):
         a = self.add("A")
         before = self.item(a)
-        self.assertEqual(factory.leave(self.path, a, NOW), before)
+        self.assertEqual(factory.leave(self.path, a, NOW)["item"], before)
         self.assertEqual(self.item(a), before)
         self.assertEqual(self.types(), [])
 
@@ -566,8 +612,9 @@ class StatusTest(Project):
         self.assertEqual(status["prs"], [])
         self.assertEqual(status["main"], {"sync": "merge", "behind": None, "unpushed": None})
         self.assertIsNone(status["mergeError"])
+        # Build is off by default: only the limit applies.
         self.assertEqual(status["counts"], {"waiting": 0, "inFlight": 0, "limit": 5,
-                                            "inFlightLimit": 3})
+                                            "inFlightLimit": None})
         self.assertEqual(status["decisions"], {
             "mode": "off", "open": 0, "overdue": 0,
             "shares": {"recommended": {"agreed": 0, "total": 0},
@@ -682,6 +729,19 @@ class StatusTest(Project):
         self.assertEqual(factory.status(elsewhere, NOW)["board"], {})
 
 
+def strings(value, where="status"):
+    """(where, text) for every string in `value`, its keys too, at any depth."""
+    if isinstance(value, str):
+        yield where, value
+    elif isinstance(value, dict):
+        for key, inner in value.items():
+            yield f"{where} key", str(key)
+            yield from strings(inner, f"{where}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for n, inner in enumerate(value):
+            yield from strings(inner, f"{where}[{n}]")
+
+
 class ExecutionStatusTest(Project):
     """What status() says of execution: the pull requests, local main, the
     last failure to reach GitHub, and the two counts."""
@@ -717,8 +777,12 @@ class ExecutionStatusTest(Project):
             "review": "pass", "wouldMerge": False, "canPush": False}])
         # The groom item is in flight; the pull request a person merges and
         # the item at decide wait on the operator.
+        # While build is off the in-flight limit does not apply (Settled 9).
         self.assertEqual(status["counts"], {"waiting": 2, "inFlight": 1, "limit": 5,
-                                            "inFlightLimit": 3})
+                                            "inFlightLimit": None})
+        self.config(groom="on", build="on")
+        self.assertEqual(factory.status(self.path, NOW)["counts"],
+                         {"waiting": 2, "inFlight": 1, "limit": 5, "inFlightLimit": 3})
 
     def test_main_behind_reads_truthfully_with_sync_off(self):
         behind = {"by": 2, "since": "2026-12-14T14:00:00Z", "reason": "the merge would conflict"}
@@ -786,19 +850,26 @@ class ExecutionStatusTest(Project):
                               "seen": "2026-12-14T14:00:00Z", "item": a}},
             hold={"kind": "login", "since": "2026-12-14T14:00:00Z",
                   "detail": f"refused: {home}", "until": None,
-                  "nextProbeAt": "2026-12-14T15:10:00Z", "tries": 1})
+                  "nextProbeAt": "2026-12-14T15:10:00Z", "tries": 1},
+            daily={"day": "2026-12-14", "selected": False,
+                   "prioritize": {"outcome": None, "attempts": 1,
+                                  "error": f"run raised: cannot open {home}"}})
         store.ensure_dir(self.path)
         store.save_state(self.path, state)
         events.append(self.path, "stage-failed", now=NOW, item=a, stage="merge", attempts=1,
                       error=f"run raised: {work}")
         status = factory.status(self.path, NOW)
-        shown = json.dumps({k: v for k, v in status.items() if k != "config"},
-                           ensure_ascii=False)
-        for path in planted:
-            self.assertNotIn(path, shown)
-        self.assertNotIn(str(self.work), shown)
-        self.assertNotIn(os.environ["BACKLOG_FACTORY_TMP_DIR"], shown)
-        self.assertNotIn(os.path.expanduser("~") + "/", shown)
+        # Every string status() returns, found by walking it: none may hold a
+        # planted path, the work root, the tmp root or a home folder.
+        roots = (str(self.work), os.environ["BACKLOG_FACTORY_TMP_DIR"],
+                 os.path.expanduser("~") + "/")
+        found = list(strings(status))
+        self.assertGreater(len(found), 100)
+        for where, text in found:
+            for path in planted + roots:
+                self.assertNotIn(path, text, where)
+        self.assertEqual(status["daily"]["prioritize"]["error"],
+                         "run raised: cannot open …/notes.txt")
         # What is left is the last segment, so the text still says what it was.
         self.assertEqual(status["mergeError"], {"reason": "BL-001: git could not read …/app.py",
                                                 "since": "2026-12-14T14:00:00Z"})
@@ -843,6 +914,48 @@ class GitStatusTest(unittest.TestCase):
         self.assertEqual(factory.status(self.backlog, NOW)["main"]["unpushed"], 0)
         self.commit("src/app.py", "print(1)\n")
         self.assertEqual(factory.status(self.backlog, NOW)["main"]["unpushed"], 1)
+
+
+
+class HangingGitStatusTest(GitStatusTest):
+    """status() with a git that never answers: one deadline for every git
+    call that counts unpushed commits."""
+
+    def test_status_answers_within_its_deadline_with_unpushed_unknown(self):
+        cfg = store.load_config(self.backlog)
+        cfg["stages"]["build"]["mode"] = "report"
+        store.save_config(self.backlog, cfg)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        hanging = os.path.join(os.path.realpath(folder.name), "git")
+        with open(hanging, "w") as f:
+            f.write("#!/bin/sh\nexec sleep 30\n")
+        os.chmod(hanging, 0o755)
+        with mock.patch.dict(os.environ, {"PATH": os.path.dirname(hanging) + os.pathsep
+                                          + os.environ.get("PATH", "")}):
+            started = time.monotonic()
+            status = factory.status(self.backlog, NOW)
+            spent = time.monotonic() - started
+        self.assertIsNone(status["main"]["unpushed"])
+        self.assertLess(spent, factory.UNPUSHED_SECONDS + 1.5)
+
+    def test_one_deadline_covers_every_git_call(self):
+        calls = []
+        real = factory.factory_git._call
+
+        def slow(root, args, timeout, *rest, **kw):
+            calls.append(timeout)
+            return real(root, args, timeout, *rest, **kw)
+
+        clock = iter([0.0, 0.5, 1.2, 1.9, 5.0, 5.0, 5.0])
+        with mock.patch.object(factory.factory_git, "_call", slow), \
+                mock.patch.object(factory.factory_git, "_clock", lambda: next(clock)):
+            factory.factory_git.unpushed_outside(self.root, "origin", "main", "docs/backlog",
+                                                 timeout=2)
+        # Each call gets what is left of the two seconds, no more.
+        self.assertEqual(len(calls), 3)
+        for got, want in zip(calls, (1.5, 0.8, 0.1)):
+            self.assertAlmostEqual(got, want)
 
 
 if __name__ == "__main__":

@@ -517,21 +517,27 @@ def _repo(root, cfg) -> str:
     return slug
 
 
-def _pushable(root, item) -> tuple:
-    """(head, branch) of an item that may be pushed: at merge, built, its
-    verify record passed on the build's head, its review of that head
-    passed or escalated, and its branch in the main repository at that
-    head. Else GitError("refused", ...), TipMoved for the last: nothing is
-    pushed."""
+def _rows_agree(item) -> bool:
+    """The pure half of _pushable: at merge, built, its verify record passed
+    on the build's head, and its review of that head passed or escalated."""
     obj = _obj(item)
     built, verified, reviewed = _rec(obj, "build"), _rec(obj, "verify"), _rec(obj, "reviewed")
     head = built.get("head")
-    if not (obj.get("stage") == "merge" and built.get("outcome") == "built" and _commit(head)
+    return (obj.get("stage") == "merge" and built.get("outcome") == "built" and _commit(head)
             and verified.get("passed") is True and verified.get("head") == head
             and reviewed.get("head") == head
-            and reviewed.get("verdict") in ("pass", "escalate")):
+            and reviewed.get("verdict") in ("pass", "escalate"))
+
+
+def _pushable(root, item) -> tuple:
+    """(head, branch) of an item that may be pushed: the records agree
+    (_rows_agree), and its branch in the main repository is at the build's
+    head. Else GitError("refused", ...), TipMoved for the last: nothing is
+    pushed."""
+    if not _rows_agree(item):
         raise fgit.GitError("refused", "the row has no passing verification and review of "
                                        "one built commit: nothing is pushed")
+    head = _rec(_obj(item), "build").get("head")
     branch = ws.branch_name(item)
     try:
         fgit.check_factory_branch(branch)
@@ -575,11 +581,24 @@ def _open_one(repo, branch):
     return {"number": ours[0]["number"], "url": ours[0]["url"]} if ours else None
 
 
+_ALREADY = re.compile(r"\balready exists\b", re.I)    # gh pr create: one is open for it
+
+
+def _at_head(seen, head) -> bool:
+    """Whether a pull request GitHub describes as `seen` is open, from this
+    repository, at `head`: one that may be adopted."""
+    return seen["state"] == "OPEN" and seen["cross"] is False and seen["head"] == head
+
+
 def push_and_open(backlog_path, item, cfg) -> dict:
     """Push the item's reviewed head to its branch on the remote (with the
     lease pr.head when one was pushed before), then update the open pull
-    request from that branch, or create one against git.branch. Takes no
-    lock: the network part. Every gh call names --repo, so gh never runs
+    request from that branch, or create one against git.branch. When gh pr
+    create answers that one already exists (another push opened it in the
+    meantime: the tick's and the operator's can race), that pull request is
+    adopted if it is open, this repository's and at the head just pushed;
+    otherwise the answer is raised as it was. Takes no lock: the network
+    part. Every gh call names --repo, so gh never runs
     git in the main repository. Returns {"number", "url", "head", "base"}.
     Raises GitError (GhError for gh): kind other with NOT_GITHUB for a
     remote not on GitHub; refused for a row or a branch that may not be
@@ -603,9 +622,19 @@ def push_and_open(backlog_path, item, cfg) -> dict:
         _gh(["pr", "edit", str(found["number"]), "--repo", repo, "--title", title(item),
              "--body-file", "-"], input=text)
     else:
-        _gh(["pr", "create", "--repo", repo, "--base", cfg["git"]["branch"],
-             "--head", branch, "--title", title(item), "--body-file", "-"], input=text)
-        found = _open_one(repo, branch)
+        try:
+            _gh(["pr", "create", "--repo", repo, "--base", cfg["git"]["branch"],
+                 "--head", branch, "--title", title(item), "--body-file", "-"], input=text)
+        except fgit.GhError as e:
+            if not _ALREADY.search(e.text):
+                raise
+            # Another push (the tick's, or the operator's) opened it in the
+            # meantime: adopt it if it is this repository's, at the head
+            # just pushed. Otherwise the answer stands.
+            found = _open_one(repo, branch)
+            if found is None or not _at_head(view(repo, found["number"]), head):
+                raise
+        found = found or _open_one(repo, branch)
         if found is None:
             raise fgit.GhError("other", "gh pr create left no open pull request")
     return {"number": found["number"], "url": found["url"], "head": head,
@@ -716,9 +745,13 @@ def pulls(data, cfg) -> list:
     action names), "state", "number", "url", "branch", "who", "why" (the
     row's reasons, as they are), "verify" (passed when the verification of
     the built commit passed, else failed), "baseTests", "review" (the
-    verdict or None), "wouldMerge", "canPush" (the record is local)}.
+    verdict or None), "wouldMerge", "canPush"}.
     wouldMerge is true only when every gate passes today and nothing on the
-    row says a person merges: who is factory, no reason, not taken over."""
+    row says a person merges: who is factory, no reason, not taken over.
+    canPush is true only for a local record whose rows agree (_rows_agree:
+    the push would not be refused on the row), so the tab never shows a
+    button that always fails; the branch's tip is checked when it is
+    pressed."""
     out = []
     rows = sorted((row for row in data.get("items") or [] if _at_merge(row)),
                   key=lambda row: (str(row["factory"].get("stageSince") or ""), row["id"]))
@@ -739,7 +772,7 @@ def pulls(data, cfg) -> list:
             "baseTests": verified.get("baseTests"), "review": reviewed.get("verdict"),
             "wouldMerge": (not gates(row, cfg) and pr.get("who") == "factory" and not why
                            and pr.get("takenOver") is not True),
-            "canPush": state == "local"})
+            "canPush": state == "local" and _rows_agree(row)})
     return out
 
 
@@ -1025,6 +1058,22 @@ def _at_merge(item) -> bool:
             and item.get("status") not in ("shipped", "discarded"))
 
 
+AWAY_STAGES = ("build", "verify", "review")     # where a sent-back item's pull request waits
+
+
+def _away(item) -> bool:
+    """An open item back at build, verify or review (a send-back keeps its
+    record) whose pull request record knows a pull request: still viewed,
+    for its merge or its close only."""
+    obj = item.get("factory")
+    if not (isinstance(obj, dict) and obj.get("stage") in AWAY_STAGES
+            and item.get("status") not in ("shipped", "discarded")):
+        return False
+    pr = _rec(obj, "pr")
+    return pr.get("state") in ("open", "local") and _whole(pr.get("number")) \
+        and pr["number"] >= 1
+
+
 class _Step:
     """One step's walk over the items at merge."""
 
@@ -1056,6 +1105,9 @@ class _Step:
         pr = _rec(obj, "pr") or {"state": "local"}
         since = obj.get("stageSince")
         number = pr.get("number")
+        if obj.get("stage") != "merge":
+            self._watch_held(item, since, number, away=True)    # _away: back at build
+            return
         if pr.get("state") == "local":
             if _whole(number) and number >= 1 and not self._pushes(pr):
                 self._watch_held(item, since, number)
@@ -1084,14 +1136,15 @@ class _Step:
         return (store.stage_mode(self.cfg, "build") == "on"
                 and not any(reason in HELD_LOCAL for reason in pr.get("why") or []))
 
-    def _watch_held(self, item, since, number) -> None:
+    def _watch_held(self, item, since, number, away=False) -> None:
         """A local record with a pull request that is not pushed (held for
-        the operator, or build not on): viewed for its merge or its close
-        only. No push, no edit, no merge call."""
+        the operator, or build not on), or the pull request of an item back
+        at build, verify or review (`away`): viewed for its merge or its
+        close only. No push, no edit, no merge call."""
         seen = view(self.repo(), number)
         if seen["state"] in ("MERGED", "CLOSED"):
             self._done(item, self._apply(item, since, decide(item, self.cfg, seen, self.now),
-                                         seen))
+                                         seen, away=away))
 
     def _forget(self, item_id) -> None:
         for key in ("mergeRetries", "mergeUnclear"):
@@ -1177,15 +1230,18 @@ class _Step:
         self._forget(item_id)
         self.out["events"].append(["pr-merge-asked", {"item": item_id, "number": number}])
 
-    def _apply(self, item, since, decision, seen):
+    def _apply(self, item, since, decision, seen, away=False):
         """Write what `decision` means for the item, under the write lock
-        taken once, if it is still at merge since `since`. Returns (kind,
-        events, lines), or None when the row moved (and, for the intent,
-        when the row as it is now would not be merged on `seen` under the
-        config as it is now, which the intent's decision then carries as
-        "cfg")."""
+        taken once, if it is still at merge since `since` (with `away`:
+        still back at build, verify or review, and then only a merge or a
+        close is written). Returns (kind, events, lines), or None when the
+        row moved (and, for the intent, when the row as it is now would not
+        be merged on `seen` under the config as it is now, which the
+        intent's decision then carries as "cfg")."""
         from factory import _entered, _merged, _parked     # here: factory.py imports this module
         item_id, now, do = item["id"], self.now, decision["do"]
+        if away and do not in ("shipped", "park"):
+            return None
         with core.write_lock(self.path):
             data = core.load(self.path)
             try:
@@ -1193,8 +1249,9 @@ class _Step:
             except core.BacklogError:
                 return None
             obj = _obj(row)
-            if not _at_merge(row) or obj.get("stageSince") != since:
+            if not (_away(row) if away else _at_merge(row)) or obj.get("stageSince") != since:
                 return None
+            stage = obj.get("stage")
             pr = dict(_rec(obj, "pr"))
             if do == "intend":
                 if pr.get("state") != "open" or pr.get("head") != seen["head"]:
@@ -1229,7 +1286,7 @@ class _Step:
                 lines = [f"factory: {item_id} merged"]
             elif do == "park":
                 after = _parked(dict(obj, pr=dict(pr, state="closed", since=store.iso(now))),
-                                "merge", decision["reason"], now)
+                                stage, decision["reason"], now)
                 kind, found, lines = "parked", [], []
             elif do == "back":
                 answer = build.back(row, self.cfg, "merge", decision["evidence"], now)
@@ -1270,9 +1327,9 @@ class _Step:
                 else:
                     lines = [f"factory: {item_id} pull request #{record.get('number')} updated"]
             if kind == "parked":
-                found = [["item-parked", {"item": item_id, "stage": "merge",
+                found = [["item-parked", {"item": item_id, "stage": after["parkedFrom"],
                                           "reason": after["parkedReason"]}]]
-                lines = [f"factory: {item_id} parked at merge"]
+                lines = [f"factory: {item_id} parked at {after['parkedFrom']}"]
             core.set_factory(data, item_id, after)
             core.save(self.path, data)
         return kind, found, lines
@@ -1382,7 +1439,9 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
     never while the factory is switched off or stopped. Nothing inside a
     blackout window.
 
-    For each item at merge, oldest stageSince first, at most STEP_ITEMS: a
+    For each item at merge, and each item back at build, verify or review
+    with a pull request (_away: viewed for its merge or its close only),
+    oldest stageSince first, at most STEP_ITEMS of both together: a
     local record in build mode on is pushed and opened (push_and_open, then
     record_open under the write lock), unless it is held for the operator;
     a local record with a pull request that is not pushed is viewed for its
@@ -1409,7 +1468,7 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
     at_merge = {item["id"] for item in data["items"] if _at_merge(item)}
     for key in ("mergeUnclear", "mergeRetries"):     # an item that left merge is forgotten
         state[key] = {k: v for k, v in (state.get(key) or {}).items() if k in at_merge}
-    waiting = sorted((item for item in data["items"] if _at_merge(item)),
+    waiting = sorted((item for item in data["items"] if _at_merge(item) or _away(item)),
                      key=lambda item: (str(item["factory"].get("stageSince") or ""),
                                        item["id"]))[:STEP_ITEMS]
     step = _Step(path, cfg, state, now, out)

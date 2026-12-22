@@ -50,6 +50,7 @@ import json
 
 import core
 import factory_events as events
+import factory_git as fgit
 import factory_stages
 import factory_store as store
 
@@ -221,5 +222,9 @@ def plain(value, who: str):
 
 
 def _cap(text: str) -> str:
-    text = str(text)
+    """A job's error as it is stored: every real absolute path cut to its
+    last segment (factory_git.cut_paths: a run's working folder, the tmp
+    root, a home folder are nobody's business in state.json or on a
+    screen), then cut to MAX_ERROR."""
+    text = fgit.cut_paths(str(text))
     return text if len(text) <= MAX_ERROR else text[:MAX_ERROR] + "..."

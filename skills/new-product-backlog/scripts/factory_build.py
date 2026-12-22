@@ -2025,9 +2025,18 @@ def back(item, cfg, origin, evidence, now) -> dict:
 
 def started(item, backlog_path) -> bool:
     """Whether the item's build has started: the row carries a build or a
-    rework record, or the item's work folder exists."""
+    rework record, or the item's work folder exists. A work folder that
+    cannot be looked at is BacklogError("could not tell whether <id>'s
+    build started: <reason>"), so every caller (the tab, the command line,
+    the Telegram reader) refuses with that sentence."""
     obj = item.get("factory") or {}
-    return "build" in obj or "rework" in obj or ws.exists(backlog_path, item["id"])
+    if "build" in obj or "rework" in obj:
+        return True
+    try:
+        return ws.exists(backlog_path, item["id"])
+    except OSError as e:
+        raise core.BacklogError(fgit.clean(f"could not tell whether {item['id']}'s build "
+                                           f"started: {e}")) from None
 
 
 stages.STAGES["build"] = {

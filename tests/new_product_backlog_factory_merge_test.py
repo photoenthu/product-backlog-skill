@@ -2320,6 +2320,110 @@ class SendBackTest(Rows):
         self.refused("BL-001 is already shipped")
 
 
+ALREADY = {"err": 'a pull request for branch "factory/BL-001-add-the-guide" into branch '
+                  '"main" already exists:\nhttps://github.com/o/r/pull/5\n', "code": 1}
+
+
+class OpenedMeanwhileTest(Project):
+    """An operator's push and the tick's can race: gh pr create then says a
+    pull request already exists. The one for this branch, of this
+    repository, at the head just pushed, is adopted; it is not an error."""
+
+    def plan(self, view):
+        return {"pr list": [{"out": "[]"}, listed(5)], "pr create": ALREADY, "pr view": view}
+
+    def test_the_operators_push_adopts_it(self):
+        self.set_row()
+        self.fake(self.plan(self.answer()))
+        facts = merge.open_pr(self.backlog, "BL-001", self.cfg)
+        self.assertEqual(facts, {"number": 5, "url": URL, "head": self.head, "base": "main"})
+        self.assertEqual([c["key"] for c in self.calls()],
+                         ["pr list", "pr create", "pr list", "pr view"])
+
+    def test_the_ticks_push_adopts_it_and_records_no_merge_error(self):
+        self.set_row()
+        self.fake(self.plan(self.answer()))
+        out = self.step(cfg=config(merge_mode="off", build_mode="on"))
+        pr = self.row()["factory"]["pr"]
+        self.assertEqual((pr["state"], pr["number"], pr["head"]), ("open", 5, self.head))
+        self.assertIsNone(self.state["mergeError"])
+        self.assertNotIn("merge-failed", [e[0] for e in out["events"]])
+
+    def test_one_on_another_head_or_closed_is_not_adopted(self):
+        for view in (self.answer(head=C3), self.answer(state="CLOSED"),
+                     self.answer(cross=True)):
+            with self.subTest(view=view["out"][:60]):
+                self.set_row()
+                self.fake(self.plan(view))
+                with self.assertRaises(core.BacklogError) as caught:
+                    merge.open_pr(self.backlog, "BL-001", self.cfg)
+                self.assertIn("already exists", str(caught.exception))
+                fixture_git(self.remote, "update-ref", "-d", "refs/heads/" + BRANCH)
+
+
+class AwayFromMergeTest(Project):
+    """An item sent back to build keeps its open pull request. While it is
+    at build, verify or review, that pull request is still viewed for its
+    merge or its close, and nothing else is done to it."""
+
+    def away(self, stage, pr=None, item_id="BL-001", since=None):
+        data = core.load(self.backlog)
+        if not any(it["id"] == item_id for it in data["items"]):
+            core.add_item(data, name=f"Item {item_id}", description="x")
+        obj = item(head=self.head, base=self.base,
+                   pr=pr or open_pr(head=self.head, branch=f"factory/{item_id}-x"))["factory"]
+        obj.update(stage=stage, stageSince=since or at(NOW - timedelta(minutes=5)))
+        core.set_factory(data, item_id, obj)
+        core.save(self.backlog, data)
+
+    def test_merged_or_closed_on_github_is_seen_at_build_verify_and_review(self):
+        cfg = config(merge_mode="off", build_mode="off")
+        for stage in ("build", "verify", "review"):
+            with self.subTest(stage=stage):
+                self.away(stage)
+                for answer in (self.answer(), self.answer(mergeable="CONFLICTING"),
+                               self.answer(checks=[dict(PASSING, conclusion="FAILURE")]), self.answer(head=C3)):
+                    self.fake({"pr view": answer})
+                    before = self.row()
+                    self.assertEqual(self.step(cfg=cfg), {"events": [], "lines": []})
+                    self.assertEqual(self.row(), before)       # nothing else is done
+                    self.assertEqual([c["key"] for c in self.calls()], ["pr view"])
+                self.fake({"pr view": self.answer(state="MERGED")})
+                out = self.step(cfg=cfg)
+                row = self.row()
+                self.assertEqual((row["status"], row["factory"]["stage"],
+                                  row["factory"]["pr"]["state"]), ("shipped", "done", "merged"))
+                self.assertIn(["pr-merged", {"item": "BL-001", "number": 5, "by": "operator"}],
+                              out["events"])
+                data = core.load(self.backlog)
+                core.edit_item(data, "BL-001", status="pending")
+                core.save(self.backlog, data)
+                self.git("branch", "-f", BRANCH, self.head)
+        self.away("verify")
+        self.fake({"pr view": self.answer(state="CLOSED")})
+        self.step(cfg=cfg)
+        obj = self.row()["factory"]
+        self.assertEqual((obj["stage"], obj["parkedFrom"], obj["parkedReason"]),
+                         ("parked", "verify", merge.CLOSED_REASON))
+
+    def test_a_record_with_no_pull_request_is_not_viewed(self):
+        self.away("build", pr={"state": "local", "since": at(NOW), "branch": BRANCH})
+        self.fake({"pr view": self.answer(state="MERGED")})
+        self.step(cfg=config(merge_mode="off", build_mode="off"))
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.row()["factory"]["stage"], "build")
+
+    def test_ten_views_a_tick_across_both_kinds(self):
+        for n in range(1, 13):
+            stage = "merge" if n % 2 else "build"
+            self.away(stage, item_id=f"BL-{n:03d}",
+                      since=at(NOW - timedelta(minutes=100 - n)))
+        self.fake({"pr view": self.answer()})
+        self.step(cfg=config(merge_mode="off", build_mode="off"))
+        viewed = [c["args"][2] for c in self.calls() if c["key"] == "pr view"]
+        self.assertEqual(len(viewed), merge.STEP_ITEMS)
+
+
 class PullsTest(unittest.TestCase):
     def data(self, *rows):
         return {"items": list(rows)}
@@ -2393,6 +2497,24 @@ class PullsTest(unittest.TestCase):
         it = self.row(verify=None, reviewed=None)
         [entry] = merge.pulls(self.data(it), config())
         self.assertEqual((entry["verify"], entry["review"]), ("failed", None))
+
+    def test_can_push_only_what_the_push_would_not_refuse_on_the_row(self):
+        local = {"state": "local", "since": at(NOW), "branch": BRANCH, "who": "operator",
+                 "why": ["mode"]}
+        self.assertIs(merge.pulls(self.data(self.row(pr=local)), config())[0]["canPush"], True)
+        for name, over in (
+                ("verification failed", {"verify": verify_record(C2, passed=False)}),
+                ("verified another commit", {"verify": verify_record(C3)}),
+                ("no verification", {"verify": None}),
+                ("reviewed another commit", {"reviewed": reviewed_record(C3)}),
+                ("a review that failed", {"reviewed": reviewed_record(C2, verdict="fail")}),
+                ("no review", {"reviewed": None})):
+            with self.subTest(case=name):
+                it = self.row(pr=dict(local), **over)
+                self.assertIs(merge.pulls(self.data(it), config())[0]["canPush"], False)
+        # An escalated review is pushed for a person to merge.
+        it = self.row(pr=dict(local), reviewed=reviewed_record(C2, verdict="escalate"))
+        self.assertIs(merge.pulls(self.data(it), config())[0]["canPush"], True)
 
     def test_only_open_items_at_merge_oldest_first(self):
         old = self.row("BL-002", since=at(NOW - timedelta(days=2)))

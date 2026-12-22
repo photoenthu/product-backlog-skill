@@ -553,8 +553,7 @@ def _factory(args, path: Path) -> int:
         return 0
 
     if action == "leave":
-        factory.leave(path, args.id)
-        print(f"{args.id}: left the factory")
+        print(_shown(factory.leave(path, args.id)["line"]))
         return 0
 
     if action == "select":           # --report only in this release: reads, writes nothing

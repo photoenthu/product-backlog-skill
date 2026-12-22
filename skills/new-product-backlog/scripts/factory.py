@@ -2677,20 +2677,32 @@ def _staged(old: dict, stage: str, now) -> dict:
 
 
 def leave(backlog_path, item_id: str, now: datetime | None = None) -> dict:
-    """Take an item out of the factory. Its groom and triage records are
-    remembered first, so a later selection finds them. Returns the item."""
+    """Take an item out of the factory: its whole factory record goes (an
+    item out of the factory carries none). Its groom and triage records are
+    remembered first, so a later selection finds them. Nothing is deleted
+    or closed: a pull request still open on GitHub, or a branch pushed with
+    none, stays there for the operator, and the line and a pr-left event
+    {item, number, url, branch} say so. The work folder goes with the next
+    tick's sweep; the local factory/ branch stays. Returns {"item" (the row),
+    "line", "left" (intake.left_on_github, or None)}."""
     path = Path(backlog_path).resolve()
     now = now or store.now_utc()
     with core.write_lock(path):
         data = core.load(path)
         item = core.get_item(data, item_id)
         if not item.get("factory"):
-            return item                 # not in the factory: nothing to change
+            # Not in the factory: nothing to change.
+            return {"item": item, "line": f"{item_id} is not in the factory", "left": None}
+        gone = intake.left_on_github(item["factory"])
         intake.remember(path, item, now)
         item = core.set_factory(data, item_id, None)
         core.save(path, data)
     events.append(path, "left", now=now, item=item_id)
-    return item
+    line = f"{item_id}: left the factory"
+    if gone is not None:
+        events.append(path, "pr-left", now=now, item=item_id, **gone)
+        line += ". " + intake.left_words(gone)
+    return {"item": item, "line": line, "left": gone}
 
 
 # ------------------------------------------------------------- status ----
@@ -2786,17 +2798,24 @@ def status(backlog_path, now: datetime | None = None) -> dict:
     factory_git.unpushed_outside; None while build is off or when git
     cannot tell)}. `mergeError` is state["mergeError"]. `counts` is
     {"waiting", "inFlight", "limit", "inFlightLimit"}: the two counts of
-    the selection and their limits.
+    the selection and their limits; inFlightLimit is None while build is
+    off, when only the limit applies (intake.two_limits).
+
+    All the git status() reads (the board's HEAD and main's count) keeps
+    to one deadline of about UNPUSHED_SECONDS, so a git that hangs costs
+    that and no more. Call it outside every lock: the server's routes and
+    the command line do.
 
     Nothing returned holds a real absolute path (a run's working folder,
-    the temporary root, a home folder): every text of the state, the
-    not-now records, the events, Telegram, the pull requests, main and the
-    board's lastError, parkedReason and execution records passes through
-    factory_git.cut_paths. The config is returned as it is: it is the
-    operator's own, and the tab saves it back."""
+    the temporary root, a home folder): every text of the state, the day's
+    jobs, the not-now records, the events, Telegram, the pull requests,
+    main and the board's lastError, parkedReason and execution records
+    passes through factory_git.cut_paths. The config is returned as it is:
+    it is the operator's own, and the tab saves it back."""
     path = Path(backlog_path).resolve()
     now = now or store.now_utc()
     cfg = store.load_config(path)
+    deadline = time.monotonic() + UNPUSHED_SECONDS     # main's git, read last, keeps to it
     hit = windows.active(cfg["blackout"], now)
     upcoming = windows.next_start(cfg["blackout"], now)
     try:
@@ -2858,12 +2877,13 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         "recent": events.recent(path, 50),
         "days": events.days(path, 14, now=now),
         "prs": factory_merge.pulls(data, cfg),
-        "main": _main_status(path, cfg, state),
+        "main": _main_status(path, cfg, state, deadline),
         "mergeError": state.get("mergeError"),
         "counts": {"waiting": intake.waiting(data, cfg, on),
                    "inFlight": intake.in_flight(data, cfg, on),
                    "limit": cfg["stages"]["select"]["limit"],
-                   "inFlightLimit": cfg["stages"]["select"]["inFlight"]},
+                   "inFlightLimit": (cfg["stages"]["select"]["inFlight"]
+                                     if intake.two_limits(cfg) else None)},
     }
     if shown_error is not None:
         out["precedentsError"] = shown_error
@@ -2876,8 +2896,8 @@ def status(backlog_path, now: datetime | None = None) -> dict:
 # What status() passes through factory_git.cut_paths: every key but the
 # config (the operator's own), the board (done per entry, _shown_entry, so
 # the decision texts the tab sends back stay as they are) and the figures.
-SHOWN_WITHOUT_PATHS = ("state", "notNow", "recent", "telegram", "precedentsError", "prs",
-                       "main", "mergeError")
+SHOWN_WITHOUT_PATHS = ("state", "daily", "notNow", "recent", "telegram", "precedentsError",
+                       "prs", "main", "mergeError")
 SHOWN_ENTRY_KEYS = ("lastError", "parkedReason") + core.EXECUTION_RECORD_KEYS
 UNPUSHED_SECONDS = 2            # what status() gives git to count unpushed commits
 
@@ -2916,18 +2936,22 @@ def _unchecked(record: dict, cfg: dict, now) -> bool:
     return age > timedelta(minutes=NOT_NOW_STALE_TICKS * cfg["tickMinutes"])
 
 
-def _main_status(path: Path, cfg: dict, state: dict) -> dict:
-    """status()["main"]. Reads git only while build is not off, outside
-    every lock, within UNPUSHED_SECONDS; any failure is None, never an
-    error."""
+def _main_status(path: Path, cfg: dict, state: dict, deadline=None) -> dict:
+    """status()["main"]. Reads git only while build is not off, and never
+    past `deadline` (time.monotonic; by default UNPUSHED_SECONDS from now):
+    every git call gets what is left, and nothing left is None. Its callers
+    call status() outside every lock. Any failure is None, never an error."""
     git = cfg["git"]
     unpushed = None
     if store.stage_mode(cfg, "build") != "off":
         root = factory_stages.project_root(path)
+        left = (deadline if deadline is not None
+                else time.monotonic() + UNPUSHED_SECONDS) - time.monotonic()
         try:
             folder = path.parent.relative_to(root).as_posix()
-            unpushed = factory_git.unpushed_outside(root, git["remote"], git["branch"], folder,
-                                                    timeout=UNPUSHED_SECONDS)
+            if left > 0:
+                unpushed = factory_git.unpushed_outside(root, git["remote"], git["branch"],
+                                                        folder, timeout=left)
         except (ValueError, OSError, factory_git.GitError):
             unpushed = None
     return {"sync": git["sync"],

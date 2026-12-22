@@ -996,7 +996,7 @@ class ReuseTest(Tick):
         obj = dict(self.item()["factory"], stage="decide", confirmedAt=at(NOW),
                    decisions=[], assumptions=[])
         self.put(obj)
-        left = factory.leave(self.path, self.a, NOW)
+        left = factory.leave(self.path, self.a, NOW)["item"]
         self.assertNotIn("factory", left)
         self.assertIn("Answer: Option b. (you)", left["description"])     # leave keeps them
         cfg = store.load_config(self.path)

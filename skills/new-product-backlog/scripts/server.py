@@ -597,7 +597,8 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                         factory_events.append(path, "config-changed", by="editor")
                     except OSError:
                         pass            # the log is not worth failing a saved setting for
-                    self._send_json(200, factory.status(path))
+                # After the lock: the status may spend seconds on git.
+                self._send_json(200, factory.status(path))
             except (core.BacklogError, OSError) as e:
                 self._send_json(400, {"error": str(e)})
 

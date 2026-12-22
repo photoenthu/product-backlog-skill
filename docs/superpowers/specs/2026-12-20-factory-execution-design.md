@@ -866,3 +866,12 @@ text above, the item holds.
     checked out, `git.sync` off, a stop or a failure after a merge all leave `mainBehind`
     set, and a later tick tries again.
 34. **A triage record with no `door` key counts as a door**, as a build record does.
+35. **An item that leaves the factory keeps nothing of it, and its pull request stays.**
+    `factory leave` (and the review's remove) drops the whole factory record, `pr`
+    included; it closes and deletes nothing, and its line and a `pr-left` event name the
+    pull request (or the pushed branch) left open on GitHub for the operator to merge or
+    close. If the item is selected again, its rebuild cannot push onto that branch and ends
+    at `branch-exists`.
+36. **A sent-back item's pull request is still watched.** While the item is at `build`,
+    `verify` or `review`, its open pull request is viewed each tick for its merge (shipped)
+    or its close (parked) only, within the same ten views a tick as the items at `merge`.

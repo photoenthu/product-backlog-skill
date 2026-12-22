@@ -416,13 +416,14 @@ def fetch_one(repo, source, what, timeout, config=(), env=None) -> tuple:
     return fetched, said
 
 
-def head_of(root, ref) -> str | None:
-    """The commit `ref` names, or None."""
+def head_of(root, ref, timeout=30) -> str | None:
+    """The commit `ref` names, or None (also when git takes longer than
+    `timeout` seconds)."""
     if not (isinstance(ref, str) and ref):
         return None
     try:
         done = _call(root, ["rev-parse", "--verify", "--quiet", "--end-of-options",
-                            ref + "^{commit}"], 30)
+                            ref + "^{commit}"], timeout)
     except GitError:
         return None
     out = done.stdout.strip()
@@ -924,17 +925,22 @@ def delete_branch(root, branch) -> bool:
 def unpushed_outside(root, remote, branch, folder, timeout=5) -> int | None:
     """How many commits of local `branch` the remote-tracking ref lacks that
     touch a path outside `folder` (relative to `root`). None when that
-    cannot be told. Never fetches."""
-    tracking = head_of(root, f"refs/remotes/{remote}/{branch}")
-    local = head_of(root, f"refs/heads/{branch}")
-    if tracking is None or local is None:
-        return None
-    folder = str(folder).strip("/")
-    if folder in ("", "."):
-        return 0                             # every path is in the backlog's folder
+    cannot be told, or not within `timeout` seconds: one deadline for all
+    three git calls, each given what is left of it. Never fetches."""
+    deadline = _clock() + timeout
     try:
+        tracking = head_of(root, f"refs/remotes/{remote}/{branch}",
+                           timeout=_left(deadline, timeout, "rev-parse"))
+        local = head_of(root, f"refs/heads/{branch}",
+                        timeout=_left(deadline, timeout, "rev-parse"))
+        if tracking is None or local is None:
+            return None
+        folder = str(folder).strip("/")
+        if folder in ("", "."):
+            return 0                         # every path is in the backlog's folder
         out = run(root, ["rev-list", "--count", "--end-of-options", f"{tracking}..{local}",
-                         "--", ":(top)", f":(top,exclude,literal){folder}"], timeout=timeout)
+                         "--", ":(top)", f":(top,exclude,literal){folder}"],
+                  timeout=_left(deadline, timeout, "rev-list"))
         return int(out.strip())
     except (GitError, ValueError):
         return None

@@ -142,6 +142,13 @@ class DailyTest(unittest.TestCase):
         self.assertEqual(state["daily"]["prioritize"]["outcome"], "gave-up")
         self.assertFalse(jobs.open_today(state, "prioritize", NOW))
 
+    def test_a_jobs_error_is_stored_with_its_paths_cut(self):
+        state, cfg = {}, config()
+        home = os.path.join(os.path.expanduser("~"), "work", "secret", "run.log")
+        jobs.failed(cfg, state, "prioritize", f"run raised: cannot open {home}", NOW)
+        self.assertEqual(state["daily"]["prioritize"]["error"],
+                         "run raised: cannot open \u2026/run.log")
+
 
 class ReadFinishTest(unittest.TestCase):
     def test_a_good_answer(self):
