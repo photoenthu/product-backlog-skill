@@ -268,9 +268,9 @@ The pending proposal lives in `docs/backlog/auto-prioritize/proposal.json`, whic
 
 The plan is a factory that works the backlog on a schedule and involves you only for real decisions. It is being built in stages; the design is in [`docs/superpowers/specs/2026-12-14-agentic-factory-design.md`](docs/superpowers/specs/2026-12-14-agentic-factory-design.md).
 
-**What 0.16.0 ships:** the launcher, the editor's **Factory** tab, the governor that keeps the factory inside your Claude plan, [the front half](#the-front-half) (once a day the factory can prioritise the backlog, select a few items, groom them and triage them, and you confirm or correct each conclusion in the tab), [decisions](#decisions) (for an item with open design choices, two runs work out what only you can answer, and ask only that, in a **Decisions** tab), and [Telegram](#telegram) (optional: decisions with answer buttons, alerts, a daily digest and a stop command on your phone). Every stage ships switched off, and so does Telegram. It does not build or merge anything yet. What changed since 0.15.0 is under [What is new in 0.16.0](#what-is-new-in-0160).
+**What 0.17.0 ships:** the launcher, the editor's **Factory** tab, the governor that keeps the factory inside your Claude plan, [the front half](#the-front-half) (once a day the factory can prioritise the backlog, select a few items, groom them and triage them, and you confirm or correct each conclusion in the tab), [decisions](#decisions) (for an item with open design choices, two runs work out what only you can answer, and ask only that, in a **Decisions** tab), [Telegram](#telegram) (optional: decisions with answer buttons, alerts, a daily digest and a stop command on your phone), and [execution](#execution) (a build in a private copy, verification in a sandbox, a review, and a pull request that you merge, or that the factory merges for the changes you allow). Every stage ships switched off, and so does Telegram. What changed since 0.16.0 is under [What is new in 0.17.0](#what-is-new-in-0170).
 
-- **A launcher in plain Python.** launchd runs `backlog.py factory tick <backlog>` every ten minutes by default (`tickMinutes`). It decides in code whether anything may start. Every run it starts has one narrow job: the login check, the day's prioritisation, or one item's groom, triage, questions or screen.
+- **A launcher in plain Python.** launchd runs `backlog.py factory tick <backlog>` every ten minutes by default (`tickMinutes`). It decides in code whether anything may start. Every run it starts has one narrow job: the login check, the day's prioritisation, or one item's groom, triage, questions, screen, build or review. Verification and the pull request are code, not runs.
 - **Guards.** One run at a time per project, a stop switch (the tab, the CLI, or `touch docs/backlog/factory/stop`; an unreadable stop file counts as stopped, and Telegram's `/stop` stops every factory on the computer), the editor only answers requests addressed to localhost and refuses cross-site writes, and blackout windows: days and hours, in a named timezone, when nothing starts and nothing would merge. A run is not started if it could still be going when a window opens.
 - **Several projects, one computer.** Each project has its own factory and launchd job, and only one of them runs a model at a time. They take turns, so a project with a long queue cannot shut the others out. The Factory tab shows "Waiting for its turn" and `factory status` says `waiting`. Blackout windows are per project: one project's window does not stop the others.
 - **A login check.** One tiny headless run on the cheapest model, once a day, to prove an unattended run can log in on your subscription. It also reads the usage meter. The tab shows the result and when the login expires. Any result object passes it; the text of the reply is not examined.
@@ -398,7 +398,7 @@ The check reads words. It flags some safe items (one click to accept) and misses
 ]
 ```
 
-**Not in this release.** Nothing is built by the factory yet. An item that passes triage waits at `build` (or at `questions` while the [questions stage](#decisions) is `off`), listed under Ready, and you build it by hand with the [execution skills](#backlog-helpers-template-skills-for-executing-the-backlog) (the Ready button copies the prompt). Triage records the item's `complexity` (`simple`, `moderate`, `complex`) on those skills' own scale, for a later release to budget a build; it decides nothing now. Building, verifying and merging come in later releases.
+**Building.** While the [build stage](#execution) is `off`, an item that passes triage waits at `build` (or at `questions` while the [questions stage](#decisions) is `off`), listed under Ready, and you build it by hand with the [execution skills](#backlog-helpers-template-skills-for-executing-the-backlog) (the Ready button copies the prompt). Triage records the item's `complexity` (`simple`, `moderate`, `complex`) on those skills' own scale; a factory build uses it to pick its model and limits.
 
 **Upgrading from 0.14.0.**
 
@@ -556,6 +556,125 @@ What `detail: "full"` can send: the project's folder name; item ids and names; q
 
 **What is stored where.** All in `~/.claude/product-backlog-factory/`, shared by every project: `telegram.json` (the token and your id, mode 0600), `telegram-state.json` (the read position, the projects on this computer, the last test's results), `telegram.lock` and `telegram-state.lock`, `stop` (the stop for every factory), `telegram-v1.py` and `telegram.log` (the reader job). Each project keeps what it has sent in its git-ignored `docs/backlog/factory/state.json`. Nothing about Telegram is committed.
 
+### Execution
+
+From 0.17.0 the factory can take an item past `build`: a model run writes the change in a private copy of the repository, code runs your verification commands on it, a second run reviews it, and code opens a pull request on a `factory/` branch and watches it until it is merged. Your own commits are not touched: the factory commits only its branch, and reaches `main` only through the pull request.
+
+**The four stages and the two modes.**
+
+| Stage | Done by | What it does |
+|---|---|---|
+| `build` | one model run, in a private copy | Writes and commits the change, or stops as `blocked` with a question. Code then checks the branch. |
+| `verify` | code | Runs `stages.verify.commands` in a sandbox, on a fresh checkout. A failure sends the item back to `build` with the output. |
+| `review` | one read-only model run, in a fresh checkout | Gives `pass`, `changes` (back to `build` with the findings) or `escalate` (a person merges). |
+| `merge` | code, on every tick | Pushes the branch, opens the pull request, watches it, and merges it only when every gate below passes. |
+
+Two settings drive them, and both ship `off`:
+
+- `stages.build.mode` covers build, verify and review (they have no mode of their own). `off`: nothing is built; an item that reaches `build` waits under Ready, as before, and you build it by hand. `report`: build, verify and review run, and the item waits at `merge` with its branch unpushed; you push it with the tab's button or `factory pr "$F" BL-012 --open`. `on`: the factory pushes and opens the pull request itself.
+- `stages.merge.mode`. `off` and `report`: you merge every pull request; in `report` the pull request's line also says whether the factory would have merged it. `on`: the factory merges the pull requests that pass every gate.
+
+**What a build can and cannot reach.** A build runs `claude -p` in its own copy of the repository under `~/.product-backlog-factory/work/`, made from your remote's `main` at the moment it starts (commits that exist only on your computer are not in it). The copy has no remote and none of your other history. The run has six tools (Bash, Edit, Write, Read, Glob, Grep), no sub-agents, no web tools, no skills and none of your MCP servers, and its settings come from the launcher: Claude Code's own sandbox, writes only inside the copy, no network (unless you list hosts in `stages.build.network`), and your GitHub, ssh and netrc credentials unreadable. A rule and a hook refuse `git push`, `gh` and remote changes, but they are not what holds: the missing remote, the sandbox and the missing credentials are. After the run, code reads the branch and decides; what the model says it did decides nothing. A build fails when it changes a protected path or a version field, or changes nothing. It is recorded, and ends auto-merge for that item, when its diff touches a [one-way door](#one-way-doors), changes an existing test, or tried to push. One model builds, chosen by triage's `complexity`:
+
+| Complexity | Model | Turns | Cap | Time limit |
+|---|---|---|---|---|
+| `simple` | `sonnet` | 150 | 6 dollars | 45 minutes |
+| `moderate` (also an item without one) | `opus` | 250 | 15 dollars | 90 minutes |
+| `complex` | `fable` | 400 | 40 dollars | 150 minutes |
+
+A recorded door raises the level by one. These are starting values (`stages.build.byComplexity`); no real build has measured them yet. The review runs on `opus`, and on `fable` when the build ran on `opus` (`stages.review.modelAfterOpus`).
+
+**Verification commands and protected paths.** Build is not admitted until `stages.verify.commands` holds at least one command: a list of `{"name", "run", "timeoutSeconds"}` (up to 20; `run` is a shell line of yours, `timeoutSeconds` 5 to 7200). `workspace.setup` (up to 10, same shape) runs first, with the network allowed, for things like `npm ci`. The commands run under macOS's `sandbox-exec`: they can write only in their own checkout, home and temporary folder, reach only this computer over TCP and UDP (never the editor's ports), cannot read your home folder except the folders that hold the tools on `PATH` and what you open with `workspace.read` (written `~/...`), and never your credential files, keychains or shell histories (`stages.verify.hide` adds more). If a test suite cannot run that way (Docker, a nested sandbox), set `stages.verify.sandbox` to `"off"`: `doctor` then warns that the build's code is verified unconfined. When a build changed an existing test, verify also runs the old tests on the new code, and records whether they pass; that fails nothing. Protected paths are never changed by a build: the backlog's folder, `.claude/`, every `CLAUDE.md`, `CLAUDE.local.md` and `AGENTS.md`, `.mcp.json`, CI files, `.gitmodules`, `.gitattributes`, git hooks folders, every file those instruction files import with `@`, and your own list in `protected` (this repository adds `.claude-plugin/**`). `/backlog-setup` proposes the commands, `workspace.setup` and `protected` from your project's profile and asks before writing them.
+
+**Who merges, and the gates.** The factory merges a pull request only when all of these hold. Otherwise it is yours, and its line says why.
+
+- `stages.merge.mode` is `on`, and triage routed the item `hands-off`.
+- Every changed path is in a class listed in `merge.auto` (default `docs` and `tests`). `merge.classes` maps a class to path patterns (`docs`: `docs/**`, `README.md`, `CHANGELOG.md`); `tests` is a new test file under `stages.verify.testPaths`, by its name.
+- No door, no existing test changed, no `escalate` and nothing withheld from the review, no attempt to push.
+- At most `merge.maxLines` (300) lines and `merge.maxFiles` (10) files.
+- Verification passed and the review said `pass` on the same commit, and the branch on GitHub is that commit.
+- Your `main` on GitHub is still the commit the build started from (otherwise the merged result was never verified).
+- GitHub calls it mergeable, it has been open at least 10 minutes, and every check passed. No checks at all counts as passed only after two readings on two ticks, and not when the repository has a workflow file. Pending checks are waited for up to `merge.checksWaitMinutes` (60).
+
+The merge is `gh pr merge --squash --delete-branch --match-head-commit <head>`, never `--admin`. The factory merges only a pull request it opened itself, against the branch it opened it on, from the same repository and not a draft. If you push to its branch, change its base or mark it a draft, it is taken over: from then on the factory acts only on its merge or its close.
+
+**The pull request.** The title is `BL-012: <name>`. The body is written by code: the build's summary, the choices it made on its own, the decisions and assumptions, each verification command and its result, the review's verdict and findings, the flags in plain words, and what the build left out. Text from the backlog or a model is made safe first: it cannot notify anyone (`@name`), link an issue or a page, or carry HTML or Markdown. The body is as public as the repository.
+
+**Watching it.** On every tick, for each open pull request: merged means the item becomes `shipped`, the pull request's address is added to its artifacts, it moves to `done`, and its work folder and local branch go. Closed without merging parks the item. A conflict with `main` or a failed check sends it back to `build`. A pull request is still watched after build is switched off.
+
+**Sending back, and a blocked build.** Verify, review and the pull request's checks send an item back to `build` with their evidence, once (`stages.build.maxRework`, 1): the rebuild starts from a fresh copy of the current `main` and goes back onto the same pull request. A second return parks the item with the evidence as its reason. Your own **Send back with a note** on a pull request (in the tab, or `factory pr "$F" BL-012 --send-back "<note>"`, up to 1,000 characters) returns it to `build` with the note and resets that count. A build that stops as `blocked` is not a failed attempt: it waits at `decide` with a "Build blocked" card showing its question. Send back with a note returns it to `groom`, where the note becomes the concern, or Remove; Accept is refused.
+
+**Local `main`.** After a pull request is merged, the factory brings your local `main` up to date when it is checked out: a fast-forward, or, if you have commits of your own, a merge (`git.sync`: `merge` by default, `ff`, or `off`). Git refuses when an incoming change touches a file you have changed, or when anything is staged; then nothing is changed, and `factory status`, `factory doctor` and the tab say "main is behind". The next tick tries again. A merge that stops on a conflict is aborted, which puts your tree back. The factory never rebases, never stashes and never pushes `main`.
+
+**The work folder.** Each item in work has `~/.product-backlog-factory/work/<project>/<BL-NNN>/`, and each command's temporary folder is under `/private/tmp/pbf-<uid>/`. It is removed when the item is merged or parked, and on every tick a sweep removes any folder whose item is no longer at build, verify, review or merge (taken out with `factory leave`, sent back to `groom`, deleted). The sweep runs only while the factory is switched on, not stopped and outside a blackout window. `factory doctor`'s `workspace` line lists any folder no item claims and any it could not remove; you may delete those by hand.
+
+**The command line.**
+
+```bash
+python3 "$B" factory prs "$F"                         # each pull request, who merges it and why; --json for the records
+python3 "$B" factory pr "$F" BL-012 --open            # push the branch and open the pull request
+python3 "$B" factory pr "$F" BL-012 --send-back "The export must keep the old column order"
+python3 "$B" factory clear-door "$F" BL-012           # remove a recorded door the check no longer finds
+```
+
+Each takes `--since TIME` (the item's `stageSince` as you saw it), and is refused if the item has moved since. `clear-door` is refused while today's door check still finds a door on the item or on its finished diff. `factory status` gains `prs: <n> waiting on you, <m> the factory will merge`, `main: behind origin/main by N commits (<reason>)`, `merge: <reason>` while a merge fault stands (GitHub or the remote could not be reached, or a call about one pull request failed), and `not now: <stage>: <check>: <detail>` while a stage is set aside (no verification command, a fetch that failed, a set-up that failed on `main`, project settings a build cannot run beside); none of these is an attempt. The Factory tab shows the same: pull requests under "Needs you" with their reasons and Push or Send back, the four stages on the board, and "main is behind" in its health area. Telegram tells you once when a pull request becomes yours, with its address and no buttons.
+
+**What `factory doctor` checks for a build.** While build is not `off`:
+
+| Line | Passes when |
+|---|---|
+| `sandbox` | `sandbox-exec` runs a trivial command and the work and temporary folders can be used; a note when Claude Code is not the version the build's settings were measured on |
+| `gh` | `gh` is on the launchd job's `PATH`, the remote is on github.com, `gh` is logged in and can see the repository; fails while a merge fault stands |
+| `remote` | `git ls-remote` answers with the job's environment |
+| `verify` | at least one verification command is set and every command's program can run in the sandbox (also shown while build is `off`, as a note, once a command is set) |
+| `main` | local `main` is not behind the remote; a note when it has commits outside the backlog folder that are not on the remote, which a build would not see |
+| `job` | the job's copy of the plugin is outside the repository it builds, and launchd has not disabled the job |
+| `workspace` | a note listing work folders no item claims (shown while build is `off` too, when there are any) |
+
+**Before switching build on in the plugin's own repository** (or any project whose launchd job runs the plugin from a clone or working tree inside that project): install the job from a separate clone. Otherwise the launcher would run whatever code its own merges put on disk; `doctor`'s `job` line fails until you do.
+
+**Measuring the sandbox again.** The build's settings were measured on Claude Code 2.1.327, and `doctor`'s `sandbox` line notes a different version. After a Claude Code upgrade, run the kit in `tests/fixtures/build_sandbox/`: `python3 measure.py prepare <empty folder>` prints one `claude` command; optionally start `python3 measure.py listen <folder>` in a second terminal; run the printed command yourself; then `python3 measure.py read <stream file>` prints each of the 46 steps against what was measured and ends with `all as measured`, or the steps that differ. Nothing in the kit starts `claude` by itself.
+
+**Stated limits.**
+
+- Claude Code's sandbox is documented as not a security boundary. The factory relies on it to stop a build that is careless or misled, not a determined attacker with code execution.
+- Opening a pull request runs your CI on the build's code, with whatever secrets your CI gives a branch of the same repository.
+- A build can read the whole repository, including anything committed that should not have been, and can copy a file it can read into its commit.
+- Verification commands can read the start-up environment of your other processes, so a token kept in a running program's environment is within their reach. They can open and write a terminal of yours.
+- A program that speaks to launchd directly, without `launchctl`, is not stopped. A local proxy, or a browser's debugging port, can carry a command's connection to a port that is otherwise closed. A process a command leaves behind can reach a later pass over a local TCP port.
+- A process that starts its own session is not found when a run or a pass is ended.
+- Git in the factory's copies ignores your global git configuration, so a main repository that needs a global `safe.directory` setting fails every copy.
+- A set-up command's own leftover process could write the copy's settings after the launcher checked them.
+- `workspace.read` opens a folder whole, except the hidden files; folders such as `~/Documents`, `~/Desktop`, `~/Downloads` and iCloud Drive are accepted there, so name the tool's own folder. PDM's `config.toml` is not hidden.
+- A command line that starts with `env -i` or `env -P` is not checked before it runs; a virtual environment's `python` is checked, not the interpreter behind it.
+- Only remotes on github.com get a pull request.
+- A pull request whose base moved since its build is never merged by the factory: on a `main` that moves often, most pull requests are yours to merge.
+- A pull request you reopen after the factory recorded it closed is not seen again.
+- The local `factory/BL-NNN-…` branch of an item that left the factory stays until you delete it.
+- No real build has run yet: costs, times and how often a build stops as `blocked` are unmeasured, and so are `gh` and `git push` from the launchd job on a real repository.
+
+### What is new in 0.17.0
+
+- **The execution stages**, `build`, `verify`, `review` and `merge` ([Execution](#execution)): a build in a private copy of the repository, verification in a sandbox, a read-only review, and a pull request on a `factory/` branch that you merge, or that the factory merges for the path classes you allow. `stages.build.mode` (which also covers verify and review) and `stages.merge.mode` both ship `off`.
+- `factory prs`, `factory pr <path> <id> --open | --send-back NOTE` and `factory clear-door` on the command line (the CLI's interface version is 1.5).
+- `factory status` gains the `prs:`, `main:`, `merge:` and `not now:` lines, and with `--json` the `prs`, `main`, `mergeError`, `notNow` and `counts` keys.
+- `factory doctor` gains the `sandbox`, `gh`, `remote`, `verify`, `main`, `job` and `workspace` lines.
+- The Factory tab lists the pull requests that need you, with Push and Send back, a "Build blocked" card, the four stages on the board, and "main is behind" in its health area. The Ready list's "Copy prompt" button is shown only while build is `off`.
+- Telegram tells you once when a pull request becomes yours, and once when a merge fault begins (the digest repeats a standing one).
+- A run's time limit now counts time the computer was asleep, a run that wakes inside a blackout window is ended (neither is an attempt), and `factory launchd uninstall` during a run ends the run.
+- A launcher commit that failed is cleared once nothing is left to commit.
+- Accept "without the groom changes" lowers a `hands-off` route to `operator-merges`.
+- `/backlog-setup` has a step for the build's settings (verification commands, `workspace.setup`, `protected`).
+
+**Upgrading from 0.16.0.**
+
+- Restart an editor that was started before the upgrade: the tab and the editor's routes changed.
+- Run `factory doctor`. A launchd job installed before 0.17.0 runs at background priority, and its `launchd` line fails with "install it again": run `factory launchd "$F" install` again.
+- The committed `docs/backlog/factory/.gitignore` is unchanged in this release.
+- Once an item carries a build, verify, review, pull-request or rework record, the backlog file is written with `schemaVersion` 5, which a copy of the plugin older than 0.17.0 refuses. A 0.16.0 copy also refuses a `config.json` that holds the new `git`, `workspace`, `protected` or `merge` blocks (`unknown field(s)`). Upgrade every machine that edits the backlog.
+- Every new stage starts `off`. With build and merge `off`, the factory behaves as in 0.16.0: an item that reaches `build` waits under Ready, and selection counts as it did.
+- Read the stated limits under [Execution](#execution) before you switch build on.
+
 ### What is new in 0.16.0
 
 - **The questions and screen stages** and decisions, settled by you, a precedent or a deadline ([Decisions](#decisions)). The stage ships `off`.
@@ -642,7 +761,7 @@ The project share starts in report-only mode and, in any mode, does nothing unti
 
 **The launchd job.** `factory launchd "$F" install` writes a small launcher to `~/.claude/product-backlog-factory/tick-v1.py` (the number is the launcher's version, so a job pointing at an older one is reported) and points the job at it, so the job no longer breaks when the plugin upgrades. The launcher runs the copy of `backlog.py` the job was installed from if it lies outside the plugin cache (a clone or a working tree stays pinned), and otherwise the highest version in the plugin cache. It prints the copy it chose when that changes. **A job installed by 0.13.0 must be installed again** with `factory launchd "$F" install`; `factory doctor` says so. Changing `tickMinutes` also needs a re-install.
 
-**`factory doctor`** runs six checks, and with valid settings the front half's lines after `config` and the Telegram lines after `usage`, and prints each as ok or not. It exits 1 when any line is not ok. None of the lines starts a model unless you pass `--probe`.
+**`factory doctor`** runs six checks, and with valid settings the front half's lines after `config`, the Telegram lines after `usage`, and the build's lines (`sandbox`, `gh`, `remote`, `verify`, `main`, `job`, `workspace`; see [Execution](#execution)), and prints each as ok, note or FAIL. It exits 1 when any line is not ok. None of the lines starts a model unless you pass `--probe`.
 
 | Check | Looks at |
 |---|---|
@@ -726,7 +845,15 @@ product-backlog-skill/
 │       │   ├── factory_telegram.py       # the Telegram secret, client, reader lock and reader loop
 │       │   ├── factory_telegram_setup.py # Telegram set-up, the live test, telegram status
 │       │   ├── factory_notify.py         # what is sent to Telegram: texts, quiet hours, the digest
-│       │   ├── factory_prompts/          # prioritize.md, groom.md, triage.md, questions.md, screen.md
+│       │   ├── factory_build.py          # the build stage: settings, protected paths, checks on the branch
+│       │   ├── factory_verify.py         # the verify stage: the commands, two passes
+│       │   ├── factory_review.py         # the review stage and its diff file
+│       │   ├── factory_merge.py          # pull requests: the gates, the text, the merge step, local main
+│       │   ├── factory_workspace.py      # work folders, copies, checkouts, the sweep
+│       │   ├── factory_exec.py           # commands in the sandbox, the sandbox profile
+│       │   ├── factory_git.py            # every git and gh call
+│       │   ├── factory_hooks/            # no_push.py: the build's push hook
+│       │   ├── factory_prompts/          # prioritize.md, groom.md, triage.md, questions.md, screen.md, build.md, review.md
 │       │   ├── mdview.py                 # markdown → read-only HTML for artifact links
 │       │   └── server.py                 # localhost HTTP API backing the editor
 │       └── templates/
@@ -738,7 +865,8 @@ product-backlog-skill/
 │           ├── backlog-helpers.yml       # per-project profile template
 │           └── skills/                   # add-to-backlog, backlog-analyzer, auto-prioritize, *-backlog-execution, …
 ├── tests/
-│   └── fake_telegram.py                  # a local stand-in for Telegram; no test reaches the real one
+│   ├── fake_telegram.py                  # a local stand-in for Telegram; no test reaches the real one
+│   └── fixtures/build_sandbox/           # the kit that measures the build's sandbox again, by hand
 ├── LICENSE
 └── README.md
 ```

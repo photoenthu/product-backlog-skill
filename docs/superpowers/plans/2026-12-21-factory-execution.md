@@ -1,5 +1,7 @@
 # The Factory's Execution Stages Implementation Plan
 
+> **Superseded where they differ:** the spec's "Settled while building" section (`docs/superpowers/specs/2026-12-20-factory-execution-design.md`) overrides this plan.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** An item that reaches `build` is built by a model run in a private clone, verified by code on a fresh checkout, reviewed by a second read-only run, pushed as a pull request, and merged by the operator or, for the lowest-risk kind of change and only when switched on, by the launcher.

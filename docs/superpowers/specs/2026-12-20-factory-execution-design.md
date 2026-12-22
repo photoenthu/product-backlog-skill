@@ -1,8 +1,10 @@
 # The backlog factory, sub-project 5: execution
 
 **Status:** approved by the maintainer on 2026-12-21, all fifteen decisions as recommended.
-**Plan:** `docs/superpowers/plans/2026-12-21-factory-execution.md`. The section "Settled while
-planning" at the end overrides the text above it where they differ.
+**Plan:** `docs/superpowers/plans/2026-12-21-factory-execution.md`. The sections "Settled while
+planning" and "Settled while building" at the end override the text above them where they
+differ.
+**Shipped:** 0.17.0, every new stage `off`.
 **Umbrella spec:** `2026-12-14-agentic-factory-design.md` (row 5 of its sub-project table,
 and its section "Isolation, verification and merging").
 **Builds on:** 0.16.0 (core loop, governor, front half, decisions and Telegram).
@@ -80,7 +82,8 @@ mode was `dontAsk` with `--permission-prompts none`.
 
 - `/usr/bin/sandbox-exec` with a profile written by hand confined writes to one folder,
   blocked the network, hid chosen folders, and made the keychain and `gh auth token`
-  return nothing while HTTPS still worked.
+  return nothing while HTTPS still worked. (Measured again while building: that profile's
+  network lines let a connect to a public IP address through; item 46.)
 - This repository's own four test suites, run inside such a profile (no network but this
   computer, writes only in one folder, a stand-in `HOME`): the three node suites passed and
   2,190 of the 2,202 Python tests passed, in about four minutes. Eleven failed because
@@ -172,24 +175,30 @@ any of them ─► parked   (failed too often, or the pull request was closed)
 ## The workspace
 
 One folder per item: `~/.product-backlog-factory/work/<project key>/<BL-NNN>/`, with
+(item 53)
 
-- `repo/`: the build's clone and working folder;
-- `verify/`: the checkout verification and review use, made by code;
-- `home/` and `tmp/`: the `HOME` and `TMPDIR` of the commands the launcher runs.
+- `build/<token>/repo/` and `build/<token>/home/`: one build attempt's copy and `HOME`;
+- `collect/`: where a finished attempt's copy is moved before it is read;
+- `verify/<token>/checkout/` and `verify/<token>/home/`: one verification pass's, or one
+  review's, checkout and `HOME`, made by code;
+- `meta.json`: what the launcher noted when it made the copy.
+
+Each command's `TMPDIR` is outside it, under a short temporary root
+(`/private/tmp/pbf-<uid>/`, item 52).
 
 The project key is the one in the launchd job's label. `BACKLOG_FACTORY_WORK_DIR` moves the
-root; a test that ticks sets it, as it sets `BACKLOG_FACTORY_MACHINE_DIR`.
+root and `BACKLOG_FACTORY_TMP_DIR` the temporary root; a test that ticks sets both, as it sets
+`BACKLOG_FACTORY_MACHINE_DIR`.
 
 **Making it** (code, before the build run is asked for its spec):
 
 1. `git fetch <remote> <branch>` in the main repository (`git.remote`, `git.branch`;
    `origin`, `main`). A fetch that fails is a reason not to build this tick, never an
    attempt.
-2. `git clone --no-hardlinks --no-checkout` of the main repository into `repo/`. No
-   hardlinks: an object file shared with the main repository could be damaged from
-   inside the clone.
-3. In the clone: the branch `factory/<BL-NNN>-<slug>` at the fetched commit, checked out;
-   the remote removed.
+2. A new repository in `repo/` that fetches the one fetched commit from the main
+   repository: no hard links, no remote ever, no other history (item 54). An object file
+   shared with the main repository could be damaged from inside the copy.
+3. In the copy: the branch `factory/<BL-NNN>-<slug>` at the fetched commit, checked out.
 4. The `workspace.setup` commands, if any (`npm ci`, say), run in the verification sandbox
    with the network allowed. They run on the base commit, which is the operator's code
    (and, after hands-off merges, code earlier builds wrote). The main repository is
@@ -200,15 +209,18 @@ root; a test that ticks sets it, as it sets `BACKLOG_FACTORY_MACHINE_DIR`.
    last check. A set-up that installs hooks or writes the copy's git configuration
    (`git submodule init`, `git lfs install --local`, a hook installer) fails, and says so.
 
-The base commit is recorded on the row. A workspace is removed when its item is merged,
-parked, taken out of the factory or sent back to `groom`, and by the daily upkeep when no
-item claims it.
+The base commit is recorded on the row. A workspace is removed when its item is merged
+or parked, and by the merge step's sweep on every tick when no item claims it (an item
+taken out of the factory or sent back to `groom` no longer claims one; item 57).
 
 **The launcher never runs git with its working folder inside a workspace.** It reads a
 build's commits with `git fetch <path to repo/>` from the main repository, into the local
 branch of the same name, with tags and submodules off and received objects checked. Every
 inspection (changed paths, sizes, ancestry) is then done in the main repository on that
-ref, with no checkout. Why: the clone's hooks and configuration belong to the build.
+ref, with no checkout. Why: the clone's hooks and configuration belong to the build. The
+launcher runs git in a copy only while making it, before any command has run there; after
+the build it moves the copy aside, checks it without git and fetches from it strictly
+(item 55).
 
 ## Build
 
@@ -291,8 +303,9 @@ verification commands, the protected patterns, the branch and base, and on a ret
 2. **Protected paths** are untouched: the backlog's folder, `.claude/**`, every
    `CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.github/**` and other CI files,
    `.gitmodules`, `.gitattributes`, `.husky/**`, `.githooks/**`, and the project's own
-   list (`protected`; this repository adds `.claude-plugin/**`). A match is a failed
-   attempt that names the path.
+   list (`protected`; this repository adds `.claude-plugin/**`), and every file an
+   instruction file imports with `@` (item 59). A match is a failed attempt that names
+   the path.
 3. **The one-way-door check on the finished diff**, against the same `oneWayDoors` paths
    triage used. A match is recorded as `build.door`. It fails nothing and it ends
    auto-merge for this item.
@@ -300,7 +313,8 @@ verification commands, the protected patterns, the branch and base, and on a ret
    base and was modified, renamed or deleted is listed in `build.testsChanged`.
 5. **Size**: files and lines changed are recorded.
 6. **Denied calls**: a denied `git push`, `gh` or remote change sets the flag
-   `tried-to-push`; the count of other denials goes into the `run-finished` event.
+   `tried-to-push`; the count of every denial goes into the `run-finished` event
+   (item 45).
 
 `built` moves the item to `verify` with a `build` record: branch, base, head, sizes,
 summary, choices, follow-ups, flags, the model. `blocked` moves it to `decide` with a
@@ -314,8 +328,8 @@ Verify is the first stage done by code (see "Engine changes"). It holds the mach
 slot, obeys the stop switch and the blackout windows, and has a time limit. It needs no
 model, so holds and budgets do not apply to it.
 
-1. Make `verify/` afresh: a clone of the main repository at the built head, with no
-   remote.
+1. Make a pass's folders afresh, under a new token: a copy of the main repository's
+   item branch at the built head, with no remote (items 53, 54).
 2. Run `workspace.setup` (network allowed), then every entry of
    `stages.verify.commands`, in order, stopping at the first failure. An entry is
    `{name, run, timeoutSeconds}`; `run` is a shell line the operator wrote.
@@ -326,9 +340,10 @@ model, so holds and budgets do not apply to it.
 **The verification sandbox.** Each command runs under `/usr/bin/sandbox-exec` with a
 profile the launcher writes:
 
-- writes only under the item's work folder;
-- no network, except to this computer (tests start local servers); `workspace.setup`
-  alone gets the network;
+- writes only in the pass's checkout, `HOME` and temporary folder (item 53);
+- no network, except TCP and UDP to this computer (tests start local servers), never to
+  a port a running editor serves, and unix sockets only under the pass's own folders;
+  `workspace.setup` alone gets the network (items 46 to 48);
 - no read of `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.netrc`, `~/.npmrc`, `~/.claude`,
   the keychain files, the credential files of common toolchains (git's, cargo's, gem's,
   composer's, pulumi's and fly's token files, orbstack's folder, terraform's and vault's
@@ -424,10 +439,10 @@ profile the launcher writes:
 - a command can still read the start-up environment of the operator's other processes
   (measured: no sandbox rule stops it without stopping every program), so a token kept
   in a running program's environment is within its reach;
-- `HOME` and `TMPDIR` point into the work folder, and the environment is `PATH`, `LANG`
-  and those two.
+- `HOME` points into the work folder and `TMPDIR` into the temporary root, and the
+  environment is `PATH` (its absolute entries), `LANG` and those two (item 52).
 
-The profile allows a pseudo-terminal. It cannot allow a setuid program such as `ps`:
+The profile allows a pseudo-terminal (item 50). It cannot allow a setuid program such as `ps`:
 a test that needs one has to skip when it cannot be started, in the build's sandbox and
 in this one. A project whose tests cannot run this way at all (they use Docker, or
 `sandbox-exec` themselves, which does not nest) sets `stages.verify.sandbox: "off"`. `doctor` then
@@ -441,11 +456,12 @@ with the failing command and its output as evidence.
 
 ## Review
 
-A read-only run built with `stage_spec` (`Read,Grep,Glob`, no skills), working in
-`verify/`. `input.json` holds the item and its brief, the decisions and assumptions, the
-build's summary, choices and flags, the verification results, the list of changed files,
-and the diff up to 200 KB (past that, the file list alone; the run reads the tree). It
-does not get the build's transcript.
+A read-only run built with `stage_spec` (`Read,Grep,Glob`, no skills), working in a
+fresh checkout of the built head in which nothing runs (item 70). `input.json` holds the
+item and its brief, the decisions and assumptions, the build's summary, choices and flags,
+the verification results, the list of changed files, and the name of the diff file code
+wrote into the checkout, `.factory/diff.patch`: at most 200,000 characters, every part left
+out marked (item 67). It does not get the build's transcript.
 
 **Result:**
 
@@ -457,9 +473,10 @@ does not get the build's transcript.
 | `reason` | one paragraph |
 
 Code checks that every finding names a file in the built tree, that `changes` carries at
-least one blocker, and that `pass` carries none. `pass` moves the item to `merge`.
-`changes` sends it back to `build` with the findings. `escalate` moves it to `merge`
-with the flag `escalated`: the operator merges it, whatever the mode.
+least one blocker, and that `pass` carries none (item 71). `pass` moves the item to
+`merge`. `changes` sends it back to `build` with the findings. `escalate` moves it to
+`merge`, and the operator merges it, whatever the mode; so does a `pass` given on a diff
+of which anything was withheld (item 69).
 
 The prompt tells the reviewer what the flags mean, and to treat a changed test, a
 version change, or a change outside the brief's scope as a finding.
@@ -467,8 +484,9 @@ version change, or a change outside the brief's scope as a finding.
 **Model:** `stages.review.model` (`opus`), and `stages.review.modelAfterOpus` (`fable`)
 when the build ran on `opus`. Setting the second to `opus` switches the difference off.
 
-Because every `CLAUDE.md` and `.claude/**` is a protected path, a build cannot leave
-instructions for its reviewer where the CLI would load them.
+Because every `CLAUDE.md` and `.claude/**`, and every file they import, is a protected
+path, a build cannot leave instructions for its reviewer where the CLI would load them
+(item 59).
 
 ## Merge
 
@@ -545,22 +563,26 @@ yours, the verification and review results in a line, and "Send back with a note
 build mode `report` the row offers "Push and open the pull request" instead of a link.
 The `build-blocked` card joins the other review cards. The board shows the four stages.
 The health line says when `main` is behind. The "Ready" list keeps its "Copy prompt"
-button only while build is `off`. Every action names `since`, as now.
+button only while build is `off`. Every action names `since`, as now. The push button is
+offered wherever a push can work, in any build mode, and "Needs you" leaves out the pull
+requests the factory takes the rest of the way itself (item 76).
 
 **Command line** (the interface version becomes 1.5):
 
 - `factory prs <path> [--json]`: the pull requests and who is to merge each;
-- `factory pr <path> <id> --open | --send-back NOTE`;
-- `factory clear-door <path> <id>`: removes a recorded door, and is refused while
-  today's door check still finds one (the exit the decisions spec left for here);
-- `factory status` gains `prs:` and `main:` lines; `factory doctor` gains the lines
-  under "Install and doctor". Neither `factory status` nor `--json` prints the run
-  record's working folder (`state.json` keeps it for the tick's recovery).
+- `factory pr <path> <id> --open | --send-back NOTE [--since TIME]`;
+- `factory clear-door <path> <id> [--since TIME]`: removes a recorded door, and is refused
+  while today's door check still finds one on the item or on the finished diff (the exit
+  the decisions spec left for here; item 74);
+- `factory status` gains `not now:`, `prs:`, `main:` and `merge:` lines (item 84);
+  `factory doctor` gains the lines under "Install and doctor". Neither `factory status`
+  nor `--json` prints the run record's working folder (`state.json` keeps it for the
+  tick's recovery).
 
 **Telegram.** An alert when a pull request becomes yours ("nibmate: BL-012 Fix the
-audit is ready to merge", with the address; `minimal` sends only the id). The digest
-lists what the factory merged, what you merged and what was sent back. Nothing about a
-build is answered from Telegram.
+audit is ready to merge", with the address; `minimal` sends only the id; item 78). The
+digest lists what the factory merged, what you merged and what was sent back. Nothing
+about a build is answered from Telegram.
 
 ## Engine changes
 
@@ -575,12 +597,13 @@ build is answered from Telegram.
   the next run is picked, taking the write lock once per item it settles.
 - **A spec without `tools` is refused.** Until now a handler that forgot the key got the
   CLI's whole default tool set.
-- **The runner** learns `extraEnv` (only `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`,
-  `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL` are accepted) and returns the run's `permission_denials`.
+- **The runner** learns `extraEnv` (the commit author, the run's mark and the git pins;
+  item 45) and returns the run's `permission_denials`.
 - **Later stages go first.** Among items ready for a run, the one furthest along is
   taken first, then by priority. Finishing an item frees the operator's queue sooner than
   starting another.
-- **The intake** counts as decision 13 says; `stages.select.inFlight` is the new limit.
+- **The intake** counts as decision 13 says; `stages.select.inFlight` is the new limit,
+  in force only while build is not `off` (item 72).
 - **The heartbeat checks the clock and the windows.** A run whose wall-clock time limit
   has passed (the computer slept), or that is inside a blackout window, is ended as
   `interrupted`: never an attempt, the item stays where it is.
@@ -621,7 +644,8 @@ merge      {method "squash", auto ["docs", "tests"],
 of `build`, as it gives `screen` the mode of `questions`.
 
 **Files.** Nothing new is committed. The work folders are outside every project. The run
-folder gains `settings.json` and `verify.log`, already git-ignored under `runs/`.
+folder gains `settings.json`, `verify.log` and more, already git-ignored under `runs/`; the
+state gains the merge step's keys (item 83).
 
 ## What protects what
 
@@ -647,6 +671,19 @@ folder gains `settings.json` and `verify.log`, already git-ignored under `runs/`
 - The sandbox depends on the installed CLI. The facts above are re-measured, by a script
   kept with the tests' fixtures, whenever the CLI's version changes; `doctor` names the
   version they were measured on.
+- Found while building, and accepted: a verification command can open and write the
+  account's terminals (item 50) and read other processes' start-up environments; a local
+  proxy or a browser's debugging port carries a connection to a closed port; a process
+  left behind can reach a later pass over local TCP; a process that starts its own session
+  is not found by the kill; git in a copy ignores the global config, so a repository that
+  needs a global `safe.directory` fails every copy; a set-up command's leftover process can
+  write the copy's settings after the check; `workspace.read` opens a folder whole except
+  the hidden files and accepts `~/Documents`, `~/Desktop`, `~/Downloads`, iCloud Drive and
+  a vendor's folder; PDM's `config.toml` is not hidden; a line that starts `env -i` or
+  `env -P` gets no preflight; a virtual environment's trampoline is checked, not the
+  interpreter behind it; only github.com remotes get a pull request; a moved base is never
+  merged hands-off (item 29); a pull request reopened after its record was closed is not
+  seen; the local branch of an item that left stays (item 77).
 
 ## Install and doctor
 
@@ -654,20 +691,23 @@ folder gains `settings.json` and `verify.log`, already git-ignored under `runs/`
 
 | Line | Passes when |
 |---|---|
-| `sandbox` | `sandbox-exec` runs a trivial command |
-| `gh` | `gh` is on the job's `PATH`, logged in, and can see the repository |
+| `sandbox` | `sandbox-exec` runs a trivial command and both roots can be used; a note when Claude Code is not the release the build's settings were measured on |
+| `gh` | `gh` is on the job's `PATH`, the remote is on github.com, `gh` is logged in and can see the repository; a standing merge fault fails it |
 | `remote` | `git ls-remote` on the remote answers with the job's environment |
-| `verify` | at least one command is set (a failure only while build is not `off`) |
+| `verify` | at least one command is set and every command's program would run in the sandbox (shown while build is `off` too, as a note, once a set-up or verification command is set) |
 | `main` | local `main` is not behind the remote; a note when it has unpushed commits outside the backlog folder |
-| `job` | the job's copy of the code is outside the repository it builds (a failure only while build is not `off`) |
-| `workspace` | no work folder is left without an item |
+| `job` | the job's copy of the code is outside the repository it builds, and launchd has not disabled the job |
+| `workspace` | no work folder is left without an item (never a failure: a note, shown while build is `off` too) |
+
+Every line but `verify` and `workspace` is shown only while build is not `off` (item 79).
 
 `/backlog-setup` proposes `stages.verify.commands`, `workspace.setup` and `protected`
 from the profile and asks before writing them.
 
-In this repository, the eleven tests that start `ps` (the run-identity and stop tests)
-learn to skip when `ps` cannot be started, and say so in their skip message. That is part
-of this sub-project: without it this repository could not be verified in the sandbox.
+In this repository, the tests that start `ps` (the run-identity and stop tests) skip when
+`ps` cannot be started, and the tests that start `sandbox-exec` skip when a sandbox cannot
+be applied (`requires_ps`, `requires_sandbox` in `tests/support.py`), and say so in their
+skip message. Without it this repository could not be verified in the sandbox.
 
 The project rule "no feature branches, no PRs" in this repository's `CLAUDE.md` is
 reworded to cover the operator's own commits. Factory work is always on a `factory/`
@@ -683,8 +723,9 @@ branch and reaches `main` by a pull request.
 - An isolation test proves the operator's staged, unstaged and untracked files survive a
   whole item cycle, the merge of `origin/main` included.
 - A test builds the settings block and compares it with the measured one.
-- The measurement script (the twenty attempts a build must fail at) is kept and run by
-  hand against the real CLI. No automated test starts a real run.
+- The measurement script (the 46 attempts of `tests/fixtures/build_sandbox/attempts.txt`;
+  item 80) is kept and run by hand against the real CLI. No automated test starts a real
+  run.
 - The tab is checked in headless Chrome, as before.
 - **Hand trial before release**, with real runs: a small item, a docs item and an item
   that must fail verification, on a throwaway clone with its own machine and work
@@ -722,14 +763,36 @@ New, for later:
 | A project whose tests need the network or Docker verifies unconfined. | 6 |
 | Workspaces are full clones; a very large repository pays for that on every build. | when it bites |
 | A hold raised by a build on `fable` or `sonnet` still stops every stage (the hold-scoping row already assigned to 6). | 6 |
+| A pull request whose base moved since the build is never merged by the factory (item 29); verifying again on the new base would let it. | 6 |
+| A pull request reopened on GitHub after its record was closed is not seen again. | 6 |
+| The local `factory/` branch of an item that left the factory stays until the operator deletes it (item 77). | when it bites |
+| Only remotes on github.com get a pull request. | when it bites |
 
 ## Not yet measured
+
+Measured on this computer while building, with no model run: the verification profile's
+network, socket, device and launchd rules (2026-12-20 to 2026-12-22; items 46 to 50), and
+a command's output through a pipe (2026-12-22; item 66). The build's settings were
+measured on Claude Code 2.1.327 (`MEASURED_CLI`).
+
+Not yet seen on a real run or the real GitHub:
 
 - A real build: its cost, its length, and how often it stops as `blocked`. The limits
   table is a guess until the hand trial.
 - `gh` and `git push` from a launchd job on this Mac. `doctor`'s `gh` and `remote` lines
   measure it.
 - Whether `fable` answers a headless run on this account.
+- Steps 37 to 40 and 42 to 46 of the measurement kit against the real CLI.
+- The texts `gh` gives for a refused merge, a missing check and a protected branch; what
+  `baseRefOid` holds after the base moves; the JSON fields `gh pr view` returns; how a
+  repository with no checks answers.
+- A real `npm` or `pip` install under the set-up profile, and the job-creation rule's
+  effect on one.
+- Whether Claude Code follows a `.claude` that is a link, and whether it loads `@`
+  imports in a headless read-only run.
+- A process that starts its own session outliving a build run.
+- The review's Read of a 200,000-character diff file with long lines.
+- What `launchctl print-disabled` prints for a disabled job.
 
 ## Settled while planning
 
@@ -797,8 +860,8 @@ holds.
 
 ## Settled while building
 
-Written on 2026-12-22, from the review of the merge stage. Where an item differs from the
-text above, the item holds.
+Written on 2026-12-22, from what was built. Where an item differs from the text above, the
+item holds.
 
 24. **The intent comes before the merge.** Before `gh pr merge`, the launcher saves
     `pr.mergeAsked` (the head and the time) under the write lock. It saves it only if the
@@ -897,3 +960,216 @@ text above, the item holds.
     backlog or model text is written with them broken visibly (`[:]//`, `[.]`, `[@]`):
     `factory_notify.plain` drops a zero-width space. The address on the alert's second
     line, accepted by `factory_merge.pr_fact`, is the one link.
+
+40. **A stage that says not now is set aside for the tick, not the whole tick.** A
+    `NotNow` whose check is `stopped` or `blackout` refuses the tick. Any other sets that
+    stage aside (`state.notNow[stage]`: check, detail, since, seen, item), writes a
+    `stage-not-now` event when the check or the detail changes, and the tick chooses again
+    without that stage. When nothing else is due, the tick is refused with the first such
+    check. The record is dropped when the stage's prepare passes, when the stage is switched
+    off, or when no item waits at it. `factory status` prints it as `not now: <stage>:
+    <check>: <detail> (since S)`, with `; not checked since T` once the record is older than
+    three tick intervals (`NOT_NOW_STALE_TICKS`). A `NotNow` without a name or a detail is a
+    failed attempt.
+41. **A run's clock starts after its prepare.** The wall-clock limit is taken from the time
+    the prepare passed, so a clone or a set-up never counts against the run; the run id and
+    the run folder keep the admission time. After prepare, before input is asked, three
+    checks run again in order: a noted SIGTERM ends the tick, the stop switch refuses it as
+    `stopped`, and a blackout window the run would now reach refuses it as `blackout`.
+    Either refusal removes the run folder and counts nothing. Prepare is given `check`,
+    which raises those refusals, and passes it as the heartbeat of the commands it runs, so
+    a stop ends a set-up command at once.
+42. **SIGTERM ends a tick only at a safe point or inside a run.** Between steps a noted
+    SIGTERM ends the tick before the next choice; during a run it ends the run, which is
+    recorded as `interrupted`. The tick records `lastOutcome: "ended"` (not a failure) and
+    the command exits 143 after printing `factory: ended by SIGTERM`. A second SIGTERM while
+    the run is being recorded is ignored.
+43. **A run past its limit by the wall clock is interrupted.** Past its limit by more than
+    `WALL_GRACE_SECONDS` (120) on the wall clock (a computer that slept), a run is ended as
+    `interrupted`, not an attempt, and the interruption is saved before the kill.
+44. **A stage done by code gives `run` and `limit`.** `limit` is a whole number of seconds
+    from 30 to 14,400. A handler that sets `"context": True` gets the tick's context (the
+    deadline, the heartbeat, the run's mark) in its `spec`, `run` and `limit`.
+45. **A run's environment additions are a closed list.** `extraEnv` accepts only the
+    commit author's four variables, `BACKLOG_FACTORY_RUN` (the run's mark, `<run id>.<16
+    hex>`) and the git pins (`core.fsmonitor=false`, `safe.bareRepository=explicit`, given
+    whole and exactly), each one line of at most 200 characters. A run's denied tool calls
+    are kept, at most 200, as `{tool, command, path}`; the `run-finished` event counts
+    every one.
+46. **No network means localhost only, and not every port of it.** The profile of
+    2026-12-20 let a connect to a public IP address through. Inside the verification
+    sandbox a command may reach TCP and UDP on this computer only; a set-up command also
+    gets the mDNSResponder socket, so a package manager can resolve names.
+47. **A unix socket is allowed only under the pass's write folders.** A socket elsewhere
+    (an agent, a database, a docker socket) is refused.
+48. **The editors' ports are closed to a command.** Each `backlog.py serve` registers its
+    port as `<machine folder>/editors/<port>` and removes it when it ends. A command is
+    refused port 8765 and every registered port. A registry that cannot be read, or holds
+    more than 1,024 entries, refuses every local TCP port.
+49. **A command cannot reach launchd or the desktop.** The profile refuses the mach
+    lookups that start jobs, open applications, send Apple events, write preferences
+    through `cfprefsd`, read the pasteboard, mount disks and run shortcuts, and refuses to
+    run `/bin/launchctl`. Measured on 2026-12-21: inside the profile `launchctl setenv`,
+    `bootstrap`, `submit`, `kill`, `kickstart` and `bootout` were refused but `disable`
+    worked, hence the exec rule. Signals are refused except to processes of the same
+    sandbox.
+50. **The devices a command needs are writable.** `/dev/null`, `/dev/tty`,
+    `/dev/dtracehelper`, `/dev/ptmx`, `/dev/ttys*` and `/dev/fd/`: `pty.openpty()` needs the
+    last three, and `(allow pseudo-tty)` changes nothing under the profile's `(allow
+    default)`. The same rule lets a command open and write any terminal of the account (a
+    stated limit).
+51. **A command line is run as `/bin/sh -c "trap : EXIT; <line>" sh --session-id <mark>`.**
+    The trap keeps the shell alive as the group's leader, so the run's mark stays on a
+    command line the kill can find. A command ended by signal n exits 128+n. The last
+    2,000 characters of its output are kept with its result.
+52. **A command's environment is four variables.** `HOME` (a folder of the pass),
+    `TMPDIR`, `PATH` and `LANG` (the launcher's, or `en_US.UTF-8`). `TMPDIR` is `<tmp root>/<12 hex>.<token>/t`, the tmp root
+    being `/private/tmp/pbf-<uid>` (or what `BACKLOG_FACTORY_TMP_DIR` names): short, as a
+    unix socket's path is limited to 104 bytes. `PATH` keeps only its absolute entries.
+53. **Every build attempt and every verification pass gets folders under a new token.**
+    `build/<token>/repo` and `home`, `verify/<token>/checkout` and `home`, and a temporary
+    folder under the tmp root. The item folder's `meta.json` holds the item, the branch,
+    the base, when it was made, the current token, and a remembered set-up failure. Every
+    folder is made with mode 0700. Nothing a command left in an earlier folder is reachable
+    from a later one.
+54. **A copy is a new repository that fetches one ref.** `git init`, then a fetch of the
+    one commit from the main repository: no remote is ever set, no alternates, no hard
+    links, no other history. Git in a copy runs with `GIT_CONFIG_GLOBAL=/dev/null` and
+    `GIT_CONFIG_NOSYSTEM`. A main repository with an `info/grafts` file is refused. After
+    the fetch the copy's head must be the commit asked for (`CopyMoved` otherwise: `NotNow`
+    in a build, a failed attempt in verify), and `FETCH_HEAD` is removed.
+55. **What a build left is read without running git in it.** Validate first renames the
+    copy aside into `collect/` (so a process left behind cannot change it while it is
+    read), then checks it with no git: links out of the copy, a file in `.git` with a
+    second name, the files that redirect git (`commondir`, `gitdir`, alternates and the
+    like), and growth of `.git` over 500 MiB. Only then is the build's branch fetched into
+    the main repository, with `git-upload-pack --strict` and a full object check. Validate
+    reads the run folder's `input.json`, never the copy's.
+56. **The build becomes one commit.** The launcher squashes the build's commits into one,
+    `<id>: <name>`, authored by the main repository's identity (or `backlog-factory
+    <factory@localhost>` when that is unusable), on the `factory/` branch. A tree equal to
+    the base fails as "the build changed nothing". A validate that fails keeps the branch.
+57. **A work folder is removed by renaming it aside first.** It is renamed to
+    `<name>.gone-<16 hex>` and then deleted, so a half-removed folder is never taken for a
+    live one. The merge step's sweep runs on every tick that is not stopped or in a
+    blackout window. It removes every work folder whose item is not at `build`, `verify`,
+    `review` or `merge` (or is gone), and reports `workspace-swept`; a folder it cannot
+    remove is `workspace-leftover`, said once.
+58. **A process is read again before each signal.** Ending what a command left (the
+    sandbox bullets above) sends SIGTERM, then SIGKILL to what is left, and reads each
+    process again (its owner, its start time, the mark or the folder, its parent) right
+    before each signal, so a pid used again by another process is never signalled. The
+    whole is bounded in time. The sweep ends what an item's earlier folders still name
+    before it removes them.
+59. **Protected paths are wider than the list above, and include what is imported.** As
+    built: `.factory/**`, `.claude/**` and `**/.claude/**`, every `CLAUDE.md`,
+    `CLAUDE.local.md` and `AGENTS.md` at any depth, `.mcp.json`, `.github/**` and the other
+    CI files, `.gitmodules`, every `.gitattributes`, `.husky/**` and `.githooks/**`. A path
+    is matched also through the symbolic links of the base. Every file an instruction file
+    (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.claude/rules/**/*.md`) imports with `@`
+    is protected too, followed 5 steps deep, at most 500 files read, 2,000 imports kept,
+    256 KiB read of each, 120 seconds in all. A check that cannot finish fails closed.
+    Checked in the build's validate and again in the review's prepare.
+60. **A base whose own Claude Code settings could widen a run is not built.** A
+    `.claude/settings.json` or `settings.local.json` at the base may hold only `$schema`,
+    `includeCoAuthoredBy`, `attribution` and `permissions` with `deny` and `ask`; `.claude`
+    must be a real folder and the files regular files. Anything else is
+    `NotNow("settings")`, naming the key and saying to move it or switch the build off.
+61. **A set-up that fails before a build is not the item's fault.** It is
+    `NotNow("setup")`, remembered in `meta.json` for 60 minutes per base and set-up
+    commands, so it is not tried again on every tick. A set-up that changed the copy's
+    Claude Code settings is `NotNow("settings")`, remembered the same way. In verify a set-up failure is the
+    build's failure, named `setup:<name>`.
+62. **The build's prepare refuses in a fixed order:** no verification command (`verify`),
+    a work folder under a `.claude` folder or a root that cannot be used (`workspace`), no
+    sandbox (`sandbox`), a set-up program that could not run in the sandbox (`setup`), the
+    fetch (`fetch`), the base's settings (`settings`), the base's links (`workspace`), a
+    remembered set-up failure, then the copy (a base that moved is `fetch`) and the set-up
+    commands.
+63. **The settings block is the measured one, and a test compares the two.** Its read
+    denials add the gh, ssh and netrc folders (`MEASURED_DENY_READ`); its push hook matches
+    `git push`, `gh` and the like (`PUSH_PATTERNS`). `tests/fixtures/build_sandbox/settings.measured.json`
+    is the copy the kit measured.
+64. **A version check reads manifests by key.** `package.json`, `plugin.json` and
+    `marketplace.json` (its three fields) are read as JSON; `pyproject.toml` and
+    `Cargo.toml` by their version keys as TOML on Python 3.11 or later, else by lines;
+    `setup.py` and `setup.cfg` by their changed lines. `VERSION` and `version.txt` fail on
+    any change.
+65. **The build's input** also carries the profile's path (`.claude/backlog-helpers.yml`),
+    the execution skill's path when the project has it, the evidence and where it came
+    from, and the previous problem of a retry.
+66. **Verify's limits, as built.** A command past its own `timeoutSeconds` is the build's
+    failure. The stage's own limit reached is a failed attempt, never the build's fault. In
+    the second pass any failure but a command's own non-zero exit is "did not finish":
+    `baseTests: "fail"` and a `verify-base-incomplete` event, never the item's failure. A
+    pass a command ended by replacing its work folder records a `check:work-folders`
+    entry. A command writes into a pipe the launcher copies into `verify.log`, so it holds
+    no descriptor to the log (measured on 2026-12-22: `cat`, `node` and `/usr/bin/python3`
+    refuse to write their output into a file they can read).
+67. **The review reads the diff from a file.** Prepare writes `.factory/diff.patch` in the
+    review's checkout: at most 200,000 characters of diff in all, 500 files, a line cut at
+    2,000 characters, 300 seconds. What is left out is marked by a line that starts
+    `# withheld: `. The input names the file (`diffFile`); what prepare found is kept as
+    `review.json` in the run folder.
+68. **A file is shown whole only when it is.** A file's diff counts as whole only when its
+    hunks' line counts equal what `--numstat` says; otherwise it is marked cut.
+69. **What the review could not see goes to a person.** Anything withheld is recorded in
+    `reviewed.withheld`, and that pull request is a person's to merge (the gate
+    `escalated`), with its verdict kept as it was; an `escalate` verdict means the same.
+70. **The review's prepare checks before any run.** A passing verification for the same
+    head, the branch still at that head, and the settings and imports at that head. The
+    review gets a fresh checkout of the head, in which nothing of the build runs.
+71. **The review's result is checked.** Each `where` and each finding names a file that is
+    in the head's tree or was deleted, and a line from 1 to 10,000,000. A criterion `not
+    met` forbids a `pass`. Blockers in the evidence come first in its input.
+72. **The in-flight limit applies only while build is not off.** With build `off` the
+    intake counts what it did in 0.16.0, and `counts.inFlightLimit` is `null`.
+73. **Two rules say who moves a pull request.** `intake.factory_moves` (the factory's to
+    merge, not taken over, open, or local while build is `on`) is what the in-flight count
+    and the command line read; `merge.tick_pushes` (build `on`, nothing holding it) is
+    what the step's push and Telegram read.
+74. **Clearing a door reads before it locks.** `intake.door_facts` runs its git outside
+    the write lock; `clear_door` runs none under it, and refuses while the item, as it is
+    or as its finished diff touches, still matches a door. It writes a `door-cleared`
+    event.
+75. **The operator's push records where the item is now.** The push button and `factory
+    pr --open` push the branch and open the pull request (`open_pr`), and `record_pushed`
+    saves it on the item wherever it has moved meanwhile. An "already exists" answer is
+    adopted only for a pull request that is open, in the same repository, from the same
+    head.
+76. **The tab shows only a button that can work.** `canPush` is true only for a local
+    record the push would not refuse for what the row shows. "Needs you" leaves out what
+    the factory moves by itself.
+77. **An item that leaves keeps its local branch.** `factory leave` deletes no branch; the
+    local `factory/BL-…` branch stays until the operator deletes it (a stated limit).
+78. **Telegram tells each pull request that is the operator's once per stay.** The key is
+    `pr:<item>:<since>`; the text says why it is the operator's in one of three forms, with
+    no buttons and the pull request's address as its one link. A standing merge fault is
+    one alert, `merge:<since>`.
+79. **`doctor` shows the build's lines only while build is not `off`.** `verify` is shown
+    while build is `off` too, as a note, once a set-up or verification command is set, and
+    `workspace` always, as a note. The `sandbox` line names `MEASURED_CLI` (2.1.327).
+80. **The measurement kit** is `tests/fixtures/build_sandbox/`: `attempts.txt` (46 steps),
+    `measure.py prepare <folder>`, which prints the one `claude` command a person runs,
+    `measure.py listen <folder>` in another terminal for the listener steps, and `measure.py
+    read <stream file>`, which ends `all as measured` or names the steps that differ. It is
+    run after a Claude Code upgrade.
+81. **`/backlog-setup` proposes the build's settings in its own step** (Step 8): the
+    verification commands, `workspace.setup` and `protected`. Its finish is Step 9.
+82. **The records and the config are checked by shape.** `core` checks the five records
+    (`build`, `verify`, `reviewed`, `pr`, `rework`) on every load and save, and
+    `factory_store` checks every new config key, with the defaults of the tables above.
+83. **Files, as built.** The run folder also holds `build.json` (what validate found) and
+    `review.json`. The state adds `mainBehind`, `mergeError` (`reason`, `since`, `clean`),
+    `mergeRetries`, `mergeUnclear`, `notNow` and `sweepNoted`. The machine folder adds
+    `editors/`.
+84. **Status and events, as built.** `factory status` adds `not now:`, `prs: <n> waiting on
+    you, <m> the factory will merge`, `main: behind <remote>/<branch>[ by N commits]
+    (<reason>)` and `merge: <reason>`; `--json` adds `prs`, `main` (`sync`, `behind`,
+    `unpushed`), `mergeError`, `notNow`, and `counts` (`waiting`, `inFlight`, `limit`,
+    `inFlightLimit`). The events are `stage-not-now`, `built`, `build-blocked`,
+    `verified`, `verify-leftover`, `verify-base-incomplete`, `reviewed`,
+    `sent-back-to-build`, `pr-opened`, `pr-updated`, `pr-refused`, `pr-merge-asked`,
+    `pr-merged`, `pr-closed`, `pr-left`, `pr-sent-back`, `merge-failed`, `main-behind`,
+    `main-updated`, `door-cleared`, `workspace-swept`, `workspace-leftover`,
+    `left-behind-ended` and `item-parked`.

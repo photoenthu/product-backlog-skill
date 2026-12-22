@@ -2,9 +2,19 @@
 triage, the operator's review, the questions and screen runs, one decision
 answered through each surface (the CLI, the editor's server, a Telegram
 press) and every commit they make never touch another session's staged,
-unstaged or untracked files. A fake runner answers every run; no real run is
-ever started, Telegram is a local fake, and the machine folder and HOME are
-temporary."""
+unstaged or untracked files. Then the same item goes on through build (the
+fake runner commits in the build's copy), verify (real commands, in the
+sandbox), review, the push to a local bare remote, the pull request (a fake
+gh), a merge the fake reports, the item shipped, and local main brought up
+to date by a merge: the other session's files stay as they were, every path
+the launcher's commits touch is one the factory owns, and the only ref the
+launcher pushes is the item's factory/ branch.
+
+A fake runner answers every run; no real run is ever started, gh is a fake
+(BACKLOG_FACTORY_GH_BINARY), the remote is a local bare repository whose
+GitHub name is given by patching factory_git.remote_slug, Telegram is a
+local fake, and the machine folder, the work and temporary roots and HOME
+are temporary."""
 import copy
 import io
 import json
@@ -19,6 +29,7 @@ from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 TESTS = Path(__file__).resolve().parent
 SCRIPTS = TESTS.parent / "skills" / "new-product-backlog" / "scripts"
@@ -32,10 +43,13 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 import backlog  # noqa: E402
 import core  # noqa: E402
 import factory  # noqa: E402
+import factory_build as build  # noqa: E402
 import factory_decisions as decisions  # noqa: E402
+import factory_git as fgit  # noqa: E402
 import factory_intake as intake  # noqa: E402
 import factory_machine as machine  # noqa: E402
 import factory_questions as questions  # noqa: E402
+import factory_review as review  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_telegram as telegram  # noqa: E402
@@ -43,7 +57,7 @@ import gitsync  # noqa: E402
 import prioritize  # noqa: E402
 import server  # noqa: E402
 from fake_telegram import FakeTelegram, TOKEN  # noqa: E402
-from support import temporary_work_dir  # noqa: E402
+from support import gh_calls, planned_gh, requires_sandbox, temporary_work_dir  # noqa: E402
 
 DAY = datetime(2026, 12, 18, 0, 5, 0, tzinfo=timezone.utc)
 SCORES = ("selfContained", "narrow", "unambiguous", "checkable")
@@ -53,8 +67,8 @@ def good(structured):
     return {"exitCode": 0, "timedOut": False, "durationMs": 5, "error": None, "stderr": "",
             "result": {"type": "result", "subtype": "success", "is_error": False,
                        "result": "done", "total_cost_usd": 0.01, "modelUsage": {}},
-            "structured": structured, "meter": None, "firstMeter": None, "violation": None,
-            "tooLarge": False}
+            "structured": structured, "denials": [], "meter": None, "firstMeter": None,
+            "violation": None, "tooLarge": False}
 
 
 GROOM = {"verdict": "stands", "summary": "Still needed.",
@@ -84,8 +98,23 @@ QUESTIONS = {"entries": [entry(1), entry(2), entry(3), entry(4, "assumption"),
 SCREEN = {"verdicts": [{"id": f"E{n}", "verdict": "ask", "reason": "It decides the build."}
                        for n in (1, 2, 3)]
           + [{"id": "E4", "verdict": "assume", "reason": "The conventions settle it."}]}
+REVIEW = {"verdict": "pass",
+          "acceptance": [{"criterion": "It works.", "status": "met", "where": "src/chart.py"}],
+          "findings": [], "reason": "The change does what the item asks and nothing else."}
 RESULTS = {id(stages.GROOM_SCHEMA): GROOM, id(questions.QUESTIONS_SCHEMA): QUESTIONS,
-           id(questions.SCREEN_SCHEMA): SCREEN}
+           id(questions.SCREEN_SCHEMA): SCREEN, id(review.REVIEW_SCHEMA): REVIEW}
+BUILT = {"outcome": "built", "summary": "Added the chart's colours.",
+         "choices": [{"question": "Where?", "choice": "src/chart.py", "why": "The convention."}],
+         "checks": [{"command": "test -f src/chart.py", "passed": True}], "followUps": []}
+SLUG = "o/r"
+OTHER_COMMIT = "the other session's own commit"
+URL = "https://github.com/o/r/pull/5"
+# The bare remote's pre-receive hook: every ref a push asks to update, one
+# line each, "<old> <new> <ref>". The test's own changes to the remote are
+# made with update-ref inside it, which runs no hook.
+PRE_RECEIVE = """#!/bin/sh
+cat >> "$(dirname "$0")/../pushed.log"
+"""
 
 
 class FullDayIsolationTest(unittest.TestCase):
@@ -120,6 +149,15 @@ class FullDayIsolationTest(unittest.TestCase):
         store.save_config(self.path, cfg)
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "base")
+        # origin: a local bare repository holding the base. The launcher
+        # never pushes main, so the remote's main stays the base until the
+        # pull request is merged "on GitHub".
+        self.remote = tmp / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.remote)],
+                       check=True, capture_output=True, timeout=30)
+        self.git("remote", "add", "origin", str(self.remote))
+        self.git("push", "-q", "origin", "main")
+        self.git("fetch", "-q", "origin")
         # Another session's work in the same tree.
         (self.root / "other_staged.txt").write_text("staged by another session\n")
         self.git("add", "other_staged.txt")
@@ -151,7 +189,22 @@ class FullDayIsolationTest(unittest.TestCase):
 
     def runner(self, spec, on_start=None, on_heartbeat=None):
         self.runs.append(Path(spec["resultPath"]).parent.name)
+        if spec.get("tools") == build.TOOLS:
+            return self.build_run(spec)
         return good(copy.deepcopy(RESULTS.get(id(spec["jsonSchema"]), TRIAGE)))
+
+    def build_run(self, spec):
+        """A build, as a model would make it: a new file committed in the
+        build's own copy, with the author the run was given."""
+        repo = Path(spec["cwd"])
+        self.assertFalse(str(repo).startswith(str(self.root)), repo)
+        env = dict(os.environ, **spec["extraEnv"])
+        (repo / "src" / "chart.py").write_text("COLOURS = ('red', 'blue')\n")
+        for args in (("add", "--", "src/chart.py"), ("commit", "-q", "-m", "chart colours")):
+            done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
+                                  text=True, env=env, timeout=30)
+            self.assertEqual(done.returncode, 0, done.stderr)
+        return good(copy.deepcopy(BUILT))
 
     def tick(self, now):
         result = factory.tick(self.path, runner=self.runner, now=now)
@@ -159,8 +212,12 @@ class FullDayIsolationTest(unittest.TestCase):
         return result
 
     def touched(self, since):
-        """Every path the commits after `since` touched."""
-        out = self.git("log", "--format=", "--name-only", f"{since}..HEAD")
+        """Every path the commits after `since` on local main's own line
+        touched: the first-parent commits that are not merges and not the
+        other session's own (OTHER_COMMIT). A merge of origin/main, and what
+        it brought, the execution test checks on their own."""
+        out = self.git("log", "--first-parent", "--no-merges", "--invert-grep",
+                       f"--grep=^{OTHER_COMMIT}$", "--format=", "--name-only", f"{since}..HEAD")
         return {line for line in out.splitlines() if line}
 
     def stage_of(self, item_id):
@@ -242,6 +299,11 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertEqual(len(fake.edits), 1)
 
     def test_a_whole_day_leaves_another_sessions_files_alone(self):
+        self.walk_to_build()
+
+    def walk_to_build(self):
+        """The front half, from selection to an item at build with its three
+        decisions answered. Returns the time of its last tick."""
         base = self.git("rev-parse", "HEAD").strip()
         seen, now = [], DAY
         for _ in range(8):
@@ -299,6 +361,177 @@ class FullDayIsolationTest(unittest.TestCase):
         touched = self.touched(base)
         self.assertIn("docs/backlog/factory/precedents.json", touched)
         self.assert_owned(base, "at the end of the day")
+        return now
+
+    # ------------------------------------------------- the execution stages ----
+
+    def remote_refs(self):
+        out = subprocess.run(["git", "--git-dir", str(self.remote), "for-each-ref",
+                              "--format=%(refname) %(objectname)"], capture_output=True,
+                             text=True, check=True, timeout=30).stdout
+        return dict(line.split(" ") for line in out.splitlines())
+
+    def pushed_refs(self):
+        """Every ref a push to the remote asked to update (the hook's log)."""
+        log = self.remote / "pushed.log"
+        lines = log.read_text().splitlines() if log.exists() else []
+        return [line.split(" ")[2] for line in lines]
+
+    def merge_on_github(self, head, base):
+        """GitHub's squash merge of the pull request: a commit on the remote's
+        main with the branch's tree, made inside the remote (no push, so the
+        hook sees nothing)."""
+        def bare(*args):
+            return subprocess.run(["git", "--git-dir", str(self.remote), *args],
+                                  capture_output=True, text=True, check=True,
+                                  timeout=30).stdout.strip()
+        squash = bare("commit-tree", f"{head}^{{tree}}", "-p", base,
+                      "-m", "BL-002: Fix the chart colours (#5)")
+        bare("update-ref", "refs/heads/main", squash, base)
+        return squash
+
+    def replan(self, log, plan):
+        (Path(log).parent / "plan.json").write_text(json.dumps(plan))
+
+    @staticmethod
+    def view(state, head, base):
+        return {"out": json.dumps({
+            "state": state, "mergeable": "MERGEABLE", "headRefOid": head, "baseRefName": "main",
+            "baseRefOid": base, "isCrossRepository": False, "isDraft": False,
+            "statusCheckRollup": [{"__typename": "CheckRun", "name": "tests",
+                                   "status": "COMPLETED", "conclusion": "SUCCESS"}],
+            "url": URL})}
+
+    def exec_tick(self, now, what):
+        """One tick, then: the other session's files are as they were and the
+        launcher's commits since the last check touched only owned paths."""
+        mark = self.git("rev-parse", "HEAD").strip()
+        result = self.tick(now)
+        if self.touched(mark):            # a merge of origin/main alone touches nothing here
+            self.assert_owned(mark, what)
+        self.assertEqual(fgit.current_branch(self.root), "main", what)
+        return result
+
+    @requires_sandbox
+    def test_the_same_item_goes_on_through_build_verify_review_and_merge(self):
+        now = self.walk_to_build()
+        base = self.git("rev-parse", "origin/main").strip()
+        day_start = self.git("rev-list", "--max-parents=0", "HEAD").strip()
+        hook = self.remote / "hooks" / "pre-receive"
+        hook.write_text(PRE_RECEIVE)
+        hook.chmod(0o755)
+        slug = mock.patch.object(fgit, "remote_slug", return_value=SLUG)
+        slug.start()
+        self.addCleanup(slug.stop)
+        log = planned_gh(self, {"pr list": [{"out": "[]"}, {"out": json.dumps(
+            [{"number": 5, "url": URL, "isCrossRepository": False}])}],
+            "pr create": {"out": URL + "\n"}}, self.path.parent)
+        # The operator switches build on, with one verification command; the
+        # verification sandbox is on, as it ships.
+        cfg = store.load_config(self.path)
+        cfg["stages"]["build"]["mode"] = "on"
+        cfg["stages"]["verify"]["commands"] = [{
+            "name": "chart", "run": "test -f src/chart.py && grep -q COLOURS src/chart.py",
+            "timeoutSeconds": 60}]
+        self.assertEqual(cfg["stages"]["verify"]["sandbox"], "on")
+        store.save_config(self.path, cfg)
+
+        # Build: the fake run commits in its copy; the launcher collects one
+        # commit on the base into the main repository's factory/ branch.
+        now += timedelta(minutes=10)
+        self.assertEqual(self.exec_tick(now, "after the build")["result"], "ok")
+        record = self.row("BL-002")["build"]
+        self.assertEqual(self.stage_of("BL-002"), "verify")
+        branch = record["branch"]
+        self.assertTrue(branch.startswith("factory/BL-002-"), branch)
+        self.assertEqual(record["base"], base)
+        self.assertEqual(self.git("rev-parse", "refs/heads/" + branch).strip(), record["head"])
+        self.assertEqual(self.git("diff", "--name-only", base, record["head"]).split(),
+                         ["src/chart.py"])
+        self.assertFalse((self.root / "src" / "chart.py").exists())
+
+        # Verify: the real command, in the sandbox, on a fresh checkout.
+        now += timedelta(minutes=10)
+        self.assertEqual(self.exec_tick(now, "after verify")["result"], "ok")
+        self.assertEqual(self.stage_of("BL-002"), "review")
+        checked = self.row("BL-002")["verify"]
+        self.assertEqual((checked["passed"], checked["sandbox"], checked["head"]),
+                         (True, "on", record["head"]))
+
+        # Review: a pass; the item waits at merge with a local record.
+        now += timedelta(minutes=10)
+        self.assertEqual(self.exec_tick(now, "after the review")["result"], "ok")
+        self.assertEqual(self.stage_of("BL-002"), "merge")
+        self.assertEqual(self.row("BL-002")["reviewed"]["verdict"], "pass")
+        self.assertEqual(self.pushed_refs(), [])
+
+        # The merge step pushes the branch and opens the pull request.
+        now += timedelta(minutes=10)
+        self.exec_tick(now, "after the pull request was opened")
+        pr = self.row("BL-002")["pr"]
+        self.assertEqual((pr["state"], pr["number"], pr["url"], pr["head"]),
+                         ("open", 5, URL, record["head"]))
+        self.assertEqual(self.pushed_refs(), ["refs/heads/" + branch])
+        self.assertEqual(self.remote_refs()["refs/heads/" + branch], record["head"])
+        self.assertEqual(self.remote_refs()["refs/heads/main"], base)
+        self.assertTrue(all("--repo" in c["args"] for c in gh_calls(log)))
+
+        # Open on GitHub, checks passing, the operator's to merge (the route
+        # is needs-decisions and merge is off): the launcher only watches.
+        self.replan(log, {"pr view": self.view("OPEN", record["head"], base)})
+        now += timedelta(minutes=10)
+        self.exec_tick(now, "while the pull request is open")
+        self.assertEqual(self.stage_of("BL-002"), "merge")
+        self.assertNotIn("pr merge", [c["key"] for c in gh_calls(log)])
+
+        # The operator merges it on GitHub. The launcher ships the item; git
+        # refuses to merge origin/main while the other session has a file
+        # staged, so local main is left as it was and marked behind.
+        squash = self.merge_on_github(record["head"], base)
+        self.replan(log, {"pr view": self.view("MERGED", record["head"], base)})
+        before = self.git("rev-parse", "HEAD").strip()
+        now += timedelta(minutes=10)
+        self.exec_tick(now, "after the merge on GitHub")
+        item = core.get_item(core.load(self.path), "BL-002")
+        self.assertEqual((item["status"], item["factory"]["stage"]), ("shipped", "done"))
+        self.assertIn(URL, [a.get("url") for a in item["artifacts"]])
+        self.assertEqual(self.git("branch", "--list", branch), "")
+        self.assertFalse(store.item_work_dir(self.path, "BL-002").exists())
+        self.assertEqual(self.git("rev-parse", "origin/main").strip(), squash)
+        behind = store.load_state(self.path)["mainBehind"]
+        self.assertEqual(behind["by"], 1)
+        self.assertIn("would be overwritten by merge", behind["reason"])   # git's refusal
+        self.assertEqual(self.git("rev-list", "--merges", f"{before}..HEAD"), "")
+        self.assertFalse((self.root / "src" / "chart.py").exists())
+
+        # The other session commits what it had staged. The next tick merges
+        # origin/main into local main; the unstaged edit and the untracked
+        # file are left as they were.
+        self.git("commit", "-q", "-m", OTHER_COMMIT)
+        self.other = self.other_session()
+        now += timedelta(minutes=10)
+        self.exec_tick(now, "after local main was brought up to date")
+        self.assertIsNone(store.load_state(self.path)["mainBehind"])
+        merges = self.git("rev-list", "--merges", f"{before}..HEAD").split()
+        self.assertEqual(len(merges), 1)
+        parents = self.git("rev-list", "--parents", "-n", "1", merges[0]).split()[1:]
+        self.assertEqual(parents[1], squash)
+        self.assertEqual((self.root / "src" / "chart.py").read_text(),
+                         "COLOURS = ('red', 'blue')\n")
+        owned = {Path(p).resolve().relative_to(self.root).as_posix()
+                 for p in prioritize.owned_paths(self.path)}
+        # Local main differs from the remote's only by the factory's own
+        # files and the other session's commit.
+        apart = set(self.git("diff", "--name-only", squash, "HEAD").split())
+        self.assertLessEqual(apart, owned | {"other_staged.txt"})
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all", "--",
+                                  *sorted(owned)), "")
+
+        # Over the whole day: the launcher's commits touched only owned
+        # paths, and the one ref it ever pushed is the item's branch.
+        self.assert_owned(day_start, "over the whole day")
+        self.assertEqual(self.pushed_refs(), ["refs/heads/" + branch])
+        self.assertEqual(sorted(self.remote_refs()), ["refs/heads/" + branch, "refs/heads/main"])
 
 
 if __name__ == "__main__":

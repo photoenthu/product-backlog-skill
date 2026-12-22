@@ -35,7 +35,7 @@ repo can't answer, a merge above the lowest risk tier, and the release.
 | 6 | An unanswered question | **Reversible questions proceed on the recommended default at a deadline; one-way doors wait for the operator.** Other items carry on. |
 | 7 | Telegram | **Alerts, answer buttons for closed questions, and a stop command.** Free-text answers are given in the Decisions tab. |
 | 8 | Backlog changes without the operator | **Priority changes and additive edits apply at once. Retire, split and merge go through the decisions queue** with the verdict as the default. |
-| 9 | Core shape | **One stage per run, driven by a state machine in the launcher.** `build` is one run using the existing execution skill end to end. |
+| 9 | Core shape | **One stage per run, driven by a state machine in the launcher.** `build` is one run of a build prompt that ships with the plugin and carries the execution skill's method; it does not run the `pr-from-backlog` skill itself (the execution spec's decision 3). |
 | 10 | Event log growth | **Monthly files, compressed after three months, deleted after twelve.** Totals are rolled into a kept daily summary first. |
 | 11 | Quiet hours for the project | **Blackout windows**: a per-project list of days, times and a timezone in which no run starts and no auto-merge happens. |
 | 12 | Several factories on one computer | **One run at a time across the machine**, taken in turn. A tick must hold the machine's run slot before it starts a model; a factory that had to wait goes ahead of one that has just run. The limit is a machine setting, 1 by default. |
@@ -430,8 +430,9 @@ Each stage group has three modes: off, report-only, on. Report-only runs the sta
 records what it would have done, changing nothing. Grooming, triage and the governor's
 project-share check start in report-only.
 
-The project rule "no feature branches, no PRs" is reworded to cover the operator's own
-commits. Factory work is always on a `factory/` branch.
+The project rule "no feature branches, no PRs" covers the maintainer's own commits (reworded
+in 0.17.0). Factory work is always on a `factory/` branch and reaches `main` by a pull
+request.
 
 ## Testing
 
@@ -457,7 +458,7 @@ Each is its own spec, plan and release, and is usable without the ones after it.
 | 2 | Governor | Ledger, account-meter probe, rate learning, the admission checks, budget view | Which meter a headless run can read; what a run returns at the plan limit |
 | 3 | Front half | Factory mode for `auto-prioritize` and `backlog-analyzer`, daily selection, triage, all report-only at first. **Done in 0.15.0** (spec: `2026-12-17-factory-front-half-design.md`): prioritise, select, groom and triage, each `off`, `report` or `on`, all shipped `off`; the stage prompts ship in the plugin instead of a factory mode of the template skills (its decision 3) | The readiness and checkability rubric; the one-way-door matcher |
 | 4 | Decisions | The questions skill, decision records, precedents, the Decisions tab, Telegram. **Done in 0.16.0** (spec: `2026-12-17-factory-decisions-design.md`): two read-only stages, `questions` then `screen`, under one mode (`stages.questions.mode`, shipped `off`); decisions settled by the operator, a precedent or a deadline, and one-way doors by the operator alone; the committed `precedents.json`; the Decisions tab and the CLI's `factory decisions`, `decide` and `precedents`; Telegram (one bot and one reader job per computer, level-triggered sending, a `/stop` for every factory on the computer), shipped `off`. The questions prompt ships in the plugin, as the front half's do, not as a factory mode of a skill | Telegram details (button limits, one poller per token): `factory telegram <path> test` measures them on the operator's bot; not yet tried against the real service at release. Precedent matching: the model cites, code checks, the screen confirms the fit (its decision 4) |
-| 5 | Execution | Worktrees, build with the route's skill, verify, review, push, PR, merge policy, hooks and deny rules | Whether deny hooks reliably block writes and pushes on the installed CLI; keeping local `main` in step after a merge when the tree has uncommitted work (default: fast-forward only when clean, otherwise show "main is behind") |
+| 5 | Execution | Worktrees, build with the route's skill, verify, review, push, PR, merge policy, hooks and deny rules. **Done in 0.17.0** (spec: `2026-12-20-factory-execution-design.md`): four stages, `build`, `verify`, `review` and `merge`, each `off`, `report` or `on`, all shipped `off`. A build runs in its own clone with no remote (not a worktree), from a prompt that ships with the plugin; verification commands run in a macOS sandbox on fresh checkouts; a read-only review on another model; a pull request on a `factory/` branch, merged by the operator, or by the launcher only for the path classes on the auto list with every gate passed; local `main` brought up to date by a fast-forward or a merge, never a rebase | Whether deny hooks reliably block writes and pushes on the installed CLI; keeping local `main` in step after a merge when the tree has uncommitted work (default: fast-forward only when clean, otherwise show "main is behind") |
 | 6 | Upkeep and oversight | The `docs` stage, changelog, doc sweep, the auditor, learnings from parked items and review findings | The auditor's verdict schema and which verdicts code may apply |
 
 ### The pilot
@@ -481,39 +482,46 @@ sub-project's first handler ships. Sub-project 3 shipped as 0.15.0: its spec's l
 ("The carried-forward table after this sub-project") settled the rows marked 3 below and
 added the four rows marked "From sub-project 3". Sub-project 4 shipped as 0.16.0: its
 spec's last section ("Carried forward") settled the rows marked 4 and added the rows marked
-"From sub-project 4", which it settled or moved.
+"From sub-project 4", which it settled or moved. Sub-project 5 shipped as 0.17.0: its
+spec's "Carried forward" section settled the rows marked 5 and added the rows marked "From
+sub-project 5".
 
 | Finding | Settle in |
 |---|---|
 | Every failure is charged to the item. "Could not start claude", an expired login, a usage limit or a full disk each count toward `maxAttempts`, so a broken login would park the whole queue. The engine needs an outcome that refuses further runs without counting, and a failed login probe should hold item runs. | 2 (done in 0.14.0) |
 | The probe treats "the model said exactly OK" as "the login works". A result object already proves the login. A probe that fails once is not retried until the next UTC day. | 2 (done in 0.14.0) |
 | `doctor` looks for an API key only in the shell, not in Claude Code's own settings (`env.ANTHROPIC_API_KEY`, `apiKeyHelper`). | 2 (done in 0.14.0) |
-| `_settle` and `set_stage` replace the whole `factory` object on a stage change, which would wipe the triage verdict, decisions, branch and PR link. `next` can only return a stage name, `validate` does not receive the item, there is no shape for the code stages (`verify`, `merge`), and 0.13.0 rejects unknown `factory` keys. | 3 (done in 0.15.0), except the shape of a code stage, which moves to 5 |
-| What the real CLI prints for an expired login, a reached limit and no network (result object or not, `api_error_status`, `apiKeySource` for the cloud providers) is still unmeasured; the holds recognise several signals and fail safe. Observe them on the pilot. | 3: no login, an unknown model and no network measured and built in (0.15.0). A reached limit, an overload (HTTP 529) and a model outside the plan move to 5: observe them on the pilot |
+| `_settle` and `set_stage` replace the whole `factory` object on a stage change, which would wipe the triage verdict, decisions, branch and PR link. `next` can only return a stage name, `validate` does not receive the item, there is no shape for the code stages (`verify`, `merge`), and 0.13.0 rejects unknown `factory` keys. | 3 (done in 0.15.0), except the shape of a code stage, which moved to 5 (done in 0.17.0: `run` and `limit` in place of `spec`) |
+| What the real CLI prints for an expired login, a reached limit and no network (result object or not, `api_error_status`, `apiKeySource` for the cloud providers) is still unmeasured; the holds recognise several signals and fail safe. Observe them on the pilot. | 3: no login, an unknown model and no network measured and built in (0.15.0). A reached limit, an overload (HTTP 529) and a model outside the plan moved to 5, and are still to observe on the pilot (6) |
 | A hold raised on one model (a refused model, an outage on it, its limit) stops the whole factory until that model answers or the operator runs `factory resume`. Scope a hold to the model it was raised on once a probe on the configured model shows the account works: items on other models keep running, a refused model holds only its own items, and nothing is charged. This needs each stage's model known before its run, and the real CLI output for a refused model, an expired login and a time-out measured first. | 6 (moved by the front-half spec's decision 10: every stage defaults to `opus`, so scoping would change nothing yet) |
 | The three-times bound can charge an item during a partial outage in which long item runs fail while the one-turn probe on the same model passes. | Accepted in 3: it costs one attempt, a parked item is visible, and un-parking is one command |
 | An unexplained failure is counted when the outage that caused it is repaired before its probe runs (one tick; longer across a blackout). | Accepted in 3, for the same reason |
 | The probe loads the project's own `CLAUDE.md` and project skills: 18k tokens in this repo and 36k in nibmate (measured 2026-12-17), against 3.7k in an empty folder. Decide whether the probe runs from a neutral folder, and budget each stage's run knowing its fixed cost is the project's context. | Accepted in 3 (the front-half spec's decision 11: the probe stays in the project folder, where it tests what an item run meets) |
 | The file names for `local.json` and the precedents file are not fixed yet. | 4 (done in 0.16.0): `telegram.json` and `telegram-state.json` in the machine folder; `precedents.json` beside the backlog, committed |
 | Parked items in the tab's "Needs you" panel are plain text, not links. | 4 (done in 0.16.0): the id opens the item |
-| The launcher's own commit can fail silently (a busy `.git/index.lock`, a commit hook that needs a tool outside the job's short `PATH`): the row advances, the file stays modified, and no event says so. | 5 |
-| A run's time limit does not count time the computer is asleep, so a long run can wake inside a blackout window. Check the wall clock and the windows on each heartbeat. | 5 |
-| A tick ended by SIGTERM (`factory launchd uninstall` during a run) leaves its run to the project's next tick, and there is none after an uninstall. Handle SIGTERM in `factory tick` and end the run. | 5 |
-| The launchd job runs at `ProcessType: Background`, and its runs inherit that priority. | 5 |
-| This repo's own job is pinned to the working tree its stages will edit and merge into; the launcher would run whatever `factory.py` is on disk between two ticks. Run the job from a separate clone before the first stage that writes code. | 5 |
+| The launcher's own commit can fail silently (a busy `.git/index.lock`, a commit hook that needs a tool outside the job's short `PATH`): the row advances, the file stays modified, and no event says so. | 5 (done in 0.17.0): recorded since 0.15.0, and cleared when nothing is left to commit |
+| A run's time limit does not count time the computer is asleep, so a long run can wake inside a blackout window. Check the wall clock and the windows on each heartbeat. | 5 (done in 0.17.0): the heartbeat checks both, and a run past its limit by the wall clock is interrupted |
+| A tick ended by SIGTERM (`factory launchd uninstall` during a run) leaves its run to the project's next tick, and there is none after an uninstall. Handle SIGTERM in `factory tick` and end the run. | 5 (done in 0.17.0): the tick ends its run, recorded as interrupted |
+| The launchd job runs at `ProcessType: Background`, and its runs inherit that priority. | 5 (done in 0.17.0): `Standard`; `doctor` says to install an older job again |
+| This repo's own job is pinned to the working tree its stages will edit and merge into; the launcher would run whatever `factory.py` is on disk between two ticks. Run the job from a separate clone before the first stage that writes code. | 5 (done in 0.17.0): `doctor`'s `job` line fails while build is not `off` and the job's code is inside the repository it builds |
 | The launchd job is pinned to the path of the `backlog.py` it was installed from. `doctor` now reports a job that runs another copy, but an upgrade still needs `factory launchd <path> install` again. Decide whether the job should find the newest installed copy at run time. | 2 (done in 0.14.0) |
-| The brief's text reaches the build agent. A model that read backlog text proposed it, so the build stage must treat the item as data, as it must anyway. (From sub-project 3.) | 5 |
-| The one-way-door check on the finished diff, against `oneWayDoors.paths`. (From sub-project 3.) | 5 |
-| The intake count becomes "waiting on the operator" (decisions, PRs to merge, parked) once items can move past triage unattended. (From sub-project 3.) | 5 |
-| A build run spends on up to three model families, because the execution skill picks `sonnet`, `opus` or `fable` for each sub-agent. The reserve and share checks look only at the run's own model, and a hold records only that one. Budget a build from triage's `complexity`, and check every family it may use. (From sub-project 3.) | 5 |
+| The brief's text reaches the build agent. A model that read backlog text proposed it, so the build stage must treat the item as data, as it must anyway. (From sub-project 3.) | 5 (done in 0.17.0): the brief reaches the build only inside `input.json`, and what a steered build can do is bounded by the sandbox and the checks on its branch |
+| The one-way-door check on the finished diff, against `oneWayDoors.paths`. (From sub-project 3.) | 5 (done in 0.17.0): part of the build's checks, recorded as `build.door` |
+| The intake count becomes "waiting on the operator" (decisions, PRs to merge, parked) once items can move past triage unattended. (From sub-project 3.) | 5 (done in 0.17.0): the intake counts items in flight, and the rest wait on the operator |
+| A build run spends on up to three model families, because the execution skill picks `sonnet`, `opus` or `fable` for each sub-agent. The reserve and share checks look only at the run's own model, and a hold records only that one. Budget a build from triage's `complexity`, and check every family it may use. (From sub-project 3.) | 5 (done in 0.17.0): one model per build, from triage's complexity, and no sub-agents |
 | Telegram notices for refusals and holds (from the governor spec). (From sub-project 4.) | 4 (done in 0.16.0): an alert for a parked item, a hold only the operator can end, and a launcher commit git refused |
 | The front half's two shares count "Groom again" on an out-of-date card, and a split or merge the operator carried out by hand, as disagreements (a finding of the 0.15.0 review). (From sub-project 4.) | 4 (done in 0.16.0) |
 | The Ready list does not show an item's open questions. (From sub-project 4.) | 4 (done in 0.16.0): the Ready rows show how many decisions and assumptions an item carries |
-| Triage scores the item as revised; "accept without the groom changes" keeps that route. (From sub-project 4.) | 5: the route means something only when a build follows |
+| Triage scores the item as revised; "accept without the groom changes" keeps that route. (From sub-project 4.) | 5 (done in 0.17.0): such a route is lowered to `operator-merges` |
 | Records on `done` rows are never pruned. (From sub-project 4.) | 6 (retention) |
-| A recorded door never goes away after the config drops it. (From sub-project 4.) | 5, with the operator's exit |
-| The "launcher could not commit" fact is cleared only by a later launcher commit. (From sub-project 4.) | 5, with the rest of the launcher's git handling |
+| A recorded door never goes away after the config drops it. (From sub-project 4.) | 5 (done in 0.17.0): `factory clear-door` |
+| The "launcher could not commit" fact is cleared only by a later launcher commit. (From sub-project 4.) | 5 (done in 0.17.0): cleared when nothing is left to commit |
 | Damping for prioritise `on`; a job that fails for a standing reason runs twice a day. (From sub-project 4.) | 6 |
+| A pull request whose base moved since the build is never merged by the factory; verifying again on the new base would let it. (From sub-project 5.) | 6 |
+| Comments and reviews on a pull request are not read. (From sub-project 5.) | 6, with the auditor |
+| Nothing proposes the auto-merge classes from the record of what was merged unchanged. (From sub-project 5.) | 6 |
+| A project whose tests need the network or Docker verifies unconfined. (From sub-project 5.) | 6 |
+| A pull request reopened on GitHub after its record was closed is not seen again. (From sub-project 5.) | 6 |
 
 ## Out of scope
 
