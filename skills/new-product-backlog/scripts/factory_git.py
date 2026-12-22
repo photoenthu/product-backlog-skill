@@ -57,6 +57,7 @@ TEXT_MAX = 300
 FETCH_TIMEOUT = 120
 PUSH_TIMEOUT = 120
 CHANGED_LINES_MAX = 2000
+LINKS_MAX = 10000               # symbolic links links() reads in one tree, at most
 FACTORY_PREFIX = "factory/"
 SYNC_RESULTS = ("off", "elsewhere", "level", "fast-forward", "merged", "behind")
 CONFLICT_REASON = "the merge would conflict"
@@ -94,6 +95,7 @@ ENV_KEEP = ("GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT", "GIT_ASKPASS",
             "GIT_HTTP_LOW_SPEED_LIMIT", "GIT_HTTP_LOW_SPEED_TIME", "GIT_HTTP_USER_AGENT",
             "GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS")
 _HEX40 = re.compile(r"[0-9a-f]{40}")
+_HEXOID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")     # sha1 or sha256
 _BRANCH = re.compile(r"[A-Za-z0-9._/-]{1,120}")
 _GIT_AUTH = re.compile(
     r"authentication failed|permission denied \(publickey|could not read (username|password)|"
@@ -217,13 +219,16 @@ def _end_group(proc) -> None:
     proc.wait()
 
 
-def _run_group(argv, timeout, env, input=None, cwd=None) -> subprocess.CompletedProcess:
+def _run_group(argv, timeout, env, input=None, cwd=None,
+               binary=False) -> subprocess.CompletedProcess:
     """Run `argv` to its end in a process group of its own. On a time-out
     (subprocess.TimeoutExpired, re-raised) or any other exception the whole
-    group is ended first. OSError when it cannot be started."""
+    group is ended first. OSError when it cannot be started. With `binary`
+    the input and the output are bytes."""
     proc = subprocess.Popen(argv, stdin=subprocess.PIPE if input is not None
                             else subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, errors="replace", env=env,
+                            stderr=subprocess.PIPE, text=not binary,
+                            errors=None if binary else "replace", env=env,
                             cwd=cwd, start_new_session=True)
     try:
         out, err = proc.communicate(input=input, timeout=timeout)
@@ -528,8 +533,11 @@ def changed_lines(root, base, head, path) -> list:
 def changed_lines_cut(root, base, head, path) -> tuple:
     """(changed_lines, cut): `cut` is True when the diff held more added and
     removed lines than CHANGED_LINES_MAX, so the list is not all of them."""
+    # --text: an attribute of the operator's (`-diff`, a NUL in the file)
+    # would otherwise turn the diff into "Binary files differ", no lines.
     args = ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
-            "--end-of-options", _commit_arg(base), _commit_arg(head), "--", check_path(path)]
+            "--text", "--end-of-options", _commit_arg(base), _commit_arg(head), "--",
+            check_path(path)]
 
     def take(stream):
         out, in_hunk = [], False
@@ -545,6 +553,58 @@ def changed_lines_cut(root, base, head, path) -> tuple:
                 out.append(line)
         return (out, False), False
     return _stream(root, args, 30, take)
+
+
+def mode_of(root, commit, path) -> str | None:
+    """The mode of exactly `path` in `commit`'s tree ("040000" a folder,
+    "100644" or "100755" a file, "120000" a symbolic link, "160000" a
+    submodule), or None when it is not there. git never follows a link in a
+    tree, so a path under a linked folder is not there."""
+    out = run(root, ["ls-tree", "-z", "--full-tree", "--end-of-options", _commit_arg(commit),
+                     "--", check_path(path)], timeout=30)
+    for record in out.split("\0"):
+        meta, tab, name = record.partition("\t")
+        if tab and name == path:
+            return meta.split(" ", 1)[0]
+    return None
+
+
+def links(root, commit, limit=LINKS_MAX) -> dict:
+    """{path: target} of every symbolic link in `commit`'s tree, the target
+    as the link holds it (relative or absolute, never resolved). GitError
+    ("other") when there are more than `limit`."""
+    listing = run(root, ["ls-tree", "-r", "-z", "--full-tree", "--end-of-options",
+                         _commit_arg(commit)], timeout=120)
+    found = []
+    for record in listing.split("\0"):
+        meta, tab, name = record.partition("\t")
+        parts = meta.split(" ")
+        if tab and len(parts) == 3 and parts[0] == "120000" and _HEXOID.fullmatch(parts[2]):
+            found.append((name, parts[2]))
+    if len(found) > limit:
+        raise GitError("other", f"the tree holds more than {limit} symbolic links")
+    if not found:
+        return {}
+    argv = ["git", "-C", str(root), "cat-file", "--batch"]
+    try:
+        done = _run_group(argv, 120, _git_env(),
+                          "".join(oid + "\n" for _, oid in found).encode(), binary=True)
+    except subprocess.TimeoutExpired:
+        raise GitError("timeout", "git cat-file took longer than 120 seconds") from None
+    except OSError as e:
+        raise GitError("missing", f"git could not be started: {e}") from None
+    if done.returncode != 0:
+        raise GitError("other", _said(done.stderr.decode("utf-8", "replace"), ""))
+    data, pos, out = done.stdout, 0, {}
+    for name, oid in found:
+        end = data.find(b"\n", pos)
+        header = data[pos:end].decode("ascii", "replace").split(" ")
+        if end < 0 or len(header) != 3 or header[1] != "blob" or not header[2].isdigit():
+            raise GitError("other", f"git cat-file gave no blob for the link {name}")
+        size = int(header[2])
+        out[name] = data[end + 1:end + 1 + size].decode("utf-8", "replace")
+        pos = end + 1 + size + 1
+    return out
 
 
 def exists_in(root, commit, path) -> bool:

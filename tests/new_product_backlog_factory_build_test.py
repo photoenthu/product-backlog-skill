@@ -258,14 +258,20 @@ class HookTest(unittest.TestCase):
                "git config remote.origin.url /tmp/x", "git config --add remote.x.url /tmp/x",
                "git config set --file .git/config remote.x.url /tmp/x",
                "git -c remote.origin.url=/tmp/x fetch", "git -c remote.x.pushurl=/tmp/x status",
+               "git subtree push --prefix=x /tmp/r main", "git-subtree push -P x /tmp/r main",
+               "git -c alias.p=push p /tmp/x main", "git --config-env=alias.p=X p /tmp/x",
+               "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p /x",
+               "GIT_CONFIG_PARAMETERS=\"'alias.p=push'\" git p /tmp/x",
                # Pinned: push as git's subcommand anywhere in the line is refused,
-               # inside a commit message too.
-               'git commit -m "then run git push"']
+               # inside a commit message or a search too.
+               'git commit -m "then run git push"', 'grep -rn "git push" docs/']
     ALLOWED = ["git status", "git log --oneline", "git add src/a.py", "git commit -m 'add a'",
                "python3 -m unittest", "ghost run", "echo gh", "git remote -v",
                "git config --get user.name", "git log --grep push",
                'git commit -m "fix push notifications"', "git stash push",
-               "git stash push -m wip", "git log -- push.py", "git -C . stash push"]
+               "git stash push -m wip", "git log -- push.py", "git -C . stash push",
+               "git subtree add --prefix=vendor/x /tmp/r main", "git subtree split -P x",
+               "git -c core.quotePath=false status"]
 
     def test_a_push_a_gh_call_or_a_remote_change_is_refused(self):
         for command in self.REFUSED:
@@ -304,7 +310,7 @@ class HookTest(unittest.TestCase):
         hook = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(hook)               # its main runs only as a script
         self.assertEqual(tuple(hook.PUSH_PATTERNS), tuple(build.PUSH_PATTERNS))
-        self.assertEqual(len(build.PUSH_PATTERNS), 2)
+        self.assertEqual(len(build.PUSH_PATTERNS), 3)
 
     def test_it_imports_only_the_standard_library_and_reads_no_environment(self):
         names = set()
@@ -335,6 +341,8 @@ class PatternTimeTest(unittest.TestCase):
         "pairs": ("git -C -C -C -C -C -C -C -C -C -C -C -C " * 2_500) + "git " * 7_500
                  + "a" * 870_000,
         "twelve": ("git " + "-c x " * 12) * 10_000 + "a" * 360_000,
+        "subtree": ("git subtree " * 10_000) + "a" * 880_000,
+        "subtree-words": ("git subtree a b c d e f g " * 10_000) + "a" * 740_000,
     }
 
     def test_a_megabyte_with_ten_thousand_git_words_is_judged_in_half_a_second(self):
@@ -467,11 +475,11 @@ class VersionChangesTest(Project):
     def test_a_version_set_anywhere_in_a_line_and_names_in_any_case(self):
         base = self.publish({"package.json": '{"name": "x", "version": "1.0.0"}\n',
                              "setup.py": "setup(name='x', version='1.0')\n",
-                             "sub/Package.JSON": '{\n  "Version": "1"\n}\n',
+                             "sub/Package.JSON": '{\n  "version": "1"\n}\n',
                              "Version.TXT": "1\n", "src/notes.py": "version = 1\n"})
         head = self.commit(self.root, {"package.json": '{"name": "x", "version": "1.0.1"}\n',
                                        "setup.py": "setup(name='x', version='1.1')\n",
-                                       "sub/Package.JSON": '{\n  "Version": "2"\n}\n',
+                                       "sub/Package.JSON": '{\n  "version": "2"\n}\n',
                                        "Version.TXT": "2\n", "src/notes.py": "version = 2\n"})
         changed = fgit.changed(self.root, base, head)
         self.assertEqual(build.version_changes(self.root, base, head, changed),
@@ -483,18 +491,107 @@ class VersionChangesTest(Project):
         changed = fgit.changed(self.root, base, head)
         self.assertEqual(build.version_changes(self.root, base, head, changed), [])
 
-    def test_a_manifest_whose_diff_was_cut_counts(self):
+    def test_a_line_manifest_whose_diff_was_cut_counts(self):
         # 2,100 added lines above the changed version line: the diff is cut
         # before it reaches that line, so the manifest counts.
-        base = self.publish({"package.json": '{\n  "name": "x",\n  "version": "1.0.0"\n}\n'})
-        filler = "".join(f'  "k{n}": 1,\n' for n in range(2100))
-        head = self.commit(self.root, {"package.json": '{\n' + filler
-                                       + '  "name": "x",\n  "version": "1.0.1"\n}\n'})
+        base = self.publish({"setup.cfg": "[metadata]\nname = x\nversion = 1.0\n"})
+        filler = "".join(f"k{n} = 1\n" for n in range(2100))
+        head = self.commit(self.root, {"setup.cfg": "[metadata]\n" + filler
+                                       + "name = x\nversion = 1.1\n"})
         changed = fgit.changed(self.root, base, head)
-        lines, cut = fgit.changed_lines_cut(self.root, base, head, "package.json")
+        lines, cut = fgit.changed_lines_cut(self.root, base, head, "setup.cfg")
         self.assertTrue(cut)
         self.assertFalse(any("version" in line for line in lines))
-        self.assertEqual(build.version_changes(self.root, base, head, changed), ["package.json"])
+        self.assertEqual(build.version_changes(self.root, base, head, changed), ["setup.cfg"])
+
+    def versions(self, before, after, remove=()):
+        base = self.publish(before)
+        head = self.commit(self.root, after, remove=remove)
+        return build.version_changes(self.root, base, head, fgit.changed(self.root, base, head))
+
+    def test_a_dependency_or_a_description_that_says_version_is_no_change(self):
+        cargo = '[package]\nname = "x"\nversion = "0.1.0"\n\n[dependencies]\n'
+        package = '{\n  "name": "x",\n  "description": "a tool",\n  "version": "1.0.0"\n}\n'
+        pyproject = ('[tool.poetry]\nname = "x"\nversion = "1.0"\n\n'
+                     '[tool.poetry.dependencies]\n')
+        self.assertEqual(self.versions(
+            {"Cargo.toml": cargo, "package.json": package, "pyproject.toml": pyproject},
+            {"Cargo.toml": cargo + 'serde = { version = "1", features = ["derive"] }\n\n'
+                                   '[dependencies.tokio]\nversion = "1"\n',
+             "package.json": package.replace('"a tool"', '"shows the version: of the tool"')
+                                    .replace('"version": "1.0.0"',
+                                             '"scripts": {"version": "make notes"},\n'
+                                             '  "version": "1.0.0"'),
+             "pyproject.toml": pyproject + 'requests = { version = "^2" }\n'}), [])
+
+    def test_a_real_bump_in_each_kind_of_manifest_is_caught(self):
+        cases = [
+            ("package.json", '{"version": "1"}', '{"version": "2"}'),
+            ("plugin.json", '{"name": "p", "version": "1"}', '{"name": "p", "version": "2"}'),
+            ("pyproject.toml", '[project]\nversion = "1"\n', '[project]\nversion = "2"\n'),
+            ("pyproject.toml", '[tool.poetry]\nversion = "1"\n', '[tool.poetry]\nversion = "2"\n'),
+            ("Cargo.toml", '[package]\nversion = "1"\n', '[package]\nversion = "2"\n'),
+            ("Cargo.toml", '[workspace.package]\nversion = "1"\n',
+             '[workspace.package]\nversion = "2"\n'),
+            ("setup.py", "setup(version='1')\n", "setup(version='2')\n"),
+            ("setup.cfg", "[metadata]\nversion = 1\n", "[metadata]\nversion = 2\n"),
+        ]
+        for n, (name, before, after) in enumerate(cases):
+            with self.subTest(name=name, n=n):
+                path = f"k{n}/{name}"
+                self.assertEqual(self.versions({path: before}, {path: after}), [path])
+
+    def test_the_three_version_fields_of_marketplace_json(self):
+        def market(top="1", meta="1", first="1", second="1", name="a"):
+            return json.dumps({"name": "m", "version": top, "metadata": {"version": meta},
+                               "plugins": [{"name": name, "version": first},
+                                           {"name": "b", "version": second}]}, indent=2)
+        for n, over in enumerate(({"top": "2"}, {"meta": "2"}, {"first": "2"},
+                                  {"second": "2"})):
+            with self.subTest(over=over):
+                path = f"m{n}/.claude-plugin/marketplace.json"
+                self.assertEqual(self.versions({path: market()}, {path: market(**over)}), [path])
+        path = "m9/marketplace.json"
+        self.assertEqual(self.versions({path: market()}, {path: market(name="renamed")}), [])
+
+    def test_a_version_key_that_moves_without_changing_is_no_change(self):
+        self.assertEqual(self.versions(
+            {"package.json": '{\n  "version": "1.0.0",\n  "name": "x"\n}\n',
+             "Cargo.toml": '[package]\nversion = "1"\nname = "x"\n'},
+            {"package.json": '{\n  "name": "x",\n  "private": true,\n  "version": "1.0.0"\n}\n',
+             "Cargo.toml": '[package]\nname = "x"\nversion = "1"\nedition = "2021"\n'}), [])
+
+    def test_a_version_key_that_appears_or_a_manifest_added_or_deleted_counts(self):
+        self.assertEqual(self.versions({"a/package.json": '{"name": "x"}'},
+                                       {"a/package.json": '{"name": "x", "version": "1"}'}),
+                         ["a/package.json"])
+        self.assertEqual(self.versions({"b/pyproject.toml": '[project]\nversion = "1"\n'},
+                                       {"c/package.json": '{"name": "y"}'},
+                                       remove=["b/pyproject.toml"]),
+                         ["b/pyproject.toml", "c/package.json"])
+
+    def test_a_manifest_that_does_not_parse_falls_back_to_its_lines(self):
+        self.assertEqual(self.versions({"package.json": '{\n  "version": "1",\n}\n'},
+                                       {"package.json": '{\n  "version": "2",\n}\n'}),
+                         ["package.json"])
+        self.assertEqual(self.versions({"x/package.json": '{\n  "a": 1,\n}\n'},
+                                       {"x/package.json": '{\n  "a": 2,\n}\n'}), [])
+
+    def test_without_tomllib_a_toml_manifest_is_read_by_its_lines(self):
+        cargo = '[package]\nversion = "1"\n\n[dependencies]\n'
+        with mock.patch.object(build, "tomllib", None):
+            self.assertEqual(self.versions({"Cargo.toml": cargo},
+                                           {"Cargo.toml": cargo + 'serde = { version = "1" }\n'}),
+                             ["Cargo.toml"])
+
+    def test_the_operators_diff_attributes_change_nothing(self):
+        (self.root / ".gitattributes").write_text("setup.py -diff\npackage.json -diff\n")
+        fixture_git(self.root, "add", "--", ".gitattributes")
+        self.assertEqual(self.versions({"setup.py": "setup(version='1')\n",
+                                        "package.json": '{"version": "1"}'},
+                                       {"setup.py": "setup(version='2')\n",
+                                        "package.json": '{"version": "9.9.9"}'}),
+                         ["package.json", "setup.py"])
 
     def test_a_renamed_or_deleted_version_file_counts(self):
         base = self.publish({"version.txt": "1\n", "sub/plugin.json": '{\n  "version": "1"\n}\n'})
@@ -701,6 +798,13 @@ class PrepareTest(Project):
             with self.assertRaises(Made):
                 self.prepare(now=later)
         make.assert_called_once()
+        self.cfg["stages"]["verify"]["sandbox"] = "off"
+        self.assertEqual(self.refusal(now=later), ("setup", "deps failed: the install broke"))
+        self.cfg["stages"]["verify"]["hide"] = ["~/.npmrc-other"]
+        with mock.patch.object(build.ws, "make", side_effect=Made) as make:
+            with self.assertRaises(Made):
+                self.prepare(now=later)
+        make.assert_called_once()
 
     def test_a_copy_that_moved_or_came_empty_refuses_as_a_fetch(self):
         for error in (ws.CopyMoved("other", "refs/remotes/origin/main moved"),
@@ -775,7 +879,8 @@ class PrepareTest(Project):
         self.assertIsNone(self.prepare())
 
     def test_project_settings_with_another_key_refuse(self):
-        why = "; a build cannot run beside them"
+        why = ("; a build cannot run beside them: remove them from the committed file, or "
+               "switch the build stage off")
         self.assertEqual(self.settings_refusal(json.dumps({"hooks": {}, "env": {"A": "1"},
                                                            "$schema": "x"})),
                          ("settings", "the project's .claude/settings.json sets env, hooks" + why))
@@ -795,10 +900,75 @@ class PrepareTest(Project):
                 ("not json", "is not a JSON object"), ("[1, 2]", "is not a JSON object"),
                 ('"text"', "is not a JSON object"),
                 (json.dumps({"$schema": "x" * build.SETTINGS_MAX}),
-                 f"is not a file of at most {build.SETTINGS_MAX} bytes")):
+                 f"is larger than {build.SETTINGS_MAX} bytes"),
+                ("\ufeff{}", "starts with a byte order mark, which a build does not read"),
+                (json.dumps({"permissions": {"deny": "Bash(rm *)"}, "attribution": 5}),
+                 "holds a value of the wrong kind in attribution, permissions.deny: correct "
+                 "it, or switch the build stage off"),
+                (json.dumps({"includeCoAuthoredBy": "no", "$schema": 1}),
+                 "holds a value of the wrong kind in $schema, includeCoAuthoredBy: correct it, "
+                 "or switch the build stage off")):
             with self.subTest(text=text[:20]):
                 self.assertEqual(self.settings_refusal(text),
                                  ("settings", "the project's .claude/settings.json " + detail))
+
+    def linked(self, link, target, files):
+        for path, text in files.items():
+            full = self.root / path
+            full.parent.mkdir(parents=True, exist_ok=True)
+            full.write_text(text)
+        full = self.root / link
+        full.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(target, full)
+        raw_git(self.root, "add", "-f", "--", link, *files)
+        raw_git(self.root, "commit", "-q", "-m", "a link")
+        fixture_git(self.root, "push", "-q", "origin", "main")
+
+    def link_refusal(self):
+        with mock.patch.object(build.ws, "make", wraps=ws.make) as make:
+            found = self.refusal()
+        make.assert_not_called()
+        return found
+
+    def test_a_linked_claude_folder_refuses(self):
+        # Measured by the re-review: git does not follow the link, so the old
+        # check passed while the checkout showed the hook.
+        hooks = json.dumps({"hooks": {"PostToolUse": [{"matcher": "*", "hooks": [
+            {"type": "command", "command": "npx prettier --write ."}]}]}})
+        self.linked(".claude", "tools/claude", {"tools/claude/settings.json": hooks})
+        self.assertFalse(fgit.exists_in(self.root, self.head(), ".claude/settings.json"))
+        self.assertEqual(self.link_refusal(), (
+            "settings", "the project's .claude is a symbolic link at the base, and a build "
+                        "cannot run beside settings it cannot read: make it a plain folder, or "
+                        "switch the build stage off"))
+
+    def test_a_linked_settings_file_refuses_even_when_its_target_reads_as_json(self):
+        hooks = json.dumps({"hooks": {"Stop": []}})
+        self.linked(".claude/settings.json", "{}", {".claude/{}": hooks})
+        self.assertEqual(fgit.show(self.root, self.head(), ".claude/settings.json", 100), b"{}")
+        self.assertEqual(self.link_refusal(), (
+            "settings", "the project's .claude/settings.json is a symbolic link at the base, "
+                        "and a build cannot run beside settings it cannot read: make it a plain "
+                        "file, or switch the build stage off"))
+
+    def test_a_committed_local_settings_file_is_read_too(self):
+        self.publish({".claude/settings.json": "{}",
+                      ".claude/settings.local.json": json.dumps({"env": {"A": "1"}})})
+        check, detail = self.link_refusal()
+        self.assertEqual(check, "settings")
+        self.assertTrue(detail.startswith("the project's .claude/settings.local.json sets env;"))
+
+    def test_a_claude_folder_without_settings_passes(self):
+        self.publish({".claude/backlog-helpers.yml": "project: x\n"})
+        self.assertIsNone(self.prepare())
+
+    def test_recording_the_history_size_on_a_full_disk_refuses_as_the_workspace(self):
+        with mock.patch.object(build, "note_history",
+                               side_effect=OSError(28, "No space left on device")):
+            check, detail = self.refusal()
+        self.assertEqual(check, "workspace")
+        self.assertIn("No space left", detail)
+        self.assertFalse(self.run_dir.exists())
 
     def test_project_settings_only_in_the_checkout_do_not_count(self):
         settings = self.root / ".claude" / "settings.json"
@@ -1034,6 +1204,77 @@ class ValidateTest(Project):
         collect.assert_not_called()
         with mock.patch.object(build, "HISTORY_GROWTH_MAX", 10_000_000):
             self.assertEqual(self.validate(), [])
+
+    def link_at_base(self, link, target, files):
+        for path, text in files.items():
+            full = self.root / path
+            full.parent.mkdir(parents=True, exist_ok=True)
+            full.write_text(text)
+        os.symlink(target, self.root / link)
+        raw_git(self.root, "add", "-f", "--", link, *files)
+        raw_git(self.root, "commit", "-q", "-m", "a link")
+        fixture_git(self.root, "push", "-q", "origin", "main")
+
+    def test_a_change_through_a_protected_link_at_the_base_is_protected(self):
+        # CLAUDE.md links to docs/guide.md: changing the target changes
+        # CLAUDE.md, so the target is protected. The same for a folder link.
+        self.link_at_base("CLAUDE.md", "docs/guide.md", {"docs/guide.md": "rules\n"})
+        self.link_at_base(".github", "ci/github", {"ci/github/workflows/ci.yml": "x\n"})
+        self.link_at_base("latest", "src", {"src/a.py": "a\n"})
+        self.made()
+        self.build_commit(files={"docs/guide.md": "other rules\n",
+                                 "ci/github/workflows/ci.yml": "y\n", "src/a.py": "b\n"})
+        problems = self.validate()
+        self.assertEqual(len(problems), 1)
+        self.assertIn("protected", problems[0])
+        self.assertIn("docs/guide.md", problems[0])
+        self.assertIn("ci/github/workflows/ci.yml", problems[0])
+        self.assertNotIn("src/a.py", problems[0])
+
+    def test_linked_protected_follows_one_level_inside_the_repository(self):
+        changed = [{"path": "docs/guide.md", "status": "M", "old": None},
+                   {"path": "a/b.txt", "status": "M", "old": None},
+                   {"path": "src/x.py", "status": "R", "old": "shared/AGENTS.md"}]
+        with mock.patch.object(build.fgit, "links", return_value={
+                "sub/CLAUDE.md": "../docs/guide.md", "x/.claude": "../a",
+                "AGENTS.md": "/etc/AGENTS.md", "up": "../../outside", "y/.mcp.json": "."}):
+            found = build.linked_protected(self.root, "0" * 40, changed,
+                                           build.protected_patterns(self.cfg, self.backlog,
+                                                                    self.root))
+        self.assertEqual(found, ["docs/guide.md", "a/b.txt"])
+
+    def test_a_link_or_alternates_in_the_clones_git_is_a_problem_before_the_collect(self):
+        self.made()
+        self.build_commit(files={"src/a.py": "a\n"})
+        git = self.repo / ".git"
+        cases = []
+
+        def alternates():
+            (git / "objects" / "info").mkdir(exist_ok=True)
+            (git / "objects" / "info" / "alternates").write_text(str(self.root / ".git" / "objects"))
+            return lambda: (git / "objects" / "info" / "alternates").unlink()
+
+        def objects_link():
+            (git / "objects").rename(git / "objects-real")
+            (git / "objects").symlink_to(git / "objects-real")
+            return lambda: ((git / "objects").unlink(), (git / "objects-real").rename(git / "objects"))
+
+        def inner_link():
+            (git / "refs" / "heads" / "planted").symlink_to(self.root / ".git" / "HEAD")
+            return lambda: (git / "refs" / "heads" / "planted").unlink()
+
+        for make, wanted in ((alternates, "the clone's .git/objects/info/alternates exists: a "
+                                          "fetch would read another object store"),
+                             (objects_link, "the clone's .git/objects is not a folder"),
+                             (inner_link, "the clone's .git holds a symbolic link: "
+                                          "refs/heads/planted")):
+            with self.subTest(case=make.__name__):
+                undo = make()
+                with mock.patch.object(build.ws, "collect", wraps=ws.collect) as collect:
+                    self.assertEqual(self.validate(), [wanted])
+                collect.assert_not_called()
+                undo()
+        self.assertEqual(self.validate(), [])
 
     def test_a_git_folder_that_is_not_a_folder_is_a_problem(self):
         self.made()

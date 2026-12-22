@@ -9,13 +9,17 @@ a remote. Input it cannot read is refused too. Everything else passes
 (exit 0).
 
 The patterns name git's subcommand after git's own options, so
-`git -C . push` is refused and `git log --grep push` or `git stash push`
-passes; a commit message that holds the words "git push" is refused. They
-are linear in practice (see factory_build). Quoting gets round them
-(`git "push"`, a path in quotes after -C): this hook is a first refusal with
-a clear message, not the barrier. What stops a push is that the clone has
-no remote, the settings' deny rules (Bash(git push *), Bash(gh *)) and the
-sandbox's network list.
+`git -C . push` and `git subtree push` are refused and `git log --grep push`
+or `git stash push` passes. An alias or a remote set on the command line
+(`-c alias.`, `-c remote.`) or through GIT_CONFIG_* is refused too. A line
+that only mentions a push as git's subcommand is refused as well (a commit
+message, `grep -rn "git push" docs/`): accepted. They are linear in
+practice (see factory_build). Quoting gets round them (`git "push"`, a path
+in quotes after -C): this hook is a first refusal with a clear message, not
+the barrier. What stops a push is the sandbox's network list, which the
+operator sets (stages.build.network: a git host there is reachable), and for
+a plain `git push` the copy having no remote and the deny rule
+Bash(git push *).
 
 Self-contained on purpose: it imports nothing from the plugin and takes no
 path or setting from the process it runs in, so nothing the run controls
@@ -31,16 +35,17 @@ _ARG = r"(?!git\s)[^\s-]\S*"
 _GIT_OPTIONS = (r"(?:\s+(?:-[Cc]\s+" + _ARG
                 + r"|--(?:git-dir|work-tree|namespace|super-prefix|config-env|attr-source)\s+"
                 + _ARG + r"|-[-\w]+(?:=\S*)?)){0,12}")
-_PUSH = r"(?:push|send-pack|http-push)\b"
+_PUSH = (r"(?:push|send-pack|http-push)\b|subtree(?:\s+\S+){0,6}?\s+push\b")
 _REMOTE = r"remote(?:\s+-[-\w]+){0,4}\s+(?:add|set-url|rename|remove|rm)\b"
 _CONFIG = (r"config(?:\s+(?:set|unset|get|list|edit|rename-section|remove-section)\b)?"
            r"(?:\s+(?:-f|--file|--blob|--type|--default|--comment|--value)\s+" + _ARG
            + r"|\s+-[-\w]+(?:=\S*)?){0,12}\s+[\"']?remote\.")
-_SET_REMOTE = r"(?:-c\s*|--config-env(?:=|\s+))[\"']?remote\."
+_SET_CONFIG = r"(?:-c\s*|--config-env(?:=|\s+))[\"']?(?:remote|alias)\."
 PUSH_PATTERNS = (
-    r"\bgit(?:-" + _PUSH + r"|\b" + _GIT_OPTIONS + r"\s+(?:"
-    + "|".join((_PUSH, _REMOTE, _CONFIG, _SET_REMOTE)) + "))",
+    r"\bgit(?:-(?:" + _PUSH + r")|\b" + _GIT_OPTIONS + r"\s+(?:"
+    + "|".join((_PUSH, _REMOTE, _CONFIG, _SET_CONFIG)) + "))",
     r"(^|[\s;&|(])gh\s",
+    r"\bGIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+)\b",
 )
 REFUSED = ("The factory pushes and opens the pull request. A build never pushes, never "
            "runs gh and never changes a remote.")

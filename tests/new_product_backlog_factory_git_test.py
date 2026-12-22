@@ -418,6 +418,46 @@ class ChangedTest(Project):
         self.assertEqual((len(lines), cut), (2000, True))
         self.assertEqual(fgit.changed_lines(self.root, exact, big, "a.txt"), lines)
 
+    def test_changed_lines_ignore_the_operators_diff_attributes(self):
+        (self.root / ".gitattributes").write_text("setup.py -diff\n")
+        fixture_git(self.root, "add", "--", ".gitattributes")
+        base = self.commit(files={"setup.py": "setup(version='1')\n"})
+        head = self.commit(files={"setup.py": "setup(version='2')\n"})
+        self.assertEqual(fgit.changed_lines_cut(self.root, base, head, "setup.py"),
+                         (["-setup(version='1')", "+setup(version='2')"], False))
+
+    def test_mode_of_names_exactly_the_path_asked_for(self):
+        (self.root / "tools" / "claude").mkdir(parents=True)
+        (self.root / "tools" / "claude" / "settings.json").write_text("{}\n")
+        (self.root / "run.sh").write_text("#!/bin/sh\n")
+        (self.root / "run.sh").chmod(0o755)
+        os.symlink("tools/claude", self.root / ".claude")
+        fixture_git(self.root, "add", "--", "tools", "run.sh", ".claude")
+        head = self.commit(files={"d/f.txt": "f\n"})
+        self.assertEqual(fgit.mode_of(self.root, head, ".claude"), "120000")
+        self.assertIsNone(fgit.mode_of(self.root, head, ".claude/settings.json"))
+        self.assertEqual(fgit.mode_of(self.root, head, "tools"), "040000")
+        self.assertEqual(fgit.mode_of(self.root, head, "tools/claude/settings.json"), "100644")
+        self.assertEqual(fgit.mode_of(self.root, head, "run.sh"), "100755")
+        self.assertIsNone(fgit.mode_of(self.root, head, "d/nothere"))
+        self.assertIsNone(fgit.mode_of(self.root, head, "nothere"))
+
+    def test_links_lists_every_link_with_its_target(self):
+        (self.root / "shared").mkdir()
+        (self.root / "shared" / "guide.md").write_text("g\n")
+        os.symlink("shared/guide.md", self.root / "CLAUDE.md")
+        (self.root / "sub").mkdir()
+        os.symlink("../shared", self.root / "sub" / "docs")
+        os.symlink("café été", self.root / "odd")
+        fixture_git(self.root, "add", "--", "shared", "CLAUDE.md", "sub", "odd")
+        head = self.commit(files={"x.txt": "x\n"})
+        self.assertEqual(fgit.links(self.root, head), {
+            "CLAUDE.md": "shared/guide.md", "sub/docs": "../shared",
+            "odd": "café été"})
+        self.assertEqual(fgit.links(self.root, self.first), {})
+        with self.assertRaises(fgit.GitError):
+            fgit.links(self.root, head, limit=2)
+
     def test_exists_in_and_show(self):
         head = self.commit(files={"dir/a.txt": "hello\n"})
         self.assertTrue(fgit.exists_in(self.root, head, "dir/a.txt"))
