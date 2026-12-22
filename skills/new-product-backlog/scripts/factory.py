@@ -200,7 +200,10 @@ A handler is a dict of three callables and some optional keys:
               (a NotNow without a name or a detail included) is a failed
               attempt and the tick ends there. The spec's cwd need not exist
               before prepare; one that does not exist after it is a failed
-              attempt.
+              attempt. A prepare may write in runDir (a set-up command's
+              log); one that raises removes what it made first, and the
+              refusal the engine may make after it (a blackout window the
+              run would now reach) removes the folder.
   "context":  optional. True: input, validate and next each get one more,
               last argument, ctx = {"cfg", "data", "backlog_path", "root",
               "now", "run"}; validate's also has "denials", the run's denied
@@ -1376,6 +1379,10 @@ def _begin(path, cfg, state, clock, work, now):
         # run would now reach refuses the tick, as admission would have.
         refused = _blackout(path, cfg, state, now, spec["timeoutSeconds"])
         if refused is not None:
+            # A prepare may have written the run folder (a set-up command's
+            # log); a refused tick leaves none. Nothing of the engine's is in
+            # it yet.
+            shutil.rmtree(Path(work["resultPath"]).parent, ignore_errors=True)
             return None, refused
     _safe_point()                       # before the run starts: nothing of it is written yet
     _admitted(state, work)

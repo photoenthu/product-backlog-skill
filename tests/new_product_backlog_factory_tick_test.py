@@ -3860,7 +3860,9 @@ class SpecRulesTest(Engine):
             with self.subTest(stage=name):
                 spec = h["spec"](copy.deepcopy(item), copy.deepcopy(cfg), result_path)
                 self.assertIsNone(factory._bad_spec_key(spec))
-                self.assertEqual(factory._checked_spec(lambda: spec, h)[1], None)
+                # As _next_item asks it: a handler with prepare makes its cwd there.
+                self.assertEqual(factory._checked_spec(lambda: spec, h,
+                                                       cwd_later="prepare" in h)[1], None)
         self.assertTrue(factory_stages.JOBS)
         for name, job in factory_stages.JOBS.items():
             with self.subTest(job=name):

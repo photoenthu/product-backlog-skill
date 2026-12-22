@@ -48,7 +48,7 @@ def config(**modes):
 
 class RegistryTest(unittest.TestCase):
     def test_the_prioritize_job_is_registered_and_factory_uses_the_registries(self):
-        self.assertEqual(list(stages.STAGES), ["groom", "triage", "questions", "screen"])
+        self.assertEqual(list(stages.STAGES), ["groom", "triage", "questions", "screen", "build"])
         self.assertEqual(list(stages.JOBS), ["prioritize"])
         self.assertIs(factory.JOBS, stages.JOBS)
         self.assertIs(factory.STAGES, stages.STAGES)
@@ -2431,6 +2431,27 @@ class GroomNextTest(GroomRepo):
                     data = self.data()
                     core.edit_item(data, self.a, status="new")
                     core.save(self.path, data)
+
+    def test_a_regroom_clears_the_execution_records_and_keeps_the_pull_request(self):
+        records = {"build": {"at": at(GNOW), "run": "r-b", "outcome": "built", "model": "opus"},
+                   "verify": {"at": at(GNOW), "run": "r-v", "head": "a" * 40, "passed": False},
+                   "reviewed": {"at": at(GNOW), "run": "r-r", "head": "a" * 40,
+                                "verdict": "changes", "model": "opus"},
+                   "rework": {"count": 1, "from": "review", "at": at(GNOW), "evidence": "x"},
+                   "pr": {"state": "open", "since": at(GNOW),
+                          "branch": "factory/BL-001-export-the-report", "number": 7}}
+        for mode in ("on", "report"):
+            with self.subTest(mode=mode):
+                self.at_groom(**records)
+                answer = self.next(stands(), mode=mode)
+                for key in ("build", "verify", "reviewed", "rework"):
+                    self.assertIn(key, answer["factory"])
+                    self.assertIsNone(answer["factory"][key])
+                self.assertNotIn("pr", answer["factory"])
+                obj = self.apply(answer)["factory"]
+                for key in ("build", "verify", "reviewed", "rework"):
+                    self.assertNotIn(key, obj)
+                self.assertEqual(obj["pr"], records["pr"])
 
     def test_a_regroom_strips_the_briefs_decisions_and_assumptions(self):
         block = stages.brief_block(BRIEF, "2026-12-18")

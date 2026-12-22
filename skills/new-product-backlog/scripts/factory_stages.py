@@ -5,8 +5,9 @@ of them are switched on, and the run settings they share. Pure stdlib.
 The prioritise job is registered here (JOBS["prioritize"]), and so is the
 groom stage (STAGES["groom"]) with its guard against grooming an item again
 for nothing. The triage stage is factory_triage.py and the questions stage
-factory_questions.py, both loaded at the end of this module, which register
-STAGES["triage"] and STAGES["questions"]. Each run's
+factory_questions.py and the build stage factory_build.py, all loaded at the
+end of this module, which register STAGES["triage"], STAGES["questions"] (and
+"screen") and STAGES["build"]. Each run's
 instructions are a prompt file in factory_prompts/ beside this module. This
 module must not import factory.py: factory.py imports it.
 """
@@ -1382,9 +1383,10 @@ def groom_next(item, result, ctx) -> dict:
     groom_validate. Mode on applies the additive part (the brief in the
     description, added dependencies, one notes line, and for a done the
     shipped status with its commit); everything else waits in the record's
-    pending. Mode report applies nothing. The concern and the four decision
-    records (questions, decisions, assumptions, confirmedAt) are cleared;
-    tooVague stays. Runs inside core.write_lock: no git, no lock, no slow
+    pending. Mode report applies nothing. The concern, the four decision
+    records (questions, decisions, assumptions, confirmedAt) and the four
+    execution records (build, verify, reviewed, rework) are cleared;
+    tooVague and pr stay. Runs inside core.write_lock: no git, no lock, no slow
     work.
 
     The basis is what the run saw, read from its input.json, never the
@@ -1446,6 +1448,9 @@ def groom_next(item, result, ctx) -> dict:
     # precedents. tooVague stays, so a second too-vague screen reaches the operator.
     placed["factory"].update(groom=record, concern=None, questions=None, decisions=None,
                              assumptions=None, confirmedAt=None)
+    # So do the execution records: a rebuilt item starts afresh. pr stays, so
+    # it goes back onto its own pull request.
+    placed["factory"].update(build=None, verify=None, reviewed=None, rework=None)
     # The brief's Decisions and Assumptions sections go with the records they
     # were written from, in every mode.
     described = edits.get("description", item.get("description") or "")
@@ -1526,6 +1531,11 @@ import factory_triage  # noqa: E402
 # STAGES["questions"] when it loads.
 
 import factory_questions  # noqa: E402,F401
+
+# The build stage, likewise in its own module, which registers STAGES["build"]
+# when it loads.
+
+import factory_build  # noqa: E402,F401
 
 TRIAGE_NAMES = ("TRIAGE_SCHEMA", "triage_input", "route", "place_after_triage")
 
