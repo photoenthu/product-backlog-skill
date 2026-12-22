@@ -250,6 +250,16 @@ class CommandEnvTest(Folder):
         self.assertTrue((self.dir / "home").is_dir())
         self.assertTrue((self.dir / "tmp").is_dir())
 
+    def test_a_tmp_folder_of_its_own(self):
+        tmp = self.dir / "short"
+        tmp.mkdir()
+        env = fexec.command_env(self.dir / "work", tmp=tmp)
+        self.assertEqual(env["TMPDIR"], str(tmp))
+        self.assertEqual(env["HOME"], str(self.dir / "work" / "home"))
+        self.assertFalse((self.dir / "work" / "tmp").exists())
+        with self.assertRaises(ValueError):
+            fexec.command_env(self.dir / "work", tmp=self.dir / "missing")
+
     def test_lang_falls_back(self):
         before = os.environ.pop("LANG", None)
         try:

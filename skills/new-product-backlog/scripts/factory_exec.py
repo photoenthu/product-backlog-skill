@@ -250,14 +250,20 @@ def sandbox_problem(run=subprocess.run):
     return f"sandbox-exec exited {done.returncode}" + (f": {first}" if first else "")
 
 
-def command_env(work) -> dict:
+def command_env(work, tmp=None) -> dict:
     """The whole environment of a command run for the item whose work folder
-    is `work`: PATH and LANG from the launcher, HOME and TMPDIR inside the
-    work folder (both made here)."""
+    is `work`: PATH and LANG from the launcher, HOME inside the work folder
+    (made here), and TMPDIR: `tmp` when given (an existing folder: the
+    item's short one, factory_workspace.paths()["tmp"]), else `work`/tmp
+    (made here)."""
     work = Path(work)
-    home, tmp = work / "home", work / "tmp"
+    home = work / "home"
     home.mkdir(parents=True, exist_ok=True)
-    tmp.mkdir(parents=True, exist_ok=True)
+    if tmp is None:
+        tmp = work / "tmp"
+        tmp.mkdir(parents=True, exist_ok=True)
+    elif not Path(tmp).is_dir():
+        raise ValueError(f"TMPDIR must be an existing folder: {tmp}")
     return {"PATH": os.environ.get("PATH", os.defpath),
             "LANG": os.environ.get("LANG") or DEFAULT_LANG,
             "HOME": str(home), "TMPDIR": str(tmp)}

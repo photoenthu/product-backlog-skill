@@ -4,8 +4,14 @@
   repo/     the build's private clone and working folder;
   verify/   a checkout made by code, for verification and review;
   home/     the HOME of the commands the launcher runs;
-  tmp/      their TMPDIR;
-  meta.json {"item", "branch", "base", "madeAt"}, written by make.
+  meta.json {"item", "branch", "base", "madeAt"}, written by make;
+
+and, outside it, the commands' TMPDIR: <tmp root>/<12 hex> (store.tmp_root,
+/private/tmp/pbf-<uid>, and store.item_tmp_dir), short so a unix socket
+under it fits in 104 bytes. The tmp root and the item's folder there must be
+real folders owned by this user, the root with mode 0700; anything else is
+a RuntimeError naming the path (another user could have made it first).
+make empties it, remove removes it with the work folder.
 
 A clone is made with --no-hardlinks (an object file shared with the main
 repository could be damaged from inside the clone), and has no remote.
@@ -30,8 +36,8 @@ So:
   setup, remove, sweep run no git at all.
 
 Every function that touches a folder refuses (RuntimeError) in a test
-process that named no work root (store.work_escaped), so a test can never
-reach the real work folders.
+process that named no work root or no tmp root (store.work_escaped,
+store.tmp_escaped), so a test can never reach the real folders.
 """
 from __future__ import annotations
 
@@ -100,20 +106,80 @@ def under_claude(path) -> bool:
 
 # --------------------------------------------------------------- paths ----
 
+def _escaped() -> bool:
+    return store.work_escaped() or store.tmp_escaped()
+
+
 def _project_dir(backlog_path) -> Path:
-    if store.work_escaped():
+    if _escaped():
         raise RuntimeError(f"refusing to use the real work folders: {store.NO_REAL_RUNS_ENV} "
-                           f"is set and {store.WORK_ENV} is not")
+                           f"is set and {store.WORK_ENV} or {store.TMP_ENV} is not")
     return store.work_dir() / store.project_key(backlog_path)
 
 
 def paths(backlog_path, item_id) -> dict:
     """{"dir", "repo", "verify", "home", "tmp", "meta"} of the item's work
-    folder."""
+    folder; "tmp" is the item's short temporary folder outside it."""
     _project_dir(backlog_path)
     d = store.item_work_dir(backlog_path, item_id)
     return {"dir": d, "repo": d / "repo", "verify": d / "verify", "home": d / "home",
-            "tmp": d / "tmp", "meta": d / "meta.json"}
+            "tmp": store.item_tmp_dir(backlog_path, item_id), "meta": d / "meta.json"}
+
+
+def _owned_folder(path: Path, mode=None) -> None:
+    """RuntimeError unless `path` is a folder (not a link) owned by this
+    user, with `mode` when one is given."""
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        raise RuntimeError(f"refusing to use {path}: {e.strerror}") from None
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() \
+            or (mode is not None and stat.S_IMODE(st.st_mode) != mode):
+        want = f" with mode {mode:o}" if mode is not None else ""
+        raise RuntimeError(f"refusing to use {path}: it must be a folder (not a link) owned "
+                           f"by this user{want}")
+
+
+def _tmp_root(create: bool) -> Path | None:
+    """The checked tmp root, made (mode 0700) when `create`; None when it
+    does not exist and `create` is false."""
+    root = store.tmp_root()
+    if create:
+        try:
+            os.mkdir(root, 0o700)
+        except FileExistsError:
+            pass
+    elif not os.path.lexists(root):
+        return None
+    _owned_folder(root, 0o700)
+    return root
+
+
+def ensure_tmp(backlog_path, item_id) -> Path:
+    """The item's temporary folder, made (mode 0700) when it is missing, and
+    checked: a real folder owned by this user, directly under the checked
+    tmp root. RuntimeError otherwise."""
+    _project_dir(backlog_path)
+    _tmp_root(create=True)
+    folder = store.item_tmp_dir(backlog_path, item_id)
+    try:
+        os.mkdir(folder, 0o700)
+    except FileExistsError:
+        pass
+    _owned_folder(folder)
+    return folder
+
+
+def _remove_tmp(backlog_path, item_id) -> bool:
+    """Remove the item's temporary folder. False when there was none."""
+    if _tmp_root(create=False) is None:
+        return False
+    folder = store.item_tmp_dir(backlog_path, item_id)
+    if not os.path.lexists(folder):
+        return False
+    _owned_folder(folder)                    # never through a link
+    _rmtree(folder)
+    return True
 
 
 def exists(backlog_path, item_id) -> bool:
@@ -186,7 +252,8 @@ def _as_git_error(what: str, error: Exception) -> fgit.GitError:
 
 def make(backlog_path, item, base) -> dict:
     """The item's work folder made afresh: whatever was there removed, then
-    repo/ a private clone on the item's branch at `base`. Writes meta.json.
+    repo/ a private clone on the item's branch at `base`, and an empty
+    temporary folder. Writes meta.json.
     Returns {"repo", "branch", "base"}.
 
     Raises GitError for any failure of git or of the file system (a folder
@@ -201,6 +268,7 @@ def make(backlog_path, item, base) -> dict:
     try:
         remove(backlog_path, item["id"])
         p["dir"].mkdir(parents=True)
+        ensure_tmp(backlog_path, item["id"])
         _clone(_root(backlog_path), p["repo"], base, branch)
         store.write_json(p["meta"], {"item": item["id"], "branch": branch, "base": base,
                                      "madeAt": store.iso(store.now_utc())})
@@ -233,13 +301,15 @@ def _git_digest(folder: Path) -> str:
 def checkout(backlog_path, item, commit) -> Path:
     """verify/ made afresh: a private clone of the main repository (never of
     repo/) detached at `commit`, replacing what was there. Returns its path.
-    Raises GitError (file-system failures included) and ValueError for a
-    commit that is not one."""
+    Raises GitError (file-system failures included, and an item folder that
+    is not a real folder directly under the project's work root) and
+    ValueError for a commit that is not one."""
     p = paths(backlog_path, item["id"])
     _FRESH.pop(os.path.realpath(p["verify"]), None)
     try:
+        _check_item_dir(backlog_path, item["id"])
         _clone(_root(backlog_path), p["verify"], commit)
-    except OSError as e:
+    except (OSError, RuntimeError) as e:
         raise _as_git_error("the checkout could not be made", e) from None
     _FRESH[os.path.realpath(p["verify"])] = _git_digest(p["verify"])
     return p["verify"]
@@ -256,7 +326,11 @@ def restore(backlog_path, item_id, base, files) -> None:
     files = [fgit.check_path(f) for f in files]
     verify = paths(backlog_path, item_id)["verify"]
     made = _FRESH.pop(os.path.realpath(verify), None)
-    if made is None or not verify.is_dir() or _git_digest(verify) != made:
+    try:
+        same = made is not None and verify.is_dir() and _git_digest(verify) == made
+    except OSError:                          # .git became a file, say
+        same = False
+    if not same:
         raise RuntimeError("restore runs only on a checkout just made, before any command "
                            "ran in it")
     if files:
@@ -324,8 +398,9 @@ def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
     stages.verify.sandbox `on`, every command runs under one profile written
     beside `log` (never where a command can write, so no command can change
     the rules the next runs under): the verification sandbox with the
-    network allowed, writes only under `where` and the item's home/ and
-    tmp/ (so a command cannot rewrite meta.json or the other clone), and
+    network allowed, writes (and unix sockets) only under `where`, the
+    item's home/ and its temporary folder (so a command cannot rewrite
+    meta.json or the other clone), and
     the hidden paths of factory_exec.hidden and stages.verify.hide. With the
     sandbox `off` there is no profile at all.
 
@@ -342,13 +417,14 @@ def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
     if os.path.realpath(where) not in (os.path.realpath(p["repo"]),
                                        os.path.realpath(p["verify"])):
         raise ValueError("set-up commands run in the item's repo/ or verify/ only")
-    env = fexec.command_env(p["dir"])        # makes home/ and tmp/
+    tmp = ensure_tmp(backlog_path, item_id)
+    env = fexec.command_env(p["dir"], tmp=tmp)          # makes home/
     profile = None
     if cfg["stages"]["verify"]["sandbox"] == "on":
         profile = Path(log).parent / PROFILE_NAME
-        if _inside(profile, p["dir"]):
+        if _inside(profile, p["dir"]) or _inside(profile, tmp):
             raise ValueError("the set-up profile must not be written where a command can write")
-        text = fexec.profile([where, p["home"], p["tmp"]],
+        text = fexec.profile([where, p["home"], tmp],
                              fexec.hidden(_real_home(), cfg["stages"]["verify"]["hide"]),
                              network=True)
         profile.write_text(text, encoding="utf-8")
@@ -373,11 +449,10 @@ def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
 
 # ------------------------------------------------------------- removal ----
 
-def remove(backlog_path, item_id) -> bool:
-    """Remove the item's work folder, read-only files included. False when
-    there was none. Refuses (RuntimeError) in a test process that named no
-    work root, and for a folder that is not directly under
-    <work root>/<project key> (a link to elsewhere, say)."""
+def _check_item_dir(backlog_path, item_id) -> bool:
+    """Whether the item's work folder exists. RuntimeError when it exists
+    but is not a real folder directly under <work root>/<project key> (a
+    link to elsewhere, say)."""
     project = _project_dir(backlog_path)
     folder = store.item_work_dir(backlog_path, item_id)
     if not folder.exists() and not folder.is_symlink():
@@ -385,16 +460,29 @@ def remove(backlog_path, item_id) -> bool:
     if folder.is_symlink() or not folder.is_dir() \
             or os.path.realpath(folder.parent) != os.path.realpath(project) \
             or os.path.realpath(folder) != os.path.join(os.path.realpath(project), item_id):
-        raise RuntimeError(f"refusing to remove {fgit.clean(str(folder))}: it is not a work "
+        raise RuntimeError(f"refusing to use {fgit.clean(str(folder))}: it is not a work "
                            "folder directly under the project's work root")
-    _rmtree(folder)
     return True
+
+
+def remove(backlog_path, item_id) -> bool:
+    """Remove the item's work folder and its temporary folder, read-only
+    files included. False when there was neither. Refuses (RuntimeError) in
+    a test process that named no work root or tmp root, for a work folder
+    that is not directly under <work root>/<project key> (a link to
+    elsewhere, say), and for a temporary folder that is not a real folder
+    of this user's (both checked before anything is removed)."""
+    present = _check_item_dir(backlog_path, item_id)
+    removed = _remove_tmp(backlog_path, item_id)
+    if present:
+        _rmtree(store.item_work_dir(backlog_path, item_id))
+    return present or removed
 
 
 def orphans(backlog_path, data) -> list:
     """The ids of this project's work folders that no item claims, sorted.
-    Nothing in a test process that named no work root."""
-    if store.work_escaped():
+    Nothing in a test process that named no work root or tmp root."""
+    if _escaped():
         return []
     project = _project_dir(backlog_path)
     if not project.is_dir():

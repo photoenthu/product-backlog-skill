@@ -771,6 +771,51 @@ class WorkFolderTest(_Project):
                         store.item_work_dir(self.path, bad)
 
 
+class TmpFolderTest(_Project):
+    def environ(self, **values):
+        env = {k: v for k, v in os.environ.items()
+               if k not in (store.TMP_ENV, store.NO_REAL_RUNS_ENV)}
+        env.update({k: v for k, v in values.items() if v is not None})
+        return mock.patch.dict(os.environ, env, clear=True)
+
+    def test_the_variable(self):
+        self.assertEqual(store.TMP_ENV, "BACKLOG_FACTORY_TMP_DIR")
+
+    def test_tmp_root_follows_the_variable(self):
+        tmp = Path(self._dir.name).resolve() / "t"
+        with self.environ(BACKLOG_FACTORY_TMP_DIR=str(tmp)):
+            self.assertEqual(store.tmp_root(), tmp)
+        with self.environ():
+            self.assertEqual(store.tmp_root(), Path(f"/private/tmp/pbf-{os.getuid()}"))
+
+    def test_tmp_escaped_in_each_combination(self):
+        tmp = str(Path(self._dir.name).resolve() / "t")
+        for guard, folder, escaped in ((None, None, False), (None, tmp, False),
+                                       ("1", None, True), ("1", tmp, False)):
+            with self.subTest(guard=guard, folder=folder):
+                with self.environ(BACKLOG_FACTORY_NO_REAL_RUNS=guard,
+                                  BACKLOG_FACTORY_TMP_DIR=folder):
+                    self.assertIs(store.tmp_escaped(), escaped)
+
+    def test_item_tmp_dir(self):
+        tmp = Path(self._dir.name).resolve() / "t"
+        with self.environ(BACKLOG_FACTORY_TMP_DIR=str(tmp)):
+            got = store.item_tmp_dir(self.path, "BL-007")
+            self.assertEqual(got.parent, tmp)
+            self.assertRegex(got.name, r"^[0-9a-f]{12}$")
+            self.assertEqual(store.item_tmp_dir(self.path, "BL-007"), got)
+            self.assertNotEqual(store.item_tmp_dir(self.path, "BL-008"), got)
+            self.assertNotEqual(store.item_tmp_dir(self.dir / "other.json", "BL-007"), got)
+            for bad in ("../x", "BL-7", "", None):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        store.item_tmp_dir(self.path, bad)
+
+    def test_the_production_path_is_short(self):
+        with self.environ(), mock.patch.object(store, "project_key", return_value="f" * 64):
+            self.assertLessEqual(len(str(store.item_tmp_dir(self.path, "BL-9999"))), 40)
+
+
 class ProjectKeyTest(_Project):
     def test_eight_hex_characters_of_the_resolved_path(self):
         import hashlib

@@ -57,6 +57,9 @@ NO_REAL_RUNS_ENV = "BACKLOG_FACTORY_NO_REAL_RUNS"
 # The root of the execution stages' work folders. Every test that ticks or
 # touches a work folder sets this variable to a temporary folder.
 WORK_ENV = "BACKLOG_FACTORY_WORK_DIR"
+# The root of the items' short temporary folders (tmp_root). Every test that
+# sets WORK_ENV sets this too (tests/support.temporary_work_dir).
+TMP_ENV = "BACKLOG_FACTORY_TMP_DIR"
 EDITOR_PORT = 8765          # `backlog.py serve`'s default port
 EDITORS_MAX = 1024          # more entries than this in editors/: the ports are unknown
 
@@ -275,6 +278,32 @@ def work_escaped() -> bool:
     """True in a test process (NO_REAL_RUNS_ENV set) that named no work root:
     the real one must then never be read or written."""
     return bool(os.environ.get(NO_REAL_RUNS_ENV)) and not os.environ.get(WORK_ENV)
+
+
+def tmp_root() -> Path:
+    """The root of the items' temporary folders: /private/tmp/pbf-<uid>, or
+    what TMP_ENV names. Short on purpose: a unix socket's path is limited to
+    104 bytes, and a command's TMPDIR under the home folder was too long for
+    Python's multiprocessing inside the sandbox (measured: it fails from 72
+    characters). Read from the environment on every call."""
+    override = os.environ.get(TMP_ENV)
+    return Path(override) if override else Path("/private/tmp") / f"pbf-{os.getuid()}"
+
+
+def tmp_escaped() -> bool:
+    """True in a test process (NO_REAL_RUNS_ENV set) that named no
+    temporary root: the real one must then never be created or touched."""
+    return bool(os.environ.get(NO_REAL_RUNS_ENV)) and not os.environ.get(TMP_ENV)
+
+
+def item_tmp_dir(backlog_path, item_id) -> Path:
+    """The temporary folder of item `item_id` of this project: tmp_root()
+    and 12 hex characters of a hash of the project key and the id. Raises
+    ValueError for anything that is not an item id."""
+    if not (isinstance(item_id, str) and core.ID_RE.fullmatch(item_id)):
+        raise ValueError(f"not an item id: {item_id!r}")
+    name = hashlib.sha256(f"{project_key(backlog_path)}/{item_id}".encode()).hexdigest()[:12]
+    return tmp_root() / name
 
 
 def item_work_dir(backlog_path, item_id) -> Path:

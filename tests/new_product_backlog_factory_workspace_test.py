@@ -107,20 +107,96 @@ class PathsTest(Project):
         p = ws.paths(self.backlog, "BL-001")
         d = self.work / store.project_key(self.backlog) / "BL-001"
         self.assertEqual(p, {"dir": d, "repo": d / "repo", "verify": d / "verify",
-                             "home": d / "home", "tmp": d / "tmp", "meta": d / "meta.json"})
+                             "home": d / "home", "tmp": store.item_tmp_dir(self.backlog, "BL-001"),
+                             "meta": d / "meta.json"})
+        self.assertEqual(p["tmp"].parent, Path(os.environ[store.TMP_ENV]))
+        self.assertFalse(p["tmp"].exists())                  # paths makes nothing
         self.assertFalse(ws.exists(self.backlog, "BL-001"))
         self.assertIsNone(ws.read_meta(self.backlog, "BL-001"))
         with self.assertRaises(ValueError):
             ws.paths(self.backlog, "../x")
 
     def test_refused_when_escaped(self):
-        with mock.patch.dict(os.environ):
-            os.environ.pop(store.WORK_ENV)
+        real_root = Path(f"/private/tmp/pbf-{os.getuid()}")
+        there = real_root.exists()
+        for name in (store.WORK_ENV, store.TMP_ENV):
+            with self.subTest(unset=name), mock.patch.dict(os.environ):
+                os.environ.pop(name)
+                with self.assertRaises(RuntimeError):
+                    ws.paths(self.backlog, "BL-001")
+                with self.assertRaises(RuntimeError):
+                    ws.remove(self.backlog, "BL-001")
+                with self.assertRaises(RuntimeError):
+                    ws.ensure_tmp(self.backlog, "BL-001")
+                self.assertEqual(ws.orphans(self.backlog, {"items": []}), [])
+        self.assertEqual(real_root.exists(), there)        # never made by a test
+
+
+class TmpFolderTest(Project):
+    def test_make_makes_it_empty_and_private_and_remove_removes_it(self):
+        ws.make(self.backlog, item(), self.base)
+        tmp = ws.paths(self.backlog, "BL-001")["tmp"]
+        self.assertTrue(tmp.is_dir())
+        self.assertEqual(os.stat(tmp).st_mode & 0o777, 0o700)
+        (tmp / "x").write_text("x")
+        ws.make(self.backlog, item(), self.base)
+        self.assertEqual(list(tmp.iterdir()), [])
+        self.assertTrue(ws.remove(self.backlog, "BL-001"))
+        self.assertFalse(tmp.exists())
+        self.assertFalse(ws.paths(self.backlog, "BL-001")["dir"].exists())
+
+    def test_sweep_removes_it_too(self):
+        ws.make(self.backlog, item(), self.base)
+        tmp = ws.paths(self.backlog, "BL-001")["tmp"]
+        self.assertEqual(ws.sweep(self.backlog, {"items": []}), ["BL-001"])
+        self.assertFalse(tmp.exists())
+
+    def test_a_root_that_is_not_private_is_refused(self):
+        root = Path(os.environ[store.TMP_ENV])
+        os.chmod(root, 0o755)
+        self.addCleanup(os.chmod, root, 0o700)
+        with self.assertRaises(RuntimeError) as caught:
+            ws.ensure_tmp(self.backlog, "BL-001")
+        self.assertIn(str(root), str(caught.exception))
+        with self.assertRaises(fgit.GitError):
+            ws.make(self.backlog, item(), self.base)
+
+    def test_a_root_that_is_a_link_is_refused(self):
+        real = self.scratch / "real-root"
+        real.mkdir(mode=0o700)
+        link = self.scratch / "link-root"
+        link.symlink_to(real)
+        with mock.patch.dict(os.environ, {store.TMP_ENV: str(link)}):
             with self.assertRaises(RuntimeError):
-                ws.paths(self.backlog, "BL-001")
+                ws.ensure_tmp(self.backlog, "BL-001")
+        self.assertEqual(list(real.iterdir()), [])
+
+    def test_a_missing_root_is_made_private(self):
+        root = self.scratch / "new-root"
+        with mock.patch.dict(os.environ, {store.TMP_ENV: str(root)}):
+            tmp = ws.ensure_tmp(self.backlog, "BL-001")
+        self.assertEqual(tmp.parent, root)
+        self.assertEqual(os.stat(root).st_mode & 0o777, 0o700)
+
+    def test_an_item_folder_that_is_a_link_is_never_followed(self):
+        outside = self.scratch / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep")
+        tmp = ws.paths(self.backlog, "BL-001")["tmp"]
+        tmp.symlink_to(outside)
+        for call in (lambda: ws.remove(self.backlog, "BL-001"),
+                     lambda: ws.ensure_tmp(self.backlog, "BL-001")):
             with self.assertRaises(RuntimeError):
-                ws.remove(self.backlog, "BL-001")
-            self.assertEqual(ws.orphans(self.backlog, {"items": []}), [])
+                call()
+        self.assertEqual((outside / "keep.txt").read_text(), "keep")
+
+    def test_the_production_path_is_at_most_40_characters(self):
+        with mock.patch.dict(os.environ), \
+                mock.patch.object(store, "project_key", return_value="0123456789abcdef" * 4):
+            os.environ.pop(store.TMP_ENV)
+            path = store.item_tmp_dir(self.backlog, "BL-9999")
+        self.assertTrue(str(path).startswith(f"/private/tmp/pbf-{os.getuid()}/"))
+        self.assertLessEqual(len(str(path)), 40)
 
 
 class MakeTest(Project):
@@ -166,7 +242,6 @@ class MakeTest(Project):
         ws.make(self.backlog, item(), self.base)
         p = ws.paths(self.backlog, "BL-001")
         (p["repo"] / "leftover.txt").write_text("old attempt\n")
-        (p["tmp"]).mkdir(parents=True, exist_ok=True)
         (p["tmp"] / "x").write_text("x")
         ws.make(self.backlog, item(), self.base)
         self.assertFalse((p["repo"] / "leftover.txt").exists())
@@ -187,6 +262,17 @@ class MakeTest(Project):
             ws.make(self.backlog, item(), self.base)
         self.assertEqual(caught.exception.kind, "other")
         self.assertTrue(outside.is_dir())
+
+    def test_checkout_refuses_an_item_folder_that_is_a_link(self):
+        outside = self.scratch / "elsewhere"
+        (outside / "verify").mkdir(parents=True)
+        (outside / "verify" / "keep.txt").write_text("keep")
+        project = self.work / store.project_key(self.backlog)
+        project.mkdir(parents=True)
+        (project / "BL-001").symlink_to(outside)
+        with self.assertRaises(fgit.GitError):
+            ws.checkout(self.backlog, item(), self.base)
+        self.assertEqual((outside / "verify" / "keep.txt").read_text(), "keep")
 
     def test_a_base_that_is_not_a_commit(self):
         with self.assertRaises(ValueError):
@@ -297,6 +383,13 @@ class RestoreRuleTest(Project):
             ws.restore(self.backlog, "BL-001", self.base2, ["tests/test_a.py"])
         self.assertFalse(self.marker.exists())
 
+    def test_a_git_folder_that_became_a_file_is_refused(self):
+        verify = ws.checkout(self.backlog, item(), self.head)
+        ws._rmtree(verify / ".git")
+        (verify / ".git").write_text("gitdir: /elsewhere\n")
+        with self.assertRaises(RuntimeError):
+            ws.restore(self.backlog, "BL-001", self.base2, ["tests/test_a.py"])
+
     def test_a_checkout_not_made_here_is_refused(self):
         verify = ws.checkout(self.backlog, item(), self.head)
         ws._FRESH.clear()                     # as in another process
@@ -372,7 +465,7 @@ class SweepTest(Project):
         problems = []
         self.assertEqual(ws.sweep(self.backlog, {"items": []}, problems), ["BL-010"])
         self.assertEqual([p["id"] for p in problems], ["BL-009"])
-        self.assertIn("refusing to remove", problems[0]["reason"])
+        self.assertIn("refusing to use", problems[0]["reason"])
         self.assertNotIn("\n", problems[0]["reason"])
         self.assertTrue(outside.is_dir())
         self.assertEqual(ws.sweep(self.backlog, {"items": []}), [])     # no list: still fine
@@ -498,11 +591,25 @@ class SetupTest(Project):
 
     def test_the_profile_may_not_sit_where_a_command_can_write(self):
         cfg = self.with_setup([{"name": "one", "run": "true", "timeoutSeconds": 30}])
-        log = ws.paths(self.backlog, "BL-001")["tmp"] / "setup.log"
-        log.parent.mkdir(parents=True, exist_ok=True)
-        with self.assertRaises(ValueError):
-            ws.setup(self.backlog, "BL-001", cfg, self.where, log, "mark-1",
-                     time.monotonic() + 60)
+        p = ws.paths(self.backlog, "BL-001")
+        for log in (p["tmp"] / "setup.log", p["dir"] / "setup.log"):
+            with self.subTest(log=log):
+                with self.assertRaises(ValueError):
+                    ws.setup(self.backlog, "BL-001", cfg, self.where, log, "mark-1",
+                             time.monotonic() + 60)
+
+    @requires_sandbox
+    def test_a_unix_socket_in_the_short_tmp_folder_connects(self):
+        p = ws.paths(self.backlog, "BL-001")
+        production = len(f"/private/tmp/pbf-{os.getuid()}/") + 12
+        self.assertGreaterEqual(len(str(p["tmp"])), production)   # no easier than for real
+        line = ("python3 -c 'from multiprocessing.connection import Listener, Client; "
+                "l = Listener(); c = Client(l.address); print(\"socket ok\", l.address)'")
+        cfg = self.with_setup([{"name": "socket", "run": line, "timeoutSeconds": 60}])
+        self.assertIsNone(self.call(cfg))
+        text = self.log.read_text()
+        self.assertIn("socket ok", text)
+        self.assertIn(str(p["tmp"]), text)
 
     def test_sandbox_off_runs_without_a_profile(self):
         cfg = self.with_setup([{"name": "plain", "run": "true", "timeoutSeconds": 30}],

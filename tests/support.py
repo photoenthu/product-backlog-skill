@@ -16,6 +16,7 @@ import unittest
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 TRY_SECONDS = 10
 WORK_ENV = "BACKLOG_FACTORY_WORK_DIR"     # factory_store.WORK_ENV
+TMP_ENV = "BACKLOG_FACTORY_TMP_DIR"       # factory_store.TMP_ENV
 
 
 @functools.lru_cache(maxsize=None)
@@ -46,22 +47,41 @@ requires_sandbox = unittest.skipUnless(
     sandbox_works(), "sandbox-exec cannot be applied here (sandboxes do not nest)")
 
 
+SHORT_TMP_MAX = 40
+
+
+def short_tmp() -> str | None:
+    """A folder for the tmp root as short as the real one's parent: the
+    usual temporary folder when it is short (inside the factory's sandbox
+    it is the item's own short folder), else /tmp. None means tempfile's
+    default. A unix socket's path holds at most 104 bytes, and the macOS
+    default (/var/folders/...) leaves too little room."""
+    usual = os.path.realpath(tempfile.gettempdir())
+    if len(usual) <= SHORT_TMP_MAX or not os.access("/tmp", os.W_OK):
+        return None
+    return os.path.realpath("/tmp")
+
+
 def temporary_work_dir(test: unittest.TestCase) -> str:
-    """Point the factory's work root at a temporary folder for `test`, and
-    put the environment back after it. Every test that ticks calls this from
-    its setUp, so no tick can reach the real work folders."""
-    folder = tempfile.TemporaryDirectory()
-    before = os.environ.get(WORK_ENV)
-    os.environ[WORK_ENV] = os.path.realpath(folder.name)
+    """Point the factory's work root, and the root of the items' temporary
+    folders, at two temporary folders for `test`, and put the environment
+    back after it. Every test that ticks calls this from its setUp, so no
+    tick can reach the real work folders or /private/tmp/pbf-<uid>. The tmp
+    root is made by tempfile (mode 0700, this user's), as the real one must
+    be, in a short folder (short_tmp). Returns the work root."""
+    for name in (TMP_ENV, WORK_ENV):
+        folder = tempfile.TemporaryDirectory(dir=short_tmp() if name == TMP_ENV else None)
+        before = os.environ.get(name)
+        os.environ[name] = os.path.realpath(folder.name)
 
-    def restore():
-        if before is None:
-            os.environ.pop(WORK_ENV, None)
-        else:
-            os.environ[WORK_ENV] = before
-        folder.cleanup()
+        def restore(name=name, before=before, folder=folder):
+            if before is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = before
+            folder.cleanup()
 
-    test.addCleanup(restore)
+        test.addCleanup(restore)
     return os.environ[WORK_ENV]
 
 

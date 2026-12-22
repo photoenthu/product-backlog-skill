@@ -156,7 +156,11 @@ class RunTest(Project):
     def test_the_variables_that_aim_git_elsewhere_are_dropped(self):
         other = self.scratch / "other-repo"
         fixture_git(self.scratch, "init", "-q", "-b", "main", str(other))
-        planted = {name: str(other / ".git") for name in fgit.ENV_DROP}
+        names = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+                 "GIT_EXEC_PATH", "GIT_EXTERNAL_DIFF", "GIT_PAGER", "GIT_EDITOR",
+                 "GIT_SEQUENCE_EDITOR", "GIT_SOMETHING_NEW")
+        planted = {name: str(other / ".git") for name in names}
         planted.update({"GIT_DIR": str(other / ".git"), "GIT_LITERAL_PATHSPECS": "1",
                         "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.bare",
                         "GIT_CONFIG_VALUE_0": "true",
@@ -171,6 +175,36 @@ class RunTest(Project):
         for name in planted:
             self.assertNotIn(name, env)
         self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.environ["GIT_CONFIG_GLOBAL"])
+
+    def test_only_the_kept_git_variables_pass(self):
+        kept = {name: "x" for name in fgit.ENV_KEEP}
+        with mock.patch.dict(os.environ, dict(kept, GIT_SOMETHING_NEW="1", GIT_TRACE="1",
+                                              SSH_ASKPASS="/bin/true", HOME="/nowhere")):
+            env = fgit._env({"GIT_TERMINAL_PROMPT": "0"})
+        self.assertEqual({k for k in env if k.startswith("GIT_")}, set(fgit.ENV_KEEP))
+        self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(env["SSH_ASKPASS"], "/bin/true")
+        self.assertEqual(env["HOME"], "/nowhere")
+
+    def test_the_three_that_changed_results_change_nothing(self):
+        second = self.commit(files={"README.md": "# Project\nmore\n"})
+        third = self.commit(files={"README.md": "# Project\nmore\nand more\n"})
+        planted = self.scratch / "planted.gitconfig"
+        planted.write_text("[user]\n\tname = Planted\n\temail = p@example.invalid\n")
+        blob = subprocess.run(["git", "-C", str(self.root), "hash-object", "-w", "--stdin"],
+                              input="*.md -diff\n", capture_output=True, text=True,
+                              timeout=30).stdout.strip()
+        tree = subprocess.run(["git", "-C", str(self.root), "mktree"],
+                              input=f"100644 blob {blob}\t.gitattributes\n",
+                              capture_output=True, text=True, timeout=30).stdout.strip()
+        shallow = self.scratch / "shallow"
+        shallow.write_text(third + "\n")
+        with mock.patch.dict(os.environ, {"GIT_CONFIG": str(planted),
+                                          "GIT_ATTR_SOURCE": tree,
+                                          "GIT_SHALLOW_FILE": str(shallow)}):
+            self.assertEqual(fgit.identity(self.root)["name"], "Test")
+            self.assertEqual(fgit.sizes(self.root, self.first, third), {"files": 1, "lines": 2})
+            self.assertEqual(fgit.commit_count(self.root, self.first, third), 2)
 
     def test_a_refusal_is_a_git_error(self):
         with self.assertRaises(fgit.GitError) as caught:
@@ -220,6 +254,18 @@ class RunTest(Project):
                 with self.assertRaises(fgit.GitError) as caught:
                     fgit.run(self.root, ["push", "origin", "factory/BL-001-x"])
                 self.assertEqual(caught.exception.kind, "auth")
+        # fetch_base keeps the auth kind, and calls every other failure network.
+        remote = str(self.remote)
+        fake_binary(self, "git", 'case "$*" in *get-url*) echo "' + remote + '"; exit 0;; esac\n'
+                    "echo 'fatal: Authentication failed for x' >&2\nexit 128\n")
+        with self.assertRaises(fgit.GitError) as caught:
+            fgit.fetch_base(self.root, "origin", "main")
+        self.assertEqual(caught.exception.kind, "auth")
+        fake_binary(self, "git", 'case "$*" in *get-url*) echo "' + remote + '"; exit 0;; esac\n'
+                    "echo 'fatal: something odd' >&2\nexit 128\n")
+        with self.assertRaises(fgit.GitError) as caught:
+            fgit.fetch_base(self.root, "origin", "main")
+        self.assertEqual(caught.exception.kind, "network")
         fake_binary(self, "git", "echo 'fatal: unable to access: Could not resolve host: "
                                  "github.com' >&2\nexit 128\n")
         with self.assertRaises(fgit.GitError) as caught:
@@ -643,6 +689,104 @@ class SyncTest(Project):
                 self.assertEqual(self.status(), state)
                 self.assertEqual((self.root / ".git" / "index").read_bytes(), index)
                 fixture_git(self.root, abort, "--abort")
+
+    def message_files(self):
+        git = self.root / ".git"
+        return {name: (git / name).read_bytes() if (git / name).exists() else None
+                for name in ("MERGE_MSG", "SQUASH_MSG")}
+
+    def prepared_states(self):
+        """Yield a name for each uncommitted prepared commit, set up in turn
+        with origin/main one commit ahead, and put back afterwards."""
+        self.advance_remote({"up.txt": "up\n"})
+        fixture_git(self.root, "checkout", "-q", "-b", "topic")
+        topic = self.commit(files={"README.md": "# Topic\n", "t.txt": "t\n"})
+        fixture_git(self.root, "checkout", "-q", "main")
+        mine = self.commit(files={"README.md": "# Mine\n"})
+        later = self.commit(files={"other.txt": "o\n"})
+        cases = (("squash", ["merge", "--squash", "topic"]),
+                 ("cherry-pick -n", ["cherry-pick", "-n", topic]),
+                 ("revert -n", ["revert", "-n", later]))
+        for name, args in cases:
+            subprocess.run(["git", "-C", str(self.root), *args], capture_output=True,
+                           text=True, timeout=60)
+            if name == "squash":
+                (self.root / "README.md").write_text("RESOLVED\n")
+                fixture_git(self.root, "add", "--", "README.md")
+                with open(self.root / ".git" / "SQUASH_MSG", "a") as f:
+                    f.write("The operator's own words.\n")
+            yield name
+            fixture_git(self.root, "reset", "-q", "--hard", later)
+            for leftover in ("MERGE_MSG", "SQUASH_MSG"):
+                (self.root / ".git" / leftover).unlink(missing_ok=True)
+        self.assertTrue(mine)
+
+    def test_a_prepared_commit_message_holds_main_back(self):
+        for name in self.prepared_states():
+            files = self.message_files()
+            self.assertTrue(any(files.values()), name)
+            before = (self.status(), (self.root / ".git" / "index").read_bytes(), files)
+            for mode in ("ff", "merge"):
+                with self.subTest(state=name, mode=mode):
+                    got = fgit.sync_main(self.root, "origin", "main", mode)
+                    self.assertEqual(got["result"], "behind")
+                    # git 2.50.1 writes REVERT_HEAD for a revert -n as well.
+                    expected = {"squash": "a commit message is waiting in .git/SQUASH_MSG",
+                                "cherry-pick -n": "a commit message is waiting in "
+                                                  ".git/MERGE_MSG",
+                                "revert -n": "a revert is in progress here"}[name]
+                    self.assertIn(expected, got["reason"])
+                    self.assertEqual((self.status(),
+                                      (self.root / ".git" / "index").read_bytes(),
+                                      self.message_files()), before)
+
+    def test_a_bisect_holds_main_back(self):
+        self.advance_remote({"up.txt": "up\n"})
+        second = self.commit(files={"a.txt": "a\n"})
+        self.commit(files={"b.txt": "b\n"})
+        for start in (["bisect", "start"], ["bisect", "start", "--no-checkout"]):
+            with self.subTest(start=start):
+                fixture_git(self.root, *start)
+                fixture_git(self.root, "bisect", "bad")
+                head = fgit.head_of(self.root, "main")
+                got = fgit.sync_main(self.root, "origin", "main", "merge")
+                self.assertEqual(got["reason"], "a bisect is in progress here")
+                self.assertEqual(fgit.head_of(self.root, "main"), head)
+                fixture_git(self.root, "bisect", "reset")
+        self.assertTrue(second)
+
+    def test_a_stopped_am_is_named(self):
+        self.advance_remote({"up.txt": "up\n"})
+        fixture_git(self.root, "checkout", "-q", "-b", "topic")
+        self.commit(files={"README.md": "# Topic\n"})
+        patches = self.scratch / "patches"
+        fixture_git(self.root, "format-patch", "-q", "-1", "-o", str(patches))
+        fixture_git(self.root, "checkout", "-q", "main")
+        self.commit(files={"README.md": "# Mine\n"})
+        done = subprocess.run(["git", "-C", str(self.root), "am",
+                               *map(str, sorted(patches.iterdir()))],
+                              capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(done.returncode, 0)
+        before = self.status()
+        got = fgit.sync_main(self.root, "origin", "main", "merge")
+        self.assertEqual(got["reason"], "an am is in progress here")
+        self.assertEqual(self.status(), before)
+        fixture_git(self.root, "am", "--abort")
+
+    def test_a_failed_lock_lookup_says_so(self):
+        self.advance_remote({"up.txt": "up\n"})
+        real = fgit.run
+
+        def failing(root, args, **kw):
+            if list(args) == ["rev-parse", "--git-path", "index.lock"]:
+                raise fgit.GitError("other", "fatal: no")
+            return real(root, args, **kw)
+
+        with mock.patch.object(fgit, "run", failing):
+            got = fgit.sync_main(self.root, "origin", "main", "merge")
+        self.assertEqual(got, {"result": "behind", "by": 1,
+                               "reason": "git could not tell where index.lock would be"})
+        self.assertEqual(fgit.head_of(self.root, "main"), self.first)
 
     def test_a_lookup_that_fails_changes_nothing(self):
         self.advance_remote({"up.txt": "up\n"})

@@ -5,9 +5,9 @@ stdlib, plus factory_store.
 git is always started with an argument list and a time limit, never through
 a shell, in a process group of its own (ended whole on a time-out or any
 exception, so a credential helper, an ssh or a hook does not outlive it),
-with the launcher's environment less ENV_DROP (the variables that would aim
-git at another repository or change how it reads its arguments) plus
-GIT_TERMINAL_PROMPT=0 and GIT_OPTIONAL_LOCKS=0. A ref or a path that came
+with the launcher's environment less every GIT_* variable but ENV_KEEP
+(those only say how to reach a remote, how to authenticate, or where the
+per-user config is) plus GIT_TERMINAL_PROMPT=0 and GIT_OPTIONAL_LOCKS=0. A ref or a path that came
 from data goes after --end-of-options or after --. A path is checked before
 git sees it (check_path). Nothing here rebases, stashes, or pushes anything
 but a factory/ branch. A fetch or a merge in the operator's repository
@@ -59,21 +59,27 @@ FACTORY_PREFIX = "factory/"
 SYNC_RESULTS = ("off", "elsewhere", "level", "fast-forward", "merged", "behind")
 CONFLICT_REASON = "the merge would conflict"
 # What sync_main finds before it merges: (the name for --git-path, what it means).
+# Checked in this order; the first found is named. A rebase-apply folder
+# holding `applying` is a stopped `git am` (measured with git 2.50.1). The two
+# message files are what an uncommitted `merge --squash`, `cherry-pick -n` or
+# `revert -n` leaves, with no other marker; a refused merge deletes them.
 IN_PROGRESS = (("MERGE_HEAD", "a merge"), ("CHERRY_PICK_HEAD", "a cherry-pick"),
                ("REVERT_HEAD", "a revert"), ("rebase-merge", "a rebase"),
-               ("rebase-apply", "a rebase"), ("sequencer", "a cherry-pick or a revert"))
+               ("rebase-apply/applying", "an am"), ("rebase-apply", "a rebase"),
+               ("sequencer", "a cherry-pick or a revert"), ("BISECT_START", "a bisect"))
+MESSAGE_FILES = ("SQUASH_MSG", "MERGE_MSG")
 NO_MAINTENANCE = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
-# Dropped from the environment of every git and gh call: each would aim git at
-# another repository, index or object store, or change how it reads its
-# arguments, its config or its helpers. (factory_runner.scrubbed_env keeps a
-# list of what to keep instead; a run needs no git variable at all.)
-ENV_DROP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
-            "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS",
-            "GIT_ICASE_PATHSPECS", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
-            "GIT_EXEC_PATH", "GIT_EXTERNAL_DIFF", "GIT_PAGER", "GIT_EDITOR",
-            "GIT_SEQUENCE_EDITOR")
-ENV_DROP_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+# Every variable whose name starts with GIT_ is dropped from the environment
+# of a git or gh call but these: they only say how to reach a remote, how to
+# authenticate, or where the per-user config is. A list of names to drop kept
+# missing one (GIT_CONFIG, GIT_ATTR_SOURCE and GIT_SHALLOW_FILE each changed a
+# result). (factory_runner.scrubbed_env keeps a list of what to keep; a run
+# needs no git variable at all.)
+ENV_KEEP = ("GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT", "GIT_ASKPASS",
+            "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
+            "GIT_SSL_CAINFO", "GIT_SSL_CAPATH", "GIT_SSL_NO_VERIFY",
+            "GIT_HTTP_LOW_SPEED_LIMIT", "GIT_HTTP_LOW_SPEED_TIME", "GIT_HTTP_USER_AGENT",
+            "GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS")
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 _BRANCH = re.compile(r"[A-Za-z0-9._/-]{1,120}")
 _GIT_AUTH = re.compile(
@@ -136,9 +142,10 @@ class GhError(GitError):
 
 
 def _env(extra: dict) -> dict:
-    """The launcher's environment less ENV_DROP, plus `extra`."""
+    """The launcher's environment less every GIT_* variable not in ENV_KEEP,
+    plus `extra`."""
     env = {k: v for k, v in os.environ.items()
-           if k not in ENV_DROP and not k.startswith(ENV_DROP_PREFIXES)}
+           if not k.startswith("GIT_") or k in ENV_KEEP}
     env.update(extra)
     return env
 
@@ -215,7 +222,12 @@ def _call(root, args, timeout, input=None) -> subprocess.CompletedProcess:
 def run(root, args, timeout=30, check=True, input=None) -> str:
     """git's stdout for `args` in `root`. With `check`, an exit code other
     than 0 raises GitError (kind auth, network, refused or other, by what
-    git said). Raises only GitError."""
+    git said). Raises only GitError.
+
+    git runs in a process group of its own, so a signal to the launcher's
+    group (launchd ending a stopped job, say) does not reach it: `timeout`
+    is what bounds it, and on that time-out, or any exception here, its
+    whole group is ended."""
     done = _call(root, list(args), timeout, input)
     if check and done.returncode != 0:
         text = _said(done.stderr, done.stdout)
@@ -328,7 +340,8 @@ def _guard_remote(root, remote, push=False) -> None:
 
 def fetch_base(root, remote, branch, timeout=FETCH_TIMEOUT) -> str:
     """Fetch `branch` of `remote` into refs/remotes/<remote>/<branch> and
-    return its commit. Any failure is GitError("network", ...)."""
+    return its commit. A credential failure is GitError("auth", ...), as
+    for push; every other failure is GitError("network", ...)."""
     _guard_remote(root, remote)
     _commit_arg(remote)
     _commit_arg(branch)
@@ -338,7 +351,7 @@ def fetch_base(root, remote, branch, timeout=FETCH_TIMEOUT) -> str:
                    "--end-of-options", remote, f"+refs/heads/{branch}:{tracking}"],
             timeout=timeout)
     except GitError as e:
-        raise GitError("network", e.text) from None
+        raise GitError("auth" if e.kind == "auth" else "network", e.text) from None
     head = head_of(root, tracking)
     if head is None:
         raise GitError("network", f"the fetch of {remote}/{branch} left no commit")
@@ -564,12 +577,20 @@ def _git_paths(root, names) -> list:
 
 
 def _in_progress(root):
-    """What is in progress in `root` (IN_PROGRESS), or None. Raises GitError
-    when git cannot tell."""
-    found = _git_paths(root, [name for name, _what in IN_PROGRESS])
+    """Why `root` is busy, as a reason, or None: the first of IN_PROGRESS
+    found ("<what> is in progress here"), else a prepared commit message
+    (MESSAGE_FILES), named by its file, since an abandoned `-n` can leave
+    one behind. Raises GitError when git cannot tell."""
+    names = [name for name, _what in IN_PROGRESS] + list(MESSAGE_FILES)
+    found = _git_paths(root, names)
     for (_name, what), path in zip(IN_PROGRESS, found):
         if os.path.lexists(path):
-            return what
+            return f"{what} is in progress here"
+    for name, path in zip(MESSAGE_FILES, found[len(IN_PROGRESS):]):
+        if os.path.lexists(path):
+            shown = os.path.relpath(path, str(root))
+            return (f"a commit message is waiting in {shown} (an uncommitted squash merge, "
+                    "cherry-pick -n or revert -n): commit, or remove that file")
     return None
 
 
@@ -622,15 +643,30 @@ def _own_merge(root, flags, tracking, tip, timeout):
 def sync_main(root, remote, branch, mode) -> dict:
     """Bring local `branch` up to its remote-tracking ref, when `branch` is
     checked out: a fast-forward, or with mode `merge` a merge when the two
-    have diverged. Returns {"result", "by", "reason"} (SYNC_RESULTS).
+    have diverged. Returns {"result", "by", "reason"} (SYNC_RESULTS); the
+    reason is one clean line.
 
-    Nothing is tried while a merge, a cherry-pick, a revert or a rebase is
-    in progress (IN_PROGRESS), or while index.lock exists: that is the
+    Nothing is tried while a merge, a cherry-pick, a revert, a rebase, an am
+    or a bisect is in progress (IN_PROGRESS), while a prepared commit
+    message waits (MESSAGE_FILES), or while index.lock exists: that is the
     operator's work, and the result is `behind`. When git refuses, nothing
     changed. A merge this call started that stops (on a conflict) is
     aborted; nothing else is ever aborted. A git failure is never raised:
     it is `behind`, with git's words. Never fetches, rebases, stashes or
-    pushes."""
+    pushes.
+
+    Known limit: if the operator's own merge of the same commit (a `git
+    pull`) starts between the check above and this call's merge and stops on
+    a conflict, this call's refused merge finds MERGE_HEAD naming its own
+    commit and aborts the operator's merge. The window is the few
+    milliseconds between two git calls."""
+    result = _sync(root, remote, branch, mode)
+    if result["reason"] is not None:
+        result["reason"] = clean(result["reason"])
+    return result
+
+
+def _sync(root, remote, branch, mode) -> dict:
     if mode == "off":
         return {"result": "off", "by": None, "reason": None}
     current = current_branch(root)
@@ -648,7 +684,7 @@ def sync_main(root, remote, branch, mode) -> dict:
         return {"result": "behind", "by": by,
                 "reason": f"git could not tell whether a merge is in progress: {e.text}"}
     if busy:
-        return {"result": "behind", "by": by, "reason": f"{busy} is in progress here"}
+        return {"result": "behind", "by": by, "reason": busy}
     if current is None:
         return {"result": "elsewhere", "by": None, "reason": "HEAD is detached"}
     if tip is None:
@@ -658,7 +694,11 @@ def sync_main(root, remote, branch, mode) -> dict:
         return {"result": "behind", "by": None, "reason": "git could not count the commits"}
     if by == 0:
         return {"result": "level", "by": 0, "reason": None}
-    if _lock_exists(root) is not False:
+    lock = _lock_exists(root)
+    if lock is None:
+        return {"result": "behind", "by": by,
+                "reason": "git could not tell where index.lock would be"}
+    if lock:
         return {"result": "behind", "by": by,
                 "reason": "another git process is running here (index.lock exists)"}
     reason, stopped = _own_merge(root, ["--ff-only"], tracking, tip, 60)
@@ -675,9 +715,12 @@ def sync_main(root, remote, branch, mode) -> dict:
 # ------------------------------------------------------------------ gh ----
 
 def gh(args, timeout=30, input=None) -> str:
-    """gh's stdout for `args`, run in / in a process group of its own (ended
-    whole on a time-out or any exception). Raises GhError: missing, auth,
-    network, timeout or other."""
+    """gh's stdout for `args`, run in /. Raises GhError: missing, auth,
+    network, timeout or other.
+
+    gh runs in a process group of its own, so a signal to the launcher's
+    group does not reach it: `timeout` is what bounds it, and on that
+    time-out, or any exception here, its whole group is ended."""
     binary = os.environ.get(GH_ENV)
     if not binary:
         if os.environ.get(store.NO_REAL_RUNS_ENV):
