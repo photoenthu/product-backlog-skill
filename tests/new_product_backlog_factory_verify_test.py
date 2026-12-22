@@ -1583,14 +1583,14 @@ class SandboxOnTest(Project):
         self.assertEqual(self.factory_obj()["verify"]["commands"][0]["name"], "setup:peek")
         self.assertIn("Operation not permitted", output)
 
-    def test_a_hidden_path_a_profile_cannot_hold_is_refused_without_the_path(self):
-        self.configure(hide=['/private/var/secret"name'])
-        self.make_branch({"src/thing.py": "THING = 1\n"})
-        self.tick()
-        obj = self.factory_obj()
-        self.assertEqual((obj["stage"], obj["attempts"]), ("verify", {"verify": 1}))
-        self.assertIn("cannot name a hidden path", obj["lastError"])
-        self.assertNotIn("secret", obj["lastError"])
+    def test_a_hidden_path_a_profile_cannot_hold_is_refused_by_the_config_without_the_path(self):
+        # It used to be accepted and then fail every pass, one attempt each
+        # (final reviews A, N1, and B). The config refuses it now, and one
+        # that resolves to such a path waits (PrepareTest).
+        with self.assertRaises(core.BacklogError) as caught:
+            self.configure(hide=['/private/var/secret"name'])
+        self.assertIn("config.stages.verify.hide[0]", str(caught.exception))
+        self.assertNotIn("secret", str(caught.exception))
 
     def test_git_works_in_the_checkout_with_the_main_repository_hidden(self):
         stage, _ = self.verdict("git status --porcelain && git log -1 --format=%H")
@@ -1652,6 +1652,27 @@ class PrepareTest(Project):
         self.assertEqual(caught.exception.check, "workspace")
         self.assertIn("temporary root is not an absolute path", caught.exception.detail)
         self.assertFalse(os.path.lexists(relative.split("/")[0]))
+
+    def test_a_hidden_path_no_profile_can_name_refuses_as_verify_not_as_an_attempt(self):
+        # Final review A, N1: the config holds a clean entry, but it resolves
+        # to a path with a double quote, which a profile cannot hold.
+        self.make_branch({"src/thing.py": "THING = 1\n"})
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        odd = Path(os.path.realpath(folder.name)) / 'a"b'
+        odd.mkdir()
+        link = Path(os.path.realpath(folder.name)) / "plain"
+        link.symlink_to(odd)
+        cfg = self.configure(sandbox="on")
+        cfg["stages"]["verify"]["hide"] = [str(link)]
+        self.assertEqual(store.validate_config(cfg), [])
+        with mock.patch.object(verify.fexec, "sandbox_problem", return_value=None), \
+                mock.patch.object(verify.ws, "program_problem", return_value=None):
+            with self.assertRaises(factory.NotNow) as caught:
+                self.prepare(cfg=cfg)
+        self.assertEqual(caught.exception.check, "verify")
+        self.assertIn("stages.verify.hide", caught.exception.detail)
+        self.assertNotIn(folder.name, caught.exception.detail)
 
     def test_no_verification_command_refuses(self):
         self.make_branch({"src/thing.py": "THING = 1\n"})

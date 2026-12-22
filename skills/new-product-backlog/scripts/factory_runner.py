@@ -111,12 +111,18 @@ def git_pins_env() -> dict:
     return env
 
 
+# Where Claude Code keeps its own per-session files (measured 2026-12-22, run
+# E: it moves <it>/claude-<uid>/..., not the Bash sandbox's TMPDIR). A build
+# sets it to a folder of its attempt, so the run's own files are not in the
+# folder every other session of the account shares.
+CLAUDE_TMP_ENV = "CLAUDE_CODE_TMPDIR"
 # The only variables a spec may add (its extraEnv): who a build's commits are
-# by, RUN_ENV, and the git pins, which may only be given whole and exactly
-# (env_problem).
+# by, RUN_ENV, CLAUDE_TMP_ENV, and the git pins, which may only be given whole
+# and exactly (env_problem).
 EXTRA_ENV = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
-             RUN_ENV, *git_pins_env())
+             RUN_ENV, CLAUDE_TMP_ENV, *git_pins_env())
 EXTRA_ENV_MAX = 200                    # characters in one extraEnv value
+EXTRA_PATH_MAX = 1024                  # characters in CLAUDE_TMP_ENV's, an absolute path
 PERMISSION_MODES = ("manual", "dontAsk")   # the modes a spec may name; "manual" by default
 DENIALS_MAX = 200                      # denied calls kept from one run
 DENIAL_TOOL_MAX = 60                   # characters of a denied call's tool name
@@ -148,7 +154,9 @@ def scrubbed_env(environ=None) -> dict:
 def env_problem(spec: dict):
     """Why the spec's extraEnv cannot be used, or None (also when it has
     none). It must be an object whose keys are in EXTRA_ENV and whose values
-    are one line of 1 to EXTRA_ENV_MAX characters, with no control character.
+    are one line of 1 to EXTRA_ENV_MAX characters (CLAUDE_TMP_ENV's an
+    absolute path of at most EXTRA_PATH_MAX), with no control character and
+    nothing UTF-8 cannot carry (a lone surrogate, which Popen would fail on).
     The git pins (git_pins_env) come all together with exactly their values,
     or not at all: a spec cannot set other git configuration through them."""
     if "extraEnv" not in spec:
@@ -163,10 +171,13 @@ def env_problem(spec: dict):
     for key, value in extra.items():
         if key not in EXTRA_ENV:
             return f"extraEnv may not set {key!r}"
-        if not (isinstance(value, str) and 1 <= len(value) <= EXTRA_ENV_MAX):
-            return f"extraEnv {key} must be a string of 1 to {EXTRA_ENV_MAX} characters"
-        if any(unicodedata.category(c) in ("Cc", "Zl", "Zp") for c in value):
-            return f"extraEnv {key} must be one line with no control character"
+        most = EXTRA_PATH_MAX if key == CLAUDE_TMP_ENV else EXTRA_ENV_MAX
+        if not (isinstance(value, str) and 1 <= len(value) <= most):
+            return f"extraEnv {key} must be a string of 1 to {most} characters"
+        if key == CLAUDE_TMP_ENV and not os.path.isabs(value):
+            return f"extraEnv {key} must be an absolute path"
+        if any(unicodedata.category(c) in ("Cc", "Zl", "Zp", "Cs") for c in value):
+            return f"extraEnv {key} must be one line with no control character or lone surrogate"
     return None
 
 
@@ -459,16 +470,19 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
     # descendant that kept an inherited descriptor does afterwards. The reader
     # reads the same file by its own offset (pread), so the child's is untouched.
     with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+        proc = None
+        # Popen is inside the try that ends the run: a SIGTERM (Terminated)
+        # raised on the line after it would otherwise leave the run going.
         try:
-            proc = subprocess.Popen(
-                argv, cwd=str(spec["cwd"]), env=env,
-                stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f,
-                start_new_session=True)   # its own group, so it can be ended whole
-        except OSError as e:
-            return done(None, False, None, f"could not start claude: {e}", "",
-                        start_error=_start_error(argv, env))
-        caught_up = True
-        try:
+            try:
+                proc = subprocess.Popen(
+                    argv, cwd=str(spec["cwd"]), env=env,
+                    stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f,
+                    start_new_session=True)   # its own group, so it can be ended whole
+            except OSError as e:
+                return done(None, False, None, f"could not start claude: {e}", "",
+                            start_error=_start_error(argv, env))
+            caught_up = True
             if on_start is not None:
                 on_start(proc.pid)
             deadline = started + float(spec["timeoutSeconds"])
@@ -514,7 +528,8 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
                 at_end = reader.feed(out_f)
             err = _read_tail(err_f)
         except BaseException:
-            _kill(proc)
+            if proc is not None:
+                _kill(proc)
             raise
 
     if not at_end:

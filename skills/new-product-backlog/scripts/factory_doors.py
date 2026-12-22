@@ -22,9 +22,9 @@ import copy
 import fnmatch
 import posixpath
 import re
-import unicodedata
 
 import factory_stages as stages     # without_brief, at call time only
+import factory_store as store       # fold_name
 
 DEFAULT_DOORS = [
     {"name": "schema",
@@ -155,12 +155,14 @@ def _pattern_segments(pattern: str):
 
 def path_matches(pattern: str, path: str) -> bool:
     """Whether `path` (relative to the repository) matches `pattern`: fnmatch
-    per segment, in any case and Unicode form (NFC), with ** for any number
-    of folders. The path is normalised first, so src/../.github/x is
-    .github/x. Never raises: a pattern fnmatch cannot read matches nothing."""
-    pat = (_pattern_segments(unicodedata.normalize("NFC", pattern).lower())
+    per segment, both folded as the disk folds a name (factory_store
+    .fold_name: any case, any Unicode form, AGENTſ.md is AGENTS.md), with **
+    for any number of folders. The path is normalised first, so
+    src/../.github/x is .github/x. Never raises: a pattern fnmatch cannot
+    read matches nothing."""
+    pat = (_pattern_segments(store.fold_name(pattern))
            if isinstance(pattern, str) else None)
-    parts = (_segments(posixpath.normpath(unicodedata.normalize("NFC", path)).lower())
+    parts = (_segments(posixpath.normpath(store.fold_name(path)))
              if isinstance(path, str) and path.strip() else [])
     if pat is None or not parts:
         return False

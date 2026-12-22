@@ -5,7 +5,9 @@ gives it the call as JSON on stdin.
 
 A Bash call whose command matches one of PUSH_PATTERNS is refused (exit 2,
 the reason on stderr): a build never pushes, never runs gh and never changes
-a remote. Input it cannot read is refused too. Everything else passes
+a remote. So is one that names launchctl as a word (LAUNCHCTL_PATTERNS):
+defence in depth only, since a program the build writes can still speak to
+launchd itself. Input it cannot read is refused too. Everything else passes
 (exit 0).
 
 The patterns name git's subcommand after git's own options, so
@@ -27,7 +29,7 @@ Bash(git push *).
 Self-contained on purpose: it imports nothing from the plugin and takes no
 path or setting from the process it runs in, so nothing the run controls
 can change what it runs.
-A test keeps PUSH_PATTERNS equal to factory_build.PUSH_PATTERNS.
+A test keeps PUSH_PATTERNS and LAUNCHCTL_PATTERNS equal to factory_build's.
 """
 import json
 import re
@@ -51,8 +53,15 @@ PUSH_PATTERNS = (
     r"(^|[\s;&|(])gh\s",
     r"\bGIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+)\b",
 )
+# launchctl as a word of its own, wherever it stands: plain, by its path
+# (/bin/launchctl), quoted inside sh -c '...', after $( or a backquote. Not
+# part of a longer name (launchctl.plist, my_launchctl). Kit step 46 measured
+# `launchctl disable` working from a build's Bash; the deny rule
+# Bash(launchctl *) sees only the plain form.
+LAUNCHCTL_PATTERNS = (r"(?<![\w.-])launchctl(?![\w.-])",)
 REFUSED = ("The factory pushes and opens the pull request. A build never pushes, never "
            "runs gh and never changes a remote.")
+REFUSED_LAUNCHCTL = "A build never runs launchctl: the jobs of this account are the operator's."
 UNREADABLE = "the factory's hook could not read the call"
 
 
@@ -73,6 +82,9 @@ def main() -> int:
         return 2
     if any(re.search(pattern, command) for pattern in PUSH_PATTERNS):
         print(REFUSED, file=sys.stderr)
+        return 2
+    if any(re.search(pattern, command) for pattern in LAUNCHCTL_PATTERNS):
+        print(REFUSED_LAUNCHCTL, file=sys.stderr)
         return 2
     return 0
 

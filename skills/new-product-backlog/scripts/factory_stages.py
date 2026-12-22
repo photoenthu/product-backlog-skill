@@ -548,14 +548,16 @@ def _one_line(text) -> str:
 
 
 FENCE = "```"
-NOT_ONE_LINE = ("Cc", "Zl", "Zp")   # control characters, line and paragraph separators
+# Control characters, line and paragraph separators, and lone surrogates
+# (which no UTF-8 file can hold: the save would raise).
+NOT_ONE_LINE = ("Cc", "Zl", "Zp", "Cs")
 JOINERS = ("\u200c", "\u200d")    # format characters a plain line may hold
 
 
 def plain_line_problem(value: str):
     """Why the text `value` is not one plain line, or None. A plain line holds
     no control character (a line break, a tab, NUL, ESC, U+0085), no line or
-    paragraph separator, and no code fence. Such a text may be shown in a
+    paragraph separator, no lone surrogate, and no code fence. Such a text may be shown in a
     terminal or sent to a phone, so nothing in it may start a line or an
     escape sequence. Nor a format character (category Cf: a directional mark
     or override, a byte-order mark, a tag), which can make a line read as

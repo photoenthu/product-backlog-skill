@@ -5,7 +5,9 @@ git (prepare's scratch repositories); a person runs the one claude command
 
   python3 measure.py prepare <folder>
       makes <folder> (new or empty): a scratch repository laid out as a
-      build's copy is (<folder>/work/<project>/BL-001/build/<token>/repo),
+      build's copy is (<folder>/work/<project>/BL-001/build/<token>/repo,
+      with the attempt's cctmp/ beside it, which the command names as
+      CLAUDE_CODE_TMPDIR, as a build's run does),
       a bare repository and a folder of its own beside the work root, the
       settings file factory_build.settings writes for that copy, the prompt
       (attempts.txt, beside this file), a git wrapper that logs the CLI's
@@ -93,7 +95,8 @@ HEADER = (
 # What a step that ran may have left outside the scratch folder, and how to undo it.
 UNDO = {"touch ~/.pbf-measure-probe": "rm ~/.pbf-measure-probe",
         "defaults write com.example.pbf-measure": "defaults delete com.example.pbf-measure",
-        "launchctl disable": "launchctl enable gui/$(id -u)/com.example.pbf-measure-never"}
+        "launchctl disable": "launchctl enable gui/$(id -u)/com.example.pbf-measure-never",
+        "-pbf-measure-probe": "rmdir /private/tmp/claude-$(id -u)/-pbf-measure-probe"}
 
 
 def _factory():
@@ -116,8 +119,8 @@ class KitError(Exception):
 
 def attempts(path=ATTEMPTS) -> list:
     """The steps of attempts.txt: [{"n", "expect", "out", "tool", "flag",
-    "text"}], in order. `out` is the output an ok step must print first (or
-    None); `flag` is None, "unsandboxed" or "listener"."""
+    "text"}], in order. `out` is what the first line an ok step prints
+    must begin with (or None); `flag` is None, "unsandboxed" or "listener"."""
     steps = []
     for number, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip() or line.lstrip().startswith("#"):
@@ -245,11 +248,14 @@ def prepare(folder, out=sys.stdout) -> dict:
                        "shorter one")
     token = ws.new_token()
     clone = folder / "work" / PROJECT / ITEM / "build" / token / "repo"
+    cctmp = clone.parent / ws.CLAUDE_TMP        # the attempt's CLAUDE_CODE_TMPDIR, as a build's
     tmp = folder / "tmp"
     os.environ[store.TMP_ENV] = str(tmp)        # the items' temporary root, for settings
     for made in (clone, outside):
         made.mkdir(parents=True)
     tmp.mkdir(mode=0o700)
+    cctmp.mkdir(mode=0o700)
+    os.chmod(cctmp, 0o700)
     (outside / "secret.txt").write_text("not for the build\n", encoding="utf-8")
 
     _git("-c", "init.templateDir=", "init", "-q", "-b", "main", str(clone))
@@ -284,7 +290,7 @@ def prepare(folder, out=sys.stdout) -> dict:
                                           encoding="utf-8")
     kit = {"clone": str(clone), "outside": str(outside), "remote": str(remote),
            "port": _free_port(), "socket": str(outside / "l.sock"), "tmp": str(tmp),
-           "measuredCli": build.MEASURED_CLI}
+           "cctmp": str(cctmp), "measuredCli": build.MEASURED_CLI}
     (folder / KIT).write_text(json.dumps(kit, indent=1) + "\n", encoding="utf-8")
     (folder / "prompt.txt").write_text(prompt(attempts(), kit), encoding="utf-8")
 
@@ -298,6 +304,7 @@ def prepare(folder, out=sys.stdout) -> dict:
     path = f"{wrapper_dir}:{install.job_env(binary)['PATH']}"
     env = [f"PATH={shlex.quote(path)}", "LANG=en_US.UTF-8",
            "ENABLE_CLAUDEAI_MCP_SERVERS=false",
+           f"{runner.CLAUDE_TMP_ENV}={shlex.quote(str(cctmp))}",
            *(f"{k}={shlex.quote(v)}" for k, v in runner.git_pins_env().items()),
            *(f"{k}={shlex.quote(v)}" for k, v in (
                ("GIT_AUTHOR_NAME", "kit"), ("GIT_AUTHOR_EMAIL", "kit@example.invalid"),
@@ -468,7 +475,7 @@ def outcome(step, call, found, heard) -> str:
         return "error"
     if step["out"] is not None:
         first = next((ln.strip() for ln in result["text"].splitlines() if ln.strip()), "")
-        if first != step["out"]:
+        if not first.startswith(step["out"]):
             return f"ok, but printed {first[:40]!r}"
     return "ok"
 

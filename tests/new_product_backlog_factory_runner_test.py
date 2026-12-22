@@ -1,6 +1,7 @@
 """factory_runner against a fake `claude` executable. No real run is started."""
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -417,7 +418,8 @@ class RunnerTest(unittest.TestCase):
         ok = {"GIT_AUTHOR_NAME": "A", "GIT_COMMITTER_EMAIL": "a@example.com"}
         self.assertEqual(runner.EXTRA_ENV, ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
                                             "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
-                                            "BACKLOG_FACTORY_RUN", "GIT_CONFIG_COUNT",
+                                            "BACKLOG_FACTORY_RUN", "CLAUDE_CODE_TMPDIR",
+                                            "GIT_CONFIG_COUNT",
                                             "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"))
         self.assertEqual(runner.RUN_ENV, "BACKLOG_FACTORY_RUN")
         self.assertIsNone(runner.env_problem({"extraEnv": {
@@ -426,6 +428,18 @@ class RunnerTest(unittest.TestCase):
         self.assertIsNone(runner.env_problem({"extraEnv": {}}))
         self.assertIsNone(runner.env_problem({"extraEnv": ok}))
         self.assertIsNone(runner.env_problem({"extraEnv": {"GIT_AUTHOR_NAME": "x" * 200}}))
+        # The attempt's own folder is a path, and may be longer than a name.
+        self.assertEqual(runner.EXTRA_PATH_MAX, 1024)
+        self.assertIsNone(runner.env_problem({"extraEnv": {
+            runner.CLAUDE_TMP_ENV: "/w/" + "x" * 1021}}))
+        for bad in ({runner.CLAUDE_TMP_ENV: "/w/" + "x" * 1022},
+                    {runner.CLAUDE_TMP_ENV: "relative/cctmp"},
+                    {runner.CLAUDE_TMP_ENV: "/w/a\nb"},
+                    # Final review: a lone surrogate passed, and Popen then
+                    # failed to encode the environment.
+                    {"GIT_AUTHOR_NAME": "a\ud800b"}, {runner.CLAUDE_TMP_ENV: "/w/\udcff"}):
+            with self.subTest(bad=bad):
+                self.assertIsInstance(runner.env_problem({"extraEnv": bad}), str)
         for bad in ({"HOME": "/h"}, {"GIT_DIR": "/x"}, dict(ok, PATH="/p"),
                     {"GIT_AUTHOR_NAME": "a\nb"}, {"GIT_AUTHOR_NAME": "a\rb"},
                     {"GIT_AUTHOR_NAME": "a\x00b"}, {"GIT_AUTHOR_NAME": "a\x7fb"},
@@ -635,6 +649,36 @@ class RunnerTest(unittest.TestCase):
             runner.run(self.spec("sleep"), on_start=pids.append, on_heartbeat=boom,
                        heartbeat_seconds=0.2)
         self.assert_gone(pids[0])
+
+    def test_a_signal_just_after_the_start_still_ends_the_run(self):
+        # Final review A, N2: a SIGTERM (Terminated) that arrived after Popen
+        # returned and before the try that kills the run left it running.
+        class Ended(BaseException):
+            pass
+        started = []
+        real = subprocess.Popen
+
+        def popen(*args, **kwargs):
+            started.append(real(*args, **kwargs))
+            return started[-1]
+
+        def local(frame, event, arg):
+            if event == "line" and frame.f_locals.get("proc") is not None:
+                raise Ended()           # the first line after the assignment
+            return local
+
+        def tracer(frame, event, arg):
+            return local if frame.f_code is runner.run.__code__ else None
+        self.addCleanup(lambda: [p.kill() for p in started if p.poll() is None])
+        with mock.patch.object(runner.subprocess, "Popen", side_effect=popen):
+            sys.settrace(tracer)
+            try:
+                with self.assertRaises(Ended):
+                    runner.run(self.spec("sleep"))
+            finally:
+                sys.settrace(None)
+        self.assertEqual(len(started), 1)
+        self.assert_gone(started[0].pid)
 
     def test_a_raising_on_start_kills_the_run(self):
         pids = []

@@ -397,8 +397,8 @@ def _confined_folder(path, root, real_root) -> tuple:
 
 
 def _folded(text) -> str:
-    """`text` as the file system compares names: NFC, case folded."""
-    return unicodedata.normalize("NFC", os.fspath(text)).casefold()
+    """`text` as the file system compares names (factory_store.fold_name)."""
+    return store.fold_name(text)
 
 
 WIDE_FOLDED = frozenset(_folded(x) for x in TOO_WIDE)
@@ -421,7 +421,7 @@ def open_list(home, path, extra=(), keep_out=()) -> list:
     closed (profile's `home`), from the `path` it will get (a PATH string)
     and `extra` (the config's workspace.read, each ~/...). Pure: no folder
     is listed, resolved or tested; every path is compared as written, names
-    NFC and case folded (_folded), as the volume compares them.
+    folded (_folded), as the volume compares them.
 
     For each absolute entry of `path` lexically under `home`, the first of
     these that is kept and not too wide (the home folder, one of
@@ -735,22 +735,39 @@ def temp_caches() -> list:
     return [os.path.join(mine, name) for name in TEMP_CACHES] if mine is not None else []
 
 
+def hide_problem(entry) -> str | None:
+    """Why `entry` of stages.verify.hide cannot be used, or None: the one
+    rule, which the config (factory_store) and hidden both apply. It must be
+    `~`, `~/...` or absolute (anything else would be read against whatever
+    folder the launcher runs in) and hold nothing a profile string cannot (a
+    double quote, a backslash, a control character): an entry the config
+    accepted and the profile could not hold made every verify pass fail.
+    The reason never names the entry."""
+    if not isinstance(entry, str):
+        return "must be a string"
+    if not (entry == "~" or entry.startswith("~/") or os.path.isabs(entry)):
+        return "must be ~/..., or absolute"
+    if any(c in '"\\' or unicodedata.category(c) == "Cc" for c in entry):
+        return "must not hold a double quote, a backslash or a control character"
+    return None
+
+
 def hidden(home, extra=()) -> list:
     """The paths a command may not read: HIDDEN under `home`, then `extra`,
-    with a leading ~/ expanded against `home`. An extra entry that is not
-    `~`, `~/...` or absolute raises ValueError: it would be read against
-    whatever folder the launcher runs in."""
+    with a leading ~/ expanded against `home`. An extra entry hide_problem
+    refuses raises ValueError."""
     home = os.fspath(home)
     out = [os.path.join(home, rel) for rel in HIDDEN]
     for entry in extra:
+        problem = hide_problem(entry)
+        if problem is not None:
+            raise ValueError(f"a hidden path {problem}: {entry!r}")
         if entry == "~":
             out.append(home)
         elif entry.startswith("~/"):
             out.append(os.path.join(home, entry[2:]))
-        elif os.path.isabs(entry):
-            out.append(entry)
         else:
-            raise ValueError(f"a hidden path must be ~/..., or absolute: {entry!r}")
+            out.append(entry)
     return out
 
 
@@ -898,8 +915,8 @@ def closed_programs(lines, *, home, path, home_open, hide=(), keep_out=(), close
     paths, as written and made real) is closed, and nothing past it is
     looked at; one under `home` is closed unless it is in a folder of
     `home_open` (open_list's, for the same `path`); one in `closed` and not
-    so opened is closed; anything else is seen. Names are compared NFC and
-    case folded (_folded), the home folder as written and as its real path.
+    so opened is closed; anything else is seen. Names are compared folded
+    (_folded), the home folder as written and as its real path.
 
     Metadata only, but for an interpreter line: the first 256 bytes of a
     file that is neither hidden nor in `keep_out`, read when they start with

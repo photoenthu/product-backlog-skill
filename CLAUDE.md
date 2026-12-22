@@ -791,6 +791,61 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   run's commands get no HOME or TMPDIR of their own, so they are found only by the run's
   own variable; drop `RUN_ENV` from `extraEnv` and what a build leaves running lives on.
   Every attempt and pass gets its own HOME and TMPDIR for the same reason.
+- **A build keeps out of the folder every session of the account shares.** `build_spec`
+  sets `CLAUDE_CODE_TMPDIR` (`factory_runner.CLAUDE_TMP_ENV`, in `EXTRA_ENV`) to the
+  attempt's own `cctmp/` (`factory_workspace.CLAUDE_TMP`, made 0700, never a link, removed
+  with the attempt and never denied), and the settings deny reads and writes of
+  `/private/tmp/claude-<uid>/-*`, `…/s` and the same two under `/tmp`
+  (`factory_build.claude_tmp_denied`), never the folder itself. Why: measured on
+  2026-12-22 (kit run 2), a build could list and read other sessions' files there; denying
+  the whole folder (runs C and D) made every Bash call fail, the four globbed entries (run
+  E) did not. The folder's listing and files put directly in it stay open (stated limits).
+- **A build never runs `launchctl`.** `permissions.deny` holds `Bash(launchctl *)` and the
+  hook refuses any Bash command that names it (`LAUNCHCTL_PATTERNS`, kept equal in
+  `factory_build` and `factory_hooks/no_push.py`). Why: kit step 46 measured
+  `/bin/launchctl disable` working from a build on 2026-12-22, and it could switch off the
+  factory's own job. A program the build writes can still call it: doctor's `job` line
+  reports the job disabled.
+- **Names are compared the way the disk compares them, in one place.**
+  `factory_store.fold_name` (NFD, casefold, NFD) is the only fold: doors, protected paths,
+  the version files, `workspace.read` and the settings variants all use it, never
+  `.lower()`. A head in which two paths fold to one name that did not at the base is an
+  invalid result (`fold_collisions`). Why: `testſ/test_core.py` and `AGENTſ.md` passed a
+  `.lower()` check and are one name on macOS, so a checkout holds only one of the two.
+- **A build may not add a link that leaves the repository** (`links_out`: an absolute
+  target, or one that climbs above the root, read from the git object, never through the
+  checkout). Added or retargeted since the base only; a link that was there is left. Why:
+  the review's Read and verify's commands read through it, and what they read can reach
+  the pull request.
+- **A build runs only for a backlog at the repository's top level.** `build_prepare`
+  raises `NotNow("workspace", …)` when `git rev-parse --show-prefix` is not empty
+  (`top_level_problem`, before the fetch), and doctor's `workspace` line fails with the same
+  sentence while build is not `off`. Why: every path the factory hands git is from the
+  top level; below it, protected paths and the backlog's own folder would be missed.
+- **What a build would be refused for at the base is refused before the build.** The
+  base half of the `@` imports bound is in `build_prepare` (`base_imports_problem`,
+  `NotNow("imports", …)`). Why: a base whose imports cannot all be read failed every build
+  after it was paid for.
+- **A copy's history settings cannot change what the fetch takes.** `note_history` records
+  `.git/shallow`'s digest at prepare; `clone_history_problem` refuses one written during
+  the build. `fetch_base` and `collect` pass `--no-write-fetch-head`, so the main
+  repository's `FETCH_HEAD` is left as it was. Why: a shallow file the build wrote makes
+  the fetch stop short of its commits, and `FETCH_HEAD` is the operator's.
+- **`stages.verify.hide` has one rule** (`factory_exec.hide_problem`: `~`, `~/…` or
+  absolute, no double quote, backslash or control character), applied by the config and
+  by `hidden`. An entry whose real path a profile still cannot hold (a link to such a path)
+  makes verify `NotNow("verify", HIDE_UNNAMED)` in its prepare. Why: the config accepted
+  entries the profile refused, and every pass then failed as an attempt.
+- **`register_editor` holds the editors folder's `flock` across its prune and its write**
+  (`_lock_editors`, `EDITORS_LOCK_SECONDS`; not got, it writes without pruning). Why: one
+  editor's prune could read a dead pid, a second editor write its note on that port, and
+  the first remove it, leaving a live editor's port open to a command.
+- **A build's result texts are plain** (`_plain_problem`, through
+  `stages.plain_line_problem`, which now refuses lone surrogates too; `summary` and
+  `tried` may hold line breaks), a changed test's path longer than `core.PATH_MAX` is
+  refused (`TEST_PATH_LONG`), never kept cut, and the engine writes `inputCopy` by folder
+  descriptors with no link followed (`factory._write_input_copy`). Why: those texts reach
+  the row, the pull request and Telegram, and a lone surrogate made the save raise.
 - **The review sees what it is given, and says what it was not.** It reads
   `.factory/diff.patch` in a fresh checkout in which nothing runs, at most
   `core.REVIEW_DIFF_MAX` characters; what is cut is marked `# withheld: ` and recorded in
@@ -874,13 +929,16 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   no model run: the verification profile's network, socket, device and launchd rules
   (2026-12-20 to 2026-12-22), and a command's output through a pipe (2026-12-22); the
   build's settings on Claude Code 2.1.327 (`factory_build.MEASURED_CLI`), the four `.git`
-  rules by the kit's second real run (2026-12-22: commits work, and the Write tool and Bash
-  are refused each entry, a path that does not exist yet included). Re-run the kit
-  (`tests/fixtures/build_sandbox/measure.py`) after a Claude Code upgrade and move
-  `MEASURED_CLI` only with it. Not yet seen on a real run or the real GitHub: a real
-  build's cost, length and blocked rate; `gh` and `git push` from the launchd job; `fable`
-  headless; kit steps 40, 42 to 46 and 52 (renaming the copy's `.git`); `gh`'s real error
-  texts, JSON fields and
+  rules by the kit's second real run (2026-12-22, all 52 steps then: commits work, and the
+  Write tool and Bash are refused each entry, a path that does not exist yet included; a
+  local listener, a unix socket outside the copy, `kill -0`, `defaults write` and
+  `mv .git g` refused; `launchctl disable` worked, now denied as step 46; the shared
+  temporary folder readable), and the four denied entries of that folder by a run beside
+  it (run E). Re-run the kit (`tests/fixtures/build_sandbox/measure.py`) after a Claude
+  Code upgrade and move `MEASURED_CLI` only with it. Not yet seen on a real run or the real
+  GitHub: a real build's cost, length and blocked rate; `gh` and `git push` from the
+  launchd job; `fable` headless; the kit's steps 53 to 56 and the denied step 46 as kit
+  steps (what they check was seen in runs 2 and E); `gh`'s real error texts, JSON fields and
   `baseRefOid` after a base moves, and a repository with no checks; a real package install
   under the set-up profile; a linked `.claude`; `@` imports in a headless read-only run; a
   200,000-character diff read by the review. The spec's "Not yet measured" keeps the list.

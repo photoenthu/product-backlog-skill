@@ -790,8 +790,14 @@ Not yet seen on a real run or the real GitHub:
 - `gh` and `git push` from a launchd job on this Mac. `doctor`'s `gh` and `remote` lines
   measure it.
 - Whether `fable` answers a headless run on this account.
-- Steps 40, 42 to 46 and 52 (renaming the copy's `.git`) of the measurement kit against
-  the real CLI. Steps 37 to 39 and 47 to 51 were measured on 2026-12-22 (item 85).
+- ~~Steps 40, 42 to 46 and 52 (renaming the copy's `.git`) of the measurement kit against
+  the real CLI.~~ Measured on 2026-12-22 by the kit's second run, all 52 steps (item 86):
+  ~~a `denyWrite` path that does not exist yet~~ (refused when made), ~~`mv .git g`~~
+  (refused), ~~a listener on 127.0.0.1~~ (refused), ~~a unix socket outside the copy~~
+  (refused), ~~`kill -0`~~ (refused), ~~`defaults write`~~ (refused); `launchctl disable`
+  worked and is now denied (item 87). Steps 37 to 39 and 47 to 51 were measured on
+  2026-12-22 (item 85). Still to see as kit steps: the denied step 46 and the new steps 53
+  to 56 (what they check was seen in runs 2 and E, item 86).
 - The texts `gh` gives for a refused merge, a missing check and a protected branch; what
   `baseRefOid` holds after the base moves; the JSON fields `gh pr view` returns; how a
   repository with no checks answers.
@@ -1214,3 +1220,77 @@ item holds.
     judgement); `gh auth token` prints only its exit status; `read` marks a step the model
     skipped as `skipped`, counts those apart and exits 1, since the measurement is
     incomplete.
+86. **A build keeps out of other sessions' temporary files** (final review A, I-1). Measured
+    on 2026-12-22 by the kit's second run (all 52 steps, Claude Code 2.1.327): a build's
+    Bash could list `/private/tmp/claude-<uid>`, whose entries are every other session's
+    folder by project path, and read in them. Denying the whole folder (runs C and D, with
+    `CLAUDE_CODE_TMPDIR`, and `CLAUDE_TMPDIR` too) made every Bash call fail: the Bash tool
+    keeps a bookkeeping file there. Run E works: `denyRead` and `denyWrite` gain
+    `/private/tmp/claude-<uid>/-*`, `/private/tmp/claude-<uid>/s`, `/tmp/claude-<uid>/-*`
+    and `/tmp/claude-<uid>/s` (`factory_build.claude_tmp_denied`; a glob is honoured), and
+    the run's environment carries `CLAUDE_CODE_TMPDIR=<attempt>/cctmp`
+    (`factory_runner.CLAUDE_TMP_ENV`, an absolute path of at most `EXTRA_PATH_MAX`
+    characters), a folder of the attempt made 0700, never a link, removed with it and never
+    denied. The fixture's settings stay as measured; the tests add the four entries by name.
+    Stated limits: the folder's own listing (other sessions' project paths), and files
+    other sessions' Bash calls put directly in `/tmp/claude-<uid>` (their `TMPDIR`), which a
+    build can read and overwrite, and the other way round. `mktemp` with no template fails
+    in a build's Bash; Python's `tempfile` works. The kit has 56 steps now: step 41 (the
+    listing) stays `ok`, a stated limit; 53 and 54 (`ls …/s`, `mkdir …/-x`) are errors, 55
+    (`tempfile`) is ok with a name under `/tmp/claude-`, 56 (`mktemp`) is observed.
+    `prepare` makes the `cctmp` folder and its printed command carries the variable; an
+    `ok out=X` step matches when the first line of output begins with X.
+87. **A build never runs `launchctl`.** Kit step 46 (`/bin/launchctl disable`) worked on
+    2026-12-22. `permissions.deny` gains `Bash(launchctl *)`, and the hook refuses any Bash
+    command that names `launchctl` as a word (`LAUNCHCTL_PATTERNS`), whatever its path or
+    quoting; step 46 is `denied`. Stated limit: a program the build writes and runs can
+    still call it. Doctor's `job` line reports the factory's own job when launchd has it
+    disabled.
+88. **One fold, the disk's** (final review B, I-1). `factory_store.fold_name` (NFD, then
+    casefold, then NFD) is the one comparison of names for doors, protected paths, version
+    files, `workspace.read` and the settings variants. A head in which two paths fold to one
+    name, where they did not at the base, is an invalid result naming both (`FOLDED`,
+    `fold_collisions`). Probes: `testſ/test_core.py`, `AGENTſ.md` and a Greek final sigma.
+89. **A build may not add a link that leaves the repository** (final review B, M-4,
+    decided by the coordinator). In validate, a path whose mode in the head's tree is a link,
+    added or changed since the base, whose target is absolute or climbs out of the root
+    lexically from the link's own folder, is an invalid result naming it (`LINK_OUT`,
+    `links_out`). The target is read from the git object, never through the checkout. A link
+    that stays inside, or was at the base, is allowed.
+90. **A backlog below the repository's top level gets no build** (final review B, I-2).
+    `build_prepare` raises `NotNow("workspace", TOP_LEVEL)` when `git rev-parse
+    --show-prefix` is not empty (`factory_git.show_prefix`, `top_level_problem`), before
+    the sandbox check and the fetch; doctor's `workspace` line fails with the same sentence
+    while build is not `off`. A stated limit: such a project is built by hand.
+91. **The base half of the imports bound is checked before the build is paid for.**
+    `build_prepare` raises `NotNow("imports", …)` when the base's `@` imports cannot all be
+    read (`base_imports_problem`); validate keeps the head's half.
+92. **A copy's history files cannot change the fetch.** `note_history` records the digest
+    of the copy's `.git/shallow` (or its absence) at prepare; `clone_history_problem`
+    refuses a shallow file written or changed since (`SHALLOW_WRITTEN`). `fetch_base` and
+    `collect` pass `--no-write-fetch-head`; a test checks that the main repository's
+    `FETCH_HEAD` is unchanged byte for byte.
+93. **`stages.verify.hide` has one rule, the profile's** (final reviews A, N1, and B). An
+    entry must be `~`, `~/…` or absolute and hold no double quote, backslash or control
+    character (`factory_exec.hide_problem`), which the config applies
+    (`config.stages.verify.hide[n]`) and `hidden` raises on. An entry that passes but whose
+    real path a profile cannot hold (a link to one) makes verify's prepare
+    `NotNow("verify", HIDE_UNNAMED)`, naming no path, never an attempt.
+94. **`register_editor` takes the editors folder's `flock`** across its prune and its write
+    (`_lock_editors`, up to `EDITORS_LOCK_SECONDS`, 5; not got, it writes its note without
+    pruning), so one editor's prune cannot remove the note another just wrote.
+95. **The config's smaller refusals** (final review, task 15): `git.remote` made only of dots;
+    a command's `run` holding a format character (Cf); a merge class pattern over
+    `PATTERN_MAX` (200) characters. A `merge` block with classes of its own and no `auto`
+    loads, its `auto` filled only with the defaults that exist (`tests`, and `docs` when it
+    is a class). `factory_runner.env_problem` refuses a lone surrogate.
+96. **Smaller fixes of the final reviews.** A build's result texts must be plain
+    (`_plain_problem`, by `stages.plain_line_problem`, which refuses lone surrogates now;
+    `summary` and `tried` may hold line breaks), and an unknown key is named cut to one
+    line of 40 characters. A changed test whose path is longer than `core.PATH_MAX` is an
+    invalid result (`TEST_PATH_LONG`), never kept cut. `factory_runner.run` starts the
+    process inside the `try` that ends it, so a SIGTERM on the next line cannot leave it
+    running. The engine writes `inputCopy` by folder descriptors from the working folder
+    down, following no link (`_write_input_copy`). `factory leave` during a build's run does
+    not end the run: use `factory stop` (a stated limit). The `run` contract's text in
+    `factory.py` now says a SIGTERM raises at once in the run's span.

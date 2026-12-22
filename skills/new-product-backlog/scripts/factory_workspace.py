@@ -113,6 +113,7 @@ UPLOAD_PACK = "git-upload-pack --strict"
 SETUP_HEARTBEAT_SECONDS = 5.0
 TOKEN_BYTES = 6                 # 12 hex characters: an attempt's or a pass's folders' name
 PASS_TMP = "t"                  # their TMPDIR: <tmp root>/<12 hex>.<token>/t
+CLAUDE_TMP = "cctmp"            # a build attempt's CLAUDE_CODE_TMPDIR: <attempt>/cctmp
 GONE = ".gone-"                 # <name>.gone-<16 hex>: a folder set aside to be removed
 GONE_BYTES = 8
 # The environment of every git call that makes or changes a copy: no
@@ -204,14 +205,16 @@ def _token_tmp(backlog_path, item_id, token) -> Path:
 
 
 def attempt_paths(backlog_path, item_id, token) -> dict:
-    """{"token", "dir", "repo", "home", "tmp"} of the build attempt `token`:
-    <item>/build/<token>/ with repo/ and home/ in it, and its TMPDIR
-    (_token_tmp). Paths only: make makes them. ValueError for a token that
-    is not one."""
+    """{"token", "dir", "repo", "home", "cctmp", "tmp"} of the build attempt
+    `token`: <item>/build/<token>/ with repo/, home/ and cctmp/ in it (cctmp
+    is the run's CLAUDE_CODE_TMPDIR: Claude Code's own per-session folder,
+    kept out of the folder every other session of the account shares), and
+    its TMPDIR (_token_tmp). Paths only: make makes them. ValueError for a
+    token that is not one."""
     check_token(token)
     folder = paths(backlog_path, item_id)["build"] / token
     return {"token": token, "dir": folder, "repo": folder / "repo", "home": folder / "home",
-            "tmp": _token_tmp(backlog_path, item_id, token)}
+            "cctmp": folder / CLAUDE_TMP, "tmp": _token_tmp(backlog_path, item_id, token)}
 
 
 def pass_paths(backlog_path, item_id, token) -> dict:
@@ -760,10 +763,11 @@ def make(backlog_path, item, base, cfg, token) -> dict:
     attempts, passes, held copies; each set aside, then deleted: a leftover
     is reported in a workspace-leftover event and never blocks), then
     <item>/build/<token>/repo a private copy on the item's branch at `base`,
-    <item>/build/<token>/home and the attempt's TMPDIR
+    <item>/build/<token>/home, <item>/build/<token>/cctmp (the run's
+    CLAUDE_CODE_TMPDIR) and the attempt's TMPDIR
     (<tmp root>/<12 hex>.<token>/t), each new (a name that exists fails).
     Writes meta.json, "token" included.
-    Returns {"token", "dir", "repo", "home", "tmp", "branch", "base"}.
+    Returns {"token", "dir", "repo", "home", "cctmp", "tmp", "branch", "base"}.
 
     repo/ is filled from the main repository's remote-tracking ref
     refs/remotes/<git.remote>/<git.branch> of `cfg` (the one fetch_base
@@ -797,6 +801,7 @@ def make(backlog_path, item, base, cfg, token) -> dict:
         _owned_folder(p["dir"])
         _ready_dir(p["build"])
         folder, home, tmp = _fresh_folders(backlog_path, item["id"], p["build"], token)
+        cctmp = _new_folder(folder / CLAUDE_TMP)
         repo = folder / "repo"
         source = f"refs/remotes/{cfg['git']['remote']}/{cfg['git']['branch']}"
         _clone(_root(backlog_path), repo, source, base, branch)
@@ -805,8 +810,8 @@ def make(backlog_path, item, base, cfg, token) -> dict:
                                      "madeAt": store.iso(store.now_utc()), "token": token})
     except (OSError, RuntimeError) as e:
         raise _as_git_error("the work folder could not be made", e) from None
-    return {"token": token, "dir": folder, "repo": repo, "home": home, "tmp": tmp,
-            "branch": branch, "base": base}
+    return {"token": token, "dir": folder, "repo": repo, "home": home, "cctmp": cctmp,
+            "tmp": tmp, "branch": branch, "base": base}
 
 
 def hold(backlog_path, item_id, token) -> Path:
@@ -1075,14 +1080,18 @@ def collect(backlog_path, item, branch, repo) -> str:
     both, a .git that is not itself a repository is a GitError. What inside
     repo/.git could still send git elsewhere (commondir, alternates, a link)
     is the caller's to refuse before this runs: the build's validate does
-    (factory_build.clone_history_problem)."""
+    (factory_build.clone_history_problem: a .git/shallow the build wrote
+    included). The fetch writes no FETCH_HEAD (--no-write-fetch-head, git
+    2.29 or later): the operator's own FETCH_HEAD is left as it was, so a
+    later `git merge FETCH_HEAD` there can never take the build's raw
+    commit."""
     fgit.check_factory_branch(branch)
     repo = Path(repo)
     root = _root(backlog_path)
     ref = f"refs/heads/{branch}"
     fgit.run(root, [*fgit.NO_MAINTENANCE, "-c", "fetch.fsckObjects=true", "fetch", "--quiet",
-                    "--no-tags", "--no-recurse-submodules", f"--upload-pack={UPLOAD_PACK}",
-                    "--", str(repo / ".git"), f"+{ref}:{ref}"],
+                    "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+                    f"--upload-pack={UPLOAD_PACK}", "--", str(repo / ".git"), f"+{ref}:{ref}"],
              timeout=COLLECT_TIMEOUT)
     head = fgit.head_of(root, ref)
     if head is None:

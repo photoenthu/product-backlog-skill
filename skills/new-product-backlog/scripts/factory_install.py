@@ -927,7 +927,7 @@ def _build_checks(add, path, cfg, state, run, home, binary, version) -> None:
     if build_on:
         _guarded(add, "main", _main_check, path, root, cfg, state)
         _guarded(add, "job", _job_check, run, path, root, home)
-    _guarded(add, "workspace", _workspace_check, path, build_on)
+    _guarded(add, "workspace", _workspace_check, path, build_on, root)
 
 
 def _sandbox_check(add, path, root, version, run) -> None:
@@ -1275,11 +1275,18 @@ def _job_check(add, run, path, root, home) -> None:
     _verdict(add, "job", problems, notes, passed)
 
 
-def _workspace_check(add, path, build_on) -> None:
+def _workspace_check(add, path, build_on, root=None) -> None:
     """The work folders no item claims (factory_workspace.orphans, the
     sweep's own list) and the folders set aside that are still there, as a
     note; doctor only lists them. While build is off the line is there only
-    when something is left over."""
+    when something is left over. While it is not off, a project whose folder
+    `root` is not its repository's top level fails the line with the
+    sentence build_prepare refuses with (factory_build.top_level_problem)."""
+    if build_on and root is not None:
+        problem = factory_build.top_level_problem(root)
+        if problem is not None:
+            add("workspace", False, problem)
+            return
     try:
         data = core.load(path)
         orphans = ws.orphans(path, data)

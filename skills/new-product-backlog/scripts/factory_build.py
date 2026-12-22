@@ -150,6 +150,9 @@ PUSH_PATTERNS = (
     r"\bGIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+)\b",
 )
 _PUSH_RES = tuple(re.compile(p) for p in PUSH_PATTERNS)
+# A Bash command that names launchctl as a word: the hook refuses it apart
+# from a push (it does not set triedToPush). The same list is in the hook.
+LAUNCHCTL_PATTERNS = (r"(?<![\w.-])launchctl(?![\w.-])",)
 HOOK_PATH = Path(__file__).resolve().parent / "factory_hooks" / "no_push.py"
 # The Claude Code release the build's sandbox facts were measured on (the
 # settings block, the denials, the CLI's own git calls). factory doctor's
@@ -266,9 +269,8 @@ def _protected(path, patterns) -> bool:
 
 def _fold(path) -> str:
     """`path` as a disk that ignores case and Unicode form compares it
-    (macOS's default): NFC, then casefold. On a disk that does not, this
-    protects a little too much, which is accepted."""
-    return unicodedata.normalize("NFC", path).casefold()
+    (macOS's default): factory_store.fold_name, the one fold."""
+    return store.fold_name(path)
 
 
 def _parts(target) -> list:
@@ -350,12 +352,11 @@ def _under_protected(path, patterns) -> bool:
     """Whether some pattern can match a path strictly under `path` (as
     factory_doors.path_matches reads a pattern: fnmatch per segment, in any
     case and Unicode form, ** for any number of folders)."""
-    parts = [s for s in unicodedata.normalize("NFC", posixpath.normpath(path)).lower().split("/")
-             if s]
+    parts = [s for s in _fold(posixpath.normpath(path)).split("/") if s]
     for pattern in patterns:
         if not isinstance(pattern, str):
             continue
-        pat = [s for s in unicodedata.normalize("NFC", pattern).lower().split("/") if s]
+        pat = [s for s in _fold(pattern).split("/") if s]
         seen = {}
 
         def walk(i, j):
@@ -726,6 +727,46 @@ def _exists(path, paths, ends) -> bool:
     return real is not None and _fold(real) in paths
 
 
+def _imports_unread(error, side, stage) -> str:
+    """The refusal for an import check that ended on `error` (ImportsUnread,
+    ImportsTimedOut or factory_git.GitError) while it read the `side`
+    ("base" or "head")."""
+    if isinstance(error, ImportsTimedOut) or (isinstance(error, fgit.GitError)
+                                              and error.kind == "timeout"):
+        return imports_timed_out(stage)
+    if isinstance(error, fgit.GitError):
+        return (f"the instruction files' imports could not be read at the {side}: "
+                f"{error.text or error.kind}")
+    return (f"the instruction files and the files they import could not all be checked "
+            f"at the {side}: {error}. {imports_exit(stage)}")
+
+
+def base_imports_problem(root, base, links=None, stage="build"):
+    """The base half of imports_problem alone: None when the base's
+    instruction files and every file they import can be read within the
+    bounds (IMPORT_FILES_MAX, IMPORT_READ_MAX, IMPORTS_MAX, IMPORT_SECONDS),
+    else the refusal imports_problem would give at the base. Asked by
+    build_prepare, so a project whose own instruction files exceed a bound
+    is told before a build is paid for, not after it (review B's triage).
+    `links` is base_links' answer at the base when the caller has it."""
+    deadline = _clock() + IMPORT_SECONDS
+
+    def step():
+        left = deadline - _clock()
+        if left <= 0:
+            raise ImportsTimedOut(f"the check took longer than {IMPORT_SECONDS} seconds")
+        return left
+
+    try:
+        step()
+        links = base_links(root, base, step) if links is None else links
+        paths, ends = _tree(root, base, links, step)
+        _imports_in(root, base, paths, ends, step)
+    except (ImportsUnread, fgit.GitError) as e:
+        return _imports_unread(e, "base", stage)
+    return None
+
+
 def imports_problem(root, base, head, changed, links=None, check=None, stage="build"):
     """Why the change from `base` to `head` (`changed`, factory_git.changed)
     touches a file the project's instructions import, or None. Refused,
@@ -773,16 +814,8 @@ def imports_problem(root, base, head, changed, links=None, check=None, stage="bu
         side[0] = "head"
         head_paths, head_ends = _tree(root, head, None, step)
         at_head = _imports_in(root, head, head_paths, head_ends, step)
-    except ImportsTimedOut:
-        return imports_timed_out(stage)
-    except fgit.GitError as e:
-        if e.kind == "timeout":
-            return imports_timed_out(stage)
-        return (f"the instruction files' imports could not be read at the {side[0]}: "
-                f"{e.text or e.kind}")
-    except ImportsUnread as e:
-        return (f"the instruction files and the files they import could not all be checked "
-                f"at the {side[0]}: {e}. {imports_exit(stage)}")
+    except (ImportsUnread, fgit.GitError) as e:
+        return _imports_unread(e, side[0], stage)
     if not found and not at_head:
         return None
     head_links = {_fold(link) for link in head_ends}
@@ -922,11 +955,11 @@ def _added_changes(root, base, head, path, name) -> bool:
 
 def toml_by_lines(path) -> bool:
     """Whether the manifest `path` is TOML read by lines (no tomllib)."""
-    return tomllib is None and posixpath.basename(path).lower() in TOML_VERSION_KEYS
+    return tomllib is None and _fold(posixpath.basename(path)) in TOML_VERSION_KEYS
 
 
 def _versioned(path) -> bool:
-    name = posixpath.basename(path).lower()
+    name = _fold(posixpath.basename(path))
     return (name in VERSION_NAMES or name in JSON_VERSION_KEYS or name in TOML_VERSION_KEYS
             or name in LINE_MANIFESTS)
 
@@ -956,7 +989,7 @@ def version_changes(root, base, head, changed) -> list:
             status = "A"                # the new name arrives
         if not path or not _versioned(path):
             continue
-        name = posixpath.basename(path).lower()
+        name = _fold(posixpath.basename(path))
         if name in VERSION_NAMES or status not in ("M", "A"):
             found.add(path)
         elif status == "A":
@@ -995,14 +1028,37 @@ def change_classes(changed, cfg) -> list:
 # ---------------------------------------------------------- the settings ----
 
 def _others(folder, mine) -> list:
-    """The paths of the entries directly under `folder` but `mine`, sorted;
-    none when it cannot be listed."""
+    """The paths of the entries directly under `folder` but those named in
+    `mine` (a name or a tuple of names), sorted; none when it cannot be
+    listed."""
+    mine = (mine,) if isinstance(mine, str) else tuple(mine)
     try:
         with os.scandir(folder) as found:
             names = sorted(entry.name for entry in found)
     except OSError:
         return []
-    return [os.path.join(folder, name) for name in names if name != mine]
+    return [os.path.join(folder, name) for name in names if name not in mine]
+
+
+# The shared temporary folder's names that other Claude Code sessions of the
+# account use: a folder per project ("-Users-..."), holding their task
+# output, and s/ (their scratch folders). Denied to a build's reads and
+# writes by name, in both spellings of the folder (/tmp is a link to
+# /private/tmp). Not the folder itself: run C of 2026-12-22 showed that
+# closing it makes every Bash call fail (the Bash tool keeps TMPDIR and its
+# own bookkeeping file there, whatever the variables say); run E, these four,
+# left a build whole. A glob in denyRead and denyWrite is honoured on macOS.
+CLAUDE_TMP_ROOTS = ("/private/tmp", "/tmp")
+CLAUDE_TMP_NAMES = ("-*", "s")
+
+
+def claude_tmp_denied(uid=None) -> list:
+    """The shared temporary folder's entries a build may neither read nor
+    write (CLAUDE_TMP_NAMES under claude-<uid> in each of CLAUDE_TMP_ROOTS),
+    `uid` os.getuid() when None."""
+    uid = os.getuid() if uid is None else uid
+    return [f"{root}/claude-{uid}/{name}" for root in CLAUDE_TMP_ROOTS
+            for name in CLAUDE_TMP_NAMES]
 
 
 def settings(repo, cfg, hook_command) -> dict:
@@ -1010,11 +1066,13 @@ def settings(repo, cfg, hook_command) -> dict:
     (sp5-measure/settings2.json), with `R` the clone's real path. denyRead is
     the measured three, then factory_exec's hidden list in the same ~/ form,
     then the real path of the items' temporary root (other items' and
-    passes' temporary files are there), then, at each level from the clone
-    up to the work root, every entry beside the one that leads to the clone:
-    the attempt's home/ and the item's meta.json, verify/ and collect/
-    (named whether or not they exist yet), then what is listed beside the
-    clone (<item>/build/<token>/), beside the attempt (other attempts'
+    passes' temporary files are there), then the shared temporary folder's
+    entries other Claude Code sessions use (claude_tmp_denied), then, at
+    each level from the clone up to the work root, every entry beside the
+    one that leads to the clone: the attempt's home/ and the item's
+    meta.json, verify/ and collect/ (named whether or not they exist yet),
+    then what is listed beside the clone (<item>/build/<token>/, but cctmp/,
+    the run's own CLAUDE_CODE_TMPDIR), beside the attempt (other attempts'
     folders, <item>/build/), beside build/ (<item>/), beside the item (other
     items' folders) and beside the project (other projects' folders). Those
     are the entries there when the block is built: a folder that appears
@@ -1022,10 +1080,15 @@ def settings(repo, cfg, hook_command) -> dict:
     denyWrite is .claude, then PROTECTED_GIT under the clone's .git (the
     measured three were .claude, .git/hooks and .git/config; git reads
     configuration from config.worktree and commondir too, and from the
-    folder commondir names), then the temporary root. The file tools get
+    folder commondir names), then the temporary root, then
+    claude_tmp_denied. The file tools get
     an Edit deny rule for .claude (the measured form) and for each entry of
     PROTECTED_GIT (Edit(/R/.git/hooks/**) for the folder, Edit(/R/.git/<name>)
-    for a file), and nothing wider. Measured on 2026-12-22 (the kit's first
+    for a file), and nothing wider; Bash gets Bash(launchctl *) last (the
+    hook refuses the other spellings: kit step 46 measured `launchctl
+    disable` working from a build's Bash, and nothing in the settings
+    format closes a program that speaks to launchd itself, so this is
+    defence in depth only). Measured on 2026-12-22 (the kit's first
     real run): an Edit deny rule closes the path to Bash too, so the
     Edit(/R/.git/**) this block once had made git add, commit and checkout
     -b fail on .git/index.lock; with the four entries named, commits work
@@ -1033,10 +1096,8 @@ def settings(repo, cfg, hook_command) -> dict:
     exist yet (commondir, config.worktree, the hooks folder) included, when
     it is made. The file tools are refused the rest of .git in dontAsk mode
     anyway (the Write tool on .git/info/attributes was denied with no rule
-    naming it). Whether renaming an ancestor (`mv .git g`) is refused is
-    still unmeasured: the format has no way to say "this name only" for a
-    folder, so .git itself cannot be denied without denying every write
-    under it, git's own included.
+    naming it). Renaming the ancestor (`mv .git g`) was refused (the kit's
+    second real run, 2026-12-22: "Operation not permitted").
 
     Not one rule for the whole work root: the format, as measured, has
     denyRead and denyWrite and no rule that opens a folder again inside a
@@ -1054,6 +1115,8 @@ def settings(repo, cfg, hook_command) -> dict:
     for rel in fexec.HIDDEN:
         deny_read.append("~/" + rel)
     deny_read.append(tmp)
+    shared = claude_tmp_denied()
+    deny_read += shared
     attempt = os.path.dirname(real)                 # <item>/build/<token>
     builds = os.path.dirname(attempt)               # <item>/build
     item = os.path.dirname(builds)
@@ -1061,7 +1124,7 @@ def settings(repo, cfg, hook_command) -> dict:
     work = os.path.dirname(project)
     deny_read.append(os.path.join(attempt, "home"))
     deny_read += [os.path.join(item, name) for name in ("meta.json", "verify", "collect")]
-    for folder, mine in ((attempt, "repo"), (builds, os.path.basename(attempt)),
+    for folder, mine in ((attempt, ("repo", ws.CLAUDE_TMP)), (builds, os.path.basename(attempt)),
                          (item, "build"), (project, os.path.basename(item)),
                          (work, os.path.basename(project))):
         deny_read += _others(folder, mine)
@@ -1077,7 +1140,8 @@ def settings(repo, cfg, hook_command) -> dict:
             "deny": ["Bash(git push *)", "Bash(gh *)", "WebFetch", "WebSearch",
                      f"Edit(/{real}/.claude/**)",
                      *(f"Edit(/{path}/**)" if kind == "folder" else f"Edit(/{path})"
-                       for path, kind in git)],
+                       for path, kind in git),
+                     "Bash(launchctl *)"],
         },
         "sandbox": {
             "enabled": True,
@@ -1086,7 +1150,7 @@ def settings(repo, cfg, hook_command) -> dict:
             "allowUnsandboxedCommands": False,
             "excludedCommands": [],
             "filesystem": {
-                "denyWrite": [f"{real}/.claude", *(path for path, _ in git), tmp],
+                "denyWrite": [f"{real}/.claude", *(path for path, _ in git), tmp, *shared],
                 "denyRead": deny_read,
             },
             "network": {"allowedDomains": list(cfg["stages"]["build"]["network"])},
@@ -1133,9 +1197,27 @@ def _is_text(value, most) -> bool:
     return isinstance(value, str) and 1 <= len(value) <= most
 
 
+# The texts of a result that may run over several lines: each of their
+# lines is a plain line all the same.
+MULTILINE = ("summary", "tried")
+
+
+def _plain_problem(value, multiline=False):
+    """Why the text `value` is not plain (stages.plain_line_problem: no
+    control, separator, format character but the joiners, lone surrogate
+    or code fence), or None; with `multiline`, each of its lines. The texts
+    go onto the row and into the pull request, the tab and Telegram, and a
+    lone surrogate would make the save raise."""
+    for line in (value.split("\n") if multiline else [value]):
+        found = stages.plain_line_problem(line)
+        if found:
+            return found
+    return None
+
+
 def _records_problems(value, name, most, keys) -> list:
     """`value` is a list of at most `most` objects with exactly `keys`
-    (key -> a text limit, or bool)."""
+    (key -> a text limit, or bool), each text plain (_plain_problem)."""
     if not (isinstance(value, list) and len(value) <= most):
         return [f"{name}: must be a list of at most {most}"]
     problems = []
@@ -1150,19 +1232,27 @@ def _records_problems(value, name, most, keys) -> list:
                 problems.append(f"{name}[{n}].{key}: must be "
                                 + ("true or false" if limit is bool
                                    else f"a text of 1 to {limit} characters"))
+            elif limit is not bool:
+                found = _plain_problem(record[key], key in MULTILINE)
+                if found:
+                    problems.append(f"{name}[{n}].{key}: {found}")
     return problems
 
 
 def _result_problems(result) -> list:
-    """The result's shape and limits, and blocked going with its outcome."""
+    """The result's shape, limits and plain texts (_plain_problem), and
+    blocked going with its outcome. An unknown key is named cut to one short
+    line (store.one_line)."""
     if not isinstance(result, dict):
         return ["the result must be an object"]
-    problems = [f"{key}: is not a field of the result" for key in result
+    problems = [f"{store.one_line(key, 40)}: is not a field of the result" for key in result
                 if key not in BUILD_SCHEMA["properties"]]
     if result.get("outcome") not in core.BUILD_OUTCOMES:
         problems.append("outcome: must be one of " + ", ".join(core.BUILD_OUTCOMES))
     if not _is_text(result.get("summary"), core.SUMMARY_MAX):
         problems.append(f"summary: must be a text of 1 to {core.SUMMARY_MAX} characters")
+    elif _plain_problem(result["summary"], True):
+        problems.append("summary: " + _plain_problem(result["summary"], True))
     if "choices" in result:
         problems += _records_problems(result["choices"], "choices", core.CHOICES_MAX,
                                       {"question": core.QUESTION_MAX,
@@ -1176,6 +1266,9 @@ def _result_problems(result) -> list:
                 and all(_is_text(u, core.FOLLOW_UP_MAX) for u in ups)):
             problems.append(f"followUps: must be at most {core.FOLLOW_UPS_MAX} texts of 1 to "
                             f"{core.FOLLOW_UP_MAX} characters")
+        else:
+            problems += [f"followUps[{n}]: {_plain_problem(u)}"
+                         for n, u in enumerate(ups) if _plain_problem(u)]
     if "blocked" in result:
         problems += [p.replace("blocked[0]", "blocked") for p in _records_problems(
             [result["blocked"]], "blocked", 1,
@@ -1230,7 +1323,9 @@ def build_spec(item, cfg, result_path, ctx) -> dict:
     spec.update(tools=TOOLS, noSkills=True, permissionMode="dontAsk", cwd=repo,
                 settingsJson=settings(repo, cfg, hook_command()),
                 extraEnv=dict(author(stages.project_root(backlog)),
-                              **{factory_runner.RUN_ENV: fexec.run_value(ctx["run"])},
+                              **{factory_runner.RUN_ENV: fexec.run_value(ctx["run"]),
+                                 factory_runner.CLAUDE_TMP_ENV: os.path.join(
+                                     os.path.dirname(repo), ws.CLAUDE_TMP)},
                               **factory_runner.git_pins_env()),
                 jsonSchema=BUILD_SCHEMA,
                 inputCopy=copy_path)
@@ -1344,6 +1439,13 @@ REDIRECTS = ("commondir", "gitdir", "objects/info/alternates",
              "objects/info/http-alternates", "info/grafts")
 HARD_LINK = ("the clone's .git holds a file with a second name: {path} (a local `git clone` of "
              "the copy hard-links its objects: clone with --no-hardlinks)")
+# A .git/shallow the build wrote or changed: git then refuses to update the
+# branch it fetches into yet exits 0, so collect would return an earlier
+# attempt's commit (final reviews A and B, m-new-2, reproduced twice).
+SHALLOW_WRITTEN = ("the clone's .git/shallow was written during the build (a fetch from it "
+                   "would not take the build's commits): build again without changing the "
+                   "repository's history settings")
+SHALLOW_MAX = 1024 * 1024       # bytes of a copy's .git/shallow read for its digest
 
 
 def clone_history_problem(backlog_path, item_id, repo):
@@ -1355,7 +1457,9 @@ def clone_history_problem(backlog_path, item_id, repo):
     could send git elsewhere from it is refused: a .git or .git/objects
     that is not a real folder (a `gitdir:` file included), any of
     REDIRECTS, any symbolic link under .git, any file there with a second
-    name (a hard link: it could be another repository's file). And .git
+    name (a hard link: it could be another repository's file), a
+    .git/shallow other than the one make left (note_history's digest; a
+    copy has one only when the main repository is shallow). And .git
     grown by more than HISTORY_GROWTH_MAX since note_history measured it (a
     missing measure counts as 0)."""
     git = Path(repo) / ".git"
@@ -1378,17 +1482,30 @@ def clone_history_problem(backlog_path, item_id, repo):
         return f"the clone's .git holds a symbolic link: {store.one_line(link, 200)}"
     if hard is not None:
         return HARD_LINK.format(path=store.one_line(hard, 200))
-    was = (ws.read_meta(backlog_path, item_id) or {}).get("gitBytes")
+    meta = ws.read_meta(backlog_path, item_id) or {}
+    if os.path.lexists(git / "shallow") and _shallow_digest(repo) != meta.get("shallow"):
+        return SHALLOW_WRITTEN
+    was = meta.get("gitBytes")
     was = was if isinstance(was, int) and not isinstance(was, bool) else 0
     if total - was > HISTORY_GROWTH_MAX:
         return "the build's history is too large"
     return None
 
 
+def _shallow_digest(repo):
+    """The sha256 of `repo`/.git/shallow, read without following a link
+    (_read_plain), or None when it is not a regular file there."""
+    data = _read_plain(Path(repo) / ".git" / "shallow", SHALLOW_MAX)
+    return None if data is None else hashlib.sha256(data).hexdigest()
+
+
 def note_history(backlog_path, item_id, repo) -> None:
-    """Record the size of `repo`/.git in meta.json as "gitBytes"."""
+    """Record the size of `repo`/.git in meta.json as "gitBytes", and the
+    digest of its .git/shallow as "shallow" (None when it has none: a copy
+    is shallow only when the main repository is)."""
     meta = ws.read_meta(backlog_path, item_id) or {}
     meta["gitBytes"] = git_bytes(Path(repo) / ".git") or 0
+    meta["shallow"] = _shallow_digest(repo)
     store.write_json(ws.paths(backlog_path, item_id)["meta"], meta)
 
 
@@ -1434,10 +1551,6 @@ def _settings_text_problem(path, data):
         return (f"{what} holds a value of the wrong kind in {_named(sorted(wrong))}: correct "
                 f"it, {SETTINGS_EXIT}")
     return None
-
-
-def _fold(name) -> str:
-    return unicodedata.normalize("NFC", name).casefold()
 
 
 def _variant(names, wanted, folder, where="the base"):
@@ -1589,6 +1702,30 @@ def setup_denied(repo) -> list:
     return [(os.path.join(os.fspath(repo), *rel.split("/")), kind) for rel, kind in SETUP_DENIED]
 
 
+TOP_LEVEL = ("the project's folder is {prefix} inside its repository, not the repository's "
+             "top level, and the factory builds only a project whose backlog is at "
+             "docs/backlog/ of the top level (git names every changed path from there, so "
+             "the protected paths and the folder verification hides would miss the "
+             "backlog and the rest of the repository): move the backlog there, or switch "
+             "the build stage off")
+
+
+def top_level_problem(root) -> str | None:
+    """Why a build cannot run for the project at `root`: TOP_LEVEL when
+    `root` is not its repository's top level (factory_git.show_prefix), the
+    git failure when git cannot tell; None at the top level. Asked by
+    build_prepare before the fetch and by doctor's workspace line, outside
+    every lock."""
+    try:
+        prefix = fgit.show_prefix(root)
+    except fgit.GitError as e:
+        return f"git could not say where the project's folder is in its repository: " \
+               f"{e.text or e.kind}"
+    if not prefix:
+        return None
+    return TOP_LEVEL.format(prefix=store.one_line(prefix.rstrip("/") + "/", 120))
+
+
 def _attempt_token(backlog, item_id, spec) -> str:
     """The attempt token the build's spec chose (its working folder is
     <item>/build/<token>/repo). ValueError when the spec names no such
@@ -1634,7 +1771,11 @@ def build_prepare(item, cfg, ctx) -> None:
     the tick ("settings"), and so does git failing to read them. The base's
     symbolic links are read (base_links): more than factory_git.LINKS_MAX,
     or a link git cannot read, refuses the tick ("workspace"), so no build
-    is spent on a base validate cannot check. A copy that moved or came
+    is spent on a base validate cannot check; for the same reason so do
+    instruction files whose imports cannot all be read at the base within
+    the bounds (base_imports_problem, "imports"). A project folder that is
+    not its repository's top level refuses it before the fetch
+    (top_level_problem, "workspace"). A copy that moved or came
     empty is "fetch"; any other failure to make the work folder, or to use
     a set-up write folder or profile (a ValueError from the set-up, said
     without its path), is "workspace". The size of the copy's .git is
@@ -1672,6 +1813,9 @@ def build_prepare(item, cfg, ctx) -> None:
     problem = ws.root_problem(backlog, root)
     if problem is not None:
         raise NotNow("workspace", problem)
+    problem = top_level_problem(root)
+    if problem is not None:
+        raise NotNow("workspace", problem)
     problem = fexec.sandbox_problem()
     if problem is not None:
         raise NotNow("sandbox", _one_line(problem))
@@ -1693,9 +1837,12 @@ def build_prepare(item, cfg, ctx) -> None:
     if problem is not None:
         raise NotNow("settings", problem)
     try:
-        base_links(root, base)
+        links = base_links(root, base)
     except fgit.GitError as e:
         raise NotNow("workspace", LINKS_UNREAD.format(why=e.text or e.kind)) from None
+    problem = base_imports_problem(root, base, links)
+    if problem is not None:
+        raise NotNow("imports", problem)
     ran = setup_digest(cfg)
     remembered = _remembered(backlog, item["id"], base, ran, now)
     if remembered is not None:
@@ -1819,18 +1966,86 @@ def _door(changed, cfg):
     return None
 
 
+FOLDED = ("two paths of the branch's tree are one name on a disk that ignores case and Unicode "
+          "form (macOS's), so a checkout would hold only one of them: {names}. Rename one")
+LINK_OUT = ("the change adds or retargets a symbolic link that leads out of the repository "
+            "(an absolute target, or one that climbs above the root): {names}")
+
+
+def _names_folded(listing) -> dict:
+    """{folded name: the names as written} of every path of a tree listing
+    (factory_git.listing) and every folder above one."""
+    out = {}
+    for _mode, path in listing:
+        parts = path.split("/")
+        for n in range(1, len(parts) + 1):
+            name = "/".join(parts[:n])
+            out.setdefault(_fold(name), set()).add(name)
+    return out
+
+
+def fold_collisions(root, base, head) -> list:
+    """Each set of paths (files, links, submodules, and the folders above
+    them) of `head`'s tree that fold to one name (_fold) and did not already
+    at `base`, as "<a> and <b>", sorted. On macOS's disk such paths check out
+    as one file, so verify and review would read one name's content under
+    the other's (final review B, I-1: a build's testſ/test_core.py replaced
+    tests/test_core.py on disk while the diff showed a new file). Names that
+    already fold together at the base (a project made on Linux) are the
+    project's, not the build's. factory_git.GitError when a tree cannot be
+    listed."""
+    at_head = _names_folded(fgit.listing(root, head))
+    clashing = {key: names for key, names in at_head.items() if len(names) > 1}
+    if not clashing:
+        return []
+    at_base = _names_folded(fgit.listing(root, base))
+    return [" and ".join(sorted(names)) for key, names in sorted(clashing.items())
+            if not names <= at_base.get(key, set())]
+
+
+def _leaves(link, target) -> bool:
+    """Whether the link `link` (a path in the tree) with `target` leads out
+    of the repository, read lexically from the link's own folder: an empty
+    or absolute target, or one that climbs above the root."""
+    if not target or target.startswith("/"):
+        return True
+    path = posixpath.normpath(posixpath.join(posixpath.dirname(link), target))
+    return path == ".." or path.startswith("../")
+
+
+def links_out(root, base, head) -> list:
+    """The symbolic links of `head`'s tree, added or retargeted since `base`
+    (a path that was a file there included), that lead out of the
+    repository (_leaves), sorted. Each target is read from git's object
+    (factory_git.links: cat-file), never by opening the checkout's path.
+    Why: the review's Read tool and verify's commands would read through
+    such a link, and what they read can reach the pull request's text. A
+    link that stays inside is allowed, and so is one the base already had.
+    factory_git.GitError when the links cannot be read."""
+    at_base = fgit.links(root, base)
+    return [link for link, target in sorted(fgit.links(root, head).items())
+            if at_base.get(link) != target and _leaves(link, target)]
+
+
+TEST_PATH_LONG = ("the change modifies, deletes or renames away a test whose path is longer "
+                  f"than {core.PATH_MAX} characters, which verify could not restore by name: "
+                  "{names}. Leave it as it was, or move it to a shorter path first")
+
+
 def _tests_changed(root, base, changed, patterns) -> list:
     """Each path under the test patterns that existed at the base and was
-    modified, type-changed, deleted or renamed away. Sorted, at most
-    core.TESTS_CHANGED_MAX."""
+    modified, type-changed, deleted or renamed away, sorted, whole: one
+    longer than core.PATH_MAX is refused by the caller (TEST_PATH_LONG),
+    never kept cut, as verify restores these by name. The caller keeps at
+    most core.TESTS_CHANGED_MAX."""
     found = set()
     for entry in changed:
         status = entry["status"]
         path = entry.get("old") if status == "R" else entry["path"] if status in "MTD" else None
         if path and any(doors.path_matches(p, path) for p in patterns) \
                 and fgit.exists_in(root, base, path):
-            found.add(path[:core.PATH_MAX])
-    return sorted(found)[:core.TESTS_CHANGED_MAX]
+            found.add(path)
+    return sorted(found)
 
 
 def squash_message(item) -> str:
@@ -1877,9 +2092,13 @@ def build_validate(result, item, ctx) -> list:
     base (factory_git.squash: the build's tree, the factory's author, a
     message built from the row), so nothing else the build's history holds
     is kept or pushed (the pre-squash head stays only in the main
-    repository's reflog of the branch, until it expires); no changed path is
-    protected, directly or through a link at the base (linked_protected); no
-    version changes. Every git call after the collect runs in the main repository on
+    repository's reflog of the branch, until it expires); no two paths of
+    its tree fold to one name that did not at the base (fold_collisions); no
+    changed path is protected, directly or through a link at the base
+    (linked_protected); no version changes; no link added or retargeted
+    that leads out of the repository (links_out); no test it changed has a
+    path longer than core.PATH_MAX (TEST_PATH_LONG). Every git call after the
+    collect runs in the main repository on
     the kept commit: no git is ever run in the used clone, and uncommitted
     work there counts for nothing. Then the facts are written to the run
     folder as build.json, its head the kept commit.
@@ -1943,6 +2162,12 @@ def _validate_held(result, item, ctx, branch, base, repo) -> list:
         return [f"the branch could not be made one commit: {_one_line(e)}"]
     except fgit.GitError as e:
         return [f"the branch could not be made one commit: {e.text or e.kind}"]
+    try:
+        folded = fold_collisions(root, base, head)
+    except fgit.GitError as e:
+        return [f"the branch's tree could not be listed: {e.text or e.kind}"]
+    if folded:
+        return [FOLDED.format(names=_named(folded))]
     changed = fgit.changed(root, base, head)
     patterns = protected_patterns(cfg, backlog, root)
     hit = []
@@ -1965,6 +2190,17 @@ def _validate_held(result, item, ctx, branch, base, repo) -> list:
                 for path in version_changes(root, base, head, changed)]
     if versions:
         problems.append("the change touches a version field or file: " + _named(versions))
+    try:
+        out = links_out(root, base, head)
+    except fgit.GitError as e:
+        problems.append(f"the branch's symbolic links could not be read: {e.text or e.kind}")
+    else:
+        if out:
+            problems.append(LINK_OUT.format(names=_named(out)))
+    tests = _tests_changed(root, base, changed, cfg["stages"]["verify"]["testPaths"])
+    long = [path for path in tests if len(path) > core.PATH_MAX]
+    if long:
+        problems.append(TEST_PATH_LONG.format(names=_named(long)))
     if problems:
         return problems
     denials = ctx.get("denials") or []
@@ -1973,8 +2209,7 @@ def _validate_held(result, item, ctx, branch, base, repo) -> list:
              "lines": sizes["lines"], "binary": len(fgit.binary_paths(root, base, head)),
              "classes": change_classes(changed, cfg),
              "door": _door(changed, cfg),
-             "testsChanged": _tests_changed(root, base, changed,
-                                            cfg["stages"]["verify"]["testPaths"]),
+             "testsChanged": tests[:core.TESTS_CHANGED_MAX],
              "triedToPush": tried_to_push(denials), "denials": len(denials)}
     store.write_json(store.runs_dir(backlog) / ctx["run"] / FACTS_FILE, facts)
     return []

@@ -4130,6 +4130,30 @@ class SpecRulesTest(Engine):
                 self.assertFalse((self.root / "elsewhere.json").exists())
                 self.assertFalse((self.root / "escape.json").exists())
 
+    def test_the_input_copy_is_written_without_following_a_link(self):
+        # Final review A, N3: the target is resolved first, but a link made
+        # after that (a folder, or the file itself) was followed at the write.
+        work, outside = self.root / "clone", self.root / "outside"
+        work.mkdir()
+        outside.mkdir()
+        source = self.root / "input.json"
+        source.write_text('{"a": 1}')
+        (work / ".factory").symlink_to(outside)
+        why = factory._write_input_copy(source, work / ".factory" / "input.json", work)
+        self.assertTrue(why.startswith("inputCopy could not be written"), why)
+        self.assertEqual(os.listdir(outside), [])
+        (work / ".factory").unlink()
+        (work / ".factory").mkdir()
+        (work / ".factory" / "input.json").symlink_to(outside / "planted.json")
+        self.assertIsNone(factory._write_input_copy(
+            source, work / ".factory" / "input.json", work))
+        self.assertFalse((work / ".factory" / "input.json").is_symlink())
+        self.assertEqual((work / ".factory" / "input.json").read_text(), '{"a": 1}')
+        self.assertEqual(os.listdir(outside), [])
+        self.assertIsNone(factory._write_input_copy(source, work / "new" / "deep" / "i.json",
+                                                    work))
+        self.assertEqual((work / "new" / "deep" / "i.json").read_text(), '{"a": 1}')
+
     def test_input_copy_that_cannot_be_written_is_a_failed_attempt(self):
         (self.root / "afile").write_text("x")
         target = self.root / "afile" / "input.json"

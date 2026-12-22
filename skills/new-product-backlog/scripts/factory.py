@@ -145,11 +145,14 @@ A handler is a dict of three callables and some optional keys:
               and "deadline" (a time.monotonic value). What it returns is
               the stage result, judged by validate. factory_exec.TimedOut
               is a timeout, anything else it raises a failed attempt.
-              A stop, a blackout window, the wall-clock limit and a
-              SIGTERM are seen only at a command's start, on its heartbeat
-              and when run returns. Long Python work between commands is
-              not interrupted: run must reach a command, or return, within
-              a heartbeat interval.
+              A SIGTERM raises Terminated at once, wherever run is (the
+              span is _running); one run catches is raised again at its
+              next command start or heartbeat, and when it returns. A stop,
+              a blackout window and the wall-clock limit are seen only at a
+              command's start, on its heartbeat and when run returns: long
+              Python work between commands is not interrupted by them, so
+              run must reach a command, or return, within a heartbeat
+              interval.
   "limit":    (item, cfg[, ctx]) -> seconds, with "run": the stage's time
               limit, a whole number from CODE_LIMIT_MIN to CODE_LIMIT_MAX.
               One that raises or is out of range is a failed attempt.
@@ -1332,13 +1335,39 @@ def _input_copy_target(value, cwd):
     return target, None
 
 
-def _write_input_copy(source: Path, target: Path):
-    """None once `source` (input.json) is copied to `target`, else why not."""
+def _write_input_copy(source: Path, target: Path, root):
+    """None once `source` (input.json) is copied to `target`, a path under
+    `root` (the run's working folder, resolved), else why not. Written by
+    folder descriptors from `root` down, never following a link: a folder on
+    the way that is a link refuses, and a link at `target` is removed and a
+    new file made in its place (O_EXCL). The target was resolved inside
+    `root` (_input_copy_target), but a link made after that would otherwise
+    be followed at the write."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fds = []
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, target)
-    except OSError as e:
+        parts = Path(target).relative_to(Path(root)).parts
+        data = Path(source).read_bytes()
+        fds.append(os.open(os.fspath(root), flags))
+        for part in parts[:-1]:
+            try:
+                os.mkdir(part, 0o755, dir_fd=fds[-1])
+            except FileExistsError:
+                pass
+            fds.append(os.open(part, flags, dir_fd=fds[-1]))
+        try:
+            os.unlink(parts[-1], dir_fd=fds[-1])
+        except FileNotFoundError:
+            pass
+        fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644,
+                     dir_fd=fds[-1])
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+    except (OSError, ValueError) as e:
         return f"inputCopy could not be written: {e}"
+    finally:
+        for fd in fds:
+            os.close(fd)
     return None
 
 
@@ -1600,7 +1629,8 @@ def _begin(path, cfg, state, clock, work, now):
             if payload is not None:
                 store.write_json(folder / "input.json", payload)
                 if copy_to is not None:
-                    why = _write_input_copy(folder / "input.json", copy_to)
+                    why = _write_input_copy(folder / "input.json", copy_to,
+                                            Path(spec["cwd"]).resolve())
                     if why is not None:
                         shutil.rmtree(folder, ignore_errors=True)
         if why is not None:

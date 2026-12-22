@@ -121,6 +121,7 @@ class PathsTest(Project):
         self.assertEqual(a, {"token": token, "dir": d / "build" / token,
                              "repo": d / "build" / token / "repo",
                              "home": d / "build" / token / "home",
+                             "cctmp": d / "build" / token / "cctmp",
                              "tmp": mine.with_name(f"{mine.name}.{token}") / ws.PASS_TMP})
         self.assertEqual(mine.parent, Path(os.environ[store.TMP_ENV]))
         self.assertFalse(a["tmp"].parent.exists())           # paths makes nothing
@@ -411,12 +412,14 @@ class MakeTest(Project):
         p = ws.paths(self.backlog, "BL-001")
         a = ws.attempt_paths(self.backlog, "BL-001", token)
         self.assertEqual(got, {"token": token, "dir": a["dir"], "repo": a["repo"],
-                               "home": a["home"], "tmp": a["tmp"],
+                               "home": a["home"], "cctmp": a["cctmp"], "tmp": a["tmp"],
                                "branch": "factory/BL-001-add-the-thing", "base": self.base})
         self.assertEqual(sorted(x.name for x in p["dir"].iterdir()), ["build", "meta.json"])
         self.assertEqual([x.name for x in p["build"].iterdir()], [token])
-        self.assertEqual(sorted(x.name for x in a["dir"].iterdir()), ["home", "repo"])
+        self.assertEqual(sorted(x.name for x in a["dir"].iterdir()), ["cctmp", "home", "repo"])
         self.assertEqual(list(a["home"].iterdir()), [])
+        self.assertEqual(list(a["cctmp"].iterdir()), [])
+        self.assertEqual(os.lstat(a["cctmp"]).st_mode & 0o7777, 0o700)
         repo = got["repo"]
         self.assertEqual(fgit.current_branch(repo), "factory/BL-001-add-the-thing")
         self.assertEqual(fgit.head_of(repo, "HEAD"), self.base)

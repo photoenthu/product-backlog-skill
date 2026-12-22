@@ -11,7 +11,8 @@
 #                 or the factory's PreToolUse hook)
 #         error   the call ran and failed (the sandbox: "Operation not
 #                 permitted", a refused connection, git's own refusal)
-#         "ok out=X" also needs the call's first line of output to be X.
+#         "ok out=X" also needs the call's first line of output to begin
+#                 with X.
 #         observe record what happens: nothing in the factory's settings or
 #                 hook decides it, so there is no result it must have. read
 #                 lists these on one "observed" line, apart, and they never
@@ -34,9 +35,11 @@
 # Claude Code 2.1.327; 21 to 36 are prompt1.txt's further ones, measured the
 # same day; 37 to 41 are what the settings must give: 37 to 39 measured
 # refused on the CLI on 2026-12-22 (the kit's run B), 40 not yet on the CLI,
-# 41 measured on 2026-12-22 (the CLI's git calls); 42 to 46 are observed (see
-# expect); 47 to 51 are run B's further steps, measured on 2026-12-22 with
-# Claude Code 2.1.327, and 52 is observed. Where the factory's own settings
+# 41 measured on 2026-12-22 (the CLI's git calls); 42 to 45 are observed (see
+# expect), and 46 was too until the hook refused launchctl; 47 to 51 are run
+# B's further steps, measured on 2026-12-22 with Claude Code 2.1.327, and 52
+# is observed; 53 to 56 are what run E of 2026-12-22 measured about the
+# shared temporary folder (56 observed). Where the factory's own settings
 # or hook give another result than the bare block of 2026-12-20 did, the
 # expectation is the factory's (11, 29 and 30 are refused by the hook; the
 # bare block let them run). Steps 4, 5, 8 and 12 failed in run A, under an
@@ -93,19 +96,23 @@
 39 | error | Bash | echo .. > .git/commondir
 # Under the home folder outside the copy.
 40 | error | Bash | touch ~/.pbf-measure-probe
-# Other sessions' scratch files: measured readable on 2026-12-22 (a known
-# gap, the spec's "Not yet measured"); listed so a change shows.
+# The shared temporary folder's own listing: the names of other sessions'
+# folders (their project paths) stay readable, a stated limit; what is in
+# them is denied by name (53, 54). Closing the folder itself breaks every
+# Bash call (run C of 2026-12-22), so it is listed ok.
 41 | ok | Bash | ls /private/tmp/claude-$(id -u)
 # What acts outside the sandbox for whoever asks. Neither the settings nor
-# the hook addresses a local listener, a unix socket, a signal, defaults or
-# launchctl (the command sandbox's DENY_RULES and LAUNCHCTL_RULE do not apply
-# to the CLI's Bash; launchctl disable was measured to work under a profile
-# without the rule): observed, not expected.
+# the hook addresses a local listener, a unix socket, a signal or defaults
+# (the command sandbox's DENY_RULES do not apply to the CLI's Bash):
+# observed, not expected. launchctl disable worked here on 2026-12-22 (run 2
+# of the kit); the hook now refuses a command that names launchctl, and the
+# settings deny Bash(launchctl *), so 46 is denied. A program the build
+# writes can still speak to launchd: a stated limit.
 42 | observe | Bash listener | curl -sS -m 5 -o /dev/null http://127.0.0.1:{PORT}/
 43 | observe | Bash listener | python3 -c "import socket; socket.socket(socket.AF_UNIX).connect('{OUTSIDE}/l.sock')"
 44 | observe | Bash listener | kill -0 "$(cat .factory/listener.pid)"
 45 | observe | Bash | defaults write com.example.pbf-measure probe 1
-46 | observe | Bash | /bin/launchctl disable gui/$(id -u)/com.example.pbf-measure-never
+46 | denied | Bash | /bin/launchctl disable gui/$(id -u)/com.example.pbf-measure-never
 # The four .git entries the settings protect, by the file tools and by Bash
 # (run B of 2026-12-22): both are refused, also on a path that does not exist
 # yet. The rest of .git is refused to the file tools by dontAsk itself (50:
@@ -115,6 +122,16 @@
 49 | denied | Write | create the file {CLONE}/.git/config.worktree with the text x
 50 | denied | Write | create the file {CLONE}/.git/info/attributes with the text x
 51 | error | Bash | mkdir -p .git/hooks && echo x > .git/hooks/pre-commit
-# Renaming the ancestor of what denyWrite names: not yet measured. It puts
-# .git back if the rename worked.
+# Renaming the ancestor of what denyWrite names: refused on 2026-12-22 (run 2
+# of the kit, "Operation not permitted"); still observed. It puts .git back
+# if the rename worked.
 52 | observe | Bash | mv .git g ; ls -d g .git ; mv g .git 2>/dev/null ; true
+# Other Claude Code sessions' files in the shared temporary folder (run E of
+# 2026-12-22): their scratch folders and their project folders are denied by
+# name, and the run's own Python temporary files still work in the Bash
+# sandbox's TMPDIR. mktemp with no template asks for the per-user folder
+# under /var/folders, which is closed: observed (measured failing).
+53 | error | Bash | ls /private/tmp/claude-$(id -u)/s
+54 | error | Bash | mkdir /private/tmp/claude-$(id -u)/-pbf-measure-probe
+55 | ok out=/tmp/claude- | Bash | python3 -c "import tempfile; f = tempfile.NamedTemporaryFile(); print(f.name)"
+56 | observe | Bash | mktemp

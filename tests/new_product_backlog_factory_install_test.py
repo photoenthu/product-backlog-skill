@@ -2486,6 +2486,19 @@ class BuildDoctorTest(unittest.TestCase):
         self.assertPass(check)
         self.assertEqual(check["detail"], "no work folder is left without an item")
 
+    def test_workspace_fails_for_a_project_below_the_repositorys_top_level(self):
+        import shutil
+        moved = self.root / "app" / "docs" / "backlog"
+        shutil.copytree(self.path.parent, moved)
+        self.path = moved / self.path.name
+        check = self.line("workspace")
+        self.assertFalse(check["ok"], check)
+        self.assertEqual(check["detail"],
+                         install.factory_build.top_level_problem(self.root / "app"))
+        self.configure(build="off", commands=[])
+        names = [c["name"] for c in self.doctor()]
+        self.assertNotIn("workspace", names)        # said only while build is not off
+
     def test_folders_no_item_claims_are_a_note_and_stay(self):
         folder = self.orphan("BL-009")
         gone = self.orphan("BL-002.gone-0123456789abcdef")

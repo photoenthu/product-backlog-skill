@@ -468,6 +468,22 @@ class ExecutionConfigTest(_Project):
         store.save_config(self.path, loaded)
         self.assertEqual(store.load_config(self.path), loaded)
 
+    def test_a_merge_block_with_its_own_classes_and_no_auto_loads(self):
+        # Final review: auto was filled with ["docs", "tests"], and a config
+        # whose classes had no docs class could then not be loaded at all.
+        cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+        cfg["merge"] = {"classes": {"api": ["api/**"]}}
+        self.write(cfg)
+        self.assertEqual(store.load_config(self.path)["merge"],
+                         dict(self.MERGE, classes={"api": ["api/**"]}, auto=["tests"]))
+        cfg["merge"] = {"classes": {"api": ["api/**"], "docs": ["*.md"]}}
+        self.write(cfg)
+        self.assertEqual(store.load_config(self.path)["merge"]["auto"], ["docs", "tests"])
+        cfg["merge"] = {"classes": {"api": ["api/**"]}, "auto": ["docs"]}   # given: checked
+        self.write(cfg)
+        with self.assertRaises(core.BacklogError):
+            store.load_config(self.path)
+
     def test_a_by_complexity_with_only_one_level_is_filled(self):
         cfg = copy.deepcopy(store.DEFAULT_CONFIG)
         cfg["stages"]["build"]["byComplexity"] = {
@@ -524,7 +540,8 @@ class ExecutionConfigTest(_Project):
              + [dict(command, name="c-last", run="x" * 2000, timeoutSeconds=7200)]),
             (("stages", "verify", "commands"), [dict(command, run="pytest -q\t-x")]),
             (("stages", "verify", "testPaths"), []),
-            (("stages", "verify", "hide"), ["h" * 300] * 50),
+            (("stages", "verify", "hide"), ["~/" + "h" * 298] * 50),
+            (("stages", "verify", "hide"), ["~", "~/.aws", "/opt/secrets", "~/a b"]),
             (("stages", "verify", "sandbox"), "off"),
             (("stages", "verify", "timeoutSeconds"), 30),
             (("stages", "verify", "timeoutSeconds"), 14400),
@@ -554,6 +571,10 @@ class ExecutionConfigTest(_Project):
             ("config.git.remote", ("git", "remote"), "a/b"),
             ("config.git.remote", ("git", "remote"), "origin\n"),
             ("config.git.remote", ("git", "remote"), 5),
+            # Final review: git reads these as paths, not as remote names.
+            ("config.git.remote", ("git", "remote"), "."),
+            ("config.git.remote", ("git", "remote"), ".."),
+            ("config.git.remote", ("git", "remote"), "..."),
             ("config.git.branch", ("git", "branch"), "-main"),
             ("config.git.branch", ("git", "branch"), "/main"),
             ("config.git.branch", ("git", "branch"), "a..b"),
@@ -612,6 +633,7 @@ class ExecutionConfigTest(_Project):
             ("config.merge.classes.docs", ("merge", "classes"), {"docs": "docs/**"}),
             ("config.merge.classes.docs", ("merge", "classes"), {"docs": ["x"] * 51}),
             ("config.merge.classes.docs", ("merge", "classes"), {"docs": [5]}),
+            ("config.merge.classes.docs", ("merge", "classes"), {"docs": ["d" * 201]}),
             ("config.merge.auto", ("merge", "auto"), "docs"),
             ("config.merge.auto", ("merge", "auto"), ["docs", "chores"]),
             ("config.merge.auto", ("merge", "auto"), [5]),
@@ -673,6 +695,12 @@ class ExecutionConfigTest(_Project):
              [c, dict(c, run="other")]),
             ("config.stages.verify.commands[0].run", ("stages", "verify", "commands"),
              [dict(c, run="")]),
+            # Final review: a format character (a right-to-left override, a
+            # zero-width space) makes the line read differently from what runs.
+            ("config.stages.verify.commands[0].run", ("stages", "verify", "commands"),
+             [dict(c, run="make test \u202e# x")]),
+            ("config.stages.verify.commands[0].run", ("stages", "verify", "commands"),
+             [dict(c, run="make\u200btest")]),
             ("config.stages.verify.commands[0].run", ("stages", "verify", "commands"),
              [dict(c, run="   ")]),
             ("config.stages.verify.commands[0].run", ("stages", "verify", "commands"),
@@ -703,6 +731,14 @@ class ExecutionConfigTest(_Project):
             ("config.stages.verify.hide", ("stages", "verify", "hide"), ["h"] * 51),
             ("config.stages.verify.hide", ("stages", "verify", "hide"), ["h" * 301]),
             ("config.stages.verify.hide", ("stages", "verify", "hide"), [None]),
+            # Final reviews A (N1) and B: accepted, then every verify pass raised.
+            ("config.stages.verify.hide", ("stages", "verify", "hide"), ["secrets/prod.env"]),
+            ("config.stages.verify.hide", ("stages", "verify", "hide"), ["~x/y"]),
+            ("config.stages.verify.hide", ("stages", "verify", "hide"), ['~/a"b']),
+            ("config.stages.verify.hide", ("stages", "verify", "hide"),
+             ['~/a"b) (allow file-read*) ("x']),
+            ("config.stages.verify.hide", ("stages", "verify", "hide"), ["/a\\b"]),
+            ("config.stages.verify.hide", ("stages", "verify", "hide"), ["/a\x07b"]),
             ("config.stages.verify.timeoutSeconds", ("stages", "verify", "timeoutSeconds"), 29),
             ("config.stages.verify.timeoutSeconds",
              ("stages", "verify", "timeoutSeconds"), 14401),
@@ -1420,6 +1456,45 @@ class EditorRegistryTest(_Machine):
         self.assertEqual(store.editor_ports(), [8765, 9001])
         self.assertFalse(store.unregister_editor(9100))
         self.assertTrue((folder / "9001").exists())
+
+    def hold_folder_lock(self):
+        import fcntl
+        folder = self.machine / "editors"
+        folder.mkdir(parents=True, exist_ok=True)
+        fd = os.open(folder, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+
+    def test_prune_and_write_wait_for_another_editors_registration(self):
+        # Final review: one editor's prune read a dead pid, a second editor
+        # then wrote its own note on that port, and the first removed it.
+        # The folder's flock is held across the prune and the write.
+        import fcntl
+        import threading
+        folder = self.machine / "editors"
+        folder.mkdir(parents=True)
+        (folder / "9001").write_text(f"{self.dead_pid()}\n")
+        fd = self.hold_folder_lock()
+        done = []
+        worker = threading.Thread(target=lambda: done.append(store.register_editor(9100)))
+        worker.start()
+        worker.join(0.4)
+        self.assertEqual(done, [])                      # waiting on the lock
+        self.assertEqual(sorted(os.listdir(folder)), ["9001"])
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        worker.join(10)
+        self.assertEqual(done, [True])
+        self.assertEqual(sorted(os.listdir(folder)), ["9100"])
+
+    def test_a_lock_held_too_long_still_notes_the_port_without_pruning(self):
+        folder = self.machine / "editors"
+        folder.mkdir(parents=True)
+        (folder / "9001").write_text(f"{self.dead_pid()}\n")
+        self.hold_folder_lock()
+        with mock.patch.object(store, "EDITORS_LOCK_SECONDS", 0.2):
+            self.assertTrue(store.register_editor(9100))
+        self.assertEqual(sorted(os.listdir(folder)), ["9001", "9100"])
 
     def test_a_prune_that_fails_does_not_stop_the_note(self):
         with mock.patch.object(store, "_prune_editors", side_effect=RuntimeError("odd")):

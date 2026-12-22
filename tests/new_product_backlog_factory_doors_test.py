@@ -258,6 +258,32 @@ class PathsTest(unittest.TestCase):
         self.assertTrue(doors.path_matches(f"{nfd}/**", f"{nfc}/a/b.md"))
         self.assertTrue(self.hits(f"**/{nfc}/*.sql", f"db/{nfd}/1.sql"))
 
+    def test_a_path_matches_as_the_disk_folds_its_name(self):
+        # Final review B, I-1: APFS folds a name by full Unicode case folding
+        # (U+017F is s, U+FB06 is st, sharp s is ss), which lower() does not.
+        for pattern, path in (("tests/**", "testſ/test_core.py"),
+                              ("AGENTS.md", "AGENTſ.md"),
+                              ("**/AGENTS.md", "sub/AGENTſ.md"),
+                              (".gitattributes", ".gitattributeſ"),
+                              (".husky/**", ".huſky/pre-commit"),
+                              ("Jenkinsfile", "Jenkinſfile"),
+                              ("Jenkinsfile", "Jenkinsﬁle"),
+                              (".mcp.json", ".mcp.jſon"),
+                              ("docs/**", "docſ/x"),
+                              ("stuff/*", "ﬆuff/x"),
+                              ("strasse/**", "straße/x")):
+            with self.subTest(path=path):
+                self.assertTrue(doors.path_matches(pattern, path))
+        # A Greek final sigma folds as a sigma does, and so does a capital.
+        self.assertTrue(doors.path_matches("οσ/**", "ος/a"))
+        self.assertTrue(doors.path_matches("οσ/**", "ΟΣ/a"))
+        self.assertFalse(doors.path_matches("tests/**", "tests_old/x.py"))
+
+    def test_the_fold_is_nfd_then_casefold(self):
+        self.assertEqual(store.fold_name("Café"), store.fold_name("café"))
+        self.assertEqual(store.fold_name("ﬆuff"), "stuff")
+        self.assertEqual(store.fold_name("Σς"), store.fold_name("σσ"))
+
     def test_a_single_star_stays_inside_one_folder(self):
         self.assertTrue(self.hits("src/*.py", "src/a.py"))
         self.assertFalse(self.hits("src/*.py", "src/a/b.py"))

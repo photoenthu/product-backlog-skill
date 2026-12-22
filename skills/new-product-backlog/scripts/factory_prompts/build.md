@@ -102,5 +102,7 @@ Return one JSON object, and nothing else, with these fields:
   - `tried`: what you read and tried before you stopped, 600 characters at most.
 
 `outcome` and `summary` are required; the other fields are optional. No other field is
-allowed. Code checks every field and its length. A result that fails a check is thrown
+allowed. Code checks every field and its length. Every text is plain: no tab, no control
+or formatting character (no directional mark) and no code fence (three backquotes). Only
+`summary` and `tried` may run over several lines. A result that fails a check is thrown
 away.

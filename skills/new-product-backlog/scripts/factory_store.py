@@ -62,6 +62,7 @@ WORK_ENV = "BACKLOG_FACTORY_WORK_DIR"
 TMP_ENV = "BACKLOG_FACTORY_TMP_DIR"
 EDITOR_PORT = 8765          # `backlog.py serve`'s default port
 EDITORS_MAX = 1024          # more entries than this in editors/: the ports are unknown
+EDITORS_LOCK_SECONDS = 5    # register_editor waits this long for the editors folder's flock
 
 VERSION = 1
 MODES = ("off", "report", "on")
@@ -102,13 +103,25 @@ _ISO = "%Y-%m-%dT%H:%M:%SZ"
 
 def one_line(value, limit: int = 64) -> str:
     """`value` as one line of plain text: no control, format or separator
-    character (nothing can move the terminal's cursor or forge a line),
-    spaces collapsed, cut to `limit`. Anything but text is "". Used for every
-    text read from a file or the network before it is printed."""
+    character (nothing can move the terminal's cursor or forge a line) and
+    no lone surrogate (which no UTF-8 file or terminal can take), spaces
+    collapsed, cut to `limit`. Anything but text is "". Used for every text
+    read from a file or the network before it is printed."""
     text = value if isinstance(value, str) else ""
-    text = "".join(" " if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") else c
+    text = "".join(" " if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp", "Cs") else c
                    for c in text)
     return " ".join(text.split())[:limit]
+
+
+def fold_name(text) -> str:
+    """`text` (a path, a name or a pattern) as a disk that ignores case and
+    Unicode form compares it (APFS, macOS's default): NFD, full Unicode case
+    folding, NFD again (casefold can undo a decomposition). Not lower():
+    the disk reads AGENTſ.md as AGENTS.md and straße as strasse. The one
+    fold every comparison of a path with a pattern or with another path
+    uses (factory_doors.path_matches, factory_build, factory_exec). On a disk
+    that does not fold, it protects a little too much, which is accepted."""
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", os.fspath(text)).casefold())
 
 
 DEFAULT_CONFIG = {
@@ -519,9 +532,10 @@ def _validate_git(git) -> list[str]:
     problems: list[str] = []
     remote, branch = git["remote"], git["branch"]
     if not (isinstance(remote, str) and _REMOTE.fullmatch(remote)
-            and not remote.startswith("-")):
+            and not remote.startswith("-") and remote.strip(".")):
+        # Only dots is a path to git ("." is this repository), not a remote.
         problems.append("config.git.remote: must be 1 to 60 letters, digits, '.', '_' or '-', "
-                        "not starting with '-'")
+                        "not starting with '-' and not only dots")
     if not (isinstance(branch, str) and _BRANCH.fullmatch(branch) and ".." not in branch
             and not branch.startswith(("-", "/"))):
         problems.append("config.git.branch: must be 1 to 100 letters, digits, '.', '_', '/' "
@@ -533,7 +547,9 @@ def _validate_git(git) -> list[str]:
 
 def _validate_commands(commands, p: str, most: int) -> list[str]:
     """A list of at most `most` commands, each exactly {name, run,
-    timeoutSeconds}, names unique."""
+    timeoutSeconds}, names unique. A run holds no format character (Cf: a
+    right-to-left override or a zero-width space would make the line the
+    operator reads differ from the one that runs)."""
     if not isinstance(commands, list) or len(commands) > most:
         return [f"{p}: must be a list of at most {most} commands"]
     problems: list[str] = []
@@ -550,9 +566,11 @@ def _validate_commands(commands, p: str, most: int) -> list[str]:
             problems.append(f"{q}.name: {name!r} is used twice")
         else:
             names.add(name)
-        if not (_one_line(command["run"]) and len(command["run"]) <= RUN_MAX):
+        run = command["run"]
+        if not (_one_line(run) and len(run) <= RUN_MAX
+                and not any(unicodedata.category(ch) == "Cf" for ch in run)):
             problems.append(f"{q}.run: must be one non-empty line of at most "
-                            f"{RUN_MAX} characters")
+                            f"{RUN_MAX} characters, with no format character")
         if not _whole(command["timeoutSeconds"], 5, 7200):
             problems.append(f"{q}.timeoutSeconds: must be a whole number from 5 to 7200")
     return problems
@@ -573,9 +591,9 @@ def _validate_merge(merge) -> list[str]:
                         "to lists of patterns")
         classes = None              # auto is then checked for shape only
     for name, patterns in (classes or {}).items():
-        if not _strings(patterns, CLASS_PATTERNS_MAX):
+        if not _strings(patterns, CLASS_PATTERNS_MAX, PATTERN_MAX):
             problems.append(f"config.merge.classes.{name}: must be a list of at most "
-                            f"{CLASS_PATTERNS_MAX} patterns")
+                            f"{CLASS_PATTERNS_MAX} patterns of at most {PATTERN_MAX} characters")
     auto = merge["auto"]
     if not (isinstance(auto, list) and all(
             isinstance(a, str) and (a == "tests" or classes is None or a in classes)
@@ -697,9 +715,16 @@ def _validate_stages(stages) -> list[str]:
         if "testPaths" in keys and not _strings(stage["testPaths"], PATTERNS_MAX, PATTERN_MAX):
             problems.append(f"{p}.testPaths: must be a list of at most {PATTERNS_MAX} "
                             f"patterns of at most {PATTERN_MAX} characters")
-        if "hide" in keys and not _strings(stage["hide"], HIDE_MAX, HIDE_TEXT_MAX):
-            problems.append(f"{p}.hide: must be a list of at most {HIDE_MAX} strings "
-                            f"of at most {HIDE_TEXT_MAX} characters")
+        if "hide" in keys:
+            if not _strings(stage["hide"], HIDE_MAX, HIDE_TEXT_MAX):
+                problems.append(f"{p}.hide: must be a list of at most {HIDE_MAX} strings "
+                                f"of at most {HIDE_TEXT_MAX} characters")
+            else:
+                import factory_exec     # at call time: it imports this module
+                for n, entry in enumerate(stage["hide"]):
+                    why = factory_exec.hide_problem(entry)
+                    if why is not None:
+                        problems.append(f"{p}.hide[{n}]: {why}")
         if "sandbox" in keys and stage["sandbox"] not in SANDBOX_MODES:
             problems.append(f"{p}.sandbox: must be on or off")
     return problems
@@ -818,6 +843,13 @@ def load_config(backlog_path) -> dict:
                 if isinstance(stage, dict):
                     for key, value in defaults.items():
                         stage.setdefault(key, copy.deepcopy(value))
+        merge = cfg["merge"]
+        if isinstance(merge, dict) and "auto" not in merge and isinstance(
+                merge.get("classes"), dict):
+            # The default auto names docs: with classes of its own that hold
+            # no docs class, it would make the config impossible to load.
+            merge["auto"] = [a for a in DEFAULT_CONFIG["merge"]["auto"]
+                             if a == "tests" or a in merge["classes"]]
         for path in FILLED_BLOCKS:
             block, defaults = cfg, DEFAULT_CONFIG
             for key in path:
@@ -1081,19 +1113,22 @@ def register_editor(port) -> bool:
     <machine dir>/editors/<port>, holding the pid, written atomically. The
     command sandbox refuses connections to every port noted here
     (factory_exec.profile). First the notes of editors that are certainly
-    gone are removed (_prune_editors). False, and nothing written, for a
+    gone are removed (_prune_editors), with the folder's flock held across
+    the prune and the write (_lock_editors; not got in time, no prune). False, and nothing written, for a
     port that is not one, in a test process that named no machine folder
     (machine_escaped), or when anything fails. Never raises an Exception."""
     if _port(port) is None or machine_escaped():
         return False
-    tmp = None
+    tmp = fd = None
     try:
         folder = editors_dir()
         folder.mkdir(parents=True, exist_ok=True)
-        try:
-            _prune_editors(folder)
-        except Exception:
-            pass                        # a note left behind closes a port nobody uses
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        if _lock_editors(fd):
+            try:
+                _prune_editors(folder)
+            except Exception:
+                pass                    # a note left behind closes a port nobody uses
         target = folder / str(port)
         tmp = target.with_name(f".{port}.{os.getpid()}.tmp")
         tmp.write_text(f"{os.getpid()}\n", encoding="utf-8")
@@ -1105,7 +1140,32 @@ def register_editor(port) -> bool:
             except Exception:
                 pass
         return False
+    finally:
+        if fd is not None:
+            os.close(fd)                # releases the flock
     return True
+
+
+def _lock_editors(fd) -> bool:
+    """Take the flock on the editors folder (open as `fd`), trying for
+    EDITORS_LOCK_SECONDS. register_editor holds it across its prune and its
+    write: without it, one editor's prune could read a dead pid, a second
+    editor write its own note on that port, and the first remove that note,
+    leaving a live editor's port open to a command. False when it was not
+    got: the caller then writes its note without pruning."""
+    import fcntl
+    import time
+    deadline = time.monotonic() + EDITORS_LOCK_SECONDS
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+        except OSError:
+            return False
 
 
 def unregister_editor(port) -> bool:

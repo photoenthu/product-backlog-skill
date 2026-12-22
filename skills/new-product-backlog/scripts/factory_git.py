@@ -430,6 +430,13 @@ def head_of(root, ref, timeout=30) -> str | None:
     return out if done.returncode == 0 and _HEX40.fullmatch(out) else None
 
 
+def show_prefix(root, timeout=30) -> str:
+    """Where `root` is inside its repository's work tree, as git says it
+    (`rev-parse --show-prefix`): "" at the top level, "app/" below it.
+    GitError when git cannot tell (not a repository, a time-out)."""
+    return run(root, ["rev-parse", "--show-prefix"], timeout=timeout).rstrip("\n")
+
+
 def is_ancestor(root, a, b) -> bool:
     """Whether commit `a` is an ancestor of (or is) `b`."""
     done = _call(root, ["merge-base", "--is-ancestor", "--end-of-options",
@@ -468,15 +475,17 @@ def _guard_remote(root, remote, push=False) -> None:
 
 def fetch_base(root, remote, branch, timeout=FETCH_TIMEOUT) -> str:
     """Fetch `branch` of `remote` into refs/remotes/<remote>/<branch> and
-    return its commit. A credential failure is GitError("auth", ...), as
-    for push; every other failure is GitError("network", ...)."""
+    return its commit, writing no FETCH_HEAD (the operator's is left as it
+    was). A credential failure is GitError("auth", ...), as for push; every
+    other failure is GitError("network", ...)."""
     _guard_remote(root, remote)
     _commit_arg(remote)
     _commit_arg(branch)
     tracking = f"refs/remotes/{remote}/{branch}"
     try:
         run(root, [*NO_MAINTENANCE, "fetch", "--no-tags", "--no-recurse-submodules",
-                   "--end-of-options", remote, f"+refs/heads/{branch}:{tracking}"],
+                   "--no-write-fetch-head", "--end-of-options", remote,
+                   f"+refs/heads/{branch}:{tracking}"],
             timeout=timeout)
     except GitError as e:
         raise GitError("auth" if e.kind == "auth" else "network", e.text) from None

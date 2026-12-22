@@ -210,7 +210,8 @@ def verify_prepare(item, cfg, ctx) -> None:
     ("setup") or a verification command's ("verify") program would not run
     under the profile (factory_workspace.program_problem: a link on PATH
     into a folder the profile closes, named with the folder to add to
-    workspace.read). Raise core.BacklogError (a failed attempt) for a row with
+    workspace.read), or when a hidden path's real path is one a profile
+    cannot name (hide_unnamed, "verify"). Raise core.BacklogError (a failed attempt) for a row with
     no build head, a head that is not a commit of the main repository, or
     an item branch there that is missing or not at that head. Writes
     nothing in ctx["runDir"]."""
@@ -235,6 +236,9 @@ def verify_prepare(item, cfg, ctx) -> None:
     if problem is not None:
         raise NotNow("workspace", problem)
     if cfg["stages"]["verify"]["sandbox"] == "on":
+        problem = hide_unnamed(cfg, root)
+        if problem is not None:
+            raise NotNow("verify", problem)
         # A program the profile would not let run is the sandbox's business,
         # never a failure charged to the build.
         for check, commands in (("setup", cfg["workspace"]["setup"]),
@@ -246,6 +250,25 @@ def verify_prepare(item, cfg, ctx) -> None:
 
 
 # ----------------------------------------------------------------- run ----
+
+HIDE_UNNAMED = ("a path in stages.verify.hide (or the repository's own root) resolves to one a "
+                "sandbox profile cannot name (a double quote, a backslash or a control "
+                "character in its real path): hide the real path instead, or a folder above it")
+
+
+def hide_unnamed(cfg, root) -> str | None:
+    """HIDE_UNNAMED when a hidden path (hidden_paths) is clean as written but
+    its real path is one a profile string cannot hold (fexec._real), else
+    None. The config checks each entry as written; a link can still lead to
+    such a path, and every pass would then fail on it. The text names no
+    path: it can reach a row's lastError."""
+    try:
+        for path in hidden_paths(cfg, root):
+            fexec._real(path)
+    except ValueError:
+        return HIDE_UNNAMED
+    return None
+
 
 def hidden_paths(cfg, root) -> list:
     """What a pass's verification and set-up commands may not read besides
