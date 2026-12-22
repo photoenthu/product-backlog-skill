@@ -759,6 +759,14 @@ class ExecutionStateTest(_Project):
             with self.subTest(bad=bad):
                 self.assertEqual(self.put(sweepNoted=bad)["sweepNoted"], [])
 
+    def test_the_merge_failures_not_yet_understood(self):
+        self.assertEqual(store.EMPTY_STATE["mergeUnclear"], {})
+        kept = {"BL-001": "gh said something new"}
+        self.assertEqual(self.put(mergeUnclear=kept)["mergeUnclear"], kept)
+        for bad in ("x", [1], None, {"BL-001": 5}, {"x": "y"}, {"BL-001": ""}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.put(mergeUnclear=bad)["mergeUnclear"], {})
+
     def test_malformed_records_are_dropped(self):
         behind = {"by": 3, "since": "2026-12-21T10:00:00Z", "reason": "local changes"}
         for bad in ("x", [], 5, {}, dict(behind, by=-1), dict(behind, by=True),

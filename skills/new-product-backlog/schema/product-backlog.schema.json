@@ -347,17 +347,19 @@
                 "state": { "type": "string", "enum": ["local", "open", "merged", "closed"] },
                 "since": { "type": "string" },
                 "branch": { "type": "string", "maxLength": 120 },
+                "base": { "type": "string", "maxLength": 120 },
                 "number": { "type": "integer", "minimum": 0 },
                 "url": { "type": "string", "maxLength": 300 },
                 "head": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
                 "who": { "type": "string", "enum": ["operator", "factory"] },
                 "why": {
-                  "type": "array", "maxItems": 13, "uniqueItems": true,
+                  "type": "array", "maxItems": 18, "uniqueItems": true,
                   "items": {
                     "type": "string",
                     "enum": ["mode", "route", "class", "door", "tests-changed", "escalated",
-                             "tried-to-push", "size", "verify", "review", "checks-timeout",
-                             "taken-over", "refused"]
+                             "tried-to-push", "size", "verify", "review", "tip-moved",
+                             "branch-exists", "base-moved", "checks-missing", "checks-unknown",
+                             "checks-timeout", "taken-over", "refused"]
                   }
                 },
                 "seen": {
@@ -366,13 +368,33 @@
                   "required": ["mergeable", "checks", "failed"],
                   "properties": {
                     "mergeable": { "type": ["string", "null"] },
-                    "checks": { "type": "string", "enum": ["none", "pending", "passed", "failed"] },
+                    "checks": { "type": "string",
+                                "enum": ["none", "pending", "passed", "failed", "unknown"] },
                     "failed": { "type": "array", "maxItems": 10,
-                                "items": { "type": "string", "maxLength": 100 } }
+                                "items": { "type": "string", "maxLength": 100 } },
+                    "unknown": { "type": "array", "maxItems": 10,
+                                 "items": { "type": "string", "maxLength": 100 } }
                   }
                 },
                 "checksSince": { "type": "string" },
-                "mergeAsked": { "type": "string" },
+                "noChecks": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["head", "at"],
+                  "properties": {
+                    "head": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+                    "at": { "type": "string" }
+                  }
+                },
+                "mergeAsked": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["head", "at"],
+                  "properties": {
+                    "head": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+                    "at": { "type": "string" }
+                  }
+                },
                 "takenOver": { "type": "boolean" },
                 "wouldMerge": { "type": "boolean" }
               }

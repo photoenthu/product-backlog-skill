@@ -257,13 +257,20 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         self.assertIs(pr["additionalProperties"], False)
         self.assertEqual(set(pr["required"]), {"state", "since"})
         self.assertEqual(set(pr["properties"]),
-                         {"state", "since", "branch", "number", "url", "head", "who", "why",
-                          "seen", "checksSince", "mergeAsked", "takenOver", "wouldMerge"})
+                         {"state", "since", "branch", "base", "number", "url", "head", "who",
+                          "why", "seen", "checksSince", "noChecks", "mergeAsked", "takenOver",
+                          "wouldMerge"})
         pp = pr["properties"]
         self.assertEqual(pp["state"]["enum"], list(core.PR_STATES))
         self.assertEqual(pp["who"]["enum"], list(core.PR_WHO))
         self.assertEqual(pp["branch"], text(core.BRANCH_MAX))
+        self.assertEqual(pp["base"], text(core.BRANCH_MAX))
         self.assertEqual(pp["url"], text(core.URL_MAX))
+        for key in ("noChecks", "mergeAsked"):
+            self.assertEqual(pp[key], {"type": "object", "additionalProperties": False,
+                                       "required": ["head", "at"],
+                                       "properties": {"head": commit,
+                                                      "at": {"type": "string"}}})
         self.assertEqual(pp["head"], commit)
         self.assertEqual(pp["why"], {"type": "array", "maxItems": len(core.PR_REASONS),
                                      "uniqueItems": True,
@@ -273,9 +280,10 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         self.assertIs(seen["additionalProperties"], False)
         self.assertEqual(set(seen["required"]), {"mergeable", "checks", "failed"})
         self.assertEqual(seen["properties"]["checks"]["enum"], list(core.CHECK_STATES))
-        self.assertEqual(seen["properties"]["failed"],
-                         {"type": "array", "maxItems": core.FAILED_CHECKS_MAX,
-                          "items": text(core.CHECK_NAME_MAX)})
+        for key in ("failed", "unknown"):
+            self.assertEqual(seen["properties"][key],
+                             {"type": "array", "maxItems": core.FAILED_CHECKS_MAX,
+                              "items": text(core.CHECK_NAME_MAX)})
 
         rework = props["rework"]
         self.assertIs(rework["additionalProperties"], False)

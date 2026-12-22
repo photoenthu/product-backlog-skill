@@ -210,6 +210,7 @@ EMPTY_STATE = {
     "mainBehind": None,        # {"by", "since", "reason"}: local main is behind the remote
     "mergeError": None,        # {"reason", "since"}: the last failure to reach the remote
     "sweepNoted": [],          # the work-folder sweep's problems already logged
+    "mergeUnclear": {},        # {item id: text}: a gh pr merge failure not yet understood
     # {stage: {"check", "detail", "since", "seen", "item"}}: a stage whose
     # prepare said not now, set aside for its tick. `since` is when the reason
     # began, `seen` when a prepare last gave it. Cleared when its prepare
@@ -915,6 +916,11 @@ def load_state(backlog_path, strict: bool = False) -> dict:
     noted = state["sweepNoted"]
     if not (isinstance(noted, list) and all(isinstance(n, str) for n in noted)):
         state["sweepNoted"] = []
+    unclear = state["mergeUnclear"]
+    if not (isinstance(unclear, dict) and all(
+            isinstance(k, str) and core.ID_RE.fullmatch(k) and isinstance(v, str) and v
+            for k, v in unclear.items())):
+        state["mergeUnclear"] = {}
     error = state["mergeError"]
     if not (isinstance(error, dict) and isinstance(error.get("reason"), str)
             and isinstance(error.get("since"), str)):

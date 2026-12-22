@@ -794,3 +794,57 @@ holds.
 22. **Stated limit:** a set-up command running during `prepare` has no run record. A tick
     that dies there leaves the command to its own time limit.
 23. **A re-groom clears the build, verify, review and rework records and keeps `pr`.**
+
+## Settled while building
+
+Written on 2026-12-22, from the review of the merge stage. Where an item differs from the
+text above, the item holds.
+
+24. **The intent comes before the merge.** Before `gh pr merge`, the launcher saves
+    `pr.mergeAsked` (the head and the time) under the write lock. It saves it only if the
+    item is still at `merge` since the same moment, `pr.head` is the head just seen, and
+    the row as it is now still decides to merge. A refused save means no call and no
+    event. The stop switch is read again after the save. A merged pull request whose head
+    is `mergeAsked.head` was merged by the factory; any other was merged by the operator.
+    An intent from an earlier tick whose pull request is still open is cleared by the next
+    decision, which may ask again: `--match-head-commit` keeps that safe. A merge call that
+    fails after the intent was saved leaves it, and the next tick clears it the same way.
+25. **A check passes by allow-list.** `SUCCESS`, `NEUTRAL` and `SKIPPED` pass, and so does a
+    status whose state is `SUCCESS`. The known in-progress values wait. Any other value, or
+    an entry of any other shape, makes the checks `unknown`. `unknown` never merges: it
+    waits like a pending check, and after `merge.checksWaitMinutes` the pull request is a
+    person's (`checks-unknown`), with the check and its value on the row.
+26. **The launcher merges only a pull request it opened, where it opened it.** The base the
+    pull request was opened against is kept as `pr.base`. A pull request whose base is not
+    `pr.base`, that comes from another repository, or that is a draft, is taken over. A
+    pull request from another repository is never adopted by `gh pr list`.
+27. **No checks is merged only when it is settled.** The pull request must be open at least
+    10 minutes, and two readings in two ticks must show no checks on the same head
+    (`pr.noChecks` keeps the first). If the head's tree holds a workflow file
+    (`.github/workflows/*.yml` or `*.yaml`), no checks waits like a pending check, and
+    then the pull request is a person's (`checks-missing`).
+28. **Text in a pull request is made safe in full.** `&` is written `&amp;` first, so no
+    character reference survives. Links (`://`, `www.`), `GH-12` and Markdown are broken
+    or escaped, and no text a model or the operator wrote starts a line. A title gets the
+    zero-width spaces only: GitHub shows a title as plain text.
+29. **A base that moved is a person's to merge.** When the base branch's tip is not the
+    commit the build started from, the merged tree was never verified, so the reason is
+    `base-moved`. A later sub-project may verify again on the new base instead.
+30. **A gh failure is sorted by what it says.** A 5xx, a rate limit or "something went
+    wrong" is transient: a merge is asked again on a later tick, and a read ends the step
+    for the tick. Only an answer about the pull request (not mergeable, a required check
+    or review, a protected branch, a rule, a draft) makes a merge `refused`. A merge
+    failure nobody can classify is transient the first time and `refused` when it comes
+    again on a later tick. On a read it is always transient.
+31. **A push the row cannot make is the operator's, once.** A branch tip that is not the
+    reviewed head is `tip-moved`. A branch of that name that is already on GitHub, when
+    the row has pushed nothing, is `branch-exists`; one moved since the last push is
+    `taken-over`. The row says so, and the launcher does not try again until a rebuild.
+32. **The class `tests` is a new test file by its own name.** It is an added file under
+    `stages.verify.testPaths` whose last segment matches `test_*.py`, `*_test.*`,
+    `*.test.*` or `*.spec.*`. A `conftest.py`, an `__init__.py`, a runner, a tool's
+    configuration or a fixture loader is not.
+33. **Local `main` that was not brought up to date stays marked behind.** Another branch
+    checked out, `git.sync` off, a stop or a failure after a merge all leave `mainBehind`
+    set, and a later tick tries again.
+34. **A triage record with no `door` key counts as a door**, as a build record does.

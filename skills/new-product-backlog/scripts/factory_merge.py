@@ -14,30 +14,39 @@ Otherwise the pull request is the operator's, and the row says why.
               review stage calls it);
   safe, title, body   the pull request's text, built from validated fields
               only: every text a model or the operator wrote goes through
-              safe, so it cannot notify anyone, link an issue, or carry
-              HTML, a line break, a control character or an absolute path;
+              safe, so it cannot notify anyone, link an issue or a page,
+              carry HTML or Markdown, start a line, or carry a line break,
+              a control character or an absolute path;
   push_and_open   the network part of opening: the push and gh;
   record_open the row write after it (the caller holds the write lock);
   view, decide    what GitHub says about an open pull request, and what
               the launcher does about it (decide is pure);
+  gh_class    whether a gh failure is GitHub's (transient), an answer
+              about this pull request (refused), or not understood;
   tick_step   the step itself.
 
-Merge only what was reviewed. The commit pushed is the row's reviewed head,
-which must be the build's head, the head verification passed on, and the
-tip of the item's branch in the main repository; anything else is refused
-and nothing is pushed. A pull request whose head on GitHub is not the one
-the launcher pushed has been taken over: from then on only its merge or
-its close is acted on.
+Merge only what was reviewed, where it was opened, as it was just seen. The
+commit pushed is the row's reviewed head, which must be the build's head,
+the head verification passed on, and the tip of the item's branch in the
+main repository; anything else is the operator's (tip-moved) and nothing is
+pushed. A pull request whose head on GitHub is not the one the launcher
+pushed, whose base is not the branch it was opened against, that comes
+from another repository, or that is a draft, has been taken over: from
+then on only its merge or its close is acted on. Before `gh pr merge` the
+intent (pr.mergeAsked: the head and the time) is saved on the row under
+the write lock, after checking that the row is as it was when GitHub was
+read and still decides to merge; a refused save means no call.
 
 No network call (a push, a fetch, gh) is made while the write lock is held:
 each row write takes core.write_lock once, outermost, after the call, and
 first checks that the item is still at merge since the same moment. A row
 that moved meanwhile is left as it is. A failure to reach GitHub or the
-remote (TRANSPORT) changes no row, is recorded as state["mergeError"] with
-one merge-failed event when its reason changes, and ends the step; it is
-never an attempt. Any other git or gh failure belongs to its item: the item
-is left as it is, the reason is recorded the same way, and the step goes on
-with the next item. A step that met no failure clears mergeError.
+remote (TRANSPORT, and what gh_class calls transient or does not
+understand when reading) changes no row, is recorded as state["mergeError"]
+with one merge-failed event when its reason changes, and ends the step; it
+is never an attempt. Any other git or gh failure belongs to its item: the
+item is left as it is, the reason is recorded the same way, and the step
+goes on with the next item. A step that met no failure clears mergeError.
 
 This module must not import factory.py at load (factory.py imports it); it
 takes _entered, _merged and _parked from it inside the functions that need
@@ -46,6 +55,7 @@ them.
 from __future__ import annotations
 
 import copy
+import fnmatch
 import json
 import re
 from datetime import timedelta
@@ -65,14 +75,23 @@ import factory_workspace as ws
 
 UNCLASSED = "(none)"            # build.classes for a path in no class: never a class name
 TESTS_CLASS = "tests"
+# The class tests is an added file under testPaths whose own name says it is
+# a test (matched on the last segment, case as written): not a conftest.py,
+# an __init__.py, a runner, a tool's configuration or a fixture loader.
+TEST_NAMES = ("test_*.py", "*_test.*", "*.test.*", "*.spec.*")
 GATES = core.PR_REASONS[:10]    # mode ... review: what gates() can say
-STICKY = ("checks-timeout", "refused")     # once said, kept for as long as the pull request is open
+# Once said, kept for as long as the pull request is open.
+STICKY = ("checks-missing", "checks-unknown", "checks-timeout", "refused")
+# A local record that carries one of these is the operator's: not pushed again.
+HELD_LOCAL = ("tip-moved", "branch-exists", "taken-over")
 TRANSPORT = ("network", "timeout", "auth", "missing")   # not the item's fault: mergeError
 STEP_ITEMS = 10                 # items at merge looked at in one step, oldest first
+NO_CHECKS_SETTLE_MINUTES = 10   # a pull request with no checks is this old before a merge
+WORKFLOWS = ".github/workflows"
 TITLE_MAX = 120
 BODY_MAX = 60_000
 NAME_MAX = 100                  # a check's or a command's name, a door's name, in the text
-ZWSP = "\u200b"                 # put after @ and after # before a digit
+ZWSP = "​"                 # breaks a mention, a reference and a link
 GH_TIMEOUT = 60
 MERGE_TIMEOUT = 120
 LEFT_MAX = 20                   # workspace-leftover lines in one event
@@ -80,13 +99,56 @@ NOTED_MAX = 50                  # sweep problems remembered
 CLOSED_REASON = "the pull request was closed without merging"
 NOT_GITHUB = "the remote is not a GitHub repository"
 UNDONE = "could not undo it"    # factory_git: the factory's own merge was left in progress
-VIEW_FIELDS = "state,mergeable,headRefOid,statusCheckRollup,url"
+NOT_SYNCED = "main was not brought up to date"
+# Field names checked against the strings of gh 2.x on 2026-12-22 (offline,
+# without running it); the real answers are a hand trial.
+VIEW_FIELDS = ("state,mergeable,headRefOid,baseRefName,baseRefOid,isCrossRepository,isDraft,"
+               "statusCheckRollup,url")
+LIST_FIELDS = "number,url,isCrossRepository"
 GH_STATES = ("OPEN", "CLOSED", "MERGED")
 MERGEABLE = ("MERGEABLE", "CONFLICTING", "UNKNOWN")
+# statusCheckRollup, by allow-list: anything else is `unknown`, which never merges.
+PASSED_CONCLUSIONS = ("SUCCESS", "NEUTRAL", "SKIPPED")
 FAILED_CONCLUSIONS = ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE")
+PENDING_STATUSES = ("QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED", "EXPECTED")
+PASSED_STATES = ("SUCCESS",)
 FAILED_STATES = ("FAILURE", "ERROR")
 PENDING_STATES = ("PENDING", "EXPECTED")
+# What a body line may start with: everything else would be free text.
+LINE_STARTS = ("## ", "- ", "Summary: ", "Verdict: ", "Reason: ", "Verification ",
+               "Not shown to the reviewer", "None.", "Built by the backlog factory")
 _HEX40 = re.compile(r"[0-9a-f]{40}")
+# git's words for a push the remote branch's position refused.
+_NOT_FAST_FORWARD = re.compile(r"\((fetch first|non-fast-forward|stale info)\)")
+# gh's failures, by what it said. Transient: GitHub could not answer now.
+_GH_TRANSIENT = re.compile(
+    r"\bHTTP 5\d\d\b|\b5\d\d (Bad Gateway|Service Unavailable|Gateway Time-?out|"
+    r"Internal Server Error)|something went wrong|rate limit|abuse detection|"
+    r"submitted too quickly|try again later|timed out|timeout|unexpected EOF", re.I)
+# An answer about this pull request.
+_GH_REFUSED = re.compile(
+    r"not mergeable|merge conflict|required status check|status checks? (is|are) "
+    r"(required|expected)|review(s)? (is |are )?required|approving review|changes requested|"
+    r"protected branch|branch protection|repository rule|rule violation|"
+    r"(base|head) branch was modified|head (commit|sha|ref)\b.*(match|modified|changed)|"
+    r"expected head|still a draft|is a draft|in draft|merge method|not allowed|not permitted|"
+    r"base branch policy|already merged|merge queue|could not resolve to a pullrequest|"
+    r"no pull requests? found|hook declined|\bHTTP 4(0[0-9]|2[0-9])\b", re.I)
+
+
+class TipMoved(fgit.GitError):
+    """The item's branch in the main repository is not at the reviewed head."""
+
+
+class BranchMoved(fgit.GitError):
+    """The push was refused because the branch on the remote is not where
+    the row says (no pr.head: someone else's branch of that name; with it:
+    moved since the last push)."""
+
+
+class Unreachable(fgit.GhError):
+    """gh failed in a way that is not an answer about this pull request: the
+    step ends for this tick (gh_class)."""
 
 
 def _obj(item) -> dict:
@@ -112,15 +174,32 @@ def _ordered(reasons) -> list:
     return [r for r in core.PR_REASONS if r in set(reasons)]
 
 
+def _reading(value):
+    """A {head, at} record (pr.noChecks, pr.mergeAsked) and its time, else
+    (None, None)."""
+    if not (isinstance(value, dict) and _commit(value.get("head"))):
+        return None, None
+    try:
+        return value, store.parse_iso(value.get("at"))
+    except (TypeError, ValueError):
+        return None, None
+
+
 # ------------------------------------------------------------ the gates ----
+
+def _test_file(path) -> bool:
+    name = path.rsplit("/", 1)[-1] if isinstance(path, str) else ""
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in TEST_NAMES)
+
 
 def path_class(path, status, cfg) -> str | None:
     """The auto-merge class of one changed path: `tests` for a file the
-    change adds (status "A") under stages.verify.testPaths; else the first
-    class of merge.classes one of whose patterns matches; else None. A test
-    that existed and changed is never `tests`."""
-    if status == "A" and any(doors.path_matches(p, path)
-                             for p in cfg["stages"]["verify"]["testPaths"]):
+    change adds (status "A") under stages.verify.testPaths whose own name
+    is a test file's (TEST_NAMES); else the first class of merge.classes
+    one of whose patterns matches; else None. A test that existed and
+    changed is never `tests`."""
+    if status == "A" and _test_file(path) and any(
+            doors.path_matches(p, path) for p in cfg["stages"]["verify"]["testPaths"]):
         return TESTS_CLASS
     for name, patterns in cfg["merge"]["classes"].items():
         if any(doors.path_matches(p, path) for p in patterns or []):
@@ -146,7 +225,7 @@ def gates(item, cfg) -> list:
     if not (isinstance(classes, list) and classes
             and all(isinstance(c, str) and c in limits["auto"] for c in classes)):
         found.append("class")
-    if "door" not in built or built.get("door") or triage.get("door"):
+    if "door" not in built or built.get("door") or "door" not in triage or triage.get("door"):
         found.append("door")
     if built.get("testsChanged") != []:
         found.append("tests-changed")
@@ -176,10 +255,10 @@ def first_record(item, cfg, now) -> dict:
     (the reviewed head is not on GitHub yet), on the item's branch, unless
     the row's record is open and already carries the reviewed head. A
     record the row holds keeps its head (the lease of the next push) unless
-    its pull request was merged, and its number and address while it was
-    open or waiting to be pushed again, so a rebuild goes back onto its own
-    pull request. Either way `why` is gates(item, cfg), and `who` is
-    `factory` when it is empty."""
+    its pull request was merged, and its number, address and base while it
+    was open or waiting to be pushed again, so a rebuild goes back onto its
+    own pull request. Nothing of an earlier watch is kept. Either way `why`
+    is gates(item, cfg), and `who` is `factory` when it is empty."""
     obj = _obj(item)
     old = _rec(obj, "pr")
     record = {"state": "local", "since": store.iso(now), "branch": ws.branch_name(item)}
@@ -187,7 +266,7 @@ def first_record(item, cfg, now) -> dict:
     if state in ("open", "local", "closed") and _commit(old.get("head")):
         record["head"] = old["head"]
     if state in ("open", "local"):
-        for key in ("number", "url"):
+        for key in ("base", "number", "url"):
             if key in old:
                 record[key] = old[key]
         if state == "open" and record.get("head") == _rec(obj, "reviewed").get("head") \
@@ -201,22 +280,64 @@ def first_record(item, cfg, now) -> dict:
 
 # ------------------------------------------------------------- the text ----
 
-def safe(text, limit) -> str:
+_HTML = {"&": "&amp;", "<": "&lt;", ">": "&gt;"}
+_MARKDOWN = set("\\`*_~|[]!")         # backslash-escaped wherever they are
+_LEADING = set("#-+=")                # backslash-escaped at the start of a text
+_ORDERED = re.compile(r"\d+[.)]")     # 1. or 1) at the start: a list
+
+
+def _pieces(line, markdown) -> list:
+    """What safe writes for each character of `line`, one string each, so a
+    cut never splits one."""
+    ordered = _ORDERED.match(line) if markdown else None
+    out = []
+    for i, c in enumerate(line):
+        nxt = line[i + 1] if i + 1 < len(line) else ""
+        if markdown and c in _HTML:
+            piece = _HTML[c]
+        elif markdown and (c in _MARKDOWN or (i == 0 and c in _LEADING)
+                           or (ordered and i == ordered.end() - 1)):
+            piece = "\\" + c
+        else:
+            piece = c
+        if c == "@" or (c == "#" and nxt.isdigit()) or (c == ":" and line[i + 1:i + 3] == "//"):
+            piece += ZWSP               # a mention, an issue, a link
+        elif c == "." and line[max(0, i - 3):i].lower() == "www":
+            piece = ZWSP + piece        # www.x: a link
+        elif c == "-" and line[max(0, i - 2):i].lower() == "gh" and nxt.isdigit():
+            piece = ZWSP + piece        # GH-12: an issue
+        out.append(piece)
+    return out
+
+
+def safe(text, limit, markdown=True) -> str:
     """`text` as one plain line (factory_notify.plain: no control or format
-    character, no line break, an absolute path cut to its last segment), a
-    zero-width space after every @ and after a # that a digit follows, and <
-    as &lt;, cut to `limit` characters. In a pull request an @name notifies
-    whoever it names and a #12 links whatever it numbers."""
-    line = notify.plain(text, limit).replace("<", "&lt;").replace("@", "@" + ZWSP)
-    line = re.sub(r"#(?=[0-9])", "#" + ZWSP, line)
-    if len(line) <= limit:
-        return line
-    return line[:max(0, limit - 3)].rstrip() + "..."
+    character, no line break, an absolute path cut to its last segment),
+    made harmless on GitHub, cut to `limit` characters. A zero-width space
+    after every @, after a # that a digit follows and after the : of ://,
+    and before the . of www. and the - of GH- before a digit: no mention,
+    no issue reference (none closes an issue), no link and no image. With
+    `markdown` (a pull request's body), & < > are written as &amp; &lt;
+    &gt; (no tag, no character reference), each of \\ ` * _ ~ | [ ] ! with
+    a backslash, and a # - + = or the . or ) of a number that starts the
+    text with a backslash, so it starts no heading, list or quote. Without
+    (a title, which GitHub shows as plain text) only the zero-width spaces
+    are added. A cut keeps whole characters' writings and ends "..."."""
+    pieces = _pieces(notify.plain(text, limit), markdown)
+    if sum(len(p) for p in pieces) <= limit:
+        return "".join(pieces)
+    out, used, room = [], 0, max(0, limit - 3)
+    for piece in pieces:
+        if used + len(piece) > room:
+            break
+        out.append(piece)
+        used += len(piece)
+    return "".join(out).rstrip() + "..."
 
 
 def title(item) -> str:
-    """`<id>: <name>`, made safe, at most TITLE_MAX characters."""
-    return safe(f"{item.get('id')}: {item.get('name') or ''}", TITLE_MAX)
+    """`<id>: <name>`, made safe for a title, at most TITLE_MAX characters."""
+    return safe(f"{item.get('id')}: {item.get('name') or ''}", TITLE_MAX, markdown=False)
 
 
 def _list(value) -> list:
@@ -253,11 +374,14 @@ def body(item) -> str:
     verification command and whether it passed (never its output), the
     review, the flags in plain words, what was left out on purpose, and a
     last line naming the item. Every text anyone but this code wrote goes
-    through safe. At most BODY_MAX characters."""
+    through safe, and follows a label this code wrote on the same line or
+    sits in a list item it wrote (LINE_STARTS). At most BODY_MAX
+    characters, cut at the end of a line."""
     obj = _obj(item)
     built, triage = _rec(obj, "build"), _rec(obj, "triage")
     verified, reviewed = _rec(obj, "verify"), _rec(obj, "reviewed")
-    out = [safe(built.get("summary") or "The build gave no summary.", core.SUMMARY_MAX), ""]
+    out = ["Summary: " + safe(built.get("summary") or "The build gave no summary.",
+                              core.SUMMARY_MAX), ""]
     out += _section("Choices the build made", [
         f"- {safe(c.get('question'), core.QUESTION_MAX)}: {safe(c.get('choice'), core.CHOICE_MAX)}"
         f". Why: {safe(c.get('why'), core.WHY_MAX)}" for c in _list(built.get("choices"))])
@@ -286,8 +410,9 @@ def body(item) -> str:
         checked.append("- The existing tests this change edits, run as they were before it: "
                        + ("passed" if verified["baseTests"] == "pass" else "failed"))
     out += _section("Verification", checked)
-    said = [f"Verdict: {safe(reviewed.get('verdict') or 'none', 20)}.",
-            safe(reviewed.get("reason") or "", core.REVIEWED_REASON_MAX)]
+    said = [f"Verdict: {safe(reviewed.get('verdict') or 'none', 20)}."]
+    if reviewed.get("reason"):
+        said.append("Reason: " + safe(reviewed["reason"], core.REVIEWED_REASON_MAX))
     for finding in _list(reviewed.get("findings")):
         line = finding.get("line")
         where = safe(finding.get("file"), core.PATH_MAX) + (f":{line}" if _whole(line) else "")
@@ -297,7 +422,7 @@ def body(item) -> str:
     if withheld:
         said.append("Not shown to the reviewer, so a person merges this:")
         said += [f"- {safe(w, core.WITHHELD_TEXT_MAX)}" for w in withheld]
-    out += _section("Review", [s for s in said if s])
+    out += _section("Review", said)
     flags = []
     door = triage.get("door") or built.get("door")
     if isinstance(door, dict):
@@ -317,8 +442,34 @@ def body(item) -> str:
     last = f"Built by the backlog factory from {safe(item.get('id'), 20)}."
     text = "\n".join(out + [last])      # out ends with an empty line: a paragraph of its own
     if len(text) > BODY_MAX:
-        text = text[:BODY_MAX - len(last) - 2] + "\n\n" + last
+        kept = text[:BODY_MAX - len(last) - 2]
+        text = kept[:max(0, kept.rfind("\n"))] + "\n\n" + last    # whole lines only
     return text
+
+
+# ------------------------------------------------------------ gh itself ----
+
+def gh_class(error) -> str:
+    """`transient` (GitHub could not answer now: a transport kind, a 5xx, a
+    rate limit, "something went wrong"), `refused` (an answer about this
+    pull request: not mergeable, a required check or review, a protected
+    branch, a rule, a draft, a head that moved, a 4xx), or `unclear`."""
+    if error.kind in TRANSPORT or _GH_TRANSIENT.search(error.text):
+        return "transient"
+    if _GH_REFUSED.search(error.text):
+        return "refused"
+    return "unclear"
+
+
+def _gh(args, timeout=GH_TIMEOUT, input=None) -> str:
+    """fgit.gh for reading and opening. Anything but an answer about the
+    pull request is Unreachable: the step ends, and nothing is the item's."""
+    try:
+        return fgit.gh(args, timeout=timeout, input=input)
+    except fgit.GhError as e:
+        if gh_class(e) != "refused":
+            raise Unreachable(e.kind, e.text) from None
+        raise
 
 
 # ------------------------------------------------------- opening, by gh ----
@@ -335,7 +486,8 @@ def _pushable(root, item) -> tuple:
     """(head, branch) of an item that may be pushed: at merge, built, its
     verify record passed on the build's head, its review of that head
     passed or escalated, and its branch in the main repository at that
-    head. Else GitError("refused", ...): nothing is pushed."""
+    head. Else GitError("refused", ...), TipMoved for the last: nothing is
+    pushed."""
     obj = _obj(item)
     built, verified, reviewed = _rec(obj, "build"), _rec(obj, "verify"), _rec(obj, "reviewed")
     head = built.get("head")
@@ -353,8 +505,8 @@ def _pushable(root, item) -> tuple:
                                        "nothing is pushed") from None
     tip = fgit.head_of(root, f"refs/heads/{branch}")
     if tip != head:
-        raise fgit.GitError("refused", f"the branch {branch} is not at the reviewed commit "
-                                       f"{head[:12]}: nothing is pushed")
+        raise TipMoved("refused", f"the branch {branch} is not at the reviewed commit "
+                                  f"{head[:12]}: nothing is pushed")
     return head, branch
 
 
@@ -374,14 +526,18 @@ def _pr_fact(entry) -> bool:
 
 
 def _open_one(repo, branch):
-    """{"number", "url"} of an open pull request from `branch`, else None."""
-    out = fgit.gh(["pr", "list", "--repo", repo, "--head", branch, "--state", "open",
-                   "--json", "number,url"], timeout=GH_TIMEOUT)
+    """{"number", "url"} of an open pull request from `branch` of this
+    repository, else None. One from another repository (a fork's branch of
+    the same name), or one gh does not say is from this one, is never
+    adopted."""
+    out = _gh(["pr", "list", "--repo", repo, "--head", branch, "--state", "open",
+               "--json", LIST_FIELDS])
     found = _json(out, "gh pr list")
     if not (isinstance(found, list) and all(_pr_fact(entry) for entry in found)):
         raise fgit.GhError("other", "gh pr list gave an answer that is not a list of "
                                     "pull requests")
-    return {"number": found[0]["number"], "url": found[0]["url"]} if found else None
+    ours = [entry for entry in found if entry.get("isCrossRepository") is False]
+    return {"number": ours[0]["number"], "url": ours[0]["url"]} if ours else None
 
 
 def push_and_open(backlog_path, item, cfg) -> dict:
@@ -389,38 +545,46 @@ def push_and_open(backlog_path, item, cfg) -> dict:
     lease pr.head when one was pushed before), then update the open pull
     request from that branch, or create one against git.branch. Takes no
     lock: the network part. Every gh call names --repo, so gh never runs
-    git in the main repository. Returns {"number", "url", "head"}. Raises
-    GitError (GhError for gh): kind other with NOT_GITHUB for a remote not
-    on GitHub, refused for a row or a branch that may not be pushed."""
+    git in the main repository. Returns {"number", "url", "head", "base"}.
+    Raises GitError (GhError for gh): kind other with NOT_GITHUB for a
+    remote not on GitHub; refused for a row or a branch that may not be
+    pushed (TipMoved: the branch is not at the reviewed head; BranchMoved:
+    the remote's branch is not where the row says); Unreachable when gh
+    could not be answered."""
     root = stages.project_root(Path(backlog_path).resolve())
     repo = _repo(root, cfg)
     head, branch = _pushable(root, item)
     lease = _rec(_obj(item), "pr").get("head")
-    fgit.push(root, cfg["git"]["remote"], branch, lease=lease if _commit(lease) else None,
-              commit=head)
+    try:
+        fgit.push(root, cfg["git"]["remote"], branch, lease=lease if _commit(lease) else None,
+                  commit=head)
+    except fgit.GitError as e:
+        if e.kind == "refused" and _NOT_FAST_FORWARD.search(e.text):
+            raise BranchMoved(e.kind, e.text) from None
+        raise
     found = _open_one(repo, branch)
     text = body(item)
     if found is not None:
-        fgit.gh(["pr", "edit", str(found["number"]), "--repo", repo, "--title", title(item),
-                 "--body-file", "-"], timeout=GH_TIMEOUT, input=text)
+        _gh(["pr", "edit", str(found["number"]), "--repo", repo, "--title", title(item),
+             "--body-file", "-"], input=text)
     else:
-        fgit.gh(["pr", "create", "--repo", repo, "--base", cfg["git"]["branch"],
-                 "--head", branch, "--title", title(item), "--body-file", "-"],
-                timeout=GH_TIMEOUT, input=text)
+        _gh(["pr", "create", "--repo", repo, "--base", cfg["git"]["branch"],
+             "--head", branch, "--title", title(item), "--body-file", "-"], input=text)
         found = _open_one(repo, branch)
         if found is None:
             raise fgit.GhError("other", "gh pr create left no open pull request")
-    return {"number": found["number"], "url": found["url"], "head": head}
+    return {"number": found["number"], "url": found["url"], "head": head,
+            "base": cfg["git"]["branch"]}
 
 
-WATCH_KEYS = ("seen", "checksSince", "mergeAsked", "takenOver", "wouldMerge")
+WATCH_KEYS = ("seen", "checksSince", "noChecks", "mergeAsked", "takenOver", "wouldMerge")
 
 
 def record_open(backlog_path, item_id, facts, now, since=None) -> dict:
     """Write the pull request push_and_open opened: pr.state open, since now,
-    with its number, address and head, and nothing of an earlier watch. The
-    caller holds core.write_lock. intake.Changed when the item is gone, is
-    no longer at merge, or (with `since`) has another stageSince."""
+    with its number, address, head and base, and nothing of an earlier
+    watch. The caller holds core.write_lock. intake.Changed when the item is
+    gone, is no longer at merge, or (with `since`) has another stageSince."""
     path = Path(backlog_path).resolve()
     data = core.load(path)
     try:
@@ -432,7 +596,7 @@ def record_open(backlog_path, item_id, facts, now, since=None) -> dict:
         raise intake.Changed(f"{item_id} has moved since: nothing was written")
     pr = {k: v for k, v in _rec(obj, "pr").items() if k not in WATCH_KEYS}
     pr.update(state="open", since=store.iso(now), branch=pr.get("branch") or ws.branch_name(item),
-              number=facts["number"], url=facts["url"], head=facts["head"])
+              base=facts["base"], number=facts["number"], url=facts["url"], head=facts["head"])
     core.set_factory(data, item_id, dict(obj, pr=pr))
     core.save(path, data)
     return {"item": item_id, "line": f"factory: {item_id} pull request #{facts['number']} opened",
@@ -441,74 +605,166 @@ def record_open(backlog_path, item_id, facts, now, since=None) -> dict:
 
 # --------------------------------------------------------- watching one ----
 
-def _check(entry) -> str:
-    """`failed`, `pending` or `passed` for one entry of statusCheckRollup (a
-    CheckRun's status and conclusion, a StatusContext's state). An entry
-    with none of the three, or that is not an object, is pending."""
-    if not isinstance(entry, dict):
-        return "pending"
-    conclusion = entry.get("conclusion") or None
-    state, status = entry.get("state"), entry.get("status")
-    if conclusion in FAILED_CONCLUSIONS or state in FAILED_STATES:
+def _run_verdict(status, conclusion) -> str:
+    if conclusion is None or conclusion == "":
+        return "pending" if status in PENDING_STATUSES else "unknown"
+    if not isinstance(conclusion, str):
+        return "unknown"
+    if conclusion in FAILED_CONCLUSIONS:
         return "failed"
-    if (status is not None and status != "COMPLETED" and conclusion is None) \
-            or state in PENDING_STATES:
-        return "pending"
-    if status is None and state is None and conclusion is None:
-        return "pending"
-    return "passed"
+    if conclusion in PASSED_CONCLUSIONS and status in (None, "", "COMPLETED"):
+        return "passed"
+    return "unknown"
+
+
+def _check(entry) -> str:
+    """`passed`, `failed`, `pending` or `unknown` for one entry of
+    statusCheckRollup: a CheckRun (its status and conclusion) or a
+    StatusContext (its state), by __typename or, without one, by its keys.
+    Only the values named here pass, fail or wait; any other value, and an
+    entry of any other shape, is unknown."""
+    if not isinstance(entry, dict):
+        return "unknown"
+    kind = entry.get("__typename")
+    run = "status" in entry or "conclusion" in entry
+    context = "state" in entry
+    if kind == "CheckRun" or (kind is None and run and not context):
+        if not run:
+            return "unknown"
+        return _run_verdict(entry.get("status"), entry.get("conclusion"))
+    if kind == "StatusContext" or (kind is None and context and not run):
+        if not context or run:
+            return "unknown"
+        state = entry.get("state")
+        if not isinstance(state, str):
+            return "unknown"
+        if state in PASSED_STATES:
+            return "passed"
+        if state in FAILED_STATES:
+            return "failed"
+        return "pending" if state in PENDING_STATES else "unknown"
+    return "unknown"
+
+
+def _name(entry) -> str:
+    name = entry.get("name") or entry.get("context") if isinstance(entry, dict) else None
+    return name if isinstance(name, str) and name.strip() else "a check"
+
+
+def _value(entry) -> str:
+    if not isinstance(entry, dict):
+        return json.dumps(entry)[:40]
+    for key in ("conclusion", "state", "status"):
+        value = entry.get(key)
+        if value not in (None, ""):
+            return value if isinstance(value, str) else json.dumps(value)[:40]
+    return "no result"
 
 
 def view(slug, number) -> dict:
     """What GitHub says about pull request `number`: {"state" (OPEN, CLOSED
     or MERGED), "mergeable" (MERGEABLE, CONFLICTING, UNKNOWN or None),
-    "head", "checks" (none, pending, passed or failed), "failed" (the names
-    of the failed checks, at most core.FAILED_CHECKS_MAX, each one line)}.
-    GhError("other") for an answer it does not understand."""
-    out = fgit.gh(["pr", "view", str(number), "--repo", slug, "--json", VIEW_FIELDS],
-                  timeout=GH_TIMEOUT)
+    "head", "base" (its base branch's name), "baseOid" (that branch's
+    commit), "cross" (from another repository), "draft" (each None when it
+    cannot be read), "checks" (none, pending, passed, failed or unknown),
+    "failed" (the failed checks' names) and "unknown" (each check whose
+    value is not known, as "<name>: <value>", made safe), each list at most
+    core.FAILED_CHECKS_MAX, each one line}. GhError("other") for an answer
+    it does not understand; Unreachable when gh got none."""
+    out = _gh(["pr", "view", str(number), "--repo", slug, "--json", VIEW_FIELDS])
     found = _json(out, "gh pr view")
     rollup = found.get("statusCheckRollup") if isinstance(found, dict) else None
     if not (isinstance(found, dict) and found.get("state") in GH_STATES
             and _commit(found.get("headRefOid")) and isinstance(rollup, (list, type(None)))):
         raise fgit.GhError("other", "gh pr view gave an answer the factory does not understand")
     rollup = rollup or []
-    failed, pending = [], False
+    failed, unknown, pending = [], [], False
     for entry in rollup:
         verdict = _check(entry)
         if verdict == "failed":
-            name = entry.get("name") or entry.get("context")
-            failed.append(store.one_line(name, core.CHECK_NAME_MAX) or "a check")
+            failed.append(store.one_line(_name(entry), core.CHECK_NAME_MAX) or "a check")
+        elif verdict == "unknown":
+            unknown.append(safe(f"{_name(entry)}: {_value(entry)}", core.CHECK_NAME_MAX,
+                                markdown=False))
         pending = pending or verdict == "pending"
-    checks = "failed" if failed else "pending" if pending else "passed" if rollup else "none"
-    mergeable = found.get("mergeable")
+    checks = ("failed" if failed else "unknown" if unknown else "pending" if pending
+              else "passed" if rollup else "none")
+    mergeable, base = found.get("mergeable"), found.get("baseRefName")
     return {"state": found["state"], "mergeable": mergeable if mergeable in MERGEABLE else None,
-            "head": found["headRefOid"], "checks": checks,
-            "failed": failed[:core.FAILED_CHECKS_MAX]}
+            "head": found["headRefOid"],
+            "base": base if isinstance(base, str) and base else None,
+            "baseOid": found["baseRefOid"] if _commit(found.get("baseRefOid")) else None,
+            "cross": found.get("isCrossRepository") if isinstance(
+                found.get("isCrossRepository"), bool) else None,
+            "draft": found.get("isDraft") if isinstance(found.get("isDraft"), bool) else None,
+            "checks": checks, "failed": failed[:core.FAILED_CHECKS_MAX],
+            "unknown": unknown[:core.FAILED_CHECKS_MAX]}
+
+
+def _workflows(root, head) -> bool:
+    """Whether `head`'s tree holds a workflow file (.github/workflows/*.yml
+    or *.yaml), read from the main repository; True when git cannot tell."""
+    try:
+        names = fgit.names(root, head, WORKFLOWS)
+    except (fgit.GitError, ValueError, OSError):
+        return True
+    return any(name.lower().endswith((".yml", ".yaml")) for name in names)
 
 
 def _seen(seen) -> dict:
-    return {"mergeable": seen["mergeable"], "checks": seen["checks"],
-            "failed": list(seen["failed"])}
+    found = {"mergeable": seen["mergeable"], "checks": seen["checks"],
+             "failed": list(seen["failed"])}
+    if seen.get("unknown"):
+        found["unknown"] = list(seen["unknown"])
+    return found
 
 
-def _ready(seen) -> bool:
-    return seen["mergeable"] == "MERGEABLE" and seen["checks"] in ("none", "passed")
+def _no_checks(seen) -> bool:
+    """No checks reported, and the head holds no workflow file that would
+    report some."""
+    return seen["checks"] == "none" and seen.get("workflow") is False
 
 
-def _watched(item, cfg, seen, now) -> dict:
-    """The open pull request's record after `seen`: what was seen, when
-    pending checks were first seen, who merges and why (the gates, the
-    reasons once said that stay, `review` when the pushed head is not the
-    built one, `checks-timeout` past merge.checksWaitMinutes), and in merge
-    mode report whether the launcher would merge it now."""
+def _ready(seen, pr, now) -> bool:
+    """GitHub says MERGEABLE, and the checks passed, or there are none: on
+    a second reading in a later tick of the same head (pr.noChecks, kept by
+    the first), with the pull request open NO_CHECKS_SETTLE_MINUTES."""
+    if seen["mergeable"] != "MERGEABLE":
+        return False
+    if seen["checks"] == "passed":
+        return True
+    if not _no_checks(seen):
+        return False
+    first, read_at = _reading(pr.get("noChecks"))
+    try:
+        opened = store.parse_iso(pr.get("since"))
+    except (TypeError, ValueError):
+        return False
+    return (first is not None and first["head"] == seen["head"] and read_at < now
+            and now - opened >= timedelta(minutes=NO_CHECKS_SETTLE_MINUTES))
+
+
+def _watched(item, cfg, seen, now, pr) -> dict:
+    """The open pull request's record `pr` after `seen`: what was seen, when
+    the wait for checks began, the first reading of no checks, who merges
+    and why (the gates, the reasons once said that stay, `review` when the
+    pushed head is not the built one, `base-moved` when the base's tip is
+    not the commit the build started from, and past
+    merge.checksWaitMinutes `checks-missing`, `checks-unknown` or
+    `checks-timeout`), and in merge mode report whether the launcher would
+    merge it now."""
     obj = _obj(item)
-    pr = copy.deepcopy(_rec(obj, "pr"))
-    record = dict(pr, seen=_seen(seen))
+    built = _rec(obj, "build")
+    record = dict(copy.deepcopy(pr), seen=_seen(seen))
     why = gates(item, cfg) + [r for r in pr.get("why") or [] if r in STICKY]
-    if pr.get("head") != _rec(obj, "build").get("head"):
+    if pr.get("head") != built.get("head"):
         why.append("review")            # what is on GitHub is not what was reviewed
-    if seen["checks"] == "pending":
+    if not (_commit(built.get("base")) and seen.get("baseOid") == built["base"]):
+        why.append("base-moved")        # the tree GitHub would merge was never verified
+    waiting = {"pending": "checks-timeout", "unknown": "checks-unknown"}.get(seen["checks"])
+    if seen["checks"] == "none" and not _no_checks(seen):
+        waiting = "checks-missing"      # a workflow that has not reported
+    if waiting:
         start = pr.get("checksSince")
         try:
             began = store.parse_iso(start)
@@ -516,41 +772,60 @@ def _watched(item, cfg, seen, now) -> dict:
             start, began = store.iso(now), now
         record["checksSince"] = start
         if now - began >= timedelta(minutes=cfg["merge"]["checksWaitMinutes"]):
-            why.append("checks-timeout")
+            why.append(waiting)
     else:
         record.pop("checksSince", None)
+    if _no_checks(seen):
+        first, _ = _reading(pr.get("noChecks"))
+        record["noChecks"] = (dict(first) if first and first["head"] == seen["head"]
+                              else {"head": seen["head"], "at": store.iso(now)})
+    else:
+        record.pop("noChecks", None)
     why = _ordered(why)
     record["who"] = "operator" if why else "factory"
     record["why"] = why
     if store.stage_mode(cfg, "merge") == "report":
-        record["wouldMerge"] = _ready(seen) and not [r for r in why if r != "mode"]
+        record["wouldMerge"] = _ready(seen, pr, now) and not [r for r in why if r != "mode"]
     else:
         record.pop("wouldMerge", None)
     return record
 
 
+def _taken_over(seen, pr) -> bool:
+    return (seen["head"] != pr.get("head") or seen.get("base") is None
+            or seen.get("base") != pr.get("base") or seen.get("cross") is not False
+            or seen.get("draft") is not False)
+
+
 def decide(item, cfg, seen, now) -> dict:
     """What the launcher does about an open pull request GitHub describes
-    as `seen` (view's answer), in the order of the spec's table. Pure.
+    as `seen` (view's answer, with "workflow" when there are no checks), in
+    the order of the spec's table. Pure.
 
-    {"do": "shipped"} merged; {"do": "park", "reason"} closed; a head that
-    is not pr.head: taken over, a note, and from then on nothing but the
-    first two rows; {"do": "back", "evidence"} a conflict or a failed
-    check; {"do": "merge"} when no reason stands, GitHub says MERGEABLE,
-    the checks are none or passed and no merge was asked yet; else
-    {"do": "note", "pr": <the new record>}, or {"do": "nothing"} when the
-    record would not change."""
+    {"do": "shipped", "by"} merged: by the factory when pr.mergeAsked named
+    the head GitHub merged, else by the operator; {"do": "park", "reason"}
+    closed; another head, another base, another repository or a draft:
+    taken over, a note, and from then on nothing but the first two rows;
+    {"do": "back", "evidence"} a conflict or a failed check; nothing while
+    a merge asked in this tick (pr.mergeAsked at `now` or later) stands,
+    and an older one is cleared; {"do": "merge", "pr": <the record to save
+    with the intent>} when no reason stands and _ready; else {"do": "note",
+    "pr": <the new record>}, or {"do": "nothing"} when the record would not
+    change."""
     pr = _rec(_obj(item), "pr")
+    asked, asked_at = _reading(pr.get("mergeAsked"))
     if seen["state"] == "MERGED":
-        return {"do": "shipped"}
+        mine = asked is not None and asked["head"] == seen["head"]
+        return {"do": "shipped", "by": "factory" if mine else "operator"}
     if seen["state"] == "CLOSED":
         return {"do": "park", "reason": CLOSED_REASON}
     if pr.get("takenOver") is True:
         return {"do": "nothing"}
-    if seen["head"] != pr.get("head"):
+    if _taken_over(seen, pr):
         record = dict(copy.deepcopy(pr), seen=_seen(seen), takenOver=True, who="operator",
                       why=["taken-over"])
-        record.pop("wouldMerge", None)
+        for key in ("wouldMerge", "mergeAsked", "noChecks"):
+            record.pop(key, None)
         return {"do": "note", "pr": record}
     if seen["mergeable"] == "CONFLICTING":
         return {"do": "back",
@@ -558,9 +833,12 @@ def decide(item, cfg, seen, now) -> dict:
     if seen["checks"] == "failed":
         return {"do": "back",
                 "evidence": "these checks failed: " + (", ".join(seen["failed"]) or "a check")}
-    record = _watched(item, cfg, seen, now)
-    if not record["why"] and _ready(seen) and not pr.get("mergeAsked"):
-        return {"do": "merge"}
+    if asked is not None and asked_at >= now:
+        return {"do": "nothing"}        # asked in this tick: its answer comes on the next
+    current = {k: v for k, v in pr.items() if k != "mergeAsked"}   # an older intent: cleared
+    record = _watched(item, cfg, seen, now, current)
+    if not record["why"] and _ready(seen, current, now):
+        return {"do": "merge", "pr": record}
     return {"do": "nothing"} if record == pr else {"do": "note", "pr": record}
 
 
@@ -597,10 +875,11 @@ def _at_merge(item) -> bool:
 class _Step:
     """One step's walk over the items at merge."""
 
-    def __init__(self, path, cfg, now, out):
-        self.path, self.cfg, self.now, self.out = path, cfg, now, out
+    def __init__(self, path, cfg, state, now, out):
+        self.path, self.cfg, self.state, self.now, self.out = path, cfg, state, now, out
         self.root = stages.project_root(path)
         self.problems, self.shipped, self._slug = [], False, None
+        self.unclear = dict(state.get("mergeUnclear") or {})    # as the step found it
 
     def repo(self) -> str:
         if self._slug is None:
@@ -615,7 +894,7 @@ class _Step:
         try:
             self._one(item)
         except fgit.GitError as e:
-            if e.kind in TRANSPORT:
+            if e.kind in TRANSPORT or isinstance(e, Unreachable):
                 raise
             self.problems.append(f"{item['id']}: {e.text}")
 
@@ -624,17 +903,7 @@ class _Step:
         pr = _rec(obj, "pr") or {"state": "local"}
         since = obj.get("stageSince")
         if pr.get("state") == "local":
-            if store.stage_mode(self.cfg, "build") != "on":
-                return              # pushing needs build mode on, or the operator's button
-            self.repo()
-            facts = push_and_open(self.path, item, self.cfg)
-            with core.write_lock(self.path):
-                try:
-                    done = record_open(self.path, item["id"], facts, self.now, since)
-                except intake.Changed:
-                    return
-            self.out["events"].extend(done["events"])
-            self.out["lines"].append(done["line"])
+            self._open(item, pr, since)
             return
         if pr.get("state") != "open":
             return
@@ -643,16 +912,19 @@ class _Step:
             raise fgit.GitError("other", "the open pull request's record has no number")
         repo = self.repo()
         seen = view(repo, number)
+        if seen["checks"] == "none":
+            seen["workflow"] = _workflows(self.root, seen["head"])
         decision = decide(item, self.cfg, seen, self.now)
         if decision["do"] == "nothing":
             return
         if decision["do"] == "merge":
-            if store.stopped(self.path) is not None:
-                return
-            decision = {"do": "note", "pr": self._merge(item, repo, number, pr, seen)}
-        done = self._apply(item, since, decision, seen)
+            self._merge(item, since, repo, number, seen)
+            return
+        self._done(item, self._apply(item, since, decision, seen))
+
+    def _done(self, item, done) -> None:
         if done is None:
-            return                  # the row moved while GitHub was asked
+            return                      # the row moved while GitHub was asked
         kind, found, lines = done
         self.out["events"].extend(found)
         self.out["lines"].extend(lines)
@@ -660,28 +932,68 @@ class _Step:
             self._clean_up(item)
         self.shipped = self.shipped or kind == "shipped"
 
-    def _merge(self, item, repo, number, pr, seen) -> dict:
-        """Ask GitHub to merge, for the reviewed head only; the record after."""
-        record = _watched(item, self.cfg, seen, self.now)
+    def _open(self, item, pr, since) -> None:
+        """Push and open a local record, in build mode on, unless it is the
+        operator's (HELD_LOCAL). A push the branch's position refused hands
+        the row to the operator once."""
+        if store.stage_mode(self.cfg, "build") != "on":
+            return                      # pushing needs build mode on, or the operator's button
+        if any(reason in HELD_LOCAL for reason in pr.get("why") or []):
+            return
+        self.repo()
+        try:
+            facts = push_and_open(self.path, item, self.cfg)
+        except TipMoved:
+            self._done(item, self._apply(item, since, {"do": "hold", "reason": "tip-moved"}, None))
+            return
+        except BranchMoved:
+            reason = "taken-over" if _commit(pr.get("head")) else "branch-exists"
+            self._done(item, self._apply(item, since, {"do": "hold", "reason": reason}, None))
+            return
+        with core.write_lock(self.path):
+            try:
+                done = record_open(self.path, item["id"], facts, self.now, since)
+            except intake.Changed:
+                return
+        self.out["events"].extend(done["events"])
+        self.out["lines"].append(done["line"])
+
+    def _merge(self, item, since, repo, number, seen) -> None:
+        """Save the intent, then ask GitHub to merge the head just seen. What
+        a failure means: refused (an answer), the operator's; transient,
+        the step ends and a later tick asks again (the intent is cleared by
+        its decision); not understood, the same the first time, refused when
+        it comes again on a later tick (state["mergeUnclear"])."""
+        item_id = item["id"]
+        done = self._apply(item, since, {"do": "intend"}, seen)
+        if done is None:
+            return                      # the row is not as it was: no call
+        self._done(item, done)
+        if store.stopped(self.path) is not None:
+            return                      # the intent stays; the next tick clears it
         try:
             fgit.gh(["pr", "merge", str(number), "--repo", repo,
                      f"--{self.cfg['merge']['method']}", "--delete-branch",
-                     "--match-head-commit", pr["head"]], timeout=MERGE_TIMEOUT)
+                     "--match-head-commit", seen["head"]], timeout=MERGE_TIMEOUT)
         except fgit.GhError as e:
-            if e.kind in TRANSPORT:
-                raise
-            record.update(who="operator", why=_ordered(record["why"] + ["refused"]))
-            self.out["events"].append(["pr-refused", {"item": item["id"], "number": number,
-                                                      "reason": e.text}])
-        else:
-            record["mergeAsked"] = store.iso(self.now)
-            self.out["events"].append(["pr-merge-asked", {"item": item["id"], "number": number}])
-        return record
+            kind = gh_class(e)
+            if kind == "unclear" and item_id in self.unclear:
+                kind = "refused"        # it came again, a tick later
+            if kind != "refused":
+                if kind == "unclear":
+                    self.state.setdefault("mergeUnclear", {})[item_id] = e.text
+                raise Unreachable(e.kind, e.text) from None
+            self.state.get("mergeUnclear", {}).pop(item_id, None)
+            self._done(item, self._apply(item, since, {"do": "refused", "text": e.text}, seen))
+            return
+        self.state.get("mergeUnclear", {}).pop(item_id, None)
+        self.out["events"].append(["pr-merge-asked", {"item": item_id, "number": number}])
 
     def _apply(self, item, since, decision, seen):
         """Write what `decision` means for the item, under the write lock
         taken once, if it is still at merge since `since`. Returns (kind,
-        events, lines), or None when the row moved."""
+        events, lines), or None when the row moved (and, for the intent,
+        when the row as it is now would not be merged on `seen`)."""
         from factory import _entered, _merged, _parked     # here: factory.py imports this module
         item_id, now, do = item["id"], self.now, decision["do"]
         with core.write_lock(self.path):
@@ -691,11 +1003,20 @@ class _Step:
             except core.BacklogError:
                 return None
             obj = _obj(row)
-            if obj.get("stage") != "merge" or obj.get("stageSince") != since:
+            if not _at_merge(row) or obj.get("stageSince") != since:
                 return None
             pr = dict(_rec(obj, "pr"))
-            if do == "shipped":
-                by = "factory" if pr.get("mergeAsked") else "operator"
+            if do == "intend":
+                if pr.get("state") != "open" or pr.get("head") != seen["head"]:
+                    return None
+                again = decide(row, self.cfg, seen, now)
+                if again["do"] != "merge":
+                    return None
+                after = dict(obj, pr=dict(again["pr"], mergeAsked={"head": seen["head"],
+                                                                   "at": store.iso(now)}))
+                kind, found = "intent", []
+                lines = [f"factory: {item_id} merge of pull request #{pr.get('number')} asked"]
+            elif do == "shipped":
                 artifacts = list(row.get("artifacts") or [])
                 url = pr.get("url")
                 if isinstance(url, str) and url and not any(
@@ -705,7 +1026,8 @@ class _Step:
                 after = _entered(obj, "done", {"pr": dict(pr, state="merged",
                                                           since=store.iso(now))}, now)
                 kind = "shipped"
-                found = [["pr-merged", {"item": item_id, "number": pr.get("number"), "by": by}]]
+                found = [["pr-merged", {"item": item_id, "number": pr.get("number"),
+                                        "by": decision["by"]}]]
                 lines = [f"factory: {item_id} merged"]
             elif do == "park":
                 after = _parked(dict(obj, pr=dict(pr, state="closed", since=store.iso(now))),
@@ -726,14 +1048,29 @@ class _Step:
                               for type_, fields in answer.get("events") or []]
                     lines = [f"factory: {item_id} merge -> build"]
             else:
-                record = decision["pr"]
+                if do == "note":
+                    record = decision["pr"]
+                elif do == "refused":       # GitHub said no: the pull request is the operator's
+                    record = {k: v for k, v in pr.items() if k != "mergeAsked"}
+                    record.update(who="operator", why=_ordered((pr.get("why") or []) + ["refused"]))
+                else:                       # hold: a local record the operator pushes
+                    if pr.get("state") != "local":
+                        return None
+                    record = dict(pr, who="operator",
+                                  why=_ordered((pr.get("why") or []) + [decision["reason"]]))
                 after = dict(obj, pr=record)
                 kind, found = "note", []
+                if do == "refused":
+                    found.append(["pr-refused", {"item": item_id, "number": pr.get("number"),
+                                                 "reason": decision["text"]}])
                 if (record.get("who"), record.get("why")) != (pr.get("who"), pr.get("why")):
                     found.append(["pr-updated", {"item": item_id, "number": record.get("number"),
                                                  "who": record.get("who"),
                                                  "why": record.get("why")}])
-                lines = [f"factory: {item_id} pull request #{record.get('number')} updated"]
+                if do == "hold":
+                    lines = [f"factory: {item_id} is the operator's to push: {decision['reason']}"]
+                else:
+                    lines = [f"factory: {item_id} pull request #{record.get('number')} updated"]
             if kind == "parked":
                 found = [["item-parked", {"item": item_id, "stage": "merge",
                                           "reason": after["parkedReason"]}]]
@@ -782,25 +1119,38 @@ def _sweep(path, state, out) -> None:
     state["sweepNoted"] = lines[:NOTED_MAX]
 
 
+def _behind(state, by, reason, now, out) -> None:
+    """state["mainBehind"] = {by, since, reason}, keeping `since` while it
+    stands; a main-behind event when the count or the reason changed."""
+    previous = state.get("mainBehind")
+    record = {"by": by, "since": previous["since"] if previous else store.iso(now),
+              "reason": reason}
+    if not previous or (previous.get("by"), previous.get("reason")) != (by, reason):
+        out["events"].append(["main-behind", {"by": by, "reason": reason}])
+    state["mainBehind"] = record
+
+
 def _note_sync(state, result, now, out) -> None:
     """Keep what factory_git.sync_main found in state["mainBehind"]: {"by",
     "since", "reason"} while main is behind (`by` None when git could not
-    count), None otherwise. A main-updated event when main was brought up
-    to date or stopped being behind; a main-behind event when the count or
-    the reason changed. While the factory's own merge is left in progress
-    (UNDONE), its first reason is kept: the later "a merge is in progress"
-    would hide why."""
+    count), None otherwise. `elsewhere` (another branch checked out) and
+    `off` (git.sync) bring nothing: they keep it set, by None, and are tried
+    again on a later tick. A main-updated event only when main was brought
+    up to date or found level after being behind; a main-behind event when
+    the count or the reason changed. While the factory's own merge is left
+    in progress (UNDONE), its first reason is kept: the later "a merge is in
+    progress" would hide why."""
     previous = state.get("mainBehind")
     found = result["result"]
     if found == "behind":
         reason = result.get("reason") or "git did not say why"
         if previous and UNDONE in (previous.get("reason") or ""):
             reason = previous["reason"]
-        record = {"by": result.get("by"), "since": previous["since"] if previous
-                  else store.iso(now), "reason": reason}
-        if not previous or (previous.get("by"), previous.get("reason")) != (record["by"], reason):
-            out["events"].append(["main-behind", {"by": record["by"], "reason": reason}])
-        state["mainBehind"] = record
+        _behind(state, result.get("by"), reason, now, out)
+        return
+    if found in ("elsewhere", "off"):
+        said = result.get("reason") if found == "elsewhere" else "git.sync is off"
+        _behind(state, None, f"{NOT_SYNCED}: {said or 'git did not say why'}", now, out)
         return
     if found in ("fast-forward", "merged") or previous:
         out["events"].append(["main-updated", {"result": found, "by": result.get("by")}])
@@ -822,8 +1172,7 @@ def _sync(root, cfg, state, now, out, shipped):
     except fgit.GitError as e:
         if not state.get("mainBehind"):
             reason = fgit.clean(f"the remote could not be fetched after a merge: {e.text}")
-            state["mainBehind"] = {"by": None, "since": store.iso(now), "reason": reason}
-            out["events"].append(["main-behind", {"by": None, "reason": reason}])
+            _behind(state, None, reason, now, out)
         return e.text
     _note_sync(state, fgit.sync_main(root, git["remote"], git["branch"], git["sync"]), now, out)
     return None
@@ -839,46 +1188,50 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
     local record in build mode on is pushed and opened (push_and_open, then
     record_open under the write lock); an open one is viewed and decided,
     and what that means is written under the write lock, taken once for the
-    item and only when something changes; a merge is asked of GitHub
-    first, outside the lock. After a shipped or parked item its work
-    folders and its local branch go. Then the sweep of work folders no item
-    claims (also after a failure: it is local), then, when nothing failed and
+    item and only when something changes; before a merge is asked of
+    GitHub, outside the lock, the intent is saved. After a shipped or
+    parked item its work folders and its local branch go. A stop ends the
+    walk. Then (unless stopped) the sweep of work folders no item claims
+    (also after a failure: it is local), then, when nothing failed and
     something shipped or main is behind, the fetch and the bringing up to
-    date of local main. A failure after something shipped marks main behind
-    (`by` None), so the next tick fetches. See the module docstring for
-    failures. state["mergeError"], ["mainBehind"] and ["sweepNoted"] are
-    changed in place. Returns {"events": [[type, fields]], "lines": [...]}
-    for the caller to write and commit."""
+    date of local main. A failure or a stop after something shipped marks
+    main behind (`by` None), so a later tick fetches. See the module
+    docstring for failures. state["mergeError"], ["mainBehind"],
+    ["mergeUnclear"] and ["sweepNoted"] are changed in place. Returns
+    {"events": [[type, fields]], "lines": [...]} for the caller to write
+    and commit."""
     path = Path(backlog_path).resolve()
     out = {"events": [], "lines": []}
     if windows.blocks(cfg["blackout"], now, 0) is not None:
         return out
     data = core.load(path)
+    at_merge = {item["id"] for item in data["items"] if _at_merge(item)}
+    state["mergeUnclear"] = {k: v for k, v in (state.get("mergeUnclear") or {}).items()
+                             if k in at_merge}
     waiting = sorted((item for item in data["items"] if _at_merge(item)),
                      key=lambda item: (str(item["factory"].get("stageSince") or ""),
                                        item["id"]))[:STEP_ITEMS]
-    step = _Step(path, cfg, now, out)
-    failure = None
+    step = _Step(path, cfg, state, now, out)
+    failure, stopped = None, False
     try:
         for item in waiting:
             if store.stopped(path) is not None:
-                return out
+                stopped = True
+                break
             step.item(item)
+        stopped = stopped or store.stopped(path) is not None    # set during the last item
     except _StepFailed as e:
         failure = e.reason
-    except fgit.GitError as e:          # only TRANSPORT reaches here (_Step.item)
+    except fgit.GitError as e:          # TRANSPORT and Unreachable reach here (_Step.item)
         failure = e.text
+    if step.shipped and (stopped or failure is not None) and not state.get("mainBehind"):
+        why = "the factory was stopped" if stopped else failure
+        _behind(state, None, fgit.clean(f"{NOT_SYNCED} after a merge: {why}"), now, out)
+    if stopped:
+        return out
     _sweep(path, state, out)            # local only: it does not wait for GitHub
     if failure is None:
-        try:
-            failure = _sync(step.root, cfg, state, now, out, step.shipped)
-        except _StepFailed as e:
-            failure = e.reason
-    elif step.shipped and not state.get("mainBehind"):
-        # Something shipped before the failure: the next tick fetches.
-        reason = fgit.clean(f"main was not brought up to date after a merge: {failure}")
-        state["mainBehind"] = {"by": None, "since": store.iso(now), "reason": reason}
-        out["events"].append(["main-behind", {"by": None, "reason": reason}])
+        failure = _sync(step.root, cfg, state, now, out, step.shipped)
     out["events"].extend(note_failure(
         state, failure or (step.problems[0] if step.problems else None), now))
     return out

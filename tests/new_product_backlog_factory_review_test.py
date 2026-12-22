@@ -1093,7 +1093,10 @@ class NextTest(Project):
                                "factory": {"reviewed": record,
                                            "pr": {"state": "local", "since": at(NOW),
                                                   "branch": BRANCH, "who": "operator",
-                                                  "why": ["mode", "route", "class", "size"]}},
+                                                  # No triage record: no route, and
+                                                  # its door counts (fails closed).
+                                                  "why": ["mode", "route", "class", "door",
+                                                          "size"]}},
                                "events": [["reviewed", {"run": "run-1", "verdict": "pass",
                                                         "blockers": 0}]]})
         self.assertEqual(core._validate_reviewed(record, "reviewed"), [])
@@ -1143,7 +1146,8 @@ class NextTest(Project):
         got = self.answer(passed(), item=item)
         self.assertEqual(got["factory"]["pr"], {
             "state": "local", "since": at(NOW), "branch": "factory/BL-001-its-first-name",
-            "number": 7, "who": "operator", "why": ["mode", "route", "class", "size"]})
+            "number": 7, "who": "operator",
+            "why": ["mode", "route", "class", "door", "size"]})
 
     def test_the_model_is_the_one_the_run_used_not_the_config_now(self):
         cfg = copy.deepcopy(self.cfg)

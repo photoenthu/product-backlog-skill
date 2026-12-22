@@ -533,10 +533,12 @@ REVIEWED = {"at": "2026-12-21T11:00:00Z", "run": "r-7", "head": C2, "verdict": "
                           "text": "Could mention it."},
                          {"severity": "should", "file": "docs/b.md", "text": "Typo."}]}
 PR = {"state": "open", "since": "2026-12-21T11:05:00Z", "branch": "factory/BL-001-a",
-      "number": 12, "url": "https://github.com/o/r/pull/12", "head": C2, "who": "operator",
-      "why": ["class", "door"],
+      "base": "main", "number": 12, "url": "https://github.com/o/r/pull/12", "head": C2,
+      "who": "operator", "why": ["class", "door"],
       "seen": {"mergeable": "MERGEABLE", "checks": "failed", "failed": ["lint"]},
-      "checksSince": "2026-12-21T11:06:00Z", "mergeAsked": "2026-12-21T11:10:00Z",
+      "checksSince": "2026-12-21T11:06:00Z",
+      "noChecks": {"head": C2, "at": "2026-12-21T11:07:00Z"},
+      "mergeAsked": {"head": C2, "at": "2026-12-21T11:10:00Z"},
       "takenOver": False, "wouldMerge": True}
 REWORK = {"count": 1, "from": "verify", "at": "2026-12-21T10:31:00Z",
           "evidence": "test failed:\nexpected 2, got 3"}
@@ -563,10 +565,12 @@ class ExecutionRecordsTest(unittest.TestCase):
         self.assertEqual(core.PR_WHO, ("operator", "factory"))
         self.assertEqual(core.PR_REASONS,
                          ("mode", "route", "class", "door", "tests-changed", "escalated",
-                          "tried-to-push", "size", "verify", "review", "checks-timeout",
-                          "taken-over", "refused"))
+                          "tried-to-push", "size", "verify", "review", "tip-moved",
+                          "branch-exists", "base-moved", "checks-missing", "checks-unknown",
+                          "checks-timeout", "taken-over", "refused"))
         self.assertEqual(core.REWORK_FROM, ("verify", "review", "merge", "operator"))
-        self.assertEqual(core.CHECK_STATES, ("none", "pending", "passed", "failed"))
+        self.assertEqual(core.CHECK_STATES, ("none", "pending", "passed", "failed",
+                                             "unknown"))
         self.assertEqual(core.VERIFY_SANDBOX, ("on", "off"))
         self.assertEqual(core.BASE_TESTS, ("pass", "fail"))
         self.assertEqual(
@@ -659,8 +663,9 @@ class ExecutionRecordsTest(unittest.TestCase):
                                    "text": "t" * 500}] * 20,
                         withheld=["w" * 200] * 10)
         pr = dict(PR, url="u" * 300, why=list(core.PR_REASONS),
-                  seen={"mergeable": "UNKNOWN", "checks": "pending",
-                        "failed": ["f" * 100] * 10})
+                  base="b" * 120,
+                  seen={"mergeable": "UNKNOWN", "checks": "unknown",
+                        "failed": ["f" * 100] * 10, "unknown": ["u" * 100] * 10})
         rework = dict(REWORK, count=10, evidence="e" * 4000)
         for key, value in (("build", build), ("build", blocked), ("verify", verify),
                            ("reviewed", reviewed), ("pr", pr), ("rework", rework),
@@ -787,7 +792,16 @@ class ExecutionRecordsTest(unittest.TestCase):
             _with(p, seen=_with(s, checks="ok")), _with(p, seen=_with(s, failed="lint")),
             _with(p, seen=_with(s, failed=["f"] * 11)),
             _with(p, seen=_with(s, failed=["f" * 101])),
+            _with(p, seen=_with(s, unknown=["u"] * 11)),
+            _with(p, seen=_with(s, unknown=["u" * 101])), _with(p, seen=_with(s, unknown="x")),
+            dict(p, base=5), dict(p, base="b" * 121),
             _with(p, checksSince=5), _with(p, mergeAsked=None),
+            _with(p, mergeAsked="2026-12-21T11:10:00Z"),
+            _with(p, mergeAsked={"head": C2}), _with(p, mergeAsked={"head": "x", "at": "t"}),
+            _with(p, mergeAsked={"head": C2, "at": 5}),
+            _with(p, mergeAsked={"head": C2, "at": "t", "x": 1}),
+            _with(p, noChecks=None), _with(p, noChecks={"head": C2}),
+            _with(p, noChecks={"head": "x", "at": "t"}),
             _with(p, takenOver="no"), _with(p, wouldMerge=None),
         ]
         for pr in bad:

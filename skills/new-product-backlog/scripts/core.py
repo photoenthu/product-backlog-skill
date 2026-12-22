@@ -100,11 +100,14 @@ SEVERITIES = ("blocker", "should", "note")
 ACCEPTANCE = ("met", "not-met", "unclear")
 PR_STATES = ("local", "open", "merged", "closed")
 PR_WHO = ("operator", "factory")
+# The gates first (factory_merge.GATES: what the row alone says), then what
+# the push found, then what GitHub showed, then who took it over or said no.
 PR_REASONS = ("mode", "route", "class", "door", "tests-changed", "escalated",
-              "tried-to-push", "size", "verify", "review", "checks-timeout",
+              "tried-to-push", "size", "verify", "review", "tip-moved", "branch-exists",
+              "base-moved", "checks-missing", "checks-unknown", "checks-timeout",
               "taken-over", "refused")
 REWORK_FROM = ("verify", "review", "merge", "operator")
-CHECK_STATES = ("none", "pending", "passed", "failed")   # pr.seen.checks
+CHECK_STATES = ("none", "pending", "passed", "failed", "unknown")   # pr.seen.checks
 VERIFY_SANDBOX = ("on", "off")
 BASE_TESTS = ("pass", "fail")
 COMMIT_RE = re.compile(r"[0-9a-f]{40}")     # used with fullmatch
@@ -878,14 +881,21 @@ def _validate_reviewed(reviewed, p: str) -> list[str]:
 def _validate_pr(pr, p: str) -> list[str]:
     problems = _object_problems(
         pr, p, ("state", "since"),
-        ("branch", "number", "url", "head", "who", "why", "seen", "checksSince",
-         "mergeAsked", "takenOver", "wouldMerge"))
+        ("branch", "base", "number", "url", "head", "who", "why", "seen", "checksSince",
+         "noChecks", "mergeAsked", "takenOver", "wouldMerge"))
     if problems:
         return problems
     if pr["state"] not in PR_STATES:
         problems.append(f"{p}.state: must be one of {', '.join(PR_STATES)}")
-    problems.extend(_strings(pr, p, ("since", "checksSince", "mergeAsked")))
-    problems.extend(_text_problems(pr, p, {"branch": BRANCH_MAX, "url": URL_MAX}))
+    problems.extend(_strings(pr, p, ("since", "checksSince")))
+    problems.extend(_text_problems(pr, p, {"branch": BRANCH_MAX, "base": BRANCH_MAX,
+                                           "url": URL_MAX}))
+    for key in ("noChecks", "mergeAsked"):      # {head, at}: a reading, an intent
+        if key in pr:
+            found = pr[key]
+            if not (isinstance(found, dict) and set(found) == {"head", "at"}
+                    and _is_commit(found["head"]) and _is_str(found["at"])):
+                problems.append(f"{p}.{key}: must be {{head, at}}: a commit id and a time")
     problems.extend(_wholes(pr, p, ("number",)))
     problems.extend(_commits(pr, p, ("head",)))
     problems.extend(_bools(pr, p, ("takenOver", "wouldMerge")))
@@ -900,14 +910,16 @@ def _validate_pr(pr, p: str) -> list[str]:
                             + ", ".join(PR_REASONS))
     if "seen" in pr:
         seen = pr["seen"]
-        if not (isinstance(seen, dict) and set(seen) == {"mergeable", "checks", "failed"}
+        keys = {"mergeable", "checks", "failed"}
+        if not (isinstance(seen, dict) and set(seen) in (keys, keys | {"unknown"})
                 and (seen["mergeable"] is None or _is_str(seen["mergeable"]))
                 and seen["checks"] in CHECK_STATES
-                and _texts(seen["failed"], FAILED_CHECKS_MAX, CHECK_NAME_MAX)):
-            problems.append(f"{p}.seen: must be {{mergeable, checks, failed}}: a string or "
-                            f"null, one of {', '.join(CHECK_STATES)}, and a list of at most "
-                            f"{FAILED_CHECKS_MAX} strings of at most {CHECK_NAME_MAX} "
-                            "characters")
+                and _texts(seen["failed"], FAILED_CHECKS_MAX, CHECK_NAME_MAX)
+                and _texts(seen.get("unknown", []), FAILED_CHECKS_MAX, CHECK_NAME_MAX)):
+            problems.append(f"{p}.seen: must be {{mergeable, checks, failed}} and perhaps "
+                            f"unknown: a string or null, one of {', '.join(CHECK_STATES)}, "
+                            f"and lists of at most {FAILED_CHECKS_MAX} strings of at most "
+                            f"{CHECK_NAME_MAX} characters")
     return problems
 
 
