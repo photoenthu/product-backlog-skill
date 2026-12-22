@@ -937,6 +937,8 @@ tr.why-row > td.rail-col { padding: 0; }
     </div>
   </div>
 
+  <div class="band warn" id="backlog-notice" role="status" hidden></div>
+
   <div class="table-wrap" id="table-wrap">
     <table>
       <thead><tr id="head-row"></tr></thead>
@@ -1681,7 +1683,11 @@ function factoryHealth(status, nowMs, itemStages) {
     return { state: "stopped", label: "Stopped",
       detail: "Stopped by " + (status.stopped.by || "a stop file") + ". Nothing runs until you resume." + machineText };
   }
-  if (run) {
+  // A heartbeat before the last tick's start belongs to a run no tick is
+  // waiting on: a tick that failed in recovery left its record. Its failure is
+  // said below, not "running" (a live run's heartbeat is after its tick's start).
+  const outlived = run && st.lastOutcome === "error" && lastTick > 0 && heartbeat < lastTick;
+  if (run && !outlived) {
     return { state: "running",
       label: "Running " + run.stage + (run.item ? " for " + run.item : ""),
       detail: "Started " + minutes(Date.parse(run.startedAt || "") || nowMs) + " minutes ago." };
@@ -2204,8 +2210,8 @@ function fxPullRows(prs, buildMode) {
         : "It cannot be pushed from here: its verification and review do not agree on one built commit.";
     }
     let result = p.verify === "passed" ? "verification passed" : "verification failed";
-    if (p.baseTests === "fail") result += " (the tests fail on the base too)";
-    else if (p.baseTests === "pass") result += " (the tests pass on the base too)";
+    if (p.baseTests === "fail") result += " (the tests it changed fail as they were before)";
+    else if (p.baseTests === "pass") result += " (the tests it changed also pass as they were before)";
     if (p.withheld === true) result += ", the review could not see everything (a person merges it)";
     else if (p.review === "pass") result += ", review passed";
     else if (p.review === "changes") result += ", the review asked for changes";
@@ -2829,7 +2835,21 @@ async function commit(promise) {
   refreshGit();
   return data;
 }
+// <deleteNotice>
+/* What a hard delete says (the server's reply's left: factory_intake.removed_left,
+   the sentence rm prints), or null when the item left nothing on GitHub. */
+function deleteNotice(id, reply) {
+  return reply && typeof reply.left === "string" && reply.left
+    ? id + " is deleted. " + reply.left + "." : null;
+}
+// </deleteNotice>
+function showBacklogNotice(text) {
+  const band = document.getElementById("backlog-notice");
+  band.textContent = text || "";
+  band.hidden = !text;
+}
 async function doDiscard(item) {
+  showBacklogNotice(null);
   try {
     await commit(api("DELETE", "/api/items/" + encodeURIComponent(item.id) + "?mode=discard"));
   } catch (e) { alert("Could not discard " + item.id + ":\n" + e.message); }
@@ -2837,7 +2857,9 @@ async function doDiscard(item) {
 async function doDelete(item) {
   if (!confirm("Permanently delete " + item.id + " (" + item.name + ")?\nThis cannot be undone.")) return;
   try {
-    await commit(api("DELETE", "/api/items/" + encodeURIComponent(item.id) + "?mode=hard"));
+    showBacklogNotice(null);
+    const reply = await commit(api("DELETE", "/api/items/" + encodeURIComponent(item.id) + "?mode=hard"));
+    showBacklogNotice(deleteNotice(item.id, reply));
   } catch (e) { alert("Could not delete " + item.id + ":\n" + e.message); }
 }
 

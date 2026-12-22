@@ -319,6 +319,18 @@ def root_problem(backlog_path, root, stage="build") -> str | None:
     return None
 
 
+def tmp_root_problem() -> str | None:
+    """Why the temporary root that is there cannot be used, as the error a
+    pass would meet (_owned_folder: a folder, not a link, this user's, mode
+    0700), or None. One that does not exist yet is made at its first use.
+    Reads only: factory doctor's sandbox line."""
+    try:
+        _tmp_root(create=False)
+    except RuntimeError as e:
+        return str(e)
+    return None
+
+
 def ready_tmp_root(backlog_path) -> Path:
     """The checked tmp root, made (mode 0700) when it is missing.
     RuntimeError for one that is not this user's with mode 0700, OSError

@@ -703,7 +703,7 @@ def _opened_here(pr, facts) -> None:
     """pr.repo from the facts of an opening: the repository it was opened
     in. A pull request's number is believed only there (opened_in)."""
     repo = facts.get("repo") if isinstance(facts, dict) else None
-    if isinstance(repo, str) and repo and len(repo) <= core.REPO_MAX:
+    if core.is_repo(repo):
         pr["repo"] = repo
     else:
         pr.pop("repo", None)
@@ -727,6 +727,21 @@ def opened_in(pr):
 def _same_repo(one, two) -> bool:
     """GitHub's owner/name compare without case."""
     return isinstance(one, str) and isinstance(two, str) and one.lower() == two.lower()
+
+
+def own_address(pr) -> bool:
+    """Whether a pull-request record's (or a pulls entry's) url may be shown
+    as the link to its pull request: pr_fact with its number, and, when it
+    carries repo, an address in that repository (_same_repo). Why: an
+    address on a row that arrived with a pull can be another repository's
+    pull request of the same number (re-review B-3)."""
+    if not (isinstance(pr, dict) and pr_fact({"number": pr.get("number"), "url": pr.get("url")})):
+        return False
+    repo = pr.get("repo")
+    if repo is None:
+        return True
+    found = _PR_URL.fullmatch(pr["url"])
+    return _same_repo(repo, f"{found.group(1)}/{found.group(2)}")
 
 
 def record_open(backlog_path, item_id, facts, now, since=None) -> dict:
@@ -831,6 +846,14 @@ def _operators_row(data, item_id, since, what):
     return row, obj
 
 
+# open_pr's refusal for a record whose pull request is in another repository
+# than the one the remote names now (repo-changed): a push would go to the
+# repository the remote names (re-review B-2 c).
+ELSEWHERE_PUSH = ("{item}'s pull request #{number} was opened in {where}, but git.remote now "
+                  "names {now}: nothing is pushed. Point git.remote back at {where}, or take "
+                  "the item out of the factory with factory leave")
+
+
 def open_pr(backlog_path, item_id, cfg, since=None) -> dict:
     """The operator's "Push and open the pull request", in any build mode:
     push_and_open for an item at merge whose pull-request record is local
@@ -838,7 +861,9 @@ def open_pr(backlog_path, item_id, cfg, since=None) -> dict:
     returns the facts, and the caller takes core.write_lock once and calls
     record_open with them. Only what was reviewed is pushed: a row without
     a passing verification and review of the built commit, or whose branch
-    moved, is refused before anything leaves the computer. Every git or gh
+    moved, is refused before anything leaves the computer, and so is one
+    whose pull request was opened in another repository than the one the
+    remote names now (ELSEWHERE_PUSH). Every git or gh
     failure is a BacklogError with its text; the row is unchanged."""
     path = Path(backlog_path).resolve()
     row, obj = _operators_row(core.load(path), item_id, since, "push it")
@@ -851,7 +876,13 @@ def open_pr(backlog_path, item_id, cfg, since=None) -> dict:
         number = f" (#{pr['number']})" if _whole(pr.get("number")) else ""
         raise core.BacklogError(f"{item_id}'s pull request is already {state}{number}: there "
                                 "is nothing to push")
+    where = opened_in(pr)
     try:
+        if where is not None:
+            now = _repo(stages.project_root(path), cfg)
+            if not _same_repo(where, now):
+                raise core.BacklogError(store.one_line(ELSEWHERE_PUSH.format(
+                    item=item_id, number=pr.get("number"), where=where, now=now), 1000))
         return push_and_open(path, row, cfg)
     except fgit.GitError as e:          # GhError, TipMoved, BranchMoved, Unreachable too
         raise core.BacklogError(f"{item_id}: {e.text}") from None
@@ -902,9 +933,10 @@ def send_back(backlog_path, item_id, note, now, since=None) -> dict:
 def pulls(data, cfg) -> list:
     """Every open item at merge, oldest stageSince first, as the operator's
     list of pull requests: {"id", "name", "since" (its stageSince, which an
-    action names), "state", "number", "url" (only an address pr_fact accepts
-    for that number: the row can arrive with a pull, and the tab links what
-    it is sent), "urlRefused" (true when the row holds an address that was
+    action names), "state", "number", "url" (only an address own_address
+    accepts: pr_fact for that number, in pr.repo when the record has one;
+    the row can arrive with a pull, and the tab links what it is sent),
+    "urlRefused" (true when the row holds an address that was
     not sent), "branch", "who", "why" (the
     row's reasons, as they are), "whyWords" (one sentence per reason, in
     the same order: reason_words, so the tab keeps no table of its own),
@@ -932,7 +964,7 @@ def pulls(data, cfg) -> list:
         verified, reviewed = _rec(obj, "verify"), _rec(obj, "reviewed")
         state = pr.get("state", "local")
         url = pr.get("url")
-        checked = pr_fact({"number": pr.get("number"), "url": url})
+        checked = own_address(pr)
         why = list(pr.get("why") or [])
         head = built.get("head") if _commit(built.get("head")) else None
         passed = verified.get("passed") is True and head is not None \
@@ -960,8 +992,12 @@ def pulls(data, cfg) -> list:
 def _push_held(pr) -> bool:
     """Whether a pull-request record is held for the operator: a HELD_LOCAL
     reason, or taken over. Something of it is on GitHub already (a branch,
-    or a pull request someone changed), and the push open_pr would make is
-    refused (the tip, or the remote's branch, is not where the row says)."""
+    or a pull request someone changed), or it is in another repository
+    (repo-changed). The push open_pr would make is refused: by git when the
+    tip or the remote's branch is not where the row says, by open_pr itself
+    (ELSEWHERE_PUSH) while the remote names another repository. A
+    repo-changed record whose remote names its repository again loses the
+    reason at the next step (_Step._returned)."""
     return pr.get("takenOver") is True or any(reason in HELD_LOCAL
                                               for reason in pr.get("why") or [])
 
@@ -1397,6 +1433,10 @@ class _Step:
             if where is not None and not _same_repo(where, self.repo()):
                 self._elsewhere(item, since, pr, where)
                 return
+            if where is not None and pr.get("state") == "local" \
+                    and obj.get("stage") == "merge" and "repo-changed" in (pr.get("why") or []):
+                self._returned(item, since, where)
+                return
         if obj.get("stage") != "merge":
             self._watch_held(item, since, number, away=True)    # _away: back at build
             return
@@ -1456,6 +1496,14 @@ class _Step:
         away = item["factory"].get("stage") != "merge"
         self._done(item, self._apply(item, since, {"do": "elsewhere", "where": where,
                                                    "now": self.repo()}, None, away=away))
+
+    def _returned(self, item, since, where) -> None:
+        """A local record held as repo-changed while the remote names its
+        repository again: the reason is dropped, and the record is the
+        factory's again unless another reason holds it, so the next step
+        (or the operator's button) pushes it. An open one needs nothing:
+        its next view sets its reasons again (re-review B-2 b)."""
+        self._done(item, self._apply(item, since, {"do": "returned", "where": where}, None))
 
     def _say(self, found) -> None:
         """An item's events: written at once through `emit` when the caller
@@ -1611,7 +1659,7 @@ class _Step:
             elif do == "shipped":
                 artifacts = list(row.get("artifacts") or [])
                 url = pr.get("url")
-                if pr_fact({"number": pr.get("number"), "url": url}) and not any(
+                if own_address(pr) and not any(
                         isinstance(a, dict) and a.get("url") == url for a in artifacts):
                     artifacts.append({"label": "Pull request", "url": url})
                 core.edit_item(data, item_id, status="shipped", artifacts=artifacts)
@@ -1655,6 +1703,12 @@ class _Step:
                 elif do == "elsewhere":     # another repository's number: the operator's
                     record = dict(pr, who="operator",
                                   why=_ordered((pr.get("why") or []) + ["repo-changed"]))
+                elif do == "returned":      # named again: held only by what else holds it
+                    if pr.get("state") != "local" or "repo-changed" not in (pr.get("why") or []):
+                        return None
+                    why = [reason for reason in pr["why"] if reason != "repo-changed"]
+                    record = dict(pr, why=why, who="operator" if why or pr.get("takenOver") is True
+                                  else "factory")
                 elif do == "refused":       # GitHub said no: the pull request is the operator's
                     record = {k: v for k, v in pr.items() if k != "mergeAsked"}
                     record.update(who="operator", why=_ordered((pr.get("why") or []) + ["refused"]))
@@ -1677,9 +1731,14 @@ class _Step:
                 elif do == "record":
                     found, lines = [], []   # only where it was opened: nothing to say
                 elif do == "elsewhere":
-                    lines = [f"factory: {item_id} pull request #{pr.get('number')} is in "
-                             f"{decision['where']}, but the remote now names "
-                             f"{decision['now']}: it is yours"]
+                    lines = [store.one_line(
+                        f"factory: {item_id} pull request #{pr.get('number')} is in "
+                        f"{decision['where']}, but the remote now names "
+                        f"{decision['now']}: it is yours", 1000)]
+                elif do == "returned":
+                    lines = [store.one_line(
+                        f"factory: {item_id} pull request #{pr.get('number')} is in "
+                        f"{decision['where']}, which the remote names again", 1000)]
                 else:
                     lines = [f"factory: {item_id} pull request #{record.get('number')} updated"]
             if kind == "parked":

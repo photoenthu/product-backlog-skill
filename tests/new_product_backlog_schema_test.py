@@ -261,7 +261,11 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
                           "why", "seen", "checksSince", "noChecks", "mergeAsked", "takenOver",
                           "wouldMerge", "repo"})
         pp = pr["properties"]
-        self.assertEqual(pp["repo"], text(core.REPO_MAX))
+        # core.REPO_PATTERN without its groups; core also refuses a part of dots alone.
+        self.assertEqual(pp["repo"], dict(text(core.REPO_MAX),
+                                          pattern="^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$"))
+        self.assertEqual(core.REPO_PATTERN.pattern.replace("(", "").replace(")", ""),
+                         pp["repo"]["pattern"][1:-1])
         self.assertEqual(pp["state"]["enum"], list(core.PR_STATES))
         self.assertEqual(pp["who"]["enum"], list(core.PR_WHO))
         self.assertEqual(pp["branch"], text(core.BRANCH_MAX))

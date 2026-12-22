@@ -958,11 +958,16 @@ def _not_now_check(add, state) -> None:
         add("not now", True, "; ".join(notes), note=True)
 
 
+TMP_UNREAD = "the temporary folders could not be read: "
+
+
 def _sandbox_check(add, path, root, version, run) -> None:
     """sandbox-exec applies a profile (factory_exec.sandbox_problem), the
     work root is not under a .claude folder and both roots can be used
-    (factory_workspace.root_problem); a note when Claude Code is not the
-    release the build's sandbox was measured on."""
+    (factory_workspace.root_problem, and tmp_root_problem for a temporary
+    root that is there: no verification pass can run in one of another
+    user or another mode); a note when Claude Code is not the release the
+    build's sandbox was measured on."""
     problems, notes = [], []
     problem = fexec.sandbox_problem(run)
     if problem is not None:
@@ -972,6 +977,9 @@ def _sandbox_check(add, path, root, version, run) -> None:
             problems.append("the work root is under a .claude folder, where Claude Code "
                             "refuses a build's writes: move it outside")
         problem = ws.root_problem(path, root, "build")
+        if problem is None:
+            tmp = ws.tmp_root_problem()
+            problem = None if tmp is None else TMP_UNREAD + fgit.clean(tmp)
     except (RuntimeError, OSError) as e:
         problem = fgit.clean(e)
     if problem is not None:
@@ -991,28 +999,30 @@ def _sandbox_check(add, path, root, version, run) -> None:
 
 def _editors_check(add) -> None:
     """The editors' ports the command sandbox closes to verification
-    commands, read by the reader the profile reads (store.editor_ports).
-    Passes naming them when an editor has registered; a note when none has
-    (only store.EDITOR_PORT is closed) or the list cannot be read (every
-    local TCP connection is refused: the safe side, which breaks a test
-    that serves and connects on this computer). Never fails: an editor this
-    computer does not run is not a fault, and the operator compares the
-    ports with the editors they run."""
-    ports = store.editor_ports()
-    if ports is None:
+    commands, read by the reader the profile reads
+    (store.registered_editor_ports, under store.editor_ports). Passes naming
+    them when an editor has registered, the one on store.EDITOR_PORT
+    included; a note when none has (only store.EDITOR_PORT is closed) or the
+    list cannot be read (every local TCP connection is refused: the safe
+    side, which breaks a test that serves and connects on this computer).
+    Never fails: an editor this computer does not run is not a fault, and
+    the operator compares the ports with the editors they run."""
+    registered = store.registered_editor_ports()
+    if registered is None:
         add("editors", True, "the list of editors' ports cannot be read, so verification "
                              "commands are refused every local TCP connection (the safe "
                              "side): a test that starts its own server on this computer and "
                              "connects to it fails", note=True)
         return
     restart = "restart it on 0.17.0 or later"
-    if ports == [store.EDITOR_PORT]:
+    ports = sorted({store.EDITOR_PORT} | set(registered))
+    if not registered:
         add("editors", True, f"no editor has registered its port: verification commands "
                              f"cannot reach {store.EDITOR_PORT}, and can reach an editor on "
                              f"any other port: {restart}", note=True)
         return
     shown = [str(port) for port in ports]
-    named = ", ".join(shown[:-1]) + " or " + shown[-1]
+    named = shown[0] if len(shown) == 1 else ", ".join(shown[:-1]) + " or " + shown[-1]
     add("editors", True, f"verification commands cannot reach an editor on {named}; an editor "
                          "on any other port is not registered (started before 0.17.0, or its "
                          f"registration failed) and can be reached: {restart}")
@@ -1404,7 +1414,9 @@ def _workspace_check(add, path, build_on, root=None) -> None:
                 gone += [f"tmp/{p.name}" for p in ws._pass_tmps(path, item_id)
                          if ws.GONE in p.name]
     except (core.BacklogError, RuntimeError, OSError) as e:
-        problem = f"the temporary folders could not be read: {fgit.clean(e)}"
+        problem = TMP_UNREAD + fgit.clean(e)
+    if problem and build_on and ws.tmp_root_problem() is not None:
+        problem = None                  # the sandbox line fails with it
     notes = []
     if orphans:
         notes.append(f"work folders no item claims: {', '.join(orphans)}")

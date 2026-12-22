@@ -1107,6 +1107,87 @@ class HandlerFailureTest(Project):
             self.assertTrue(state[key].endswith("..."), key)
         self.assertTrue(state["lastError"].startswith("x" * 500))
 
+    def padded(self, item_id, room):
+        """Pad `item_id`'s factory object with kept verification outputs
+        until it is within `room` bytes of core.FACTORY_MAX_BYTES (re-review
+        C-1's probe p3)."""
+        data = core.load(self.path)
+        obj = core.get_item(data, item_id)["factory"]
+
+        def sized(tail):
+            commands = [{"name": f"c{i}", "exit": 0, "seconds": 1.0, "output": "x" * 2000}
+                        for i in range(31)]
+            commands.append({"name": "last", "exit": 0, "seconds": 1.0, "output": "x" * tail})
+            return dict(obj, verify={"at": "2026-12-14T00:00:00Z", "run": "r", "head": "1" * 40,
+                                     "passed": True, "sandbox": "off", "commands": commands})
+
+        best = None
+        for tail in range(0, 2001):
+            trial = sized(tail)
+            if len(json.dumps(trial, separators=(",", ":"),
+                              ensure_ascii=False).encode()) > core.FACTORY_MAX_BYTES - room:
+                break
+            best = trial
+        core.set_factory(data, item_id, best)
+        core.save(self.path, data)
+
+    def test_a_failure_whose_text_does_not_fit_the_row_is_counted_with_a_short_one(self):
+        # Re-review C-1: the failed attempt's own write was refused at the
+        # bound, the run record stayed, and every tick after failed in recovery.
+        b = self.add("B")
+        self.padded(self.a, 200)
+        stages = {"groom": raising(validate="x" * 400)}
+        first = self.tick(self.writes(), stages=stages)
+        self.assertEqual((first["item"], first["result"]), (self.a, "invalid-result"))
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["attempts"], state["lastError"]),
+                         ("groom", {"groom": 1}, factory.ROW_FULL_ERROR))
+        self.assertIn("verify", state)
+        self.assertIsNone(self.state().get("run"))
+        self.assertNotEqual(self.state().get("lastOutcome"), "error")
+        failed = [e for e in events.recent(self.path, 50) if e["type"] == "stage-failed"]
+        self.assertTrue(failed[-1]["error"].startswith("validate raised: ValueError: xxx"))
+        self.tick(self.writes(), stages=stages, now=NOW + timedelta(minutes=10))
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["attempts"]), ("parked", {"groom": 2}))
+        third = self.tick(self.writes(), stages={"groom": handler()},
+                          now=NOW + timedelta(minutes=20))
+        self.assertEqual((third["item"], third["result"]), (b, "ok"))
+        self.assertEqual(self.factory_of(b)["stage"], "triage")
+
+    def test_a_row_too_full_for_even_the_short_text_is_parked_without_its_verify_record(self):
+        b = self.add("B")
+        self.padded(self.a, 40)
+        stages = {"groom": raising(validate="the run's answer was not understood")}
+        self.tick(self.writes(), stages=stages)
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["parkedFrom"], state["attempts"]),
+                         ("parked", "groom", {"groom": 1}))
+        self.assertEqual(state["parkedReason"], factory.ROW_FULL_PARK)
+        self.assertNotIn("verify", state)
+        self.assertIsNone(self.state().get("run"))
+        parked = [e for e in events.recent(self.path, 50) if e["type"] == "item-parked"]
+        self.assertEqual(parked[-1]["reason"], factory.ROW_FULL_PARK)
+        second = self.tick(self.writes(), stages={"groom": handler()},
+                           now=NOW + timedelta(minutes=10))
+        self.assertEqual((second["item"], second["result"]), (b, "ok"))
+
+    def test_recovery_of_a_run_on_a_row_at_its_bound_is_counted_and_the_tick_goes_on(self):
+        b = self.add("B")
+        self.padded(self.a, 40)
+        state = self.state()
+        state["run"] = {"id": "20261214T140000Z-groom-" + self.a, "stage": "groom",
+                        "item": self.a, "startedAt": "2026-12-14T14:00:00Z",
+                        "heartbeat": "2026-12-14T14:20:00Z", "pid": None,
+                        "timeoutSeconds": 900, "sessionId": "x", "model": "opus", "capUsd": 5}
+        store.save_state(self.path, state)
+        result = self.tick(self.writes(), stages={"groom": handler()})
+        self.assertEqual((result["item"], result["result"]), (b, "ok"))
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["attempts"], state["parkedReason"]),
+                         ("parked", {"groom": 1}, factory.ROW_FULL_PARK))
+        self.assertNotEqual(self.state().get("lastOutcome"), "error")
+
     def bad_spec_for_a(self, mutate):
         """A handler whose spec is wrong for item A only."""
         good_handler = handler()
@@ -7239,6 +7320,22 @@ class MergeStepTest(Engine):
         self.assertEqual(order, ["decisions", ("merge", "off")])
         self.assertIn("pr-opened", self.types())
         self.assertIn(["factory: BL-001 pull request #5 opened"], committed)
+
+    def test_the_tick_gives_the_step_a_writer_of_events_as_they_happen(self):
+        # Re-review B-9: the merge tests pin tick_step(..., emit=...) itself;
+        # nothing pinned that the tick passes one, which is the fix (C m-8).
+        seen = []
+
+        def merge_step(path, cfg, state, now, emit=None):
+            seen.append(emit)
+            emit("pr-opened", {"item": "BL-001", "number": 5})
+            seen.append(list(self.types()))         # written before the step returns
+            raise factory.factory_git.GitError("network", "the step died later")
+
+        with mock.patch.object(factory.factory_merge, "tick_step", merge_step):
+            self.tick()
+        self.assertTrue(callable(seen[0]))
+        self.assertIn("pr-opened", seen[1])
 
     def test_not_while_stopped_or_switched_off(self):
         with mock.patch.object(factory.factory_merge, "tick_step") as step:

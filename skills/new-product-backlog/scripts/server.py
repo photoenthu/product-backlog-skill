@@ -863,9 +863,12 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                         core.discard_item(data, item_id)
                     core.save(path, data)
                     self._note(f"{item_id}: {'deleted' if mode == 'hard' else 'discarded'}")
+                    left = None
                     if mode == "hard":      # a discard is said by the tick (close_finished)
-                        factory_intake.removed_left(path, row, None)
-                    self._send_json(200, data)
+                        left = factory_intake.removed_left(path, row, None)
+                    # What stays on GitHub, beside the backlog (never in it): the
+                    # tab shows it as a notice, as rm prints it.
+                    self._send_json(200, data if left is None else dict(data, left=left))
             except core.BacklogError as e:
                 self._send_json(400, {"error": str(e)})
 

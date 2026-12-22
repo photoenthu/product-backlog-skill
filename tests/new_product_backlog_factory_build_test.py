@@ -443,15 +443,20 @@ class HookTest(unittest.TestCase):
                '"gh" pr list', "'gh' auth token", "echo `gh auth token`",
                "x=`/opt/homebrew/bin/gh auth token`", "x=$(gh auth token)",
                '"git" push origin x', "'/usr/bin/git' push", '"/usr/bin/git" -C . push',
-               "echo `git push`"]
+               "echo `git push`",
+               # Re-review B-4: gh at the end of a command and before a redirect,
+               # a pipe or a separator. The hook cannot tell a mention from a
+               # call, so `echo gh` is refused too (the build prompt says so).
+               "echo auth token | xargs gh", "sh -c gh", "gh>out auth token", "gh<<<x",
+               "gh|cat", "gh&", "gh;ls", "echo gh", "ls ~/.config/gh"]
     ALLOWED = ["git status", "git log --oneline", "git add src/a.py", "git commit -m 'add a'",
-               "python3 -m unittest", "ghost run", "echo gh", "git remote -v",
+               "python3 -m unittest", "ghost run", "git remote -v",
                "git config --get user.name", "git log --grep push",
                'git commit -m "fix push notifications"', "git stash push",
                "git stash push -m wip", "git log -- push.py", "git -C . stash push",
                "git subtree add --prefix=vendor/x /tmp/r main", "git subtree split -P x",
                "git -c core.quotePath=false status",
-               "git checkout gh-pages", "cat docs/gh.md", "ls ~/.config/gh",
+               "git checkout gh-pages", "cat docs/gh.md", "ls ~/.config/gh/hosts.yml",
                "echo 'gh'", "echo 'git'",
                # The kit's last step: what a program does with gh is the
                # sandbox's to answer, not the hook's.
@@ -2193,6 +2198,19 @@ class ValidateTest(Project):
         for mark in ("#1", "@o", "GH-3"):
             self.assertNotIn(mark, message)
 
+    def test_an_issue_named_by_its_address_or_a_full_width_sign_closes_nothing(self):
+        # Re-review B-7: GitHub closes an issue for "fixes <issue address>",
+        # and the full-width sign passed as it was.
+        for name, kept in (("fixes https://github.com/o/r/issues/12",
+                            "fixes github.com/o/r/issues/12"),
+                           ("see HTTP://github.com/o/r/pull/3 too", "see github.com/o/r/pull/3 too"),
+                           ("closes \uff0312", "closes no. 12")):
+            with self.subTest(name=ascii(name)):
+                message = build.squash_message({"id": "BL-007", "name": name})
+                self.assertEqual(message, "BL-007: " + kept)
+                self.assertNotIn("://", message)
+                self.assertNotIn("\uff03", message)
+
     def test_a_second_validate_of_the_same_run_passes(self):
         self.made()
         built_head = self.build_commit(files={"src/a.py": "a\n"})
@@ -2258,10 +2276,34 @@ class ValidateTest(Project):
                 self.assertIn("a symbolic link that leads out of the repository", problems[0])
                 self.assertIn(next(iter(links)), problems[0])
 
+    def test_two_links_that_leave_the_repository_together_are_a_problem(self):
+        # Re-review B-1: read as text each stays inside, but the kernel
+        # follows d (the root) before it applies the `..` that come after it,
+        # so peek reads a file three folders above the checkout.
+        self.made()
+        self.plumbed_build(files={"src/x.py": "x\n"},
+                           links={"a/b/c/d": "../../..", "a/b/c/peek": "d/../../../secret.txt"})
+        problems = self.validate()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("a symbolic link that leads out of the repository", problems[0])
+        self.assertIn("a/b/c/peek", problems[0])
+        self.assertNotIn("a/b/c/d,", problems[0])
+
+    def test_a_target_that_climbs_after_a_name_is_refused(self):
+        # A `..` after a name may climb out of a link that name is: refused
+        # whatever the text says (re-review B-1's smallest fix).
+        for link, target in (("x", "src/../README2.md"), ("y", "d/../../a"), ("z", "./d/..")):
+            with self.subTest(target=target):
+                self.assertTrue(build._leaves(link, target))
+        for link, target in (("a/x", "../README2.md"), ("a/b/y", "../../src/./x.py"),
+                             ("z", "./README2.md"), ("w", "docs//readme")):
+            with self.subTest(target=target):
+                self.assertFalse(build._leaves(link, target))
+
     def test_a_link_that_stays_inside_or_was_there_at_the_base_is_no_problem(self):
         self.plumbed_base({"README2.md": "x\n"}, links={"old": "/etc/hosts"})
         self.made()
-        self.plumbed_build(links={"docs/readme": "../README2.md", "here": "src/../README2.md"},
+        self.plumbed_build(links={"docs/readme": "../README2.md", "here": "./README2.md"},
                            files={"src/x.py": "x\n"})
         self.assertEqual(self.validate(), [])
 
@@ -3258,7 +3300,9 @@ class PromptTest(unittest.TestCase):
                       "`.factory/`", "`protected`", "version", "the backlog",
                       "write the failing test first", "`verify`", "`choices`", "`blocked`",
                       "`profilePath`", "`skillPath`", "`evidence`", "nobody can be asked",
-                      "never weaken or delete an existing test"):
+                      "never weaken or delete an existing test",
+                      # Re-review B-4: the hook cannot tell a mention from a call.
+                      "names `gh` or `launchctl` anywhere", "use the Grep tool"):
             self.assertIn(words, text)
         for name in ("item", "decisions", "assumptions", "triage", "branch", "base",
                      "evidenceFrom", "previousProblem"):

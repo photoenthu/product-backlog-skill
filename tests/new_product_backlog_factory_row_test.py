@@ -804,6 +804,10 @@ class ExecutionRecordsTest(unittest.TestCase):
             _with(p, noChecks={"head": "x", "at": "t"}),
             _with(p, takenOver="no"), _with(p, wouldMerge=None),
             _with(p, repo=5), _with(p, repo="r" * (core.REPO_MAX + 1)),
+            # Re-review B-2 a: an owner and a name, as pr_fact reads them.
+            _with(p, repo="o/r\nfactory: BL-009 merged"), _with(p, repo="o"),
+            _with(p, repo="o/r/x"), _with(p, repo="../r"), _with(p, repo="o/.."),
+            _with(p, repo="o /r"), _with(p, repo="ö/r"), _with(p, repo=""),
         ]
         for pr in bad:
             with self.subTest(pr=str(pr)[:100]):

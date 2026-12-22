@@ -226,7 +226,7 @@ def _factory_lines(status: dict, path=None) -> list:
         head = "off"
     elif status["stopped"]:
         head = factory.stop_summary(status["stopped"])
-    elif run:
+    elif run and not factory.failed_past_a_run(state):
         head = f"running {run['stage']}" + (f" for {run['item']}" if run.get("item") else "")
     elif state.get("hold"):
         head = factory.hold_summary(state["hold"], cfg)
@@ -345,9 +345,9 @@ def _pull_line(pull: dict, cfg: dict) -> str:
                f"{_shown(pull.get('id'))} --open)")
     checked = "verification passed" if pull.get("verify") == "passed" else "verification failed"
     if pull.get("baseTests") == "fail":
-        checked += " (the tests fail on the base too)"
+        checked += " (the tests it changed fail as they were before)"
     elif pull.get("baseTests") == "pass":
-        checked += " (the tests pass on the base too)"
+        checked += " (the tests it changed also pass as they were before)"
     review = pull.get("review")
     if pull.get("withheld") is True:
         checked += ", the review could not see everything (a person merges it)"

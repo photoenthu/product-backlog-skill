@@ -2155,6 +2155,22 @@ class SetAsideDigestTest(unittest.TestCase):
             "https[:]//evil[.]example/x.",
             "- Local main is behind the remote: local main has commits of its own."])
 
+    def test_full_says_when_a_set_aside_reason_was_last_checked(self):
+        # Re-review C-2: a record no tick asked again for three intervals
+        # stood as it was. Judged against the state's own lastTick: the
+        # digest reads no clock.
+        stale = self.state(lastTick=store.iso(NOW + timedelta(hours=1)))
+        lines = notify.digest_text("proj", board_like([], stale), [], "full").split("\n")
+        self.assertEqual(lines[3], (
+            f"- The build stage is set aside: setup: npm ci failed: see {ELLIPSIS}/log and "
+            f"https[:]//evil[.]example/x; not checked since {RAISED}."))
+        fresh = self.state(lastTick=store.iso(NOW - timedelta(minutes=50)))
+        lines = notify.digest_text("proj", board_like([], fresh), [], "full").split("\n")
+        self.assertNotIn("not checked", lines[3])
+        minimal = notify.digest_text("proj", board_like([], stale, config(detail="minimal")),
+                                     [], "minimal")
+        self.assertNotIn("not checked", minimal)
+
     def test_minimal_says_fixed_sentences(self):
         cfg = config(detail="minimal")
         text = notify.digest_text("proj", board_like([], self.state(), cfg), [], "minimal")
@@ -2208,6 +2224,14 @@ class LinkTest(unittest.TestCase):
         self.assertEqual(text.split("\n"), [
             "proj: BL-001 https[:]//github[.]com/o/r/pull/9 [@]team is ready to merge",
             PR_URL])
+
+    def test_an_address_of_another_repository_than_the_records_is_left_out(self):
+        # Re-review B-3: the address must be the record's own repository's.
+        row = at_merge(pr=opened_pr(url="https://github.com/attacker/repo/pull/5", repo="o/r"))
+        text = pr_alerts([row])[PullRequestAlertTest.KEY]
+        self.assertNotIn("github", text)
+        self.assertEqual(notify._address({"number": 5, "url": PR_URL, "repo": "x/y"}), None)
+        self.assertEqual(notify._address({"number": 5, "url": PR_URL, "repo": "o/r"}), PR_URL)
 
     def test_a_parked_item_and_a_decision_carry_no_link(self):
         parked = item("BL-007", "Read t.me/joinchat", stage="parked", parkedFrom="triage",

@@ -132,7 +132,11 @@ _SET_CONFIG = (r"(?:-c\s*|--config-env(?:=|\s+))[\"']?"
 # Searched in a shell command. factory_hooks/no_push.py holds the same list
 # (a test keeps them equal). The first names git's subcommand after git's
 # own options, so `git log --grep push` and `git stash push` pass and
-# `git -C . push` does not; the second is gh; the third is git's
+# `git -C . push` does not; the second is gh as a word (after white space,
+# a separator, a quote, `(`, a backquote or a path's `/`; before white
+# space, a separator, a redirect, `)`, a backquote, a quote then a space,
+# or the end), so `echo gh` is refused too: it cannot tell a mention from
+# a call, and the build prompt says so; the third is git's
 # configuration given through the environment (GIT_CONFIG_COUNT and its
 # keys, GIT_CONFIG_PARAMETERS), which can define an alias or a remote.
 # They still refuse a line that only mentions a push as git's subcommand
@@ -146,7 +150,7 @@ _SET_CONFIG = (r"(?:-c\s*|--config-env(?:=|\s+))[\"']?"
 PUSH_PATTERNS = (
     r"\bgit(?:-(?:" + _PUSH + r")|(?:[\"'](?=\s)|\b)" + _GIT_OPTIONS + r"\s+(?:"
     + "|".join((_PUSH, _REMOTE, _CONFIG, _SET_CONFIG)) + "))",
-    r"(?<![^\s;&|(`'\"/])gh(?=[\s`)]|[\"']\s)",
+    r"(?<![^\s;&|(`'\"/])gh(?=[\s`);|&<>]|[\"']\s|$)",
     r"\bGIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+)\b",
 )
 _PUSH_RES = tuple(re.compile(p) for p in PUSH_PATTERNS)
@@ -1969,7 +1973,8 @@ def _door(changed, cfg):
 FOLDED = ("two paths of the branch's tree are one name on a disk that ignores case and Unicode "
           "form (macOS's), so a checkout would hold only one of them: {names}. Rename one")
 LINK_OUT = ("the change adds or retargets a symbolic link that leads out of the repository "
-            "(an absolute target, or one that climbs above the root): {names}")
+            "(an absolute target, one that climbs above the root, or one whose target climbs "
+            "after a name, as in d/../x): {names}")
 
 
 def _names_folded(listing) -> dict:
@@ -2005,10 +2010,24 @@ def fold_collisions(root, base, head) -> list:
 
 def _leaves(link, target) -> bool:
     """Whether the link `link` (a path in the tree) with `target` leads out
-    of the repository, read lexically from the link's own folder: an empty
-    or absolute target, or one that climbs above the root."""
+    of the repository: an empty or absolute target, one in which a `..`
+    comes after a name (`d/../x`), or one that climbs above the root, read
+    lexically from the link's own folder. Why the second: the name may be
+    another link, which the kernel follows before it applies the `..`
+    (re-review B-1: `d -> ../../..` beside `peek -> d/../../../x`). With
+    it, a target is some `..` then names, so the text is what the kernel
+    does: a tree holds no entry below a link."""
     if not target or target.startswith("/"):
         return True
+    named = False
+    for part in target.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if named:
+                return True
+        else:
+            named = True
     path = posixpath.normpath(posixpath.join(posixpath.dirname(link), target))
     return path == ".." or path.startswith("../")
 
@@ -2048,12 +2067,16 @@ def _tests_changed(root, base, changed, patterns) -> list:
     return sorted(found)
 
 
-# What GitHub reads in a commit message pushed to it: an issue (#12, GH-12,
-# so "fixes #12" closes it once on main) and a mention (@name). Spelled
-# out instead: the title's zero-width breaks are format characters, which
-# factory_git.squash refuses.
-_REFERENCES = ((re.compile(r"#(?=\d)"), "no. "), (re.compile(r"@(?=[A-Za-z0-9])"), "(at)"),
-               (re.compile(r"\b(GH)-(?=\d)", re.I), r"\1 "))
+# What GitHub reads in a commit message pushed to it: an issue (#12, the
+# full-width \uff0312, GH-12, or its address, so "fixes #12" or "fixes
+# https://github.com/o/r/issues/12" closes it once on main) and a mention
+# (@name). Spelled out instead, and an address loses its scheme (re-review
+# B-7): the title's zero-width breaks (factory_merge.safe's link rule) are
+# format characters, which factory_git.squash refuses, and factory_merge
+# imports this module.
+_REFERENCES = ((re.compile(r"[#\uff03](?=\d)"), "no. "), (re.compile(r"@(?=[A-Za-z0-9])"), "(at)"),
+               (re.compile(r"\b(GH)-(?=\d)", re.I), r"\1 "),
+               (re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]*://"), ""))
 
 
 def squash_message(item) -> str:

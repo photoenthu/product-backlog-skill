@@ -5,7 +5,10 @@ gives it the call as JSON on stdin.
 
 A Bash call whose command matches one of PUSH_PATTERNS is refused (exit 2,
 the reason on stderr): a build never pushes, never runs gh and never changes
-a remote. So is one that names launchctl as a word (LAUNCHCTL_PATTERNS):
+a remote. gh is refused as a word wherever a command could run it (after
+white space, a separator, a quote or a path; before white space, a
+separator, a redirect or the end), so a mention such as `echo gh` is
+refused as well. So is one that names launchctl as a word (LAUNCHCTL_PATTERNS):
 defence in depth only, since a program the build writes can still speak to
 launchd itself. Input it cannot read is refused too. Everything else passes
 (exit 0).
@@ -50,7 +53,7 @@ _SET_CONFIG = (r"(?:-c\s*|--config-env(?:=|\s+))[\"']?"
 PUSH_PATTERNS = (
     r"\bgit(?:-(?:" + _PUSH + r")|(?:[\"'](?=\s)|\b)" + _GIT_OPTIONS + r"\s+(?:"
     + "|".join((_PUSH, _REMOTE, _CONFIG, _SET_CONFIG)) + "))",
-    r"(?<![^\s;&|(`'\"/])gh(?=[\s`)]|[\"']\s)",
+    r"(?<![^\s;&|(`'\"/])gh(?=[\s`);|&<>]|[\"']\s|$)",
     r"\bGIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+)\b",
 )
 # launchctl as a word of its own, wherever it stands: plain, by its path

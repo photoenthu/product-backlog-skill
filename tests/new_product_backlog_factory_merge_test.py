@@ -2744,6 +2744,18 @@ class PullsTest(unittest.TestCase):
         [entry] = merge.pulls(self.data(it), config())
         self.assertEqual((entry["url"], entry["urlRefused"]), (None, False))
 
+    def test_an_address_of_another_repository_than_the_records_is_not_sent(self):
+        # Re-review B-3: pr_fact checks the host, the shape and the number,
+        # not that the address is the record's own repository's.
+        other = "https://github.com/attacker/repo/pull/5"
+        for repo, url, sent in (("o/r", URL, URL), ("O/R", URL, URL), ("o/r", other, None),
+                                (None, other, other)):
+            with self.subTest(repo=repo, url=url):
+                pr = open_pr(url=url) if repo is None else open_pr(url=url, repo=repo)
+                [entry] = merge.pulls(self.data(self.row(pr=pr)), config())
+                self.assertEqual((entry["url"], entry["urlRefused"]), (sent, sent is None))
+                self.assertEqual(merge.own_address(pr), sent is not None)
+
     def test_what_the_review_could_not_see_is_listed(self):
         what = ["binary files: 2 (logo.png, font.woff)", "not listed: 3 more changed file(s)"]
         it = self.row(reviewed=reviewed_record(C2, withheld=list(what)))
@@ -3021,6 +3033,47 @@ class DeletedBranchTest(Project):
         self.assertEqual(self.remote_head("refs/heads/" + BRANCH), theirs)
         self.assertEqual(self.calls(), [])
 
+    def test_a_branch_already_at_the_commit_pushed_is_done(self):
+        # Re-review B-9: "at the commit pushed: done" was pinned by no test.
+        # Only a race reaches it (git says "up to date" when the remote holds
+        # the commit already): another push put the reviewed head there after
+        # this one's lease was refused. That refusal is stood in for.
+        self.git("push", "-q", "origin", f"{self.head}:refs/heads/{BRANCH}")
+        self.set_row(pr={"state": "local", "since": at(NOW), "branch": BRANCH,
+                         "head": self.base, "who": "factory", "why": []})
+        self.fake(self.opening())
+        real, pushes = fgit.push, []
+
+        def push(*args, **kwargs):
+            pushes.append(kwargs.get("lease"))
+            if len(pushes) == 1:
+                raise fgit.GitError("refused", f" ! [rejected] {BRANCH} -> {BRANCH} (stale info)")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(fgit, "push", push):
+            out = self.step(cfg=config(merge_mode="off", build_mode="on"))
+        self.assertEqual(pushes, [self.base])           # no second push
+        self.assertEqual(out["lines"], ["factory: BL-001 pull request #5 opened"])
+        pr = self.row()["factory"]["pr"]
+        self.assertEqual((pr["state"], pr["head"], pr["who"]), ("open", self.head, "factory"))
+        self.assertNotIn("taken-over", pr["why"])
+
+    def test_a_branch_made_between_the_question_and_the_push_is_taken_over(self):
+        # Re-review B-9: the push that expects no branch, refused, is
+        # BranchMoved (the row is the operator's), not a problem of the step.
+        self.rebuilt_after_a_close()
+        theirs = plumbed_commit(self.root, self.base, {"docs/theirs.md": "x\n"})
+        self.git("push", "-q", "origin", f"{theirs}:refs/heads/{BRANCH}")
+        self.fake(self.opening())
+        with mock.patch.object(fgit, "remote_branch", return_value=None):  # absent, it said
+            out = self.step(cfg=config(merge_mode="off", build_mode="on"))
+        pr = self.row()["factory"]["pr"]
+        self.assertEqual((pr["state"], pr["who"]), ("local", "operator"))
+        self.assertIn("taken-over", pr["why"])
+        self.assertEqual(out["lines"], ["factory: BL-001 is the operator's to push: taken-over"])
+        self.assertEqual(self.remote_head("refs/heads/" + BRANCH), theirs)
+        self.assertIsNone(self.state["mergeError"])
+
     def test_the_remote_is_asked_for_the_branch(self):
         self.assertIsNone(fgit.remote_branch(self.root, "origin", BRANCH))
         self.git("push", "-q", "origin", f"{self.head}:refs/heads/{BRANCH}")
@@ -3154,6 +3207,66 @@ class AnotherRepositoryTest(_Watching):
             merge.record_pushed(self.backlog, "BL-001", facts, NOW)
         self.assertEqual(self.row()["factory"]["pr"]["repo"], SLUG)
 
+    def test_the_line_is_one_line_whatever_the_remote_names(self):
+        # Re-review B-2 a: the line goes to launchd.log and into a commit message.
+        out = self.elsewhere(slug="up/p\nfactory: BL-009 merged")
+        self.assertEqual(len(out["lines"]), 1)
+        self.assertNotIn("\n", out["lines"][0])
+
+    def local_with_a_number(self, **over):
+        pr = {"state": "local", "since": at(NOW), "branch": BRANCH, "number": 5, "url": URL,
+              "head": self.head, "repo": SLUG, "who": "factory", "why": []}
+        pr.update(over)
+        self.set_row(pr=pr)
+
+    def test_a_local_record_put_back_where_it_was_is_pushed_again(self):
+        # Re-review B-2 b: only an open record recovered; a local one stayed
+        # the operator's with canPush false, and no text named the way out.
+        self.local_with_a_number()
+        self.fake({})
+        self.elsewhere(slug="other/fork")
+        pr = self.row()["factory"]["pr"]
+        self.assertEqual((pr["who"], pr["why"]), ("operator", ["repo-changed"]))
+        self.assertFalse(merge.pulls(core.load(self.backlog), self.cfg)[0]["canPush"])
+        out = self.step()
+        pr = self.row()["factory"]["pr"]
+        self.assertEqual((pr["state"], pr["who"], pr["why"]), ("local", "factory", []))
+        self.assertIn(["pr-updated", {"item": "BL-001", "number": 5, "who": "factory",
+                                      "why": []}], out["events"])
+        self.assertEqual(out["lines"], ["factory: BL-001 pull request #5 is in o/r, which the "
+                                        "remote names again"])
+        self.assertTrue(merge.pulls(core.load(self.backlog), self.cfg)[0]["canPush"])
+
+    def test_a_local_record_put_back_keeps_its_other_reasons(self):
+        self.local_with_a_number(who="operator", why=["taken-over"])
+        self.fake({})
+        self.elsewhere(slug="other/fork")
+        self.step()
+        pr = self.row()["factory"]["pr"]
+        self.assertEqual((pr["who"], pr["why"]), ("operator", ["taken-over"]))
+
+    def test_the_operators_push_is_refused_while_the_remote_names_another_repository(self):
+        # Re-review B-2 c: factory pr --open pushed to whatever the remote named.
+        self.local_with_a_number(who="operator", why=["repo-changed"])
+        self.git("push", "-q", "--force", "origin", f"{self.base}:refs/heads/{BRANCH}")
+        self.fake(self.opening())
+        self.slug.stop()
+        try:
+            with mock.patch.object(fgit, "remote_slug", return_value="other/fork"):
+                with self.assertRaises(core.BacklogError) as caught:
+                    merge.open_pr(self.backlog, "BL-001", self.cfg)
+        finally:
+            self.slug.start()
+        text = str(caught.exception)
+        for words in ("o/r", "other/fork", "git.remote", "factory leave"):
+            self.assertIn(words, text)
+        self.assertNotIn("\n", text)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.remote_head("refs/heads/" + BRANCH), self.base)   # not pushed
+        self.local_with_a_number(who="operator", why=["repo-changed"], head=self.base)
+        facts = merge.open_pr(self.backlog, "BL-001", self.cfg)     # put back: it pushes
+        self.assertEqual(facts["repo"], SLUG)
+
 
 class MovedDuringTheStepTest(Project):
     """The step pushes and opens from the row as it is (C-m3)."""
@@ -3171,6 +3284,32 @@ class MovedDuringTheStepTest(Project):
         def view(*args, **kwargs):
             seen = real(*args, **kwargs)
             factory.leave(self.backlog, "BL-002", now=NOW)      # the operator, meanwhile
+            return seen
+
+        with mock.patch.object(merge, "view", view):
+            self.step(cfg=config(merge_mode="off", build_mode="on"))
+        self.assertEqual([c["key"] for c in self.calls()], ["pr view"])
+        self.assertIsNone(self.remote_head("refs/heads/" + branch2))
+
+    def test_a_row_that_moved_and_came_back_during_the_step_is_not_pushed(self):
+        # Re-review B-9: the check after the re-read was pinned by no test.
+        # BL-002 was sent back and is at merge again, its records agreeing,
+        # since a later time than the step read: it is not pushed this step.
+        self.git("push", "-q", "origin", f"{BRANCH}:{BRANCH}")
+        self.set_row(pr=open_pr(head=self.head))
+        _, branch2 = second_item(self, {"state": "local", "since": at(NOW)})
+        self.fake({"pr view": self.answer(checks=[dict(PASSING, status="IN_PROGRESS",
+                                                       conclusion="")]),
+                   "pr list": [{"out": "[]"}, listed(6)],
+                   "pr create": {"out": "https://github.com/o/r/pull/6\n"}})
+        real = merge.view
+
+        def view(*args, **kwargs):
+            seen = real(*args, **kwargs)
+            data = core.load(self.backlog)          # meanwhile: back, and at merge again
+            obj = core.get_item(data, "BL-002")["factory"]
+            core.set_factory(data, "BL-002", dict(obj, stageSince=at(NOW)))
+            core.save(self.backlog, data)
             return seen
 
         with mock.patch.object(merge, "view", view):

@@ -35,11 +35,19 @@ _IN_PROGRESS = (
 )
 
 
+FACTORY_LINE = "factory: "    # how every line the factory's launcher commits begins
+
+
 def build_message(lines) -> tuple:
-    """(subject, body) for one batched commit. Identical lines collapse."""
+    """(subject, body) for one batched commit. Identical lines collapse.
+    Several lines that all begin with FACTORY_LINE are the launcher's, not
+    the editor's: "factory: N changes" (the hand trial saw "3 edits in the
+    editor" over three of them)."""
     unique = list(dict.fromkeys(lines))
     if len(unique) == 1:
         return PREFIX + unique[0], ""
+    if all(line.startswith(FACTORY_LINE) for line in unique):
+        return f"{PREFIX}{FACTORY_LINE}{len(unique)} changes", "\n".join(unique)
     return f"{PREFIX}{len(unique)} edits in the editor", "\n".join(unique)
 
 

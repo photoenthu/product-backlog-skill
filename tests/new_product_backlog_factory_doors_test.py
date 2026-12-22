@@ -284,6 +284,17 @@ class PathsTest(unittest.TestCase):
         self.assertEqual(store.fold_name("ﬆuff"), "stuff")
         self.assertEqual(store.fold_name("Σς"), store.fold_name("σσ"))
 
+    def test_one_accented_letter_is_one_character_for_a_pattern(self):
+        # Re-review B-5: ended in NFD, an accented letter was two code points
+        # and ? or a bracket took one. Written with escapes: both forms.
+        for pattern, path in (("caf?.md", "caf\u00e9.md"), ("caf?.md", "cafe\u0301.md"),
+                              ("[\u00e9]x.md", "\u00e9x.md"), ("[\u00e9]x.md", "e\u0301x.md"),
+                              ("?x.md", "\u00c9x.md"), ("docs/caf[\u00e9\u00e8].md", "docs/CAF\u00c9.md")):
+            with self.subTest(pattern=ascii(pattern), path=ascii(path)):
+                self.assertTrue(doors.path_matches(pattern, path))
+        self.assertFalse(doors.path_matches("caf?.md", "cafe.mdx"))
+        self.assertEqual(store.fold_name("Cafe\u0301"), "caf\u00e9")
+
     def test_a_single_star_stays_inside_one_folder(self):
         self.assertTrue(self.hits("src/*.py", "src/a.py"))
         self.assertFalse(self.hits("src/*.py", "src/a/b.py"))

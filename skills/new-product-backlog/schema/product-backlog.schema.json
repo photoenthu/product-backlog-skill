@@ -350,7 +350,7 @@
                 "base": { "type": "string", "maxLength": 120 },
                 "number": { "type": "integer", "minimum": 0 },
                 "url": { "type": "string", "maxLength": 300 },
-                "repo": { "type": "string", "maxLength": 200 },
+                "repo": { "type": "string", "maxLength": 200, "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$" },
                 "head": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
                 "who": { "type": "string", "enum": ["operator", "factory"] },
                 "why": {

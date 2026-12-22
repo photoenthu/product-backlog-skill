@@ -136,6 +136,11 @@ CRITERION_MAX = 300
 WHERE_MAX = 300
 URL_MAX = 300
 REPO_MAX = 200                 # pr.repo: the owner/name the pull request was opened in
+# pr.repo's shape: an owner and a name in the letters, digits, ".", "-" and
+# "_" GitHub allows, neither of them dots alone (factory_merge.pr_fact reads
+# an address's two the same way). Why: the row can arrive with a pull, and
+# the repository is printed in the merge step's line and in doctor.
+REPO_PATTERN = re.compile(r"([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)", re.ASCII)
 FAILED_CHECKS_MAX = 10         # pr.seen.failed
 CHECK_NAME_MAX = 100
 REWORK_MAX = 10                # rework.count
@@ -879,6 +884,14 @@ def _validate_reviewed(reviewed, p: str) -> list[str]:
     return problems
 
 
+def is_repo(text) -> bool:
+    """Whether `text` is an owner/name REPO_PATTERN matches in full, at most
+    REPO_MAX characters, with no part made of dots alone."""
+    found = REPO_PATTERN.fullmatch(text) if isinstance(text, str) and len(text) <= REPO_MAX \
+        else None
+    return found is not None and not any(set(part) == {"."} for part in found.groups())
+
+
 def _validate_pr(pr, p: str) -> list[str]:
     problems = _object_problems(
         pr, p, ("state", "since"),
@@ -900,6 +913,9 @@ def _validate_pr(pr, p: str) -> list[str]:
     problems.extend(_wholes(pr, p, ("number",)))
     problems.extend(_commits(pr, p, ("head",)))
     problems.extend(_bools(pr, p, ("takenOver", "wouldMerge")))
+    if "repo" in pr and isinstance(pr["repo"], str) and not is_repo(pr["repo"]):
+        problems.append(f"{p}.repo: must be an owner and a name, owner/name, in letters, "
+                        "digits, '.', '-' and '_'")
     if "who" in pr and pr["who"] not in PR_WHO:
         problems.append(f"{p}.who: must be one of {', '.join(PR_WHO)}")
     if "why" in pr:

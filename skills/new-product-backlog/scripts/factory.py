@@ -2125,14 +2125,51 @@ def _settle(path, cfg, work, outcome, error, stage_result, now):
             if attempts[stage] >= cfg["maxAttempts"]:
                 state = _parked(state, stage, f"{stage} failed {attempts[stage]} times: {why}",
                                 now)
+            state = _fitted_failure(data, item_id, state, stage, now)
+            if state["stage"] == "parked":
                 kind, extra = "item-parked", {"reason": state["parkedReason"]}
                 line = f"factory: {item_id} parked at {stage}"
             else:
                 kind, extra = "stage-failed", {"attempts": attempts[stage], "error": why}
                 line = f"factory: {item_id} {stage} failed, will retry"
-            core.set_factory(data, item_id, state)
         core.save(path, data)
     return outcome, error, (kind, extra, line, also)
+
+
+# What a failed attempt writes when its own text does not fit the row's
+# 64 KiB bound (core.FACTORY_MAX_BYTES): fixed, short, and the event keeps
+# the whole text.
+ROW_FULL_ERROR = "the row is at its size bound, so this failure's text was not kept"
+ROW_FULL_PARK = ("the row is at its size bound: parked without its verification record, "
+                 "so that the failure could be written")
+# What the last resort keeps: the stage's bookkeeping and the pull request.
+_ROW_FULL_KEPT = core.FACTORY_REQUIRED + ("lastError", "parkedFrom", "parkedReason",
+                                          "selectedAt", "pr")
+
+
+def _fitted_failure(data, item_id, state, stage, now) -> dict:
+    """Write the failed attempt `state` to `data` and return what was
+    written. When core refuses it (a row at the bound), lastError (and a
+    parkedReason) become ROW_FULL_ERROR; when that is refused too, the item
+    is parked with ROW_FULL_PARK and without its verify record (the bulkiest:
+    kept outputs), and as a last resort with only _ROW_FULL_KEPT. The
+    attempt is counted in every case. Why: a refusal here left the run
+    record in place, and every later tick failed in recovery, the queue
+    behind the item included (re-review C-1)."""
+    shorter = dict(state, lastError=ROW_FULL_ERROR)
+    if shorter.get("stage") == "parked":
+        shorter["parkedReason"] = ROW_FULL_ERROR
+    lean = _parked({k: v for k, v in shorter.items() if k != "verify"}, stage,
+                   ROW_FULL_PARK, now)
+    least = {k: v for k, v in lean.items() if k in _ROW_FULL_KEPT}
+    for candidate in (state, shorter, lean):
+        try:
+            core.set_factory(data, item_id, candidate)
+            return candidate
+        except core.BacklogError:
+            continue
+    core.set_factory(data, item_id, least)
+    return least
 
 
 class _BadAnswer(Exception):
@@ -2456,7 +2493,8 @@ def _recover(path, cfg, state, now) -> None:
         pass                            # the row and the day's job record are left alone
     elif isinstance(item, str) and item and isinstance(stage, str) and stage:
         # Not wrapped, by design: if settling raises, the run record stays and
-        # the next tick tries again, so the attempt is never lost.
+        # the next tick tries again, so the attempt is never lost. A row at
+        # its size bound does not raise: _fitted_failure writes a shorter one.
         note = _settle(path, cfg, {"stage": stage, "item": item},
                        "failed", "the launcher died during the run", None, now)[2]
     elif isinstance(job, str) and job and not _earlier_day(info.get("startedAt"), now):
@@ -2562,6 +2600,26 @@ def stop_summary(stop: dict) -> str:
     if stop.get("everywhere"):
         text += " (the stop applies to every factory on this computer)"
     return text
+
+
+def failed_past_a_run(state: dict) -> bool:
+    """True when the last tick failed and the run record it left is one no
+    tick waits on: its heartbeat (or a missing one) is before the last
+    tick's start. A live run's heartbeat is after its own tick's start. Why:
+    a tick that failed in recovery keeps the dead run's record, and status
+    said "running" while every tick failed (re-review C-1). The tab's
+    factoryHealth applies the same rule."""
+    run = state.get("run")
+    if not run or state.get("lastOutcome") != "error":
+        return False
+    try:
+        last = store.parse_iso(state.get("lastTick"))
+    except (TypeError, ValueError):
+        return False
+    try:
+        return store.parse_iso(run.get("heartbeat")) < last
+    except (AttributeError, TypeError, ValueError):
+        return True
 
 
 def resume(backlog_path, by: str, now: datetime | None = None) -> dict:

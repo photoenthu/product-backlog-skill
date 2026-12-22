@@ -73,6 +73,8 @@ that and this run does not.
 
 - Work only in this folder: never push, never run `gh`, never touch a remote or git's
   configuration. The factory pushes and opens the pull request.
+- A command that names `gh` or `launchctl` anywhere, even inside a quoted text or a search
+  pattern, is refused. To search for such a word, use the Grep tool, not a shell command.
 - Never change a path that matches `protected`, a version field (in `package.json`,
   `pyproject.toml` or any other manifest, or a `VERSION` file), or the backlog. A commit
   that does is thrown away.

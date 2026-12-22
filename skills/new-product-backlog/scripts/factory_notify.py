@@ -474,10 +474,11 @@ def _pr_since(like: dict, pull: dict):
 
 def _address(pull: dict):
     """The pull request's address when it is one GitHub gives
-    (factory_merge.pr_fact, with its number), plain and still a link: the
-    one link a message carries. Else None."""
+    (factory_merge.own_address: pr_fact with its number, in its record's
+    repository when one is named), plain and still a link: the one link a
+    message carries. Else None."""
     import factory_merge as merge           # here: factory_merge imports this module
-    if not merge.pr_fact({"number": pull.get("number"), "url": pull.get("url")}):
+    if not merge.own_address(pull):
         return None
     return plain(pull["url"], core.URL_MAX, keep_links=True)
 
@@ -660,8 +661,16 @@ def _faults(state: dict, cfg=None) -> list:
     (state["mainBehind"], only while git.sync is on). An alert first seen
     in quiet hours is marked as said; this is where the operator hears of
     it. Every sentence is fixed words: a stage is named only when it is
-    one of core.FACTORY_STAGES, so minimal repeats nothing of the files."""
+    one of core.FACTORY_STAGES, so minimal repeats nothing of the files. A
+    stage's reason no prepare has given for factory.NOT_NOW_STALE_TICKS
+    tick intervals, judged against the state's own lastTick (the digest
+    reads no clock), adds "not checked since <seen>", as status does."""
+    from factory import _unchecked          # here: factory.py imports this module
     found = []
+    try:
+        last = store.parse_iso(state.get("lastTick"))
+    except (TypeError, ValueError):
+        last = None
     for key, sentence in (("mergeError", "The merge step is failing"),
                           ("commitFailed", "Commits are failing")):
         fault = state.get(key)
@@ -674,7 +683,12 @@ def _faults(state: dict, cfg=None) -> list:
         sentence = (f"The {stage} stage is set aside" if stage in core.FACTORY_STAGES
                     else "A stage is set aside")
         parts = [record.get(k) for k in ("check", "detail")]
-        found.append((sentence, ": ".join(p for p in parts if isinstance(p, str) and p)))
+        reason = ": ".join(p for p in parts if isinstance(p, str) and p)
+        if last is not None and isinstance((cfg or {}).get("tickMinutes"), int) \
+                and _unchecked(record, cfg, last):
+            seen = record.get("seen") if isinstance(record.get("seen"), str) else record["since"]
+            reason += f"; not checked since {seen}"
+        found.append((sentence, reason))
     behind = state.get("mainBehind")
     sync = ((cfg or {}).get("git") or {}).get("sync")
     if isinstance(behind, dict) and sync not in (None, "off"):

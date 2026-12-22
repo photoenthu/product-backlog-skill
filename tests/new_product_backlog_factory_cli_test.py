@@ -346,6 +346,23 @@ class FactoryCliTest(_Cli):
         head = self.lines(state={"hold": hold, "run": run})[0]
         self.assertEqual(head, "factory: running groom for BL-001")
 
+    def test_status_head_shows_an_error_ahead_of_a_run_record_a_later_tick_outlived(self):
+        # Re-review C-1: a tick that failed in recovery left the dead run's
+        # record, and status said "running" with a start time that only grew.
+        run = {"id": "r", "stage": "groom", "item": "BL-001",
+               "startedAt": "2026-12-14T14:00:00Z", "heartbeat": "2026-12-14T14:20:00Z"}
+        head = self.lines(state={"run": run, "lastOutcome": "error",
+                                 "lastTick": "2026-12-14T14:30:00Z"})[0]
+        self.assertEqual(head, "factory: error, the last tick failed (see factory/launchd.log)")
+        # A live run (its heartbeat after the last tick's start) is still running,
+        # whatever the tick before it left in lastOutcome.
+        head = self.lines(state={"run": dict(run, heartbeat="2026-12-14T14:31:00Z"),
+                                 "lastOutcome": "error", "lastTick": "2026-12-14T14:30:00Z"})[0]
+        self.assertEqual(head, "factory: running groom for BL-001")
+        head = self.lines(state={"run": run, "lastOutcome": "ran",
+                                 "lastTick": "2026-12-14T14:30:00Z"})[0]
+        self.assertEqual(head, "factory: running groom for BL-001")
+
     def test_status_head_waiting_for_budget(self):
         for check in ("reserve", "share"):
             head = self.lines(state={"refused": {"check": check, "detail": "seven_day is at 85%"}})[0]
@@ -1722,8 +1739,8 @@ class FactoryPrsCliTest(_Rows):
             "is not hands-off  verification passed, review passed",
             "BL-003  Rename the page  #7  you merge it: the verification of the built commit "
             "did not pass; the review of the built commit did not pass; the pull request was "
-            "changed outside the factory  verification failed (the tests fail on the base "
-            "too), no review"])
+            "changed outside the factory  verification failed (the tests it changed fail as "
+            "they were before), no review"])
 
     def test_a_pull_request_of_the_factorys_that_waits_for_a_push(self):
         # Local, the factory's to merge, while build is off: nothing pushes it.
@@ -1812,8 +1829,10 @@ class PullRequestWordingTest(unittest.TestCase):
     could not see everything. Each part of the command line's results is a
     string literal of the tab's, in the same order of parts."""
 
-    PARTS = re.compile(r"^(verification (?:passed|failed))( \(the tests (?:fail|pass) on the "
-                       r"base too\))?(, .*)$")
+    # The hand trial: "the tests pass on the base too" read backwards. baseTests
+    # is the tests the build changed, run as they were before it on the new code.
+    PARTS = re.compile(r"^(verification (?:passed|failed))( \(the tests it changed (?:also pass|"
+                       r"fail) as they were before\))?(, .*)$")
 
     def results(self, **over):
         return self.line(**over).split("  ")[-1]
@@ -1835,10 +1854,12 @@ class PullRequestWordingTest(unittest.TestCase):
                 self.assertIn(f'"{review}"', block)
                 said.add(self.results(**over))
         self.assertIn("verification passed, review passed", said)
-        self.assertIn("verification passed (the tests pass on the base too), review passed", said)
+        self.assertIn("verification passed (the tests it changed also pass as they were "
+                      "before), review passed", said)
         self.assertIn("verification passed, the review asked for changes", said)
         self.assertIn("verification passed, the review asked for a person", said)
-        self.assertIn("verification failed (the tests fail on the base too), no review", said)
+        self.assertIn("verification failed (the tests it changed fail as they were before), "
+                      "no review", said)
         # A verdict a later release adds: as it is, after "review".
         self.assertEqual(self.results(review="later"), "verification passed, review later")
         self.assertIn('", review " + p.review', block)
@@ -1861,7 +1882,7 @@ class PullRequestWordingTest(unittest.TestCase):
 
     def test_the_base_tests_sentence_is_the_tabs(self):
         said = self.line(baseTests="fail").split("verification passed ")[1].split(",")[0]
-        self.assertEqual(said, "(the tests fail on the base too)")
+        self.assertEqual(said, "(the tests it changed fail as they were before)")
         self.assertIn(f'" {said}"', self.block())
 
 

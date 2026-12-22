@@ -151,6 +151,19 @@ class MessageTest(_Repo):
         self.assertEqual(gitsync.build_message(["a", "b", "a", "c"]),
                          ("chore(backlog): 3 edits in the editor", "a\nb\nc"))
 
+    def test_the_factorys_own_lines_are_not_called_edits_in_the_editor(self):
+        # The hand trial: three "factory: ..." lines after a merge were
+        # committed as "3 edits in the editor", though no editor ran.
+        lines = ["factory: BL-001 merged", "factory: BL-002 pull request #6 opened",
+                 "factory: BL-003 merge -> build"]
+        self.assertEqual(gitsync.build_message(lines),
+                         ("chore(backlog): factory: 3 changes", "\n".join(lines)))
+        mixed = ["BL-004: edited", "factory: BL-001 merged"]
+        self.assertEqual(gitsync.build_message(mixed),
+                         ("chore(backlog): 2 edits in the editor", "\n".join(mixed)))
+        self.assertEqual(gitsync.build_message(["factory: BL-001 merged"]),
+                         ("chore(backlog): factory: BL-001 merged", ""))
+
     def test_single_line_commit(self):
         self.edit_backlog()
         self.c.note("BL-001: added")

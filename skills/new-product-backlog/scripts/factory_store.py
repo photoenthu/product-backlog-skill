@@ -116,12 +116,16 @@ def one_line(value, limit: int = 64) -> str:
 def fold_name(text) -> str:
     """`text` (a path, a name or a pattern) as a disk that ignores case and
     Unicode form compares it (APFS, macOS's default): NFD, full Unicode case
-    folding, NFD again (casefold can undo a decomposition). Not lower():
-    the disk reads AGENTſ.md as AGENTS.md and straße as strasse. The one
-    fold every comparison of a path with a pattern or with another path
-    uses (factory_doors.path_matches, factory_build, factory_exec). On a disk
-    that does not fold, it protects a little too much, which is accepted."""
-    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", os.fspath(text)).casefold())
+    folding, NFD again (casefold can undo a decomposition), then NFC, so
+    that one accented letter is one character again for a pattern's `?` or
+    `[...]` (re-review B-5: `caf?.md` stopped matching `caf\u00e9.md`). Not
+    lower(): the disk reads AGENTſ.md as AGENTS.md and straße as strasse.
+    The one fold every comparison of a path with a pattern or with another
+    path uses (factory_doors.path_matches, factory_build, factory_exec). On
+    a disk that does not fold, it protects a little too much, which is
+    accepted."""
+    folded = unicodedata.normalize("NFD", unicodedata.normalize("NFD", os.fspath(text)).casefold())
+    return unicodedata.normalize("NFC", folded)
 
 
 DEFAULT_CONFIG = {
@@ -1183,28 +1187,36 @@ def unregister_editor(port) -> bool:
     return True
 
 
-def editor_ports():
-    """The ports an editor may serve on here, sorted: EDITOR_PORT and every
-    name in <machine dir>/editors that is a port written plainly
-    (_is_port_name). A machine folder or an editors folder that does not
-    exist gives EDITOR_PORT alone, and so does a test process that named no
-    machine folder (nothing is read).
+def registered_editor_ports():
+    """The ports editors registered here, sorted: every name in <machine
+    dir>/editors that is a port written plainly (_is_port_name). [] when
+    none did: a machine folder or an editors folder that does not exist, and
+    a test process that named no machine folder (nothing is read).
 
     None means the ports are unknown, and the caller must treat every port
     on this computer as an editor's: the editors folder exists but cannot be
     listed (or is not a folder), the machine folder cannot be named, or it
-    holds more than EDITORS_MAX entries. Never raises an Exception."""
+    holds more than EDITORS_MAX entries. Never raises an Exception. The one
+    reader: editor_ports (the profile's) and doctor's editors line use it."""
     if machine_escaped():
-        return [EDITOR_PORT]
+        return []
     try:
         names = os.listdir(editors_dir())
     except FileNotFoundError:
-        return [EDITOR_PORT]
+        return []
     except Exception:
         return None
     if len(names) > EDITORS_MAX:
         return None
-    return sorted({EDITOR_PORT} | {int(name) for name in names if _is_port_name(name)})
+    return sorted({int(name) for name in names if _is_port_name(name)})
+
+
+def editor_ports():
+    """The ports an editor may serve on here, sorted: EDITOR_PORT, which is
+    always closed, and every registered one (registered_editor_ports). None
+    when those are unknown."""
+    found = registered_editor_ports()
+    return None if found is None else sorted({EDITOR_PORT} | set(found))
 
 
 def machine_stopped():

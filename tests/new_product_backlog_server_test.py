@@ -644,6 +644,18 @@ class FactoryRoutesTest(_Served):
         event = factory_events.recent(self.path, 1)[0]
         self.assertEqual((event["type"], event["item"], event["number"]),
                          ("pr-left", item_id, 5))
+        # Re-review D-2: the tab's Delete says what stays, as rm does.
+        self.assertEqual(body["left"], "Its pull request #5 (https://github.com/o/r/pull/5) "
+                                       "from factory/BL-001-x stays open on GitHub: merge or "
+                                       "close it there")
+        self.assertEqual(body["items"], core.load(self.path)["items"])
+        self.assertNotIn("left", core.load(self.path))
+
+    def test_a_hard_delete_that_leaves_nothing_on_github_says_nothing(self):
+        item_id = self.add()
+        status, body = self.req("DELETE", f"/api/items/{item_id}?mode=hard")
+        self.assertEqual(status, 200, body)
+        self.assertNotIn("left", body)
 
     def test_the_status_carries_a_hold_and_the_budget(self):
         hold = {"kind": "login", "since": "2026-12-14T15:00:00Z", "detail": "refused",

@@ -2032,6 +2032,23 @@ class BuildDoctorTest(unittest.TestCase):
         self.assertIn("the work root is under a .claude folder, where Claude Code refuses a "
                       "build's writes", check["detail"])
 
+    def test_an_unusable_temporary_root_fails_the_sandbox_line(self):
+        # The hand trial: a temporary root of mode 755 (or one someone else
+        # made) passed sandbox, and workspace said it in a note only, while no
+        # verification pass could run.
+        tmp = os.environ[store.TMP_ENV]
+        os.chmod(tmp, 0o755)
+        self.addCleanup(os.chmod, tmp, 0o700)
+        data = core.load(self.path)
+        core.add_item(data, name="an item whose temporary folders are read")
+        core.save(self.path, data)
+        check = self.line("sandbox")
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["detail"], "the temporary folders could not be read: refusing "
+                         f"to use \u2026/{os.path.basename(tmp)}: it must be a folder (not a "
+                         "link) owned by this user with mode 700")
+        self.assertNotIn("temporary", self.line("workspace")["detail"])
+
     def test_a_work_root_inside_the_repository_fails(self):
         inside = self.root / "work"
         with mock.patch.dict(os.environ, {"BACKLOG_FACTORY_WORK_DIR": str(inside)}):
@@ -2365,6 +2382,17 @@ class BuildDoctorTest(unittest.TestCase):
                          "before 0.17.0, or its registration failed) and can be reached: "
                          "restart it on 0.17.0 or later")
 
+    def test_the_one_editor_on_8765_registered_is_named_as_any_port(self):
+        # Re-review B-6: [8765] could not tell "none registered" from the
+        # ordinary set-up, one editor on the default port.
+        self.assertTrue(store.register_editor(8765))
+        check = self.line("editors")
+        self.assertPass(check)
+        self.assertEqual(check["detail"], "verification commands cannot reach an editor on "
+                         "8765; an editor on any other port is not registered (started before "
+                         "0.17.0, or its registration failed) and can be reached: restart it "
+                         "on 0.17.0 or later")
+
     def test_no_editor_registered_is_a_note(self):
         check = self.line("editors")
         self.assertNote(check)
@@ -2373,7 +2401,7 @@ class BuildDoctorTest(unittest.TestCase):
                          "port: restart it on 0.17.0 or later")
 
     def test_an_unreadable_list_is_the_safe_side_and_says_what_it_breaks(self):
-        with mock.patch.object(install.store, "editor_ports", return_value=None):
+        with mock.patch.object(install.store, "registered_editor_ports", return_value=None):
             check = self.line("editors")
         self.assertNote(check)
         self.assertEqual(check["detail"], "the list of editors' ports cannot be read, so "
@@ -2382,7 +2410,8 @@ class BuildDoctorTest(unittest.TestCase):
                          "connects to it fails")
 
     def test_the_profile_reads_the_same_list(self):
-        with mock.patch.object(install.store, "editor_ports", return_value=None) as ports:
+        with mock.patch.object(install.store, "registered_editor_ports",
+                               return_value=None) as ports:
             self.line("editors")
             install.fexec.profile([], [])
         self.assertEqual(ports.call_count, 2)

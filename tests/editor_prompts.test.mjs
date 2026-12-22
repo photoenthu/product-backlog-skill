@@ -55,6 +55,7 @@ const fxNotNowLines = extract("fxNotNowLines");
 const fxMergeErrorText = extract("fxMergeErrorText");
 const fxEditorText = extract("fxEditorText");
 const fxAwayPullText = extract("fxAwayPullText");
+const deleteNotice = extract("deleteNotice");
 
 /* ---------- Whole-script parse guard ----------
  *
@@ -97,7 +98,7 @@ for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBack
                     "dxCards", "dxDeadlineText", "dxCount", "dxShareText", "dxPrecedentRows",
                     "dxDecideBody", "fxResumeNotice", "fxTelegramLines", "fxPullRows", "fxMainText",
                     "fxBlockedCard", "fxCountsText", "fxNotNowLines", "fxMergeErrorText",
-                    "fxEditorText", "fxAwayPullText"]) {
+                    "fxEditorText", "fxAwayPullText", "deleteNotice"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
   assert.ok(
     occurrences >= 2,
@@ -427,6 +428,18 @@ const probing = fx({ state: { lastTick: "2026-12-14T14:59:00Z", run: {
   stage: "probe", item: null, startedAt: "2026-12-14T14:59:00Z",
   heartbeat: "2026-12-14T14:59:00Z" } } });
 assert.equal(factoryHealth(probing, T).label, "Running probe");
+// A tick that failed in recovery leaves the dead run's record: its heartbeat is
+// before the last tick's start, so the failure is shown, not "running" (re-review C-1).
+const outlived = fx({ state: { lastTick: "2026-12-14T14:50:00Z", lastOutcome: "error", run: {
+  stage: "groom", item: "BL-001", startedAt: "2026-12-14T14:00:00Z",
+  heartbeat: "2026-12-14T14:20:00Z" } } });
+assert.equal(factoryHealth(outlived, T).state, "error");
+assert.equal(factoryHealth(outlived, T).label, "The last tick failed");
+// A live run is still running, whatever the tick before it left in lastOutcome.
+const liveAfterError = fx({ state: { lastTick: "2026-12-14T14:50:00Z", lastOutcome: "error", run: {
+  stage: "groom", item: "BL-001", startedAt: "2026-12-14T14:50:00Z",
+  heartbeat: "2026-12-14T14:59:30Z" } } });
+assert.equal(factoryHealth(liveAfterError, T).state, "running");
 
 assert.equal(factoryHealth(fx({ stopped: { by: "editor", at: null } }), T).state, "stopped");
 assert.match(factoryHealth(fx({ stopped: { by: "editor", at: null } }), T).detail, /editor/);
@@ -465,6 +478,15 @@ assert.equal(fxResumeNotice({ cleared: true, everywhere: true }),
 assert.equal(fxResumeNotice({ cleared: true, everywhere: false }), "Resumed.");
 for (const none of [undefined, null, {}, { everywhere: "yes" }]) {
   assert.equal(fxResumeNotice(none), "Resumed.", JSON.stringify(none));
+}
+
+/* ---------- deleteNotice: what the Backlog tab's Delete says stays on GitHub ---------- */
+// Re-review D-2: rm said it, the tab's Delete did not.
+assert.equal(deleteNotice("BL-001", { items: [], left: "Its pull request #5 stays open on " +
+  "GitHub: merge or close it there" }), "BL-001 is deleted. Its pull request #5 stays open " +
+  "on GitHub: merge or close it there.");
+for (const none of [undefined, null, { items: [] }, { items: [], left: "" }, { left: 5 }]) {
+  assert.equal(deleteNotice("BL-001", none), null, JSON.stringify(none));
 }
 
 /* ---------- fxTelegramLines: Telegram's standing troubles in the health area ---------- */
@@ -1607,9 +1629,9 @@ assert.equal(prRow({ number: 7.5 }).number, null);
 assert.equal(prRow({ withheld: true }).resultText,
   "verification passed, the review could not see everything (a person merges it)");
 assert.equal(prRow({ baseTests: "fail" }).resultText,
-  "verification passed (the tests fail on the base too), review passed");
+  "verification passed (the tests it changed fail as they were before), review passed");
 assert.equal(prRow({ baseTests: "pass" }).resultText,
-  "verification passed (the tests pass on the base too), review passed");
+  "verification passed (the tests it changed also pass as they were before), review passed");
 assert.equal(prRow({ review: "escalate" }).resultText, "verification passed, the review asked for a person");
 assert.equal(prRow({ review: "changes" }).resultText, "verification passed, the review asked for changes");
 assert.equal(prRow({ review: null }).resultText, "verification passed, no review");
