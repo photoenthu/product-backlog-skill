@@ -960,7 +960,9 @@ def new_pass(backlog_path, item, commit, *, base=None, files=(), deadline=None,
     base that is not one, a path in `files` that is not a plain relative
     path, a token that is not one, or a branch recorded on the row that is
     not a factory/ branch. A token whose folder exists after the earlier
-    passes were removed is a GitError (a name is never made twice)."""
+    passes were removed is a GitError (a name is never made twice). A pass
+    that fails, or is ended by what `check` raises, removes what it made
+    first (_drop_pass)."""
     if not (isinstance(commit, str) and _HEX40.fullmatch(commit)):
         raise ValueError(f"not a commit: {commit!r}")
     if base is not None and not (isinstance(base, str) and _HEX40.fullmatch(base)):
@@ -980,22 +982,50 @@ def new_pass(backlog_path, item, commit, *, base=None, files=(), deadline=None,
         if found is not None:
             found.extend(leftovers)
         token = new_token() if token is None else token
-        folder, home, tmp = _fresh_folders(backlog_path, item_id, p["verify"], token)
+        named = pass_paths(backlog_path, item_id, token)
     except (OSError, RuntimeError) as e:
         raise _as_git_error("the pass's folders could not be made", e) from None
-    target = folder / "checkout"
-    try:
-        _clone(_root(backlog_path), target, source, commit, None, deadline, check)
-        os.chmod(target, 0o700, follow_symlinks=False)
-    except (OSError, RuntimeError) as e:
-        raise _as_git_error("the checkout could not be made", e) from None
-    if base is not None and files:
-        _bounded(lambda t: fgit.run(target, [*fgit.NO_HOOKS, "--literal-pathspecs", "checkout",
-                                             "--quiet", base, "--", *files], timeout=t,
-                                    env=COPY_GIT_ENV),
-                 CHECKOUT_TIMEOUT, deadline, check)
+    # A name that is already there is not this pass's to remove.
+    ours = not (os.path.lexists(named["dir"]) or os.path.lexists(named["tmp"].parent))
+    try:                                # cleaned up below, then raised again
+        try:
+            folder, home, tmp = _fresh_folders(backlog_path, item_id, p["verify"], token)
+        except (OSError, RuntimeError) as e:
+            raise _as_git_error("the pass's folders could not be made", e) from None
+        target = folder / "checkout"
+        try:
+            _clone(_root(backlog_path), target, source, commit, None, deadline, check)
+            os.chmod(target, 0o700, follow_symlinks=False)
+        except (OSError, RuntimeError) as e:
+            raise _as_git_error("the checkout could not be made", e) from None
+        if base is not None and files:
+            _bounded(lambda t: fgit.run(target, [*fgit.NO_HOOKS, "--literal-pathspecs",
+                                                 "checkout", "--quiet", base, "--", *files],
+                                        timeout=t, env=COPY_GIT_ENV),
+                     CHECKOUT_TIMEOUT, deadline, check)
+    except BaseException:
+        if ours:
+            _drop_pass(item_id, named, found)
+        raise
     return {"token": token, "dir": folder, "checkout": target, "home": home, "tmp": tmp,
             "leftovers": leftovers}
+
+
+def _drop_pass(item_id, named, found) -> None:
+    """Remove what a new_pass that failed made (pass_paths' folder and its
+    TMPDIR's parent), each set aside first (_discard). What cannot be
+    removed is appended to `found` when it is a list, and the next
+    clear_passes tries it again. Never raises."""
+    problems = []
+    tmp = named["tmp"].parent
+    for path, shown in ((named["dir"], f"{item_id}/verify/{named['token']}"),
+                        (tmp, f"tmp/{tmp.name}")):
+        try:
+            _discard(path, shown, problems)
+        except (OSError, RuntimeError) as e:
+            problems.append({"path": shown, "reason": fgit.clean(e)})
+    if isinstance(found, list):
+        found.extend(problems)
 
 
 def pass_problem(folders) -> str | None:

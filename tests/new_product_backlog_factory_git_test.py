@@ -389,11 +389,68 @@ class ChangedTest(Project):
         head = self.commit(files={"c.txt": "c\n"})
         self.assertEqual(fgit.sizes(self.root, base, head), {"files": 2, "lines": 2})
 
-    def test_diff_text_is_bounded(self):
-        head = self.commit(files={"a.txt": "line\n" * 50})
-        text = fgit.diff_text(self.root, self.first, head, 100_000)
-        self.assertIn("+line", text)
-        self.assertIsNone(fgit.diff_text(self.root, self.first, head, 100))
+    def write_bytes(self, files) -> str:
+        """Write and commit `files` ({path: bytes})."""
+        for path, data in files.items():
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / path).write_bytes(data)
+            fixture_git(self.root, "add", "--", path)
+        fixture_git(self.root, "commit", "-q", "-m", "bytes")
+        return fixture_git(self.root, "rev-parse", "HEAD").strip()
+
+    def test_diff_file_is_one_files_diff_bounded_and_cut(self):
+        base = self.commit(files={"a.txt": "a\n", "b.txt": "b\n"})
+        head = self.commit(files={"a.txt": "line\n" * 50, "b.txt": "B\n"})
+        text, cut = fgit.diff_file(self.root, base, head, ["a.txt"], 100_000, 2000, "# m: ")
+        self.assertIn("+line\n", text)
+        self.assertNotIn("b.txt", text)
+        self.assertIs(cut, False)
+        self.assertEqual(fgit.diff_file(self.root, base, head, ["a.txt"], 100, 2000, "# m: "),
+                         (None, False))
+        long = self.commit(files={"a.txt": "y" * 100_000 + "\r\nshort\n"})
+        text, cut = fgit.diff_file(self.root, head, long, ["a.txt"], 100_000, 50, "# m: ")
+        self.assertIs(cut, True)
+        lines = text.split("\n")
+        n = next(i for i, line in enumerate(lines) if line.startswith("+yyy"))
+        self.assertEqual(lines[n], "+" + "y" * 49)
+        self.assertEqual(lines[n + 1], "# m: the line above was cut at 50 characters")
+        self.assertIn("+short", lines)
+        self.assertNotIn("\r", text)
+
+    def test_diff_file_finds_a_rename_from_both_names(self):
+        text = "".join(f"line {n}\n" for n in range(20))
+        base = self.commit(files={"old.txt": text})
+        fixture_git(self.root, "mv", "--", "old.txt", "new.txt")
+        head = self.commit(files={"new.txt": text + "more\n"})
+        out, _cut = fgit.diff_file(self.root, base, head, ["old.txt", "new.txt"], 100_000,
+                                   2000, "# m: ")
+        self.assertIn("rename from old.txt", out)
+        self.assertIn("+more", out)
+
+    def test_diff_file_cleans_what_cannot_be_shown(self):
+        base = self.commit(files={"a.txt": "a\n"})
+        head = self.commit(files={"a.txt": "\x1b[2J \u202e \u2028 \tx\n"})
+        out, _cut = fgit.diff_file(self.root, base, head, ["a.txt"], 100_000, 2000, "# m: ")
+        self.assertIn("+?[2J ? ? \tx\n", out)
+        self.assertEqual(fgit.plain_text("a\tb\x00\u200bc"), "a\tb??c")
+
+    def test_binary_paths_names_a_change_git_counts_as_binary(self):
+        base = self.write_bytes({"text.js": b"let a = 1;\n", "keep.txt": b"k\n"})
+        head = self.write_bytes({"text.js": b"let a = 1;\x00\n", "new.bin": b"\x00\x01",
+                                 "keep.txt": b"K\n"})
+        self.assertEqual(fgit.binary_paths(self.root, base, head), {"text.js", "new.bin"})
+        self.assertEqual(fgit.binary_paths(self.root, head, head), set())
+
+    def test_listing_and_is_file(self):
+        head = self.commit(files={"docs/a.md": "a\n", "b c.txt": "b\n"})
+        found = dict((path, mode) for mode, path in fgit.listing(self.root, head))
+        self.assertEqual((found["docs/a.md"], found["b c.txt"]), ("100644", "100644"))
+        self.assertNotIn("docs", found)
+        self.assertTrue(fgit.is_file(self.root, head, "docs/a.md"))
+        self.assertFalse(fgit.is_file(self.root, head, "docs"))
+        self.assertFalse(fgit.is_file(self.root, head, "docs/none.md"))
+        with self.assertRaises(ValueError):
+            fgit.is_file(self.root, head, "../x")
 
     def test_changed_lines(self):
         base = self.commit(files={"package.json": '{\n  "version": "1.0.0",\n  "name": "x"\n}\n'})

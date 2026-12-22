@@ -656,7 +656,8 @@ class ExecutionRecordsTest(unittest.TestCase):
                         acceptance=[{"criterion": "c" * 300, "status": "unclear",
                                      "where": "w" * 300}] * 20,
                         findings=[{"severity": "should", "file": "f" * 300, "line": 0,
-                                   "text": "t" * 500}] * 20)
+                                   "text": "t" * 500}] * 20,
+                        withheld=["w" * 200] * 10)
         pr = dict(PR, url="u" * 300, why=list(core.PR_REASONS),
                   seen={"mergeable": "UNKNOWN", "checks": "pending",
                         "failed": ["f" * 100] * 10})
@@ -763,6 +764,8 @@ class ExecutionRecordsTest(unittest.TestCase):
             _with(r, findings=[_with(f, text="t" * 501)]),
             _with(r, findings=[_with(f, line=-1)]), _with(r, findings=[_with(f, line="3")]),
             _with(r, findings=[_with(f, line=True)]),
+            _with(r, withheld=[]), _with(r, withheld="x"), _with(r, withheld=["w" * 201]),
+            _with(r, withheld=["w"] * 11), _with(r, withheld=[5]),
         ]
         for reviewed in bad:
             with self.subTest(reviewed=str(reviewed)[:100]):

@@ -416,7 +416,10 @@ def _incomplete(outcome) -> str | None:
     return "a command replaced a work folder"
 
 
-def _leftover_lines(found) -> list:
+def leftover_lines(found) -> list:
+    """What new_pass reports it could not remove ({"path", "reason"}), as
+    distinct clean lines of at most NOTE_MAX characters, at most
+    LEFTOVERS_MAX of them."""
     out = []
     for entry in found:
         line = fgit.clean(f"{entry['path']}: {entry['reason']}", NOTE_MAX)
@@ -475,7 +478,7 @@ def verify_run(item, cfg, ctx) -> dict:
             why = _incomplete(second)
             if why is not None:
                 result["baseIncomplete"] = fgit.clean(why, NOTE_MAX)
-    lines = _leftover_lines(leftovers)
+    lines = leftover_lines(leftovers)
     if lines:
         result["leftovers"] = lines
     return result

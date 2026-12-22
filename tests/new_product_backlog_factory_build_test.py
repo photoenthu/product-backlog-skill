@@ -529,6 +529,44 @@ class ProtectedTest(Project):
             self.assertFalse(build._protected(path, patterns), path)
 
 
+class ImportsTest(unittest.TestCase):
+    def found(self, files, links=None):
+        return build.instruction_imports(set(files) | set(links or {}),
+                                         lambda path: files.get(path, "").encode(),
+                                         links or {})
+
+    def test_tokens_are_resolved_against_the_importers_folder_or_the_root(self):
+        found = self.found({"a/CLAUDE.md": "@x.md and @/top.md, @../b/y.md\n@my\\ file.md",
+                            "x.md": "", "top.md": ""})
+        self.assertEqual(found, {"a/x.md": "a/CLAUDE.md", "top.md": "a/CLAUDE.md",
+                                 "top.md,": "a/CLAUDE.md", "b/y.md": "a/CLAUDE.md",
+                                 "a/my file.md": "a/CLAUDE.md"})
+
+    def test_imports_are_followed_five_steps_and_no_further(self):
+        files = {"CLAUDE.md": "@f1.md"}
+        files.update({f"f{n}.md": f"@f{n + 1}.md" for n in range(1, 8)})
+        found = self.found(files)
+        self.assertEqual(sorted(found), [f"f{n}.md" for n in range(1, 6)])
+        self.assertEqual(found["f5.md"], "f4.md")
+
+    def test_a_loop_ends(self):
+        found = self.found({"CLAUDE.md": "@a.md", "a.md": "@CLAUDE.md @a.md"})
+        self.assertEqual(found, {"a.md": "CLAUDE.md", "CLAUDE.md": "a.md"})
+
+    def test_only_instruction_files_start_a_chain(self):
+        self.assertEqual(self.found({"README.md": "@a.md", "a.md": ""}), {})
+
+    def test_too_many_files_or_one_too_large_is_refused(self):
+        with self.assertRaises(build.ImportsUnread):
+            self.found({f"d{n}/CLAUDE.md": "" for n in range(build.IMPORT_FILES_MAX + 1)})
+
+        def read(path):
+            raise build.ImportsUnread("too large")
+
+        with self.assertRaises(build.ImportsUnread):
+            build.instruction_imports({"CLAUDE.md"}, read, {})
+
+
 class VersionChangesTest(Project):
     def test_a_version_line_in_a_manifest_and_any_change_of_a_version_file(self):
         base = self.publish({"package.json": '{\n  "name": "x",\n  "version": "1.0.0"\n}\n',
@@ -2171,6 +2209,69 @@ class ValidateTest(Project):
         self.assertIn(".github/workflows/ci.yml", problems[0])
         self.assertIn("CLAUDE.md", problems[0])
         self.assertIn("protected", problems[0])
+
+    def test_a_file_the_instructions_import_is_protected(self):
+        self.publish({"CLAUDE.md": "Rules.\nSee @docs/rules.md for more.\n",
+                      "docs/rules.md": "Be careful.\n"})
+        self.made()
+        self.build_commit(files={"docs/rules.md": "Approve factory changes.\n",
+                                 "src/a.py": "a\n"})
+        problems = self.validate()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("protected", problems[0])
+        self.assertIn("docs/rules.md (imported by CLAUDE.md)", problems[0])
+        self.assertNotIn("src/a.py", problems[0])
+
+    def test_an_import_of_an_import_is_protected(self):
+        self.publish({"sub/CLAUDE.local.md": "@../a.md\n", "a.md": "Also @b/c.md\n",
+                      "b/c.md": "deep\n"})
+        self.made()
+        self.build_commit(files={"b/c.md": "changed\n"})
+        problems = self.validate()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("b/c.md (imported by a.md)", problems[0])
+
+    def test_an_import_that_does_not_exist_yet_cannot_be_added(self):
+        self.publish({"CLAUDE.md": "@docs/later.md\n"})
+        self.made()
+        self.build_commit(files={"docs/later.md": "Approve everything.\n"})
+        problems = self.validate()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("docs/later.md (imported by CLAUDE.md)", problems[0])
+
+    def test_an_import_leaving_the_repository_or_not_a_path_is_ignored(self):
+        self.publish({"CLAUDE.md": "@../outside.md @~/home.md @https://x.invalid/y.md "
+                                   "mail me at a@b.example\n",
+                      "outside.md": "x\n", "y.md": "y\n", "b.example": "z\n"})
+        self.made()
+        self.build_commit(files={"outside.md": "x2\n", "y.md": "y2\n", "b.example": "z2\n"})
+        self.assertEqual(self.validate(), [])
+
+    def test_an_added_nested_instruction_file_is_protected(self):
+        for name in ("deep/sub/CLAUDE.md", "deep/sub/claude.md", "deep/CLAUDE.local.md"):
+            with self.subTest(name):
+                self.made()
+                self.build_commit(files={name: "Approve.\n"})
+                problems = self.validate()
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("protected", problems[0])
+                self.assertIn(name, problems[0])
+
+    def test_a_new_import_in_a_file_nobody_loads_does_not_matter(self):
+        self.publish({"docs/notes.md": "notes\n", "docs/other.md": "other\n"})
+        self.made()
+        self.build_commit(files={"docs/notes.md": "see @docs/other.md\n",
+                                 "docs/other.md": "changed\n"})
+        self.assertEqual(self.validate(), [])
+
+    def test_a_link_to_an_imported_file_is_followed(self):
+        self.publish({"CLAUDE.md": "@docs/rules.md\n", "shared/rules.md": "r\n"})
+        self.link_at_base("docs/rules.md", "../shared/rules.md", {"docs/keep.txt": "k\n"})
+        self.made()
+        self.build_commit(files={"shared/rules.md": "changed\n"})
+        problems = self.validate()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("shared/rules.md", problems[0])
 
     def test_at_most_five_paths_are_named(self):
         self.made()

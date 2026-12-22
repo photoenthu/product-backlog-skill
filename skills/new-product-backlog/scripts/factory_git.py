@@ -522,13 +522,78 @@ def _bounded(root, args, limit, timeout=30) -> bytes | None:
     return _stream(root, args, timeout, take)
 
 
-def diff_text(root, base, head, limit) -> str | None:
-    """The diff from `base` to `head`, or None when it is longer than
-    `limit` bytes (no more than that is read)."""
-    data = _bounded(root, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M",
-                           "--end-of-options", _commit_arg(base), _commit_arg(head), "--"],
-                    limit)
-    return None if data is None else data.decode("utf-8", "replace")
+def binary_paths(root, base, head) -> set:
+    """The paths (a rename's new name) whose change from `base` to `head` git
+    counts as binary (--numstat gives "-"): a file holding a NUL byte at
+    either end, whether or not it was text at the base."""
+    out = run(root, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--numstat",
+                     "-z", "-M", "--end-of-options", _commit_arg(base), _commit_arg(head),
+                     "--"])
+    fields = out.split("\0")
+    found, i = set(), 0
+    while i < len(fields) and fields[i]:
+        added, _deleted, path = fields[i].split("\t", 2)
+        if path == "":                      # a rename: the two paths follow
+            path, i = fields[i + 2], i + 3
+        else:
+            i += 1
+        if added == "-":
+            found.add(path)
+    return found
+
+
+DIFF_READ = 65536               # bytes of one diff line read at once
+_NOT_SHOWN = ("Cc", "Cf", "Cs", "Zl", "Zp")
+
+
+def plain_text(line: str) -> str:
+    """One line of git's output as it is shown: a tab kept, every other
+    control or format character and a line or paragraph separator a ?
+    (nothing can move a cursor, reorder what is read, or start a line)."""
+    return "".join("?" if c != "\t" and unicodedata.category(c) in _NOT_SHOWN else c
+                   for c in line)
+
+
+def diff_file(root, base, head, paths, limit, line_max, mark) -> tuple:
+    """(text, cut) of the diff of `paths` (a file, or a rename's old and new
+    names) from `base` to `head`, with a rename found (-M), no external diff
+    and no textconv. Each line is plain_text; a line longer than `line_max`
+    characters is cut there and followed by a line of `mark` saying so, and
+    `cut` is True. `text` is None when the whole is longer than `limit`
+    characters (git is stopped as soon as it is). A line is never held whole
+    in memory: past DIFF_READ bytes the rest is read and counted, not kept."""
+    args = ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+            "-M", "--end-of-options", _commit_arg(base), _commit_arg(head), "--",
+            *[check_path(path) for path in paths]]
+
+    def take(stream):
+        out, size, cut = [], 0, False
+        while True:
+            raw = stream.readline(DIFF_READ)
+            if not raw:
+                break
+            ended, extra = raw.endswith(b"\n"), 0
+            while not ended:
+                more = stream.readline(DIFF_READ)
+                if not more:
+                    break
+                extra += len(more)
+                ended = more.endswith(b"\n")
+            line = raw.decode("utf-8", "replace").rstrip("\n")
+            if line.endswith("\r"):
+                line = line[:-1]
+            if extra or len(line) > line_max:
+                cut = True
+                piece = (plain_text(line[:line_max]) + "\n" + mark
+                         + f"the line above was cut at {line_max} characters\n")
+            else:
+                piece = plain_text(line) + "\n"
+            size += len(piece)
+            if size > limit:
+                return (None, cut), True
+            out.append(piece)
+        return ("".join(out), cut), False
+    return _stream(root, args, 60, take)
 
 
 def changed_lines(root, base, head, path) -> list:
@@ -604,6 +669,19 @@ def _batch(root, args, oids) -> bytes:
     return done.stdout
 
 
+def listing(root, commit) -> list:
+    """[(mode, path)] of every entry of `commit`'s tree, at any depth (a
+    blob, a link or a submodule: ls-tree -r), as git holds them."""
+    out = run(root, ["ls-tree", "-r", "-z", "--full-tree", "--end-of-options",
+                     _commit_arg(commit)], timeout=120)
+    found = []
+    for record in out.split("\0"):
+        meta, tab, name = record.partition("\t")
+        if tab:
+            found.append((meta.split(" ", 1)[0], name))
+    return found
+
+
 def links(root, commit, limit=None) -> dict:
     """{path: target} of every symbolic link in `commit`'s tree, the target
     as the link holds it (relative or absolute, never resolved). GitError
@@ -641,6 +719,13 @@ def links(root, commit, limit=None) -> dict:
         out[name] = data[end + 1:end + 1 + size].decode("utf-8", "replace")
         pos = end + 1 + size + 1
     return out
+
+
+def is_file(root, commit, path) -> bool:
+    """Whether `path` is a file (a blob, a link's included) at `commit`."""
+    spec = f"{_commit_arg(commit)}:{check_path(path)}"
+    done = _call(root, ["cat-file", "-t", "--end-of-options", spec], 30)
+    return done.returncode == 0 and done.stdout.strip() == "blob"
 
 
 def exists_in(root, commit, path) -> bool:

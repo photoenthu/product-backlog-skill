@@ -137,7 +137,9 @@ CHECK_NAME_MAX = 100
 REWORK_MAX = 10                # rework.count
 EVIDENCE_MAX = 4000            # rework.evidence; may hold line breaks
 SEND_BACK_NOTE_MAX = 1000      # the operator's note when sending a pull request back
-REVIEW_DIFF_MAX = 200_000      # bytes of diff given to the review run
+REVIEW_DIFF_MAX = 200_000      # characters of diff given to the review run
+WITHHELD_MAX = 10              # reviewed.withheld: what the review run was not shown
+WITHHELD_TEXT_MAX = 200
 
 
 class BacklogError(Exception):
@@ -852,10 +854,14 @@ def _validate_finding(finding, p: str) -> list[str]:
 
 def _validate_reviewed(reviewed, p: str) -> list[str]:
     problems = _object_problems(reviewed, p, ("at", "run", "head", "verdict", "model"),
-                                ("reason", "acceptance", "findings"))
+                                ("reason", "acceptance", "findings", "withheld"))
     if problems:
         return problems
     problems.extend(_strings(reviewed, p, ("at", "run", "model")))
+    if "withheld" in reviewed and not (_texts(reviewed["withheld"], WITHHELD_MAX,
+                                              WITHHELD_TEXT_MAX) and reviewed["withheld"]):
+        problems.append(f"{p}.withheld: must be a list of 1 to {WITHHELD_MAX} texts of at "
+                        f"most {WITHHELD_TEXT_MAX} characters")
     problems.extend(_commits(reviewed, p, ("head",)))
     if reviewed["verdict"] not in REVIEW_VERDICTS:
         problems.append(f"{p}.verdict: must be one of {', '.join(REVIEW_VERDICTS)}")

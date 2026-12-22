@@ -1084,6 +1084,30 @@ class NewPassTest(Project):
         with self.assertRaises(ValueError):
             ws.pass_paths(self.backlog, "BL-001", "../x")
 
+    def test_a_pass_that_fails_removes_what_it_made(self):
+        def broken(*args, **kwargs):
+            raise fgit.GitError("other", "the checkout failed")
+
+        found = []
+        with mock.patch.object(ws, "_clone", broken):
+            with self.assertRaises(fgit.GitError):
+                ws.new_pass(self.backlog, item(), self.head, found=found)
+        self.assertEqual(list(self.p["verify"].iterdir()), [])
+        self.assertEqual(ws._pass_tmps(self.backlog, "BL-001"), [])
+        self.assertEqual(found, [])
+
+        class Stop(BaseException):
+            pass
+
+        def stopped(*args, **kwargs):
+            raise Stop()
+
+        with mock.patch.object(ws, "_clone", stopped):
+            with self.assertRaises(Stop):
+                ws.new_pass(self.backlog, item(), self.head)
+        self.assertEqual(list(self.p["verify"].iterdir()), [])
+        self.assertEqual(ws._pass_tmps(self.backlog, "BL-001"), [])
+
     def test_a_link_at_verify_is_unlinked_never_followed(self):
         self.p["verify"].symlink_to(self.outside)
         folders = ws.new_pass(self.backlog, item(), self.head)

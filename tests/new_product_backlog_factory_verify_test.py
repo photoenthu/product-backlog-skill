@@ -1387,7 +1387,7 @@ class ToolLinkTest(Project):
 
 class InterruptTest(Project):
     def test_a_stop_during_a_command_is_stopped_and_the_row_is_untouched(self):
-        self.configure(commands=[command("slow", "sleep 30"),
+        self.configure(commands=[command("slow", "touch \"$HOME/started\"; sleep 30"),
                                  command("after", "touch \"$HOME/after\"")])
         self.make_branch({"src/thing.py": "THING = 1\n"})
         before = copy.deepcopy(self.factory_obj())
@@ -1397,7 +1397,9 @@ class InterruptTest(Project):
             real = ctx["on_heartbeat"]
 
             def on_heartbeat():
-                if self.pass_dirs():            # once the pass's command runs
+                # Once the pass's command runs: a stop while new_pass makes
+                # the pass would end it there, and new_pass removes what it made.
+                if any((d / "home" / "started").exists() for d in self.pass_dirs()):
                     store.set_stop(self.backlog, "test", NOW)
                 real()
             ctx["on_heartbeat"] = on_heartbeat

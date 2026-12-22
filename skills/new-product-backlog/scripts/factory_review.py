@@ -14,35 +14,51 @@ and decides the next stage.
             project settings and CLAUDE.md, so settings it cannot run beside
             are a failed attempt. The build's checks should have refused
             such a commit already (every .claude and CLAUDE.md is a
-            protected path): this is the second lock. Last, a new checkout
-            of the head (factory_workspace.new_pass, under the token the
-            spec chose), made every time, so the run reads exactly the
-            commit and nothing a verification command left behind: new_pass
-            removes every earlier pass of the item first, verify's included;
+            protected path): this is the second lock. So is the next: a
+            change to a file the project's instructions import at the base
+            (factory_build.imports_problem) is a failed attempt. Then what
+            the reviewer is shown (change_view, git in the main repository),
+            and a new checkout of the head (factory_workspace.new_pass,
+            under the token the spec chose), made every time, so the run
+            reads exactly the commit and nothing a verification command
+            left behind: new_pass removes every earlier pass of the item
+            first, verify's included. Last, code writes the diff to
+            <checkout>/.factory/diff.patch (a file, with real line breaks)
+            and the stage's facts (FACTS_FILE: the model, the commits, the
+            file list and what was withheld) to the run folder;
   spec      the run, built with stage_spec (Read,Grep,Glob, no skills,
             structured): stages.review's limits, the model review_model
             picks, the new checkout as its working folder and a copy of
             input.json at <checkout>/.factory/input.json (.factory/ is
             excluded from the checkout's git status);
   input     the item, its decisions and assumptions, the build's summary,
-            choices and flags, the verification results, the changed files,
-            and the diff up to core.REVIEW_DIFF_MAX bytes (past that, null
-            and diffOmitted: the run reads the tree);
+            choices and flags, the verification results, the changed files
+            (at most FILES_MAX, each saying how it is shown), diffFile and
+            diffOmitted, read from the facts prepare wrote;
   validate  the result's shape, every text within its limit and on one
-            plain line, `changes` with at least one blocker and `pass` with
-            none, and each finding's file in the head's tree or deleted by
-            the build (checked with git in the main repository, never
-            opened);
+            plain line, `changes` with at least one blocker, `pass` with no
+            blocker and no criterion not-met, a finding's line from 1 to
+            LINE_NUMBER_MAX, and its file a normal repository path that is
+            a file in the head's tree or one the build deleted (checked
+            with git in the main repository, never opened);
   next      (inside the write lock: no git, no slow work) the reviewed
-            record; `pass` and `escalate` go to merge with a pull-request
-            record, `changes` back to build with the findings as evidence
-            (factory_build.back), or parks a return past the rework limit.
+            record, with the model the run used and what it was not shown
+            (`withheld`); `pass` and `escalate` go to merge with a
+            pull-request record, `changes` back to build with the findings
+            as evidence (factory_build.back), or parks a return past the
+            rework limit.
+
+What the reviewer was not shown was not reviewed. Code, not the model, draws
+the conclusion: a `pass` with anything withheld keeps its verdict on the
+record, gains `withheld`, and person_merges says a person must merge it (the
+`reviewed` event carries "escalated"). `escalate` means the same.
 
 No command of any kind runs in the review's checkout: no set-up, no
 verification command, and the run's own tools only read. After new_pass
 returns, the launcher runs no git with the checkout as its repository; every
-git call of this stage (the settings, the diff, the file list, the checks of
-the findings) runs in the main repository on the commits. The pass's home
+git call of this stage (the settings, the imports, the diff, the file list,
+the checks of the findings) runs in the main repository on the commits; the
+diff reaches the checkout as a file code writes. The pass's home
 and temporary folder are unused.
 
 Registered as factory_stages.STAGES["review"] when this module loads, which
@@ -52,8 +68,10 @@ load; prepare takes NotNow from it at call time.
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
+import shutil
 import time
 from pathlib import Path
 
@@ -72,6 +90,21 @@ CHECKOUT_SECONDS = 900              # prepare's checkout, all its git calls toge
 DETAIL_MAX = 600                    # a settings problem, as the attempt's error
 LEFTOVERS_MAX = 20
 _HEX40 = re.compile(r"[0-9a-f]{40}")
+
+FACTS_FILE = "review.json"          # in the run folder: what prepare found, for input and next
+DIFF_NAME = "diff.patch"
+DIFF_FILE = f"{INPUT_COPY[0]}/{DIFF_NAME}"      # as input.json names it, from the checkout
+DIFF_BUDGET = core.REVIEW_DIFF_MAX  # characters of diff, all files together
+LINE_MAX = 2000                     # a diff line longer than this is cut here
+FILES_MAX = 500                     # changed files listed and diffed
+DIFF_SECONDS = 300                  # every file's diff together
+LINE_NUMBER_MAX = 10_000_000        # a finding's line
+MARK = "# withheld: "
+"""The start of every line of the launcher's own in diff.patch. No line of a
+git diff starts with "#" (a diff line starts with " ", "+", "-", "\\", "@@"
+or a header word), so a mark cannot be confused with the diff, and nothing
+in the diff can pass for a mark."""
+SHOWN = ("full", "cut", "omitted", "binary")
 
 
 # ------------------------------------------------------------------ the model ----
@@ -108,7 +141,7 @@ REVIEW_SCHEMA = _object({
     "findings": {"type": "array", "maxItems": core.FINDINGS_MAX, "items": _object(
         {"severity": {"type": "string", "enum": list(core.SEVERITIES)},
          "file": _text(core.PATH_MAX),
-         "line": {"type": "integer", "minimum": 1},
+         "line": {"type": "integer", "minimum": 1, "maximum": LINE_NUMBER_MAX},
          "text": _text(core.FINDING_TEXT_MAX)}, ["severity", "file", "text"])},
     "reason": _text(core.REVIEWED_REASON_MAX),
 }, ["verdict", "reason"])
@@ -154,11 +187,13 @@ def review_spec(item, cfg, result_path, ctx) -> dict:
     """The run, in a new checkout: a fresh token (factory_workspace.new_token)
     names <item>/verify/<token>/checkout, which prepare makes. The engine asks
     the spec once per run, so every run gets its own checkout. Read-only and
-    structured (stage_spec, which refuses a change of tools or noSkills)."""
+    structured (stage_spec, which refuses a change of tools or noSkills).
+    The prompt names input.json's copy and the diff file by their paths."""
     checkout = os.path.realpath(
         ws.pass_paths(ctx["backlog_path"], item["id"], ws.new_token())["checkout"])
     copy_path = os.path.join(checkout, *INPUT_COPY)
-    text = stages.prompt("review").replace("{input}", copy_path)
+    text = (stages.prompt("review").replace("{input}", copy_path)
+            .replace("{diff}", os.path.join(checkout, DIFF_FILE)))
     return stages.stage_spec(cfg, "review", text, jsonSchema=REVIEW_SCHEMA,
                              model=review_model(item, cfg), cwd=checkout, inputCopy=copy_path)
 
@@ -177,20 +212,179 @@ def _pass_token(backlog, item_id, spec) -> str:
     return token
 
 
+# ------------------------------------------------------- what the run is shown ----
+
+def _named(paths) -> str:
+    return ", ".join(fgit.plain_text(path) for path in paths)
+
+
+def _reason(text) -> str:
+    return fgit.clean(text, core.WITHHELD_TEXT_MAX)
+
+
+def change_view(root, base, head, check=None, clock=time.monotonic, entries=None) -> dict:
+    """What the review run is shown of the change from `base` to `head`, all
+    read with git in the main repository: {"files", "patch", "withheld"},
+    and "filesOmitted" when the list was cut.
+
+    The first FILES_MAX changed files are listed, in git's order, each
+    {"path", "status", "old", "shown"} (paths cut to core.PATH_MAX, every
+    character that is not shown made a ?), and diffed one by one into
+    `patch` within DIFF_BUDGET characters for all of them:
+      full     its whole diff is in the patch;
+      cut      its diff is in the patch with one or more lines cut at
+               LINE_MAX characters, each followed by a MARK line;
+      omitted  its diff did not fit in what was left (or the diffs took
+               longer than DIFF_SECONDS, or git cannot be given its name):
+               left out whole, a MARK line in its place;
+      binary   git counts the change as binary (--numstat gives "-"),
+               whatever the file was at the base: a MARK line in its place.
+    A later file that fits is still shown. A list longer than FILES_MAX
+    ends with a MARK line counting the rest. `withheld` is a short reason
+    for each kind of thing not shown (at most core.WITHHELD_MAX, each at
+    most core.WITHHELD_TEXT_MAX characters), empty when nothing was.
+    `check` is called before each file's diff. `entries` is
+    factory_git.changed's list when the caller has it. Raises
+    fgit.GitError."""
+    entries = fgit.changed(root, base, head) if entries is None else entries
+    binary = fgit.binary_paths(root, base, head)
+    deadline = clock() + DIFF_SECONDS
+    left, parts, files = DIFF_BUDGET, [], []
+    held = {"binary": [], "cut": [], "budget": [], "slow": [], "name": []}
+    for entry in entries[:FILES_MAX]:
+        path, old = entry["path"], entry.get("old")
+        mark = MARK + fgit.plain_text(path)[:core.PATH_MAX]
+        if path in binary:
+            shown = "binary"
+            held["binary"].append(path)
+            parts.append(f"{mark} is binary to git: its change is not shown\n")
+        elif clock() > deadline:
+            shown = "omitted"
+            held["slow"].append(path)
+            parts.append(f"{mark} is left out: the diffs took longer than "
+                         f"{DIFF_SECONDS} seconds\n")
+        else:
+            if check is not None:
+                check()
+            try:
+                text, cut = fgit.diff_file(root, base, head, [p for p in (old, path) if p],
+                                           left, LINE_MAX, MARK)
+            except ValueError:          # a name check_path refuses: never given to git
+                text, cut = None, None
+            if text is None:
+                shown = "omitted"
+                if cut is None:
+                    held["name"].append(path)
+                    parts.append(f"{mark} is left out: git cannot be given its name\n")
+                else:
+                    held["budget"].append(path)
+                    parts.append(f"{mark} is left out whole: its diff does not fit in what is "
+                                 f"left of the {DIFF_BUDGET}-character budget\n")
+            else:
+                left -= len(text)
+                parts.append(text)
+                shown = "cut" if cut else "full"
+                if cut:
+                    held["cut"].append(path)
+        files.append({"path": fgit.plain_text(path)[:core.PATH_MAX], "status": entry["status"],
+                      "old": None if old is None else fgit.plain_text(old)[:core.PATH_MAX],
+                      "shown": shown})
+    withheld = []
+    for key, text in (
+            ("binary", "binary: {n} file(s) git counts as binary, not shown: {names}"),
+            ("cut", "cut: {n} file(s) with lines cut at " + str(LINE_MAX)
+                    + " characters: {names}"),
+            ("budget", "left out: {n} file(s) whose diff did not fit in the budget: {names}"),
+            ("slow", "left out: {n} file(s) not diffed within " + str(DIFF_SECONDS)
+                     + " seconds: {names}"),
+            ("name", "left out: {n} file(s) whose name git cannot be given: {names}")):
+        if held[key]:
+            withheld.append(_reason(text.format(n=len(held[key]), names=_named(held[key]))))
+    view = {"files": files, "withheld": withheld}
+    rest = len(entries) - FILES_MAX
+    if rest > 0:
+        parts.append(f"{MARK}{rest} more changed files are not listed and not shown\n")
+        view["filesOmitted"] = rest
+        withheld.append(_reason(f"not listed: {rest} more changed file(s), neither listed "
+                                "nor shown"))
+    view["patch"] = "".join(parts)
+    return view
+
+
+def _write_patch(checkout, text) -> None:
+    """Write `text` to <checkout>/.factory/diff.patch, both new: a .factory
+    already there (the head holds one) is a failed attempt, and the file is
+    made with O_EXCL and O_NOFOLLOW."""
+    folder = Path(checkout) / INPUT_COPY[0]
+    if os.path.lexists(folder):
+        raise core.BacklogError(f"the build's head holds {INPUT_COPY[0]}, the review's own "
+                                "folder: it cannot be reviewed")
+    try:
+        os.mkdir(folder, 0o700)
+        fd = os.open(folder / DIFF_NAME,
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as out:
+            out.write(text)
+    except OSError as e:
+        raise core.BacklogError("the diff could not be written: "
+                                + fgit.clean(e, DETAIL_MAX)) from None
+
+
+def _write_facts(run_dir, facts) -> None:
+    """The stage's facts in the run folder, written last. A failure removes
+    the folder when this made it, then raises."""
+    run_dir = Path(run_dir)
+    made_here = not run_dir.exists()
+    try:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        store.write_json(run_dir / FACTS_FILE, facts)
+    except BaseException:
+        if made_here:
+            shutil.rmtree(run_dir, ignore_errors=True)
+        raise
+
+
+def _facts(ctx, head) -> dict:
+    """The facts prepare wrote for this run, or core.BacklogError when they
+    are missing, unreadable, of another head or not of their shape."""
+    path = store.runs_dir(ctx["backlog_path"]) / ctx["run"] / FACTS_FILE
+    try:
+        facts = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise core.BacklogError("the review's facts could not be read: "
+                                + fgit.clean(e, DETAIL_MAX)) from None
+    if not (isinstance(facts, dict) and facts.get("head") == head
+            and isinstance(facts.get("model"), str) and isinstance(facts.get("files"), list)
+            and isinstance(facts.get("withheld"), list)
+            and all(isinstance(w, str) for w in facts["withheld"])):
+        raise core.BacklogError("the review's facts are not of this run's head")
+    return facts
+
+
+def person_merges(reviewed) -> bool:
+    """Whether a person must merge an item with this reviewed record: the
+    reviewer escalated it, or it was not shown everything (`withheld`),
+    whatever its verdict. What the merge stage reads."""
+    return isinstance(reviewed, dict) and (reviewed.get("verdict") == "escalate"
+                                           or bool(reviewed.get("withheld")))
+
+
 # ------------------------------------------------------------------- prepare ----
 
 def review_prepare(item, cfg, ctx) -> None:
-    """Check the row, the branch and the project's settings at the head, then
-    make the run's checkout. See the module's docstring for what refuses the
-    tick (NotNow) and what is a failed attempt (core.BacklogError). The
-    checkout is bounded by CHECKOUT_SECONDS and calls ctx["check"] before
-    each git step (a stop or a blackout window passes through). Leftovers of
-    earlier passes that could not be removed are a workspace-leftover event.
-    Writes nothing in ctx["runDir"], and runs no command."""
+    """Check the row, the branch, the project's settings at the head and the
+    files its instructions import, read what the run is shown, then make the
+    run's checkout and write the diff into it. See the module's docstring
+    for what refuses the tick (NotNow) and what is a failed attempt
+    (core.BacklogError). The checkout is bounded by CHECKOUT_SECONDS; it and
+    each file's diff call ctx["check"] first (a stop or a blackout window
+    passes through). Leftovers of earlier passes that could not be removed
+    are a workspace-leftover event. Writes FACTS_FILE in ctx["runDir"], last,
+    and runs no command."""
     import factory                      # at call time: factory imports this module's registry
     NotNow = factory.NotNow
     backlog, root = ctx["backlog_path"], ctx["root"]
-    _record, head, _base = _records(item)
+    _record, head, base = _records(item)
     _verified(item, head)
     token = _pass_token(backlog, item["id"], ctx.get("spec"))
     try:
@@ -207,34 +401,51 @@ def review_prepare(item, cfg, ctx) -> None:
     except fgit.GitError as e:
         raise core.BacklogError("the project's settings could not be read at the build's "
                                 f"head: {e.text or e.kind}") from None
+    changed = None
+    if problem is None:
+        try:
+            changed = fgit.changed(root, base, head)
+        except fgit.GitError as e:
+            raise core.BacklogError("the change could not be read: "
+                                    f"{e.text or e.kind}") from None
+        problem = build.imports_problem(root, base, changed)
     if problem is not None:
         raise core.BacklogError("the build's head cannot be reviewed: "
                                 + fgit.clean(problem, DETAIL_MAX))
+    ctx["check"]()
+    try:
+        view = change_view(root, base, head, check=ctx["check"], entries=changed)
+    except fgit.GitError as e:
+        raise core.BacklogError(f"the change could not be read: {e.text or e.kind}") from None
     ctx["check"]()
     try:
         folders = ws.new_pass(backlog, item, head, token=token,
                               deadline=time.monotonic() + CHECKOUT_SECONDS, check=ctx["check"])
     except fgit.GitError as e:
         raise core.BacklogError(f"the checkout could not be made: {e.text or e.kind}") from None
-    lines = verify._leftover_lines(folders["leftovers"])[:LEFTOVERS_MAX]
+    lines = verify.leftover_lines(folders["leftovers"])[:LEFTOVERS_MAX]
     if lines:
         try:                            # bookkeeping never changes the outcome
             events.append(backlog, "workspace-leftover", item=item["id"], left=lines)
         except OSError:
             pass
+    _write_patch(folders["checkout"], view.pop("patch"))
+    facts = {"model": ctx["spec"]["model"], "base": base, "head": head}
+    facts.update(view)
+    _write_facts(ctx["runDir"], facts)
 
 
 # --------------------------------------------------------------------- input ----
 
 def review_input(item, cfg, data, ctx) -> dict:
-    """What the review run reads as input.json. The file list and the diff
-    are read in the main repository, on the commits."""
+    """What the review run reads as input.json. The file list and what was
+    withheld come from the facts prepare wrote (core.BacklogError without
+    them); the diff is the file DIFF_FILE in the checkout."""
     import factory_decisions as decisions
-    root = ctx["root"]
     record, head, base = _records(item)
+    facts = _facts(ctx, head)
     obj = item.get("factory") or {}
     checked = obj.get("verify") if isinstance(obj.get("verify"), dict) else {}
-    diff = fgit.diff_text(root, base, head, core.REVIEW_DIFF_MAX)
     payload = {
         "item": {key: item.get(key) for key in ("id", "name", "description")},
         "decisions": [{"question": d["question"], "answer": decisions.answer_text(d)}
@@ -248,12 +459,14 @@ def review_input(item, cfg, data, ctx) -> dict:
         "verify": {"commands": [{"name": c.get("name"), "exit": c.get("exit")}
                                 for c in checked.get("commands") or [] if isinstance(c, dict)],
                    "baseTests": checked.get("baseTests")},
-        "files": fgit.changed(root, base, head),
-        "diff": diff,
-        "diffOmitted": diff is None,
+        "files": copy.deepcopy(facts["files"]),
+        "diffFile": DIFF_FILE,
+        "diffOmitted": bool(facts["withheld"]),
         "base": base,
         "head": head,
     }
+    if isinstance(facts.get("filesOmitted"), int):
+        payload["filesOmitted"] = facts["filesOmitted"]
     payload.update(stages.previous_problem(item))
     return payload
 
@@ -296,16 +509,32 @@ class _Tree:
         return self._deleted
 
     def problem(self, path, label):
-        try:
-            fgit.check_path(path)
-        except ValueError:
+        normal = normal_path(path)
+        if normal is None:
             return f"{label}: {path!r} is not a path inside the repository"
         try:
-            if fgit.exists_in(self.root, self.head, path) or path in self.deleted():
+            if normal in self.deleted() or fgit.is_file(self.root, self.head, normal):
                 return None
         except fgit.GitError as e:
             return f"{label}: {path!r} could not be checked: {e.text or e.kind}"
-        return f"{label}: {path!r} is neither in the built tree nor a path the build deleted"
+        return (f"{label}: {path!r} is neither a file in the built tree nor a path the build "
+                "deleted")
+
+
+def normal_path(path):
+    """`path` as a normal repository path ("./" and repeated slashes
+    dropped), or None when it is not one: absolute, ending in "/", holding
+    a ".." part, nothing but "." parts, or one factory_git.check_path
+    refuses."""
+    if not isinstance(path, str) or path.startswith("/") or path.endswith("/"):
+        return None
+    parts = [part for part in path.split("/") if part not in ("", ".")]
+    if not parts or ".." in parts:
+        return None
+    try:
+        return fgit.check_path("/".join(parts))
+    except ValueError:
+        return None
 
 
 def _criterion_problems(entry, label) -> list:
@@ -336,8 +565,9 @@ def _finding_problems(entry, label, tree) -> list:
         found = tree.problem(entry["file"], f"{label}.file")
     if found:
         problems.append(found)
-    if "line" in entry and not (_is_whole(entry["line"]) and entry["line"] >= 1):
-        problems.append(f"{label}.line: must be a whole number, 1 or more")
+    if "line" in entry and not (_is_whole(entry["line"])
+                                and 1 <= entry["line"] <= LINE_NUMBER_MAX):
+        problems.append(f"{label}.line: must be a whole number from 1 to {LINE_NUMBER_MAX}")
     return problems
 
 
@@ -345,9 +575,10 @@ def review_validate(result, item, ctx) -> list:
     """Problems with a review result, whatever the schema said: no unknown
     key, a verdict and a reason, at most core.CRITERIA_MAX criteria and
     core.FINDINGS_MAX findings, every text within its limit and one plain
-    line, a finding's line 1 or more, its file in the head's tree or one the
-    build deleted, `changes` with a blocker and `pass` with none. A git that
-    fails makes a problem, never a raise."""
+    line, a finding's line from 1 to LINE_NUMBER_MAX, its file a normal path
+    that is a file in the head's tree or one the build deleted (a folder is
+    not), `changes` with a blocker, `pass` with no blocker and no criterion
+    not-met. A git that fails makes a problem, never a raise."""
     if not isinstance(result, dict):
         return ["the result must be an object"]
     problems = [f"{key}: is not a field of the result" for key in result
@@ -365,6 +596,10 @@ def review_validate(result, item, ctx) -> list:
         else:
             for n, entry in enumerate(criteria):
                 problems.extend(_criterion_problems(entry, f"acceptance[{n}]"))
+            if verdict == "pass" and any(isinstance(entry, dict)
+                                         and entry.get("status") == "not-met"
+                                         for entry in criteria):
+                problems.append("verdict: pass must carry no criterion whose status is not-met")
     blockers = 0
     if "findings" in result:
         findings = result["findings"]
@@ -417,20 +652,36 @@ def evidence(findings) -> str:
 
 def review_next(item, result, ctx) -> dict:
     """The answer for a result that passed review_validate. Runs inside
-    core.write_lock: no git, no slow work. The reviewed record is the result
-    with when, the run, the head reviewed and the model; the `reviewed`
-    event comes first."""
+    core.write_lock: no git, no slow work (it reads the small facts file
+    prepare wrote; core.BacklogError without it). The reviewed record is the
+    result with when, the run, the head reviewed, the model the run used,
+    each finding's file normalised, and `withheld` when the run was not
+    shown everything; the `reviewed` event comes first, with "withheld" (how
+    many reasons) and, for a pass, "escalated": a person merges it
+    (person_merges)."""
     now, cfg, run = ctx["now"], ctx["cfg"], ctx["run"]
     _build_record, head, _base = _records(item)
+    facts = _facts(ctx, head)
+    withheld = [fgit.clean(w, core.WITHHELD_TEXT_MAX) for w in facts["withheld"]
+                if isinstance(w, str) and w.strip()][:core.WITHHELD_MAX]
     record = {"at": store.iso(now), "run": run, "head": head,
-              "model": review_model(item, cfg), "verdict": result["verdict"],
+              "model": facts["model"], "verdict": result["verdict"],
               "reason": result["reason"]}
-    for key in ("acceptance", "findings"):
-        if key in result:
-            record[key] = copy.deepcopy(result[key])
-    findings = result.get("findings") or []
-    seen = ["reviewed", {"run": run, "verdict": result["verdict"],
-                         "blockers": sum(1 for f in findings if f["severity"] == "blocker")}]
+    if "acceptance" in result:
+        record["acceptance"] = copy.deepcopy(result["acceptance"])
+    findings = [dict(f, file=normal_path(f["file"]) or f["file"])
+                for f in result.get("findings") or []]
+    if "findings" in result:
+        record["findings"] = copy.deepcopy(findings)
+    if withheld:
+        record["withheld"] = withheld
+    said = {"run": run, "verdict": result["verdict"],
+            "blockers": sum(1 for f in findings if f["severity"] == "blocker")}
+    if withheld:
+        said["withheld"] = len(withheld)
+        if result["verdict"] == "pass":
+            said["escalated"] = True
+    seen = ["reviewed", said]
     if result["verdict"] in ("pass", "escalate"):
         view = dict(item, factory=dict(item.get("factory") or {}, reviewed=record))
         return {"stage": "merge",

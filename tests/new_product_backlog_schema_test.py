@@ -228,11 +228,14 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         self.assertEqual(set(reviewed["required"]), {"at", "run", "head", "verdict", "model"})
         self.assertEqual(set(reviewed["properties"]),
                          {"at", "run", "head", "verdict", "model", "reason", "acceptance",
-                          "findings"})
+                          "findings", "withheld"})
         rp = reviewed["properties"]
         self.assertEqual(rp["head"], commit)
         self.assertEqual(rp["verdict"]["enum"], list(core.REVIEW_VERDICTS))
         self.assertEqual(rp["reason"], text(core.REVIEWED_REASON_MAX))
+        self.assertEqual(rp["withheld"], {"type": "array", "minItems": 1,
+                                          "maxItems": core.WITHHELD_MAX,
+                                          "items": text(core.WITHHELD_TEXT_MAX)})
         self.assertEqual(rp["acceptance"]["maxItems"], core.CRITERIA_MAX)
         criterion = rp["acceptance"]["items"]
         self.assertIs(criterion["additionalProperties"], False)
