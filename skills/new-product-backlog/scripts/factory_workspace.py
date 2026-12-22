@@ -76,6 +76,9 @@ EXCLUDE_LINE = ".factory/"
 CLONE_TIMEOUT = 600
 CHECKOUT_TIMEOUT = 300
 COLLECT_TIMEOUT = 300
+# The serving side of collect's fetch, run by git through the shell with the
+# path quoted after it (measured with a space in the path).
+UPLOAD_PACK = "git-upload-pack --strict"
 SETUP_HEARTBEAT_SECONDS = 5.0
 PROFILE_NAME = "setup.sb"
 PASS_TOKEN_BYTES = 6            # 12 hex characters: a pass's folders' name
@@ -623,14 +626,25 @@ def collect(backlog_path, item, branch) -> str:
     command line), never from the repository's own. The other uploadpack.*
     keys (hideRefs, allow*SHA1InWant, keepAlive, allowFilter,
     allowRefInWant) and pack.* change what is sent, not what runs, and
-    fetch.fsckObjects checks what arrives. The fetch carries no
-    --upload-pack and runs no gc here (NO_MAINTENANCE)."""
+    fetch.fsckObjects checks what arrives. The fetch runs no gc here
+    (NO_MAINTENANCE).
+
+    The fetch names repo/.git itself and runs the serving side as
+    `git-upload-pack --strict` (UPLOAD_PACK): upload-pack otherwise tries
+    `<path>/.git` before `<path>`, so given repo/ it served the work tree
+    when repo/.git was made invalid, and given repo/.git without --strict a
+    planted repo/.git/.git (both measured on git 2.50.1, 2026-12-21). With
+    both, a .git that is not itself a repository is a GitError. What inside
+    repo/.git could still send git elsewhere (commondir, alternates, a link)
+    is the caller's to refuse before this runs: the build's validate does
+    (factory_build.clone_history_problem)."""
     fgit.check_factory_branch(branch)
     repo = paths(backlog_path, item["id"])["repo"]
     root = _root(backlog_path)
     ref = f"refs/heads/{branch}"
     fgit.run(root, [*fgit.NO_MAINTENANCE, "-c", "fetch.fsckObjects=true", "fetch", "--quiet",
-                    "--no-tags", "--no-recurse-submodules", "--", str(repo), f"+{ref}:{ref}"],
+                    "--no-tags", "--no-recurse-submodules", f"--upload-pack={UPLOAD_PACK}",
+                    "--", str(repo / ".git"), f"+{ref}:{ref}"],
              timeout=COLLECT_TIMEOUT)
     head = fgit.head_of(root, ref)
     if head is None:

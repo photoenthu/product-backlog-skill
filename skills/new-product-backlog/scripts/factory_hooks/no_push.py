@@ -10,8 +10,11 @@ a remote. Input it cannot read is refused too. Everything else passes
 
 The patterns name git's subcommand after git's own options, so
 `git -C . push` and `git subtree push` are refused and `git log --grep push`
-or `git stash push` passes. An alias or a remote set on the command line
-(`-c alias.`, `-c remote.`) or through GIT_CONFIG_* is refused too. A line
+or `git stash push` passes. An alias, a remote or an included configuration
+file set on the command line (`-c alias.`, `-c remote.`, `-c include.`,
+`-c includeIf.`, in any case) or through GIT_CONFIG_* is refused too, but not
+one in a configuration file named by GIT_CONFIG_GLOBAL, HOME or
+XDG_CONFIG_HOME, which the hook cannot see. A line
 that only mentions a push as git's subcommand is refused as well (a commit
 message, `grep -rn "git push" docs/`): accepted. They are linear in
 practice (see factory_build). Quoting gets round them (`git "push"`, a path
@@ -39,8 +42,9 @@ _PUSH = (r"(?:push|send-pack|http-push)\b|subtree(?:\s+\S+){0,6}?\s+push\b")
 _REMOTE = r"remote(?:\s+-[-\w]+){0,4}\s+(?:add|set-url|rename|remove|rm)\b"
 _CONFIG = (r"config(?:\s+(?:set|unset|get|list|edit|rename-section|remove-section)\b)?"
            r"(?:\s+(?:-f|--file|--blob|--type|--default|--comment|--value)\s+" + _ARG
-           + r"|\s+-[-\w]+(?:=\S*)?){0,12}\s+[\"']?remote\.")
-_SET_CONFIG = r"(?:-c\s*|--config-env(?:=|\s+))[\"']?(?:remote|alias)\."
+           + r"|\s+-[-\w]+(?:=\S*)?){0,12}\s+[\"']?(?i:remote)\.")
+_SET_CONFIG = (r"(?:-c\s*|--config-env(?:=|\s+))[\"']?"
+               r"(?i:remote|alias|include|includeif)\.")
 PUSH_PATTERNS = (
     r"\bgit(?:-(?:" + _PUSH + r")|\b" + _GIT_OPTIONS + r"\s+(?:"
     + "|".join((_PUSH, _REMOTE, _CONFIG, _SET_CONFIG)) + "))",

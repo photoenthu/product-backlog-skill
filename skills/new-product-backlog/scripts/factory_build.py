@@ -94,6 +94,7 @@ TOML_VERSION_KEYS = {
     for name in ("pyproject.toml", "cargo.toml")
 }
 LINE_MANIFESTS = ("setup.py", "setup.cfg")         # read as changed lines only
+TOML_BY_LINES = " (read by lines: Python 3.11 or later reads it as TOML)"
 MANIFEST_MAX = 1024 * 1024      # bytes of a manifest parsed at most; a larger one is read as lines
 _MISSING = object()
 # Searched anywhere in a changed line, where a manifest cannot be parsed
@@ -113,13 +114,16 @@ _GIT_OPTIONS = (r"(?:\s+(?:-[Cc]\s+" + _ARG
                 + _ARG + r"|-[-\w]+(?:=\S*)?)){0,12}")
 # What may follow them: a push (send-pack, http-push and `subtree push` push
 # too), a change of a remote, git config naming a remote's key, and -c or
-# --config-env setting one or defining an alias (`git -c alias.p=push p`).
+# --config-env setting one, defining an alias (`git -c alias.p=push p`) or
+# including another configuration file (include., includeIf.).
 _PUSH = (r"(?:push|send-pack|http-push)\b|subtree(?:\s+\S+){0,6}?\s+push\b")
 _REMOTE = r"remote(?:\s+-[-\w]+){0,4}\s+(?:add|set-url|rename|remove|rm)\b"
 _CONFIG = (r"config(?:\s+(?:set|unset|get|list|edit|rename-section|remove-section)\b)?"
            r"(?:\s+(?:-f|--file|--blob|--type|--default|--comment|--value)\s+" + _ARG
-           + r"|\s+-[-\w]+(?:=\S*)?){0,12}\s+[\"']?remote\.")
-_SET_CONFIG = r"(?:-c\s*|--config-env(?:=|\s+))[\"']?(?:remote|alias)\."
+           + r"|\s+-[-\w]+(?:=\S*)?){0,12}\s+[\"']?(?i:remote)\.")
+# git reads a configuration key's section in any case (Alias.p is alias.p).
+_SET_CONFIG = (r"(?:-c\s*|--config-env(?:=|\s+))[\"']?"
+               r"(?i:remote|alias|include|includeif)\.")
 # Searched in a shell command. factory_hooks/no_push.py holds the same list
 # (a test keeps them equal). The first names git's subcommand after git's
 # own options, so `git log --grep push` and `git stash push` pass and
@@ -127,8 +131,10 @@ _SET_CONFIG = r"(?:-c\s*|--config-env(?:=|\s+))[\"']?(?:remote|alias)\."
 # configuration given through the environment (GIT_CONFIG_COUNT and its
 # keys, GIT_CONFIG_PARAMETERS), which can define an alias or a remote.
 # They still refuse a line that only mentions a push as git's subcommand
-# (`grep -rn "git push" docs/`, a commit message): accepted, and each such
-# refusal sets triedToPush. Quoting gets round them (`git "push"`). What
+# (`grep -rn "git push" docs/`, a commit message, `git -c alias.st=status`):
+# accepted, and each such refusal sets triedToPush. They do not see a
+# configuration file named by GIT_CONFIG_GLOBAL, HOME or XDG_CONFIG_HOME, nor
+# an alias written into another repository's config: accepted. Quoting gets round them (`git "push"`). What
 # stops a push is the sandbox's network list (stages.build.network, set by
 # the operator: a git host there is reachable), and for a plain `git push`
 # the copy having no remote and the deny rule Bash(git push *); not these.
@@ -164,7 +170,19 @@ SETTINGS_FILES = (SETTINGS_PATH, ".claude/settings.local.json")
 _MODES = {"040000": "a folder", "100644": "a file", "100755": "a file",
           "120000": "a symbolic link", "160000": "a submodule"}
 SETTINGS_MAX = 65536            # bytes read of it at most
+# How a value of each allowed key must look (Claude Code's own kinds).
+_SETTINGS_KINDS = {
+    "$schema": lambda v: isinstance(v, str),
+    "includeCoAuthoredBy": lambda v: isinstance(v, bool),
+    "attribution": lambda v: isinstance(v, dict) and all(isinstance(x, str) for x in v.values()),
+}
+# The names the settings check reads; a name that equals one of them in
+# another case or Unicode form would be read as it on a disk that ignores
+# case (macOS's default), so it is refused.
+_SETTINGS_NAMES = (".claude", "settings.json", "settings.local.json")
+SETTINGS_EXIT = "or switch the build stage off"
 HISTORY_GROWTH_MAX = 500 * 1024 * 1024   # bytes repo/.git may grow by during a build
+LINK_STEPS_MAX = 40             # links followed for one target, at most (as the kernel)
 FALLBACK_NAME = "backlog-factory"
 FALLBACK_EMAIL = "factory@localhost"
 SETUP_FAILURE_MINUTES = 60      # a set-up that failed on a base is not tried again sooner
@@ -230,24 +248,70 @@ def _protected(path, patterns) -> bool:
     return any(doors.path_matches(pattern, path) for pattern in patterns)
 
 
-def linked_protected(root, base, changed, patterns) -> list:
+class LinkProblem(ValueError):
+    """A link at the base that does not resolve within LINK_STEPS_MAX steps
+    (a loop, or a chain that long). The base's fault, never the item's."""
+
+
+def _link_target(link, target):
+    """`target` read relative to `link`'s folder, normalised, or None when it
+    is absolute, empty or leaves the repository."""
+    if not target or target.startswith("/"):
+        return None
+    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(link), target))
+    return None if resolved == ".." or resolved.startswith("../") else resolved
+
+
+def _through(path, targets):
+    """`path` with its longest leading part that is a link replaced by that
+    link's target; `path` itself when no part of it is a link; None when the
+    link leaves the repository."""
+    parts = path.split("/")
+    for n in range(len(parts), 0, -1):
+        head = "/".join(parts[:n])
+        if head in targets:
+            target = targets[head]
+            if target is None:
+                return None
+            rest = "/".join(parts[n:])
+            return posixpath.normpath(posixpath.join(target, rest)) if rest else target
+    return path
+
+
+def base_links(root, base) -> list:
+    """[(link, target)] of every symbolic link at `base` whose target is
+    inside the repository, the target resolved through the other links until
+    it stops changing (a link to a link, a path through a linked folder).
+    factory_git.GitError when the links cannot be read (more than
+    factory_git.LINKS_MAX of them included), LinkProblem when one does not
+    resolve within LINK_STEPS_MAX steps."""
+    targets = {link: _link_target(link, target) for link, target in fgit.links(root, base).items()}
+    out = []
+    for link, path in targets.items():
+        for _ in range(LINK_STEPS_MAX):
+            if path is None:
+                break
+            following = _through(path, targets)
+            if following == path:
+                break
+            path = following
+        else:
+            raise LinkProblem(f"the link {store.one_line(link, 200)} at the base does not "
+                              f"resolve within {LINK_STEPS_MAX} steps")
+        if path is not None:
+            out.append((link, path))
+    return out
+
+
+def linked_protected(root, base, changed, patterns, links=None) -> list:
     """The changed paths (a rename's old name too) that a symbolic link at
-    `base` makes protected: for a link L whose target, read relative to L's
-    folder, is T inside the repository, a path P that is T or under T is
-    read as L with P's rest, and P is protected when that is. So a
-    CLAUDE.md that links to docs/guide.md protects docs/guide.md, and a
-    .github that links to ci/github protects ci/github/**. One level of
-    link is followed; a target outside the repository is left out (no
-    commit can change it). factory_git.GitError when the links cannot be
-    read."""
-    links = []
-    for link, target in fgit.links(root, base).items():
-        if not target or target.startswith("/"):
-            continue
-        resolved = posixpath.normpath(posixpath.join(posixpath.dirname(link), target))
-        if resolved == ".." or resolved.startswith("../"):
-            continue
-        links.append((link, resolved))
+    `base` makes protected: for a link L whose target, resolved (base_links),
+    is T, a path P that is T or under T is read as L with P's rest, and P is
+    protected when that is. So a CLAUDE.md that links to docs/guide.md, or
+    to a link to it, protects docs/guide.md, and a .github that links to
+    ci/github protects ci/github/**. A target outside the repository is left
+    out (no commit can change it). Raises what base_links raises."""
+    links = base_links(root, base) if links is None else links
     found = []
     for entry in changed:
         for path in (entry["path"], entry.get("old")):
@@ -319,8 +383,30 @@ def _manifest_changed(root, base, head, path, name) -> bool:
     if keys is not None:
         before, after = _parsed(root, base, path, name), _parsed(root, head, path, name)
         if before is not None and after is not None:
-            return _version_values(before, keys) != _version_values(after, keys)
+            return _same_values(before, keys) != _same_values(after, keys)
     return _version_line_changed(root, base, head, path)
+
+
+def _same_values(doc, keys) -> str:
+    """The version values of `doc` as JSON text with sorted keys, so 1 and
+    1.0, or true and 1, differ (Python's == takes them as equal)."""
+    return json.dumps(_version_values(doc, keys), sort_keys=True, default=str)
+
+
+def _added_changes(root, base, head, path, name) -> bool:
+    """Whether the manifest `path`, added at `head`, sets a version: it holds
+    one of its version keys or does not parse (TOML with no tomllib
+    included); a line manifest when a line sets one."""
+    keys = JSON_VERSION_KEYS.get(name) or TOML_VERSION_KEYS.get(name)
+    if keys is None:
+        return _version_line_changed(root, base, head, path)
+    doc = _parsed(root, head, path, name)
+    return doc is None or bool(_version_values(doc, keys))
+
+
+def toml_by_lines(path) -> bool:
+    """Whether the manifest `path` is TOML read by lines (no tomllib)."""
+    return tomllib is None and posixpath.basename(path).lower() in TOML_VERSION_KEYS
 
 
 def _versioned(path) -> bool:
@@ -332,8 +418,10 @@ def _versioned(path) -> bool:
 def version_changes(root, base, head, changed) -> list:
     """The changed paths that change a version. Names in any case.
     - VERSION and version.txt: any change.
-    - A manifest (VERSION_FILES) added, deleted, renamed (both names: one
-      goes, one comes) or changed in type: a change.
+    - A manifest (VERSION_FILES) deleted, renamed away (its old name) or
+      changed in type: a change. One added (a rename's or a copy's new name
+      too) only when it holds a version key or does not parse
+      (_added_changes): a new sub-package without a version is no change.
     - A manifest modified: the JSON ones and the TOML ones compare the
       values of their version keys (JSON_VERSION_KEYS, TOML_VERSION_KEYS)
       at the base and at the head, so a dependency's `version` or a
@@ -349,14 +437,15 @@ def version_changes(root, base, head, changed) -> list:
         if status in ("R", "C") and old:
             if status == "R" and _versioned(old):
                 found.add(old)
-            if _versioned(path):
-                found.add(path)
-            continue
+            status = "A"                # the new name arrives
         if not path or not _versioned(path):
             continue
         name = posixpath.basename(path).lower()
-        if name in VERSION_NAMES or status != "M":
+        if name in VERSION_NAMES or status not in ("M", "A"):
             found.add(path)
+        elif status == "A":
+            if _added_changes(root, base, head, path, name):
+                found.add(path)
         elif _manifest_changed(root, base, head, path, name):
             found.add(path)
     return sorted(found)
@@ -589,20 +678,28 @@ def setup_digest(cfg) -> str:
 
 
 def _remembered(backlog_path, item_id, base, ran, now):
-    """The set-up failure meta.json remembers for `base` and the same set-up
+    """The set-up refusal meta.json remembers for `base` and the same set-up
     (`ran`, setup_digest), when it is less than SETUP_FAILURE_MINUTES old,
-    else None."""
+    else None: {"base", "at", "ran", "check" ("setup" or "settings"),
+    "detail"}."""
     meta = ws.read_meta(backlog_path, item_id) or {}
     record = meta.get("setupFailed")
     if not (isinstance(record, dict) and record.get("base") == base
-            and record.get("ran") == ran
-            and all(isinstance(record.get(k), str) for k in ("at", "name", "line"))):
+            and record.get("ran") == ran and record.get("check") in ("setup", "settings")
+            and all(isinstance(record.get(k), str) for k in ("at", "detail"))):
         return None
     try:
         age = now - store.parse_iso(record["at"])
     except ValueError:
         return None
     return record if timedelta(0) <= age < timedelta(minutes=SETUP_FAILURE_MINUTES) else None
+
+
+def _remember(backlog_path, item_id, base, ran, now, check, detail) -> None:
+    meta = ws.read_meta(backlog_path, item_id) or {}
+    meta["setupFailed"] = {"base": base, "at": store.iso(now), "ran": ran, "check": check,
+                           "detail": detail}
+    store.write_json(ws.paths(backlog_path, item_id)["meta"], meta)
 
 
 def _failure_line(failed) -> str:
@@ -617,17 +714,18 @@ def _failure_line(failed) -> str:
 
 
 def _scan(folder):
-    """(bytes, first link) of what is under `folder`, walked with os.scandir
-    and no git, following no link: the bytes of every file, and the path
-    (relative to `folder`) of the first symbolic link met, or None. None
-    when `folder` is not a real folder. An entry that cannot be read counts
-    for nothing."""
+    """(bytes, first link, first hard-linked file) of what is under
+    `folder`, walked with os.scandir and no git, following no link: the
+    bytes of every file, the path (relative to `folder`) of the first
+    symbolic link met and of the first file with more than one name, or
+    None for each. None when `folder` is not a real folder. An entry that
+    cannot be read counts for nothing."""
     try:
         if not stat.S_ISDIR(os.lstat(folder).st_mode):
             return None
     except OSError:
         return None
-    total, link, top = 0, None, os.fspath(folder)
+    total, link, hard, top = 0, None, None, os.fspath(folder)
     stack = [top]
     while stack:
         try:
@@ -639,12 +737,15 @@ def _scan(folder):
                         elif entry.is_dir(follow_symlinks=False):
                             stack.append(entry.path)
                         else:
-                            total += entry.stat(follow_symlinks=False).st_size
+                            st = entry.stat(follow_symlinks=False)
+                            total += st.st_size
+                            if st.st_nlink > 1:
+                                hard = hard or os.path.relpath(entry.path, top)
                     except OSError:
                         continue
         except OSError:
             continue
-    return total, link
+    return total, link, hard
 
 
 def git_bytes(folder):
@@ -655,13 +756,26 @@ def git_bytes(folder):
     return None if found is None else found[0]
 
 
+# What in a .git folder makes git read outside it (git help
+# repository-layout): commondir (the rest of the repository is there:
+# measured, a fetch followed it to another repository's refs and objects),
+# gitdir and worktrees/ (a linked worktree's pointers), the alternates
+# files (another object store), and info/grafts (another history over
+# the same objects).
+REDIRECTS = ("commondir", "gitdir", "worktrees", "objects/info/alternates",
+             "objects/info/http-alternates", "info/grafts")
+
+
 def clone_history_problem(backlog_path, item_id, repo):
     """Why the clone's .git cannot be collected from, read with os.lstat and
-    os.scandir and no git, or None. A fetch from it would follow what these
-    name into another object store: .git or .git/objects that is not a real
-    folder, objects/info/alternates or http-alternates, any symbolic link
-    under .git. And .git grown by more than HISTORY_GROWTH_MAX since
-    note_history measured it (a missing measure counts as 0)."""
+    os.scandir and no git, or None. collect fetches from that folder itself,
+    strictly (factory_workspace.collect), so this is what git serves; what
+    could send git elsewhere from it is refused: a .git or .git/objects
+    that is not a real folder (a `gitdir:` file included), any of
+    REDIRECTS, any symbolic link under .git, any file there with a second
+    name (a hard link: it could be another repository's file). And .git
+    grown by more than HISTORY_GROWTH_MAX since note_history measured it (a
+    missing measure counts as 0)."""
     git = Path(repo) / ".git"
     found = _scan(git)
     if found is None:
@@ -674,13 +788,14 @@ def clone_history_problem(backlog_path, item_id, repo):
         objects_ok = False
     if not objects_ok:
         return "the clone's .git/objects is not a folder"
-    for name in ("alternates", "http-alternates"):
-        if os.path.lexists(git / "objects" / "info" / name):
-            return f"the clone's .git/objects/info/{name} exists: a fetch would read another " \
-                   "object store"
-    total, link = found
+    for name in REDIRECTS:
+        if os.path.lexists(git / name):
+            return f"the clone's .git/{name} exists: a fetch would read outside the clone"
+    total, link, hard = found
     if link is not None:
         return f"the clone's .git holds a symbolic link: {store.one_line(link, 200)}"
+    if hard is not None:
+        return f"the clone's .git holds a file with a second name: {store.one_line(hard, 200)}"
     was = (ws.read_meta(backlog_path, item_id) or {}).get("gitBytes")
     was = was if isinstance(was, int) and not isinstance(was, bool) else 0
     if total - was > HISTORY_GROWTH_MAX:
@@ -699,22 +814,21 @@ def _texts(value) -> bool:
     return isinstance(value, list) and all(isinstance(v, str) for v in value)
 
 
-def _settings_file_problem(root, base, path):
-    """Why the committed settings file `path` (a regular file at `base`)
-    keeps a build from running beside it, or None."""
+def _settings_text_problem(path, data):
+    """Why the committed settings file `path`, holding `data` (None: over
+    SETTINGS_MAX), keeps a build from running beside it, or None."""
     what = f"the project's {path}"
-    exit_ = "remove them from the committed file, or switch the build stage off"
-    data = fgit.show(root, base, path, SETTINGS_MAX)
     if data is None:
-        return f"{what} is larger than {SETTINGS_MAX} bytes"
+        return f"{what} is larger than {SETTINGS_MAX} bytes: make it smaller, {SETTINGS_EXIT}"
     if data.startswith(b"\xef\xbb\xbf"):
-        return f"{what} starts with a byte order mark, which a build does not read"
+        return (f"{what} starts with a byte order mark, which a build does not read: save it "
+                f"without one, {SETTINGS_EXIT}")
     try:
         found = json.loads(data.decode("utf-8"))
     except (ValueError, RecursionError):
         found = None
     if not isinstance(found, dict):
-        return f"{what} is not a JSON object"
+        return f"{what} is not a JSON object: correct it, {SETTINGS_EXIT}"
     named, wrong = [], []
     for key, value in found.items():
         if key not in SETTINGS_HARMLESS:
@@ -728,48 +842,133 @@ def _settings_file_problem(root, base, path):
                     named.append(f"{key}.{sub}")
                 elif not _texts(rules):
                     wrong.append(f"{key}.{sub}")
-        elif not {"$schema": lambda v: isinstance(v, str),
-                  "includeCoAuthoredBy": lambda v: isinstance(v, bool),
-                  "attribution": lambda v: isinstance(v, dict) and all(
-                      isinstance(x, str) for x in v.values())}[key](value):
+        elif not _SETTINGS_KINDS[key](value):
             wrong.append(key)
     if named:
         shown = [store.one_line(name, 80) for name in sorted(named)]
-        return f"{what} sets {_named(shown)}; a build cannot run beside them: {exit_}"
+        return (f"{what} sets {_named(shown)}; a build cannot run beside them: remove them from "
+                f"the committed file, {SETTINGS_EXIT}")
     if wrong:
         return (f"{what} holds a value of the wrong kind in {_named(sorted(wrong))}: correct "
-                "it, or switch the build stage off")
+                f"it, {SETTINGS_EXIT}")
     return None
 
 
-def settings_problem(root, base):
-    """Why the project's committed settings at `base` keep a build from
-    running beside them, or None. Modes are read first (factory_git.mode_of):
-    git never follows a link in a tree, but the checkout Claude Code reads
-    does, so a .claude that is not a real folder, or a settings file that is
-    not a regular file, is refused before its text is read (a linked
-    .claude/settings.json would otherwise be read as the link's own text).
-    Then each of SETTINGS_FILES there may hold only SETTINGS_HARMLESS, with
-    values of the kind Claude Code expects."""
+def _fold(name) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def _variant(names, wanted, folder):
+    """The first of `names` that is not one of `wanted` but folds to one of
+    them, as a refusal, else None."""
+    folded = {_fold(w) for w in wanted}
+    for name in names:
+        if name not in wanted and _fold(name) in folded:
+            shown = store.one_line(folder + name, 200)
+            return (f"the base holds {shown}, which a disk that ignores case reads as a settings "
+                    f"name: rename it, {SETTINGS_EXIT}")
+    return None
+
+
+def base_settings(root, base):
+    """(problem, settings) of the project's committed settings at `base`:
+    `problem` why a build cannot run beside them, or None; `settings`
+    {".claude": whether it is there, path: its bytes or None} for each of
+    SETTINGS_FILES, what the clone must still hold after the set-up.
+
+    Names are read first: an entry of the root or of .claude that is not
+    `.claude`, `settings.json` or `settings.local.json` but equals one of
+    them in another case or Unicode form is refused (on a disk that ignores
+    case it checks out as that name). Then modes (factory_git.mode_of): git
+    never follows a link in a tree, but the checkout Claude Code reads does,
+    so a .claude that is not a real folder, or a settings file that is not a
+    regular file, is refused before its text is read. Then each of
+    SETTINGS_FILES may hold only SETTINGS_HARMLESS, with values of the kind
+    Claude Code expects. factory_git.GitError when git cannot read them."""
+    settings = {".claude": False}
+    settings.update({path: None for path in SETTINGS_FILES})
+    problem = _variant(fgit.names(root, base), (".claude",), "")
+    if problem is not None:
+        return problem, settings
     mode = fgit.mode_of(root, base, ".claude")
     if mode is None:
-        return None
+        return None, settings
     if mode != "040000":
-        return (f"the project's .claude is {_MODES.get(mode, 'not a folder')} at the base, and a "
-                "build cannot run beside settings it cannot read: make it a plain folder, or "
-                "switch the build stage off")
+        return (f"the project's .claude is {_MODES.get(mode, 'not a folder')} at the base, and "
+                f"a build cannot run beside settings it cannot read: make it a plain folder, "
+                f"{SETTINGS_EXIT}"), settings
+    settings[".claude"] = True
+    problem = _variant(fgit.names(root, base, ".claude"), _SETTINGS_NAMES[1:], ".claude/")
+    if problem is not None:
+        return problem, settings
     for path in SETTINGS_FILES:
         mode = fgit.mode_of(root, base, path)
         if mode is None:
             continue
         if mode not in ("100644", "100755"):
             return (f"the project's {path} is {_MODES.get(mode, 'not a file')} at the base, and "
-                    "a build cannot run beside settings it cannot read: make it a plain file, "
-                    "or switch the build stage off")
-        problem = _settings_file_problem(root, base, path)
+                    f"a build cannot run beside settings it cannot read: make it a plain file, "
+                    f"{SETTINGS_EXIT}"), settings
+        data = fgit.show(root, base, path, SETTINGS_MAX)
+        settings[path] = data
+        problem = _settings_text_problem(path, data)
         if problem is not None:
-            return problem
-    return None
+            return problem, settings
+    return None, settings
+
+
+def settings_problem(root, base):
+    """base_settings' problem alone."""
+    return base_settings(root, base)[0]
+
+
+def _read_plain(path: Path, most: int):
+    """The bytes of the regular file `path` (no link followed), at most
+    `most` + 1 of them; None when it is not a regular file."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb") as f:
+            fd = None
+            return f.read(most + 1)
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def settings_after_setup(repo, settings):
+    """The settings file the set-up changed in the clone `repo`, as a
+    refusal, else None. Read with os.lstat and plain reads, no git: .claude
+    must still be a real folder, or still absent, as at the base, and each
+    of SETTINGS_FILES still absent, or still a regular file holding the
+    base's bytes (`settings`, from base_settings)."""
+    repo = Path(repo)
+    try:
+        st = os.lstat(repo / ".claude")
+        claude = "folder" if stat.S_ISDIR(st.st_mode) else "other"
+    except FileNotFoundError:
+        claude = None
+    except OSError:
+        claude = "other"
+    changed = None
+    if claude != ("folder" if settings[".claude"] else None):
+        changed = ".claude"
+    else:
+        for path in SETTINGS_FILES:
+            wanted = settings.get(path)
+            there = os.path.lexists(repo / path)
+            if (wanted is None and there) or (wanted is not None and _read_plain(
+                    repo / path, SETTINGS_MAX) != wanted):
+                changed = path
+                break
+    if changed is None:
+        return None
+    return (f"a set-up command changed the clone's {changed}, which a build would load: change "
+            f"the set-up so it leaves {changed} as committed, {SETTINGS_EXIT}")
 
 
 def build_prepare(item, cfg, ctx) -> None:
@@ -784,16 +983,21 @@ def build_prepare(item, cfg, ctx) -> None:
     the fetch, before the copy is made and after it (and is the set-up's
     heartbeat); what it raises passes.
 
-    The project's committed .claude/settings.json is read at the base, in
-    the main repository: anything in it but SETTINGS_HARMLESS refuses the
-    tick ("settings"). A copy that moved or came empty is "fetch"; any other
-    failure to make the work folder is "workspace". The size of the copy's
-    .git is recorded in meta.json ("gitBytes", note_history) for validate.
+    The project's committed settings are read at the base, in the main
+    repository (base_settings): anything a build cannot run beside refuses
+    the tick ("settings"), and so does git failing to read them. The base's
+    symbolic links are read and resolved (base_links): more than
+    factory_git.LINKS_MAX, or one that does not resolve, refuses the tick
+    ("workspace"), so no build is spent on a base validate cannot check. A
+    copy that moved or came empty is "fetch"; any other failure to make the
+    work folder is "workspace". The size of the copy's .git is recorded in
+    meta.json ("gitBytes", note_history) for validate.
 
-    A set-up that failed on a base is remembered in meta.json ("setupFailed":
-    {"base", "at", "name", "line", "ran"}, beside repo/; make rewrites the
-    file) and refused again at once, without a clone, while the base and
-    what the set-up runs (setup_digest) are the same and the failure is less
+    A set-up that failed on a base, or that changed the clone's settings
+    (settings_after_setup), is remembered in meta.json ("setupFailed":
+    {"base", "at", "ran", "check", "detail"}, beside repo/; make rewrites
+    the file) and refused again at once, without a clone, while the base and
+    what the set-up runs (setup_digest) are the same and the refusal is less
     than an hour old."""
     import factory                      # at call time: factory imports this module's registry
     NotNow = factory.NotNow
@@ -812,13 +1016,24 @@ def build_prepare(item, cfg, ctx) -> None:
         base = fgit.fetch_base(root, cfg["git"]["remote"], cfg["git"]["branch"])
     except fgit.GitError as e:
         raise NotNow("fetch", e.text or e.kind) from None
-    problem = settings_problem(root, base)
+    try:
+        problem, settings_at_base = base_settings(root, base)
+    except fgit.GitError as e:
+        raise NotNow("settings", f"the project's settings could not be read at the base: "
+                                 f"{e.text or e.kind}") from None
     if problem is not None:
         raise NotNow("settings", problem)
+    try:
+        base_links(root, base)
+    except fgit.GitError as e:
+        raise NotNow("workspace", f"the base's symbolic links could not be read: "
+                                  f"{e.text or e.kind}") from None
+    except LinkProblem as e:
+        raise NotNow("workspace", str(e)) from None
     ran = setup_digest(cfg)
     remembered = _remembered(backlog, item["id"], base, ran, now)
     if remembered is not None:
-        raise NotNow("setup", f"{remembered['name']} failed: {remembered['line']}")
+        raise NotNow(remembered["check"], remembered["detail"])
     ctx["check"]()
     run_dir = Path(ctx["runDir"])
     made_here = not run_dir.exists()
@@ -849,12 +1064,13 @@ def build_prepare(item, cfg, ctx) -> None:
             except RuntimeError as e:
                 raise NotNow("workspace", _one_line(e)) from None
             if failed is not None:
-                line = _failure_line(failed)
-                meta = ws.read_meta(backlog, item["id"]) or {}
-                meta["setupFailed"] = {"base": base, "at": store.iso(now),
-                                       "name": failed["name"], "line": line, "ran": ran}
-                store.write_json(p["meta"], meta)
-                raise NotNow("setup", f"{failed['name']} failed: {line}")
+                detail = f"{failed['name']} failed: {_failure_line(failed)}"
+                _remember(backlog, item["id"], base, ran, now, "setup", detail)
+                raise NotNow("setup", detail)
+            detail = settings_after_setup(made["repo"], settings_at_base)
+            if detail is not None:
+                _remember(backlog, item["id"], base, ran, now, "settings", detail)
+                raise NotNow("settings", detail)
         ready = True
     finally:
         if not ready and made_here:
@@ -1021,9 +1237,12 @@ def build_validate(result, item, ctx) -> list:
                 if path not in hit]
     except fgit.GitError as e:
         return [f"the base's symbolic links could not be read: {e.text or e.kind}"]
+    except LinkProblem as e:
+        return [str(e)]
     if hit:
         problems.append("the change touches protected paths: " + _named(hit))
-    versions = version_changes(root, base, head, changed)
+    versions = [path + (TOML_BY_LINES if toml_by_lines(path) else "")
+                for path in version_changes(root, base, head, changed)]
     if versions:
         problems.append("the change touches a version field or file: " + _named(versions))
     if problems:

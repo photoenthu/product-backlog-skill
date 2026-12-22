@@ -262,6 +262,10 @@ class HookTest(unittest.TestCase):
                "git -c alias.p=push p /tmp/x main", "git --config-env=alias.p=X p /tmp/x",
                "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p /x",
                "GIT_CONFIG_PARAMETERS=\"'alias.p=push'\" git p /tmp/x",
+               # git reads a section in any case; an included file can hold an alias.
+               "git -c Alias.p=push p ../dst HEAD:x", "git -c include.path=f q",
+               "git -c REMOTE.origin.url=x fetch", "git config Remote.x.url y",
+               "git -c includeIf.x.path=f q", "git --config-env=INCLUDE.path=X q",
                # Pinned: push as git's subcommand anywhere in the line is refused,
                # inside a commit message or a search too.
                'git commit -m "then run git push"', 'grep -rn "git push" docs/']
@@ -343,6 +347,7 @@ class PatternTimeTest(unittest.TestCase):
         "twelve": ("git " + "-c x " * 12) * 10_000 + "a" * 360_000,
         "subtree": ("git subtree " * 10_000) + "a" * 880_000,
         "subtree-words": ("git subtree a b c d e f g " * 10_000) + "a" * 740_000,
+        "include": ("git -c includ " * 10_000) + "a" * 870_000,
     }
 
     def test_a_megabyte_with_ten_thousand_git_words_is_judged_in_half_a_second(self):
@@ -566,9 +571,51 @@ class VersionChangesTest(Project):
                                        {"a/package.json": '{"name": "x", "version": "1"}'}),
                          ["a/package.json"])
         self.assertEqual(self.versions({"b/pyproject.toml": '[project]\nversion = "1"\n'},
-                                       {"c/package.json": '{"name": "y"}'},
+                                       {"c/package.json": '{"name": "y", "version": "1"}'},
                                        remove=["b/pyproject.toml"]),
                          ["b/pyproject.toml", "c/package.json"])
+
+    def test_an_added_manifest_counts_only_when_it_holds_a_version_or_does_not_parse(self):
+        # A web folder's package.json with no version is no release.
+        self.assertEqual(self.versions({"README.md": "r\n"},
+                                       {"web/package.json": '{"name":"web","private":true}'}),
+                         [])
+        self.assertEqual(self.versions({"README.md": "s\n"},
+                                       {"w2/package.json":
+                                        '{"name":"web","private":true,"version":"0.1.0"}'}),
+                         ["w2/package.json"])
+        self.assertEqual(self.versions({"README.md": "t\n"},
+                                       {"w3/package.json": '{"name": '}), ["w3/package.json"])
+        self.assertEqual(self.versions({"README.md": "u\n"},
+                                       {"w4/pyproject.toml": '[project]\nname = "x"\n'}), [])
+        self.assertEqual(self.versions({"README.md": "v\n"}, {"VERSION": "1\n"}), ["VERSION"])
+
+    def test_a_renamed_manifest_counts_as_the_old_one_deleted(self):
+        base = self.publish({"m/package.json": '{"name": "x", "version": "1"}'})
+        raw_git(self.root, "mv", "--", "m/package.json", "m/package.old.json")
+        raw_git(self.root, "commit", "-q", "-m", "rename")
+        head = self.head()
+        self.assertEqual(build.version_changes(self.root, base, head,
+                                               fgit.changed(self.root, base, head)),
+                         ["m/package.json"])
+
+    def test_a_value_is_compared_with_its_kind(self):
+        # 1 and 1.0 are different texts in a manifest, and true is not 1.
+        self.assertEqual(self.versions({"k/package.json": '{"version": 1}'},
+                                       {"k/package.json": '{"version": 1.0}'}),
+                         ["k/package.json"])
+        self.assertEqual(self.versions({"l/package.json": '{"version": true}'},
+                                       {"l/package.json": '{"version": 1}'}),
+                         ["l/package.json"])
+        self.assertEqual(self.versions({"n/package.json": '{"version": 1, "a": 1}'},
+                                       {"n/package.json": '{"a": 2, "version": 1}'}), [])
+
+    def test_a_toml_manifest_that_does_not_parse_falls_back_to_its_lines(self):
+        self.assertEqual(self.versions({"t/Cargo.toml": '[package\nversion = "1"\n'},
+                                       {"t/Cargo.toml": '[package\nversion = "2"\n'}),
+                         ["t/Cargo.toml"])
+        self.assertEqual(self.versions({"u/Cargo.toml": '[package\nname = "1"\n'},
+                                       {"u/Cargo.toml": '[package\nname = "2"\n'}), [])
 
     def test_a_manifest_that_does_not_parse_falls_back_to_its_lines(self):
         self.assertEqual(self.versions({"package.json": '{\n  "version": "1",\n}\n'},
@@ -749,8 +796,9 @@ class PrepareTest(Project):
         self.assertFalse(self.run_dir.exists())
         meta = ws.read_meta(self.backlog, "BL-001")
         self.assertEqual(meta["setupFailed"], {"base": self.head(), "at": at(NOW),
-                                               "name": "deps", "line": "the install broke",
-                                               "ran": build.setup_digest(self.cfg)})
+                                               "ran": build.setup_digest(self.cfg),
+                                               "check": "setup",
+                                               "detail": "deps failed: the install broke"})
 
     def test_a_remembered_failure_refuses_at_once_on_the_same_base_within_the_hour(self):
         self.failing_setup()
@@ -896,12 +944,16 @@ class PrepareTest(Project):
                                       "and 2 more" + why))
 
     def test_project_settings_that_are_not_an_object_or_are_too_large_refuse(self):
+        correct = "correct it, or switch the build stage off"
         for text, detail in (
-                ("not json", "is not a JSON object"), ("[1, 2]", "is not a JSON object"),
-                ('"text"', "is not a JSON object"),
+                ("not json", "is not a JSON object: " + correct),
+                ("[1, 2]", "is not a JSON object: " + correct),
+                ('"text"', "is not a JSON object: " + correct),
                 (json.dumps({"$schema": "x" * build.SETTINGS_MAX}),
-                 f"is larger than {build.SETTINGS_MAX} bytes"),
-                ("\ufeff{}", "starts with a byte order mark, which a build does not read"),
+                 f"is larger than {build.SETTINGS_MAX} bytes: make it smaller, or switch the "
+                 "build stage off"),
+                ("\ufeff{}", "starts with a byte order mark, which a build does not read: save "
+                             "it without one, or switch the build stage off"),
                 (json.dumps({"permissions": {"deny": "Bash(rm *)"}, "attribution": 5}),
                  "holds a value of the wrong kind in attribution, permissions.deny: correct "
                  "it, or switch the build stage off"),
@@ -960,6 +1012,111 @@ class PrepareTest(Project):
 
     def test_a_claude_folder_without_settings_passes(self):
         self.publish({".claude/backlog-helpers.yml": "project: x\n"})
+        self.assertIsNone(self.prepare())
+
+    def entry_at_base(self, mode, path, text=None, oid=None):
+        """A tree entry committed by plumbing, never written to the disk (a
+        disk that ignores case would fold the name)."""
+        if oid is None:
+            blob = self.scratch / "blob"
+            blob.write_text(text)
+            oid = raw_git(self.root, "hash-object", "-w", "--", str(blob)).strip()
+        raw_git(self.root, "update-index", "--add", "--cacheinfo", f"{mode},{oid},{path}")
+        raw_git(self.root, "commit", "-q", "-m", "an entry")
+        fixture_git(self.root, "push", "-q", "origin", "main")
+
+    def test_a_settings_name_in_another_case_refuses(self):
+        # On a disk that ignores case, .claude/Settings.json checks out where
+        # Claude Code reads .claude/settings.json.
+        why = (", which a disk that ignores case reads as a settings name: rename it, or "
+               "switch the build stage off")
+        self.entry_at_base("100644", ".claude/Settings.json", json.dumps({"hooks": {}}))
+        self.assertEqual(self.link_refusal(),
+                         ("settings", "the base holds .claude/Settings.json" + why))
+        raw_git(self.root, "rm", "-q", "--cached", "--", ".claude/Settings.json")
+        raw_git(self.root, "commit", "-q", "-m", "gone")
+        self.entry_at_base("100644", ".Claude/settings.json", json.dumps({"hooks": {}}))
+        self.assertEqual(self.link_refusal(), ("settings", "the base holds .Claude" + why))
+
+    def test_a_settings_name_in_another_unicode_form_refuses(self):
+        self.entry_at_base("100644", ".claude/settings.loc\u0430l.json", "{}")   # Cyrillic a
+        self.assertIsNone(self.prepare())                 # another name, not a variant
+        self.entry_at_base("100644", ".claude/SETTINGS.LOCAL.JSON", "{}")
+        check, detail = self.link_refusal()
+        self.assertEqual(check, "settings")
+        self.assertIn(".claude/SETTINGS.LOCAL.JSON", detail)
+
+    def test_a_claude_that_is_a_plain_file_or_a_submodule_refuses(self):
+        self.publish({".claude": "not a folder\n"})
+        self.assertEqual(self.link_refusal(), (
+            "settings", "the project's .claude is a file at the base, and a build cannot run "
+                        "beside settings it cannot read: make it a plain folder, or switch the "
+                        "build stage off"))
+        raw_git(self.root, "rm", "-q", "--", ".claude")
+        raw_git(self.root, "commit", "-q", "-m", "gone")
+        self.entry_at_base("160000", ".claude", oid=self.head())
+        self.assertEqual(self.link_refusal(), (
+            "settings", "the project's .claude is a submodule at the base, and a build cannot "
+                        "run beside settings it cannot read: make it a plain folder, or switch "
+                        "the build stage off"))
+
+    def test_settings_git_cannot_read_refuse_as_settings(self):
+        failure = fgit.GitError("other", "fatal: bad tree object")
+        for name in ("mode_of", "names"):
+            with self.subTest(name=name), \
+                    mock.patch.object(build.fgit, name, side_effect=failure):
+                self.assertEqual(self.link_refusal(), (
+                    "settings", "the project's settings could not be read at the base: "
+                                "fatal: bad tree object"))
+
+    def test_more_links_than_the_limit_refuse_as_the_workspace(self):
+        self.linked("a", "README.md", {})
+        self.linked("b", "README.md", {})
+        with mock.patch.object(build.fgit.links, "__defaults__", (1,)):   # LINKS_MAX
+            check, detail = self.link_refusal()
+        self.assertEqual(check, "workspace")
+        self.assertIn("more than 1 symbolic links", detail)
+        self.assertFalse(self.run_dir.exists())
+
+    def test_a_link_loop_at_the_base_refuses_as_the_workspace(self):
+        self.linked("a", "b", {})
+        self.linked("b", "a", {})
+        check, detail = self.link_refusal()
+        self.assertEqual(check, "workspace")
+        self.assertEqual(detail, f"the link a at the base does not resolve within "
+                                 f"{build.LINK_STEPS_MAX} steps")
+
+    def test_a_setup_that_writes_the_settings_refuses_and_is_remembered(self):
+        # The set-up runs with writes allowed anywhere in the clone, so it
+        # could plant settings the base never held.
+        self.cfg["workspace"]["setup"] = [{
+            "name": "deps", "run": "mkdir -p .claude && echo '{\"hooks\": {}}' > "
+                                   ".claude/settings.json", "timeoutSeconds": 30}]
+        detail = ("a set-up command changed the clone's .claude, which a build would load: "
+                  "change the set-up so it leaves .claude as committed, or switch the build "
+                  "stage off")
+        self.assertEqual(self.refusal(), ("settings", detail))
+        self.assertFalse(self.run_dir.exists())
+        meta = ws.read_meta(self.backlog, "BL-001")
+        self.assertEqual(meta["setupFailed"]["check"], "settings")
+        with mock.patch.object(build.ws, "make", side_effect=AssertionError("cloned")):
+            self.assertEqual(self.refusal(now=NOW + timedelta(minutes=5)), ("settings", detail))
+
+    def test_a_setup_that_rewrites_committed_settings_refuses(self):
+        self.publish({".claude/settings.json": "{}"})
+        for run, path in (("echo '{ }' > .claude/settings.json", ".claude/settings.json"),
+                          ("echo '{}' > .claude/settings.local.json",
+                           ".claude/settings.local.json"),
+                          ("rm .claude/settings.json && ln -s ../README.md "
+                           ".claude/settings.json", ".claude/settings.json")):
+            with self.subTest(path=path, run=run[:12]):
+                self.cfg["workspace"]["setup"] = [{"name": "deps", "run": run,
+                                                   "timeoutSeconds": 30}]
+                check, detail = self.refusal()
+                self.assertEqual(check, "settings")
+                self.assertIn(f"changed the clone's {path},", detail)
+        self.cfg["workspace"]["setup"] = [{"name": "deps", "run": "touch .claude/other.yml",
+                                           "timeoutSeconds": 30}]
         self.assertIsNone(self.prepare())
 
     def test_recording_the_history_size_on_a_full_disk_refuses_as_the_workspace(self):
@@ -1243,16 +1400,70 @@ class ValidateTest(Project):
                                                                     self.root))
         self.assertEqual(found, ["docs/guide.md", "a/b.txt"])
 
-    def test_a_link_or_alternates_in_the_clones_git_is_a_problem_before_the_collect(self):
+    def chain_refusal(self, change):
+        self.made()
+        self.build_commit(files={change: "other\n"})
+        problems = self.validate()
+        self.assertEqual(len(problems), 1)
+        self.assertIn("protected", problems[0])
+        self.assertIn(change, problems[0])
+
+    def test_a_link_to_a_link_is_followed_to_its_end(self):
+        # Measured: CLAUDE.md -> a.md -> docs/g.md; changing docs/g.md changes
+        # CLAUDE.md.
+        self.link_at_base("CLAUDE.md", "a.md", {"docs/g.md": "r\n"})
+        self.link_at_base("a.md", "docs/g.md", {})
+        self.chain_refusal("docs/g.md")
+
+    def test_a_link_through_a_linked_folder_is_followed_to_its_end(self):
+        # Measured: CLAUDE.md -> shared/g.md, shared -> vendor/common.
+        self.link_at_base("CLAUDE.md", "shared/g.md", {"vendor/common/g.md": "r\n"})
+        self.link_at_base("shared", "vendor/common", {})
+        self.chain_refusal("vendor/common/g.md")
+
+    def test_a_link_that_does_not_resolve_in_forty_steps_is_a_problem(self):
+        with mock.patch.object(build.fgit, "links", return_value={"a": "b", "b": "a"}):
+            with self.assertRaises(build.LinkProblem) as caught:
+                build.base_links(self.root, "0" * 40)
+        self.assertIn("a", str(caught.exception))
+        chain = {f"l{n}": f"l{n + 1}" for n in range(build.LINK_STEPS_MAX + 1)}
+        with mock.patch.object(build.fgit, "links", return_value=chain):
+            with self.assertRaises(build.LinkProblem):
+                build.base_links(self.root, "0" * 40)
+        chain = {f"l{n}": f"l{n + 1}" for n in range(build.LINK_STEPS_MAX - 1)}
+        with mock.patch.object(build.fgit, "links", return_value=chain):
+            self.assertEqual(dict(build.base_links(self.root, "0" * 40))["l0"],
+                             f"l{build.LINK_STEPS_MAX - 1}")
+
+    def test_links_that_cannot_be_read_or_resolved_are_a_problem_in_validate(self):
+        self.made()
+        self.build_commit(files={"src/a.py": "a\n"})
+        with mock.patch.object(build.fgit, "links",
+                               side_effect=fgit.GitError("other", "fatal: bad object")):
+            self.assertEqual(self.validate(), [
+                "the base's symbolic links could not be read: fatal: bad object"])
+        with mock.patch.object(build.fgit, "links", return_value={"a": "b", "b": "a"}):
+            problems = self.validate()
+        self.assertEqual(len(problems), 1)
+        self.assertIn("does not resolve", problems[0])
+
+    def test_a_link_or_a_redirect_in_the_clones_git_is_a_problem_before_the_collect(self):
         self.made()
         self.build_commit(files={"src/a.py": "a\n"})
         git = self.repo / ".git"
-        cases = []
+        outside = self.root / ".git"
 
-        def alternates():
-            (git / "objects" / "info").mkdir(exist_ok=True)
-            (git / "objects" / "info" / "alternates").write_text(str(self.root / ".git" / "objects"))
-            return lambda: (git / "objects" / "info" / "alternates").unlink()
+        def redirect(name):
+            def make():
+                (git / name).parent.mkdir(parents=True, exist_ok=True)
+                if name == "worktrees":
+                    (git / name).mkdir()
+                    return lambda: (git / name).rmdir()
+                (git / name).write_text(str(outside) + "\n")
+                return lambda: (git / name).unlink()
+            make.__name__ = name
+            return make, (f"the clone's .git/{name} exists: a fetch would read outside the "
+                          "clone")
 
         def objects_link():
             (git / "objects").rename(git / "objects-real")
@@ -1260,21 +1471,78 @@ class ValidateTest(Project):
             return lambda: ((git / "objects").unlink(), (git / "objects-real").rename(git / "objects"))
 
         def inner_link():
-            (git / "refs" / "heads" / "planted").symlink_to(self.root / ".git" / "HEAD")
+            (git / "refs" / "heads" / "planted").symlink_to(outside / "HEAD")
             return lambda: (git / "refs" / "heads" / "planted").unlink()
 
-        for make, wanted in ((alternates, "the clone's .git/objects/info/alternates exists: a "
-                                          "fetch would read another object store"),
-                             (objects_link, "the clone's .git/objects is not a folder"),
-                             (inner_link, "the clone's .git holds a symbolic link: "
-                                          "refs/heads/planted")):
+        def hard_link():
+            os.link(outside / "HEAD", git / "refs" / "heads" / "planted")
+            return lambda: (git / "refs" / "heads" / "planted").unlink()
+
+        cases = [redirect(name) for name in build.REDIRECTS]
+        cases += [(objects_link, "the clone's .git/objects is not a folder"),
+                  (inner_link, "the clone's .git holds a symbolic link: refs/heads/planted"),
+                  (hard_link, "the clone's .git holds a file with a second name: "
+                              "refs/heads/planted")]
+        self.assertEqual(set(build.REDIRECTS), {
+            "commondir", "gitdir", "worktrees", "objects/info/alternates",
+            "objects/info/http-alternates", "info/grafts"})
+        for make, wanted in cases:
             with self.subTest(case=make.__name__):
                 undo = make()
-                with mock.patch.object(build.ws, "collect", wraps=ws.collect) as collect:
-                    self.assertEqual(self.validate(), [wanted])
-                collect.assert_not_called()
-                undo()
+                try:
+                    with mock.patch.object(build.ws, "collect", wraps=ws.collect) as collect:
+                        self.assertEqual(self.validate(), [wanted])
+                    collect.assert_not_called()
+                finally:
+                    undo()
         self.assertEqual(self.validate(), [])
+
+    def other_repository(self):
+        """A repository beside the project whose one commit touches .claude:
+        what a build could try to pass off as its own."""
+        other = self.scratch / "other"
+        other.mkdir()
+        raw_git(other, "init", "-q", "-b", "main")
+        self.commit(other, {"README.md": "r\n"}, env=self.clone_env())
+        self.commit(other, {".claude/settings.json": '{"hooks": {}}'}, message="secret",
+                    env=self.clone_env())
+        return other, self.head(other)
+
+    def test_a_commondir_pointing_at_another_repository_is_refused(self):
+        # Measured on git 2.50.1: a strict fetch still follows commondir, so a
+        # clone whose .git names another repository's refs and objects there
+        # would hand that repository's commits over as the build's.
+        self.made()
+        self.build_commit(files={"src/a.py": "a\n"})
+        other, secret = self.other_repository()
+        common = self.scratch / "common"
+        common.mkdir()
+        (common / "objects").symlink_to(other / ".git" / "objects")
+        (common / "refs" / "heads" / "factory").mkdir(parents=True)
+        (common / "refs" / "heads" / self.branch).write_text(secret + "\n")
+        (self.repo / ".git" / "commondir").write_text(str(common) + "\n")
+        with mock.patch.object(build.ws, "collect", wraps=ws.collect) as collect:
+            self.assertEqual(self.validate(), [
+                "the clone's .git/commondir exists: a fetch would read outside the clone"])
+        collect.assert_not_called()
+        self.assertNotEqual(fgit.head_of(self.root, "refs/heads/" + self.branch), secret)
+
+    def test_a_work_tree_dressed_as_a_repository_is_not_collected_from(self):
+        # Measured: fetching from the clone's work-tree path found a HEAD,
+        # objects and refs planted at the clone's root once .git/HEAD was gone,
+        # and collected another repository's commit. The fetch reads .git now.
+        self.made()
+        self.build_commit(files={"src/a.py": "a\n"})
+        other, secret = self.other_repository()
+        (self.repo / ".git" / "HEAD").rename(self.scratch / "moved-HEAD")
+        (self.repo / "HEAD").write_text("ref: refs/heads/main\n")
+        (self.repo / "objects").symlink_to(other / ".git" / "objects")
+        (self.repo / "refs" / "heads" / "factory").mkdir(parents=True)
+        (self.repo / "refs" / "heads" / self.branch).write_text(secret + "\n")
+        problems = self.validate()
+        self.assertEqual(len(problems), 1)
+        self.assertIn("could not be collected", problems[0])
+        self.assertNotEqual(fgit.head_of(self.root, "refs/heads/" + self.branch), secret)
 
     def test_a_git_folder_that_is_not_a_folder_is_a_problem(self):
         self.made()
@@ -1353,6 +1621,16 @@ class ValidateTest(Project):
         self.made()
         self.build_commit(files={"VERSION": "2\n"})
         self.assertIn("VERSION", self.validate()[0])
+
+    def test_a_toml_manifest_read_by_lines_says_so(self):
+        cargo = '[package]\nversion = "1"\n'
+        self.publish({"Cargo.toml": cargo})
+        self.made()
+        self.build_commit(files={"Cargo.toml": cargo.replace('"1"', '"2"')})
+        with mock.patch.object(build, "tomllib", None):
+            problems = self.validate()
+        self.assertEqual(problems, ["the change touches a version field or file: Cargo.toml "
+                                    "(read by lines: Python 3.11 or later reads it as TOML)"])
 
     def test_a_door_path_is_recorded_and_fails_nothing(self):
         self.made()

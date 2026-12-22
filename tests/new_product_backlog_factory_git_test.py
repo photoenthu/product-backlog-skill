@@ -458,6 +458,41 @@ class ChangedTest(Project):
         with self.assertRaises(fgit.GitError):
             fgit.links(self.root, head, limit=2)
 
+    def test_a_link_larger_than_the_bound_is_refused_from_its_header(self):
+        blob = self.root / "big-target"
+        blob.write_text("t" * (fgit.LINK_TARGET_MAX + 1))
+        oid = fixture_git(self.root, "hash-object", "-w", "--", str(blob)).strip()
+        blob.unlink()
+        fixture_git(self.root, "update-index", "--add", "--cacheinfo", f"120000,{oid},big")
+        head = self.commit(files={"x.txt": "x\n"})
+        calls = []
+        real = fgit._batch
+
+        def batch(root, args, oids):
+            calls.append(args)
+            return real(root, args, oids)
+
+        with mock.patch.object(fgit, "_batch", batch):
+            with self.assertRaises(fgit.GitError) as caught:
+                fgit.links(self.root, head)
+        self.assertIn(f"more than {fgit.LINK_TARGET_MAX} bytes", caught.exception.text)
+        self.assertEqual(calls, [["--batch-check"]])      # the blob itself was never read
+
+    def test_names_lists_one_folder_as_git_holds_it(self):
+        blob = self.root / "b"
+        blob.write_text("{}")
+        oid = fixture_git(self.root, "hash-object", "-w", "--", str(blob)).strip()
+        blob.unlink()
+        for path in (".claude/Settings.json", ".claude/sub/x", ".Claude/settings.json"):
+            fixture_git(self.root, "update-index", "--add", "--cacheinfo", f"100644,{oid},{path}")
+        head = self.commit(files={"x.txt": "x\n"})
+        self.assertIn(".Claude", fgit.names(self.root, head))
+        self.assertIn(".claude", fgit.names(self.root, head))
+        self.assertNotIn(".claude/Settings.json", fgit.names(self.root, head))
+        self.assertEqual(sorted(fgit.names(self.root, head, ".claude")), ["Settings.json", "sub"])
+        self.assertEqual(fgit.names(self.root, head, "nothere"), [])
+        self.assertEqual(fgit.names(self.root, head, "x.txt"), [])
+
     def test_exists_in_and_show(self):
         head = self.commit(files={"dir/a.txt": "hello\n"})
         self.assertTrue(fgit.exists_in(self.root, head, "dir/a.txt"))

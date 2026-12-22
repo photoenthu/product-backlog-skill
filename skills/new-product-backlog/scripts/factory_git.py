@@ -58,6 +58,7 @@ FETCH_TIMEOUT = 120
 PUSH_TIMEOUT = 120
 CHANGED_LINES_MAX = 2000
 LINKS_MAX = 10000               # symbolic links links() reads in one tree, at most
+LINK_TARGET_MAX = 4096          # bytes of one link's target, at most
 FACTORY_PREFIX = "factory/"
 SYNC_RESULTS = ("off", "elsewhere", "level", "fast-forward", "merged", "behind")
 CONFLICT_REASON = "the merge would conflict"
@@ -574,10 +575,40 @@ def mode_of(root, commit, path) -> str | None:
     return None
 
 
+def names(root, commit, folder=None) -> list:
+    """The names of the entries directly in `folder` of `commit`'s tree (the
+    root when None), as git holds them, in git's order. Empty when `folder`
+    is not a folder there."""
+    args = ["ls-tree", "-z", "--full-tree", "--name-only", "--end-of-options",
+            _commit_arg(commit)]
+    if folder is not None:
+        args += ["--", check_path(folder).rstrip("/") + "/"]
+    out = run(root, args, timeout=30)
+    prefix = "" if folder is None else folder.rstrip("/") + "/"
+    return [name[len(prefix):] for name in out.split("\0") if name.startswith(prefix) and name]
+
+
+def _batch(root, args, oids) -> bytes:
+    """git cat-file `args` (--batch or --batch-check) fed `oids`, as bytes."""
+    argv = ["git", "-C", str(root), "cat-file", *args]
+    try:
+        done = _run_group(argv, 120, _git_env(), "".join(o + "\n" for o in oids).encode(),
+                          binary=True)
+    except subprocess.TimeoutExpired:
+        raise GitError("timeout", "git cat-file took longer than 120 seconds") from None
+    except OSError as e:
+        raise GitError("missing", f"git could not be started: {e}") from None
+    if done.returncode != 0:
+        raise GitError("other", _said(done.stderr.decode("utf-8", "replace"), ""))
+    return done.stdout
+
+
 def links(root, commit, limit=LINKS_MAX) -> dict:
     """{path: target} of every symbolic link in `commit`'s tree, the target
     as the link holds it (relative or absolute, never resolved). GitError
-    ("other") when there are more than `limit`."""
+    ("other") when there are more than `limit`, or when a link's blob is
+    larger than LINK_TARGET_MAX bytes (its size is read from git's header
+    first, so no such blob is read)."""
     listing = run(root, ["ls-tree", "-r", "-z", "--full-tree", "--end-of-options",
                          _commit_arg(commit)], timeout=120)
     found = []
@@ -590,17 +621,14 @@ def links(root, commit, limit=LINKS_MAX) -> dict:
         raise GitError("other", f"the tree holds more than {limit} symbolic links")
     if not found:
         return {}
-    argv = ["git", "-C", str(root), "cat-file", "--batch"]
-    try:
-        done = _run_group(argv, 120, _git_env(),
-                          "".join(oid + "\n" for _, oid in found).encode(), binary=True)
-    except subprocess.TimeoutExpired:
-        raise GitError("timeout", "git cat-file took longer than 120 seconds") from None
-    except OSError as e:
-        raise GitError("missing", f"git could not be started: {e}") from None
-    if done.returncode != 0:
-        raise GitError("other", _said(done.stderr.decode("utf-8", "replace"), ""))
-    data, pos, out = done.stdout, 0, {}
+    headers = _batch(root, ["--batch-check"], [oid for _, oid in found]).split(b"\n")
+    for (name, oid), header in zip(found, headers):
+        parts = header.decode("ascii", "replace").split(" ")
+        if len(parts) != 3 or parts[1] != "blob" or not parts[2].isdigit():
+            raise GitError("other", f"git cat-file gave no blob for the link {name}")
+        if int(parts[2]) > LINK_TARGET_MAX:
+            raise GitError("other", f"the link {name} holds more than {LINK_TARGET_MAX} bytes")
+    data, pos, out = _batch(root, ["--batch"], [oid for _, oid in found]), 0, {}
     for name, oid in found:
         end = data.find(b"\n", pos)
         header = data[pos:end].decode("ascii", "replace").split(" ")

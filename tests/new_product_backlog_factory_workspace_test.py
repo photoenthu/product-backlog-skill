@@ -625,6 +625,43 @@ class CheckoutTest(Project):
         self.assertEqual(ws.collect(self.backlog, item(), made["branch"]), head)
         self.assertFalse(marker.exists())
 
+    def other_repository(self):
+        """Another repository the build should never reach: its commit."""
+        other = self.scratch / "other"
+        fixture_git(self.scratch, "init", "-q", "--", str(other))
+        (other / "s.txt").write_text("secret\n")
+        fixture_git(other, "add", "--", "s.txt")
+        fixture_git(other, "-c", "user.name=O", "-c", "user.email=o@example.invalid",
+                    "commit", "-q", "-m", "secret")
+        return other, fixture_git(other, "rev-parse", "HEAD").strip()
+
+    def test_collect_never_serves_the_work_tree(self):
+        # Measured by the re-review: with repo/.git made invalid and a
+        # repository laid out at the work tree's root, a fetch from repo/
+        # served the work tree. collect names repo/.git, strictly.
+        made = self.built()
+        repo = made["repo"]
+        other, secret = self.other_repository()
+        os.rename(repo / ".git" / "HEAD", repo / "HEAD-moved")
+        (repo / "HEAD").write_text(f"ref: refs/heads/{made['branch']}\n")
+        os.symlink(other / ".git" / "objects", repo / "objects")
+        ref = repo / "refs" / "heads" / made["branch"]
+        ref.parent.mkdir(parents=True)
+        ref.write_text(secret + "\n")
+        with self.assertRaises(fgit.GitError):
+            ws.collect(self.backlog, item(), made["branch"])
+        self.assertNotEqual(fgit.head_of(self.root, "refs/heads/" + made["branch"]), secret)
+
+    def test_collect_never_serves_a_repository_planted_inside_the_git_folder(self):
+        made = self.built()
+        repo = made["repo"]
+        other, secret = self.other_repository()
+        fixture_git(self.scratch, "clone", "-q", "--bare", "--", str(other),
+                    str(repo / ".git" / ".git"))
+        fixture_git(repo / ".git" / ".git", "branch", made["branch"], secret)
+        head = self.commit(repo, {"src/x.py": "x\n"})
+        self.assertEqual(ws.collect(self.backlog, item(), made["branch"]), head)
+
     def test_collect_into_a_branch_checked_out_in_the_main_repository(self):
         made = self.built()
         fixture_git(self.root, "checkout", "-q", "-b", made["branch"])
