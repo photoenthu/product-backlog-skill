@@ -280,17 +280,36 @@ def _factory_lines(status: dict, path=None) -> list:
         lines.append(f"commit: FAILED at {failed.get('at')}: {failed['reason']} (the backlog's "
                      "changes stay uncommitted until a launcher commit succeeds)")
     for stage, record in sorted((status.get("notNow") or {}).items()):
-        # Its time, so that a line left standing (the factory switched off, or
-        # refused before choosing) reads as old.
-        since = record.get("since")
         lines.append(f"not now: {_shown(stage)}: {_shown(record.get('check'))}: "
-                     f"{_shown(record.get('detail'))}"
-                     + (f" (since {_shown(since)})" if isinstance(since, str) else ""))
+                     f"{_shown(record.get('detail'))}" + _not_now_times(record, status))
     lines += _telegram_line(status, path)
     lines += _decisions_line(status, path)
     counts = ", ".join(f"{stage} {len(items)}" for stage, items in status["board"].items())
     lines.append("items: " + (counts or "none in the factory"))
     return lines
+
+
+def _not_now_times(record: dict, status: dict) -> str:
+    """The end of a `not now:` line: when the reason began, and, when no
+    prepare has given it for NOT_NOW_STALE_TICKS tick intervals (the
+    factory switched off, say, or every tick refused before choosing), that
+    the line is stale and when it was last confirmed."""
+    from datetime import timedelta
+    import factory
+    import factory_store
+    since, seen = record.get("since"), record.get("seen")
+    if not isinstance(since, str):
+        return ""
+    seen = seen if isinstance(seen, str) else since
+    try:
+        age = factory_store.parse_iso(status["now"]) - factory_store.parse_iso(seen)
+        stale = age > timedelta(minutes=factory.NOT_NOW_STALE_TICKS
+                                * status["config"]["tickMinutes"])
+    except (KeyError, TypeError, ValueError):
+        stale = False
+    if stale:
+        return f" (since {_shown(since)}; stale, last confirmed {_shown(seen)})"
+    return f" (since {_shown(since)})"
 
 
 DECIDE_FORMS = ("factory decide <path> <id> <Qn> --option KEY | --text TEXT; "

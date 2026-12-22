@@ -200,9 +200,10 @@ EMPTY_STATE = {
     "dueNoted": [],            # the decisions whose passed deadline was already logged
     "mainBehind": None,        # {"by", "since", "reason"}: local main is behind the remote
     "mergeError": None,        # {"reason", "since"}: the last failure to reach the remote
-    # {stage: {"check", "detail", "since", "item"}}: a stage whose prepare said
-    # not now, set aside for its tick. Cleared when its prepare passes, or when
-    # the stage is switched off or has no item left.
+    # {stage: {"check", "detail", "since", "seen", "item"}}: a stage whose
+    # prepare said not now, set aside for its tick. `since` is when the reason
+    # began, `seen` when a prepare last gave it. Cleared when its prepare
+    # returns, or when the stage is switched off or has no item left.
     "notNow": {},
 }
 RESET_NOTE = "setAside"        # load_state(strict=True): the name a damaged file was set aside as

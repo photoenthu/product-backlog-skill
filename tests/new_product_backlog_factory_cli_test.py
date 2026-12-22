@@ -220,18 +220,27 @@ class FactoryCliTest(_Cli):
     def test_status_names_each_stage_set_aside(self):
         self.ok("enable")                                   # enable and status only: no tick
         state = self.path.parent / "factory" / "state.json"
+        now = factory_store.now_utc()
+        began = factory_store.iso(now - timedelta(days=2))
+        lately = factory_store.iso(now - timedelta(minutes=5))      # within 3 ticks of 10 min
+        long_ago = factory_store.iso(now - timedelta(minutes=31))
         aside = {"verify": {"check": "setup", "detail": "npm ci failed: \x1b[2Jgone",
-                            "since": "2026-12-14T15:00:00Z", "item": "BL-002"},
+                            "since": began, "seen": long_ago, "item": "BL-002"},
                  "build": {"check": "fetch", "detail": "the remote could not be reached",
-                           "since": "2026-12-14T15:00:00Z", "item": "BL-001"}}
+                           "since": began, "seen": lately, "item": "BL-001"},
+                 "merge": {"check": "gh", "detail": "no login", "since": began,
+                           "item": "BL-003"},                      # no seen: since stands in
+                 "docs": {"check": "x", "detail": "no time", "item": "BL-004"}}
         state.write_text(json.dumps({"notNow": aside}))
         lines = self.ok("status").splitlines()
         self.assertEqual(lines[0], "factory: idle")
         shown = [line for line in lines if line.startswith("not now: ")]
-        self.assertEqual(shown, ["not now: build: fetch: the remote could not be reached "
-                                 "(since 2026-12-14T15:00:00Z)",
-                                 "not now: verify: setup: npm ci failed: [2Jgone "
-                                 "(since 2026-12-14T15:00:00Z)"])
+        self.assertEqual(shown, [
+            f"not now: build: fetch: the remote could not be reached (since {began})",
+            "not now: docs: x: no time",
+            f"not now: merge: gh: no login (since {began}; stale, last confirmed {began})",
+            f"not now: verify: setup: npm ci failed: [2Jgone (since {began}; stale, "
+            f"last confirmed {long_ago})"])
         self.assertEqual(self.status()["notNow"], aside)
 
     @staticmethod

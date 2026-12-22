@@ -246,6 +246,7 @@ class NotNow(Exception):
 
 
 TICK_WIDE_NOT_NOW = ("stopped", "blackout")    # what prepare's check raises: ends the tick
+NOT_NOW_STALE_TICKS = 3   # a stage's not-now record unconfirmed this many tick intervals is stale
 
 
 class _SetAside(Exception):
@@ -739,12 +740,15 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
     Before each choice after the first, a noted SIGTERM ends the tick
     (_safe_point) and the stop switch is read again (the project's and the
     machine's): set, the tick is refused as "stopped". The stop is the
-    operator's brake, so it must hold before a shortcut or a run. The config,
-    `enabled` included, is read once per tick and not again: switching the
-    factory off is a standing choice that takes effect on the next tick, as
-    it always has for a tick under way (it never ended a run already
-    started either), and the stop is there for anything that must not
-    wait."""
+    operator's brake, so it must hold before a shortcut or a run (_begin
+    reads it again after a passing prepare too). The config, `enabled`
+    included, is read once per tick and not again: switching the factory off
+    is a standing choice that takes effect on the next tick. So a factory
+    switched off while a prepare refused can still choose and run other work
+    in the same tick, which a tick that chose once never did. That is
+    accepted: reading the config again would mix two configs in one tick
+    (the handlers were chosen from the first) and add a way to fail mid
+    choice, and the stop is there for anything that must not wait."""
     now = clock()
     _recover(path, cfg, state, now)
     _upkeep(path, cfg, state, now)
@@ -823,17 +827,19 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
 def _note_not_now(path, state, work, refusal, now) -> None:
     """Record that `work`'s stage is set aside: state["notNow"][stage], and
     a stage-not-now event when the check or the detail changed, so a
-    refusal that stands is one line."""
+    refusal that stands is one line. `since` is when this reason began,
+    `seen` when a prepare last gave it (NOT_NOW_STALE_TICKS)."""
     stage = work["stage"]
     record = state.setdefault("notNow", {}).get(stage)
     if (isinstance(record, dict) and record.get("check") == refusal.check
             and record.get("detail") == refusal.detail):
-        record["item"] = work["item"]
+        record.update(item=work["item"], seen=store.iso(now))
         return
     events.append(path, "stage-not-now", now=now, stage=stage, item=work["item"],
                   check=refusal.check, detail=refusal.detail)
     state["notNow"][stage] = {"check": refusal.check, "detail": refusal.detail,
-                              "since": store.iso(now), "item": work["item"]}
+                              "since": store.iso(now), "seen": store.iso(now),
+                              "item": work["item"]}
 
 
 def _forget_not_now(path, state, stages) -> None:
@@ -1460,7 +1466,14 @@ def _begin(path, cfg, state, clock, work, now):
     refusal, or a failed attempt found before any run. `now` is the work's
     start: taken again once a prepare has passed, so the time prepare took
     (a clone, set-up commands) never counts against the run's wall-clock
-    limit. The run id and the run folder keep the admission time."""
+    limit. The run id and the run folder keep the admission time.
+
+    A prepare can take minutes, so once it has passed, and before input is
+    asked or anything of the run is written, three checks run again in this
+    order: a noted SIGTERM ends the tick (_safe_point); the stop switch (the
+    project's and the machine's, failing closed) refuses it as "stopped";
+    a blackout window the run would now reach refuses it as "blackout".
+    Either refusal removes the run folder and counts no attempt."""
     spec = dict(work["spec"])
     settings_json = spec.pop("settingsJson", None)     # the runner gets its path instead
     spec["sessionId"] = factory_runner.new_session_id()
@@ -1488,10 +1501,15 @@ def _begin(path, cfg, state, clock, work, now):
             _item_failed(path, cfg, work["stage"], work["item"], why, now, state)
             return None, {"outcome": "idle"}
         now = clock()
+        # The checks after a passing prepare, in the order of the docstring.
         _safe_point()
-        # Admission's look ahead is stale after a long prepare: a window the
-        # run would now reach refuses the tick, as admission would have.
-        refused = _blackout(path, cfg, state, now, spec["timeoutSeconds"])
+        stop = store.stopped(path)
+        if stop is None:
+            # Admission's look ahead is stale after a long prepare: a window
+            # the run would now reach refuses the tick, as admission would have.
+            refused = _blackout(path, cfg, state, now, spec["timeoutSeconds"])
+        else:
+            refused = _refuse(path, state, now, "stopped", stop_summary(stop))
         if refused is not None:
             # A prepare may have written the run folder (a set-up command's
             # log); a refused tick leaves none. Nothing of the engine's is in
@@ -2656,7 +2674,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
     stop for every factory on this computer ({"at", "by"}, or None), so the
     tab and `factory status` can say it while the project's own hides it.
     `notNow` is state["notNow"]: {stage: {"check", "detail", "since",
-    "item"}} for each stage whose prepare said not now."""
+    "seen", "item"}} for each stage whose prepare said not now."""
     path = Path(backlog_path).resolve()
     now = now or store.now_utc()
     cfg = store.load_config(path)

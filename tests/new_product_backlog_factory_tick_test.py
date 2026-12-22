@@ -5644,7 +5644,8 @@ class SetAsideTest(Clocked):
             "stage": "build", "stageSince": "2026-12-14T00:00:00Z", "attempts": {}})
         state = self.state()
         self.assertEqual(state["notNow"], {"build": {
-            "check": "fetch", "detail": FETCH, "since": "2026-12-14T15:00:00Z", "item": self.b}})
+            "check": "fetch", "detail": FETCH, "since": "2026-12-14T15:00:00Z",
+            "seen": "2026-12-14T15:00:00Z", "item": self.b}})
         self.assertEqual((state["refused"], state["lastOutcome"], state["run"]),
                          (None, "ran", None))
         self.assertEqual(self.not_now(), [{"stage": "build", "item": self.b, "check": "fetch",
@@ -5665,6 +5666,7 @@ class SetAsideTest(Clocked):
         self.assertEqual(len(self.not_now()), 1)
         self.assertEqual(self.types().count("tick-refused"), 1)
         self.assertEqual(self.state()["notNow"]["build"]["since"], "2026-12-14T15:00:00Z")
+        self.assertEqual(self.state()["notNow"]["build"]["seen"], "2026-12-14T15:20:00Z")
         self.reason[0] = ("fetch", "the remote refused the key")
         self.tick(self.writes(), stages=stages, now=NOW + timedelta(minutes=30))
         self.assertEqual([e["detail"] for e in self.not_now()],
@@ -5883,6 +5885,79 @@ class SetAsideTest(Clocked):
                            now=NOW + timedelta(minutes=10))
         self.assertEqual(result, {"outcome": "idle"})
         self.assertEqual(self.factory_of(self.b)["attempts"], {"build": 1})
+        self.assertEqual(self.state()["notNow"], {})
+
+    def stop_after_a_passing_prepare(self, set_stop, base):
+        """A build whose prepare sets a stop and returns: the tick is refused
+        as stopped before input, the run record or the run."""
+        asked = {"input": 0, "run": 0}
+
+        def prepare(item, cfg, ctx):
+            ctx["runDir"].mkdir(parents=True)
+            (ctx["runDir"] / "setup.log").write_text("ok\n")
+            set_stop()
+
+        def make_input(*args):
+            asked["input"] += 1
+            return {}
+
+        def run(item, cfg, ctx):
+            asked["run"] += 1
+            return {"passed": True}
+
+        build = dict(base, prepare=prepare, input=make_input)
+        if "run" in build:
+            build["run"] = run
+        # A standing refusal of the stage, so its clearing can be seen.
+        self.state_with_not_now()
+        result = self.tick(self.writes(), stages={"build": build, "groom": handler()})
+        self.assertEqual(result, {"outcome": "stopped",
+                                  "detail": factory.stop_summary(store.stopped(self.path))})
+        self.assertEqual((asked, self.specs), ({"input": 0, "run": 0}, []))
+        self.assertNotIn("run-started", self.types())
+        self.assertEqual(self.of_type("tick-refused")[-1]["check"], "stopped")
+        state = self.state()
+        self.assertEqual((state["run"], state["refused"]["check"], state["lastOutcome"]),
+                         (None, "stopped", "stopped"))
+        self.assertEqual(state["notNow"], {})           # its prepare passed
+        self.assertEqual(self.factory_of(self.b)["attempts"], {})
+        self.assertEqual(self.factory_of(self.a)["stage"], "groom")
+        self.assertEqual(list(store.runs_dir(self.path).iterdir()), [])
+        self.assertEqual((self.queue()["waiting"], self.queue()["running"]), ({}, {}))
+        return result
+
+    def state_with_not_now(self):
+        state = self.state()
+        state["notNow"] = {"build": {"check": "fetch", "detail": FETCH,
+                                     "since": store.iso(NOW), "seen": store.iso(NOW),
+                                     "item": self.b}}
+        store.save_state(self.path, state)
+
+    def test_a_stop_set_during_a_passing_prepare_is_read_before_the_run(self):
+        self.stop_after_a_passing_prepare(lambda: store.set_stop(self.path, "test", NOW),
+                                          handler("verify"))
+
+    def test_the_stop_for_every_factory_set_during_a_passing_prepare_is_read_before_the_run(
+            self):
+        result = self.stop_after_a_passing_prepare(
+            lambda: store.set_machine_stop("telegram", NOW), handler("verify"))
+        self.assertIn("every factory", result["detail"])
+
+    def test_a_stop_set_during_a_passing_prepare_of_a_code_stage_is_read_before_run(self):
+        self.stop_after_a_passing_prepare(lambda: store.set_stop(self.path, "test", NOW),
+                                          code_handler(target="verify"))
+
+    def test_the_stop_for_every_factory_during_a_code_stages_prepare_is_read_before_run(self):
+        result = self.stop_after_a_passing_prepare(
+            lambda: store.set_machine_stop("telegram", NOW), code_handler(target="verify"))
+        self.assertIn("every factory", result["detail"])
+
+    def test_a_prepare_that_left_no_working_directory_clears_the_standing_refusal(self):
+        self.state_with_not_now()
+        build = preparing(lambda item, cfg, ctx: None,
+                          with_spec(handler("verify"), cwd=str(self.root / "nowhere")))
+        self.assertEqual(self.tick(self.writes(), stages={"build": build}), {"outcome": "idle"})
+        self.assertEqual(self.factory_of(self.b)["lastError"], "prepare left no working directory")
         self.assertEqual(self.state()["notNow"], {})
 
     def code_build(self):
