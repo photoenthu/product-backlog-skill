@@ -2,16 +2,19 @@
 """The work folder of an item: <work root>/<project key>/<BL-NNN>/, with
 
   repo/     the build's private clone and working folder;
-  verify/   a checkout made by code, for verification and review;
-  home/     the HOME of the commands the launcher runs;
+  home/     the HOME of the build's set-up commands;
+  verify/   one folder per verification pass, <token>/ (a fresh random
+            name), holding checkout/ (a checkout made by code) and home/
+            (the pass's HOME);
   meta.json {"item", "branch", "base", "madeAt"}, written by make;
 
-and, outside it, the commands' TMPDIR: <tmp root>/<12 hex> (store.tmp_root,
+and, outside it, the commands' TMPDIR: <tmp root>/<12 hex> for the build
+and <tmp root>/<12 hex>.<token> for each verification pass (store.tmp_root,
 /private/tmp/pbf-<uid>, and store.item_tmp_dir), short so a unix socket
-under it fits in 104 bytes. The tmp root and the item's folder there must be
-real folders owned by this user, the root with mode 0700; anything else is
-a RuntimeError naming the path (another user could have made it first).
-make empties it, remove removes it with the work folder.
+under it fits in 104 bytes. The tmp root and the item's folders there must
+be real folders owned by this user, the root with mode 0700; anything else
+is a RuntimeError naming the path (another user could have made it first).
+make empties the build's, remove removes them all with the work folder.
 
 A clone holds one commit's history and nothing else of the main
 repository: an empty repository (no template, so no hook from the
@@ -21,22 +24,25 @@ commits only its reflog knows never reach it, so a build can neither read
 them nor make one reachable from the branch the factory pushes. The fetch
 goes through upload-pack, so objects are copied, never hard-linked (an
 object file shared with the main repository could be damaged from inside
-the clone), and there are no alternates and no remote.
+the clone), and there are no alternates and no remote. Every git call that
+makes or changes a copy passes factory_git.NO_HOOKS.
 
-The rule: once a command has run in repo/ or verify/ (a build run, a set-up
-command, a verification command), the launcher runs no git with that folder
-as its repository. Such a command can write the clone's .git/config
+The rule: git never runs in a folder that a command's sandbox can write, or
+could ever write. A command can write its folder's .git/config
 (core.fsmonitor, core.hooksPath, a filter or a diff driver) or its hooks,
 and the launcher's next git call there would run them outside any sandbox.
-So:
+A process a command leaves behind (one that started its own session) is
+not ended by the launcher: it lives on, inside its sandbox, with write
+access only to its own pass's folders, until it exits. So:
   make      fills repo/ from the main repository and runs git there only
             before it returns, before any command can run there;
-  checkout  fills verify/ from the main repository, never from repo/;
-  restore   runs git in verify/ only right after checkout, and refuses
-            (RuntimeError) unless checkout made that verify/ in this
-            process and its git files (config, hooks, info, alternates)
-            are as checkout left them; it also overrides core.hooksPath
-            and core.fsmonitor on its command line;
+  new_pass  is the one way to check out built code: it makes three folders
+            no profile has ever named (a fresh token), fills checkout/
+            from the main repository (never from repo/), restores files
+            from the base there if asked, all before it returns and before
+            any command runs there; what earlier passes left is removed
+            first (never following a link, clearing file flags), and what
+            cannot be removed is reported, never reused;
   collect   is the one contact with a used clone: a fetch run from the
             main repository's side (see its docstring), after which every
             question about the commits is answered in the main repository;
@@ -48,13 +54,14 @@ store.tmp_escaped), so a test can never reach the real folders.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import pwd
 import re
+import secrets
 import shutil
 import stat
+import subprocess
 import time
 from pathlib import Path
 
@@ -71,10 +78,10 @@ CHECKOUT_TIMEOUT = 300
 COLLECT_TIMEOUT = 300
 SETUP_HEARTBEAT_SECONDS = 5.0
 PROFILE_NAME = "setup.sb"
+PASS_TOKEN_BYTES = 6            # 12 hex characters: a pass's folders' name
+CHFLAGS = "/usr/bin/chflags"
+CHFLAGS_TIMEOUT = 120
 _SLUG_RUN = re.compile(r"[^a-z0-9]+")
-# verify/ folders checkout made in this process, with their git files' digest,
-# until restore uses them (the rule in the module docstring).
-_FRESH: dict = {}
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 
 
@@ -186,6 +193,14 @@ def _unlink_other(path: Path) -> bool:
     return True
 
 
+def ready_tmp_root(backlog_path) -> Path:
+    """The checked tmp root, made (mode 0700) when it is missing.
+    RuntimeError for one that is not this user's with mode 0700, OSError
+    when it cannot be made."""
+    _project_dir(backlog_path)
+    return _tmp_root(create=True)
+
+
 def ensure_tmp(backlog_path, item_id) -> Path:
     """The item's temporary folder, made (mode 0700) when it is missing, and
     checked: a real folder owned by this user, directly under the checked
@@ -201,14 +216,42 @@ def ensure_tmp(backlog_path, item_id) -> Path:
     return folder
 
 
+def _remove_one(path: Path) -> bool:
+    """Remove whatever is at `path`, an entry of a checked folder: a link
+    or a file is unlinked, never followed; a folder goes by _rmtree. False
+    when there was nothing."""
+    if not os.path.lexists(path):
+        return False
+    if _unlink_other(path):
+        return True
+    _rmtree(path)
+    return True
+
+
+def _pass_tmps(backlog_path, item_id) -> list:
+    """The paths of the item's verification passes' temporary folders
+    (<12 hex>.<anything> under the checked tmp root), sorted; none when the
+    root does not exist."""
+    root = _tmp_root(create=False)
+    if root is None:
+        return []
+    prefix = store.item_tmp_dir(backlog_path, item_id).name + "."
+    with os.scandir(root) as found:
+        names = sorted(entry.name for entry in found if entry.name.startswith(prefix))
+    return [root / name for name in names]
+
+
 def _remove_tmp(backlog_path, item_id) -> bool:
-    """Remove the item's temporary folder, or the link or file found at its
-    path. False when there was none."""
+    """Remove the item's temporary folder and its passes' (or the link or
+    file found at their paths). False when there was none."""
     if _tmp_root(create=False) is None:
         return False
     folder = store.item_tmp_dir(backlog_path, item_id)
+    removed = False
+    for path in _pass_tmps(backlog_path, item_id):
+        removed = _remove_one(path) or removed
     if not os.path.lexists(folder):
-        return False
+        return removed
     if _unlink_other(folder):                # never through a link
         return True
     _owned_folder(folder)
@@ -236,12 +279,31 @@ def _root(backlog_path) -> Path:
 
 # ---------------------------------------------------------- the clones ----
 
+def _clear_flags(path: Path) -> None:
+    """Clear the file flags (chflags uchg, say: a command may set them on
+    what it wrote, and an immutable file stops shutil.rmtree) of everything
+    in the tree at `path`, with chflags -R -P: a physical walk that follows
+    no link, the top included (measured on macOS 27.2, 2026-12-21: a link in
+    the tree to a flagged file outside it left that file's flag in place).
+    os.chflags takes no dir_fd, so a walk here by full paths could follow a
+    folder swapped for a link. Best effort: a failure is left to the
+    removal that follows to report."""
+    try:
+        subprocess.run([CHFLAGS, "-R", "-P", "0", os.fspath(path)], capture_output=True,
+                       stdin=subprocess.DEVNULL, timeout=CHFLAGS_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def _rmtree(path: Path) -> None:
-    """Remove `path` (a folder, not a link), read-only files and folders
-    included. Nothing outside the tree is touched, even when a folder in it
-    is swapped for a link while this runs: the top is opened without
-    following a link (OSError for one), the walk follows none, and every
-    chmod is made relative to the open folder, never through a link."""
+    """Remove `path` (a folder, not a link), read-only and flagged files and
+    folders included. Nothing outside the tree is touched, even when a
+    folder in it is swapped for a link while this runs: the top is opened
+    without following a link (OSError for one), the walks follow none, and
+    every chmod is made relative to the open folder, never through a link."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    os.close(fd)
+    _clear_flags(path)
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fchmod(fd, stat.S_IRWXU)
@@ -264,18 +326,47 @@ class CopyEmpty(fgit.GitError):
     by the commit's id. `text` holds what git said."""
 
 
-def _copy_source_check(root) -> str:
+def _limit(limit, deadline):
+    """(seconds, cut) for a git call whose own limit is `limit`: the less of
+    it and what is left before `deadline` (a time.monotonic value, or None),
+    and whether the deadline was the smaller. factory_exec.TimedOut when
+    nothing is left."""
+    if deadline is None:
+        return limit, False
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise fexec.TimedOut("the stage passed its time limit before a git step")
+    return (left, True) if left < limit else (limit, False)
+
+
+def _bounded(step, limit, deadline, check):
+    """Run `step(seconds)` after `check()` (when given), within _limit. A git
+    time-out that the deadline caused is factory_exec.TimedOut."""
+    if check is not None:
+        check()
+    seconds, cut = _limit(limit, deadline)
+    try:
+        return step(seconds)
+    except fgit.GitError as e:
+        if cut and e.kind == "timeout":
+            raise fexec.TimedOut("the stage passed its time limit during a git step") from None
+        raise
+
+
+def _copy_source_check(root, deadline=None, check=None) -> str:
     """The main repository's object format, after refusing (GitError,
     "refused") one with a grafts file: git does not pass GIT_GRAFT_FILE to
     the upload-pack of a local fetch (measured on git 2.50.1), so its grafts
     would add commits, a stash say, to what the copy receives."""
-    fmt = fgit.run(root, ["rev-parse", "--show-object-format"]).strip()
+    fmt = _bounded(lambda t: fgit.run(root, ["rev-parse", "--show-object-format"], timeout=t),
+                   30, deadline, check).strip()
     if fmt not in ("sha1", "sha256"):
         raise fgit.GitError("other", f"an unknown object format: {fmt!r}")
     # Not `--git-path info/grafts`: that answers GIT_GRAFT_FILE, which every
     # call here sets (factory_git.NO_REWRITES). upload-pack reads the file in
     # the common folder.
-    common = fgit.run(root, ["rev-parse", "--git-common-dir"]).strip()
+    common = _bounded(lambda t: fgit.run(root, ["rev-parse", "--git-common-dir"], timeout=t),
+                      30, deadline, check).strip()
     common = common if os.path.isabs(common) else os.path.join(root, common)
     if os.path.lexists(os.path.join(common, "info", "grafts")):
         raise fgit.GitError("refused", "the main repository has a grafts file (info/grafts), "
@@ -284,7 +375,8 @@ def _copy_source_check(root) -> str:
     return fmt
 
 
-def _clone(root, target: Path, source: str, commit: str, branch=None) -> None:
+def _clone(root, target: Path, source: str, commit: str, branch=None, deadline=None,
+           check=None) -> None:
     """A private copy of `commit` and its history at `target`, and nothing
     else of the main repository: `git init` with no template and the main
     repository's object format (not the operator's init.defaultObjectFormat),
@@ -297,6 +389,11 @@ def _clone(root, target: Path, source: str, commit: str, branch=None) -> None:
     `branch`, made there, or detached), FETCH_HEAD removed, and .factory/
     excluded.
 
+    Every git call in the copy passes factory_git.NO_HOOKS. With
+    `deadline` (a time.monotonic value) each git call is bounded by what is
+    left of it as well as by its own limit (factory_exec.TimedOut when that
+    runs out), and `check` is called before each.
+
     CopyMoved when `source` is at another commit, CopyEmpty when nothing
     came (both GitError, kind other); GitError("refused") for a main
     repository with grafts (_copy_source_check)."""
@@ -307,17 +404,23 @@ def _clone(root, target: Path, source: str, commit: str, branch=None) -> None:
         raise ValueError(f"not a ref: {source!r}")
     if branch is not None:
         fgit.check_factory_branch(branch)
-    fmt = _copy_source_check(root)
+    fmt = _copy_source_check(root, deadline, check)
     if target.exists() or target.is_symlink():
         if target.is_symlink():
             target.unlink()
         else:
             _rmtree(target)
     target.mkdir(parents=True)
-    fgit.run(target, ["init", "--quiet", "--template=", f"--object-format={fmt}"])
-    fetched, said = fgit.fetch_one(target, root, source, CLONE_TIMEOUT)
+    _bounded(lambda t: fgit.run(target, [*fgit.NO_HOOKS, "init", "--quiet", "--template=",
+                                         f"--object-format={fmt}"], timeout=t),
+             30, deadline, check)
+    fetched, said = _bounded(lambda t: fgit.fetch_one(target, root, source, t,
+                                                      config=fgit.NO_HOOKS),
+                             CLONE_TIMEOUT, deadline, check)
     if fetched is None:
-        fetched, by_id = fgit.fetch_one(target, root, commit, CLONE_TIMEOUT)
+        fetched, by_id = _bounded(lambda t: fgit.fetch_one(target, root, commit, t,
+                                                           config=fgit.NO_HOOKS),
+                                  CLONE_TIMEOUT, deadline, check)
         if fetched is None:
             raise CopyEmpty("other", f"nothing was fetched from {source} ({said}) or by "
                                      f"{commit[:12]} ({by_id})")
@@ -334,7 +437,9 @@ def _clone(root, target: Path, source: str, commit: str, branch=None) -> None:
         where = ["-B", branch, "--end-of-options", commit]
     # -f: a fresh repository's index is empty, and without it git would
     # carry that emptiness over as staged deletions.
-    fgit.run(target, ["checkout", "--quiet", "-f", *where], timeout=CHECKOUT_TIMEOUT)
+    _bounded(lambda t: fgit.run(target, [*fgit.NO_HOOKS, "checkout", "--quiet", "-f", *where],
+                                timeout=t),
+             CHECKOUT_TIMEOUT, deadline, check)
     (target / ".git" / "FETCH_HEAD").unlink(missing_ok=True)
     exclude = target / ".git" / "info" / "exclude"
     exclude.parent.mkdir(parents=True, exist_ok=True)
@@ -384,71 +489,120 @@ def make(backlog_path, item, base, cfg) -> dict:
     return {"repo": p["repo"], "branch": branch, "base": base}
 
 
-def _git_digest(folder: Path) -> str:
-    """A digest of the git files a command could use to make the next git
-    call run something: config, commondir, hooks/, info/ and the object
-    alternates, names and contents."""
-    git = Path(folder) / ".git"
-    h = hashlib.sha256()
-    entries = [git / "config", git / "commondir", git / "objects" / "info" / "alternates"]
-    for sub in ("hooks", "info"):
-        if (git / sub).is_dir():
-            entries.extend(sorted((git / sub).rglob("*")))
-    for path in entries:
-        h.update(str(path.relative_to(git)).encode() + b"\0")
-        if path.is_symlink():
-            h.update(b"link:" + os.readlink(path).encode())
-        elif path.is_file():
-            h.update(path.read_bytes())
-        h.update(b"\0")
-    h.update(repr(sorted(p.name for p in git.iterdir())).encode())
-    return h.hexdigest()
+# ---------------------------------------------------- verification passes ----
+
+def clear_passes(backlog_path, item_id) -> list:
+    """Remove what earlier verification passes of the item left: every entry
+    under its verify/ and every one of its passes' temporary folders, never
+    following a link, file flags cleared (_rmtree). What cannot be removed is
+    left where it is and returned as {"path", "reason"} (the path relative
+    to the work root or the tmp root, the reason one clean line); a later
+    pass never uses its name. Nothing when there is no verify/ yet."""
+    p = paths(backlog_path, item_id)
+    problems = []
+
+    def gone(path, shown):
+        try:
+            _remove_one(path)
+        except (OSError, RuntimeError) as e:
+            problems.append({"path": shown, "reason": fgit.clean(e)})
+
+    if os.path.isdir(p["verify"]) and not os.path.islink(p["verify"]):
+        with os.scandir(p["verify"]) as found:
+            names = sorted(entry.name for entry in found)
+        for name in names:
+            gone(p["verify"] / name, f"{item_id}/verify/{name}")
+    for path in _pass_tmps(backlog_path, item_id):
+        gone(path, f"tmp/{path.name}")
+    return problems
 
 
-def checkout(backlog_path, item, commit) -> Path:
-    """verify/ made afresh, detached at `commit`, replacing what was there.
-    Returns its path. It is filled from the main repository (never from
-    repo/) through the item's branch there, which must be at `commit`
-    (CopyMoved otherwise): only that commit and its history reach verify/.
+def _new_folder(path: Path) -> Path:
+    """Make `path`, which must not exist (FileExistsError), mode 0700, and
+    check it is a real folder of this user's."""
+    os.mkdir(path, 0o700)
+    os.chmod(path, 0o700, follow_symlinks=False)
+    _owned_folder(path)
+    return path
+
+
+def new_pass(backlog_path, item, commit, *, base=None, files=(), deadline=None,
+             check=None) -> dict:
+    """The folders of a new verification pass, with `commit` checked out:
+    {"token", "dir", "checkout", "home", "tmp", "leftovers"}.
+
+    This is the one way to make a checkout of built code. Three folders are
+    made under a fresh random token, each with a plain mkdir (mode 0700)
+    that fails if the name exists: <item>/verify/<token>/checkout and
+    <item>/verify/<token>/home, and <tmp root>/<12 hex>.<token>. No profile
+    of an earlier command, pass, attempt or stage names them, so nothing an
+    earlier command left running can write where git is about to run, and
+    nothing in HOME or TMPDIR comes from an earlier pass. verify/ and
+    verify/<token>/ are never write folders.
+
+    Before that, what earlier passes left is removed (clear_passes); what
+    cannot be is listed under "leftovers" and never fails the pass. Then
+    checkout/ is filled from the main repository (never from repo/) through
+    the item's branch there, which must be at `commit` (CopyMoved
+    otherwise), and, with `base` and `files`, each of `files` is put back as
+    it was at `base`. Every git call passes factory_git.NO_HOOKS; with
+    `deadline` each is bounded by what is left of it too
+    (factory_exec.TimedOut), and `check` is called before each. All of this
+    happens before any command can run in the new folders.
+
     Raises GitError (CopyMoved and CopyEmpty, as _clone; file-system
     failures included, and an item folder that is not a real folder
-    directly under the project's work root), and ValueError for a commit
-    that is not one or for a branch recorded on the row (pr.branch,
-    build.branch) that is not a factory/ branch."""
-    p = paths(backlog_path, item["id"])
-    _FRESH.pop(os.path.realpath(p["verify"]), None)
-    source = "refs/heads/" + fgit.check_factory_branch(branch_name(item))
-    try:
-        _check_item_dir(backlog_path, item["id"])
-        _clone(_root(backlog_path), p["verify"], source, commit)
-    except (OSError, RuntimeError) as e:
-        raise _as_git_error("the checkout could not be made", e) from None
-    _FRESH[os.path.realpath(p["verify"])] = _git_digest(p["verify"])
-    return p["verify"]
-
-
-def restore(backlog_path, item_id, base, files) -> None:
-    """In a verify/ that checkout has just made, before any command ran in
-    it: each of `files` put back as it was at `base`. Refuses
-    (RuntimeError) a verify/ that checkout did not make in this process, one
-    already restored, or one whose git files changed since (a command ran
-    there): git is never run in a used checkout."""
-    if not (isinstance(base, str) and _HEX40.fullmatch(base)):
+    directly under the project's work root), ValueError for a commit or a
+    base that is not one, a path in `files` that is not a plain relative
+    path, or a branch recorded on the row that is not a factory/ branch."""
+    if not (isinstance(commit, str) and _HEX40.fullmatch(commit)):
+        raise ValueError(f"not a commit: {commit!r}")
+    if base is not None and not (isinstance(base, str) and _HEX40.fullmatch(base)):
         raise ValueError(f"not a commit: {base!r}")
     files = [fgit.check_path(f) for f in files]
-    verify = paths(backlog_path, item_id)["verify"]
-    made = _FRESH.pop(os.path.realpath(verify), None)
+    item_id = item["id"]
+    p = paths(backlog_path, item_id)
+    source = "refs/heads/" + fgit.check_factory_branch(branch_name(item))
     try:
-        same = made is not None and verify.is_dir() and _git_digest(verify) == made
-    except OSError:                          # .git became a file, say
-        same = False
-    if not same:
-        raise RuntimeError("restore runs only on a checkout just made, before any command "
-                           "ran in it")
-    if files:
-        fgit.run(verify, ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-                          "--literal-pathspecs", "checkout", "--quiet", base, "--", *files],
-                 timeout=CHECKOUT_TIMEOUT)
+        _check_item_dir(backlog_path, item_id)
+        p["dir"].parent.mkdir(parents=True, exist_ok=True)
+        _made(p["dir"])
+        _check_item_dir(backlog_path, item_id)
+        _unlink_other(p["verify"])          # a link or a file there is removed, not followed
+        _made(p["verify"])
+        _owned_folder(p["verify"])
+        leftovers = clear_passes(backlog_path, item_id)
+        _tmp_root(create=True)
+        token = secrets.token_hex(PASS_TOKEN_BYTES)
+        folder = _new_folder(p["verify"] / token)
+        home = _new_folder(folder / "home")
+        mine = store.item_tmp_dir(backlog_path, item_id)
+        tmp = _new_folder(mine.with_name(f"{mine.name}.{token}"))
+    except (OSError, RuntimeError) as e:
+        raise _as_git_error("the pass's folders could not be made", e) from None
+    target = folder / "checkout"
+    try:
+        _clone(_root(backlog_path), target, source, commit, None, deadline, check)
+        os.chmod(target, 0o700, follow_symlinks=False)
+    except (OSError, RuntimeError) as e:
+        raise _as_git_error("the checkout could not be made", e) from None
+    if base is not None and files:
+        _bounded(lambda t: fgit.run(target, [*fgit.NO_HOOKS, "--literal-pathspecs", "checkout",
+                                             "--quiet", base, "--", *files], timeout=t),
+                 CHECKOUT_TIMEOUT, deadline, check)
+    return {"token": token, "dir": folder, "checkout": target, "home": home, "tmp": tmp,
+            "leftovers": leftovers}
+
+
+def pass_problem(folders) -> str | None:
+    """None while the pass's write folders (checkout, home, tmp) are each a
+    real folder of this user's, by os.lstat; else which one is not, and why.
+    A command can replace one of its own write folders (a link, say)."""
+    for name in ("checkout", "home", "tmp"):
+        problem = fexec.folder_problem(folders[name])
+        if problem is not None:
+            return f"{name} ({problem})"
+    return None
 
 
 def collect(backlog_path, item, branch) -> str:
@@ -486,7 +640,10 @@ def collect(backlog_path, item, branch) -> str:
 
 # ---------------------------------------------------------- set-up ----
 
-def _real_home() -> str:
+REPLACED = "a command replaced the work folder {what}, so {name} did not start"
+
+
+def real_home() -> str:
     """The account's home from the password database: HOME may point into a
     work folder."""
     try:
@@ -502,22 +659,31 @@ def _inside(path: Path, folder: Path) -> bool:
 
 def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
           on_heartbeat=None, heartbeat_seconds=SETUP_HEARTBEAT_SECONDS,
-          hide=()) -> dict | None:
+          hide=(), folders=None) -> dict | None:
     """Run each workspace.setup command in `where`, in order, and return the
-    first that failed as {"name", "exit", "seconds", "tail", "timedOut"},
-    else None.
+    first that failed as {"name", "exit", "seconds", "tail", "timedOut",
+    "replaced"}, else None.
 
-    `where` is the item's repo/ or verify/ (else ValueError). With
-    stages.verify.sandbox `on`, every command runs under one profile written
-    beside `log` (never where a command can write, so no command can change
-    the rules the next runs under): the verification sandbox with the
-    network allowed, writes (and unix sockets) only under `where`, the
-    item's home/ and its temporary folder (so a command cannot rewrite
-    meta.json or the other clone), and
-    the hidden paths of factory_exec.hidden and stages.verify.hide, then
-    `hide` (absolute paths; the verify stage adds the main repository and
-    the other work folders). With the sandbox `off` there is no profile at
-    all.
+    The write folders are `where` (the item's repo/), the item's home/ and
+    its temporary folder; or, given `folders` (a verification pass, from
+    new_pass), that pass's checkout (which `where` must be), home and tmp.
+    Anything else is a ValueError. With stages.verify.sandbox `on`, every
+    command runs under one profile written beside `log` (never where a
+    command can write, so no command can change the rules the next runs
+    under), before the first command and from the paths taken then: the
+    verification sandbox with the network allowed, writes (and unix
+    sockets) only under the write folders (so a command cannot rewrite
+    meta.json or the other clone), and the hidden paths of
+    factory_exec.hidden and stages.verify.hide, then `hide` (absolute paths;
+    the verify stage adds the main repository and the other work folders).
+    A write folder that is not a real folder of this user's (a link) is a
+    ValueError, never followed. With the sandbox `off` there is no profile
+    at all.
+
+    Before each command the write folders are checked again by os.lstat. One
+    that is not a real folder before the first command is a RuntimeError;
+    one that a command replaced ends the set as that failure, with
+    "replaced" true and the next command not started.
 
     Before any command starts it can raise what ensure_tmp raises:
     RuntimeError for a tmp root that is not this user's with mode 0700, and
@@ -534,26 +700,41 @@ def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
     if not commands:
         return None
     p = paths(backlog_path, item_id)
-    if os.path.realpath(where) not in (os.path.realpath(p["repo"]),
-                                       os.path.realpath(p["verify"])):
-        raise ValueError("set-up commands run in the item's repo/ or verify/ only")
-    tmp = ensure_tmp(backlog_path, item_id)
-    env = fexec.command_env(p["dir"], tmp=tmp)          # makes home/
+    if folders is None:
+        if os.path.realpath(where) != os.path.realpath(p["repo"]):
+            raise ValueError("set-up commands run in the item's repo/, or in a pass's checkout")
+        tmp = ensure_tmp(backlog_path, item_id)
+        env = fexec.command_env(p["dir"], tmp=tmp)      # makes home/
+        home, name = p["home"], PROFILE_NAME
+    else:
+        if Path(where) != Path(folders["checkout"]):
+            raise ValueError("a pass's set-up commands run in its checkout")
+        tmp, home = folders["tmp"], folders["home"]
+        env = fexec.command_env(p["dir"], tmp=tmp, home=home)
+        name = f"setup.{folders['token']}.sb"
+    mine = {"checkout": where, "home": home, "tmp": tmp}
     profile = None
     if cfg["stages"]["verify"]["sandbox"] == "on":
-        profile = Path(log).parent / PROFILE_NAME
-        if _inside(profile, p["dir"]) or _inside(profile, tmp):
+        profile = Path(log).parent / name
+        if any(_inside(profile, d) for d in (p["dir"], where, home, tmp)):
             raise ValueError("the set-up profile must not be written where a command can write")
-        text = fexec.profile([where, p["home"], tmp],
-                             fexec.hidden(_real_home(),
+        text = fexec.profile([where, home, tmp],
+                             fexec.hidden(real_home(),
                                           [*cfg["stages"]["verify"]["hide"], *hide]),
                              network=True)
         profile.write_text(text, encoding="utf-8")
-    for command in commands:
+    for n, command in enumerate(commands):
+        problem = pass_problem(mine)
+        if problem is not None:
+            if n == 0:
+                raise RuntimeError(f"a set-up write folder cannot be used: {problem}")
+            return {"name": command["name"], "exit": None, "seconds": 0,
+                    "tail": REPLACED.format(what=problem, name=command["name"]),
+                    "timedOut": False, "replaced": True}
         left = deadline - time.monotonic()
         if left <= 0:
             return {"name": command["name"], "exit": None, "seconds": 0, "tail": "",
-                    "timedOut": True}
+                    "timedOut": True, "replaced": False}
         try:
             done = fexec.run(command["run"], cwd=where, env=env,
                              timeout=min(float(command["timeoutSeconds"]), left), log=log,
@@ -561,10 +742,11 @@ def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
                              on_heartbeat=on_heartbeat, heartbeat_seconds=heartbeat_seconds)
         except OSError as e:
             return {"name": command["name"], "exit": None, "seconds": 0,
-                    "tail": fgit.clean(f"could not be started: {e}"), "timedOut": False}
+                    "tail": fgit.clean(f"could not be started: {e}"), "timedOut": False,
+                    "replaced": False}
         if done["exit"] != 0:
             return {"name": command["name"], "exit": done["exit"], "seconds": done["seconds"],
-                    "tail": done["tail"], "timedOut": done["timedOut"]}
+                    "tail": done["tail"], "timedOut": done["timedOut"], "replaced": False}
     return None
 
 
@@ -595,8 +777,9 @@ def _check_item_dir(backlog_path, item_id) -> bool:
 
 
 def remove(backlog_path, item_id) -> bool:
-    """Remove the item's work folder and its temporary folder, read-only
-    files included. False when there was neither.
+    """Remove the item's work folder (its verification passes' folders
+    with it) and its temporary folders, the build's and its passes',
+    read-only and flagged files included. False when there was none.
 
     Refuses (RuntimeError) before removing anything in a test process that
     named no work root or tmp root, and for a work folder or project folder
@@ -617,16 +800,33 @@ def remove(backlog_path, item_id) -> bool:
 
 
 def orphans(backlog_path, data) -> list:
-    """The ids of this project's work folders that no item claims, sorted.
-    Nothing in a test process that named no work root or tmp root."""
+    """The ids of this project's work folders that no item claims, sorted,
+    with the ids of the backlog's unclaimed items whose temporary folder, or
+    a pass's, is still there (a temporary folder is named by a hash, so one
+    whose item is gone from the backlog and from the work root cannot be
+    told apart from another project's). Nothing in a test process that
+    named no work root or tmp root."""
     if _escaped():
         return []
     project = _project_dir(backlog_path)
-    if not project.is_dir():
-        return []
     claimed = {item.get("id") for item in data.get("items", []) if claims(item)}
-    return sorted(entry.name for entry in project.iterdir()
-                  if core.ID_RE.fullmatch(entry.name) and entry.name not in claimed)
+    found = set()
+    if project.is_dir():
+        found.update(entry.name for entry in project.iterdir()
+                     if core.ID_RE.fullmatch(entry.name) and entry.name not in claimed)
+    try:
+        if _tmp_root(create=False) is not None:
+            for item in data.get("items", []):
+                item_id = item.get("id")
+                if item_id in claimed or not (isinstance(item_id, str)
+                                              and core.ID_RE.fullmatch(item_id)):
+                    continue
+                if os.path.lexists(store.item_tmp_dir(backlog_path, item_id)) \
+                        or _pass_tmps(backlog_path, item_id):
+                    found.add(item_id)
+    except (RuntimeError, OSError):
+        pass                    # a tmp root that is not ours: remove reports it per item
+    return sorted(found, key=lambda i: int(core.ID_RE.match(i).group(1)))
 
 
 def sweep(backlog_path, data, problems=None) -> list:

@@ -6,55 +6,68 @@ checkout of what the build made, and the result decides the next stage.
   prepare   (before the run) refuses the tick (factory.NotNow, never an
             attempt) when no verification command is set, when
             stages.verify.sandbox is `on` and sandbox-exec cannot apply a
-            profile, or when the item's temporary folder cannot be used;
-            a row with no build head, or whose branch in the main
-            repository is missing or not at that head, is a failed attempt;
-  run       one pass: factory_workspace.checkout of the item's branch at the
-            build's head into verify/, then the set-up commands there (with
-            the network), then every verification command in order (with no
-            network), stopping at the first that fails. After a first pass
-            that passed, for a build that changed existing tests
-            (build.testsChanged), a second pass on a new checkout with those
-            files restored from the base: its result is only baseTests,
-            `pass` or `fail`, and it never fails the item;
+            profile, or when the temporary root cannot be used; a row with
+            no build head, or whose branch in the main repository is
+            missing or not at that head, is a failed attempt;
+  run       one pass: factory_workspace.new_pass (new folders, the item's
+            branch checked out at the build's head), then the set-up
+            commands there (with the network), then every verification
+            command in order (with no network), stopping at the first that
+            fails. After a first pass that passed, for a build that changed
+            existing tests (build.testsChanged), a second pass in new
+            folders with those files restored from the base: its result is
+            only baseTests, `pass` or `fail`, and it never fails the item;
   validate  the result's shape, and its head the row's build head;
   next      (inside the write lock: no git, no slow work) all passing goes
             to review with the verify record; a failure goes back to build
             with the failing command and its output as evidence
             (factory_build.back), or parks a second return.
 
-The order inside a pass keeps git out of a used checkout: checkout, then
-(second pass only) restore, back to back and before any command runs in
-that verify/; then set-up; then the commands. After the first command has
-run there, the launcher runs no git with verify/ as its repository (a
-command can plant core.fsmonitor or a hook in verify/.git). The second pass
-gets a new checkout, which removes the old verify/ first.
+Every pass runs in folders nothing earlier could write. new_pass makes, under
+a fresh random token, the checkout and HOME (<item>/verify/<token>/checkout
+and /home) and the temporary folder (<tmp root>/<12 hex>.<token>), and does
+all its git there (the checkout, and on the second pass the restore) before
+any command runs in them. No profile of an earlier command, pass, attempt
+or stage names them. A process a command leaves behind (one that started
+its own session) is not ended by the launcher: it lives on, inside its
+sandbox, with write access only to its own pass's folders, until it exits.
+What earlier passes left is removed at the start of a pass; what cannot be
+removed is reported once in that run's next (a verify-leftover event) and
+never reused.
 
 The verification sandbox, with stages.verify.sandbox `on`: each command runs
 under /usr/bin/sandbox-exec with a profile written to the run folder (which
-no command can write) before each pass. A command writes only the checkout
-(verify/), the item's home/ and its temporary folder. It cannot read
+no command can write). Both profiles of a pass (set-up with the network,
+commands without) are written before its first command, from the paths
+taken then, and used for every command of the pass. A command writes only
+its pass's checkout, HOME and temporary folder. Before each command, and
+after the last, those three are checked by os.lstat: one a command
+replaced (with a link, say) ends the pass as the build's failure (it is a
+workspace problem before any command ran). A command cannot read
 factory_exec.hidden under the account's home, stages.verify.hide, the main
 repository (the operator's working files and git objects; the checkout
-needs none of it), the item's repo/ and meta.json, the other entries of
-this project's folder in the work root, the other projects' folders there,
-or the other items' temporary folders. Those last are listed when the pass
-starts: a folder that appears later is not covered. sandbox-exec reads the
-profile before the sandbox applies, and the log is a descriptor the
-launcher opened, so hiding the main repository hides neither (measured on
-2026-12-21). Set-up commands run under the same rules with the network
-allowed (factory_workspace.setup). With the sandbox `off` there is no
-profile and no sandbox-exec, so none of these write, read or network rules
-exist; HOME, TMPDIR and a scrubbed environment are still the item's.
+needs none of it), the item's repo/, home/ and meta.json, the other entries
+under verify/, the other entries of this project's folder in the work
+root, the other projects' folders there, or the other entries of the
+temporary root. Those are listed when the pass starts: a folder that
+appears later is not covered. sandbox-exec reads the profile before the
+sandbox applies, and the log is a descriptor the launcher opened, so hiding
+the main repository hides neither (measured on 2026-12-21). With the
+sandbox `off` there is no profile and no sandbox-exec, so none of these
+write, read or network rules exist; HOME, TMPDIR and a scrubbed environment
+are still the pass's.
 
 Every step is bounded by the stage's time limit (ctx["deadline"]): a
-command gets the less of its own timeoutSeconds and what is left. A command
-cut short by what was left of the stage, or a step with nothing left before
-it, is factory_exec.TimedOut (the stage's timeout, a failed attempt, never
-the build's fault). Known limit: a checkout is bounded by its own git time
-limits, not by the stage's. Before each step ctx["on_heartbeat"] is called,
-so a stop, a blackout window or a SIGTERM noted between two commands ends
-the stage before the next one starts.
+command gets the less of its own timeoutSeconds and what is left, and each
+git call of a checkout the less of its own limit and what is left. A
+command cut short by what was left of the stage, or a step with nothing
+left before it, is factory_exec.TimedOut (the stage's timeout, a failed
+attempt, never the build's fault). In the second pass every failure but a
+command's own non-zero exit is "did not finish": baseTests `fail` and a
+verify-base-incomplete event, never the item's failure. Before each step,
+and between the git steps of a checkout, ctx["on_heartbeat"] is called, so
+a stop, a blackout window or a SIGTERM noted between two commands ends the
+stage before the next one starts.
 
 Registered as factory_stages.STAGES["verify"] when this module loads, which
 factory_stages does at its end. This module must not import factory.py at
@@ -77,15 +90,24 @@ import factory_git as fgit
 import factory_workspace as ws
 
 LOG_NAME = "verify.log"
-PROFILE_NAME = "verify.sb"
+PROFILE_PREFIX = "verify."      # verify.<token>.sb in the run folder, one per pass
 HEARTBEAT_SECONDS = 5.0
 SETUP_PREFIX = "setup:"
+CHECK_NAME = "check:work-folders"   # the entry of a pass a replaced work folder ended
 RESULT_KEYS = ("head", "passed", "sandbox", "commands", "failed")
+RESULT_OPTIONAL = ("baseTests", "baseIncomplete", "leftovers")
 COMMAND_KEYS = ("name", "exit", "seconds")
 COMMAND_OPTIONAL = ("timedOut", "output")
 FAILED_KEYS = ("name", "exit", "output")
+NOTE_MAX = 300                  # baseIncomplete and each leftover line
+LEFTOVERS_MAX = 20
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 TOO_LARGE_NOTE = "[ended: its output passed the limit]"
+# What can end the second pass that is not a stop, an interruption or a
+# SIGTERM (BaseExceptions, which pass): a time-out, a checkout or restore
+# that failed, a folder that could not be made.
+SECOND_PASS_ERRORS = (fexec.TimedOut, core.BacklogError, fgit.GitError, RuntimeError,
+                      ValueError, OSError)
 
 
 def verify_limit(item, cfg, ctx) -> int:
@@ -95,12 +117,17 @@ def verify_limit(item, cfg, ctx) -> int:
 
 # ---------------------------------------------------------------- output ----
 
-def kept(text) -> str:
+def kept(text, cut=False) -> str:
     """The output kept with a command's result, which goes into a committed
     row: line breaks kept (a carriage return or a line separator becomes
     one), a tab a space, every other control or format character a ?, each
     real absolute path cut to its last segment (no home folder reaches the
-    row), and at most core.OUTPUT_MAX characters from the end."""
+    row), and at most core.OUTPUT_MAX characters from the end.
+
+    `cut` says the text is the end of a longer output: its first line is
+    then a part of a line, and a path cut there no longer starts with "/",
+    so it is dropped (with no line break in the text, everything up to the
+    first space; with no space either, everything)."""
     text = text if isinstance(text, str) else str(text)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     out = []
@@ -114,8 +141,20 @@ def kept(text) -> str:
             out.append("?")
         else:
             out.append(c)
-    lines = "".join(out).split("\n")
+    text = "".join(out)
+    if cut:
+        if "\n" in text:
+            text = text.split("\n", 1)[1]
+        else:
+            found = re.search(r"\s", text)
+            text = text[found.end():] if found else ""
+    lines = text.split("\n")
     return "\n".join(fgit.cut_paths(line) for line in lines)[-core.OUTPUT_MAX:]
+
+
+def _was_cut(tail) -> bool:
+    """Whether a command's tail is the end of a longer output."""
+    return isinstance(tail, str) and len(tail) >= fexec.TAIL_CHARS
 
 
 # ------------------------------------------------------------- prepare ----
@@ -131,11 +170,11 @@ def _head(item):
 def verify_prepare(item, cfg, ctx) -> None:
     """Refuse the tick (NotNow, never an attempt) when no verification
     command is set ("verify"), when the sandbox is `on` and cannot be
-    applied ("sandbox"), or when the item's temporary folder cannot be used
-    ("workspace"). Raise core.BacklogError (a failed attempt)
-    for a row with no build head, a head that is not a commit of the main
-    repository, or an item branch there that is missing or not at that
-    head. Writes nothing in ctx["runDir"]."""
+    applied ("sandbox"), or when the temporary root cannot be used
+    ("workspace"). Raise core.BacklogError (a failed attempt) for a row with
+    no build head, a head that is not a commit of the main repository, or
+    an item branch there that is missing or not at that head. Writes
+    nothing in ctx["runDir"]."""
     import factory                      # at call time: factory imports this module's registry
     NotNow = factory.NotNow
     if not cfg["stages"]["verify"]["commands"]:
@@ -161,7 +200,7 @@ def verify_prepare(item, cfg, ctx) -> None:
         raise core.BacklogError(f"the branch {branch} is at {tip[:12]}, not the build's head "
                                 f"{head[:12]}")
     try:
-        ws.ensure_tmp(ctx["backlog_path"], item["id"])
+        ws.ready_tmp_root(ctx["backlog_path"])
     except (RuntimeError, OSError) as e:
         raise NotNow("workspace", fgit.clean(e, build.DETAIL_MAX)) from None
 
@@ -179,25 +218,29 @@ def _others(folder, mine) -> list:
     return [os.path.join(folder, name) for name in names if name != mine]
 
 
-def _work_hidden(backlog_path, item_id, root) -> list:
-    """The main repository's root, the item's repo/ and meta.json, the other
-    entries of the project's folder in the work root, the other projects'
-    folders, and the other items' temporary folders, as they are now."""
+def _work_hidden(backlog_path, item_id, root, folders) -> list:
+    """The main repository's root, then, as they are now: the item's
+    entries but verify/ (repo/, home/, meta.json), the entries of verify/
+    but this pass's, the other entries of the project's folder in the work
+    root, the other projects' folders, and the entries of the temporary root
+    but this pass's temporary folder."""
     p = ws.paths(backlog_path, item_id)
     project = p["dir"].parent
-    extra = [os.fspath(root), str(p["repo"]), str(p["meta"])]
+    extra = [os.fspath(root)]
+    extra += _others(p["dir"], p["verify"].name)
+    extra += _others(p["verify"], Path(folders["dir"]).name)
     extra += _others(project, p["dir"].name)
     extra += _others(project.parent, project.name)
-    extra += _others(p["tmp"].parent, p["tmp"].name)
+    extra += _others(Path(folders["tmp"]).parent, Path(folders["tmp"]).name)
     return extra
 
 
-def hidden_paths(backlog_path, item_id, cfg, root) -> list:
-    """What a verification or set-up command may not read (see the module
-    docstring), as factory_exec.hidden gives it: the entries under the
-    account's home and stages.verify.hide, then _work_hidden."""
-    return fexec.hidden(ws._real_home(), [*cfg["stages"]["verify"]["hide"],
-                                          *_work_hidden(backlog_path, item_id, root)])
+def hidden_paths(backlog_path, item_id, cfg, root, folders) -> list:
+    """What a pass's verification and set-up commands may not read (see the
+    module docstring), as factory_exec.hidden gives it: the entries under
+    the account's home and stages.verify.hide, then _work_hidden."""
+    return fexec.hidden(ws.real_home(), [*cfg["stages"]["verify"]["hide"],
+                                         *_work_hidden(backlog_path, item_id, root, folders)])
 
 
 def _inside(path, folder) -> bool:
@@ -230,92 +273,181 @@ def _entry(name, exit_code, seconds, timed_out, output=None) -> dict:
     return entry
 
 
-def _pass(item, cfg, ctx, label, restore=None):
-    """One pass on a new checkout: (commands, failed), as in verify_run."""
+def _replaced(text):
+    """The pass's end when a command replaced one of its work folders."""
+    output = kept(text)
+    return ([_entry(CHECK_NAME, None, 0, False, output)],
+            {"name": CHECK_NAME, "exit": None, "output": output}, "replaced")
+
+
+class _Pass:
+    """One pass's outcome: `commands` (the entries recorded), `failed` (the
+    first failure, or None), `kind` (None, or why it failed: "command" a
+    command's own non-zero exit, "timeout" a command past its own limit,
+    "setup" a set-up command, "replaced" a work folder a command replaced),
+    and `leftovers` (what earlier passes left that could not be removed)."""
+
+    def __init__(self, commands, failed, kind, leftovers):
+        self.commands, self.failed, self.kind, self.leftovers = \
+            commands, failed, kind, leftovers
+
+
+def _pass(item, cfg, ctx, label, restore=None) -> _Pass:
+    """One pass in new folders (factory_workspace.new_pass)."""
     backlog, item_id = ctx["backlog_path"], item["id"]
     record = item["factory"]["build"]
     run_dir = Path(ctx["runDir"])
     log = run_dir / LOG_NAME
     _step(ctx)
+    base, files = restore if restore is not None else (None, ())
     try:
-        where = ws.checkout(backlog, item, record["head"])
-        if restore is not None:         # back to back with checkout: no command ran there
-            ws.restore(backlog, item_id, restore[0], restore[1])
+        folders = ws.new_pass(backlog, item, record["head"], base=base, files=files,
+                              deadline=ctx["deadline"], check=ctx["on_heartbeat"])
     except fgit.GitError as e:
         raise core.BacklogError(f"the checkout could not be made: {e.text or e.kind}") from None
-    p = ws.paths(backlog, item_id)
-    tmp = ws.ensure_tmp(backlog, item_id)
-    env = fexec.command_env(p["dir"], tmp=tmp)
+    leftovers = folders["leftovers"]
+    where = folders["checkout"]
+    # Everything below that names a write folder is taken now, before the
+    # pass's first command: no realpath, mkdir or profile after it.
+    env = fexec.command_env(ws.paths(backlog, item_id)["dir"], tmp=folders["tmp"],
+                            home=folders["home"])
     extra, profile = [], None
     if cfg["stages"]["verify"]["sandbox"] == "on":
-        extra = _work_hidden(backlog, item_id, ctx["root"])
-        hide = fexec.hidden(ws._real_home(), [*cfg["stages"]["verify"]["hide"], *extra])
-        profile = run_dir / PROFILE_NAME
-        if any(_inside(profile, d) for d in (where, p["home"], tmp)):
+        extra = _work_hidden(backlog, item_id, ctx["root"], folders)
+        hide = fexec.hidden(ws.real_home(), [*cfg["stages"]["verify"]["hide"], *extra])
+        profile = run_dir / f"{PROFILE_PREFIX}{folders['token']}.sb"
+        if any(_inside(profile, folders[k]) for k in ("checkout", "home", "tmp")):
             raise ValueError("the verify profile must not be written where a command can write")
-        profile.write_text(fexec.profile([where, p["home"], tmp], hide, network=False),
-                           encoding="utf-8")
+        profile.write_text(fexec.profile([where, folders["home"], folders["tmp"]], hide,
+                                         network=False), encoding="utf-8")
     _note(log, f"== {label}\n")
+    ran = False                         # whether a command has run in this pass's folders
     if cfg["workspace"]["setup"]:
         _step(ctx)
         failed = ws.setup(backlog, item_id, cfg, where, log, ctx["mark"], ctx["deadline"],
                           on_start=ctx["on_start"], on_heartbeat=ctx["on_heartbeat"],
-                          heartbeat_seconds=HEARTBEAT_SECONDS, hide=extra)
+                          heartbeat_seconds=HEARTBEAT_SECONDS, hide=extra, folders=folders)
         if failed is not None:
+            if failed.get("replaced"):
+                commands, entry, kind = _replaced(failed["tail"])
+                return _Pass(commands, entry, kind, leftovers)
             if failed["timedOut"] and time.monotonic() >= ctx["deadline"]:
                 raise fexec.TimedOut("the stage passed its time limit during set-up "
                                      f"command {failed['name']}")
             name = SETUP_PREFIX + failed["name"]
-            output = kept(failed["tail"])
-            return ([_entry(name, failed["exit"], failed["seconds"], failed["timedOut"],
-                            output)],
-                    {"name": name, "exit": failed["exit"], "output": output})
+            output = kept(failed["tail"], _was_cut(failed["tail"]))
+            return _Pass([_entry(name, failed["exit"], failed["seconds"], failed["timedOut"],
+                                 output)],
+                         {"name": name, "exit": failed["exit"], "output": output}, "setup",
+                         leftovers)
+        ran = True
     commands = []
     for command in cfg["stages"]["verify"]["commands"]:
         left = _step(ctx)
+        problem = ws.pass_problem(folders)
+        if problem is not None:
+            if not ran:
+                raise RuntimeError(f"a work folder of the pass cannot be used: {problem}")
+            entries, entry, kind = _replaced(ws.REPLACED.format(what=problem,
+                                                                name=command["name"]))
+            return _Pass(commands + entries, entry, kind, leftovers)
         own = float(command["timeoutSeconds"])
         _note(log, f"== {command['name']}\n")
         done = fexec.run(command["run"], cwd=where, env=env, timeout=min(own, left), log=log,
                          mark=ctx["mark"], profile=profile, on_start=ctx["on_start"],
                          on_heartbeat=ctx["on_heartbeat"], heartbeat_seconds=HEARTBEAT_SECONDS)
+        ran = True
         if done["timedOut"] and left < own:
             raise fexec.TimedOut(f"the stage passed its time limit during {command['name']}")
         if done["exit"] == 0:
             commands.append(_entry(command["name"], 0, done["seconds"], False))
             continue
-        tail = done["tail"]
+        tail, cut = done["tail"], _was_cut(done["tail"])
         if done["tooLarge"]:
             tail = tail.rstrip("\n") + "\n" + TOO_LARGE_NOTE + "\n"
-        output = kept(tail)
+        output = kept(tail, cut)
         commands.append(_entry(command["name"], done["exit"], done["seconds"],
                                done["timedOut"], output))
-        return commands, {"name": command["name"], "exit": done["exit"], "output": output}
-    return commands, None
+        return _Pass(commands, {"name": command["name"], "exit": done["exit"],
+                                "output": output},
+                     "timeout" if done["timedOut"] else "command", leftovers)
+    problem = ws.pass_problem(folders)
+    if problem is not None:
+        last = commands[-1]["name"] if commands else "set-up"
+        entries, entry, kind = _replaced(f"a command replaced the work folder {problem} "
+                                         f"by the time {last} had ended")
+        return _Pass(commands + entries, entry, kind, leftovers)
+    return _Pass(commands, None, None, leftovers)
+
+
+def _incomplete(outcome) -> str | None:
+    """Why a second pass did not finish, or None when it did (it passed, or
+    a verification command exited non-zero: the base's tests failed)."""
+    if outcome.kind in (None, "command"):
+        return None
+    if outcome.kind == "timeout":
+        return f"{outcome.failed['name']} passed its own time limit"
+    if outcome.kind == "setup":
+        return f"set-up command {outcome.failed['name'][len(SETUP_PREFIX):]} failed"
+    return "a command replaced a work folder"
+
+
+def _leftover_lines(found) -> list:
+    out = []
+    for entry in found:
+        line = fgit.clean(f"{entry['path']}: {entry['reason']}", NOTE_MAX)
+        if line not in out:
+            out.append(line)
+    return out[:LEFTOVERS_MAX]
 
 
 def verify_run(item, cfg, ctx) -> dict:
     """Verify the build's head: a first pass and, after one that passed, for
     a build that changed existing tests, a second pass with those files as
     they were at the base. Returns {"head", "passed", "sandbox", "commands",
-    "failed", "baseTests"?}: each command run in the first pass as {"name",
-    "exit", "seconds", "timedOut"?, "output"?} (output only for the one that
-    failed; a failing set-up command is named setup:<name>), and "failed"
-    {"name", "exit", "output"} of the first failure, else None.
+    "failed", "baseTests"?, "baseIncomplete"?, "leftovers"?}: each command
+    of the first pass as {"name", "exit", "seconds", "timedOut"?,
+    "output"?} (output only for the one that failed; a failing set-up
+    command is named setup:<name>, a replaced work folder CHECK_NAME), and
+    "failed" {"name", "exit", "output"} of the first failure, else None.
+    "baseIncomplete" says why a second pass recorded as `fail` did not
+    finish; "leftovers" lists what earlier passes left that could not be
+    removed.
 
-    A factory_git.GitError from a checkout is core.BacklogError (a failed
-    attempt) with its clean text; factory_exec.TimedOut is the stage's
-    timeout; what the engine's callbacks raise (a stop, an interruption, a
-    SIGTERM) passes, and ends the running command."""
+    In the first pass, a factory_git.GitError from the checkout is
+    core.BacklogError (a failed attempt) with its clean text, and
+    factory_exec.TimedOut is the stage's timeout. In the second pass those,
+    and any other failure but a command's own non-zero exit, record
+    baseTests `fail` with a reason. What the engine's callbacks raise (a
+    stop, an interruption, a SIGTERM) passes in both, and ends the running
+    command."""
     record = item["factory"]["build"]
-    commands, failed = _pass(item, cfg, ctx, "pass 1: the build's head")
-    result = {"head": record["head"], "passed": failed is None,
-              "sandbox": cfg["stages"]["verify"]["sandbox"], "commands": commands,
-              "failed": failed}
+    first = _pass(item, cfg, ctx, "pass 1: the build's head")
+    result = {"head": record["head"], "passed": first.failed is None,
+              "sandbox": cfg["stages"]["verify"]["sandbox"], "commands": first.commands,
+              "failed": first.failed}
+    leftovers = list(first.leftovers)
     changed = record.get("testsChanged") or []
-    if failed is None and changed:
-        _, again = _pass(item, cfg, ctx, "pass 2: the changed tests as they were at the base",
-                         restore=(record["base"], list(changed)))
-        result["baseTests"] = "pass" if again is None else "fail"
+    if first.failed is None and changed:
+        try:
+            second = _pass(item, cfg, ctx, "pass 2: the changed tests as they were at the base",
+                           restore=(record["base"], list(changed)))
+        except SECOND_PASS_ERRORS as e:     # never BaseException: a stop or SIGTERM passes
+            result["baseTests"] = "fail"
+            if isinstance(e, fexec.TimedOut):
+                why = "the stage's time ran out"
+            else:
+                why = fgit.clean(f"{type(e).__name__}: {e}", NOTE_MAX)
+            result["baseIncomplete"] = why
+        else:
+            leftovers += second.leftovers
+            result["baseTests"] = "pass" if second.failed is None else "fail"
+            why = _incomplete(second)
+            if why is not None:
+                result["baseIncomplete"] = fgit.clean(why, NOTE_MAX)
+    lines = _leftover_lines(leftovers)
+    if lines:
+        result["leftovers"] = lines
     return result
 
 
@@ -323,6 +455,10 @@ def verify_run(item, cfg, ctx) -> dict:
 
 def _is_whole(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_note(value) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= NOTE_MAX
 
 
 def _command_problems(entry, p) -> list:
@@ -348,14 +484,14 @@ def _command_problems(entry, p) -> list:
 
 def verify_validate(result, item, ctx) -> list:
     """Problems with a verify result: its shape (verify_run's), its head the
-    row's build head, `passed` true exactly when nothing failed, and
-    baseTests only after a pass."""
+    row's build head, `passed` true exactly when nothing failed, baseTests
+    only after a pass, and baseIncomplete only with baseTests `fail`."""
     if not isinstance(result, dict):
         return ["the result must be an object"]
     keys = set(result)
-    if not (set(RESULT_KEYS) <= keys <= set(RESULT_KEYS) | {"baseTests"}):
+    if not (set(RESULT_KEYS) <= keys <= set(RESULT_KEYS) | set(RESULT_OPTIONAL)):
         return ["the result must have exactly " + ", ".join(RESULT_KEYS)
-                + ", and may have baseTests"]
+                + ", and may have " + ", ".join(RESULT_OPTIONAL)]
     problems = []
     build_record = (item.get("factory") or {}).get("build")
     if not (isinstance(build_record, dict) and result["head"] == build_record.get("head")):
@@ -385,6 +521,17 @@ def verify_validate(result, item, ctx) -> list:
             problems.append("baseTests: must be one of " + ", ".join(core.BASE_TESTS))
         elif result["passed"] is not True:
             problems.append("baseTests: only after a first pass that passed")
+    if "baseIncomplete" in result:
+        if not _is_note(result["baseIncomplete"]):
+            problems.append(f"baseIncomplete: must be a string of 1 to {NOTE_MAX} characters")
+        elif result.get("baseTests") != "fail":
+            problems.append("baseIncomplete: only with baseTests fail")
+    if "leftovers" in result:
+        found = result["leftovers"]
+        if not (isinstance(found, list) and 0 < len(found) <= LEFTOVERS_MAX
+                and all(_is_note(line) for line in found)):
+            problems.append(f"leftovers: must be a list of 1 to {LEFTOVERS_MAX} strings of at "
+                            f"most {NOTE_MAX} characters")
     return problems
 
 
@@ -392,6 +539,8 @@ def verify_validate(result, item, ctx) -> list:
 
 def _how(result) -> str:
     """How the failed command ended, for the evidence."""
+    if result["failed"]["name"] == CHECK_NAME:
+        return "a work folder was replaced"
     last = result["commands"][-1] if result["commands"] else {}
     if last.get("timedOut"):
         return "timed out"
@@ -402,21 +551,28 @@ def _how(result) -> str:
 def verify_next(item, result, ctx) -> dict:
     """The answer for a result that passed verify_validate. Runs inside
     core.write_lock: no git, no slow work, no file read. The verify record
-    is the result less "failed", with when and the run."""
+    is the result less "failed", "baseIncomplete" and "leftovers", with
+    when and the run. A second pass that did not finish adds a
+    verify-base-incomplete event, and leftovers a verify-leftover event,
+    both after `verified`."""
     now, cfg, run = ctx["now"], ctx["cfg"], ctx["run"]
     record = {"at": store.iso(now), "run": run}
     record.update({key: result[key] for key in ("head", "passed", "sandbox", "commands")})
     if "baseTests" in result:
         record["baseTests"] = result["baseTests"]
-    verified = ["verified", {"run": run, "passed": result["passed"],
-                             "baseTests": result.get("baseTests")}]
+    found = [["verified", {"run": run, "passed": result["passed"],
+                           "baseTests": result.get("baseTests")}]]
+    if "baseIncomplete" in result:
+        found.append(["verify-base-incomplete", {"run": run, "reason": result["baseIncomplete"]}])
+    if "leftovers" in result:
+        found.append(["verify-leftover", {"run": run, "left": list(result["leftovers"])}])
     if result["passed"]:
-        return {"stage": "review", "factory": {"verify": record}, "events": [verified]}
+        return {"stage": "review", "factory": {"verify": record}, "events": found}
     failed = result["failed"]
     evidence = f"{failed['name']} failed ({_how(result)}):\n{failed['output']}"
     answer = build.back(item, cfg, "verify", evidence, now)
     answer["factory"] = dict(answer.get("factory") or {}, verify=record)
-    answer["events"] = [verified] + list(answer.get("events") or [])
+    answer["events"] = found + list(answer.get("events") or [])
     return answer
 
 

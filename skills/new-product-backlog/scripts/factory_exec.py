@@ -88,11 +88,20 @@ Checked on macOS 27.2 on 2026-12-21:
     rules in place and with the network allowed alike.
   A sandbox cannot run a setuid program (ps), and sandbox-exec inside
     sandbox-exec fails with "sandbox_apply: Operation not permitted".
+
+A process a command leaves behind that started a session of its own
+(setsid) is not in the command's process group, so `run` does not end it,
+and the launcher does not look for it. It lives on, inside its sandbox, with
+write access only to the write folders of its own profile, until it exits.
+That is why a write folder is never a path an earlier profile could name
+(factory_workspace.new_pass), and why profile() and command_env() refuse a
+write folder that is a link.
 """
 from __future__ import annotations
 
 import os
 import signal
+import stat
 import subprocess
 import time
 import unicodedata
@@ -165,6 +174,36 @@ def _real(path) -> str:
     return real
 
 
+def folder_problem(path) -> str | None:
+    """None when `path` is, by os.lstat, a real folder owned by this user,
+    else why not. A link is never followed: a command can replace one of its
+    own write folders with a link, and a profile or an environment built
+    from that path would then hand it the link's target."""
+    try:
+        st = os.lstat(os.fspath(path))
+    except FileNotFoundError:
+        return "it does not exist"
+    except OSError as e:
+        return e.strerror or str(e)
+    if stat.S_ISLNK(st.st_mode):
+        return "it is a link"
+    if not stat.S_ISDIR(st.st_mode):
+        return "it is not a folder"
+    if st.st_uid != os.getuid():
+        return "it is not this user's"
+    return None
+
+
+def _write_folder(path) -> str:
+    """`path` made real for a profile, after folder_problem found nothing
+    wrong with it (else ValueError)."""
+    problem = folder_problem(path)
+    if problem is not None:
+        raise ValueError(f"a write folder must be a real folder of this user's ({problem}): "
+                         f"{os.fspath(path)!r}")
+    return _real(path)
+
+
 def profile(write_dirs, hide, network=False, closed_ports=None) -> str:
     """The sandbox-exec profile for a command: writes only under
     `write_dirs` (and a few devices), no reads of `hide`, the keychain
@@ -174,13 +213,15 @@ def profile(write_dirs, hide, network=False, closed_ports=None) -> str:
     `network`, the name lookups' MDNS_SOCKET), and no connection to a port
     in `closed_ports` on this computer in any case. A hidden path that is a
     file is a literal, anything else (a folder, or a path that does not
-    exist yet) a subpath. `closed_ports` None means
+    exist yet) a subpath. A write folder that is not a real folder owned by
+    this user (a link, say) raises ValueError, never followed. `closed_ports`
+    None means
     factory_store.editor_ports(), every editor's; when that is None too (the
     registry cannot be read) every TCP port on this computer is closed."""
     lines = ["(version 1)", "(allow default)"]
     if not network:
         lines.extend(NETWORK_RULES)
-    real_dirs = [_real(d) for d in write_dirs]
+    real_dirs = [_write_folder(d) for d in write_dirs]
     lines.extend(UNIX_RULES)
     if real_dirs:
         lines.append("(allow network-outbound " + " ".join(
@@ -250,22 +291,35 @@ def sandbox_problem(run=subprocess.run):
     return f"sandbox-exec exited {done.returncode}" + (f": {first}" if first else "")
 
 
-def command_env(work, *, tmp) -> dict:
+def command_env(work, *, tmp, home=None) -> dict:
     """The whole environment of a command run for the item whose work folder
-    is `work`: PATH and LANG from the launcher, HOME inside the work folder
-    (made here), and TMPDIR `tmp`, an existing folder (else ValueError):
-    the item's short one, factory_workspace.ensure_tmp().
+    is `work`: PATH (its absolute entries only: an empty or relative entry
+    would let a program in the command's own folder win) and LANG from the
+    launcher, HOME, and TMPDIR `tmp`.
+
+    HOME is `home` when given (a verification pass's own folder), else
+    <work>/home, made here when it is missing. Both HOME and TMPDIR must
+    then be real folders owned by this user (folder_problem), else
+    ValueError: a link there is never followed.
 
     `tmp` is required, with no default inside the work folder: that path is
     long, and a TMPDIR over about 71 characters breaks multiprocessing and
     unix sockets (an AF_UNIX path holds 104 bytes), so a caller that forgot
-    it would fail far from here."""
-    work = Path(work)
-    home = work / "home"
-    home.mkdir(parents=True, exist_ok=True)
-    if not Path(tmp).is_dir():
-        raise ValueError(f"TMPDIR must be an existing folder: {tmp}")
-    return {"PATH": os.environ.get("PATH", os.defpath),
+    it would fail far from here. It is the item's short folder
+    (factory_workspace.ensure_tmp) or a verification pass's."""
+    if home is None:
+        home = Path(work) / "home"
+        if not os.path.lexists(home):
+            home.parent.mkdir(parents=True, exist_ok=True)
+            os.mkdir(home, 0o700)
+    for name, folder in (("HOME", home), ("TMPDIR", tmp)):
+        problem = folder_problem(folder)
+        if problem is not None:
+            raise ValueError(f"{name} must be an existing real folder of this user's "
+                             f"({problem}): {folder}")
+    path = os.environ.get("PATH", os.defpath)
+    kept = [entry for entry in path.split(os.pathsep) if entry and os.path.isabs(entry)]
+    return {"PATH": os.pathsep.join(kept),
             "LANG": os.environ.get("LANG") or DEFAULT_LANG,
             "HOME": str(home), "TMPDIR": str(tmp)}
 

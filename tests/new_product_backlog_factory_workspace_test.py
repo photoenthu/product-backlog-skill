@@ -396,7 +396,7 @@ class MakeTest(Project):
         self.assertEqual(caught.exception.kind, "other")
         self.assertTrue(outside.is_dir())
 
-    def test_checkout_refuses_an_item_folder_that_is_a_link(self):
+    def test_a_pass_refuses_an_item_folder_that_is_a_link(self):
         outside = self.scratch / "elsewhere"
         (outside / "verify").mkdir(parents=True)
         (outside / "verify" / "keep.txt").write_text("keep")
@@ -404,7 +404,7 @@ class MakeTest(Project):
         project.mkdir(parents=True)
         (project / "BL-001").symlink_to(outside)
         with self.assertRaises(fgit.GitError):
-            ws.checkout(self.backlog, item(), self.base)
+            ws.new_pass(self.backlog, item(), self.base)
         self.assertEqual((outside / "verify" / "keep.txt").read_text(), "keep")
 
     def test_a_base_that_is_not_a_commit(self):
@@ -464,7 +464,7 @@ class OnlyTheBaseTest(Project):
         fixture_git(made["repo"], "config", "user.email", "build@example.invalid")
         head = self.commit(made["repo"], {"src/b.py": "b\n"})
         ws.collect(self.backlog, item(), made["branch"])
-        verify = ws.checkout(self.backlog, item(), head)
+        verify = ws.new_pass(self.backlog, item(), head)["checkout"]
         self.absent(verify)
         self.assertEqual(fgit.head_of(verify, "HEAD"), head)
         self.assertEqual(fixture_git(verify, "rev-list", "--count", head), "3\n")
@@ -485,7 +485,7 @@ class OnlyTheBaseTest(Project):
     def test_a_fetch_that_brings_nothing_is_reported_as_that(self):
         calls = []
 
-        def nothing(repo, source, what, timeout):
+        def nothing(repo, source, what, timeout, config=()):
             calls.append(what)
             return None, "warning: nothing for you"
 
@@ -516,8 +516,9 @@ class OnlyTheBaseTest(Project):
         self.assertIn("grafts", caught.exception.text)
         self.assertFalse(ws.paths(self.backlog, "BL-001")["repo"].exists())
         with self.assertRaises(fgit.GitError):
-            ws.checkout(self.backlog, item(), self.base)
-        self.assertFalse(ws.paths(self.backlog, "BL-001")["verify"].exists())
+            ws.new_pass(self.backlog, item(), self.base)
+        verify = ws.paths(self.backlog, "BL-001")["verify"]
+        self.assertEqual(list(verify.glob("*/checkout/.git")), [])
 
     def test_a_global_sha256_default_changes_nothing(self):
         with open(os.environ["GIT_CONFIG_GLOBAL"], "a") as f:
@@ -529,7 +530,7 @@ class OnlyTheBaseTest(Project):
         fixture_git(made["repo"], "config", "user.email", "build@example.invalid")
         head = self.commit(made["repo"], {"src/b.py": "b\n"})
         ws.collect(self.backlog, item(), made["branch"])
-        verify = ws.checkout(self.backlog, item(), head)
+        verify = ws.new_pass(self.backlog, item(), head)["checkout"]
         self.assertEqual(fgit.head_of(verify, "HEAD"), head)
 
     def test_a_branch_not_at_the_commit_is_a_git_error(self):
@@ -538,10 +539,10 @@ class OnlyTheBaseTest(Project):
         fixture_git(made["repo"], "config", "user.email", "build@example.invalid")
         head = self.commit(made["repo"], {"src/b.py": "b\n"})
         with self.assertRaises(ws.CopyEmpty):                   # not collected yet
-            ws.checkout(self.backlog, item(), head)
+            ws.new_pass(self.backlog, item(), head)
         ws.collect(self.backlog, item(), made["branch"])
         with self.assertRaises(ws.CopyMoved) as caught:
-            ws.checkout(self.backlog, item(), self.base)
+            ws.new_pass(self.backlog, item(), self.base)
         self.assertIn("moved", caught.exception.text)
 
 
@@ -565,7 +566,7 @@ class ShallowTest(Project):
         self.cfg = store.load_config(self.backlog)
         self.base = fgit.head_of(shallow, "refs/remotes/origin/main")
 
-    def test_make_and_checkout(self):
+    def test_make_and_a_pass(self):
         self.assertEqual(fixture_git(self.root, "rev-parse", "--is-shallow-repository"),
                          "true\n")
         made = ws.make(self.backlog, item(), self.base, self.cfg)
@@ -579,7 +580,7 @@ class ShallowTest(Project):
         fixture_git(repo, "config", "user.email", "build@example.invalid")
         head = self.commit(repo, {"src/d.py": "d\n"})
         self.assertEqual(ws.collect(self.backlog, item(), made["branch"]), head)
-        verify = ws.checkout(self.backlog, item(), head)
+        verify = ws.new_pass(self.backlog, item(), head)["checkout"]
         self.assertEqual(fgit.head_of(verify, "HEAD"), head)
         self.assertEqual(fixture_git(verify, "rev-parse", "--is-shallow-repository"),
                          "true\n")
@@ -630,38 +631,84 @@ class CheckoutTest(Project):
         with self.assertRaises(fgit.GitError):
             ws.collect(self.backlog, item(), made["branch"])
 
-    def test_checkout_and_restore(self):
+    def test_a_pass_and_its_restore(self):
         made = self.built()
         repo = made["repo"]
         fixture_git(repo, "mv", "--", "tests/test_c.py", "tests/test_d.py")
         head = self.commit(repo, {"tests/test_a.py": "a, weakened\n"},
                            remove=["tests/test_b.py"])
         ws.collect(self.backlog, item(), made["branch"])
-        verify = ws.checkout(self.backlog, item(), head)
-        self.assertEqual(verify, ws.paths(self.backlog, "BL-001")["verify"])
+        p = ws.paths(self.backlog, "BL-001")
+        first = ws.new_pass(self.backlog, item(), head)
+        self.assertEqual(set(first), {"token", "dir", "checkout", "home", "tmp", "leftovers"})
+        self.assertRegex(first["token"], r"^[0-9a-f]{12}$")
+        self.assertEqual(first["dir"], p["verify"] / first["token"])
+        self.assertEqual(first["checkout"], first["dir"] / "checkout")
+        self.assertEqual(first["home"], first["dir"] / "home")
+        self.assertEqual(first["tmp"], p["tmp"].with_name(f"{p['tmp'].name}.{first['token']}"))
+        self.assertEqual(first["leftovers"], [])
+        for folder in (first["dir"], first["checkout"], first["home"], first["tmp"]):
+            self.assertEqual(os.lstat(folder).st_mode & 0o777, 0o700)
+        self.assertEqual(list(first["home"].iterdir()), [])
+        self.assertEqual(list(first["tmp"].iterdir()), [])
+        self.assertIsNone(ws.pass_problem(first))
+        verify = first["checkout"]
         self.assertEqual(fgit.head_of(verify, "HEAD"), head)
         self.assertIsNone(fgit.current_branch(verify))
         self.assertEqual(fixture_git(verify, "remote").strip(), "")
         self.assertIn(".factory/", (verify / ".git" / "info" / "exclude").read_text())
         self.assertFalse((verify / "tests" / "test_b.py").exists())
-        ws.restore(self.backlog, "BL-001", self.base2,
-                   ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"])
+        # A second pass: new names, the first pass's folders gone, the files
+        # put back as they were at the base (a deleted one too).
+        for folder in (first["home"], first["tmp"], verify):
+            (folder / "left.txt").write_text("from a command\n")
+        second = ws.new_pass(self.backlog, item(), head, base=self.base2,
+                             files=["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"])
+        self.assertNotEqual(second["token"], first["token"])
+        self.assertFalse(first["dir"].exists())
+        self.assertFalse(first["tmp"].exists())
+        self.assertEqual(sorted(x.name for x in p["verify"].iterdir()), [second["token"]])
+        self.assertEqual(ws._pass_tmps(self.backlog, "BL-001"), [second["tmp"]])
+        verify = second["checkout"]
+        self.assertFalse((verify / "left.txt").exists())
+        self.assertEqual(fgit.head_of(verify, "HEAD"), head)
         self.assertEqual((verify / "tests" / "test_a.py").read_text(), "a\n")
         self.assertEqual((verify / "tests" / "test_b.py").read_text(), "b\n")
         self.assertEqual((verify / "tests" / "test_c.py").read_text(),
                          "c, long enough to rename\n")
+        for bad in (dict(base=self.base2, files=["../x"]), dict(base="main", files=["x"])):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    ws.new_pass(self.backlog, item(), head, **bad)
         with self.assertRaises(ValueError):
-            ws.restore(self.backlog, "BL-001", self.base2, ["../x"])
-        with self.assertRaises(RuntimeError):               # once per checkout
-            ws.restore(self.backlog, "BL-001", self.base2, ["tests/test_a.py"])
-        # A new checkout replaces what was there.
-        (verify / "stray.txt").write_text("from a command\n")
-        verify = ws.checkout(self.backlog, item(), head)
-        self.assertFalse((verify / "stray.txt").exists())
-        self.assertEqual((verify / "tests" / "test_a.py").read_text(), "a, weakened\n")
+            ws.new_pass(self.backlog, item(), "main")
+        with self.assertRaises(fgit.GitError):              # not a file of the base
+            ws.new_pass(self.backlog, item(), head, base=self.base2, files=["tests/none.py"])
+
+    def test_the_deadline_and_the_check_bound_every_git_step(self):
+        made = self.built()
+        head = self.commit(made["repo"], {"src/x.py": "x\n"})
+        ws.collect(self.backlog, item(), made["branch"])
+        with self.assertRaises(fexec.TimedOut):
+            ws.new_pass(self.backlog, item(), head, deadline=time.monotonic() - 1)
+        checks = []
+        ws.new_pass(self.backlog, item(), head, base=self.base2, files=["tests/test_a.py"],
+                    deadline=time.monotonic() + 120, check=lambda: checks.append(1))
+        self.assertGreaterEqual(len(checks), 4)     # the source check, init, fetch, checkout,
+        n = []                                      # and the restore
+
+        def stop():
+            n.append(1)
+            if len(n) == 3:
+                raise Interrupt()
+
+        with self.assertRaises(Interrupt):
+            ws.new_pass(self.backlog, item(), head, check=stop)
+        self.assertEqual(len(n), 3)
 
 
-class RestoreRuleTest(Project):
+class NewPassTest(Project):
+    """Every pass's folders are new; nothing earlier is reused or followed."""
     built = CheckoutTest.built
 
     def setUp(self):
@@ -670,38 +717,162 @@ class RestoreRuleTest(Project):
         self.head = self.commit(made["repo"], {"tests/test_a.py": "a, weakened\n"})
         ws.collect(self.backlog, item(), made["branch"])
         self.marker = self.scratch / "marker"
+        self.outside = self.scratch / "outside"
+        self.outside.mkdir()
+        (self.outside / "keep.txt").write_text("keep")
+        self.p = ws.paths(self.backlog, "BL-001")
+        self.addCleanup(self.clear_flags)
 
-    def test_a_checkout_a_command_changed_is_refused(self):
-        verify = ws.checkout(self.backlog, item(), self.head)
-        fixture_git(verify, "config", "core.fsmonitor", f"touch '{self.marker}'; true")
-        with self.assertRaises(RuntimeError):
-            ws.restore(self.backlog, "BL-001", self.base2, ["tests/test_a.py"])
+    def clear_flags(self):
+        for root in (self.work, store.tmp_root()):
+            subprocess.run(["/usr/bin/chflags", "-R", "0", str(root)], capture_output=True,
+                           timeout=60)
+
+    def untouched(self):
+        self.assertEqual(sorted(x.name for x in self.outside.iterdir()), ["keep.txt"])
+        self.assertEqual((self.outside / "keep.txt").read_text(), "keep")
+
+    def flag(self, *paths):
+        subprocess.run(["/usr/bin/chflags", "uchg", *map(str, paths)], check=True, timeout=30)
+
+    def test_no_hook_and_no_fsmonitor_runs_whatever_git_config_says(self):
+        hooks = self.scratch / "hooks"
+        hooks.mkdir()
+        for name in ("post-checkout", "reference-transaction", "post-index-change",
+                     "fsmonitor"):
+            (hooks / name).write_text(f"#!/bin/sh\necho {name} >> '{self.marker}'\n")
+            os.chmod(hooks / name, 0o755)
+        with open(os.environ["GIT_CONFIG_GLOBAL"], "a") as f:
+            f.write(f"[core]\n\thooksPath = {hooks}\n\tfsmonitor = {hooks / 'fsmonitor'}\n")
+        folders = ws.new_pass(self.backlog, item(), self.head, base=self.base2,
+                              files=["tests/test_a.py"])
+        self.assertEqual((folders["checkout"] / "tests" / "test_a.py").read_text(), "a\n")
         self.assertFalse(self.marker.exists())
-        self.assertEqual((verify / "tests" / "test_a.py").read_text(), "a, weakened\n")
 
-    def test_a_planted_hook_is_refused(self):
-        verify = ws.checkout(self.backlog, item(), self.head)
-        hook = verify / ".git" / "hooks" / "post-checkout"
-        hook.parent.mkdir(exist_ok=True)      # no template: a command makes the folder
-        hook.write_text(f"#!/bin/sh\ntouch '{self.marker}'\n")
-        os.chmod(hook, 0o755)
-        with self.assertRaises(RuntimeError):
-            ws.restore(self.backlog, "BL-001", self.base2, ["tests/test_a.py"])
-        self.assertFalse(self.marker.exists())
+    def test_what_earlier_passes_left_is_removed_never_followed(self):
+        first = ws.new_pass(self.backlog, item(), self.head)
+        for folder in (first["home"], first["tmp"], first["checkout"]):
+            (folder / "out").symlink_to(self.outside)
+        locked = first["home"] / "locked"
+        locked.mkdir()
+        (locked / "f").write_text("x")
+        self.flag(locked / "f", locked, first["home"], first["tmp"])
+        (self.p["verify"] / "stray-file").write_text("x")
+        (self.p["verify"] / "stray-link").symlink_to(self.outside)
+        stray_tmp = first["tmp"].with_name(first["tmp"].name.split(".")[0] + ".stray")
+        stray_tmp.symlink_to(self.outside)
+        second = ws.new_pass(self.backlog, item(), self.head)
+        self.assertEqual(second["leftovers"], [])
+        self.assertEqual(sorted(x.name for x in self.p["verify"].iterdir()), [second["token"]])
+        self.assertEqual(ws._pass_tmps(self.backlog, "BL-001"), [second["tmp"]])
+        self.untouched()
 
-    def test_a_git_folder_that_became_a_file_is_refused(self):
-        verify = ws.checkout(self.backlog, item(), self.head)
-        ws._rmtree(verify / ".git")
-        (verify / ".git").write_text("gitdir: /elsewhere\n")
-        with self.assertRaises(RuntimeError):
-            ws.restore(self.backlog, "BL-001", self.base2, ["tests/test_a.py"])
+    def test_a_leftover_that_cannot_be_removed_is_listed_and_never_reused(self):
+        first = ws.new_pass(self.backlog, item(), self.head)
+        (first["home"] / "f").write_text("x")
+        self.flag(first["home"] / "f")
+        with mock.patch.object(ws, "_clear_flags", lambda path: None):
+            second = ws.new_pass(self.backlog, item(), self.head)
+        self.assertEqual([x["path"] for x in second["leftovers"]],
+                         [f"BL-001/verify/{first['token']}"])
+        reason = second["leftovers"][0]["reason"]
+        self.assertTrue(reason)
+        self.assertNotIn("\n", reason)
+        self.assertNotIn(str(self.work), reason)
+        self.assertTrue(first["dir"].exists())
+        self.assertNotEqual(second["token"], first["token"])
+        self.assertFalse(first["tmp"].exists())
+        # remove clears the flags and takes everything, the passes' tmps too.
+        self.assertTrue(ws.remove(self.backlog, "BL-001"))
+        self.assertFalse(self.p["dir"].exists())
+        self.assertEqual(ws._pass_tmps(self.backlog, "BL-001"), [])
 
-    def test_a_checkout_not_made_here_is_refused(self):
-        verify = ws.checkout(self.backlog, item(), self.head)
-        ws._FRESH.clear()                     # as in another process
-        with self.assertRaises(RuntimeError):
-            ws.restore(self.backlog, "BL-001", self.base2, ["tests/test_a.py"])
-        self.assertTrue(verify.is_dir())
+    def test_a_link_at_verify_is_unlinked_never_followed(self):
+        self.p["verify"].symlink_to(self.outside)
+        folders = ws.new_pass(self.backlog, item(), self.head)
+        self.assertFalse(self.p["verify"].is_symlink())
+        self.assertEqual(folders["dir"].parent, self.p["verify"])
+        self.untouched()
+
+    def test_pass_problem_names_a_replaced_folder(self):
+        for name in ("checkout", "home", "tmp"):
+            with self.subTest(name=name):
+                folders = ws.new_pass(self.backlog, item(), self.head)
+                ws._rmtree(folders[name])
+                folders[name].symlink_to(self.outside)
+                self.assertEqual(ws.pass_problem(folders), f"{name} (it is a link)")
+                folders[name].unlink()
+                self.assertEqual(ws.pass_problem(folders), f"{name} (it does not exist)")
+        self.untouched()
+
+    def setup_cfg(self, commands, sandbox="off"):
+        cfg = store.load_config(self.backlog)
+        cfg["workspace"]["setup"] = commands
+        cfg["stages"]["verify"]["sandbox"] = sandbox
+        run_dir = self.scratch / "run"
+        run_dir.mkdir(exist_ok=True)
+        return cfg, run_dir / "verify.log"
+
+    def test_setup_in_a_pass_runs_in_its_folders(self):
+        folders = ws.new_pass(self.backlog, item(), self.head)
+        cfg, log = self.setup_cfg([{"name": "where", "timeoutSeconds": 30,
+                                    "run": 'echo "$(pwd -P)|$HOME|$TMPDIR" > here.txt'}])
+        self.assertIsNone(ws.setup(self.backlog, "BL-001", cfg, folders["checkout"], log,
+                                   "mark-1", time.monotonic() + 60, folders=folders))
+        self.assertEqual((folders["checkout"] / "here.txt").read_text().strip(),
+                         f"{os.path.realpath(folders['checkout'])}|{folders['home']}|"
+                         f"{folders['tmp']}")
+        with self.assertRaises(ValueError):             # with folders: only their checkout
+            ws.setup(self.backlog, "BL-001", cfg, self.p["repo"], log, "mark-1",
+                     time.monotonic() + 60, folders=folders)
+        with self.assertRaises(ValueError):             # without: only repo/
+            ws.setup(self.backlog, "BL-001", cfg, folders["checkout"], log, "mark-1",
+                     time.monotonic() + 60)
+
+    @requires_sandbox
+    def test_setup_in_a_pass_writes_a_profile_of_its_own_folders(self):
+        folders = ws.new_pass(self.backlog, item(), self.head)
+        cfg, log = self.setup_cfg([{"name": "one", "run": "touch made", "timeoutSeconds": 30}],
+                                  sandbox="on")
+        self.assertIsNone(ws.setup(self.backlog, "BL-001", cfg, folders["checkout"], log,
+                                   "mark-1", time.monotonic() + 60, folders=folders))
+        self.assertEqual(list(log.parent.glob("*.sb")),
+                         [log.parent / f"setup.{folders['token']}.sb"])
+        text = (log.parent / f"setup.{folders['token']}.sb").read_text()
+        real = [os.path.realpath(folders[k]) for k in ("checkout", "home", "tmp")]
+        self.assertIn("(allow file-write* " + " ".join(f'(subpath "{r}")' for r in real), text)
+        self.assertNotIn(f'(subpath "{self.p["repo"]}")', text)
+
+    def test_setup_refuses_a_linked_write_folder(self):
+        cfg, log = self.setup_cfg([{"name": "one", "run": "touch \"$HOME/x\"",
+                                    "timeoutSeconds": 30}])
+        for name in ("home", "tmp"):
+            with self.subTest(name=name):
+                folders = ws.new_pass(self.backlog, item(), self.head)
+                ws._rmtree(folders[name])
+                folders[name].symlink_to(self.outside)
+                with self.assertRaises(ValueError):
+                    ws.setup(self.backlog, "BL-001", cfg, folders["checkout"], log, "mark-1",
+                             time.monotonic() + 60, folders=folders)
+        folders = ws.new_pass(self.backlog, item(), self.head)
+        ws._rmtree(folders["checkout"])
+        folders["checkout"].symlink_to(self.outside)
+        with self.assertRaises((ValueError, RuntimeError)):
+            ws.setup(self.backlog, "BL-001", cfg, folders["checkout"], log, "mark-1",
+                     time.monotonic() + 60, folders=folders)
+        self.untouched()
+
+    def test_a_command_that_replaces_a_write_folder_ends_the_set(self):
+        folders = ws.new_pass(self.backlog, item(), self.head)
+        cfg, log = self.setup_cfg([
+            {"name": "swap", "timeoutSeconds": 30,
+             "run": f"rm -rf \"$HOME\" && ln -s '{self.outside}' \"$HOME\""},
+            {"name": "after", "run": "touch \"$HOME/x\"", "timeoutSeconds": 30}])
+        got = ws.setup(self.backlog, "BL-001", cfg, folders["checkout"], log, "mark-1",
+                       time.monotonic() + 60, folders=folders)
+        self.assertEqual((got["name"], got["exit"], got["replaced"]), ("after", None, True))
+        self.assertIn("home (it is a link)", got["tail"])
+        self.untouched()
 
 
 class RemoveTest(Project):
@@ -737,7 +908,7 @@ class RemoveTest(Project):
             ws.remove(self.backlog, "BL-001")
         self.assertNotIn(str(Path.home()), str(caught.exception))
         for call in (lambda: ws.make(self.backlog, item(), self.base, self.cfg),
-                     lambda: ws.checkout(self.backlog, item(), self.base)):
+                     lambda: ws.new_pass(self.backlog, item(), self.base)):
             with self.assertRaises(fgit.GitError):
                 call()
         problems = []
@@ -778,6 +949,26 @@ class SweepTest(Project):
         self.assertEqual(ws.sweep(self.backlog, data), ["BL-002", "BL-004", "BL-099"])
         self.assertEqual(sorted(p.name for p in project.iterdir()),
                          ["BL-001", "BL-003", "not-an-item"])
+        self.assertEqual(ws.orphans(self.backlog, data), [])
+
+    def test_the_temporary_folders_of_an_unclaimed_item_make_it_an_orphan(self):
+        data = core.load(self.backlog)
+        for name in ("one", "two"):
+            core.add_item(data, name=name)
+        core.save(self.backlog, data)
+        data = core.load(self.backlog)
+        core.set_factory(data, "BL-001", item("BL-001", stage="build")["factory"])
+        ws.ensure_tmp(self.backlog, "BL-001")
+        own = ws.ensure_tmp(self.backlog, "BL-002")
+        passes = own.with_name(own.name + ".0123456789ab")
+        passes.mkdir()
+        own.rmdir()                             # only a pass's temporary folder is left
+        for item_id in ("BL-999", "BL-1000"):
+            ws.paths(self.backlog, item_id)["dir"].mkdir(parents=True)
+        self.assertEqual(ws.orphans(self.backlog, data), ["BL-002", "BL-999", "BL-1000"])
+        self.assertEqual(ws.sweep(self.backlog, data), ["BL-002", "BL-999", "BL-1000"])
+        self.assertFalse(passes.exists())
+        self.assertTrue(ws.paths(self.backlog, "BL-001")["tmp"].exists())     # claimed
         self.assertEqual(ws.orphans(self.backlog, data), [])
 
     def test_a_folder_that_cannot_be_removed_is_reported(self):
@@ -845,7 +1036,8 @@ class SetupTest(Project):
         self.assertEqual(got["exit"], 3)
         self.assertFalse(got["timedOut"])
         self.assertIn("nope", got["tail"])
-        self.assertEqual(set(got), {"name", "exit", "seconds", "tail", "timedOut"})
+        self.assertEqual(set(got), {"name", "exit", "seconds", "tail", "timedOut", "replaced"})
+        self.assertFalse(got["replaced"])
         self.assertFalse((self.where / "after.txt").exists())
 
     @requires_sandbox
@@ -905,10 +1097,12 @@ class SetupTest(Project):
         self.assertTrue((p["home"] / "h.txt").exists())
         self.assertTrue((p["tmp"] / "t.txt").exists())
 
-    def test_set_up_runs_only_in_repo_or_verify(self):
+    def test_set_up_without_folders_runs_only_in_repo(self):
         cfg = self.with_setup([{"name": "one", "run": "true", "timeoutSeconds": 30}],
                               sandbox="off")
-        for where in (ws.paths(self.backlog, "BL-001")["dir"], self.scratch):
+        p = ws.paths(self.backlog, "BL-001")
+        p["verify"].mkdir()
+        for where in (p["dir"], p["verify"], self.scratch):
             with self.subTest(where=where):
                 with self.assertRaises(ValueError):
                     ws.setup(self.backlog, "BL-001", cfg, where, self.log, "mark-1",
@@ -956,7 +1150,7 @@ class SetupTest(Project):
                               sandbox="off")
         got = self.call(cfg, deadline=time.monotonic() - 1)
         self.assertEqual(got, {"name": "late", "exit": None, "seconds": 0, "tail": "",
-                               "timedOut": True})
+                               "timedOut": True, "replaced": False})
         self.assertFalse((self.where / "late.txt").exists())
         cfg = self.with_setup([{"name": "slow", "run": "sleep 30", "timeoutSeconds": 30}],
                               sandbox="off")

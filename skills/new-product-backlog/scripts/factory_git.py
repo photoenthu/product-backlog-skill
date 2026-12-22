@@ -73,6 +73,10 @@ IN_PROGRESS = (("MERGE_HEAD", "a merge"), ("CHERRY_PICK_HEAD", "a cherry-pick"),
 MESSAGE_FILES = ("SQUASH_MSG", "MERGE_MSG")
 SQUASH_MESSAGE_MAX = 200
 NO_MAINTENANCE = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
+# Given to every git call that makes or changes a work-folder copy
+# (factory_workspace): no hook and no fsmonitor command can run, whatever a
+# config file there says.
+NO_HOOKS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
 # Every variable whose name starts with GIT_ is dropped from the environment
 # of a git or gh call but these: they only say how to reach a remote, how to
 # authenticate, or where the per-user config is. A list of names to drop kept
@@ -339,15 +343,16 @@ def checked_out(root, branch) -> bool:
     return any(line == want for line in out.splitlines())
 
 
-def fetch_one(repo, source, what, timeout) -> tuple:
+def fetch_one(repo, source, what, timeout, config=()) -> tuple:
     """Fetch the one ref or commit `what` from the repository at path
     `source` into `repo`, to FETCH_HEAD only: no tags, no submodules, a
     shallow source's boundary taken as it is (--update-shallow; without it
     git refuses the fetch yet exits 0). Returns (the commit FETCH_HEAD
     names, or None when nothing came, what git said as one clean line).
-    Raises GitError only for a time-out or a git that cannot start."""
+    `config` is put before git's subcommand (NO_HOOKS, say). Raises
+    GitError only for a time-out or a git that cannot start."""
     (Path(repo) / ".git" / "FETCH_HEAD").unlink(missing_ok=True)
-    done = _call(repo, [*NO_MAINTENANCE, "fetch", "--no-tags", "--no-recurse-submodules",
+    done = _call(repo, [*config, *NO_MAINTENANCE, "fetch", "--no-tags", "--no-recurse-submodules",
                         "--update-shallow", "--", str(source), what], timeout)
     lines = [ln.strip() for ln in (done.stderr or "").splitlines() if ln.strip()]
     marked = [ln for ln in lines if ln.startswith(("fatal:", "error:", "warning:"))]

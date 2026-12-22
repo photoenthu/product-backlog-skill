@@ -157,15 +157,33 @@ class ProfileTest(Folder):
     def test_no_hidden_path_writes_no_read_rule(self):
         self.assertNotIn("file-read", fexec.profile([self.dir], []))
 
-    def test_every_path_is_made_real(self):
+    def test_every_hidden_path_is_made_real(self):
         real = self.dir / "real"
         real.mkdir()
         link = self.dir / "link"
         link.symlink_to(real)
-        text = fexec.profile([link], [link])
+        text = fexec.profile([real], [link])
         self.assertIn(f'(allow file-write* (subpath "{real}")', text)
         self.assertIn(f'(deny file-read* (subpath "{real}"))', text)
         self.assertNotIn(str(link), text)
+
+    def test_a_write_folder_that_is_not_a_real_folder_of_this_users_is_refused(self):
+        real = self.dir / "real"
+        real.mkdir()
+        link = self.dir / "link"
+        link.symlink_to(real)
+        plain = self.dir / "file"
+        plain.write_text("x")
+        for path, why in ((link, "it is a link"), (plain, "it is not a folder"),
+                          (self.dir / "missing", "it does not exist")):
+            with self.subTest(path=path.name):
+                with self.assertRaises(ValueError) as caught:
+                    fexec.profile([real, path], [])
+                self.assertIn(why, str(caught.exception))
+                self.assertEqual(fexec.folder_problem(path), why)
+        self.assertIsNone(fexec.folder_problem(real))
+        with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):
+            self.assertEqual(fexec.folder_problem(real), "it is not this user's")
 
     def test_a_path_with_a_quote_a_backslash_or_a_control_character_is_refused(self):
         for name in ('say"hi', "back\\slash", "new\nline", "tab\there", "bell\x07"):
@@ -246,9 +264,34 @@ class CommandEnvTest(Folder):
         self.assertEqual(sorted(env), ["HOME", "LANG", "PATH", "TMPDIR"])
         self.assertEqual(env["HOME"], str(self.dir / "home"))
         self.assertEqual(env["TMPDIR"], str(self.dir / "tmp"))
-        self.assertEqual(env["PATH"], os.environ["PATH"])
+        self.assertEqual(env["PATH"], os.pathsep.join(
+            p for p in os.environ["PATH"].split(os.pathsep) if p and os.path.isabs(p)))
         self.assertTrue((self.dir / "home").is_dir())
         self.assertTrue((self.dir / "tmp").is_dir())
+
+    def test_path_keeps_only_absolute_entries(self):
+        with mock.patch.dict(os.environ, {"PATH": "::bin:./x:/usr/bin::/bin:"}):
+            env = fexec.command_env(self.dir, tmp=made(self.dir / "tmp"))
+        self.assertEqual(env["PATH"], "/usr/bin:/bin")
+
+    def test_a_home_or_tmp_that_is_not_a_real_folder_is_refused(self):
+        real = made(self.dir / "real")
+        link = self.dir / "link"
+        link.symlink_to(real)
+        home = made(self.dir / "home-of-pass")
+        with self.assertRaises(ValueError):
+            fexec.command_env(self.dir, tmp=link, home=home)
+        with self.assertRaises(ValueError):
+            fexec.command_env(self.dir, tmp=real, home=link)
+        with self.assertRaises(ValueError):
+            fexec.command_env(self.dir, tmp=real, home=self.dir / "missing")
+        # The default HOME (work/home) is refused as a link too, never followed.
+        work = made(self.dir / "work")
+        (work / "home").symlink_to(real)
+        with self.assertRaises(ValueError):
+            fexec.command_env(work, tmp=real)
+        env = fexec.command_env(self.dir, tmp=real, home=home)
+        self.assertEqual((env["HOME"], env["TMPDIR"]), (str(home), str(real)))
 
     def test_a_tmp_folder_of_its_own(self):
         tmp = self.dir / "short"

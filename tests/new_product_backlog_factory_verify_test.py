@@ -1,16 +1,21 @@
 """factory_verify: the verify stage. Code, not a model, checks out what the
-build made (a fresh checkout of the item's branch, from the main
-repository), runs the set-up commands and the verification commands there,
-and for a build that changed existing tests runs them again with the base's
+build made (from the main repository, in folders nothing earlier could
+write), runs the set-up commands and the verification commands there, and
+for a build that changed existing tests runs them again with the base's
 copies. On a git_project whose item carries a build record for a real
 branch, with full ticks.
 
 No model run is started: every tick passes a runner that fails the test if
 it is called. The work and temporary roots are temporary folders in every
-test (support.temporary_work_dir), and so is the machine folder."""
+test (support.temporary_work_dir), and so is the machine folder. A test that
+leaves a process behind on purpose records its pid and ends it in its
+cleanup; the process also ends itself after a few seconds."""
 import copy
 import os
+import re
 import shlex
+import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -30,6 +35,7 @@ import core  # noqa: E402
 import factory  # noqa: E402
 import factory_events as events  # noqa: E402
 import factory_exec as fexec  # noqa: E402
+import factory_git as fgit  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_verify as verify  # noqa: E402
@@ -39,6 +45,10 @@ from support import (fixture_git, git_project, requires_sandbox,  # noqa: E402
 
 NOW = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
 BRANCH = "factory/BL-001-add-the-thing"
+# In a build that changed tests/check.sh, the first pass sees "new" there and
+# the second pass the base's "base": a command can tell the two apart.
+FIRST_PASS = "grep -q new tests/check.sh"
+SECOND_PASS = "grep -q base tests/check.sh"
 
 
 def at(when):
@@ -51,6 +61,17 @@ def command(name, run, timeout=60):
 
 def never_called(*args, **kwargs):
     raise AssertionError("the verify stage must not start a model run")
+
+
+def leave_behind(script, seconds=8):
+    """A shell line that starts a perl process in a session of its own,
+    which prints CHILD=<pid> (to the verify log) and then runs `script`
+    (perl) for at most `seconds`. The parent waits half a second so the
+    child has left the command's process group before the group is ended."""
+    body = ("use POSIX; my $p = fork(); if ($p) { select(undef, undef, undef, 0.5); exit 0 } "
+            "POSIX::setsid(); $| = 1; print \"CHILD=$$\\n\"; my $end = time() + "
+            f"{seconds}; {script}")
+    return "/usr/bin/perl -e " + shlex.quote(body)
 
 
 class Project(unittest.TestCase):
@@ -66,14 +87,22 @@ class Project(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.work = Path(temporary_work_dir(self))
+        # Runs before the roots are removed: a command may have flagged a file.
+        self.addCleanup(self.clear_flags)
         p = git_project(self)
         self.root, self.backlog = p["root"], p["backlog"]
+        self.out = self.scratch / "out.txt"
         cfg = store.load_config(self.backlog)
         cfg.update(enabled=True, probe=dict(cfg["probe"], enabled=False))
         cfg["stages"]["build"]["mode"] = "on"
         cfg["stages"]["verify"]["sandbox"] = "off"
         cfg["stages"]["verify"]["commands"] = [command("tests", "true")]
         store.save_config(self.backlog, cfg)
+
+    def clear_flags(self):
+        for root in (self.work, store.tmp_root()):
+            subprocess.run(["/usr/bin/chflags", "-R", "0", str(root)], capture_output=True,
+                           timeout=60)
 
     # ------------------------------------------------------------ fixtures ----
 
@@ -96,10 +125,10 @@ class Project(unittest.TestCase):
         fixture_git(self.root, "commit", "-q", "-m", "base")
         return fixture_git(self.root, "rev-parse", "HEAD").strip()
 
-    def make_branch(self, files, base_files=None, tests_changed=(), rework=None):
+    def make_branch(self, files, base_files=None, tests_changed=(), rework=None, remove=()):
         """The base (main, with `base_files` committed), the item's branch
-        with one commit holding `files` on top of it, and the item at verify
-        with its build record. Returns (base, head)."""
+        with one commit holding `files` (and `remove` deleted) on top of it,
+        and the item at verify with its build record. Returns (base, head)."""
         if base_files:
             self.commit_on_main(base_files)
         base = fixture_git(self.root, "rev-parse", "HEAD").strip()
@@ -109,6 +138,8 @@ class Project(unittest.TestCase):
             full.parent.mkdir(parents=True, exist_ok=True)
             full.write_text(text)
             fixture_git(self.root, "add", "--", path)
+        for path in remove:
+            fixture_git(self.root, "rm", "-q", "--", path)
         fixture_git(self.root, "commit", "-q", "-m", "BL-001: Add the thing")
         head = fixture_git(self.root, "rev-parse", "HEAD").strip()
         fixture_git(self.root, "checkout", "-q", "main")
@@ -123,6 +154,12 @@ class Project(unittest.TestCase):
         self.base, self.head = base, head
         return base, head
 
+    def changed_test(self, **kw):
+        """A build that changed tests/check.sh from "base" to "new"."""
+        return self.make_branch({"tests/check.sh": "new\n"},
+                                base_files={"tests/check.sh": "base\n"},
+                                tests_changed=["tests/check.sh"], **kw)
+
     @staticmethod
     def build_record(base, head, tests_changed):
         return {"at": at(NOW - timedelta(minutes=5)), "run": "r-build", "outcome": "built",
@@ -130,6 +167,16 @@ class Project(unittest.TestCase):
                 "head": head, "files": 1, "lines": 1, "classes": ["code"],
                 "summary": "Added the thing.", "door": None, "testsChanged": tests_changed,
                 "triedToPush": False, "denials": 0}
+
+    def back_to_verify(self):
+        """Put the item back at verify, as a new attempt would find it."""
+        data = core.load(self.backlog)
+        obj = dict(core.get_item(data, self.a)["factory"])
+        obj.update(stage="verify", stageSince=at(NOW), attempts={})
+        for key in ("rework", "verify", "parkedFrom", "parkedReason", "lastError"):
+            obj.pop(key, None)
+        core.set_factory(data, self.a, obj)
+        core.save(self.backlog, data)
 
     def tick(self, stages_=None, **kw):
         return factory.tick(self.backlog, runner=never_called, now=kw.pop("now", NOW),
@@ -147,8 +194,29 @@ class Project(unittest.TestCase):
     def paths(self):
         return ws.paths(self.backlog, "BL-001")
 
+    def pass_dirs(self):
+        verify_dir = self.paths()["verify"]
+        return sorted(d for d in verify_dir.iterdir()) if verify_dir.is_dir() else []
+
+    def pass_tmps(self):
+        mine = store.item_tmp_dir(self.backlog, "BL-001")
+        return sorted(p for p in mine.parent.iterdir() if p.name.startswith(mine.name + "."))
+
+    def last_pass(self):
+        """The folders of the stage's last pass: the only ones left."""
+        dirs = self.pass_dirs()
+        self.assertEqual(len(dirs), 1, dirs)
+        tmps = self.pass_tmps()
+        self.assertEqual([t.name.split(".")[-1] for t in tmps], [dirs[0].name])
+        return {"dir": dirs[0], "checkout": dirs[0] / "checkout", "home": dirs[0] / "home",
+                "tmp": tmps[0]}
+
+    def run_dirs(self):
+        runs = store.runs_dir(self.backlog)
+        return sorted(d for d in runs.iterdir() if d.is_dir()) if runs.exists() else []
+
     def run_dir(self):
-        runs = [d for d in store.runs_dir(self.backlog).iterdir() if d.is_dir()]
+        runs = self.run_dirs()
         self.assertEqual(len(runs), 1)
         return runs[0]
 
@@ -159,6 +227,37 @@ class Project(unittest.TestCase):
         real = handler["run"]
         handler["run"] = lambda item, cfg, ctx: real(item, cfg, change_ctx(ctx))
         return {"verify": handler}
+
+    def end_children(self):
+        """End every process a command left behind on purpose (CHILD=<pid>
+        in a verify log)."""
+        for run in self.run_dirs():
+            log = run / verify.LOG_NAME
+            if not log.exists():
+                continue
+            for pid in re.findall(r"^CHILD=(\d+)$", log.read_text(errors="replace"), re.M):
+                try:
+                    os.kill(int(pid), signal.SIGKILL)
+                except OSError:
+                    pass
+
+    def wait_for_children(self, seconds=15):
+        """Wait until every process a command left behind has ended."""
+        deadline = time.monotonic() + seconds
+        pids = []
+        for run in self.run_dirs():
+            log = run / verify.LOG_NAME
+            if log.exists():
+                pids += [int(p) for p in re.findall(r"^CHILD=(\d+)$", log.read_text(), re.M)]
+        self.assertTrue(pids, "no process was left behind")
+        for pid in pids:
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    break
+                time.sleep(0.1)
+        return pids
 
 
 # --------------------------------------------------------------- the handler ----
@@ -191,6 +290,25 @@ class KeptTest(unittest.TestCase):
         kept = verify.kept("  File \"/opt/work/BL-001/verify/tests/test_a.py\", line 3\n")
         self.assertEqual(kept, "  File \"…/test_a.py\", line 3\n")
 
+    def test_a_cut_tail_loses_its_partial_first_line(self):
+        rest = "\n" + "ok line\n" * 300
+        # The review's two cases: a long account name cut in the middle, and
+        # a home folder whose name has a space (one named "some person").
+        for first in ("ampleaccount/Documents/Projects/secret/x.py",
+                      "e person/Projects/secret/x.py"):
+            with self.subTest(first=first):
+                kept = verify.kept(first + rest, cut=True)
+                self.assertNotIn("account", kept)
+                self.assertNotIn("person", kept)
+                self.assertTrue(kept.startswith("ok line\n"))
+                # Not cut: the first line is whole, and stays.
+                self.assertTrue(verify.kept(first + "\nok\n").startswith(first))
+
+    def test_a_cut_tail_with_no_line_break_loses_its_first_word(self):
+        self.assertEqual(verify.kept("ampleaccount/Projects/x.py and the rest", cut=True),
+                         "and the rest")
+        self.assertEqual(verify.kept("ampleaccount/Projects/x.py", cut=True), "")
+
 
 # ------------------------------------------------------------- the ticks ----
 
@@ -222,13 +340,14 @@ class PassTest(Project):
         log = (self.run_dir() / "verify.log").read_text()
         for word in ("linted", "unit", "typed"):
             self.assertIn(word, log)
+        self.assertEqual(self.of_type("verify-leftover"), [])
 
     def test_the_checkout_is_the_build_head_and_the_operators_checkout_is_untouched(self):
         self.configure(commands=[command("head", "git rev-parse HEAD > \"$HOME/head.txt\"")])
         self.make_branch({"src/thing.py": "THING = 1\n"})
         self.tick()
         self.assertEqual(self.factory_obj()["stage"], "review")
-        self.assertEqual((self.paths()["home"] / "head.txt").read_text().strip(), self.head)
+        self.assertEqual((self.last_pass()["home"] / "head.txt").read_text().strip(), self.head)
         self.assertFalse((self.root / "src").exists())
         self.assertEqual(fixture_git(self.root, "branch", "--show-current").strip(), "main")
 
@@ -237,14 +356,15 @@ class FailTest(Project):
     def test_the_second_of_three_fails_the_third_does_not_run(self):
         self.configure(commands=[
             command("first", "echo one"),
-            command("second", "python3 -c \"print('x' * 5000)\"; echo last words; exit 3"),
+            command("second", "python3 -c \"[print('line', i) for i in range(1000)]\"; "
+                              "echo last words; exit 3"),
             command("third", "touch \"$HOME/third\"")])
         self.make_branch({"src/thing.py": "THING = 1\n"})
         result = self.tick()
         self.assertEqual(result["result"], "ok")
         obj = self.factory_obj()
         self.assertEqual(obj["stage"], "build")
-        self.assertFalse((self.paths()["home"] / "third").exists())
+        self.assertFalse((self.last_pass()["home"] / "third").exists())
         record = obj["verify"]
         self.assertFalse(record["passed"])
         self.assertEqual([c["name"] for c in record["commands"]], ["first", "second"])
@@ -252,11 +372,12 @@ class FailTest(Project):
         self.assertEqual(failed["exit"], 3)
         self.assertLessEqual(len(failed["output"]), core.OUTPUT_MAX)
         self.assertGreater(len(failed["output"]), 1900)
-        self.assertTrue(failed["output"].endswith("last words\n"))
+        self.assertTrue(failed["output"].startswith("line "))     # whole lines only
+        self.assertTrue(failed["output"].endswith("line 999\nlast words\n"))
         self.assertNotIn("output", record["commands"][0])
         rework = obj["rework"]
         self.assertEqual((rework["count"], rework["from"]), (1, "verify"))
-        self.assertTrue(rework["evidence"].startswith("second failed (exit 3):\n"))
+        self.assertTrue(rework["evidence"].startswith("second failed (exit 3):\nline "))
         self.assertTrue(rework["evidence"].endswith("last words\n"))
         self.assertEqual(obj["attempts"].get("build", 0), 0)
         types = [e["type"] for e in reversed(events.recent(self.backlog, 50))
@@ -309,7 +430,7 @@ class FailTest(Project):
         obj = self.factory_obj()
         self.assertEqual((obj["stage"], obj["attempts"]), ("verify", {"verify": 1}))
         self.assertNotIn("verify", obj)
-        self.assertFalse((self.paths()["home"] / "second").exists())
+        self.assertFalse((self.last_pass()["home"] / "second").exists())
 
     def test_a_command_cut_short_by_the_stage_limit_is_a_timeout_not_the_builds(self):
         self.configure(commands=[command("long", "sleep 30", timeout=600)])
@@ -346,7 +467,7 @@ class FailTest(Project):
         self.tick()
         obj = self.factory_obj()
         self.assertEqual(obj["stage"], "build")
-        self.assertFalse((self.paths()["home"] / "unit").exists())
+        self.assertFalse((self.last_pass()["home"] / "unit").exists())
         self.assertEqual(obj["verify"]["commands"],
                          [{"name": "setup:deps", "exit": 4,
                            "seconds": obj["verify"]["commands"][0]["seconds"],
@@ -369,7 +490,7 @@ class BaseTestsTest(Project):
 
     def branch(self, base_check, new_check, new_src):
         self.configure(commands=[command("check", "sh tests/check.sh")],
-                       setup=[command("seen", "cat tests/check.sh >> \"$HOME/seen.txt\"")])
+                       setup=[command("seen", f"cat tests/check.sh >> {self.out}")])
         self.make_branch({"tests/check.sh": new_check, "src.txt": new_src},
                          base_files={"tests/check.sh": base_check, "src.txt": "old\n"},
                          tests_changed=["tests/check.sh"])
@@ -383,6 +504,7 @@ class BaseTestsTest(Project):
         self.assertTrue(obj["verify"]["passed"])
         self.assertEqual([c["name"] for c in obj["verify"]["commands"]], ["check"])
         self.assertEqual(self.of_type("verified")[0]["baseTests"], "pass")
+        self.assertEqual(self.of_type("verify-base-incomplete"), [])
 
     def test_the_base_test_failing_on_the_new_code(self):
         self.branch("grep -q old src.txt\n", "grep -q new src.txt\n", "new\n")
@@ -391,12 +513,12 @@ class BaseTestsTest(Project):
         self.assertEqual(obj["stage"], "review")
         self.assertEqual(obj["verify"]["baseTests"], "fail")
         self.assertTrue(obj["verify"]["passed"])
+        self.assertEqual(self.of_type("verify-base-incomplete"), [])   # it ran, and failed
 
     def test_the_restore_runs_before_the_setup_of_the_second_pass(self):
         self.branch("grep -q . src.txt\n", "grep -q new src.txt\n", "new\n")
         self.tick()
-        seen = (self.paths()["home"] / "seen.txt").read_text()
-        self.assertEqual(seen, "grep -q new src.txt\ngrep -q . src.txt\n")
+        self.assertEqual(self.out.read_text(), "grep -q new src.txt\ngrep -q . src.txt\n")
 
     def test_no_second_pass_after_a_first_that_failed(self):
         self.branch("grep -q . src.txt\n", "grep -q absent src.txt\n", "new\n")
@@ -404,31 +526,318 @@ class BaseTestsTest(Project):
         obj = self.factory_obj()
         self.assertEqual(obj["stage"], "build")
         self.assertNotIn("baseTests", obj["verify"])
-        seen = (self.paths()["home"] / "seen.txt").read_text()
-        self.assertEqual(seen, "grep -q absent src.txt\n")
+        self.assertEqual(self.out.read_text(), "grep -q absent src.txt\n")
+
+    def test_a_test_file_the_build_deleted_comes_back_in_the_second_pass(self):
+        probe = (f"if test -f tests/old.sh; then echo present >> {self.out}; "
+                 f"else echo absent >> {self.out}; fi")
+        self.configure(commands=[command("probe", probe)])
+        self.make_branch({"src.txt": "new\n"}, base_files={"tests/old.sh": "true\n"},
+                         tests_changed=["tests/old.sh"], remove=["tests/old.sh"])
+        self.tick()
+        self.assertEqual(self.factory_obj()["verify"]["baseTests"], "pass")
+        self.assertEqual(self.out.read_text(), "absent\npresent\n")
 
     def planted(self, tests_changed):
         """A verification command of the first pass plants core.fsmonitor in
-        verify/.git/config; whatever follows, it never runs."""
+        its checkout's .git/config; whatever follows, it never runs."""
         marker = self.scratch / "fsmonitor-ran"
-        # Only in the first pass: the second checkout is then left as git made it.
-        plant = ("test -f \"$HOME/once\" || { touch \"$HOME/once\" && git config core.fsmonitor "
-                 f"{shlex.quote('touch ' + str(marker))}; }}")
+        plant = (f"if {FIRST_PASS}; then git config core.fsmonitor "
+                 f"{shlex.quote('touch ' + str(marker))}; fi")
         self.configure(commands=[command("plant", plant), command("check", "true")])
-        self.make_branch({"tests/check.sh": "true 1\n"}, base_files={"tests/check.sh": "true\n"},
-                         tests_changed=tests_changed)
+        if tests_changed:
+            self.changed_test()
+        else:
+            self.make_branch({"tests/check.sh": "new\n"})
         self.tick()
         obj = self.factory_obj()
         self.assertEqual(obj["stage"], "review")
-        self.assertEqual("baseTests" in obj["verify"], bool(tests_changed))
+        self.assertEqual("baseTests" in obj["verify"], tests_changed)
         self.assertFalse(marker.exists())
-        return (self.paths()["verify"] / ".git" / "config").read_text()
+        return (self.last_pass()["checkout"] / ".git" / "config").read_text()
 
     def test_a_planted_fsmonitor_never_runs(self):
-        self.assertIn("fsmonitor", self.planted(()))     # planted, and left alone
+        self.assertIn("fsmonitor", self.planted(False))     # planted, and left alone
 
-    def test_a_planted_fsmonitor_is_replaced_by_the_second_checkout(self):
-        self.assertNotIn("fsmonitor", self.planted(["tests/check.sh"]))
+    def test_a_planted_fsmonitor_is_not_in_the_second_checkout(self):
+        self.assertNotIn("fsmonitor", self.planted(True))
+
+
+class SecondPassNeverFailsTest(Project):
+    """Whatever stops the second pass short (but a stop, an interruption or a
+    SIGTERM), the item goes on with baseTests fail and an event saying why."""
+
+    def outcome(self):
+        obj = self.factory_obj()
+        self.assertEqual(obj["stage"], "review")
+        self.assertTrue(obj["verify"]["passed"])
+        self.assertEqual(obj["verify"]["baseTests"], "fail")
+        self.assertNotIn("rework", obj)
+        self.assertEqual(obj["attempts"], {})
+        found = self.of_type("verify-base-incomplete")
+        self.assertEqual(len(found), 1)
+        return found[0]["reason"]
+
+    def test_a_command_past_its_own_limit(self):
+        self.configure(commands=[command("unit", f"if {SECOND_PASS}; then sleep 30; fi",
+                                         timeout=5)])
+        self.changed_test()
+        self.tick()
+        self.assertEqual(self.outcome(), "unit passed its own time limit")
+
+    def test_the_stage_running_out_of_time(self):
+        self.configure(commands=[command("first", "sleep 0.6"), command("second", "true")])
+        self.changed_test()
+        starts = []
+
+        def change(ctx):
+            ctx = dict(ctx)
+            real = ctx["on_start"]
+
+            def on_start(pid):
+                real(pid)
+                starts.append(pid)
+                if len(starts) == 3:            # the second pass's first command
+                    ctx["deadline"] = time.monotonic() + 0.2
+            ctx["on_start"] = on_start
+            return ctx
+
+        self.tick(self.wrapped(change))
+        self.assertEqual(self.outcome(), "the stage's time ran out")
+        self.assertEqual(len(starts), 3)
+
+    def test_a_checkout_that_fails(self):
+        self.changed_test()
+        real = ws.new_pass
+        calls = []
+
+        def new_pass(*args, **kwargs):
+            calls.append(kwargs.get("base"))
+            if len(calls) == 2:
+                raise fgit.GitError("other", "fetch went wrong")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(verify.ws, "new_pass", new_pass):
+            self.tick()
+        self.assertEqual(calls, [None, self.base])
+        self.assertIn("fetch went wrong", self.outcome())
+
+    def test_a_restore_that_fails(self):
+        self.changed_test()
+        data = core.load(self.backlog)
+        obj = dict(core.get_item(data, self.a)["factory"])
+        obj["build"] = dict(obj["build"], testsChanged=["tests/not-at-the-base.sh"])
+        core.set_factory(data, self.a, obj)
+        core.save(self.backlog, data)
+        self.tick()
+        self.assertIn("not-at-the-base.sh", self.outcome())
+
+    def test_a_setup_command_that_fails(self):
+        self.configure(setup=[command("deps", f"if {SECOND_PASS}; then exit 3; fi")])
+        self.changed_test()
+        self.tick()
+        self.assertEqual(self.outcome(), "set-up command deps failed")
+
+    def test_a_stop_during_the_second_pass_is_still_stopped(self):
+        self.configure(commands=[command("unit", f"if {SECOND_PASS}; then sleep 30; fi")])
+        self.changed_test()
+        before = copy.deepcopy(self.factory_obj())
+        starts = []
+
+        def change(ctx):
+            ctx = dict(ctx)
+            real = ctx["on_start"]
+
+            def on_start(pid):
+                real(pid)
+                starts.append(pid)
+                if len(starts) == 2:
+                    store.set_stop(self.backlog, "test", NOW)
+            ctx["on_start"] = on_start
+            return ctx
+
+        start = time.monotonic()
+        with mock.patch.object(verify, "HEARTBEAT_SECONDS", 0.2):
+            result = self.tick(self.wrapped(change))
+        self.assertLess(time.monotonic() - start, 20)
+        self.assertEqual(result["result"], "stopped")
+        self.assertEqual(self.factory_obj(), before)
+        self.assertEqual(self.of_type("verify-base-incomplete"), [])
+
+
+class FreshFoldersTest(Project):
+    """Every pass, and every attempt, runs in new folders."""
+
+    PROBE = ("if test -e \"$HOME/mark\" || test -e \"$TMPDIR/mark\"; then echo seen >> {out}; "
+             "else echo fresh >> {out}; fi; touch \"$HOME/mark\" \"$TMPDIR/mark\"")
+
+    def test_nothing_in_home_or_tmpdir_reaches_the_next_pass_or_attempt(self):
+        self.configure(commands=[command("probe", self.PROBE.format(out=self.out))])
+        self.changed_test()
+        self.tick()
+        self.assertEqual(self.factory_obj()["verify"]["baseTests"], "pass")
+        first = self.last_pass()
+        self.back_to_verify()
+        self.tick(now=NOW + timedelta(minutes=10))
+        self.assertEqual(self.out.read_text(), "fresh\n" * 4)
+        later = self.last_pass()
+        self.assertNotEqual(first["dir"], later["dir"])
+        self.assertFalse(first["dir"].exists())
+        self.assertFalse(first["tmp"].exists())
+
+    def test_each_pass_has_its_own_names_and_the_build_folders_are_left_alone(self):
+        self.configure(commands=[command("where", f"echo \"$HOME $TMPDIR $PWD\" >> {self.out}")])
+        self.changed_test()
+        p = self.paths()
+        p["home"].mkdir(parents=True)
+        (p["home"] / "build-file").write_text("the build's\n")
+        build_tmp = ws.ensure_tmp(self.backlog, "BL-001")
+        (build_tmp / "build-tmp").write_text("the build's\n")
+        self.tick()
+        lines = self.out.read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        homes, tmps, cwds = zip(*(line.split(" ") for line in lines))
+        self.assertEqual(len(set(homes)), 2)
+        self.assertEqual(len(set(tmps)), 2)
+        self.assertEqual(len(set(cwds)), 2)
+        for home, tmp, cwd in zip(homes, tmps, cwds):
+            token = Path(home).parent.name
+            self.assertEqual(Path(home), p["verify"] / token / "home")
+            self.assertEqual(os.path.realpath(cwd), str(p["verify"] / token / "checkout"))
+            self.assertEqual(Path(tmp), build_tmp.with_name(f"{build_tmp.name}.{token}"))
+        self.assertEqual((p["home"] / "build-file").read_text(), "the build's\n")
+        self.assertEqual((build_tmp / "build-tmp").read_text(), "the build's\n")
+
+    def test_a_flagged_leftover_does_not_fail_the_next_pass(self):
+        self.configure(commands=[command("flag", f"if {FIRST_PASS}; then "
+                                                 "touch \"$HOME/stuck\" && "
+                                                 "chflags uchg \"$HOME/stuck\" \"$HOME\"; fi")])
+        self.changed_test()
+        self.tick()
+        obj = self.factory_obj()
+        self.assertEqual((obj["stage"], obj["verify"]["baseTests"]), ("review", "pass"))
+        self.last_pass()                        # the first pass's folders are gone
+        self.assertEqual(self.of_type("verify-leftover"), [])
+
+    def test_a_leftover_that_cannot_be_removed_is_reported_and_fails_nothing(self):
+        self.configure(commands=[command("flag", f"if {FIRST_PASS}; then "
+                                                 "touch \"$HOME/stuck\" && "
+                                                 "chflags uchg \"$HOME/stuck\" \"$HOME\"; fi")])
+        self.changed_test()
+        with mock.patch.object(ws, "_clear_flags", lambda path: None):
+            self.tick()
+        obj = self.factory_obj()
+        self.assertEqual((obj["stage"], obj["verify"]["baseTests"]), ("review", "pass"))
+        found = self.of_type("verify-leftover")
+        self.assertEqual(len(found), 1)
+        self.assertTrue(found[0]["left"][0].startswith("BL-001/verify/"))
+        self.assertEqual(len(self.pass_dirs()), 2)       # the leftover, and the second pass
+        # remove() clears the flags and takes everything, the passes' tmps too.
+        self.assertTrue(ws.remove(self.backlog, "BL-001"))
+        self.assertFalse(self.paths()["dir"].exists())
+        self.assertEqual(self.pass_tmps(), [])
+
+    def test_a_replaced_home_ends_the_pass_as_the_builds_failure(self):
+        outside = self.scratch / "outside"
+        outside.mkdir()
+        swap = f"rm -rf \"$HOME\" && ln -s {shlex.quote(str(outside))} \"$HOME\""
+        for commands in ([command("swap", swap), command("after", "touch \"$HOME/x\"")],
+                         [command("swap", swap)]):
+            with self.subTest(last=len(commands) == 1):
+                self.configure(commands=commands)
+                if hasattr(self, "a"):
+                    self.back_to_verify()
+                else:
+                    self.make_branch({"src/thing.py": "THING = 1\n"})
+                self.tick()
+                obj = self.factory_obj()
+                self.assertEqual(obj["stage"], "build")
+                self.assertEqual(obj["verify"]["commands"][-1]["name"], verify.CHECK_NAME)
+                self.assertTrue(obj["rework"]["evidence"].startswith(
+                    "check:work-folders failed (a work folder was replaced):\n"
+                    "a command replaced the work folder home (it is a link)"))
+                self.assertEqual(list(outside.iterdir()), [])
+
+
+@requires_sandbox
+class LeftBehindTest(Project):
+    """A process a command leaves behind keeps its sandbox: it can write
+    only its own pass's folders, never the next pass's."""
+
+    def setUp(self):
+        super().setUp()
+        self.configure(sandbox="on")
+        self.addCleanup(self.end_children)
+
+    def test_a_swapped_home_gives_the_second_pass_nothing(self):
+        outside = self.scratch / "outside"
+        outside.mkdir()
+        go = self.scratch / "go"
+        # Once the first pass has ended (the test writes `go` just before the
+        # second pass starts), a process it left swaps its HOME for a link to
+        # `outside`; the second pass then tries to write there.
+        swap = leave_behind(
+            f"while (time() < $end && ! -e {str(go)!r}) {{ select(undef, undef, undef, 0.05) }} "
+            "system('/bin/rm', '-rf', $ENV{HOME}); "
+            f"if (symlink({str(outside)!r}, $ENV{{HOME}})) {{ print \"SWAPPED\\n\" }}")
+        write = (f"if {SECOND_PASS}; then echo x > {shlex.quote(str(outside / 'planted'))}; "
+                 "fi")
+        self.configure(commands=[command("swap", f"if {FIRST_PASS}; then {swap}; fi"),
+                                 command("write", write)])
+        self.changed_test()
+        real, swapped = ws.new_pass, []
+
+        def new_pass(*args, **kwargs):
+            if self.pass_dirs():                # the second pass
+                first_home = self.pass_dirs()[0] / "home"
+                go.touch()
+                deadline = time.monotonic() + 8
+                while not first_home.is_symlink() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                swapped.append(first_home.is_symlink())
+            return real(*args, **kwargs)
+
+        with mock.patch.object(verify.ws, "new_pass", new_pass):
+            self.tick()
+        self.wait_for_children()
+        self.assertEqual(swapped, [True])
+        self.assertIn("SWAPPED", (self.run_dir() / verify.LOG_NAME).read_text())
+        obj = self.factory_obj()
+        self.assertEqual(obj["stage"], "review")
+        self.assertEqual(obj["verify"]["baseTests"], "fail")     # the write was refused
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(self.of_type("verify-leftover"), [])    # the link went, not followed
+        for profile in self.run_dir().glob("*.sb"):
+            self.assertNotIn(str(outside), profile.read_text())
+
+    def test_a_process_left_behind_cannot_plant_a_hook_in_the_next_checkout(self):
+        marker = self.scratch / "hook-ran"
+        verify_dir = self.paths()["verify"]
+        hook = f"#!/bin/sh\\ntouch {marker}\\n"
+        plant = leave_behind(
+            # Any checkout but its own (told apart by inode, not by path).
+            "my $me = (stat('.git'))[1]; "
+            "while (time() < $end) { "
+            f"  for my $git (glob({str(verify_dir)!r} . '/*/checkout/.git')) {{ "
+            "    my $id = (stat($git))[1]; next if !defined($id) || $id == $me; "
+            "    mkdir(\"$git/hooks\"); "
+            "    if (open(my $f, '>', \"$git/hooks/post-checkout\")) { "
+            f"      print $f \"{hook}\"; close($f); chmod(0755, \"$git/hooks/post-checkout\"); "
+            "      print \"PLANTED\\n\"; } else { print \"DENIED\\n\"; } } "
+            "  select(undef, undef, undef, 0.05); }")
+        self.configure(commands=[command("plant", f"if {FIRST_PASS}; then {plant}; fi")])
+        self.changed_test()
+        self.tick()
+        pids = self.wait_for_children()
+        self.assertEqual(len(pids), 1)
+        obj = self.factory_obj()
+        self.assertEqual((obj["stage"], obj["verify"]["baseTests"]), ("review", "pass"))
+        log = (self.run_dir() / verify.LOG_NAME).read_text()
+        self.assertIn("DENIED", log)
+        self.assertNotIn("PLANTED", log)
+        self.assertFalse((self.last_pass()["checkout"] / ".git" / "hooks"
+                          / "post-checkout").exists())
+        self.assertFalse(marker.exists())
 
 
 class InterruptTest(Project):
@@ -443,7 +852,8 @@ class InterruptTest(Project):
             real = ctx["on_heartbeat"]
 
             def on_heartbeat():
-                store.set_stop(self.backlog, "test", NOW)
+                if self.pass_dirs():            # once the pass's command runs
+                    store.set_stop(self.backlog, "test", NOW)
                 real()
             ctx["on_heartbeat"] = on_heartbeat
             return ctx
@@ -454,7 +864,7 @@ class InterruptTest(Project):
         self.assertLess(time.monotonic() - start, 20)
         self.assertEqual(result["result"], "stopped")
         self.assertEqual(self.factory_obj(), before)
-        self.assertFalse((self.paths()["home"] / "after").exists())
+        self.assertFalse((self.last_pass()["home"] / "after").exists())
 
     def test_an_interruption_between_two_short_commands_starts_no_next_one(self):
         cfg = self.configure(commands=[command("first", "true"),
@@ -480,7 +890,7 @@ class InterruptTest(Project):
             result = factory.tick(self.backlog, runner=never_called,
                                   stages=self.wrapped(change), jobs={})
         self.assertEqual(result["result"], "interrupted")
-        self.assertFalse((self.paths()["home"] / "second").exists())
+        self.assertFalse((self.last_pass()["home"] / "second").exists())
         self.assertEqual(self.factory_obj(), before)
 
     def test_a_hold_in_force_does_not_stop_verify(self):
@@ -516,17 +926,21 @@ class SandboxOffTest(Project):
         self.assertFalse(any(p.suffix == ".sb" for p in self.run_dir().iterdir()))
         self.assertEqual(self.factory_obj()["verify"]["sandbox"], "off")
 
-    def test_home_and_tmpdir_are_the_items_and_the_environment_is_scrubbed(self):
+    def test_home_and_tmpdir_are_the_passes_and_the_environment_is_scrubbed(self):
         self.configure(commands=[command("env", "env > \"$HOME/env.txt\"")])
         self.make_branch({"src/thing.py": "THING = 1\n"})
-        with mock.patch.dict(os.environ, {"SECRET_TOKEN": "s3cret"}):
+        with mock.patch.dict(os.environ, {"SECRET_TOKEN": "s3cret",
+                                          "PATH": "relative/bin::" + os.environ["PATH"]}):
             self.tick()
-        p = self.paths()
+        folders = self.last_pass()
         names = {line.split("=", 1)[0]: line.split("=", 1)[1]
-                 for line in (p["home"] / "env.txt").read_text().splitlines() if "=" in line}
-        self.assertEqual(names["HOME"], str(p["home"]))
-        self.assertEqual(names["TMPDIR"], str(p["tmp"]))
+                 for line in (folders["home"] / "env.txt").read_text().splitlines()
+                 if "=" in line}
+        self.assertEqual(names["HOME"], str(folders["home"]))
+        self.assertEqual(names["TMPDIR"], str(folders["tmp"]))
         self.assertNotIn("SECRET_TOKEN", names)
+        entries = names["PATH"].split(os.pathsep)
+        self.assertTrue(entries and all(os.path.isabs(e) for e in entries))
 
 
 @requires_sandbox
@@ -535,33 +949,31 @@ class SandboxOnTest(Project):
         super().setUp()
         self.configure(sandbox="on")
 
-    def verdict(self, line):
+    def verdict(self, line, setup=None):
         """The stage, and the kept output, for one command `line`."""
-        self.configure(commands=[command("probe", line)])
+        self.configure(commands=[command("probe", line)],
+                       setup=[] if setup is None else setup)
         if not hasattr(self, "a"):
             self.make_branch({"src/thing.py": "THING = 1\n"})
         else:
-            data = core.load(self.backlog)
-            obj = dict(core.get_item(data, self.a)["factory"])
-            obj.update(stage="verify", stageSince=at(NOW), attempts={})
-            obj.pop("rework", None)
-            obj.pop("verify", None)
-            core.set_factory(data, self.a, obj)
-            core.save(self.backlog, data)
+            self.back_to_verify()
         self.tick()
         obj = self.factory_obj()
         return obj["stage"], obj["verify"]["commands"][-1].get("output", "")
 
-    def test_a_write_in_the_checkout_works_and_home_is_the_items(self):
-        home = str(self.paths()["home"])
+    def test_a_write_in_the_checkout_works_and_home_is_the_passes(self):
+        verify_dir = shlex.quote(str(self.paths()["verify"]))
         stage, _ = self.verdict("echo in-the-log && echo made > made.txt && test -f made.txt && "
-                                f"test \"$HOME\" = {shlex.quote(home)} && "
+                                f"case \"$HOME\" in {verify_dir}/*/home) ;; *) exit 9;; esac && "
                                 "echo x > \"$HOME/h\" && echo y > \"$TMPDIR/t\"")
         self.assertEqual(stage, "review")
         self.assertEqual(self.factory_obj()["verify"]["sandbox"], "on")
-        profile = (self.run_dir() / verify.PROFILE_NAME).read_text()
+        profiles = list(self.run_dir().glob("verify.*.sb"))
+        self.assertEqual(len(profiles), 1)
+        profile = profiles[0].read_text()
         self.assertIn("(deny file-write*)", profile)
         self.assertIn(f'(subpath "{self.root}")', profile)
+        self.assertIn(str(self.last_pass()["checkout"]), profile)
         # The run folder is inside the hidden main repository: sandbox-exec
         # read the profile before applying it, and the log still got the output.
         self.assertIn("in-the-log", (self.run_dir() / verify.LOG_NAME).read_text())
@@ -573,10 +985,12 @@ class SandboxOnTest(Project):
         self.assertIn("Operation not permitted", output)
         self.assertFalse(target.exists())
 
-    def test_the_items_meta_and_repo_cannot_be_written(self):
+    def test_the_items_meta_repo_home_and_verify_folder_cannot_be_written(self):
         p = self.paths()
-        p["repo"].mkdir(parents=True, exist_ok=True)
-        for target in (p["meta"], p["repo"] / "planted"):
+        for folder in (p["repo"], p["home"]):
+            folder.mkdir(parents=True, exist_ok=True)
+        for target in (p["meta"], p["repo"] / "planted", p["home"] / "planted",
+                       p["verify"] / "planted"):
             with self.subTest(target=target.name):
                 stage, output = self.verdict(f"echo x > {shlex.quote(str(target))}")
                 self.assertEqual(stage, "build")
@@ -603,8 +1017,8 @@ class SandboxOnTest(Project):
                 self.assertIn("Operation not permitted", output)
 
     def test_a_setup_command_cannot_read_the_main_repository_either(self):
-        self.configure(setup=[command("peek", f"cat {shlex.quote(str(self.root / 'README.md'))}")])
-        stage, output = self.verdict("true")
+        readme = shlex.quote(str(self.root / "README.md"))
+        stage, output = self.verdict("true", setup=[command("peek", f"cat {readme}")])
         self.assertEqual(stage, "build")
         self.assertEqual(self.factory_obj()["verify"]["commands"][0]["name"], "setup:peek")
         self.assertIn("Operation not permitted", output)
@@ -722,6 +1136,8 @@ class ValidateTest(unittest.TestCase):
             passed=False, failed=failed,
             commands=[{"name": "unit", "exit": 2, "seconds": 1, "output": "no\n"}])), [])
         self.assertEqual(self.problems(self.result(baseTests="fail")), [])
+        self.assertEqual(self.problems(self.result(baseTests="fail", baseIncomplete="why",
+                                                   leftovers=["BL-001/verify/x: busy"])), [])
 
     def test_a_head_that_is_not_the_rows(self):
         self.assertEqual(self.problems(self.result(head="c" * 40)),
@@ -738,30 +1154,44 @@ class ValidateTest(unittest.TestCase):
                     self.result(passed=False),
                     self.result(baseTests="maybe"),
                     self.result(passed=False, baseTests="pass",
-                                failed={"name": "unit", "exit": 1, "output": ""})):
+                                failed={"name": "unit", "exit": 1, "output": ""}),
+                    self.result(baseTests="pass", baseIncomplete="why"),
+                    self.result(baseIncomplete="why"),
+                    self.result(baseTests="fail", baseIncomplete="x" * 301),
+                    self.result(leftovers=[]), self.result(leftovers=["x"] * 21),
+                    self.result(leftovers=[3])):
             with self.subTest(bad=bad):
                 self.assertNotEqual(self.problems(bad), [])
 
 
 class HiddenTest(Project):
     def test_the_list_names_what_a_command_must_not_read(self):
+        self.make_branch({"src/thing.py": "THING = 1\n"})
         p = self.paths()
-        p["dir"].mkdir(parents=True)
+        p["home"].mkdir(parents=True)
+        p["repo"].mkdir()
+        p["meta"].write_text("{}")
+        build_tmp = ws.ensure_tmp(self.backlog, "BL-001")
+        old = ws.new_pass(self.backlog, self.item(), self.head)
         (p["dir"].parent / "BL-002").mkdir()
         (self.work / "ffff0000").mkdir()
-        mine = ws.ensure_tmp(self.backlog, "BL-001")
-        other_tmp = mine.parent / "0123456789ab"
+        other_tmp = build_tmp.parent / "0123456789ab"
         other_tmp.mkdir()
+        mine = ws.new_pass(self.backlog, self.item(), self.head)
+        self.assertFalse(old["dir"].exists())           # the new pass cleared it
+        stray = p["verify"] / "stray"
+        stray.mkdir()
         cfg = store.load_config(self.backlog)
         cfg["stages"]["verify"]["hide"] = ["~/private"]
-        found = verify.hidden_paths(self.backlog, "BL-001", cfg, self.root)
-        home = ws._real_home()
+        found = verify.hidden_paths(self.backlog, "BL-001", cfg, self.root, mine)
+        home = ws.real_home()
         for path in (os.path.join(home, ".ssh"), os.path.join(home, "private"),
-                     str(self.root), str(p["repo"]), str(p["meta"]),
-                     str(p["dir"].parent / "BL-002"), str(self.work / "ffff0000"),
-                     str(other_tmp)):
+                     str(self.root), str(p["repo"]), str(p["meta"]), str(p["home"]),
+                     str(stray), str(p["dir"].parent / "BL-002"), str(self.work / "ffff0000"),
+                     str(other_tmp), str(build_tmp)):
             self.assertIn(path, found)
-        for path in (p["verify"], p["home"], mine, p["dir"], p["dir"].parent):
+        for path in (mine["checkout"], mine["home"], mine["tmp"], mine["dir"], p["verify"],
+                     p["dir"], p["dir"].parent):
             self.assertNotIn(str(path), found)
 
 
