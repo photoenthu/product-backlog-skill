@@ -149,9 +149,23 @@ class PathClassTest(unittest.TestCase):
         # Under testPaths, but not a test file by its own name: a person merges.
         for path in ("tests/conftest.py", "tests/__init__.py", "tests/pytest.ini",
                      "tests/fixtures/loader.py", "tests/run_all.sh", "tests/Test_a.py",
-                     "tests/helpers.py", "tests/data/x.json", "spec/support.js"):
+                     "tests/helpers.py", "tests/data/x.json", "spec/support.js",
+                     # A test's name, but configuration or data, not code.
+                     "tests/setup_test.cfg", "tests/pytest_test.ini", "tests/a.test.config.js",
+                     "tests/openapi.spec.yaml", "tests/fixtures/x_test.json",
+                     "tests/a_test.PY", "tests/a_test", "tests/vitest.config.test.ts"):
             with self.subTest(path=path):
                 self.assertIsNone(merge.path_class(path, "A", cfg))
+        for path in ("tests/a_test.mjs", "tests/a_test.cjs", "tests/a.test.tsx",
+                     "tests/a.spec.jsx", "tests/a_test.rs", "tests/a_test.java",
+                     "tests/a_test.kt", "tests/a_test.swift", "tests/a_test.c",
+                     "tests/a_test.cc", "tests/a_test.cpp", "tests/a_test.cs",
+                     "tests/a_test.php", "tests/a_test.sh"):
+            with self.subTest(path=path):
+                self.assertEqual(merge.path_class(path, "A", cfg), "tests")
+        self.assertEqual(merge.CODE_EXTENSIONS, (
+            ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rs", ".rb", ".java",
+            ".kt", ".swift", ".c", ".cc", ".cpp", ".cs", ".php", ".sh"))
         # A test file by its name, outside testPaths, is not the class either.
         cfg["stages"]["verify"]["testPaths"] = ["tests/**"]
         self.assertIsNone(merge.path_class("src/a.test.js", "A", cfg))
@@ -657,7 +671,14 @@ class ViewTest(Gh):
         for entry in (None, "x", 5, [], {}, {"name": "x"}, {"__typename": "Other", "state": "SUCCESS"},
                       {"state": "SUCCESS", "conclusion": "SUCCESS"},
                       {"__typename": "StatusContext", "conclusion": "SUCCESS"},
-                      {"__typename": "CheckRun", "state": "SUCCESS"}):
+                      {"__typename": "CheckRun", "state": "SUCCESS"},
+                      # Mixed keys are unknown, whatever the __typename says.
+                      {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS",
+                       "state": "FAILURE"},
+                      {"__typename": "CheckRun", "conclusion": "SUCCESS", "state": "SUCCESS"},
+                      {"__typename": "StatusContext", "state": "SUCCESS",
+                       "status": "COMPLETED"},
+                      {"__typename": "StatusContext", "state": "SUCCESS", "conclusion": None}):
             with self.subTest(entry=entry):
                 self.assertEqual(merge._check(entry), "unknown")
         self.assertEqual(merge.PASSED_CONCLUSIONS, ("SUCCESS", "NEUTRAL", "SKIPPED"))
@@ -697,7 +718,8 @@ class GhClassTest(unittest.TestCase):
                      "API rate limit exceeded for user ID 1. (HTTP 403)",
                      "You have exceeded a secondary rate limit.",
                      "GraphQL: was submitted too quickly (createPullRequest)",
-                     "HTTP 504: Gateway Timeout", "HTTP 500", "503 Service Unavailable"]
+                     "HTTP 504: Gateway Timeout", "HTTP 500", "503 Service Unavailable",
+                     "HTTP 429: Too Many Requests", "too many requests"]
         refused = ["Pull request o/r#5 is not mergeable: the merge commit cannot be cleanly "
                    "created.",
                    "GraphQL: Base branch was modified. Review and try the merge again. "
@@ -713,7 +735,11 @@ class GhClassTest(unittest.TestCase):
                    "GraphQL: Pull Request is still a draft (mergePullRequest)",
                    "GraphQL: Could not resolve to a PullRequest with the number of 5. "
                    "(repository.pullRequest)",
-                   "HTTP 422: Validation Failed", "protected branch hook declined"]
+                   "HTTP 422: Validation Failed", "protected branch hook declined",
+                   # An answer whose words name a time-out or a limit is still an answer.
+                   'GraphQL: Required status check "e2e-timeout" is expected. '
+                   "(mergePullRequest)",
+                   'GraphQL: Required status check "rate limit" is expected.']
         unclear = ["something new happened", "GraphQL: The thing went sideways"]
         for texts, expected in ((transient, "transient"), (refused, "refused"),
                                 (unclear, "unclear")):
@@ -722,6 +748,23 @@ class GhClassTest(unittest.TestCase):
                     self.assertEqual(merge.gh_class(fgit.GhError("other", text)), expected)
         for kind in ("network", "timeout", "auth", "missing"):
             self.assertEqual(merge.gh_class(fgit.GhError(kind, "not mergeable")), "transient")
+
+    def test_what_says_github_is_down_as_a_whole(self):
+        down = ["HTTP 502: Bad Gateway", "HTTP 503", "504 Gateway Time-out",
+                "HTTP 429: Too Many Requests", "API rate limit exceeded (HTTP 403)",
+                "You have exceeded a secondary rate limit", "was submitted too quickly"]
+        one = ["HTTP 500", "GraphQL: Something went wrong while executing your query",
+               "unexpected EOF", "timed out waiting", "something new happened"]
+        for text in down:
+            with self.subTest(text=text):
+                self.assertTrue(merge.github_down(fgit.GhError("other", text)))
+        for text in one:
+            with self.subTest(text=text):
+                self.assertFalse(merge.github_down(fgit.GhError("other", text)))
+        for kind, expected in (("network", True), ("auth", True), ("missing", True),
+                               ("timeout", False)):
+            self.assertEqual(merge.github_down(fgit.GhError(kind, "x")), expected)
+        self.assertEqual(merge.MERGE_RETRIES, 5)
 
 
 class DecideTest(unittest.TestCase):
@@ -852,8 +895,8 @@ class DecideTest(unittest.TestCase):
         got = self.decide(it, s=s, now=later)
         self.assertEqual(got["do"], "merge")
         self.assertEqual(got["pr"]["noChecks"], {"head": C2, "at": at(NOW)})
-        # Not settled: opened less than NO_CHECKS_SETTLE_MINUTES ago.
-        self.assertEqual(merge.NO_CHECKS_SETTLE_MINUTES, 10)
+        # Not settled: opened less than SETTLE_MINUTES ago.
+        self.assertEqual(merge.SETTLE_MINUTES, 10)
         young = item(pr=dict(first["pr"], since=at(later - timedelta(minutes=9))))
         self.assertEqual(self.decide(young, s=s, now=later), {"do": "nothing"})
         settled = item(pr=dict(first["pr"], since=at(later - timedelta(minutes=10))))
@@ -878,6 +921,26 @@ class DecideTest(unittest.TestCase):
             got = self.decide(s=seen(mergeable=mergeable))
             self.assertEqual(got["do"], "note")
             self.assertEqual(got["pr"]["who"], "factory")
+
+    def test_nothing_merges_before_the_pull_request_has_settled(self):
+        for minutes, expected in ((9, "nothing"), (10, "merge"), (30, "merge")):
+            with self.subTest(minutes=minutes):
+                pr = open_pr(since=at(NOW - timedelta(minutes=minutes)), seen=SEEN_PASSED)
+                self.assertEqual(self.decide(item(pr=pr))["do"], expected)
+        young = item(pr=open_pr(since=at(NOW - timedelta(minutes=2)), seen=SEEN_PASSED))
+        self.assertFalse(self.decide(young, cfg=config(merge_mode="report"))["pr"]["wouldMerge"])
+
+    def test_this_tick_is_this_tick_on_a_clock_with_microseconds(self):
+        now = NOW.replace(microsecond=412345)
+        asked = item(pr=open_pr(mergeAsked={"head": C2, "at": at(now)}, seen=SEEN_PASSED))
+        self.assertEqual(self.decide(asked, now=now), {"do": "nothing"})
+        first = self.decide(s=seen(checks="none"), now=now)
+        self.assertEqual(first["pr"]["noChecks"], {"head": C2, "at": at(now)})
+        again = self.decide(item(pr=first["pr"]), s=seen(checks="none"), now=now)
+        self.assertNotEqual(again["do"], "merge")
+        later = now + timedelta(seconds=1)
+        self.assertEqual(self.decide(item(pr=first["pr"]), s=seen(checks="none"),
+                                     now=later)["do"], "merge")
 
     def test_a_merge_asked_this_tick_is_not_asked_again(self):
         it = item(pr=open_pr(mergeAsked={"head": C2, "at": at(NOW)}, seen=SEEN_PASSED))
@@ -981,6 +1044,9 @@ class Project(Gh):
         return core.get_item(core.load(self.backlog), "BL-001")
 
     def step(self, now=NOW, cfg=None):
+        """One step with `cfg`, which is also the config on disk (the intent's
+        save reads it again)."""
+        store.save_config(self.backlog, cfg or self.cfg)
         return merge.tick_step(self.backlog, cfg or self.cfg, self.state, now)
 
     def opening(self):
@@ -1228,6 +1294,43 @@ class StepOpenTest(Project):
         self.held("branch-exists")
         self.assertEqual(self.remote_head("refs/heads/" + BRANCH), theirs)
         self.assertEqual(self.calls(), [])
+
+    def held_with_a_number(self, why):
+        self.set_row(pr={"state": "local", "since": at(NOW), "branch": BRANCH, "number": 5,
+                         "url": URL, "head": self.base, "who": "operator", "why": why})
+
+    def test_a_held_row_with_a_pull_request_learns_it_was_merged_or_closed(self):
+        for why in (["taken-over"], ["branch-exists"], ["tip-moved"]):
+            with self.subTest(why=why):
+                self.held_with_a_number(why)
+                self.fake({"pr view": self.answer(state="OPEN")})
+                before = self.row()
+                self.assertEqual(self.step(), {"events": [], "lines": []})
+                self.assertEqual(self.row(), before)
+                self.replan({"pr view": self.answer(state="MERGED")})
+                out = self.step(NOW + timedelta(minutes=10))
+                row = self.row()
+                self.assertEqual((row["status"], row["factory"]["stage"]), ("shipped", "done"))
+                self.assertIn(["pr-merged", {"item": "BL-001", "number": 5, "by": "operator"}],
+                              out["events"])
+                self.assertEqual([c["key"] for c in self.calls()], ["pr view", "pr view"])
+                self.assertIsNone(self.remote_head("refs/heads/" + BRANCH))
+                data = core.load(self.backlog)
+                core.edit_item(data, "BL-001", status="pending")
+                core.save(self.backlog, data)
+                self.git("branch", "-f", BRANCH, self.head)
+        self.held_with_a_number(["taken-over"])
+        self.fake({"pr view": self.answer(state="CLOSED")})
+        self.step()
+        self.assertEqual(self.row()["factory"]["stage"], "parked")
+
+    def test_a_local_row_with_a_pull_request_is_watched_while_build_is_off(self):
+        self.set_row(pr={"state": "local", "since": at(NOW), "branch": BRANCH, "number": 5,
+                         "url": URL, "head": self.base})
+        self.fake({"pr view": self.answer(state="MERGED")})
+        self.step(cfg=config(merge_mode="off", build_mode="off"))
+        self.assertEqual(self.row()["status"], "shipped")
+        self.assertEqual([c["key"] for c in self.calls()], ["pr view"])
 
     def test_a_branch_someone_moved_after_the_last_push_is_taken_over(self):
         theirs = plumbed_commit(self.root, self.head, {"docs/theirs.md": "x\n"})
@@ -1523,6 +1626,98 @@ class StepWatchTest(Project):
         self.assertEqual(len(self.merges()), 2)
         self.assertIn(["pr-merge-asked", {"item": "BL-001", "number": 5}], out["events"])
         self.assertIsNone(self.state["mergeError"])
+
+    def test_the_config_as_it_is_now_decides_the_intent(self):
+        for name, change in (("merge off", lambda c: c["stages"]["merge"].update(mode="off")),
+                             ("docs no longer auto", lambda c: c["merge"].update(auto=[]))):
+            with self.subTest(case=name):
+                cfg = config(merge_mode="on")
+                self.fake({"pr view": self.answer()})
+                real = merge.view
+
+                def changed(*args, **kwargs):
+                    found = real(*args, **kwargs)
+                    now = copy.deepcopy(cfg)
+                    change(now)
+                    store.save_config(self.backlog, now)
+                    return found
+
+                with mock.patch.object(merge, "view", changed):
+                    out = self.step(cfg=cfg)
+                self.assertEqual(self.merges(), [])
+                self.assertNotIn("mergeAsked", self.row()["factory"]["pr"])
+                self.assertFalse(any(e[0] == "pr-merge-asked" for e in out["events"]))
+
+    def younger(self):
+        """A second item at merge, younger than BL-001, ready to merge too."""
+        data = core.load(self.backlog)
+        other = core.add_item(data, name="Another", description="Another.")["id"]
+        core.set_factory(data, other, dict(core.get_item(data, "BL-001")["factory"],
+                                           stageSince=at(NOW - timedelta(minutes=5)),
+                                           pr=open_pr(head=self.head, number=6)))
+        core.save(self.backlog, data)
+        return other
+
+    def test_a_failure_of_one_merge_does_not_hold_up_the_younger_items(self):
+        cfg = config(merge_mode="on")
+        self.younger()
+        self.fake({"pr view": self.answer(),
+                   "pr merge": [{"err": "GraphQL: Something went wrong\n", "code": 1}, {}]})
+        self.step(cfg=cfg)
+        merges = self.merges()
+        self.assertEqual([m[2] for m in merges], ["5", "6"])
+        self.assertIn("BL-001: GraphQL: Something went wrong", self.state["mergeError"]["reason"])
+        self.assertEqual(self.state["mergeRetries"], {"BL-001": 1})
+
+    def test_github_down_on_a_merge_ends_the_step(self):
+        cfg = config(merge_mode="on")
+        self.younger()
+        self.fake({"pr view": self.answer(),
+                   "pr merge": {"err": "HTTP 503: Service Unavailable\n", "code": 1}})
+        self.step(cfg=cfg)
+        self.assertEqual([m[2] for m in self.merges()], ["5"])
+        self.assertEqual(len([c for c in self.calls() if c["key"] == "pr view"]), 1)
+
+    def test_a_transient_merge_failure_is_refused_after_the_retries(self):
+        cfg = config(merge_mode="on")
+        self.fake({"pr view": self.answer(),
+                   "pr merge": {"err": "GraphQL: Something went wrong\n", "code": 1}})
+        for n in range(merge.MERGE_RETRIES):
+            self.step(NOW + timedelta(minutes=10 * n), cfg=cfg)
+            self.assertEqual(self.row()["factory"]["pr"]["why"], [])
+            self.assertEqual(self.state["mergeRetries"], {"BL-001": n + 1})
+        out = self.step(NOW + timedelta(minutes=10 * merge.MERGE_RETRIES), cfg=cfg)
+        pr = self.row()["factory"]["pr"]
+        self.assertEqual((pr["who"], pr["why"]), ("operator", ["refused"]))
+        self.assertTrue(any(e[0] == "pr-refused" for e in out["events"]))
+        self.assertEqual(self.state["mergeRetries"], {})
+        self.assertEqual(len(self.merges()), merge.MERGE_RETRIES + 1)
+
+    def test_a_clean_reading_forgets_the_failures(self):
+        cfg = config(merge_mode="on")
+        for text, key in (("GraphQL: Something went wrong", "mergeRetries"),
+                          ("something new happened", "mergeUnclear")):
+            with self.subTest(text=text):
+                self.set_row(pr=open_pr(head=self.head))
+                self.fake({"pr view": [self.answer(), self.answer(checks=[dict(
+                    PASSING, status="IN_PROGRESS", conclusion=None)]), self.answer()],
+                    "pr merge": {"err": text + "\n", "code": 1}})
+                self.step(cfg=cfg)
+                self.assertIn("BL-001", self.state[key])
+                self.step(NOW + timedelta(minutes=10), cfg=cfg)        # pending: clean
+                self.assertEqual(self.state[key], {})
+                self.step(NOW + timedelta(minutes=20), cfg=cfg)        # fails again
+                self.assertEqual(self.row()["factory"]["pr"]["why"], [])
+                self.assertIn("BL-001", self.state[key])
+                self.state[key] = {}
+
+    def test_a_refusal_that_names_a_time_out_is_refused_at_once(self):
+        cfg = config(merge_mode="on")
+        self.fake({"pr view": self.answer(),
+                   "pr merge": {"err": 'GraphQL: Required status check "e2e-timeout" is '
+                                       "expected. (mergePullRequest)\n", "code": 1}})
+        self.step(cfg=cfg)
+        self.assertEqual(self.row()["factory"]["pr"]["why"], ["refused"])
 
     def test_a_merge_failure_not_understood_is_refused_when_it_repeats(self):
         cfg = config(merge_mode="on")

@@ -810,17 +810,22 @@ text above, the item holds.
     decision, which may ask again: `--match-head-commit` keeps that safe. A merge call that
     fails after the intent was saved leaves it, and the next tick clears it the same way.
 25. **A check passes by allow-list.** `SUCCESS`, `NEUTRAL` and `SKIPPED` pass, and so does a
-    status whose state is `SUCCESS`. The known in-progress values wait. Any other value, or
-    an entry of any other shape, makes the checks `unknown`. `unknown` never merges: it
+    status whose state is `SUCCESS`. The known in-progress values wait. Any other value, an
+    entry that carries the keys of both shapes (a check run's `status` or `conclusion` and a
+    status's `state`), with or without `__typename`, or an entry of any other shape, makes
+    the checks `unknown`. `unknown` never merges: it
     waits like a pending check, and after `merge.checksWaitMinutes` the pull request is a
     person's (`checks-unknown`), with the check and its value on the row.
 26. **The launcher merges only a pull request it opened, where it opened it.** The base the
     pull request was opened against is kept as `pr.base`. A pull request whose base is not
     `pr.base`, that comes from another repository, or that is a draft, is taken over. A
     pull request from another repository is never adopted by `gh pr list`.
-27. **No checks is merged only when it is settled.** The pull request must be open at least
-    10 minutes, and two readings in two ticks must show no checks on the same head
-    (`pr.noChecks` keeps the first). If the head's tree holds a workflow file
+27. **Nothing merges before the pull request has settled.** Every merge, passed checks
+    included, waits until the pull request has been open `SETTLE_MINUTES` (10). No checks
+    needs more on top of that: two readings in two ticks must show no checks on the same
+    head (`pr.noChecks` keeps the first). "In this tick" is to the whole second, as the row
+    stores a time: an intent or a reading saved in this tick is not taken for an earlier
+    one. If the head's tree holds a workflow file
     (`.github/workflows/*.yml` or `*.yaml`), no checks waits like a pending check, and
     then the pull request is a person's (`checks-missing`).
 28. **Text in a pull request is made safe in full.** `&` is written `&amp;` first, so no
@@ -830,20 +835,33 @@ text above, the item holds.
 29. **A base that moved is a person's to merge.** When the base branch's tip is not the
     commit the build started from, the merged tree was never verified, so the reason is
     `base-moved`. A later sub-project may verify again on the new base instead.
-30. **A gh failure is sorted by what it says.** A 5xx, a rate limit or "something went
-    wrong" is transient: a merge is asked again on a later tick, and a read ends the step
-    for the tick. Only an answer about the pull request (not mergeable, a required check
-    or review, a protected branch, a rule, a draft) makes a merge `refused`. A merge
-    failure nobody can classify is transient the first time and `refused` when it comes
-    again on a later tick. On a read it is always transient.
+30. **A gh failure is sorted by what it says.** An answer about the pull request (not
+    mergeable, a required check or review, a protected branch, a rule, a draft) is read
+    first, so a check named `e2e-timeout` is still an answer. Then a 5xx, a 429, a rate
+    limit or "something went wrong" is transient. Any other 4xx is an answer. Only an
+    answer makes a merge `refused` at once. A transient merge failure is asked again on a
+    later tick, at most `MERGE_RETRIES` (5) times in a row (`state.mergeRetries`); the
+    next one is `refused`. A merge failure nobody can classify is transient the first time
+    and `refused` when it comes again on a later tick (`state.mergeUnclear`). Both counts
+    are forgotten after a clean reading of that pull request (a reading that does not
+    decide to merge, or a merge call that succeeds) and when the item leaves `merge`. A
+    merge failure ends the step only when it says GitHub is down as a whole
+    (`github_down`: a network failure, a login, no `gh`, a 502, 503 or 504, a 429 or a rate
+    limit). Any other is that item's: it goes into `mergeError` and the step goes on with
+    the younger items. On a read, anything that is not an answer ends the step.
 31. **A push the row cannot make is the operator's, once.** A branch tip that is not the
     reviewed head is `tip-moved`. A branch of that name that is already on GitHub, when
     the row has pushed nothing, is `branch-exists`; one moved since the last push is
     `taken-over`. The row says so, and the launcher does not try again until a rebuild.
+    A held row that has a pull request is still viewed each tick, for its merge and its
+    close only, and so is a local row with one while build is not `on`.
 32. **The class `tests` is a new test file by its own name.** It is an added file under
     `stages.verify.testPaths` whose last segment matches `test_*.py`, `*_test.*`,
-    `*.test.*` or `*.spec.*`. A `conftest.py`, an `__init__.py`, a runner, a tool's
-    configuration or a fixture loader is not.
+    `*.test.*` or `*.spec.*` and ends in a code extension, case as written: `.py .js .mjs
+    .cjs .ts .tsx .jsx .go .rs .rb .java .kt .swift .c .cc .cpp .cs .php .sh`
+    (`CODE_EXTENSIONS`). A name with `.config.` in it is configuration. A `conftest.py`, an
+    `__init__.py`, a runner, a fixture or a data file (`x_test.json`, `openapi.spec.yaml`)
+    is not.
 33. **Local `main` that was not brought up to date stays marked behind.** Another branch
     checked out, `git.sync` off, a stop or a failure after a merge all leave `mainBehind`
     set, and a later tick tries again.

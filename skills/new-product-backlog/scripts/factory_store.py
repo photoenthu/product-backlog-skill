@@ -211,12 +211,14 @@ EMPTY_STATE = {
     "mergeError": None,        # {"reason", "since"}: the last failure to reach the remote
     "sweepNoted": [],          # the work-folder sweep's problems already logged
     "mergeUnclear": {},        # {item id: text}: a gh pr merge failure not yet understood
+    "mergeRetries": {},        # {item id: n}: gh pr merge failures GitHub could not answer
     # {stage: {"check", "detail", "since", "seen", "item"}}: a stage whose
     # prepare said not now, set aside for its tick. `since` is when the reason
     # began, `seen` when a prepare last gave it. Cleared when its prepare
     # returns, or when the stage is switched off or has no item left.
     "notNow": {},
 }
+RETRIES_HIGH = 100              # mergeRetries: a count above this is not one
 RESET_NOTE = "setAside"        # load_state(strict=True): the name a damaged file was set aside as
 
 
@@ -921,6 +923,11 @@ def load_state(backlog_path, strict: bool = False) -> dict:
             isinstance(k, str) and core.ID_RE.fullmatch(k) and isinstance(v, str) and v
             for k, v in unclear.items())):
         state["mergeUnclear"] = {}
+    retries = state["mergeRetries"]
+    if not (isinstance(retries, dict) and all(
+            isinstance(k, str) and core.ID_RE.fullmatch(k) and _whole(v, 1, RETRIES_HIGH)
+            for k, v in retries.items())):
+        state["mergeRetries"] = {}
     error = state["mergeError"]
     if not (isinstance(error, dict) and isinstance(error.get("reason"), str)
             and isinstance(error.get("since"), str)):

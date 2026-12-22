@@ -43,12 +43,13 @@ No network call (a push, a fetch, gh) is made while the write lock is held:
 each row write takes core.write_lock once, outermost, after the call, and
 first checks that the item is still at merge since the same moment. A row
 that moved meanwhile is left as it is. A failure to reach GitHub or the
-remote (TRANSPORT, and what gh_class calls transient or does not
-understand when reading) changes no row, is recorded as state["mergeError"]
-with one merge-failed event when its reason changes, and ends the step; it
-is never an attempt. Any other git or gh failure belongs to its item: the
-item is left as it is, the reason is recorded the same way, and the step
-goes on with the next item. A step that met no failure clears mergeError.
+remote (TRANSPORT, what gh_class calls transient or does not understand
+when reading, and a merge call's failure that github_down names) changes
+no row, is recorded as state["mergeError"] with one merge-failed event when
+its reason changes, and ends the step; it is never an attempt. Any other
+git or gh failure belongs to its item: the item is left as it is, the
+reason is recorded the same way, and the step goes on with the next item.
+A step that met no failure clears mergeError.
 
 This module must not import factory.py at load (factory.py imports it); it
 takes _entered, _merged and _parked from it inside the functions that need
@@ -78,9 +79,12 @@ import factory_workspace as ws
 UNCLASSED = "(none)"            # build.classes for a path in no class: never a class name
 TESTS_CLASS = "tests"
 # The class tests is an added file under testPaths whose own name says it is
-# a test (matched on the last segment, case as written): not a conftest.py,
-# an __init__.py, a runner, a tool's configuration or a fixture loader.
+# a test (matched on the last segment, case as written) and ends in a code
+# extension: not a conftest.py, an __init__.py, a runner, a tool's
+# configuration (a name with ".config." in it), a fixture or a data file.
 TEST_NAMES = ("test_*.py", "*_test.*", "*.test.*", "*.spec.*")
+CODE_EXTENSIONS = (".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rs", ".rb",
+                   ".java", ".kt", ".swift", ".c", ".cc", ".cpp", ".cs", ".php", ".sh")
 GATES = core.PR_REASONS[:10]    # mode ... review: what gates() can say
 # Once said, kept for as long as the pull request is open.
 STICKY = ("checks-missing", "checks-unknown", "checks-timeout", "refused")
@@ -88,12 +92,13 @@ STICKY = ("checks-missing", "checks-unknown", "checks-timeout", "refused")
 HELD_LOCAL = ("tip-moved", "branch-exists", "taken-over")
 TRANSPORT = ("network", "timeout", "auth", "missing")   # not the item's fault: mergeError
 STEP_ITEMS = 10                 # items at merge looked at in one step, oldest first
-NO_CHECKS_SETTLE_MINUTES = 10   # a pull request with no checks is this old before a merge
+SETTLE_MINUTES = 10             # a pull request is this old before any merge
+MERGE_RETRIES = 5               # merge calls GitHub could not answer, then refused
 WORKFLOWS = ".github/workflows"
 TITLE_MAX = 120
 BODY_MAX = 60_000
 NAME_MAX = 100                  # a check's or a command's name, a door's name, in the text
-ZWSP = "​"                 # breaks a mention, a reference and a link
+ZWSP = "\u200b"                 # breaks a mention, a reference and a link
 GH_TIMEOUT = 60
 MERGE_TIMEOUT = 120
 LEFT_MAX = 20                   # workspace-leftover lines in one event
@@ -122,20 +127,30 @@ LINE_STARTS = ("## ", "- ", "Summary: ", "Verdict: ", "Reason: ", "Verification 
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 # git's words for a push the remote branch's position refused.
 _NOT_FAST_FORWARD = re.compile(r"\((fetch first|non-fast-forward|stale info)\)")
-# gh's failures, by what it said. Transient: GitHub could not answer now.
-_GH_TRANSIENT = re.compile(
-    r"\bHTTP 5\d\d\b|\b5\d\d (Bad Gateway|Service Unavailable|Gateway Time-?out|"
-    r"Internal Server Error)|something went wrong|rate limit|abuse detection|"
-    r"submitted too quickly|try again later|timed out|timeout|unexpected EOF", re.I)
-# An answer about this pull request.
-_GH_REFUSED = re.compile(
+# gh's failures, by what it said, read in this order (gh_class). An answer
+# about this pull request, first: its words may name a time-out or a limit.
+_GH_ANSWER = re.compile(
     r"not mergeable|merge conflict|required status check|status checks? (is|are) "
     r"(required|expected)|review(s)? (is |are )?required|approving review|changes requested|"
     r"protected branch|branch protection|repository rule|rule violation|"
     r"(base|head) branch was modified|head (commit|sha|ref)\b.*(match|modified|changed)|"
     r"expected head|still a draft|is a draft|in draft|merge method|not allowed|not permitted|"
     r"base branch policy|already merged|merge queue|could not resolve to a pullrequest|"
-    r"no pull requests? found|hook declined|\bHTTP 4(0[0-9]|2[0-9])\b", re.I)
+    r"no pull requests? found|hook declined", re.I)
+# Transient: GitHub could not answer now.
+_GH_TRANSIENT = re.compile(
+    r"\bHTTP 5\d\d\b|\b5\d\d (Bad Gateway|Service Unavailable|Gateway Time-?out|"
+    r"Internal Server Error)|something went wrong|rate limit|abuse detection|"
+    r"submitted too quickly|try again later|timed out|timeout|unexpected EOF|"
+    r"\bHTTP 429\b|too many requests", re.I)
+# Any other 4xx is an answer.
+_GH_4XX = re.compile(r"\bHTTP 4\d\d\b", re.I)
+# GitHub as a whole is down or has stopped answering this account for now
+# (github_down): a gateway, an unavailable service, a rate limit.
+_GH_DOWN = re.compile(
+    r"\bHTTP 50[234]\b|Bad Gateway|Service Unavailable|Gateway Time-?out|rate limit|"
+    r"\bHTTP 429\b|too many requests|abuse detection|submitted too quickly", re.I)
+DOWN_KINDS = ("network", "auth", "missing")     # no GitHub, no account, no gh
 
 
 class TipMoved(fgit.GitError):
@@ -191,13 +206,14 @@ def _reading(value):
 
 def _test_file(path) -> bool:
     name = path.rsplit("/", 1)[-1] if isinstance(path, str) else ""
-    return any(fnmatch.fnmatchcase(name, pattern) for pattern in TEST_NAMES)
+    return (any(fnmatch.fnmatchcase(name, pattern) for pattern in TEST_NAMES)
+            and name.endswith(CODE_EXTENSIONS) and ".config." not in name)
 
 
 def path_class(path, status, cfg) -> str | None:
     """The auto-merge class of one changed path: `tests` for a file the
     change adds (status "A") under stages.verify.testPaths whose own name
-    is a test file's (TEST_NAMES); else the first class of merge.classes
+    is a test file's (TEST_NAMES, CODE_EXTENSIONS); else the first class of merge.classes
     one of whose patterns matches; else None. A test that existed and
     changed is never `tests`."""
     if status == "A" and _test_file(path) and any(
@@ -453,14 +469,31 @@ def body(item) -> str:
 
 def gh_class(error) -> str:
     """`transient` (GitHub could not answer now: a transport kind, a 5xx, a
-    rate limit, "something went wrong"), `refused` (an answer about this
-    pull request: not mergeable, a required check or review, a protected
-    branch, a rule, a draft, a head that moved, a 4xx), or `unclear`."""
-    if error.kind in TRANSPORT or _GH_TRANSIENT.search(error.text):
+    429 or a rate limit, "something went wrong"), `refused` (an answer
+    about this pull request: not mergeable, a required check or review, a
+    protected branch, a rule, a draft, a head that moved, any other 4xx),
+    or `unclear`. A transport kind is read first, then the answer's words,
+    then the transient ones, then the 4xx."""
+    if error.kind in TRANSPORT:
         return "transient"
-    if _GH_REFUSED.search(error.text):
+    if _GH_ANSWER.search(error.text):
         return "refused"
-    return "unclear"
+    if _GH_TRANSIENT.search(error.text):
+        return "transient"
+    return "refused" if _GH_4XX.search(error.text) else "unclear"
+
+
+def github_down(error) -> bool:
+    """Whether a gh failure says GitHub, the network or the account is
+    unavailable as a whole (a network failure, a login, no gh, a 502, 503
+    or 504, a 429 or a rate limit), so asking about the next pull request
+    would fail too. A time-out, a 500, "something went wrong" and what is
+    not understood may be this one pull request's: not down."""
+    if error.kind in DOWN_KINDS:
+        return True
+    if error.kind in TRANSPORT or _GH_ANSWER.search(error.text):
+        return False
+    return _GH_DOWN.search(error.text) is not None
 
 
 def _gh(args, timeout=GH_TIMEOUT, input=None) -> str:
@@ -728,13 +761,16 @@ def _check(entry) -> str:
     """`passed`, `failed`, `pending` or `unknown` for one entry of
     statusCheckRollup: a CheckRun (its status and conclusion) or a
     StatusContext (its state), by __typename or, without one, by its keys.
-    Only the values named here pass, fail or wait; any other value, and an
-    entry of any other shape, is unknown."""
+    Only the values named here pass, fail or wait; any other value, an
+    entry with the keys of both, and an entry of any other shape, is
+    unknown."""
     if not isinstance(entry, dict):
         return "unknown"
     kind = entry.get("__typename")
     run = "status" in entry or "conclusion" in entry
     context = "state" in entry
+    if run and context:
+        return "unknown"                # both shapes at once: neither is believed
     if kind == "CheckRun" or (kind is None and run and not context):
         if not run:
             return "unknown"
@@ -832,23 +868,31 @@ def _no_checks(seen) -> bool:
     return seen["checks"] == "none" and seen.get("workflow") is False
 
 
+def _second(now):
+    """`now` to the whole second, as the row stores a time (store.iso): a
+    time saved in this tick then compares equal to it."""
+    return store.parse_iso(store.iso(now))
+
+
 def _ready(seen, pr, now) -> bool:
-    """GitHub says MERGEABLE, and the checks passed, or there are none: on
-    a second reading in a later tick of the same head (pr.noChecks, kept by
-    the first), with the pull request open NO_CHECKS_SETTLE_MINUTES."""
+    """GitHub says MERGEABLE, the pull request has been open SETTLE_MINUTES,
+    and the checks passed, or there are none: on a second reading in a
+    later tick of the same head (pr.noChecks, kept by the first)."""
+    now = _second(now)
     if seen["mergeable"] != "MERGEABLE":
+        return False
+    try:
+        opened = store.parse_iso(pr.get("since"))
+    except (TypeError, ValueError):
+        return False
+    if now - opened < timedelta(minutes=SETTLE_MINUTES):
         return False
     if seen["checks"] == "passed":
         return True
     if not _no_checks(seen):
         return False
     first, read_at = _reading(pr.get("noChecks"))
-    try:
-        opened = store.parse_iso(pr.get("since"))
-    except (TypeError, ValueError):
-        return False
-    return (first is not None and first["head"] == seen["head"] and read_at < now
-            and now - opened >= timedelta(minutes=NO_CHECKS_SETTLE_MINUTES))
+    return first is not None and first["head"] == seen["head"] and read_at < now
 
 
 def _watched(item, cfg, seen, now, pr) -> dict:
@@ -860,6 +904,7 @@ def _watched(item, cfg, seen, now, pr) -> dict:
     merge.checksWaitMinutes `checks-missing`, `checks-unknown` or
     `checks-timeout`), and in merge mode report whether the launcher would
     merge it now."""
+    now = _second(now)
     obj = _obj(item)
     built = _rec(obj, "build")
     record = dict(copy.deepcopy(pr), seen=_seen(seen))
@@ -918,7 +963,8 @@ def decide(item, cfg, seen, now) -> dict:
     and an older one is cleared; {"do": "merge", "pr": <the record to save
     with the intent>} when no reason stands and _ready; else {"do": "note",
     "pr": <the new record>}, or {"do": "nothing"} when the record would not
-    change."""
+    change. Times are compared to the whole second (_second)."""
+    now = _second(now)
     pr = _rec(_obj(item), "pr")
     asked, asked_at = _reading(pr.get("mergeAsked"))
     if seen["state"] == "MERGED":
@@ -1009,12 +1055,15 @@ class _Step:
         obj = item["factory"]
         pr = _rec(obj, "pr") or {"state": "local"}
         since = obj.get("stageSince")
+        number = pr.get("number")
         if pr.get("state") == "local":
+            if _whole(number) and number >= 1 and not self._pushes(pr):
+                self._watch_held(item, since, number)
+                return
             self._open(item, pr, since)
             return
         if pr.get("state") != "open":
             return
-        number = pr.get("number")
         if not (_whole(number) and number >= 1):
             raise fgit.GitError("other", "the open pull request's record has no number")
         repo = self.repo()
@@ -1022,12 +1071,31 @@ class _Step:
         if seen["checks"] == "none":
             seen["workflow"] = _workflows(self.root, seen["head"])
         decision = decide(item, self.cfg, seen, self.now)
-        if decision["do"] == "nothing":
-            return
         if decision["do"] == "merge":
             self._merge(item, since, repo, number, seen)
             return
+        self._forget(item["id"])        # a clean reading: what failed before has passed
+        if decision["do"] == "nothing":
+            return
         self._done(item, self._apply(item, since, decision, seen))
+
+    def _pushes(self, pr) -> bool:
+        """Whether _open would push this local record."""
+        return (store.stage_mode(self.cfg, "build") == "on"
+                and not any(reason in HELD_LOCAL for reason in pr.get("why") or []))
+
+    def _watch_held(self, item, since, number) -> None:
+        """A local record with a pull request that is not pushed (held for
+        the operator, or build not on): viewed for its merge or its close
+        only. No push, no edit, no merge call."""
+        seen = view(self.repo(), number)
+        if seen["state"] in ("MERGED", "CLOSED"):
+            self._done(item, self._apply(item, since, decide(item, self.cfg, seen, self.now),
+                                         seen))
+
+    def _forget(self, item_id) -> None:
+        for key in ("mergeRetries", "mergeUnclear"):
+            self.state.get(key, {}).pop(item_id, None)
 
     def _done(self, item, done) -> None:
         if done is None:
@@ -1043,10 +1111,8 @@ class _Step:
         """Push and open a local record, in build mode on, unless it is the
         operator's (HELD_LOCAL). A push the branch's position refused hands
         the row to the operator once."""
-        if store.stage_mode(self.cfg, "build") != "on":
+        if not self._pushes(pr):
             return                      # pushing needs build mode on, or the operator's button
-        if any(reason in HELD_LOCAL for reason in pr.get("why") or []):
-            return
         self.repo()
         try:
             facts = push_and_open(self.path, item, self.cfg)
@@ -1066,41 +1132,58 @@ class _Step:
         self.out["lines"].append(done["line"])
 
     def _merge(self, item, since, repo, number, seen) -> None:
-        """Save the intent, then ask GitHub to merge the head just seen. What
-        a failure means: refused (an answer), the operator's; transient,
-        the step ends and a later tick asks again (the intent is cleared by
-        its decision); not understood, the same the first time, refused when
-        it comes again on a later tick (state["mergeUnclear"])."""
+        """Save the intent, then ask GitHub to merge the head just seen,
+        with the merge method of the config the intent was judged under.
+        What a failure means: refused (an answer), the operator's; transient,
+        asked again on a later tick (the intent is cleared by its decision),
+        at most MERGE_RETRIES times in a row (state["mergeRetries"]), then
+        refused; not understood, the same the first time, refused when it
+        comes again on a later tick (state["mergeUnclear"]). A clean
+        reading of the pull request forgets both (_forget). A failure that
+        is not refused ends the step only when it says GitHub is down as a
+        whole (github_down); otherwise it is this item's problem and the
+        step goes on."""
         item_id = item["id"]
-        done = self._apply(item, since, {"do": "intend"}, seen)
+        intent = {"do": "intend"}
+        done = self._apply(item, since, intent, seen)
         if done is None:
-            return                      # the row is not as it was: no call
+            return                      # the row or the config is not as it was: no call
         self._done(item, done)
         if store.stopped(self.path) is not None:
             return                      # the intent stays; the next tick clears it
         try:
             fgit.gh(["pr", "merge", str(number), "--repo", repo,
-                     f"--{self.cfg['merge']['method']}", "--delete-branch",
+                     f"--{intent['cfg']['merge']['method']}", "--delete-branch",
                      "--match-head-commit", seen["head"]], timeout=MERGE_TIMEOUT)
         except fgit.GhError as e:
             kind = gh_class(e)
             if kind == "unclear" and item_id in self.unclear:
                 kind = "refused"        # it came again, a tick later
+            if kind == "transient":
+                retries = self.state.setdefault("mergeRetries", {})
+                retries[item_id] = retries.get(item_id, 0) + 1
+                if retries[item_id] > MERGE_RETRIES:
+                    kind = "refused"    # GitHub has not answered this one for too long
             if kind != "refused":
                 if kind == "unclear":
                     self.state.setdefault("mergeUnclear", {})[item_id] = e.text
-                raise Unreachable(e.kind, e.text) from None
-            self.state.get("mergeUnclear", {}).pop(item_id, None)
+                if github_down(e):
+                    raise Unreachable(e.kind, e.text) from None
+                self.problems.append(fgit.clean(f"{item_id}: {e.text}"))
+                return
+            self._forget(item_id)
             self._done(item, self._apply(item, since, {"do": "refused", "text": e.text}, seen))
             return
-        self.state.get("mergeUnclear", {}).pop(item_id, None)
+        self._forget(item_id)
         self.out["events"].append(["pr-merge-asked", {"item": item_id, "number": number}])
 
     def _apply(self, item, since, decision, seen):
         """Write what `decision` means for the item, under the write lock
         taken once, if it is still at merge since `since`. Returns (kind,
         events, lines), or None when the row moved (and, for the intent,
-        when the row as it is now would not be merged on `seen`)."""
+        when the row as it is now would not be merged on `seen` under the
+        config as it is now, which the intent's decision then carries as
+        "cfg")."""
         from factory import _entered, _merged, _parked     # here: factory.py imports this module
         item_id, now, do = item["id"], self.now, decision["do"]
         with core.write_lock(self.path):
@@ -1116,9 +1199,17 @@ class _Step:
             if do == "intend":
                 if pr.get("state") != "open" or pr.get("head") != seen["head"]:
                     return None
-                again = decide(row, self.cfg, seen, now)
+                try:
+                    cfg = store.load_config(self.path)
+                    problems = store.validate_config(cfg)
+                except (core.BacklogError, OSError):
+                    return None         # a config that cannot be read merges nothing
+                if problems:
+                    return None
+                again = decide(row, cfg, seen, now)
                 if again["do"] != "merge":
                     return None
+                decision["cfg"] = cfg
                 after = dict(obj, pr=dict(again["pr"], mergeAsked={"head": seen["head"],
                                                                    "at": store.iso(now)}))
                 kind, found = "intent", []
@@ -1293,7 +1384,9 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
 
     For each item at merge, oldest stageSince first, at most STEP_ITEMS: a
     local record in build mode on is pushed and opened (push_and_open, then
-    record_open under the write lock); an open one is viewed and decided,
+    record_open under the write lock), unless it is held for the operator;
+    a local record with a pull request that is not pushed is viewed for its
+    merge or its close only; an open one is viewed and decided,
     and what that means is written under the write lock, taken once for the
     item and only when something changes; before a merge is asked of
     GitHub, outside the lock, the intent is saved. After a shipped or
@@ -1304,7 +1397,8 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
     date of local main. A failure or a stop after something shipped marks
     main behind (`by` None), so a later tick fetches. See the module
     docstring for failures. state["mergeError"], ["mainBehind"],
-    ["mergeUnclear"] and ["sweepNoted"] are changed in place. Returns
+    ["mergeUnclear"], ["mergeRetries"] and ["sweepNoted"] are changed in
+    place. Returns
     {"events": [[type, fields]], "lines": [...]} for the caller to write
     and commit."""
     path = Path(backlog_path).resolve()
@@ -1313,8 +1407,8 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
         return out
     data = core.load(path)
     at_merge = {item["id"] for item in data["items"] if _at_merge(item)}
-    state["mergeUnclear"] = {k: v for k, v in (state.get("mergeUnclear") or {}).items()
-                             if k in at_merge}
+    for key in ("mergeUnclear", "mergeRetries"):     # an item that left merge is forgotten
+        state[key] = {k: v for k, v in (state.get(key) or {}).items() if k in at_merge}
     waiting = sorted((item for item in data["items"] if _at_merge(item)),
                      key=lambda item: (str(item["factory"].get("stageSince") or ""),
                                        item["id"]))[:STEP_ITEMS]
