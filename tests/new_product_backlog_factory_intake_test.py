@@ -299,6 +299,90 @@ class CountsTest(Backlog):
                          "1 item is in flight (the limit is 1)")
 
 
+class SetAsideTest(Backlog):
+    """With build on, an item whose stage the tick keeps setting aside
+    (state["notNow"]) still holds its in-flight place; empty_reason says
+    why when every place is held so."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg["stages"]["build"]["mode"] = "on"
+        self.select_cfg(limit=50, inFlight=3)
+        for n in range(3):
+            self.add(f"Built {n}", stage="build")
+        self.add("Open")
+        home = os.path.join(os.path.expanduser("~"), "sandbox", "profile.sb")
+        self.state = {"notNow": {"build": {
+            "check": "sandbox", "detail": f"the sandbox profile {home} could not be read",
+            "since": "2026-12-14T14:00:00Z", "seen": "2026-12-14T15:00:00Z",
+            "item": "BL-001"}}}
+
+    def test_the_reason_names_the_stage_set_aside(self):
+        self.assertEqual(intake.empty_reason(self.data(), self.cfg, TODAY, state=self.state),
+                         "3 items are in flight (the limit is 3); build is set aside: the "
+                         "sandbox profile \u2026/profile.sb could not be read")
+        # Which items count does not change.
+        self.assertEqual(intake.in_flight(self.data(), self.cfg), 3)
+
+    def test_without_the_state_or_with_a_place_held_elsewhere_it_says_only_the_count(self):
+        self.assertEqual(intake.empty_reason(self.data(), self.cfg, TODAY),
+                         "3 items are in flight (the limit is 3)")
+        self.cfg["stages"]["groom"]["mode"] = "on"
+        self.add("Grooming", stage="groom")
+        self.select_cfg(inFlight=4)
+        self.assertEqual(intake.empty_reason(self.data(), self.cfg, TODAY, state=self.state),
+                         "4 items are in flight (the limit is 4)")
+
+
+def _flying_merge_bf9db64(pr, build_mode):
+    """The oracle: intake._flying's merge part at bf9db64."""
+    return (pr.get("who") == "factory" and pr.get("takenOver") is not True
+            and (pr.get("state") == "open"
+                 or (pr.get("state") == "local" and build_mode == "on")))
+
+
+def _factory_moves_bf9db64(pull, build_mode):
+    """The oracle: backlog._factory_moves at bf9db64, on a pulls entry."""
+    state = pull.get("state")
+    return (pull.get("who") == "factory" and "taken-over" not in (pull.get("why") or [])
+            and (state == "open" or (state == "local" and build_mode == "on")))
+
+
+class FactoryMovesTest(Backlog):
+    """One rule for "the factory will move this pull request"
+    (intake.factory_moves), used by the in-flight count and by the command
+    line, equal to the two copies it replaced."""
+
+    def test_it_equals_both_old_rules(self):
+        import backlog
+        self.assertFalse(hasattr(backlog, "_factory_moves"))
+        missing = object()
+        checked = 0
+        for state in ("open", "local", "closed", "merged", missing):
+            for who in ("factory", "operator", missing):
+                for taken in (True, False, missing):
+                    for build_mode in ("off", "report", "on"):
+                        pr = {"since": "2026-12-13T00:00:00Z", "branch": "factory/x",
+                              "why": ["taken-over"] if taken is True else []}
+                        for key, value in (("state", state), ("who", who),
+                                           ("takenOver", taken)):
+                            if value is not missing:
+                                pr[key] = value
+                        cfg = copy.deepcopy(self.cfg)
+                        cfg["stages"]["build"]["mode"] = build_mode
+                        row = {"id": "BL-001", "name": "A", "status": "new",
+                               "factory": {"stage": "merge", "stageSince": "s",
+                                           "attempts": {}, "pr": pr}}
+                        where = (state, who, taken, build_mode)
+                        self.assertEqual(intake._flying(row, cfg, {}),
+                                         _flying_merge_bf9db64(pr, build_mode), where)
+                        [entry] = merge.pulls({"items": [row]}, cfg)
+                        self.assertEqual(intake.factory_moves(entry, build_mode),
+                                         _factory_moves_bf9db64(entry, build_mode), where)
+                        checked += 1
+        self.assertEqual(checked, 5 * 3 * 3 * 3)
+
+
 class SelectionCountsTest(Backlog):
     """The selection counts with the registry the tick switched on."""
 
@@ -1550,9 +1634,9 @@ class SendBackAndRemoveTest(Review):
             "(https://github.com/o/r/pull/3) from factory/BL-003-x stays open on GitHub: "
             "merge or close it there"))
         [left] = [e for e in events.recent(self.path, 50) if e["type"] == "pr-left"]
-        self.assertEqual({k: left[k] for k in ("item", "number", "url", "branch")},
+        self.assertEqual({k: left[k] for k in ("item", "number", "url", "branch", "closed")},
                          {"item": a, "number": 3, "url": "https://github.com/o/r/pull/3",
-                          "branch": "factory/BL-003-x"})
+                          "branch": "factory/BL-003-x", "closed": False})
 
     def test_send_back_returns_the_item_to_groom_with_the_note(self):
         a = self.waiting()

@@ -93,20 +93,29 @@ def _registry(cfg: dict, registry) -> dict:
     return stages.switched_on(cfg, stages.STAGES) if registry is None else registry
 
 
+def factory_moves(pull: dict, build_mode: str) -> bool:
+    """Whether the factory takes a pull request the rest of the way by
+    itself: the factory's to merge (who factory), not taken over, and open
+    on GitHub, or local while build mode `build_mode` is on (the tick
+    pushes it then). `pull` is a factory_merge.pulls entry, or anything
+    with its "state", "who" and "takenOver". The one rule: the in-flight
+    count (_flying) and the command line's pull request lines read it."""
+    state = pull.get("state")
+    return (pull.get("who") == "factory" and pull.get("takenOver") is not True
+            and (state == "open" or (state == "local" and build_mode == "on")))
+
+
 def _flying(item, cfg: dict, registry: dict) -> bool:
     """Whether `item` is in flight: open, and at a stage whose handler is
-    switched on, or at merge with a pull request the factory is to merge
-    (who factory, not taken over) and can move without the operator (open
-    on GitHub, or local while build mode on pushes it)."""
+    switched on, or at merge with a pull request the factory moves by
+    itself (factory_moves)."""
     obj = item["factory"]
     if item.get("status") in CLOSED_STATUSES:
         return False                    # no tick runs it: the next one closes it
     stage = obj.get("stage")
     if stage == "merge":
         pr = obj.get("pr") if isinstance(obj.get("pr"), dict) else {}
-        return (pr.get("who") == "factory" and pr.get("takenOver") is not True
-                and (pr.get("state") == "open"
-                     or (pr.get("state") == "local" and store.stage_mode(cfg, "build") == "on")))
+        return factory_moves(pr, store.stage_mode(cfg, "build"))
     return stage in registry and stage not in NEVER_RUN
 
 
@@ -169,10 +178,14 @@ def _items_are(n: int) -> str:
     return f"{n} item is" if n == 1 else f"{n} items are"
 
 
-def empty_reason(data: dict, cfg: dict, today, day=None, stages=None) -> str:
+def empty_reason(data: dict, cfg: dict, today, day=None, stages=None, state=None) -> str:
     """Why take() returns nothing, in a few plain words. When the capacity
     is 0 it names the limit reached: while build is off 0.16.0's "the
-    factory is full", else what waits on the operator first."""
+    factory is full", else what waits on the operator first. With the
+    tick's `state`, an in-flight limit whose every place is held by items
+    at stages the tick sets aside (state["notNow"]) says so, with each
+    stage's detail: such an item is never an attempt, so it holds its place
+    until the reason goes. Which items count does not change."""
     select = cfg["stages"]["select"]
     if capacity(data, cfg, stages) == 0:
         if not two_limits(cfg):
@@ -181,12 +194,29 @@ def empty_reason(data: dict, cfg: dict, today, day=None, stages=None) -> str:
         if found >= select["limit"]:
             return f"{_items_are(found)} waiting on you (the limit is {select['limit']})"
         return (f"{_items_are(in_flight(data, cfg, stages))} in flight "
-                f"(the limit is {select['inFlight']})")
+                f"(the limit is {select['inFlight']})" + _set_aside(data, cfg, stages, state))
     if select["perDay"] == 0:
         return "perDay is 0"
     if selected_on(data, day) >= select["perDay"]:
         return f"today's {select['perDay']} are taken"
     return "no open item is ready"
+
+
+def _set_aside(data, cfg, stages, state) -> str:
+    """"; <stage> is set aside: <detail>" for each stage the in-flight items
+    are at, when every one of those stages is in state["notNow"]; else ""."""
+    not_now = (state or {}).get("notNow") if isinstance(state, dict) else None
+    if not isinstance(not_now, dict) or not not_now:
+        return ""
+    registry = _registry(cfg, stages)
+    held = {item["factory"].get("stage") for item in data["items"]
+            if _counted(item) and _flying(item, cfg, registry)}
+    if not held or not all(isinstance(not_now.get(stage), dict) for stage in held):
+        return ""
+    order = [stage for stage in core.FACTORY_STAGES if stage in held]
+    return "".join(f"; {stage} is set aside: "
+                   + fgit.clean(str(not_now[stage].get("detail") or not_now[stage].get("check")))
+                   for stage in order)
 
 
 def select(backlog_path, cfg: dict, state: dict, now, today, jobs=None, stages=None):
@@ -590,26 +620,34 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
 
 def left_on_github(obj):
     """What an item leaving the factory leaves on GitHub, from its pull
-    request record: {"number", "url", "branch"} for a pull request still
-    open there (state open, or local with a number), or for a branch pushed
-    with none ({"number": None, "url": None, "branch"}); else None. Nothing
-    is closed or deleted: the operator merges or closes it there."""
+    request record: {"number", "url", "branch", "closed"} for a pull
+    request still open there (state open, or local with a number), for a
+    branch pushed with none (number and url None), or for the pushed branch
+    of a pull request that was closed (state closed with a pushed head:
+    closed true, the branch is still there); else None. Nothing is closed
+    or deleted: the operator merges, closes or deletes it there."""
     pr = obj.get("pr") if isinstance(obj, dict) else None
-    if not isinstance(pr, dict) or pr.get("state") not in ("open", "local"):
+    if not isinstance(pr, dict) or pr.get("state") not in ("open", "local", "closed"):
         return None
     number = pr.get("number")
     has_number = isinstance(number, int) and not isinstance(number, bool) and number >= 1
     pushed = isinstance(pr.get("head"), str) and len(pr["head"]) == 40
-    if not (has_number or pushed):
-        return None
+    closed = pr.get("state") == "closed"
+    if not (pushed if closed else (has_number or pushed)):
+        return None                     # a closed one leaves its pushed branch, if any
     url = pr.get("url") if has_number and isinstance(pr.get("url"), str) else None
     return {"number": number if has_number else None,
             "url": store.one_line(url, core.URL_MAX) if url else None,
-            "branch": store.one_line(str(pr.get("branch") or ""), core.PATH_MAX) or None}
+            "branch": store.one_line(str(pr.get("branch") or ""), core.PATH_MAX) or None,
+            "closed": closed}
 
 
 def left_words(gone) -> str:
     """The sentence that tells the operator what left_on_github found."""
+    if gone.get("closed"):
+        number = f" #{gone['number']}" if gone["number"] is not None else ""
+        return (f"Its pull request{number} was closed; its branch {gone['branch']} is still "
+                "on GitHub: delete it there if you do not want it")
     if gone["number"] is not None:
         where = f" ({gone['url']})" if gone["url"] else ""
         branch = f" from {gone['branch']}" if gone["branch"] else ""

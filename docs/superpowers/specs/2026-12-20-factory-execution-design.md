@@ -869,9 +869,13 @@ text above, the item holds.
 35. **An item that leaves the factory keeps nothing of it, and its pull request stays.**
     `factory leave` (and the review's remove) drops the whole factory record, `pr`
     included; it closes and deletes nothing, and its line and a `pr-left` event name the
-    pull request (or the pushed branch) left open on GitHub for the operator to merge or
-    close. If the item is selected again, its rebuild cannot push onto that branch and ends
-    at `branch-exists`.
-36. **A sent-back item's pull request is still watched.** While the item is at `build`,
-    `verify` or `review`, its open pull request is viewed each tick for its merge (shipped)
-    or its close (parked) only, within the same ten views a tick as the items at `merge`.
+    pull request (or the pushed branch, also of a closed pull request) left on GitHub for
+    the operator to merge, close or delete. If the item is selected again, its rebuild
+    cannot push onto that branch and ends at `branch-exists`.
+36. **A pull request is watched wherever its item waits.** While an item that keeps its pull
+    request is at `build`, `verify` or `review` (sent back), at `decide` (a blocked rebuild)
+    or `parked` (the rework count reached), the pull request is viewed each tick for its
+    merge (shipped) or its close only, within the same ten views a tick as the items at
+    `merge`. A close parks the item; a parked item stays parked, and the close is recorded
+    once. A send-back drops the merge intent, so a merge seen later is the operator's
+    unless the factory asks again.

@@ -580,6 +580,26 @@ class FactoryCliTest(_Cli):
         self.assertEqual(self.ok("select", "--report").strip(),
                          "nothing to select: no open item is ready")
 
+    def test_select_report_names_a_stage_set_aside_that_holds_every_place(self):
+        cfg = factory_store.load_config(self.path)
+        cfg["stages"]["build"]["mode"] = "on"
+        cfg["stages"]["select"].update(limit=50, inFlight=1)
+        factory_store.save_config(self.path, cfg)
+        data = core.load(self.path)
+        core.add_item(data, name="Held")
+        core.set_factory(data, data["items"][-1]["id"], {
+            "stage": "build", "stageSince": "2026-12-14T00:00:00Z", "attempts": {}})
+        core.add_item(data, name="Open")
+        core.save(self.path, data)
+        state = factory_store.load_state(self.path)
+        state["notNow"] = {"build": {"check": "fetch", "detail": "the remote could not be "
+                                     "reached", "since": "2026-12-14T00:00:00Z",
+                                     "seen": "2026-12-14T00:00:00Z", "item": "BL-001"}}
+        factory_store.save_state(self.path, state)
+        self.assertEqual(self.ok("select", "--report").strip(),
+                         "nothing to select: 1 item is in flight (the limit is 1); build is "
+                         "set aside: the remote could not be reached")
+
     def test_select_without_report_is_a_usage_error(self):
         r = self.factory("select")
         self.assertEqual(r.returncode, 2)

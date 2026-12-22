@@ -547,15 +547,15 @@ class StageTest(Project):
         self.put_built(a)
         done = factory.leave(self.path, a, NOW)
         self.assertEqual(done["left"], {"number": 4, "url": "https://github.com/o/r/pull/4",
-                                        "branch": "factory/BL-001-a"})
+                                        "branch": "factory/BL-001-a", "closed": False})
         self.assertEqual(done["line"], (
             f"{a}: left the factory. Its pull request #4 (https://github.com/o/r/pull/4) from "
             "factory/BL-001-a stays open on GitHub: merge or close it there"))
         found = [e for e in reversed(events.recent(self.path, 50))]
         self.assertEqual([e["type"] for e in found], ["left", "pr-left"])
-        self.assertEqual({k: found[1][k] for k in ("item", "number", "url", "branch")},
+        self.assertEqual({k: found[1][k] for k in ("item", "number", "url", "branch", "closed")},
                          {"item": a, "number": 4, "url": "https://github.com/o/r/pull/4",
-                          "branch": "factory/BL-001-a"})
+                          "branch": "factory/BL-001-a", "closed": False})
 
     def test_leave_names_a_branch_it_pushed_with_no_pull_request(self):
         a = self.add("A")
@@ -568,14 +568,33 @@ class StageTest(Project):
         core.save(self.path, data)
         done = factory.leave(self.path, a, NOW)
         self.assertEqual(done["left"], {"number": None, "url": None,
-                                        "branch": "factory/BL-001-a"})
+                                        "branch": "factory/BL-001-a", "closed": False})
         self.assertEqual(done["line"], f"{a}: left the factory. Its branch factory/BL-001-a "
                                        "stays on GitHub: delete it there if you do not want it")
 
-    def test_leave_says_nothing_of_a_record_that_was_never_pushed_or_is_closed(self):
+    def test_leave_names_the_branch_of_a_closed_pull_request(self):
+        # Settled 35: the closed pull request's branch is still on GitHub, and
+        # a re-selection would end at branch-exists.
+        a = self.add("A")
+        self.put_built(a)
+        data = core.load(self.path)
+        core.set_factory(data, a, dict(core.get_item(data, a)["factory"],
+                                       pr=dict(EXECUTION["pr"], state="closed")))
+        core.save(self.path, data)
+        done = factory.leave(self.path, a, NOW)
+        self.assertEqual(done["left"], {"number": 4, "url": "https://github.com/o/r/pull/4",
+                                        "branch": "factory/BL-001-a", "closed": True})
+        self.assertEqual(done["line"], (
+            f"{a}: left the factory. Its pull request #4 was closed; its branch "
+            "factory/BL-001-a is still on GitHub: delete it there if you do not want it"))
+        self.assertEqual([e["type"] for e in reversed(events.recent(self.path, 50))],
+                         ["left", "pr-left"])
+
+    def test_leave_says_nothing_of_a_record_that_was_never_pushed_or_is_merged(self):
         for pr in ({"state": "local", "since": "s", "branch": "factory/BL-001-a",
                     "who": "factory", "why": []},
-                   dict(EXECUTION["pr"], state="closed"),
+                   {"state": "closed", "since": "s", "branch": "factory/BL-001-a",
+                    "who": "operator", "why": []},
                    dict(EXECUTION["pr"], state="merged")):
             with self.subTest(state=pr["state"]):
                 a = self.add("A")
@@ -773,7 +792,8 @@ class ExecutionStatusTest(Project):
         self.assertEqual(status["prs"], [{
             "id": a, "name": "A", "since": "2026-12-14T14:30:00Z", "state": "open",
             "number": 4, "url": "https://github.com/o/r/pull/4", "branch": "factory/BL-001-a",
-            "who": "operator", "why": ["mode"], "verify": "passed", "baseTests": None,
+            "who": "operator", "why": ["mode"], "whyWords": ["merge mode is not on"],
+            "takenOver": False, "verify": "passed", "baseTests": None,
             "review": "pass", "wouldMerge": False, "canPush": False}])
         # The groom item is in flight; the pull request a person merges and
         # the item at decide wait on the operator.

@@ -2287,6 +2287,19 @@ class SendBackTest(Rows):
                 self.assertEqual(obj["attempts"]["build"], 0)
                 self.assertEqual(obj["triage"], triage_record())
 
+    def test_an_intent_and_a_no_checks_reading_do_not_survive_a_send_back(self):
+        pr = open_pr(mergeAsked={"head": C2, "at": at(NOW - timedelta(minutes=1))},
+                     noChecks={"head": C2, "at": at(NOW - timedelta(minutes=9))})
+        self.put(pr=pr)
+        self.send()
+        kept = self.row()["factory"]["pr"]
+        self.assertEqual(kept, {k: v for k, v in pr.items()
+                                if k not in ("mergeAsked", "noChecks")})
+        # So a merge seen later is the operator's, by the rule for no intent.
+        item = self.row()
+        self.assertEqual(merge.decide(item, config(), seen(state="MERGED"), NOW),
+                         {"do": "shipped", "by": "operator"})
+
     def test_the_operators_word_resets_the_count(self):
         self.put(rework={"count": 1, "from": "verify", "at": at(NOW - timedelta(hours=3)),
                          "evidence": "tests failed"})
@@ -2366,13 +2379,13 @@ class AwayFromMergeTest(Project):
     at build, verify or review, that pull request is still viewed for its
     merge or its close, and nothing else is done to it."""
 
-    def away(self, stage, pr=None, item_id="BL-001", since=None):
+    def away(self, stage, pr=None, item_id="BL-001", since=None, **extra):
         data = core.load(self.backlog)
         if not any(it["id"] == item_id for it in data["items"]):
             core.add_item(data, name=f"Item {item_id}", description="x")
         obj = item(head=self.head, base=self.base,
                    pr=pr or open_pr(head=self.head, branch=f"factory/{item_id}-x"))["factory"]
-        obj.update(stage=stage, stageSince=since or at(NOW - timedelta(minutes=5)))
+        obj.update(stage=stage, stageSince=since or at(NOW - timedelta(minutes=5)), **extra)
         core.set_factory(data, item_id, obj)
         core.save(self.backlog, data)
 
@@ -2405,6 +2418,65 @@ class AwayFromMergeTest(Project):
         obj = self.row()["factory"]
         self.assertEqual((obj["stage"], obj["parkedFrom"], obj["parkedReason"]),
                          ("parked", "verify", merge.CLOSED_REASON))
+
+    def test_at_decide_a_merge_ships_it_and_a_close_parks_it(self):
+        cfg = config(merge_mode="off", build_mode="off")
+        self.away("decide")
+        self.fake({"pr view": self.answer()})
+        before = self.row()
+        self.step(cfg=cfg)
+        self.assertEqual(self.row(), before)
+        self.fake({"pr view": self.answer(state="CLOSED")})
+        self.step(cfg=cfg)
+        obj = self.row()["factory"]
+        self.assertEqual((obj["stage"], obj["parkedFrom"], obj["parkedReason"]),
+                         ("parked", "decide", merge.CLOSED_REASON))
+        self.away("decide")
+        self.fake({"pr view": self.answer(state="MERGED")})
+        self.step(cfg=cfg)
+        self.assertEqual((self.row()["status"], self.row()["factory"]["stage"]),
+                         ("shipped", "done"))
+
+    def test_parked_a_merge_ships_it_and_a_close_is_recorded_once(self):
+        cfg = config(merge_mode="off", build_mode="off")
+        parked = {"parkedFrom": "merge", "parkedReason": "merge: the checks failed again"}
+        self.away("parked", **parked)
+        self.fake({"pr view": self.answer(state="CLOSED")})
+        out = self.step(cfg=cfg)
+        obj = self.row()["factory"]
+        self.assertEqual((obj["stage"], obj["parkedFrom"], obj["parkedReason"]),
+                         ("parked", "merge", "merge: the checks failed again"))
+        self.assertEqual(obj["pr"]["state"], "closed")
+        self.assertEqual(out["events"], [["pr-closed", {"item": "BL-001", "number": 5,
+                                                        "reason": merge.CLOSED_REASON}]])
+        self.assertEqual(out["lines"], ["factory: BL-001 pull request #5 was closed; it "
+                                        "stays parked"])
+        self.assertEqual(self.step(cfg=cfg), {"events": [], "lines": []})     # once
+        self.assertEqual([c["key"] for c in self.calls()], ["pr view"])
+        self.away("parked", **parked)
+        self.fake({"pr view": self.answer(state="MERGED")})
+        self.step(cfg=cfg)
+        self.assertEqual((self.row()["status"], self.row()["factory"]["stage"]),
+                         ("shipped", "done"))
+
+    def test_the_clean_up_names_the_stage_the_item_was_at(self):
+        self.away("verify")
+        self.fake({"pr view": self.answer(state="MERGED")})
+        with mock.patch.object(merge.ws, "remove", return_value=True) as remove:
+            self.step(cfg=config(merge_mode="off", build_mode="off"))
+        self.assertEqual(remove.call_args.kwargs["stage"], "verify")
+
+    def test_the_merge_steps_way_back_to_build_drops_an_old_intent(self):
+        older = at(NOW - timedelta(minutes=30))
+        self.set_row(pr=open_pr(head=self.head, mergeAsked={"head": self.head, "at": older},
+                                noChecks={"head": self.head, "at": older}))
+        self.fake({"pr view": self.answer(mergeable="CONFLICTING")})
+        self.step(cfg=config(merge_mode="off", build_mode="off"))
+        obj = self.row()["factory"]
+        self.assertEqual(obj["stage"], "build")
+        self.assertNotIn("mergeAsked", obj["pr"])
+        self.assertNotIn("noChecks", obj["pr"])
+        self.assertEqual(obj["pr"]["number"], 5)
 
     def test_a_record_with_no_pull_request_is_not_viewed(self):
         self.away("build", pr={"state": "local", "since": at(NOW), "branch": BRANCH})
@@ -2443,8 +2515,22 @@ class PullsTest(unittest.TestCase):
         self.assertEqual(entry, {
             "id": "BL-001", "name": "Add the guide", "since": it["factory"]["stageSince"],
             "state": "local", "number": None, "url": None, "branch": BRANCH,
-            "who": "operator", "why": ["mode"], "verify": "passed", "baseTests": None,
+            "who": "operator", "why": ["mode"], "whyWords": ["merge mode is not on"],
+            "takenOver": False, "verify": "passed", "baseTests": None,
             "review": "pass", "wouldMerge": False, "canPush": True})
+
+    def test_every_reason_comes_with_its_words_in_order(self):
+        why = ["route", "door", "refused", "a-reason-from-a-later-release"]
+        it = self.row(pr=open_pr(who="operator", why=why))
+        [entry] = merge.pulls(self.data(it), config())
+        self.assertEqual(entry["whyWords"], [
+            "its route is not hands-off", "it has a one-way door", "GitHub refused the merge",
+            "a-reason-from-a-later-release"])
+        self.assertIs(entry["takenOver"], False)
+        it = self.row(pr=open_pr(takenOver=True, who="operator", why=["taken-over"]))
+        [entry] = merge.pulls(self.data(it), config())
+        self.assertEqual((entry["takenOver"], entry["whyWords"]),
+                         (True, ["the pull request was changed outside the factory"]))
 
     def test_an_open_record_the_factory_merges(self):
         it = self.row(pr=open_pr(), verify=verify_record(C2, baseTests="pass"))

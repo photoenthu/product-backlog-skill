@@ -714,12 +714,28 @@ def open_pr(backlog_path, item_id, cfg, since=None) -> dict:
         raise core.BacklogError(f"{item_id}: {e.text}") from None
 
 
+BACK_DROPS = ("mergeAsked", "noChecks")   # of the head a rebuild replaces
+
+
+def _sent_back(obj):
+    """The pull-request record an item goes back to build with: all of it
+    but a merge intent and a no-checks reading, which belong to the head
+    about to be replaced. So an intent never survives a send-back, and a
+    merge seen later is attributed by the rule for a missing intent. None
+    when the row has no record (nothing to keep)."""
+    pr = obj.get("pr") if isinstance(obj, dict) else None
+    if not isinstance(pr, dict):
+        return None
+    return {k: v for k, v in pr.items() if k not in BACK_DROPS}
+
+
 def send_back(backlog_path, item_id, note, now, since=None) -> dict:
     """The operator's "Send back with a note": an item at merge goes back to
     build with `note` (one line, 1 to core.SEND_BACK_NOTE_MAX characters)
     as the rework's evidence. The operator's word resets the count:
     rework = {count 0, from "operator", at, evidence}. The pull-request
-    record is kept, so the rebuild goes back onto its own pull request. The
+    record is kept, so the rebuild goes back onto its own pull request,
+    less what belonged to the head about to be replaced (_sent_back). The
     caller holds core.write_lock. Returns {"item", "line", "events"} for the
     caller to write and commit."""
     from factory import _entered        # here: factory.py imports this module
@@ -733,7 +749,8 @@ def send_back(backlog_path, item_id, note, now, since=None) -> dict:
         raise core.BacklogError(f"{item_id} is at {obj.get('stage')}: only an item at merge is "
                                 "sent back to build")
     rework = {"count": 0, "from": "operator", "at": store.iso(now), "evidence": note}
-    core.set_factory(data, item_id, _entered(obj, "build", {"rework": rework}, now))
+    core.set_factory(data, item_id, _entered(obj, "build", {"rework": rework,
+                                                            "pr": _sent_back(obj)}, now))
     core.save(path, data)
     return {"item": item_id, "line": f"factory: {item_id} sent back to build",
             "events": [["pr-sent-back", {"item": item_id}]]}
@@ -743,9 +760,11 @@ def pulls(data, cfg) -> list:
     """Every open item at merge, oldest stageSince first, as the operator's
     list of pull requests: {"id", "name", "since" (its stageSince, which an
     action names), "state", "number", "url", "branch", "who", "why" (the
-    row's reasons, as they are), "verify" (passed when the verification of
-    the built commit passed, else failed), "baseTests", "review" (the
-    verdict or None), "wouldMerge", "canPush"}.
+    row's reasons, as they are), "whyWords" (one sentence per reason, in
+    the same order: reason_words, so the tab keeps no table of its own),
+    "takenOver" (true or false, from the record), "verify" (passed when the
+    verification of the built commit passed, else failed), "baseTests",
+    "review" (the verdict or None), "wouldMerge", "canPush"}.
     wouldMerge is true only when every gate passes today and nothing on the
     row says a person merges: who is factory, no reason, not taken over.
     canPush is true only for a local record whose rows agree (_rows_agree:
@@ -768,7 +787,9 @@ def pulls(data, cfg) -> list:
             "id": row["id"], "name": row.get("name"), "since": obj.get("stageSince"),
             "state": state, "number": pr.get("number"), "url": pr.get("url"),
             "branch": pr.get("branch") or ws.branch_name(row), "who": pr.get("who"),
-            "why": why, "verify": "passed" if passed else "failed",
+            "why": why, "whyWords": [reason_words(reason) for reason in why],
+            "takenOver": pr.get("takenOver") is True,
+            "verify": "passed" if passed else "failed",
             "baseTests": verified.get("baseTests"), "review": reviewed.get("verdict"),
             "wouldMerge": (not gates(row, cfg) and pr.get("who") == "factory" and not why
                            and pr.get("takenOver") is not True),
@@ -1089,13 +1110,16 @@ def _at_merge(item) -> bool:
             and item.get("status") not in ("shipped", "discarded"))
 
 
-AWAY_STAGES = ("build", "verify", "review")     # where a sent-back item's pull request waits
+# Where an item that keeps its pull request can wait: back at build,
+# verify or review (a send-back), at decide (a rebuild that was blocked),
+# or parked (the rework count reached).
+AWAY_STAGES = ("build", "verify", "review", "decide", "parked")
 
 
 def _away(item) -> bool:
-    """An open item back at build, verify or review (a send-back keeps its
-    record) whose pull request record knows a pull request: still viewed,
-    for its merge or its close only."""
+    """An open item away from merge (AWAY_STAGES: a send-back, a blocked
+    rebuild or a rework park keeps its record) whose pull request record
+    knows a pull request: still viewed, for its merge or its close only."""
     obj = item.get("factory")
     if not (isinstance(obj, dict) and obj.get("stage") in AWAY_STAGES
             and item.get("status") not in ("shipped", "discarded")):
@@ -1315,13 +1339,23 @@ class _Step:
                 found = [["pr-merged", {"item": item_id, "number": pr.get("number"),
                                         "by": decision["by"]}]]
                 lines = [f"factory: {item_id} merged"]
+            elif do == "park" and stage == "parked":
+                # Already parked: it stays so, and the close is said once (a
+                # closed record is not viewed again).
+                after = dict(obj, pr=dict(pr, state="closed", since=store.iso(now)))
+                kind = "note"
+                found = [["pr-closed", {"item": item_id, "number": pr.get("number"),
+                                        "reason": decision["reason"]}]]
+                lines = [f"factory: {item_id} pull request #{pr.get('number')} was closed; "
+                         "it stays parked"]
             elif do == "park":
                 after = _parked(dict(obj, pr=dict(pr, state="closed", since=store.iso(now))),
                                 stage, decision["reason"], now)
                 kind, found, lines = "parked", [], []
             elif do == "back":
                 answer = build.back(row, self.cfg, "merge", decision["evidence"], now)
-                record = dict(answer.get("factory") or {}, pr=dict(pr, seen=_seen(seen)))
+                record = dict(answer.get("factory") or {},
+                              pr=dict(_sent_back(obj) or {}, seen=_seen(seen)))
                 if "park" in answer:
                     after = _parked(_merged(obj, record), "merge", answer["park"], now)
                     kind, found, lines = "parked", [], []
@@ -1367,10 +1401,13 @@ class _Step:
 
     def _clean_up(self, item) -> None:
         """The work folders and the local branch of an item that shipped or
-        parked, through factory_workspace and factory_git, never by hand."""
+        parked, through factory_workspace and factory_git, never by hand.
+        What it ends is said for the stage the item was at (merge, or the
+        stage it was away at)."""
         left = []
+        stage = (item.get("factory") or {}).get("stage") or "merge"
         try:
-            ws.remove(self.path, item["id"], left, stage="merge")
+            ws.remove(self.path, item["id"], left, stage=stage)
         except (RuntimeError, OSError) as e:
             left.append({"path": item["id"], "reason": fgit.clean(e)})
         if left:

@@ -291,7 +291,10 @@ def _factory_lines(status: dict, path=None) -> list:
     lines += _decisions_line(status, path)
     prs = status.get("prs") or []
     if prs:
-        mine = sum(1 for pull in prs if _factory_moves(pull, cfg))
+        import factory_intake
+        import factory_store
+        build_mode = factory_store.stage_mode(cfg, "build")
+        mine = sum(1 for pull in prs if factory_intake.factory_moves(pull, build_mode))
         lines.append(f"prs: {len(prs) - mine} waiting on you, {mine} the factory will merge")
     lines += _main_line(status)
     error = status.get("mergeError")
@@ -302,23 +305,13 @@ def _factory_lines(status: dict, path=None) -> list:
     return lines
 
 
-def _factory_moves(pull: dict, cfg: dict) -> bool:
-    """Whether the factory takes a pull request (an entry of status' prs)
-    the rest of the way by itself, as the in-flight count reads it
-    (factory_intake._flying): the factory's to merge, not taken over, and
-    open on GitHub, or local while build mode on pushes it."""
-    import factory_store
-    state = pull.get("state")
-    return (pull.get("who") == "factory" and "taken-over" not in (pull.get("why") or [])
-            and (state == "open"
-                 or (state == "local" and factory_store.stage_mode(cfg, "build") == "on")))
-
-
 def _pull_line(pull: dict, cfg: dict) -> str:
     """One pull request for `factory prs`: its id, name, number (or that it
     is not pushed), who merges it and why in words, and the results of the
     verification and the review. Every text through _shown."""
+    import factory_intake
     import factory_merge
+    import factory_store
     number = pull.get("number")
     number = f"#{number}" if type(number) is int else None
     state = pull.get("state")
@@ -331,7 +324,7 @@ def _pull_line(pull: dict, cfg: dict) -> str:
     if pull.get("who") != "factory":
         words = [factory_merge.reason_words(reason) for reason in pull.get("why") or []]
         who = "you merge it" + (": " + "; ".join(words) if words else "")
-    elif _factory_moves(pull, cfg):
+    elif factory_intake.factory_moves(pull, factory_store.stage_mode(cfg, "build")):
         who = "the factory merges it"
     else:
         who = (f"the factory merges it after you push it (factory pr <path> "
@@ -663,7 +656,8 @@ def _factory(args, path: Path) -> int:
         for item in items:
             print(f"{item['id']}  {item['priority']}  {item['name']}")
         if not items:
-            print("nothing to select: " + factory_intake.empty_reason(data, cfg, today, day))
+            print("nothing to select: " + factory_intake.empty_reason(
+                data, cfg, today, day, state=factory_store.load_state(path)))
         return 0
 
     if action == "review":
