@@ -130,11 +130,17 @@ def _short(match) -> str:
     return ELLIPSIS + "/" + parts[-1]
 
 
+def cut_paths(text: str) -> str:
+    """`text` with every real absolute path cut to an ellipsis and its last
+    segment (a home folder alone to the ellipsis), and nothing else changed."""
+    return _PATH.sub(_short, text)
+
+
 def clean(text, limit: int = TEXT_MAX) -> str:
     """`text` as one plain line of at most `limit` characters, with every
     real absolute path cut to an ellipsis and its last segment."""
     line = store.one_line(text if isinstance(text, str) else str(text), 100_000)
-    return _PATH.sub(_short, line)[:limit]
+    return cut_paths(line)[:limit]
 
 
 class GitError(Exception):

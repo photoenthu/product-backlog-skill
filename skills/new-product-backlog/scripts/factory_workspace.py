@@ -501,7 +501,8 @@ def _inside(path: Path, folder: Path) -> bool:
 
 
 def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
-          on_heartbeat=None, heartbeat_seconds=SETUP_HEARTBEAT_SECONDS) -> dict | None:
+          on_heartbeat=None, heartbeat_seconds=SETUP_HEARTBEAT_SECONDS,
+          hide=()) -> dict | None:
     """Run each workspace.setup command in `where`, in order, and return the
     first that failed as {"name", "exit", "seconds", "tail", "timedOut"},
     else None.
@@ -513,8 +514,10 @@ def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
     network allowed, writes (and unix sockets) only under `where`, the
     item's home/ and its temporary folder (so a command cannot rewrite
     meta.json or the other clone), and
-    the hidden paths of factory_exec.hidden and stages.verify.hide. With the
-    sandbox `off` there is no profile at all.
+    the hidden paths of factory_exec.hidden and stages.verify.hide, then
+    `hide` (absolute paths; the verify stage adds the main repository and
+    the other work folders). With the sandbox `off` there is no profile at
+    all.
 
     Before any command starts it can raise what ensure_tmp raises:
     RuntimeError for a tmp root that is not this user's with mode 0700, and
@@ -542,7 +545,8 @@ def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
         if _inside(profile, p["dir"]) or _inside(profile, tmp):
             raise ValueError("the set-up profile must not be written where a command can write")
         text = fexec.profile([where, p["home"], tmp],
-                             fexec.hidden(_real_home(), cfg["stages"]["verify"]["hide"]),
+                             fexec.hidden(_real_home(),
+                                          [*cfg["stages"]["verify"]["hide"], *hide]),
                              network=True)
         profile.write_text(text, encoding="utf-8")
     for command in commands:

@@ -3941,6 +3941,11 @@ class SpecRulesTest(Engine):
             with self.subTest(stage=name):
                 extra = factory._with_context(h, (), self.path, cfg, core.load(self.path), NOW,
                                               "r-1")
+                if "run" in h:          # a stage done by code: its limit, as _next_item asks it
+                    spec, why = factory._code_spec(h, item, cfg, extra)
+                    self.assertIsNone(why)
+                    self.assertEqual((spec["model"], spec["maxBudgetUsd"]), (None, None))
+                    continue
                 spec = h["spec"](copy.deepcopy(item), copy.deepcopy(cfg), result_path, *extra)
                 self.assertIsNone(factory._bad_spec_key(spec))
                 # As _next_item asks it: a handler with prepare makes its cwd there.

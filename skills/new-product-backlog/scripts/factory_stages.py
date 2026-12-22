@@ -1537,6 +1537,11 @@ import factory_questions  # noqa: E402,F401
 
 import factory_build  # noqa: E402,F401
 
+# The verify stage, a stage done by code, likewise in its own module, which
+# registers STAGES["verify"] when it loads.
+
+import factory_verify  # noqa: E402,F401
+
 TRIAGE_NAMES = ("TRIAGE_SCHEMA", "triage_input", "route", "place_after_triage")
 
 
