@@ -963,7 +963,7 @@ def new_pass(backlog_path, item, commit, *, base=None, files=(), deadline=None,
     not a factory/ branch. A token whose folder exists after the earlier
     passes were removed is a GitError (a name is never made twice). A pass
     that fails, or is ended by what `check` raises, removes what it made
-    first (_drop_pass)."""
+    first (drop_pass)."""
     if not (isinstance(commit, str) and _HEX40.fullmatch(commit)):
         raise ValueError(f"not a commit: {commit!r}")
     if base is not None and not (isinstance(base, str) and _HEX40.fullmatch(base)):
@@ -1000,22 +1000,25 @@ def new_pass(backlog_path, item, commit, *, base=None, files=(), deadline=None,
         except (OSError, RuntimeError) as e:
             raise _as_git_error("the checkout could not be made", e) from None
         if base is not None and files:
-            _bounded(lambda t: fgit.run(target, [*fgit.NO_HOOKS, "--literal-pathspecs",
-                                                 "checkout", "--quiet", base, "--", *files],
+            _bounded(lambda t: fgit.run(target, [*fgit.NO_HOOKS, *fgit.AS_STORED,
+                                                 "--literal-pathspecs", "checkout", "--quiet",
+                                                 base, "--", *files],
                                         timeout=t, env=COPY_GIT_ENV),
                      CHECKOUT_TIMEOUT, deadline, check)
     except BaseException:
         if ours:
-            _drop_pass(item_id, named, found)
+            drop_pass(item_id, named, found)
         raise
     return {"token": token, "dir": folder, "checkout": target, "home": home, "tmp": tmp,
             "leftovers": leftovers}
 
 
-def _drop_pass(item_id, named, found) -> None:
-    """Remove what a new_pass that failed made (pass_paths' folder and its
-    TMPDIR's parent), each set aside first (_discard). What cannot be
-    removed is appended to `found` when it is a list, and the next
+def drop_pass(item_id, named, found) -> None:
+    """Remove a pass that failed: `named` is pass_paths' answer or
+    new_pass's (its folder and its TMPDIR's parent are removed, each set
+    aside first, by _discard). new_pass calls it for a pass that fails while
+    it is made, and a caller for a pass it made and cannot use. What cannot
+    be removed is appended to `found` when it is a list, and the next
     clear_passes tries it again. Never raises."""
     problems = []
     tmp = named["tmp"].parent

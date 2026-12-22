@@ -118,6 +118,38 @@ def fixture_git(root, *args) -> str:
     return done.stdout
 
 
+def plumbed_commit(root, parent, files=None, remove=(), links=None, message="plumbed") -> str:
+    """A commit on `parent` made with git's plumbing, never through the
+    working tree or the index: `files` ({path: text or bytes}) and `links`
+    ({path: target}) are added, `remove` removed, each path exactly as given,
+    with core.precomposeunicode off, so a name in Unicode NFD is committed in
+    NFD whatever this disk does with names. Returns the commit; no branch
+    moves."""
+    with tempfile.TemporaryDirectory() as folder:
+        env = dict(os.environ, GIT_INDEX_FILE=os.path.join(folder, "index"))
+
+        def git(*args, data=None):
+            done = subprocess.run(["git", "-C", str(root), "-c", "core.precomposeunicode=false",
+                                   *args], capture_output=True, env=env, input=data,
+                                  timeout=GIT_TIMEOUT)
+            if done.returncode != 0:
+                raise AssertionError(f"git {' '.join(args)} failed: {done.stderr!r}")
+            return done.stdout.decode("utf-8").strip()
+
+        git("read-tree", parent)
+        for path in remove:
+            git("update-index", "--force-remove", "--", path)
+        for path, text in (files or {}).items():
+            blob = git("hash-object", "-w", "--stdin",
+                       data=text if isinstance(text, bytes) else text.encode("utf-8"))
+            git("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
+        for path, target in (links or {}).items():
+            blob = git("hash-object", "-w", "--stdin", data=target.encode("utf-8"))
+            git("update-index", "--add", "--cacheinfo", f"120000,{blob},{path}")
+        tree = git("write-tree")
+        return git("commit-tree", tree, "-p", parent, "-m", message)
+
+
 def git_project(test: unittest.TestCase) -> dict:
     """A temporary project for `test`: a git repository on `main` with one
     commit holding a README and an empty backlog at docs/backlog/, and a

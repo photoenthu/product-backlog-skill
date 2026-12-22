@@ -15,8 +15,10 @@ and decides the next stage.
             are a failed attempt. The build's checks should have refused
             such a commit already (every .claude and CLAUDE.md is a
             protected path): this is the second lock. So is the next: a
-            change to a file the project's instructions import at the base
-            (factory_build.imports_problem) is a failed attempt. Then what
+            change to a file the project's instructions import at the base,
+            to a folder above one, or one that appears at the head
+            (factory_build.imports_problem, which asks ctx["check"] between
+            its git reads) is a failed attempt. Then what
             the reviewer is shown (change_view, git in the main repository),
             and a new checkout of the head (factory_workspace.new_pass,
             under the token the spec chose), made every time, so the run
@@ -98,6 +100,8 @@ DIFF_BUDGET = core.REVIEW_DIFF_MAX  # characters of diff, all files together
 LINE_MAX = 2000                     # a diff line longer than this is cut here
 FILES_MAX = 500                     # changed files listed and diffed
 DIFF_SECONDS = 300                  # every file's diff together
+MARK_LINE_MAX = 400                 # one mark line, its line break included
+MARKS_RESERVE = 2 * MARK_LINE_MAX   # kept in the budget for change_view's last two lines
 LINE_NUMBER_MAX = 10_000_000        # a finding's line
 MARK = "# withheld: "
 """The start of every line of the launcher's own in diff.patch. No line of a
@@ -222,6 +226,21 @@ def _reason(text) -> str:
     return fgit.clean(text, core.WITHHELD_TEXT_MAX)
 
 
+def _shown_whole(text, counts) -> bool:
+    """Whether `text`, a file's diff from diff_file, shows its change: it
+    starts with git's "diff --git" header, and, when line_counts counted
+    lines (added or deleted), it holds a hunk (a line starting "@@"). A
+    change git counts no line for (a mode change, an empty file added or
+    deleted, a rename with no edit: measured on git 2.50.1) is shown whole
+    by its header lines. An empty diff is never a shown change (a name git
+    could not match, say)."""
+    if not text.startswith("diff --git "):
+        return False
+    if counts is None or counts == (0, 0):
+        return True
+    return text.startswith("@@") or "\n@@" in text
+
+
 def change_view(root, base, head, check=None, clock=time.monotonic, entries=None) -> dict:
     """What the review run is shown of the change from `base` to `head`, all
     read with git in the main repository: {"files", "patch", "withheld"},
@@ -230,56 +249,79 @@ def change_view(root, base, head, check=None, clock=time.monotonic, entries=None
     The first FILES_MAX changed files are listed, in git's order, each
     {"path", "status", "old", "shown"} (paths cut to core.PATH_MAX, every
     character that is not shown made a ?), and diffed one by one into
-    `patch` within DIFF_BUDGET characters for all of them:
+    `patch`:
       full     its whole diff is in the patch;
       cut      its diff is in the patch with one or more lines cut at
                LINE_MAX characters, each followed by a MARK line;
-      omitted  its diff did not fit in what was left (or the diffs took
-               longer than DIFF_SECONDS, or git cannot be given its name):
-               left out whole, a MARK line in its place;
+      omitted  left out whole, a MARK line in its place: its diff did not
+               fit in what was left, git took longer than its limit on it,
+               the diffs together took longer than DIFF_SECONDS, git cannot
+               be given its name, or git gave no diff that shows its change
+               (_shown_whole);
       binary   git counts the change as binary (--numstat gives "-"),
                whatever the file was at the base: a MARK line in its place.
-    A later file that fits is still shown. A list longer than FILES_MAX
-    ends with a MARK line counting the rest. `withheld` is a short reason
-    for each kind of thing not shown (at most core.WITHHELD_MAX, each at
-    most core.WITHHELD_TEXT_MAX characters), empty when nothing was.
-    `check` is called before each file's diff. `entries` is
-    factory_git.changed's list when the caller has it. Raises
-    fgit.GitError."""
+    A later file that fits is still shown. `patch` is at most DIFF_BUDGET
+    characters, marks included: each mark is at most MARK_LINE_MAX, and
+    MARKS_RESERVE is kept for the last two lines, one counting the changed
+    files past FILES_MAX, one counting the files whose own mark no longer
+    fitted. `withheld` is a short reason for each kind of thing not shown
+    (at most core.WITHHELD_MAX, each at most core.WITHHELD_TEXT_MAX
+    characters), empty when nothing was. `check` is called before each
+    file's diff. `entries` is factory_git.changed's list when the caller has
+    it. Raises fgit.GitError, but for a time-out on one file's diff."""
     entries = fgit.changed(root, base, head) if entries is None else entries
-    binary = fgit.binary_paths(root, base, head)
+    counts = fgit.line_counts(root, base, head)
     deadline = clock() + DIFF_SECONDS
-    left, parts, files = DIFF_BUDGET, [], []
-    held = {"binary": [], "cut": [], "budget": [], "slow": [], "name": []}
+    left, parts, files, unmarked = DIFF_BUDGET - MARKS_RESERVE, [], [], [0]
+    held = {"binary": [], "cut": [], "budget": [], "timeout": [], "slow": [], "name": [],
+            "empty": []}
+
+    def put(line):
+        nonlocal left
+        line = line[:MARK_LINE_MAX - 1].rstrip("\n") + "\n"
+        if len(line) <= left:
+            parts.append(line)
+            left -= len(line)
+        else:
+            unmarked[0] += 1
+
     for entry in entries[:FILES_MAX]:
         path, old = entry["path"], entry.get("old")
         mark = MARK + fgit.plain_text(path)[:core.PATH_MAX]
-        if path in binary:
+        shown = "omitted"
+        if path in counts and counts[path] is None:
             shown = "binary"
             held["binary"].append(path)
-            parts.append(f"{mark} is binary to git: its change is not shown\n")
+            put(f"{mark} is binary to git: its change is not shown")
         elif clock() > deadline:
-            shown = "omitted"
             held["slow"].append(path)
-            parts.append(f"{mark} is left out: the diffs took longer than "
-                         f"{DIFF_SECONDS} seconds\n")
+            put(f"{mark} is left out: the diffs took longer than {DIFF_SECONDS} seconds")
         else:
             if check is not None:
                 check()
+            text = cut = None
+            why = "name"
             try:
                 text, cut = fgit.diff_file(root, base, head, [p for p in (old, path) if p],
                                            left, LINE_MAX, MARK)
+                why = "budget"
             except ValueError:          # a name check_path refuses: never given to git
-                text, cut = None, None
+                pass
+            except fgit.GitError as e:
+                if e.kind != "timeout":
+                    raise
+                why = "timeout"
+            # A path line_counts did not name is held to a hunk: fail closed.
+            if text is not None and not _shown_whole(text, counts.get(path, (1, 0))):
+                text, why = None, "empty"
             if text is None:
-                shown = "omitted"
-                if cut is None:
-                    held["name"].append(path)
-                    parts.append(f"{mark} is left out: git cannot be given its name\n")
-                else:
-                    held["budget"].append(path)
-                    parts.append(f"{mark} is left out whole: its diff does not fit in what is "
-                                 f"left of the {DIFF_BUDGET}-character budget\n")
+                held[why].append(path)
+                put(mark + {
+                    "name": " is left out: git cannot be given its name",
+                    "budget": f" is left out whole: its diff does not fit in what is left of "
+                              f"the {DIFF_BUDGET}-character budget",
+                    "timeout": " is left out: git took longer than its time limit on it",
+                    "empty": " is left out: git gave no diff that shows its change"}[why])
             else:
                 left -= len(text)
                 parts.append(text)
@@ -295,9 +337,13 @@ def change_view(root, base, head, check=None, clock=time.monotonic, entries=None
             ("cut", "cut: {n} file(s) with lines cut at " + str(LINE_MAX)
                     + " characters: {names}"),
             ("budget", "left out: {n} file(s) whose diff did not fit in the budget: {names}"),
+            ("timeout", "left out: {n} file(s) git took longer than its time limit on: "
+                        "{names}"),
             ("slow", "left out: {n} file(s) not diffed within " + str(DIFF_SECONDS)
                      + " seconds: {names}"),
-            ("name", "left out: {n} file(s) whose name git cannot be given: {names}")):
+            ("name", "left out: {n} file(s) whose name git cannot be given: {names}"),
+            ("empty", "left out: {n} file(s) git gave no diff for that shows the change: "
+                      "{names}")):
         if held[key]:
             withheld.append(_reason(text.format(n=len(held[key]), names=_named(held[key]))))
     view = {"files": files, "withheld": withheld}
@@ -307,6 +353,9 @@ def change_view(root, base, head, check=None, clock=time.monotonic, entries=None
         view["filesOmitted"] = rest
         withheld.append(_reason(f"not listed: {rest} more changed file(s), neither listed "
                                 "nor shown"))
+    if unmarked[0]:
+        parts.append(f"{MARK}{unmarked[0]} more files not shown in full have no mark here: the "
+                     "budget was spent; see `shown` in the input\n")
     view["patch"] = "".join(parts)
     return view
 
@@ -380,7 +429,10 @@ def review_prepare(item, cfg, ctx) -> None:
     each file's diff call ctx["check"] first (a stop or a blackout window
     passes through). Leftovers of earlier passes that could not be removed
     are a workspace-leftover event. Writes FACTS_FILE in ctx["runDir"], last,
-    and runs no command."""
+    and runs no command. When it raises after the checkout is made (the
+    head holds .factory, the diff or the facts cannot be written), it
+    removes that pass first (factory_workspace.drop_pass), as new_pass does
+    for a pass that fails while it is made."""
     import factory                      # at call time: factory imports this module's registry
     NotNow = factory.NotNow
     backlog, root = ctx["backlog_path"], ctx["root"]
@@ -408,7 +460,7 @@ def review_prepare(item, cfg, ctx) -> None:
         except fgit.GitError as e:
             raise core.BacklogError("the change could not be read: "
                                     f"{e.text or e.kind}") from None
-        problem = build.imports_problem(root, base, changed)
+        problem = build.imports_problem(root, base, head, changed, check=ctx["check"])
     if problem is not None:
         raise core.BacklogError("the build's head cannot be reviewed: "
                                 + fgit.clean(problem, DETAIL_MAX))
@@ -423,16 +475,22 @@ def review_prepare(item, cfg, ctx) -> None:
                               deadline=time.monotonic() + CHECKOUT_SECONDS, check=ctx["check"])
     except fgit.GitError as e:
         raise core.BacklogError(f"the checkout could not be made: {e.text or e.kind}") from None
-    lines = verify.leftover_lines(folders["leftovers"])[:LEFTOVERS_MAX]
-    if lines:
-        try:                            # bookkeeping never changes the outcome
-            events.append(backlog, "workspace-leftover", item=item["id"], left=lines)
-        except OSError:
-            pass
-    _write_patch(folders["checkout"], view.pop("patch"))
-    facts = {"model": ctx["spec"]["model"], "base": base, "head": head}
-    facts.update(view)
-    _write_facts(ctx["runDir"], facts)
+    left = list(folders["leftovers"])
+    try:                                # cleaned up below, then raised again
+        _write_patch(folders["checkout"], view.pop("patch"))
+        facts = {"model": ctx["spec"]["model"], "base": base, "head": head}
+        facts.update(view)
+        _write_facts(ctx["runDir"], facts)
+    except BaseException:
+        ws.drop_pass(item["id"], folders, left)     # as new_pass does for its own failure
+        raise
+    finally:
+        lines = verify.leftover_lines(left)[:LEFTOVERS_MAX]
+        if lines:
+            try:                        # bookkeeping never changes the outcome
+                events.append(backlog, "workspace-leftover", item=item["id"], left=lines)
+            except OSError:
+                pass
 
 
 # --------------------------------------------------------------------- input ----

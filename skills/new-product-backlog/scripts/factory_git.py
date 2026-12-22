@@ -210,6 +210,23 @@ def _kind(text: str) -> str:
 NO_REWRITES = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull}
 
 
+# A path the launcher gives git is one git printed: a name from a tree, as
+# stored. git init and git clone on a Mac write core.precomposeunicode=true
+# into a repository's config, and git then turns every path on its command
+# line into NFC, so a name committed in NFD matches nothing: its diff is
+# empty, show finds no file (measured on git 2.50.1). Every git call that
+# names a path from git's own output passes AS_STORED (by_path), so the
+# name is read as it is. Not on a call that reads names from a working
+# tree's disk (status, add, merge), where the setting also decides how those
+# names are taken.
+AS_STORED = ("-c", "core.precomposeunicode=false")
+
+
+def by_path(args) -> list:
+    """`args` of a git call that names a path, read as stored (AS_STORED)."""
+    return [*AS_STORED, *args]
+
+
 def _git_env(extra=None) -> dict:
     return _env({"GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", **NO_REWRITES,
                  **(extra or {})})
@@ -473,8 +490,9 @@ def _stream(root, args, timeout, take):
     """Start git in `root` and hand its stdout to `take(stream)`, which reads
     what it needs and returns (result, stopped_early). A git that took
     longer than `timeout` seconds raises GitError("timeout"); one that failed
-    before `take` stopped it raises GitError. Returns `take`'s result."""
-    argv = ["git", "-C", str(root), *args]
+    before `take` stopped it raises GitError. Returns `take`'s result. Every
+    caller reads, most by path: the paths are read as stored (by_path)."""
+    argv = ["git", "-C", str(root), *by_path(args)]
     with tempfile.TemporaryFile() as err:
         try:
             proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=err,
@@ -522,24 +540,31 @@ def _bounded(root, args, limit, timeout=30) -> bytes | None:
     return _stream(root, args, timeout, take)
 
 
-def binary_paths(root, base, head) -> set:
-    """The paths (a rename's new name) whose change from `base` to `head` git
-    counts as binary (--numstat gives "-"): a file holding a NUL byte at
-    either end, whether or not it was text at the base."""
+def line_counts(root, base, head) -> dict:
+    """{path: (added, deleted)} of each change from `base` to `head` (a
+    rename's new name), as --numstat counts its lines, or None for a change
+    git counts as binary (--numstat gives "-": a file holding a NUL byte at
+    either end, whether or not it was text at the base). A change of mode
+    only, an empty file and a rename with no edit count (0, 0)."""
     out = run(root, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--numstat",
                      "-z", "-M", "--end-of-options", _commit_arg(base), _commit_arg(head),
                      "--"])
     fields = out.split("\0")
-    found, i = set(), 0
+    found, i = {}, 0
     while i < len(fields) and fields[i]:
-        added, _deleted, path = fields[i].split("\t", 2)
+        added, deleted, path = fields[i].split("\t", 2)
         if path == "":                      # a rename: the two paths follow
             path, i = fields[i + 2], i + 3
         else:
             i += 1
-        if added == "-":
-            found.add(path)
+        found[path] = None if added == "-" else (int(added), int(deleted))
     return found
+
+
+def binary_paths(root, base, head) -> set:
+    """The paths (a rename's new name) whose change from `base` to `head` git
+    counts as binary (line_counts gives None)."""
+    return {path for path, counts in line_counts(root, base, head).items() if counts is None}
 
 
 DIFF_READ = 65536               # bytes of one diff line read at once
@@ -632,8 +657,8 @@ def mode_of(root, commit, path) -> str | None:
     "100644" or "100755" a file, "120000" a symbolic link, "160000" a
     submodule), or None when it is not there. git never follows a link in a
     tree, so a path under a linked folder is not there."""
-    out = run(root, ["ls-tree", "-z", "--full-tree", "--end-of-options", _commit_arg(commit),
-                     "--", check_path(path)], timeout=30)
+    out = run(root, by_path(["ls-tree", "-z", "--full-tree", "--end-of-options",
+                             _commit_arg(commit), "--", check_path(path)]), timeout=30)
     for record in out.split("\0"):
         meta, tab, name = record.partition("\t")
         if tab and name == path:
@@ -649,7 +674,7 @@ def names(root, commit, folder=None) -> list:
             _commit_arg(commit)]
     if folder is not None:
         args += ["--", check_path(folder).rstrip("/") + "/"]
-    out = run(root, args, timeout=30)
+    out = run(root, by_path(args), timeout=30)
     prefix = "" if folder is None else folder.rstrip("/") + "/"
     return [name[len(prefix):] for name in out.split("\0") if name.startswith(prefix) and name]
 
@@ -724,14 +749,14 @@ def links(root, commit, limit=None) -> dict:
 def is_file(root, commit, path) -> bool:
     """Whether `path` is a file (a blob, a link's included) at `commit`."""
     spec = f"{_commit_arg(commit)}:{check_path(path)}"
-    done = _call(root, ["cat-file", "-t", "--end-of-options", spec], 30)
+    done = _call(root, by_path(["cat-file", "-t", "--end-of-options", spec]), 30)
     return done.returncode == 0 and done.stdout.strip() == "blob"
 
 
 def exists_in(root, commit, path) -> bool:
     """Whether `path` exists (a file or a folder) at `commit`."""
     spec = f"{_commit_arg(commit)}:{check_path(path)}"
-    done = _call(root, ["cat-file", "-e", "--end-of-options", spec], 30)
+    done = _call(root, by_path(["cat-file", "-e", "--end-of-options", spec]), 30)
     return done.returncode == 0
 
 
@@ -740,7 +765,7 @@ def show(root, commit, path, limit) -> bytes | None:
     is not a file (a folder, a submodule) or is longer than `limit` bytes
     (no more than that is read)."""
     spec = f"{_commit_arg(commit)}:{check_path(path)}"
-    done = _call(root, ["cat-file", "-t", "--end-of-options", spec], 30)
+    done = _call(root, by_path(["cat-file", "-t", "--end-of-options", spec]), 30)
     if done.returncode != 0 or done.stdout.strip() != "blob":
         return None
     return _bounded(root, ["cat-file", "blob", "--end-of-options", spec], limit)

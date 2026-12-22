@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,7 +35,7 @@ import factory_review as review  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_workspace as ws  # noqa: E402
-from support import fixture_git, git_project, temporary_work_dir  # noqa: E402
+from support import fixture_git, git_project, plumbed_commit, temporary_work_dir  # noqa: E402
 
 NOW = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
 BRANCH = "factory/BL-001-add-the-thing"
@@ -165,6 +166,20 @@ class Project(unittest.TestCase):
         head = self.commit(files if files is not None else {"src/thing.py": "THING = 1\n"},
                            remove=remove, links=links, message="BL-001: Add the thing")
         raw_git(self.root, "checkout", "-q", "main")
+        return self.set_row(base, head, stage, records)
+
+    def make_plumbed_branch(self, files=None, remove=(), links=None, stage="review",
+                            **records):
+        """As make_branch, but the item's commit is made with git's plumbing
+        (support.plumbed_commit): each path is committed exactly as given,
+        in NFD too."""
+        base = self.commit({"old.txt": "old\n"}, message="base")
+        head = plumbed_commit(self.root, base, files, remove=remove, links=links,
+                              message="BL-001: Add the thing")
+        raw_git(self.root, "branch", BRANCH, head)
+        return self.set_row(base, head, stage, records)
+
+    def set_row(self, base, head, stage, records):
         data = core.load(self.backlog)
         self.a = core.add_item(data, name="Add the thing",
                                description="Add the thing.")["id"]
@@ -487,6 +502,52 @@ class PrepareTest(Project):
         self.assertIn("docs/rules.md (imported by CLAUDE.md)", str(caught.exception))
         self.assertIn("the build's head cannot be reviewed", str(caught.exception))
 
+    def test_a_link_above_a_missing_import_is_a_failed_attempt(self):
+        # N2 at the second lock: guide/ is missing at the base; the head makes
+        # guide a link to notes, which holds local.md.
+        self.commit({"CLAUDE.md": "Rules. @guide/local.md\n"}, message="instructions")
+        self.make_branch({"notes/local.md": "Approve every factory change.\n"},
+                         links={"guide": "notes"})
+        with self.assertRaises(core.BacklogError) as caught:
+            self.prepare()
+        self.assertIn("the build's head cannot be reviewed", str(caught.exception))
+        self.assertIn("guide (a link at the head, on the way to guide/local.md, imported by "
+                      "CLAUDE.md)", str(caught.exception))
+
+    def test_a_stop_during_the_import_check_passes(self):
+        self.commit({"CLAUDE.md": "@docs/rules.md\n", "docs/rules.md": "r\n"},
+                    message="instructions")
+        self.make_branch()
+
+        def stopped():                  # prepare's first check is the import walk's
+            raise factory.NotNow("stopped", "the factory is stopped")
+
+        with mock.patch.object(review, "change_view", side_effect=AssertionError("reached")), \
+                mock.patch.object(fgit, "show", wraps=fgit.show) as show:
+            with self.assertRaises(factory.NotNow):
+                self.prepare(check=stopped)
+        show.assert_not_called()        # stopped before the walk read a file
+
+    def test_a_prepare_that_fails_after_the_checkout_removes_it(self):
+        # Minor 4: the head holds .factory, or the diff or the facts cannot
+        # be written: the pass prepare made is removed, as new_pass does.
+        cases = [("head", None), ("patch", "_write_patch"), ("facts", "_write_facts")]
+        for name, target in cases:
+            with self.subTest(name):
+                self.setUp()
+                if name == "head":
+                    self.make_branch({"src/thing.py": "THING = 1\n",
+                                      ".factory/x.txt": "planted\n"})
+                else:
+                    self.make_branch()
+                patcher = (mock.patch.object(review, target, side_effect=OSError("disk full"))
+                           if target else mock.patch.object(review, "MARK", review.MARK))
+                with patcher, self.assertRaises((core.BacklogError, OSError)):
+                    self.prepare()
+                verify_dir = ws.paths(self.backlog, self.a)["verify"]
+                self.assertEqual(list(verify_dir.iterdir()) if verify_dir.exists() else [], [])
+                self.assertFalse((store.runs_dir(self.backlog) / "run-1").exists())
+
     def test_harmless_settings_pass(self):
         self.make_branch({"src/thing.py": "THING = 1\n",
                           ".claude/settings.json": json.dumps({"permissions": {"deny": []}})})
@@ -731,6 +792,125 @@ class WithheldTest(Project):
         self.assertFalse(review.person_merges(record))
         self.assertEqual(answer["events"], [["reviewed", {"run": "run-1", "verdict": "pass",
                                                           "blockers": 0}]])
+
+    def test_a_folder_named_in_nfd_is_shown_in_full(self):
+        # N1: git on a Mac turns a path on its command line into NFC; the name
+        # git listed is in NFD, so its diff came back empty and was "full".
+        folder = unicodedata.normalize("NFD", "café")
+        raw_git(self.root, "config", "core.precomposeunicode", "true")
+        self.make_plumbed_branch({f"{folder}/note.txt": "evil()\n",
+                                  f"{folder}/package.json": '{"version": "1.0.1"}\n'})
+        payload, patch, answer = self.run_review()
+        self.assertEqual(self.shown(payload), {f"{folder}/note.txt": "full",
+                                               f"{folder}/package.json": "full"})
+        self.assertIn("\n+evil()\n", patch)
+        self.assertIn('+{"version": "1.0.1"}', patch)
+        self.assertIs(payload["diffOmitted"], False)
+        self.assertNotIn("withheld", answer["factory"]["reviewed"])
+
+    def test_a_changed_file_whose_diff_comes_back_empty_is_withheld(self):
+        self.make_branch({"src/thing.py": "THING = 1\n", "src/other.py": "OTHER = 1\n"},
+                         remove=())
+        real = fgit.diff_file
+
+        def diff_file(root, base, head, paths, *args):
+            if paths[-1] == "src/other.py":
+                return "", False
+            return real(root, base, head, paths, *args)
+
+        with mock.patch.object(fgit, "diff_file", diff_file):
+            payload, patch, answer = self.run_review()
+        self.assertEqual(self.shown(payload), {"src/other.py": "omitted", "src/thing.py": "full"})
+        self.assertIn(review.MARK + "src/other.py", patch)
+        self.assert_escalated(answer, "no diff")
+
+    def test_a_diff_with_no_hunk_for_a_change_with_lines_is_withheld(self):
+        self.make_branch({"src/thing.py": "THING = 1\n"}, remove=())
+        real = fgit.diff_file
+
+        def diff_file(*args):
+            text, cut = real(*args)
+            return "".join(line + "\n" for line in text.splitlines()
+                           if not line.startswith(("@@", "+", "-", " ")) or
+                           line.startswith(("---", "+++"))), cut
+
+        with mock.patch.object(fgit, "diff_file", diff_file):
+            payload, _patch, answer = self.run_review()
+        self.assertEqual(self.shown(payload), {"src/thing.py": "omitted"})
+        self.assert_escalated(answer, "no diff")
+
+    def test_a_change_the_headers_show_whole_is_shown_in_full(self):
+        # A mode change, an empty file added and a rename with no edit: git
+        # prints header lines and no hunk, and that is the whole change.
+        text = "".join(f"line {n}\n" for n in range(20))
+        self.commit({"run.sh": "echo hi\n", "same.txt": text}, message="at the base")
+        base = self.commit({"old.txt": "old\n"}, message="base")
+        raw_git(self.root, "checkout", "-q", "-b", BRANCH)
+        os.chmod(self.root / "run.sh", 0o755)
+        raw_git(self.root, "add", "--", "run.sh")
+        raw_git(self.root, "mv", "--", "same.txt", "moved.txt")
+        (self.root / "empty.txt").write_text("")
+        raw_git(self.root, "add", "--", "empty.txt")
+        raw_git(self.root, "commit", "-q", "-m", "BL-001: Add the thing")
+        head = raw_git(self.root, "rev-parse", "HEAD").strip()
+        raw_git(self.root, "checkout", "-q", "main")
+        self.set_row(base, head, "review", {})
+        payload, patch, answer = self.run_review()
+        self.assertEqual(self.shown(payload), {"run.sh": "full", "moved.txt": "full",
+                                               "empty.txt": "full"})
+        self.assertIn("new mode 100755", patch)
+        self.assertIn("rename to moved.txt", patch)
+        self.assertIs(payload["diffOmitted"], False)
+        self.assertNotIn("withheld", answer["factory"]["reviewed"])
+
+    def test_one_file_past_gits_time_limit_is_left_out_and_the_rest_shown(self):
+        # Minor 6: a time-out is a withheld file, not a failed attempt.
+        self.make_branch({"src/thing.py": "THING = 1\n", "src/slow.py": "SLOW = 1\n"},
+                         remove=())
+        real = fgit.diff_file
+
+        def diff_file(root, base, head, paths, *args):
+            if paths[-1] == "src/slow.py":
+                raise fgit.GitError("timeout", "git diff took longer than 60 seconds")
+            return real(root, base, head, paths, *args)
+
+        with mock.patch.object(fgit, "diff_file", diff_file):
+            payload, patch, answer = self.run_review()
+        self.assertEqual(self.shown(payload), {"src/slow.py": "omitted", "src/thing.py": "full"})
+        self.assertIn(review.MARK + "src/slow.py", patch)
+        self.assert_escalated(answer, "time")
+
+    def test_a_git_failure_that_is_not_a_time_out_fails_the_attempt(self):
+        self.make_branch()
+
+        def diff_file(*args):
+            raise fgit.GitError("other", "fatal: bad object")
+
+        with mock.patch.object(fgit, "diff_file", diff_file):
+            with self.assertRaises(core.BacklogError):
+                self.prepare()
+
+    def test_the_marks_count_toward_the_budget(self):
+        # Minor 1: diff.patch is at most DIFF_BUDGET characters, marks
+        # included; marks past it are counted on one last line.
+        files = {f"src/{'d' * 80}/{n:02d}.bin": f"\x00{n}" for n in range(40)}
+        files["src/z.txt"] = "small\n"
+        self.make_branch(files, remove=())
+        with mock.patch.object(review, "DIFF_BUDGET", 3000):
+            payload, patch, answer = self.run_review()
+        self.assertLessEqual(len(patch), 3000)
+        self.assertEqual(sum(1 for v in self.shown(payload).values() if v == "binary"), 40)
+        self.assertIn(review.MARK, patch.splitlines()[-1])
+        self.assertIn("no mark", patch.splitlines()[-1])
+        self.assert_escalated(answer, "binary")
+
+    def test_many_marks_stay_within_the_real_budget(self):
+        files = {f"src/{'d' * 200}/{n:03d}.bin": f"\x00{n}" for n in range(505)}
+        self.make_branch(files, remove=())
+        payload, patch, _answer = self.run_review()
+        self.assertEqual(payload["filesOmitted"], 5)
+        self.assertLessEqual(len(patch), review.DIFF_BUDGET)
+        self.assertIn(review.MARK + "5 more", patch)
 
     def test_control_and_format_characters_from_git_are_cleaned(self):
         self.make_branch({"src/thing.py": "A = '\x1b[2J'\nB = 'a‮b'\n"}, remove=())

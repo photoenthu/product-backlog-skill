@@ -251,6 +251,13 @@ class PathsTest(unittest.TestCase):
         self.assertTrue(self.hits("src/**/*.sql", "src/a/b/c.sql"))
         self.assertFalse(self.hits("src/**/*.sql", "lib/a.sql"))
 
+    def test_a_path_matches_in_any_unicode_form(self):
+        # A disk that ignores the form (macOS's) opens café/x by either name.
+        nfc, nfd = "caf\u00e9", "cafe\u0301"
+        self.assertTrue(doors.path_matches(f"{nfc}/x.md", f"{nfd}/x.md"))
+        self.assertTrue(doors.path_matches(f"{nfd}/**", f"{nfc}/a/b.md"))
+        self.assertTrue(self.hits(f"**/{nfc}/*.sql", f"db/{nfd}/1.sql"))
+
     def test_a_single_star_stays_inside_one_folder(self):
         self.assertTrue(self.hits("src/*.py", "src/a.py"))
         self.assertFalse(self.hits("src/*.py", "src/a/b.py"))

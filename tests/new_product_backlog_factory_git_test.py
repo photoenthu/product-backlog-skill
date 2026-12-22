@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -22,7 +23,7 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 import factory_git as fgit  # noqa: E402
 import factory_runner  # noqa: E402
 import factory_store as store  # noqa: E402
-from support import fake_gh, fixture_git, git_project  # noqa: E402
+from support import fake_gh, fixture_git, git_project, plumbed_commit  # noqa: E402
 
 
 def fake_binary(test, name, script) -> str:
@@ -440,6 +441,35 @@ class ChangedTest(Project):
                                  "keep.txt": b"K\n"})
         self.assertEqual(fgit.binary_paths(self.root, base, head), {"text.js", "new.bin"})
         self.assertEqual(fgit.binary_paths(self.root, head, head), set())
+
+    def test_a_name_in_nfd_is_found_by_every_helper_that_names_a_path(self):
+        # git init on a Mac sets core.precomposeunicode, and git then turns
+        # every path on its command line into NFC: a name committed in NFD
+        # would match nothing. Every helper that names a path from git's own
+        # output reads it as stored.
+        folder = unicodedata.normalize("NFD", "café")
+        self.assertNotEqual(folder, unicodedata.normalize("NFC", folder))
+        fixture_git(self.root, "config", "core.precomposeunicode", "true")
+        base = plumbed_commit(self.root, self.first, {f"{folder}/a.txt": "one\n"})
+        head = plumbed_commit(self.root, base, {f"{folder}/a.txt": "two\n"})
+        path = f"{folder}/a.txt"
+        self.assertEqual([e["path"] for e in fgit.changed(self.root, base, head)], [path])
+        text, _cut = fgit.diff_file(self.root, base, head, [path], 100_000, 2000, "# m: ")
+        self.assertIn("-one\n+two\n", text)
+        self.assertEqual(fgit.changed_lines(self.root, base, head, path), ["-one", "+two"])
+        self.assertEqual(fgit.mode_of(self.root, head, path), "100644")
+        self.assertEqual(fgit.names(self.root, head, folder), ["a.txt"])
+        self.assertTrue(fgit.is_file(self.root, head, path))
+        self.assertTrue(fgit.exists_in(self.root, head, folder))
+        self.assertEqual(fgit.show(self.root, head, path, 100), b"two\n")
+
+    def test_line_counts_says_how_many_lines_changed_and_which_are_binary(self):
+        base = self.write_bytes({"a.txt": b"a\n", "bin.dat": b"x\n", "same.txt": b"s\n" * 9})
+        fixture_git(self.root, "mv", "--", "same.txt", "moved.txt")
+        head = self.write_bytes({"a.txt": b"b\nc\n", "bin.dat": b"\x00", "empty.txt": b""})
+        self.assertEqual(fgit.line_counts(self.root, base, head),
+                         {"a.txt": (2, 1), "bin.dat": None, "empty.txt": (0, 0),
+                          "moved.txt": (0, 0)})
 
     def test_listing_and_is_file(self):
         head = self.commit(files={"docs/a.md": "a\n", "b c.txt": "b\n"})
