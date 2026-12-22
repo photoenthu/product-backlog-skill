@@ -104,9 +104,10 @@ def item(head=C2, base=C1, pr=None, **records):
 
 
 def seen(state="OPEN", mergeable="MERGEABLE", head=C2, checks="passed", failed=(),
-         base="main", base_oid=C1, cross=False, draft=False, unknown=(), workflow=False):
+         base="main", base_oid=C1, cross=False, draft=False, unknown=(), workflow=False,
+         base_tip=C1):
     return {"state": state, "mergeable": mergeable, "head": head, "base": base,
-            "baseOid": base_oid, "cross": cross, "draft": draft, "checks": checks,
+            "baseOid": base_oid, "baseTip": base_tip, "cross": cross, "draft": draft, "checks": checks,
             "failed": list(failed), "unknown": list(unknown), "workflow": workflow}
 
 
@@ -864,6 +865,18 @@ class DecideTest(unittest.TestCase):
                 got = self.decide(s=seen(base_oid=base_oid))
                 self.assertEqual((got["do"], got["pr"]["who"], got["pr"]["why"]),
                                  ("note", "operator", ["base-moved"]))
+
+    def test_a_base_branch_that_moved_on_the_remote_is_for_a_person(self):
+        # GitHub's baseRefOid stays where the head was last pushed (measured in
+        # the hand trial): the remote's tip is what tells that the base moved.
+        for base_tip in (C3, None):
+            with self.subTest(base_tip=base_tip):
+                got = self.decide(s=seen(base_tip=base_tip))
+                self.assertEqual((got["do"], got["pr"]["who"], got["pr"]["why"]),
+                                 ("note", "operator", ["base-moved"]))
+        s = seen(base_tip=C3)
+        del s["baseTip"]                # not read: never merged
+        self.assertIn("base-moved", self.decide(s=s)["pr"]["why"])
 
     def test_an_unknown_check_value_never_merges(self):
         s = seen(checks="unknown", unknown=["ci: STALE"])
@@ -2097,10 +2110,10 @@ class StepWatchTest(Project):
             return real(argv, *args, **kwargs)
 
         cfg = config(merge_mode="on")
-        self.merged_on_github()
         self.fake({"pr view": [self.answer(), self.answer(state="MERGED")]})
         with mock.patch.object(fgit, "_run_group", checked):
             self.step(cfg=cfg)                                      # the merge call
+            self.merged_on_github()                                 # main moves on GitHub
             self.step(NOW + timedelta(minutes=10), cfg=cfg)        # merged: main is synced
         self.assertEqual(self.row()["factory"]["stage"], "done")
         # And an opening: the push, then gh.
@@ -2127,6 +2140,120 @@ class StepWatchTest(Project):
         for key in ("pr view", "pr merge", "pr list", "pr create"):
             self.assertIn(key, keys)
         self.assertTrue(all(c["lockFree"] for c in self.calls()))
+
+
+class BaseTipTest(Project):
+    """The base branch's tip is read from the remote (git ls-remote), once a
+    step and again right before gh pr merge: GitHub's baseRefOid does not
+    follow the base (hand trial, 2026-12-22)."""
+
+    def setUp(self):
+        super().setUp()
+        self.git("push", "-q", "origin", f"{BRANCH}:{BRANCH}")
+        self.set_row(pr=open_pr(head=self.head))
+
+    def merges(self):
+        return [c["args"] for c in self.calls() if c["key"] == "pr merge"]
+
+    def move_remote_main(self):
+        moved = plumbed_commit(self.root, self.base, {"other.md": "x\n"}, message="other")
+        self.git("push", "-q", "origin", f"{moved}:refs/heads/main")
+        return moved
+
+    def test_a_moved_base_whose_base_ref_oid_stayed_is_never_merged(self):
+        cfg = config(merge_mode="on")
+        self.move_remote_main()
+        self.fake({"pr view": self.answer()})      # baseRefOid: still the build's base
+        self.step(cfg=cfg)
+        self.assertEqual(self.merges(), [])
+        pr = self.row()["factory"]["pr"]
+        self.assertEqual((pr["who"], pr["why"]), ("operator", ["base-moved"]))
+
+    def test_report_mode_would_not_merge_a_moved_base(self):
+        cfg = config(merge_mode="report")
+        self.fake({"pr view": self.answer()})
+        self.step(cfg=cfg)
+        self.assertTrue(self.row()["factory"]["pr"]["wouldMerge"])
+        self.move_remote_main()
+        self.step(NOW + timedelta(minutes=10), cfg=cfg)
+        pr = self.row()["factory"]["pr"]
+        self.assertFalse(pr["wouldMerge"])
+        self.assertIn("base-moved", pr["why"])
+
+    def test_a_remote_that_cannot_be_read_merges_nothing(self):
+        cfg = config(merge_mode="on")
+        self.fake({"pr view": self.answer()})
+        before = self.row()["factory"]["pr"]
+        self.git("remote", "set-url", "origin", str(self.scratch / "gone.git"))
+        self.step(cfg=cfg)
+        self.assertEqual(self.merges(), [])
+        self.assertEqual(self.row()["factory"]["pr"], before)     # no row changed, no attempt
+        self.assertEqual(self.row()["factory"]["attempts"], {})
+        self.assertIsNotNone(self.state["mergeError"])
+
+    def test_the_tip_is_read_once_a_step_and_again_before_the_merge(self):
+        cfg = config(merge_mode="on")
+        data = core.load(self.backlog)
+        other = core.add_item(data, name="Another", description="Another.")["id"]
+        core.set_factory(data, other, dict(core.get_item(data, "BL-001")["factory"],
+                                           stageSince=at(NOW - timedelta(minutes=10)),
+                                           pr=open_pr(head=self.head, number=6,
+                                                      url=URL.replace("/5", "/6"))))
+        core.save(self.backlog, data)
+        self.fake({"pr view": self.answer(checks=[{"name": "t", "status": "IN_PROGRESS"}])})
+        real, asked = fgit.remote_tip, []
+
+        def counted(*args, **kwargs):
+            asked.append(args)
+            return real(*args, **kwargs)
+
+        with mock.patch.object(fgit, "remote_tip", counted):
+            self.step(cfg=cfg)
+        self.assertEqual(len(asked), 1)             # two open pull requests, one reading
+        self.replan({"pr view": self.answer()})
+        asked.clear()
+        with mock.patch.object(fgit, "remote_tip", counted):
+            self.step(NOW + timedelta(minutes=10), cfg=cfg)
+        self.assertEqual(len(asked), 3)             # one a step, and one before each merge
+        self.assertEqual(len(self.merges()), 2)
+
+    def test_a_base_that_moves_before_the_merge_call_stops_the_merge(self):
+        cfg = config(merge_mode="on")
+        self.fake({"pr view": self.answer()})
+        real, calls = fgit.remote_tip, []
+
+        def moving(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 2:         # after the gate, before gh pr merge
+                self.move_remote_main()
+            return real(*args, **kwargs)
+
+        with mock.patch.object(fgit, "remote_tip", moving):
+            out = self.step(cfg=cfg)
+        self.assertEqual(self.merges(), [])
+        self.assertIn("factory: BL-001 merge of pull request #5 not asked: main moved on "
+                      "origin", out["lines"])
+        self.step(NOW + timedelta(minutes=10), cfg=cfg)
+        self.assertEqual(self.merges(), [])
+        pr = self.row()["factory"]["pr"]
+        self.assertEqual((pr["who"], pr["why"]), ("operator", ["base-moved"]))
+        self.assertNotIn("mergeAsked", pr)
+
+    def test_a_tip_that_cannot_be_read_before_the_merge_call_stops_the_merge(self):
+        cfg = config(merge_mode="on")
+        self.fake({"pr view": self.answer()})
+        real, calls = fgit.remote_tip, []
+
+        def failing(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 2:
+                raise fgit.GitError("network", "fatal: could not read from remote repository")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(fgit, "remote_tip", failing):
+            self.step(cfg=cfg)
+        self.assertEqual(self.merges(), [])
+        self.assertIn("could not read", self.state["mergeError"]["reason"])
 
 
 class SyncTest(Project):
@@ -3209,9 +3336,15 @@ class AnotherRepositoryTest(_Watching):
 
     def test_the_line_is_one_line_whatever_the_remote_names(self):
         # Re-review B-2 a: the line goes to launchd.log and into a commit message.
+        # Since re-review 3 (Minor 10) such a slug is refused before any line is
+        # made: nothing is printed, and the step's reason is one line.
+        before = self.row()["factory"]["pr"]
         out = self.elsewhere(slug="up/p\nfactory: BL-009 merged")
-        self.assertEqual(len(out["lines"]), 1)
-        self.assertNotIn("\n", out["lines"][0])
+        self.assertEqual(out["lines"], [])
+        self.assertEqual(self.row()["factory"]["pr"], before)
+        reason = self.state["mergeError"]["reason"]
+        self.assertIn("is not an owner and a name", reason)
+        self.assertNotIn("\n", reason)
 
     def local_with_a_number(self, **over):
         pr = {"state": "local", "since": at(NOW), "branch": BRANCH, "number": 5, "url": URL,
@@ -3245,6 +3378,36 @@ class AnotherRepositoryTest(_Watching):
         pr = self.row()["factory"]["pr"]
         self.assertEqual((pr["who"], pr["why"]), ("operator", ["taken-over"]))
 
+    def test_a_remote_slug_the_record_could_not_hold_is_refused_with_a_sentence(self):
+        # Re-review 3, Minor 10: repo_slug accepts what core.is_repo refuses,
+        # and the row write that carried it failed on every tick.
+        self.set_row(pr={"state": "open", "since": at(NOW), "branch": BRANCH, "number": 5,
+                         "url": URL, "head": self.head, "who": "factory", "why": []})
+        before = self.row()["factory"]["pr"]
+        self.fake({"pr view": self.answer()})
+        self.slug.stop()
+        try:
+            with mock.patch.object(fgit, "remote_slug", return_value=".../project"):
+                self.step()
+        finally:
+            self.slug.start()
+        self.assertEqual(self.row()["factory"]["pr"], before)
+        self.assertEqual(self.calls(), [])
+        self.assertIn("is not an owner and a name", self.state["mergeError"]["reason"])
+
+    def test_a_held_record_away_from_merge_is_still_watched_for_its_merge(self):
+        # Re-review 3, Minor 3: only a record at merge is put back by
+        # _returned; one back at build is viewed for its merge or its close.
+        pr = {"state": "local", "since": at(NOW), "branch": BRANCH, "number": 5, "url": URL,
+              "head": self.head, "repo": SLUG, "who": "operator", "why": ["repo-changed"]}
+        self.set_row(pr=pr, stage="build")
+        self.fake({"pr view": self.answer(state="MERGED")})
+        out = self.step()
+        self.assertEqual([c["key"] for c in self.calls()], ["pr view"])
+        self.assertEqual(self.row()["factory"]["stage"], "done")
+        self.assertIn(["pr-merged", {"item": "BL-001", "number": 5, "by": "operator"}],
+                      out["events"])
+
     def test_the_operators_push_is_refused_while_the_remote_names_another_repository(self):
         # Re-review B-2 c: factory pr --open pushed to whatever the remote named.
         self.local_with_a_number(who="operator", why=["repo-changed"])
@@ -3260,6 +3423,9 @@ class AnotherRepositoryTest(_Watching):
         text = str(caught.exception)
         for words in ("o/r", "other/fork", "git.remote", "factory leave"):
             self.assertIn(words, text)
+        # Re-review 3, Minor 8: the row names {where}, so it is not advice by itself.
+        self.assertIn("If o/r is this project's repository, point git.remote back at it; "
+                      "otherwise take the item out with factory leave", text)
         self.assertNotIn("\n", text)
         self.assertEqual(self.calls(), [])
         self.assertEqual(self.remote_head("refs/heads/" + BRANCH), self.base)   # not pushed

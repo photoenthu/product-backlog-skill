@@ -625,7 +625,9 @@ def verify_next(item, result, ctx) -> dict:
     if result["passed"]:
         return {"stage": "review", "factory": {"verify": record}, "events": found}
     failed = result["failed"]
-    evidence = f"{failed['name']} failed ({_how(result)}):\n{failed['output']}"
+    output = failed.get("output") or ""
+    evidence = (f"{failed['name']} failed ({_how(result)}):\n{output}" if output.strip()
+                else f"{failed['name']} failed ({_how(result)}), with no output")
     if result["sandbox"] == "on" and (failed["name"].startswith(SETUP_PREFIX)
                                       or failed["exit"] in NOT_RUN_EXITS):
         evidence += "\n" + ws.HOME_CLOSED_NOTE

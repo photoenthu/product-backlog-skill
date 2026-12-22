@@ -112,6 +112,8 @@ LEFT_MAX = 20                   # workspace-leftover lines in one event
 NOTED_MAX = 50                  # sweep problems remembered
 CLOSED_REASON = "the pull request was closed without merging"
 NOT_GITHUB = "the remote is not a GitHub repository"
+REPO_REFUSED = ("git.remote names {slug} on GitHub, which is not an owner and a name the "
+                "factory can record (letters, digits, '.', '-' and '_')")
 UNDONE = "could not undo it"    # factory_git: the factory's own merge was left in progress
 NOT_SYNCED = "main was not brought up to date"
 # Field names checked against the strings of gh 2.x on 2026-12-22 (offline,
@@ -524,10 +526,15 @@ def _gh(args, timeout=GH_TIMEOUT, input=None) -> str:
 # ------------------------------------------------------- opening, by gh ----
 
 def _repo(root, cfg) -> str:
-    """The remote's owner/name on GitHub, else GitError("other", NOT_GITHUB)."""
+    """The remote's owner/name on GitHub, else GitError("other", NOT_GITHUB);
+    a slug core.is_repo refuses is GitError("other", REPO_REFUSED), before
+    it can reach a row (pr.repo), whose write would then fail on every tick
+    (re-review 3, Minor 10)."""
     slug = fgit.remote_slug(root, cfg["git"]["remote"])
     if slug is None:
         raise fgit.GitError("other", NOT_GITHUB)
+    if not core.is_repo(slug):
+        raise fgit.GitError("other", REPO_REFUSED.format(slug=store.one_line(slug, 300)))
     return slug
 
 
@@ -849,9 +856,11 @@ def _operators_row(data, item_id, since, what):
 # open_pr's refusal for a record whose pull request is in another repository
 # than the one the remote names now (repo-changed): a push would go to the
 # repository the remote names (re-review B-2 c).
+# {where} comes from the row, which can arrive with a pull: the sentence does
+# not advise pointing the remote at it unless it is the project's own.
 ELSEWHERE_PUSH = ("{item}'s pull request #{number} was opened in {where}, but git.remote now "
-                  "names {now}: nothing is pushed. Point git.remote back at {where}, or take "
-                  "the item out of the factory with factory leave")
+                  "names {now}: nothing is pushed. If {where} is this project's repository, "
+                  "point git.remote back at it; otherwise take the item out with factory leave")
 
 
 def open_pr(backlog_path, item_id, cfg, since=None) -> dict:
@@ -1202,8 +1211,9 @@ def _watched(item, cfg, seen, now, pr) -> dict:
     """The open pull request's record `pr` after `seen`: what was seen, when
     the wait for checks began, the first reading of no checks, who merges
     and why (the gates, the reasons once said that stay, `review` when the
-    pushed head is not the built one, `base-moved` when the base's tip is
-    not the commit the build started from, and past
+    pushed head is not the built one, `base-moved` when the base's tip on
+    the remote (seen["baseTip"]) or the base GitHub recorded at the last
+    push (seen["baseOid"]) is not the commit the build started from, and past
     merge.checksWaitMinutes `checks-missing`, `checks-unknown` or
     `checks-timeout`), and in merge mode report whether the launcher would
     merge it now."""
@@ -1214,7 +1224,12 @@ def _watched(item, cfg, seen, now, pr) -> dict:
     why = gates(item, cfg) + [r for r in pr.get("why") or [] if r in STICKY]
     if pr.get("head") != built.get("head"):
         why.append("review")            # what is on GitHub is not what was reviewed
-    if not (_commit(built.get("base")) and seen.get("baseOid") == built["base"]):
+    # The base's tip on the remote (baseTip, read by the step) and the base
+    # GitHub recorded at the last push (baseOid, which does not follow the
+    # base: hand trial, 2026-12-22) must both be the build's base. A tip
+    # nobody read is not it.
+    base = built.get("base")
+    if not (_commit(base) and seen.get("baseTip") == base and seen.get("baseOid") == base):
         why.append("base-moved")        # the tree GitHub would merge was never verified
     waiting = {"pending": "checks-timeout", "unknown": "checks-unknown"}.get(seen["checks"])
     if seen["checks"] == "none" and not _no_checks(seen):
@@ -1389,6 +1404,9 @@ def _away(item) -> bool:
         and pr["number"] >= 1
 
 
+_UNREAD = object()              # _Step's base tip before it was asked
+
+
 class _Step:
     """One step's walk over the items at merge."""
 
@@ -1400,6 +1418,7 @@ class _Step:
         self.reached = False            # GitHub or the remote answered a call of this step
         self.called = False             # a call to GitHub or the remote was made
         self.unclear = dict(state.get("mergeUnclear") or {})    # as the step found it
+        self._tip = _UNREAD             # the base branch's tip on the remote (base_tip)
 
     def repo(self) -> str:
         if self._slug is None:
@@ -1408,6 +1427,25 @@ class _Step:
             except fgit.GitError as e:
                 raise _StepFailed(e.text) from None
         return self._slug
+
+    def base_tip(self, again=False) -> str | None:
+        """The tip of git.branch on git.remote, asked with git ls-remote
+        (fgit.remote_tip) outside every lock: once a step, when the first
+        open pull request is looked at, and `again` right before a merge
+        call. GitHub's baseRefOid does not follow the base (hand trial,
+        2026-12-22), so this is what tells base-moved. A remote that cannot
+        be read raises its GitError (a transport kind: the step ends, as a
+        failed fetch does), so nothing is merged on a tip nobody read."""
+        if again or self._tip is _UNREAD:
+            self.called = True
+            try:
+                tip = fgit.remote_tip(self.root, self.cfg["git"]["remote"],
+                                      self.cfg["git"]["branch"])
+            except ValueError as e:
+                raise fgit.GitError("other", str(e)) from None
+            self.reached = True
+            self._tip = tip
+        return self._tip
 
     def item(self, item) -> None:
         """One item; a failure that is its own is noted and the walk goes on:
@@ -1451,8 +1489,9 @@ class _Step:
         if not (_whole(number) and number >= 1):
             raise fgit.GitError("other", "the open pull request's record has no number")
         repo = self.repo()
+        tip = self.base_tip()
         self.called = True
-        seen = view(repo, number)
+        seen = dict(view(repo, number), baseTip=tip)
         self.reached = True
         if seen["checks"] == "none":
             seen["workflow"] = _workflows(self.root, seen["head"])
@@ -1589,6 +1628,15 @@ class _Step:
         self._done(item, done)
         if store.stopped(self.path) is not None:
             return                      # the intent stays; the next tick clears it
+        if self.base_tip(again=True) != seen["baseTip"]:
+            # The base moved while the step looked at other items: not merged,
+            # and the next step, reading the tip again, records base-moved.
+            # A base that moves between this reading and GitHub's merge is not
+            # caught (a stated limit): --match-head-commit guards the head only.
+            self.out["lines"].append(store.one_line(
+                f"factory: {item_id} merge of pull request #{number} not asked: "
+                f"{self.cfg['git']['branch']} moved on {self.cfg['git']['remote']}", 1000))
+            return
         try:
             fgit.gh(["pr", "merge", str(number), "--repo", repo,
                      f"--{intent['cfg']['merge']['method']}", "--delete-branch",

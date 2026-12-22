@@ -2034,12 +2034,17 @@ def _structured_result(done):
 MAX_ROW_TEXT = 500      # lastError and parkedReason are committed with the row
 
 
+_SURROGATES = re.compile("[\ud800-\udfff]")
+
+
 def _cap(text: str) -> str:
     """`text` as it is stored on the row (lastError, parkedReason): every
     real absolute path cut to its last segment (a run's working folder, the
     temporary root, a home folder are nobody's business in a committed
-    file), then cut to MAX_ROW_TEXT."""
-    text = factory_git.cut_paths(text)
+    file), anything UTF-8 cannot encode (a lone surrogate) replaced by
+    U+FFFD, so that the save cannot fail on it (re-review 3, Minor 11), then
+    cut to MAX_ROW_TEXT."""
+    text = _SURROGATES.sub("\ufffd", factory_git.cut_paths(str(text)))
     return text if len(text) <= MAX_ROW_TEXT else text[:MAX_ROW_TEXT] + "..."
 
 
@@ -2125,9 +2130,11 @@ def _settle(path, cfg, work, outcome, error, stage_result, now):
             if attempts[stage] >= cfg["maxAttempts"]:
                 state = _parked(state, stage, f"{stage} failed {attempts[stage]} times: {why}",
                                 now)
-            state = _fitted_failure(data, item_id, state, stage, now)
-            if state["stage"] == "parked":
-                kind, extra = "item-parked", {"reason": state["parkedReason"]}
+            written = _fitted_failure(data, item_id, state, stage, now)
+            if written["stage"] == "parked":
+                kind, extra = "item-parked", {"reason": written["parkedReason"]}
+                if written is not state:    # the row's text was replaced: the event keeps it
+                    extra["error"] = store.one_line(why, EVENT_ERROR_MAX)
                 line = f"factory: {item_id} parked at {stage}"
             else:
                 kind, extra = "stage-failed", {"attempts": attempts[stage], "error": why}
@@ -2137,12 +2144,18 @@ def _settle(path, cfg, work, outcome, error, stage_result, now):
 
 
 # What a failed attempt writes when its own text does not fit the row's
-# 64 KiB bound (core.FACTORY_MAX_BYTES): fixed, short, and the event keeps
-# the whole text.
+# 64 KiB bound (core.FACTORY_MAX_BYTES): fixed and short. The event keeps the
+# text, cut (stage-failed whole, item-parked to EVENT_ERROR_MAX on one line).
 ROW_FULL_ERROR = "the row is at its size bound, so this failure's text was not kept"
 ROW_FULL_PARK = ("the row is at its size bound: parked without its verification record, "
                  "so that the failure could be written")
-# What the last resort keeps: the stage's bookkeeping and the pull request.
+ROW_FULL_TRIAGE = ("the row is at its size bound: parked with only its stage, its triage "
+                   "record and its pull request, so that the failure could be written")
+ROW_FULL_LEAST = ("the row is at its size bound: parked with only its stage and its pull "
+                  "request, so that the failure could be written")
+EVENT_ERROR_MAX = 1000
+# What the last resort keeps: the stage's bookkeeping and the pull request;
+# the rung before it keeps the triage record too (its door stays in force).
 _ROW_FULL_KEPT = core.FACTORY_REQUIRED + ("lastError", "parkedFrom", "parkedReason",
                                           "selectedAt", "pr")
 
@@ -2152,17 +2165,21 @@ def _fitted_failure(data, item_id, state, stage, now) -> dict:
     written. When core refuses it (a row at the bound), lastError (and a
     parkedReason) become ROW_FULL_ERROR; when that is refused too, the item
     is parked with ROW_FULL_PARK and without its verify record (the bulkiest:
-    kept outputs), and as a last resort with only _ROW_FULL_KEPT. The
-    attempt is counted in every case. Why: a refusal here left the run
-    record in place, and every later tick failed in recovery, the queue
-    behind the item included (re-review C-1)."""
+    kept outputs), then with only _ROW_FULL_KEPT and the triage record (its
+    door, ROW_FULL_TRIAGE), and as a last resort with only _ROW_FULL_KEPT
+    (ROW_FULL_LEAST). The attempt is counted in every case. Why: a refusal
+    here left the run record in place, and every later tick failed in
+    recovery, the queue behind the item included (re-review C-1)."""
     shorter = dict(state, lastError=ROW_FULL_ERROR)
     if shorter.get("stage") == "parked":
         shorter["parkedReason"] = ROW_FULL_ERROR
     lean = _parked({k: v for k, v in shorter.items() if k != "verify"}, stage,
                    ROW_FULL_PARK, now)
-    least = {k: v for k, v in lean.items() if k in _ROW_FULL_KEPT}
-    for candidate in (state, shorter, lean):
+    door = dict({k: v for k, v in lean.items() if k in _ROW_FULL_KEPT + ("triage",)},
+                parkedReason=ROW_FULL_TRIAGE)
+    least = dict({k: v for k, v in lean.items() if k in _ROW_FULL_KEPT},
+                 parkedReason=ROW_FULL_LEAST)
+    for candidate in (state, shorter, lean, door):
         try:
             core.set_factory(data, item_id, candidate)
             return candidate

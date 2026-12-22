@@ -1149,7 +1149,8 @@ class HandlerFailureTest(Project):
         self.assertTrue(failed[-1]["error"].startswith("validate raised: ValueError: xxx"))
         self.tick(self.writes(), stages=stages, now=NOW + timedelta(minutes=10))
         state = self.factory_of(self.a)
-        self.assertEqual((state["stage"], state["attempts"]), ("parked", {"groom": 2}))
+        self.assertEqual((state["stage"], state["attempts"], state["parkedReason"]),
+                         ("parked", {"groom": 2}, factory.ROW_FULL_ERROR))
         third = self.tick(self.writes(), stages={"groom": handler()},
                           now=NOW + timedelta(minutes=20))
         self.assertEqual((third["item"], third["result"]), (b, "ok"))
@@ -1187,6 +1188,134 @@ class HandlerFailureTest(Project):
         self.assertEqual((state["stage"], state["attempts"], state["parkedReason"]),
                          ("parked", {"groom": 1}, factory.ROW_FULL_PARK))
         self.assertNotEqual(self.state().get("lastOutcome"), "error")
+
+    def filled(self, room, bulk):
+        """Item A with a selection time, a triage record holding a door, an
+        open pull request and a short concern, filled until it is within
+        `room` bytes of core.FACTORY_MAX_BYTES through `bulk`: "verify"
+        (kept outputs), "reviewed" (findings, which no rung keeps) or
+        "triage" (its reasons, which the last rung drops). Re-review 3,
+        probes q1 and q4."""
+        data = core.load(self.path)
+        obj = dict(core.get_item(data, self.a)["factory"], selectedAt="2026-12-14T00:00:00Z",
+                   concern="look again")
+        obj["triage"] = {"at": "2026-12-14T00:00:00Z", "run": "r", "route": "operator-merges",
+                         "scores": {"selfContained": 2, "narrow": 2, "unambiguous": 2,
+                                    "checkable": 2},
+                         "taskType": "feature", "complexity": "simple",
+                         "door": {"name": "migrations", "matched": "word migration"}}
+        obj["pr"] = {"state": "open", "since": "2026-12-14T00:00:00Z", "number": 5,
+                     "url": "https://github.com/o/r/pull/5", "repo": "o/r", "head": "1" * 40,
+                     "branch": "factory/BL-001-x", "who": "operator", "why": ["door"]}
+
+        def sized(n):
+            if bulk == "verify":
+                commands = [{"name": f"c{i}", "exit": 0, "seconds": 1.0, "output": "x" * 2000}
+                            for i in range(n // 2000)]
+                commands.append({"name": "last", "exit": 0, "seconds": 1.0,
+                                 "output": "x" * (n % 2000)})
+                return dict(obj, verify={"at": "2026-12-14T00:00:00Z", "run": "r",
+                                         "head": "1" * 40, "passed": True, "sandbox": "off",
+                                         "commands": commands})
+            if bulk == "reviewed":         # four-byte letters, so that the bounds hold
+                texts, left = [], n
+                for most in ([core.EVIDENCE_MAX - 1, core.REVIEWED_REASON_MAX - 1]
+                             + [core.FINDING_TEXT_MAX - 1] * core.FINDINGS_MAX
+                             + [core.CRITERION_MAX - 1] * core.CRITERIA_MAX):
+                    used = min(left, most * 4)
+                    texts.append("x" + "\U0001F600" * (used // 4) + "x" * (used % 4))
+                    left -= used
+                rework = {"count": 1, "from": "review", "at": "2026-12-14T00:00:00Z",
+                          "evidence": texts[0]}
+                findings = [{"severity": "note", "file": "a.py", "text": t}
+                            for t in texts[2:2 + core.FINDINGS_MAX]]
+                acceptance = [{"criterion": t, "status": core.ACCEPTANCE[0], "where": "a.py"}
+                              for t in texts[2 + core.FINDINGS_MAX:]]
+                return dict(obj, rework=rework, reviewed={
+                    "at": "2026-12-14T00:00:00Z", "run": "r", "head": "1" * 40,
+                    "verdict": "pass", "model": "opus", "reason": texts[1],
+                    "findings": findings, "acceptance": acceptance})
+            return dict(obj, triage=dict(obj["triage"], reasons={"narrow": "x" * n}))
+
+        def size(trial):
+            return len(json.dumps(trial, separators=(",", ":"), ensure_ascii=False).encode())
+
+        low, high = 0, 70000                # the largest n that stays within the room
+        while low < high:
+            mid = (low + high + 1) // 2
+            if size(sized(mid)) <= core.FACTORY_MAX_BYTES - room:
+                low = mid
+            else:
+                high = mid - 1
+        core.set_factory(data, self.a, sized(low))
+        core.save(self.path, data)
+
+    def parked_event(self):
+        return [e for e in events.recent(self.path, 50) if e["type"] == "item-parked"][-1]
+
+    def test_a_row_that_fits_without_its_verify_record_keeps_its_door_and_pull_request(self):
+        self.filled(40, "verify")
+        self.tick(self.writes(), stages={"groom": raising(validate="not understood")})
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["parkedReason"]),
+                         ("parked", factory.ROW_FULL_PARK))
+        self.assertNotIn("verify", state)
+        self.assertEqual(state["triage"]["door"]["name"], "migrations")
+        self.assertEqual((state["pr"]["number"], state["concern"]), (5, "look again"))
+        self.assertEqual(self.parked_event()["error"],
+                         "validate raised: ValueError: not understood")
+
+    def test_a_row_that_fits_only_with_its_door_keeps_the_triage_record(self):
+        b = self.add("B")
+        self.filled(40, "reviewed")
+        self.tick(self.writes(), stages={"groom": raising(validate="not understood")})
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["parkedReason"], state["attempts"]),
+                         ("parked", factory.ROW_FULL_TRIAGE, {"groom": 1}))
+        self.assertEqual(state["triage"]["door"]["name"], "migrations")
+        self.assertEqual((state["pr"]["number"], state["selectedAt"]),
+                         (5, "2026-12-14T00:00:00Z"))
+        for key in ("reviewed", "rework", "concern"):
+            self.assertNotIn(key, state)
+        self.assertEqual(self.parked_event()["reason"], factory.ROW_FULL_TRIAGE)
+        second = self.tick(self.writes(), stages={"groom": handler()},
+                           now=NOW + timedelta(minutes=10))
+        self.assertEqual((second["item"], second["result"]), (b, "ok"))
+
+    def test_a_row_that_fits_only_on_the_last_rung_keeps_its_stage_and_pull_request(self):
+        self.filled(40, "triage")
+        self.tick(self.writes(), stages={"groom": raising(validate="not understood\nat all")})
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["parkedReason"], state["parkedFrom"]),
+                         ("parked", factory.ROW_FULL_LEAST, "groom"))
+        self.assertEqual((state["pr"]["number"], state["selectedAt"]),
+                         (5, "2026-12-14T00:00:00Z"))
+        self.assertNotIn("triage", state)
+        event = self.parked_event()
+        self.assertEqual(event["reason"], factory.ROW_FULL_LEAST)
+        self.assertEqual(event["error"], "validate raised: ValueError: not understood at all")
+
+    def test_a_failure_found_before_a_run_keeps_its_text_in_the_event(self):
+        self.padded(self.a, 40)
+
+        def spec(item, cfg, result_path):
+            raise ValueError("the working folder is gone")
+
+        self.tick(self.writes(), stages={"groom": dict(handler(), spec=spec)})
+        self.assertEqual(self.factory_of(self.a)["parkedReason"], factory.ROW_FULL_PARK)
+        self.assertEqual(self.parked_event()["error"],
+                         "spec raised: ValueError: the working folder is gone")
+
+    def test_a_failure_text_core_cannot_encode_is_made_plain(self):
+        # Re-review 3, Minor 11: a lone surrogate made the save raise, and the
+        # tick failed once before recovery counted the attempt.
+        result = self.tick(self.writes(), stages={"groom": raising(validate="bad \ud800 value")})
+        self.assertEqual(result["result"], "invalid-result")
+        self.assertNotEqual(self.state().get("lastOutcome"), "error")
+        self.assertIsNone(self.state().get("run"))
+        state = self.factory_of(self.a)
+        self.assertEqual((state["attempts"], state["lastError"]),
+                         ({"groom": 1}, "validate raised: ValueError: bad \ufffd value"))
 
     def bad_spec_for_a(self, mutate):
         """A handler whose spec is wrong for item A only."""

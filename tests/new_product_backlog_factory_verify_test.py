@@ -475,6 +475,17 @@ class FailTest(Project):
         self.assertFalse(obj["verify"]["passed"])
         self.assertEqual(len(self.of_type("verified")), 1)
 
+    def test_a_failure_with_no_output_says_so(self):
+        # The hand trial: "verify: env-check failed (exit 1):" ended on a bare colon.
+        self.configure(commands=[command("env-check", "exit 1")])
+        self.make_branch({"src/thing.py": "THING = 1\n"},
+                         rework={"count": 1, "from": "review", "at": at(NOW),
+                                 "evidence": "an earlier finding"})
+        self.tick()
+        obj = self.factory_obj()
+        self.assertEqual(obj["parkedReason"], "verify: env-check failed (exit 1), with no output")
+        self.assertEqual(obj["rework"]["evidence"], "env-check failed (exit 1), with no output")
+
     def test_a_command_that_outlives_its_own_limit(self):
         self.configure(commands=[command("slow", "echo waiting; sleep 30", timeout=5)])
         self.make_branch({"src/thing.py": "THING = 1\n"})

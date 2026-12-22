@@ -624,7 +624,8 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
 
 def left_on_github(obj):
     """What an item leaving the factory leaves on GitHub, from its pull
-    request record: {"number", "url", "branch", "closed"} for a pull
+    request record: {"number", "url" (only one own_address accepts), "branch",
+    "closed"} for a pull
     request still open there (state open, or local with a number), for a
     branch pushed with none (number and url None), or for the pushed branch
     of a pull request that was closed (state closed with a pushed head:
@@ -639,7 +640,12 @@ def left_on_github(obj):
     closed = pr.get("state") == "closed"
     if not (pushed if closed else (has_number or pushed)):
         return None                     # a closed one leaves its pushed branch, if any
-    url = pr.get("url") if has_number and isinstance(pr.get("url"), str) else None
+    # Only an address factory_merge.own_address accepts (a GitHub pull
+    # request of this number, in pr.repo when the record names it) is named:
+    # the row can arrive with a pull (re-review 3, Minor 9).
+    from factory_merge import own_address     # here: factory_merge imports this module
+    url = pr.get("url") if has_number and isinstance(pr.get("url"), str) \
+        and own_address(pr) else None
     return {"number": number if has_number else None,
             "url": store.one_line(url, core.URL_MAX) if url else None,
             "branch": store.one_line(str(pr.get("branch") or ""), core.PATH_MAX) or None,

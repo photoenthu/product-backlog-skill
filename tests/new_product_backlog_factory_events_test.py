@@ -67,6 +67,12 @@ class AppendTest(_Project):
         events.append(self.path, "a", now=utc(2026, 12, 3), n=2)
         self.assertEqual([e["n"] for e in events.recent(self.path)], [2, 1])
 
+    def test_a_lone_surrogate_is_written_as_a_replacement_character(self):
+        # Re-review 3, Minor 11: a handler's exception text held one, and the
+        # run-finished event failed the tick.
+        events.append(self.path, "run-finished", now=utc(2026, 12, 1), error="bad \ud800 value")
+        self.assertEqual(events.recent(self.path)[0]["error"], "bad � value")
+
     def test_recent_on_a_project_with_no_log(self):
         self.assertEqual(events.recent(self.path), [])
 

@@ -1679,6 +1679,19 @@ class LeftOnGitHubCliTest(_Rows):
         self.assertEqual((event["type"], event["item"], event["number"]),
                          ("pr-left", item_id, 5))
 
+    def test_rm_names_an_unchecked_address_by_its_number_alone(self):
+        # Re-review 3, Minor 9: the sentence named pr.url as the row held it.
+        for url in ("https://github.com.evil.example/o/r/pull/5",
+                    "https://github.com/someone/else/pull/5"):
+            with self.subTest(url=url):
+                item_id = self.put("Add the guide", merge_object(
+                    pr=dict(open_record(), url=url, repo="o/r")))
+                code, out, err = self.in_process("rm", str(self.path), item_id)
+                self.assertEqual((code, err), (0, ""), err)
+                self.assertEqual(out.strip(), f"removed {item_id}. Its pull request #5 from "
+                                              f"{PR_BRANCH} stays open on GitHub: merge or "
+                                              "close it there")
+
     def test_rm_json_adds_left_only_when_something_stays(self):
         item_id = self.put("Add the guide", merge_object(pr=open_record()))
         code, out, _ = self.in_process("rm", str(self.path), item_id, "--json")

@@ -943,6 +943,22 @@ def remote_branch(root, remote, branch, timeout=FETCH_TIMEOUT) -> str | None:
     GitError("auth", ...), every other failure GitError("network", ...), as
     for fetch_base. Takes no lock: the caller holds none."""
     check_factory_branch(branch)
+    return _ls_remote_head(root, remote, branch, timeout)
+
+
+def remote_tip(root, remote, branch, timeout=FETCH_TIMEOUT) -> str | None:
+    """The commit `remote` has at refs/heads/<branch> for the base branch
+    (git.branch, any name a revision may be), asked with git ls-remote; None
+    when it has no such branch. The merge step's gate reads the base's tip
+    here: GitHub's baseRefOid stays where the pull request's head was last
+    pushed, so it does not tell that the base moved (hand trial,
+    2026-12-22). Failures as for remote_branch. Writes nothing, takes no
+    lock: the caller holds none."""
+    _commit_arg(branch)
+    return _ls_remote_head(root, remote, branch, timeout)
+
+
+def _ls_remote_head(root, remote, branch, timeout) -> str | None:
     _commit_arg(remote)
     _guard_remote(root, remote)
     ref = f"refs/heads/{branch}"
