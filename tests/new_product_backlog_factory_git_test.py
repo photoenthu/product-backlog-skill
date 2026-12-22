@@ -476,6 +476,124 @@ class PushTest(Project):
             fgit.delete_branch(self.root, "main")
 
 
+AUTHOR = {"name": "Backlog Factory", "email": "factory@example.invalid"}
+BRANCH = "factory/BL-001-x"
+
+
+class SquashTest(Project):
+    def branch(self, *changes) -> list:
+        """BRANCH from `first`, one commit per dict of files; main checked
+        out again. The commits, in order."""
+        fixture_git(self.root, "checkout", "-q", "-b", BRANCH, self.first)
+        made = [self.commit(files=files) for files in changes]
+        fixture_git(self.root, "checkout", "-q", "main")
+        return made
+
+    def parsed(self, commit) -> dict:
+        text = fixture_git(self.root, "cat-file", "-p", commit)
+        head, _, message = text.partition("\n\n")
+        fields = {}
+        for line in head.splitlines():
+            key, _, value = line.partition(" ")
+            fields.setdefault(key, []).append(value)
+        return {"fields": fields, "message": message}
+
+    def test_one_commit_with_the_head_s_tree_on_the_base(self):
+        one, two = self.branch({"a.txt": "a\n"}, {"b.txt": "b\n", "README.md": "# B\n"})
+        planted = {"GIT_AUTHOR_NAME": "Leak", "GIT_COMMITTER_EMAIL": "leak@example.invalid"}
+        with mock.patch.dict(os.environ, planted):
+            new = fgit.squash(self.root, self.first, two, BRANCH, "Add a and b (BL-001)",
+                              AUTHOR)
+        got = self.parsed(new)
+        self.assertEqual(got["fields"]["parent"], [self.first])
+        self.assertEqual(got["fields"]["tree"],
+                         [fixture_git(self.root, "rev-parse", two + "^{tree}").strip()])
+        for role in ("author", "committer"):
+            self.assertEqual(len(got["fields"][role]), 1)
+            self.assertTrue(got["fields"][role][0].startswith(
+                "Backlog Factory <factory@example.invalid> "), got["fields"][role])
+        self.assertNotIn("gpgsig", got["fields"])
+        self.assertEqual(got["message"], "Add a and b (BL-001)\n")
+        self.assertEqual(fgit.head_of(self.root, "refs/heads/" + BRANCH), new)
+        self.assertFalse(fgit.is_ancestor(self.root, two, new))
+        self.assertFalse(fgit.is_ancestor(self.root, one, new))
+        self.assertEqual(fgit.current_branch(self.root), "main")
+
+    def test_a_merge_of_a_stolen_object_is_not_kept(self):
+        # The main repository has a stash; a build that got hold of it (here:
+        # fetched by hand into another repository) merges it with -s ours.
+        (self.root / "README.md").write_text("# Project\nSECRET\n")
+        fixture_git(self.root, "stash", "push", "-q")
+        stash = fixture_git(self.root, "rev-parse", "refs/stash").strip()
+        secret = fixture_git(self.root, "rev-parse", "refs/stash:README.md").strip()
+        other = self.other_clone()
+        fixture_git(other, "fetch", "-q", str(self.root), "+refs/stash:refs/stolen")
+        fixture_git(other, "checkout", "-q", "-b", BRANCH)
+        self.commit(other, {"build.txt": "built\n"})
+        fixture_git(other, "merge", "-q", "-s", "ours", "--allow-unrelated-histories",
+                    "--no-edit", "refs/stolen")
+        head = fixture_git(other, "rev-parse", "HEAD").strip()
+        fixture_git(self.root, "fetch", "-q", str(other),
+                    f"+refs/heads/{BRANCH}:refs/heads/{BRANCH}")
+        self.assertTrue(fgit.is_ancestor(self.root, stash, head))
+        self.assertEqual([c["path"] for c in fgit.changed(self.root, self.first, head)],
+                         ["build.txt"])               # the net diff hides it
+        new = fgit.squash(self.root, self.first, head, BRANCH, "Build (BL-001)", AUTHOR)
+        self.assertFalse(fgit.is_ancestor(self.root, stash, new))
+        reachable = fixture_git(self.root, "rev-list", "--objects", new).split()
+        self.assertNotIn(secret, reachable)
+        self.assertNotIn(stash, reachable)
+        self.assertEqual(self.parsed(new)["fields"]["parent"], [self.first])
+
+    def test_an_equal_tree_is_refused(self):
+        fixture_git(self.root, "checkout", "-q", "-b", BRANCH)
+        fixture_git(self.root, "commit", "-q", "--allow-empty", "-m", "nothing")
+        head = fixture_git(self.root, "rev-parse", "HEAD").strip()
+        fixture_git(self.root, "checkout", "-q", "main")
+        with self.assertRaises(ValueError) as caught:
+            fgit.squash(self.root, self.first, head, BRANCH, "Nothing", AUTHOR)
+        self.assertEqual(str(caught.exception), "no change")
+        self.assertEqual(fgit.head_of(self.root, "refs/heads/" + BRANCH), head)
+
+    def test_a_moved_ref_is_refused(self):
+        one, two = self.branch({"a.txt": "a\n"}, {"b.txt": "b\n"})
+        with self.assertRaises(fgit.GitError):
+            fgit.squash(self.root, self.first, one, BRANCH, "Stale", AUTHOR)
+        self.assertEqual(fgit.head_of(self.root, "refs/heads/" + BRANCH), two)
+
+    def test_a_base_that_is_not_an_ancestor_is_refused(self):
+        (two,) = self.branch({"a.txt": "a\n"})
+        elsewhere = self.commit(files={"m.txt": "m\n"})          # on main
+        with self.assertRaises(ValueError):
+            fgit.squash(self.root, elsewhere, two, BRANCH, "Wrong base", AUTHOR)
+        self.assertEqual(fgit.head_of(self.root, "refs/heads/" + BRANCH), two)
+
+    def test_a_branch_checked_out_in_the_main_repository_is_refused(self):
+        (two,) = self.branch({"a.txt": "a\n"})
+        fixture_git(self.root, "checkout", "-q", BRANCH)
+        with self.assertRaises(fgit.GitError):
+            fgit.squash(self.root, self.first, two, BRANCH, "Checked out", AUTHOR)
+        self.assertEqual(fgit.head_of(self.root, "refs/heads/" + BRANCH), two)
+
+    def test_refusals_before_git_is_called(self):
+        good = (self.root, self.first, "1" * 40, BRANCH, "Fine", AUTHOR)
+        bad = [dict(branch="main"), dict(branch="feature/x"), dict(message=""),
+               dict(message="   "), dict(message="x" * 201), dict(message="one\ntwo"),
+               dict(message="one\r"), dict(author={"name": "N"}),
+               dict(author={"name": "N", "email": "a\nb"}), dict(author="N <e>"),
+               dict(base="main"), dict(head="HEAD")]
+        names = ("root", "base", "head", "branch", "message", "author")
+        calls = []
+        with mock.patch.object(fgit, "_call", lambda *a, **k: calls.append(a)):
+            for change in bad:
+                with self.subTest(change=change):
+                    args = dict(zip(names, good), **change)
+                    with self.assertRaises(ValueError):
+                        fgit.squash(**args)
+        self.assertEqual(calls, [])
+        self.assertEqual(len("x" * fgit.SQUASH_MESSAGE_MAX), 200)
+
+
 class UnpushedTest(Project):
     def test_a_backlog_only_commit_a_code_commit_and_no_tracking_ref(self):
         self.assertEqual(fgit.unpushed_outside(self.root, "origin", "main", "docs/backlog"), 0)

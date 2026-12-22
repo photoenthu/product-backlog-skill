@@ -437,7 +437,7 @@ def build_prepare(item, cfg, ctx) -> None:
             ws.ensure_tmp(backlog, item["id"])
         except RuntimeError as e:       # a temporary root another user made, say
             raise NotNow("workspace", _one_line(e)) from None
-        made = ws.make(backlog, item, base)
+        made = ws.make(backlog, item, base, cfg)
         wanted = (ctx.get("spec") or {}).get("cwd")
         if wanted is not None and os.path.realpath(wanted) != os.path.realpath(made["repo"]):
             raise ValueError("the spec's working folder is not this item's clone")

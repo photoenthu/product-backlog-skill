@@ -5,6 +5,7 @@ work root is a temporary folder (BACKLOG_FACTORY_WORK_DIR) in every test.
 A test that starts a sandboxed command carries requires_sandbox (sandboxes
 do not nest, and this suite is itself run inside one)."""
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -134,19 +135,19 @@ class PathsTest(Project):
 
 class TmpFolderTest(Project):
     def test_make_makes_it_empty_and_private_and_remove_removes_it(self):
-        ws.make(self.backlog, item(), self.base)
+        ws.make(self.backlog, item(), self.base, self.cfg)
         tmp = ws.paths(self.backlog, "BL-001")["tmp"]
         self.assertTrue(tmp.is_dir())
         self.assertEqual(os.stat(tmp).st_mode & 0o777, 0o700)
         (tmp / "x").write_text("x")
-        ws.make(self.backlog, item(), self.base)
+        ws.make(self.backlog, item(), self.base, self.cfg)
         self.assertEqual(list(tmp.iterdir()), [])
         self.assertTrue(ws.remove(self.backlog, "BL-001"))
         self.assertFalse(tmp.exists())
         self.assertFalse(ws.paths(self.backlog, "BL-001")["dir"].exists())
 
     def test_sweep_removes_it_too(self):
-        ws.make(self.backlog, item(), self.base)
+        ws.make(self.backlog, item(), self.base, self.cfg)
         tmp = ws.paths(self.backlog, "BL-001")["tmp"]
         self.assertEqual(ws.sweep(self.backlog, {"items": []}), ["BL-001"])
         self.assertFalse(tmp.exists())
@@ -159,7 +160,7 @@ class TmpFolderTest(Project):
             ws.ensure_tmp(self.backlog, "BL-001")
         self.assertIn(str(root), str(caught.exception))
         with self.assertRaises(fgit.GitError):
-            ws.make(self.backlog, item(), self.base)
+            ws.make(self.backlog, item(), self.base, self.cfg)
 
     def test_a_root_that_is_a_link_is_refused(self):
         real = self.scratch / "real-root"
@@ -219,10 +220,10 @@ class TmpFolderTest(Project):
                         self.assertFalse(os.path.lexists(tmp))
                     self.assertEqual(snapshot(), before)
         # make, after a command planted a link: the item is not wedged.
-        ws.make(self.backlog, item(), self.base)
+        ws.make(self.backlog, item(), self.base, self.cfg)
         tmp.rmdir()
         tmp.symlink_to(outside)
-        ws.make(self.backlog, item(), self.base)
+        ws.make(self.backlog, item(), self.base, self.cfg)
         self.assertTrue(tmp.is_dir() and not tmp.is_symlink())
         self.assertEqual(snapshot(), before)
 
@@ -231,7 +232,7 @@ class TmpFolderTest(Project):
         # for a link between the check and the removal: nothing outside moves.
         outside, snapshot = self.outside()
         before = snapshot()
-        ws.make(self.backlog, item(), self.base)
+        ws.make(self.backlog, item(), self.base, self.cfg)
         tmp = ws.paths(self.backlog, "BL-001")["tmp"]
         real = ws._owned_folder
 
@@ -274,7 +275,7 @@ class TmpFolderTest(Project):
         self.assertEqual(snapshot(), before)
 
     def test_a_bad_root_does_not_keep_the_work_folder(self):
-        ws.make(self.backlog, item(), self.base)
+        ws.make(self.backlog, item(), self.base, self.cfg)
         p = ws.paths(self.backlog, "BL-001")
         root = Path(os.environ[store.TMP_ENV])
         os.chmod(root, 0o755)
@@ -323,7 +324,7 @@ class MakeTest(Project):
 
     def test_make(self):
         before = self.objects(self.root)
-        got = ws.make(self.backlog, item(), self.base)
+        got = ws.make(self.backlog, item(), self.base, self.cfg)
         p = ws.paths(self.backlog, "BL-001")
         self.assertEqual(got, {"repo": p["repo"], "branch": "factory/BL-001-add-the-thing",
                                "base": self.base})
@@ -352,17 +353,17 @@ class MakeTest(Project):
         self.assertTrue(ws.exists(self.backlog, "BL-001"))
 
     def test_make_replaces_an_earlier_folder(self):
-        ws.make(self.backlog, item(), self.base)
+        ws.make(self.backlog, item(), self.base, self.cfg)
         p = ws.paths(self.backlog, "BL-001")
         (p["repo"] / "leftover.txt").write_text("old attempt\n")
         (p["tmp"] / "x").write_text("x")
-        ws.make(self.backlog, item(), self.base)
+        ws.make(self.backlog, item(), self.base, self.cfg)
         self.assertFalse((p["repo"] / "leftover.txt").exists())
         self.assertFalse((p["tmp"] / "x").exists())
 
     def test_a_recorded_branch_that_is_not_a_factory_branch(self):
         with self.assertRaises(ValueError):
-            ws.make(self.backlog, item(build={"branch": "main"}), self.base)
+            ws.make(self.backlog, item(build={"branch": "main"}), self.base, self.cfg)
         self.assertFalse(ws.exists(self.backlog, "BL-001"))
 
     def test_a_folder_that_cannot_be_removed_is_a_git_error(self):
@@ -372,7 +373,7 @@ class MakeTest(Project):
         project.mkdir(parents=True)
         (project / "BL-001").symlink_to(outside)
         with self.assertRaises(fgit.GitError) as caught:
-            ws.make(self.backlog, item(), self.base)
+            ws.make(self.backlog, item(), self.base, self.cfg)
         self.assertEqual(caught.exception.kind, "other")
         self.assertTrue(outside.is_dir())
 
@@ -389,15 +390,91 @@ class MakeTest(Project):
 
     def test_a_base_that_is_not_a_commit(self):
         with self.assertRaises(ValueError):
-            ws.make(self.backlog, item(), "main")
+            ws.make(self.backlog, item(), "main", self.cfg)
         with self.assertRaises(fgit.GitError):
-            ws.make(self.backlog, item(), "0" * 40)
+            ws.make(self.backlog, item(), "0" * 40, self.cfg)
+
+
+class OnlyTheBaseTest(Project):
+    """A clone holds the base's history and nothing else of the main
+    repository: not its stash, an unpushed branch or a dangling commit."""
+
+    def setUp(self):
+        super().setUp()
+        root = self.root
+        self.commit(root, {"src/a.py": "a\n"}, message="second")
+        fixture_git(root, "push", "-q", "origin", "main")
+        fixture_git(root, "fetch", "-q", "origin")
+        self.base = fixture_git(root, "rev-parse", "refs/remotes/origin/main").strip()
+        (root / "README.md").write_text("# Project\nSECRET stashed\n")
+        fixture_git(root, "stash", "push", "-q")
+        self.stash = fixture_git(root, "rev-parse", "refs/stash").strip()
+        self.stashed_blob = fixture_git(root, "rev-parse", "refs/stash:README.md").strip()
+        fixture_git(root, "checkout", "-q", "-b", "private")
+        self.private = self.commit(root, {"private.txt": "SECRET unpushed\n"})
+        fixture_git(root, "checkout", "-q", "main")
+        self.dangling = fixture_git(root, "commit-tree", "-m", "dangling",
+                                    "-p", self.base, "private^{tree}").strip()
+        self.hidden = [self.stash, self.stashed_blob, self.private, self.dangling]
+        for sha in self.hidden:                     # all present in the main repository
+            fixture_git(root, "cat-file", "-e", sha)
+
+    def absent(self, clone):
+        for sha in self.hidden:
+            done = subprocess.run(["git", "-C", str(clone), "cat-file", "-e", sha],
+                                  capture_output=True, timeout=30)
+            self.assertNotEqual(done.returncode, 0, sha)
+        self.assertFalse((Path(clone) / ".git" / "objects" / "info" / "alternates").exists())
+        self.assertFalse((Path(clone) / ".git" / "FETCH_HEAD").exists())
+        self.assertEqual(fixture_git(clone, "for-each-ref", "refs/stash", "refs/remotes"), "")
+
+    def test_repo_holds_the_base_s_history_and_nothing_else(self):
+        repo = ws.make(self.backlog, item(), self.base, self.cfg)["repo"]
+        self.absent(repo)
+        self.assertEqual(fixture_git(repo, "rev-list", "--count", self.base),
+                         fixture_git(self.root, "rev-list", "--count", self.base))
+        self.assertEqual(fixture_git(repo, "log", "--format=%s").split(), ["second", "first"])
+        self.assertIn("# Project", fixture_git(repo, "blame", "--", "README.md"))
+        self.assertEqual(fixture_git(repo, "for-each-ref", "--format=%(refname)"),
+                         "refs/heads/factory/BL-001-add-the-thing\n")
+        self.assertFalse((repo / ".git" / "hooks").exists())     # no template
+
+    def test_verify_holds_the_commit_s_history_and_nothing_else(self):
+        made = ws.make(self.backlog, item(), self.base, self.cfg)
+        fixture_git(made["repo"], "config", "user.name", "Build")
+        fixture_git(made["repo"], "config", "user.email", "build@example.invalid")
+        head = self.commit(made["repo"], {"src/b.py": "b\n"})
+        ws.collect(self.backlog, item(), made["branch"])
+        verify = ws.checkout(self.backlog, item(), head)
+        self.absent(verify)
+        self.assertEqual(fgit.head_of(verify, "HEAD"), head)
+        self.assertEqual(fixture_git(verify, "rev-list", "--count", head), "3\n")
+        self.assertEqual(fixture_git(verify, "for-each-ref"), "")
+
+    def test_a_base_that_moved_is_a_git_error(self):
+        newer = self.commit(self.root, {"src/c.py": "c\n"})
+        fixture_git(self.root, "update-ref", "refs/remotes/origin/main", newer)
+        with self.assertRaises(fgit.GitError) as caught:
+            ws.make(self.backlog, item(), self.base, self.cfg)
+        self.assertIn("moved", caught.exception.text)
+
+    def test_a_branch_not_at_the_commit_is_a_git_error(self):
+        made = ws.make(self.backlog, item(), self.base, self.cfg)
+        fixture_git(made["repo"], "config", "user.name", "Build")
+        fixture_git(made["repo"], "config", "user.email", "build@example.invalid")
+        head = self.commit(made["repo"], {"src/b.py": "b\n"})
+        with self.assertRaises(fgit.GitError):                  # not collected yet
+            ws.checkout(self.backlog, item(), head)
+        ws.collect(self.backlog, item(), made["branch"])
+        with self.assertRaises(fgit.GitError) as caught:
+            ws.checkout(self.backlog, item(), self.base)
+        self.assertIn("moved", caught.exception.text)
 
 
 class CheckoutTest(Project):
     def built(self):
         """A build's branch, made in the clone and collected."""
-        made = ws.make(self.backlog, item(), self.base)
+        made = ws.make(self.backlog, item(), self.base, self.cfg)
         repo = made["repo"]
         fixture_git(repo, "config", "user.name", "Build")
         fixture_git(repo, "config", "user.email", "build@example.invalid")
@@ -490,6 +567,7 @@ class RestoreRuleTest(Project):
     def test_a_planted_hook_is_refused(self):
         verify = ws.checkout(self.backlog, item(), self.head)
         hook = verify / ".git" / "hooks" / "post-checkout"
+        hook.parent.mkdir(exist_ok=True)      # no template: a command makes the folder
         hook.write_text(f"#!/bin/sh\ntouch '{self.marker}'\n")
         os.chmod(hook, 0o755)
         with self.assertRaises(RuntimeError):
@@ -513,7 +591,7 @@ class RestoreRuleTest(Project):
 
 class RemoveTest(Project):
     def test_remove_with_read_only_files_and_folders(self):
-        ws.make(self.backlog, item(), self.base)
+        ws.make(self.backlog, item(), self.base, self.cfg)
         p = ws.paths(self.backlog, "BL-001")
         locked = p["dir"] / "home" / "locked"
         locked.mkdir(parents=True)
@@ -543,10 +621,10 @@ class RemoveTest(Project):
         with self.assertRaises(RuntimeError) as caught:
             ws.remove(self.backlog, "BL-001")
         self.assertNotIn(str(Path.home()), str(caught.exception))
-        for call in (ws.make, ws.checkout):
-            with self.subTest(call=call.__name__):
-                with self.assertRaises(fgit.GitError):
-                    call(self.backlog, item(), self.base)
+        for call in (lambda: ws.make(self.backlog, item(), self.base, self.cfg),
+                     lambda: ws.checkout(self.backlog, item(), self.base)):
+            with self.assertRaises(fgit.GitError):
+                call()
         problems = []
         self.assertEqual(ws.sweep(self.backlog, {"items": []}, problems), [])
         self.assertEqual([x["id"] for x in problems], ["BL-001"])
@@ -610,7 +688,7 @@ class SweepTest(Project):
 class SetupTest(Project):
     def setUp(self):
         super().setUp()
-        ws.make(self.backlog, item(), self.base)
+        ws.make(self.backlog, item(), self.base, self.cfg)
         self.where = ws.paths(self.backlog, "BL-001")["repo"]
         self.run_dir = self.scratch / "run"
         self.run_dir.mkdir()

@@ -13,8 +13,15 @@ real folders owned by this user, the root with mode 0700; anything else is
 a RuntimeError naming the path (another user could have made it first).
 make empties it, remove removes it with the work folder.
 
-A clone is made with --no-hardlinks (an object file shared with the main
-repository could be damaged from inside the clone), and has no remote.
+A clone holds one commit's history and nothing else of the main
+repository: an empty repository (no template, so no hook from the
+operator's init.templateDir), into which one ref of the main repository is
+fetched by path. The main repository's stashes, unpushed branches and
+commits only its reflog knows never reach it, so a build can neither read
+them nor make one reachable from the branch the factory pushes. The fetch
+goes through upload-pack, so objects are copied, never hard-linked (an
+object file shared with the main repository could be damaged from inside
+the clone), and there are no alternates and no remote.
 
 The rule: once a command has run in repo/ or verify/ (a build run, a set-up
 command, a verification command), the launcher runs no git with that folder
@@ -22,9 +29,9 @@ as its repository. Such a command can write the clone's .git/config
 (core.fsmonitor, core.hooksPath, a filter or a diff driver) or its hooks,
 and the launcher's next git call there would run them outside any sandbox.
 So:
-  make      clones from the main repository and runs git in repo/ only
+  make      fills repo/ from the main repository and runs git there only
             before it returns, before any command can run there;
-  checkout  clones verify/ from the main repository, never from repo/;
+  checkout  fills verify/ from the main repository, never from repo/;
   restore   runs git in verify/ only right after checkout, and refuses
             (RuntimeError) unless checkout made that verify/ in this
             process and its git files (config, hooks, info, alternates)
@@ -244,30 +251,43 @@ def _rmtree(path: Path) -> None:
     shutil.rmtree(path)
 
 
-def _clone(root, target: Path, commit: str, branch=None) -> None:
-    """A private clone of the main repository at `target`: --no-hardlinks,
-    no checkout; then, before anything else touches it, `commit` checked out
-    (on `branch`, made there, or detached), the remote removed, and
-    .factory/ excluded."""
+def _clone(root, target: Path, source: str, commit: str, branch=None) -> None:
+    """A private copy of `commit` and its history at `target`, and nothing
+    else of the main repository: `git init` with no template, then, from
+    inside it and before anything else touches it, the main repository's
+    ref `source` fetched by path (one ref, no tags, no submodules), checked
+    to be exactly `commit` (GitError when it moved in between: the caller's
+    next tick tries again), checked out (on `branch`, made there, or
+    detached), FETCH_HEAD removed, and .factory/ excluded."""
     if not (isinstance(commit, str) and _HEX40.fullmatch(commit)):
         raise ValueError(f"not a commit: {commit!r}")
+    if not (isinstance(source, str) and source.startswith("refs/")
+            and not any(c.isspace() or c == "\x00" for c in source)):
+        raise ValueError(f"not a ref: {source!r}")
+    if branch is not None:
+        fgit.check_factory_branch(branch)
     if target.exists() or target.is_symlink():
         if target.is_symlink():
             target.unlink()
         else:
             _rmtree(target)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fgit.run(target.parent, ["clone", "--quiet", "--no-hardlinks", "--no-checkout", "--",
-                             str(root), str(target)], timeout=CLONE_TIMEOUT)
+    target.mkdir(parents=True)
+    fgit.run(target, ["init", "--quiet", "--template="])
+    fgit.run(target, [*fgit.NO_MAINTENANCE, "fetch", "--quiet", "--no-tags",
+                      "--no-recurse-submodules", "--", str(root), source],
+             timeout=CLONE_TIMEOUT)
+    fetched = fgit.head_of(target, "FETCH_HEAD")
+    if fetched != commit:
+        raise fgit.GitError("other", f"{source} is at {(fetched or 'nothing')[:12]}, not "
+                                     f"{commit[:12]}: it moved while the copy was made")
     if branch is None:
         where = ["--detach", "--end-of-options", commit]
     else:
-        fgit.check_factory_branch(branch)
         where = ["-B", branch, "--end-of-options", commit]
-    # -f: a --no-checkout clone's index is empty, and without it git would
+    # -f: a fresh repository's index is empty, and without it git would
     # carry that emptiness over as staged deletions.
     fgit.run(target, ["checkout", "--quiet", "-f", *where], timeout=CHECKOUT_TIMEOUT)
-    fgit.run(target, ["remote", "remove", "origin"])
+    (target / ".git" / "FETCH_HEAD").unlink(missing_ok=True)
     exclude = target / ".git" / "info" / "exclude"
     exclude.parent.mkdir(parents=True, exist_ok=True)
     text = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
@@ -280,11 +300,19 @@ def _as_git_error(what: str, error: Exception) -> fgit.GitError:
     return fgit.GitError("other", f"{what}: {error}")
 
 
-def make(backlog_path, item, base) -> dict:
+def make(backlog_path, item, base, cfg) -> dict:
     """The item's work folder made afresh: whatever was there removed, then
-    repo/ a private clone on the item's branch at `base`, and an empty
+    repo/ a private copy on the item's branch at `base`, and an empty
     temporary folder. Writes meta.json.
     Returns {"repo", "branch", "base"}.
+
+    repo/ is filled from the main repository's remote-tracking ref
+    refs/remotes/<git.remote>/<git.branch> of `cfg` (the one fetch_base
+    updated), which must still be `base`: a GitError when it moved. It holds
+    the base's history and nothing else (see the module's docstring).
+    Measured on this repository (2026-12-21, 241 commits, 2432 objects): a
+    `git clone --no-hardlinks` and checkout took 0.79 s, this init, fetch
+    and checkout 0.39 s.
 
     Raises GitError for any failure of git or of the file system (a folder
     that cannot be removed or written included), and ValueError for a base
@@ -299,7 +327,8 @@ def make(backlog_path, item, base) -> dict:
         remove(backlog_path, item["id"])
         p["dir"].mkdir(parents=True)
         ensure_tmp(backlog_path, item["id"])
-        _clone(_root(backlog_path), p["repo"], base, branch)
+        source = f"refs/remotes/{cfg['git']['remote']}/{cfg['git']['branch']}"
+        _clone(_root(backlog_path), p["repo"], source, base, branch)
         store.write_json(p["meta"], {"item": item["id"], "branch": branch, "base": base,
                                      "madeAt": store.iso(store.now_utc())})
     except (OSError, RuntimeError) as e:
@@ -329,16 +358,19 @@ def _git_digest(folder: Path) -> str:
 
 
 def checkout(backlog_path, item, commit) -> Path:
-    """verify/ made afresh: a private clone of the main repository (never of
-    repo/) detached at `commit`, replacing what was there. Returns its path.
+    """verify/ made afresh, detached at `commit`, replacing what was there.
+    Returns its path. It is filled from the main repository (never from
+    repo/) through the item's branch there, which must be at `commit` (a
+    GitError otherwise): only that commit and its history reach verify/.
     Raises GitError (file-system failures included, and an item folder that
     is not a real folder directly under the project's work root) and
     ValueError for a commit that is not one."""
     p = paths(backlog_path, item["id"])
     _FRESH.pop(os.path.realpath(p["verify"]), None)
+    source = "refs/heads/" + fgit.check_factory_branch(branch_name(item))
     try:
         _check_item_dir(backlog_path, item["id"])
-        _clone(_root(backlog_path), p["verify"], commit)
+        _clone(_root(backlog_path), p["verify"], source, commit)
     except (OSError, RuntimeError) as e:
         raise _as_git_error("the checkout could not be made", e) from None
     _FRESH[os.path.realpath(p["verify"])] = _git_digest(p["verify"])

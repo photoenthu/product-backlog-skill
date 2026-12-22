@@ -68,6 +68,7 @@ IN_PROGRESS = (("MERGE_HEAD", "a merge"), ("CHERRY_PICK_HEAD", "a cherry-pick"),
                ("rebase-apply/applying", "an am"), ("rebase-apply", "a rebase"),
                ("sequencer", "a cherry-pick or a revert"), ("BISECT_START", "a bisect"))
 MESSAGE_FILES = ("SQUASH_MSG", "MERGE_MSG")
+SQUASH_MESSAGE_MAX = 200
 NO_MAINTENANCE = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
 # Every variable whose name starts with GIT_ is dropped from the environment
 # of a git or gh call but these: they only say how to reach a remote, how to
@@ -184,8 +185,8 @@ def _kind(text: str) -> str:
     return "other"
 
 
-def _git_env() -> dict:
-    return _env({"GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"})
+def _git_env(extra=None) -> dict:
+    return _env({"GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", **(extra or {})})
 
 
 def _end_group(proc) -> None:
@@ -216,29 +217,31 @@ def _run_group(argv, timeout, env, input=None, cwd=None) -> subprocess.Completed
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
-def _call(root, args, timeout, input=None) -> subprocess.CompletedProcess:
-    """git in `root`, to its end. Raises GitError only for a time-out or a
-    git that cannot be started."""
+def _call(root, args, timeout, input=None, env=None) -> subprocess.CompletedProcess:
+    """git in `root`, to its end, with `env` added to its environment after
+    the allow-list. Raises GitError only for a time-out or a git that cannot
+    be started."""
     argv = ["git", "-C", str(root), *args]
     what = f"git {args[0] if args else ''}".strip()
     try:
-        return _run_group(argv, timeout, _git_env(), input)
+        return _run_group(argv, timeout, _git_env(env), input)
     except subprocess.TimeoutExpired:
         raise GitError("timeout", f"{what} took longer than {timeout:g} seconds") from None
     except OSError as e:
         raise GitError("missing", f"git could not be started: {e}") from None
 
 
-def run(root, args, timeout=30, check=True, input=None) -> str:
+def run(root, args, timeout=30, check=True, input=None, env=None) -> str:
     """git's stdout for `args` in `root`. With `check`, an exit code other
     than 0 raises GitError (kind auth, network, refused or other, by what
-    git said). Raises only GitError.
+    git said). Raises only GitError. `env` (a dict) is added to git's
+    environment after the GIT_* allow-list, so what the caller sets passes.
 
     git runs in a process group of its own, so a signal to the launcher's
     group (launchd ending a stopped job, say) does not reach it: `timeout`
     is what bounds it, and on that time-out, or any exception here, its
     whole group is ended."""
-    done = _call(root, list(args), timeout, input)
+    done = _call(root, list(args), timeout, input, env)
     if check and done.returncode != 0:
         text = _said(done.stderr, done.stdout)
         # The kind is read from everything git said: ssh's "Permission denied
@@ -508,6 +511,56 @@ def show(root, commit, path, limit) -> bytes | None:
 
 
 # ------------------------------------------------------------- writing ----
+
+def _one_line(value, what, limit) -> str:
+    if not (isinstance(value, str) and value.strip() and len(value) <= limit
+            and not any(c in value for c in "\n\r\x00")):
+        raise ValueError(f"{what} must be one line of 1 to {limit} characters")
+    return value
+
+
+def squash(root, base, head, branch, message, author) -> str:
+    """Make `branch` in the main repository one commit: `head`'s tree on
+    `base`, with `message` and `author` ({"name", "email"}) as author and
+    committer, unsigned. Returns the new commit.
+
+    So nothing but the build's tree is kept and pushed: a merge in the
+    build's history (of an object it should never have seen) is not
+    reachable from the result. `branch` is moved from `head` only: a ref
+    that moved since is a GitError, as is a branch checked out in the main
+    repository. ValueError, before git is called, for a branch that is not
+    factory/, a message that is empty, over SQUASH_MESSAGE_MAX characters
+    or more than one line, an author that is not a name and an email of one
+    line each, and a base or head that is not a full commit id; after, for
+    a head whose tree is the base's ("no change") and a base that is not an
+    ancestor of head."""
+    check_factory_branch(branch)
+    _one_line(message, "the message", SQUASH_MESSAGE_MAX)
+    if not isinstance(author, dict):
+        raise ValueError("the author must be {name, email}")
+    name = _one_line(author.get("name"), "the author's name", 200)
+    email = _one_line(author.get("email"), "the author's email", 200)
+    for value in (base, head):
+        if not (isinstance(value, str) and _HEX40.fullmatch(value)):
+            raise ValueError(f"not a commit: {value!r}")
+    if current_branch(root) == branch:
+        raise GitError("refused", f"{branch} is checked out in the main repository")
+    trees = [run(root, ["rev-parse", "--verify", "--end-of-options", f"{c}^{{tree}}"]).strip()
+             for c in (base, head)]
+    if trees[0] == trees[1]:
+        raise ValueError("no change")
+    if not is_ancestor(root, base, head):
+        raise ValueError("the base is not an ancestor of the head")
+    who = {"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
+           "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email}
+    new = run(root, ["commit-tree", "--no-gpg-sign", "-p", base, "-F", "-",
+                     "--end-of-options", trees[1]], input=message + "\n", env=who).strip()
+    if not _HEX40.fullmatch(new):
+        raise GitError("other", "git commit-tree gave no commit")
+    run(root, ["update-ref", "-m", "factory: squash", "--end-of-options",
+               f"refs/heads/{branch}", new, head])
+    return new
+
 
 def push(root, remote, branch, lease=None, timeout=PUSH_TIMEOUT) -> None:
     """Push local `branch` (a factory/ branch, else ValueError before git is

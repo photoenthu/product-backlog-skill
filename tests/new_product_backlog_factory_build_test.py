@@ -627,7 +627,7 @@ class PrepareTest(Project):
 class InputTest(Project):
     def made(self, item):
         base = fgit.fetch_base(self.root, "origin", "main")
-        ws.make(self.backlog, item, base)
+        ws.make(self.backlog, item, base, self.cfg)
         return base
 
     def test_the_input_holds_what_the_build_needs(self):
@@ -695,7 +695,7 @@ class ValidateTest(Project):
 
     def made(self):
         self.base = fgit.fetch_base(self.root, "origin", "main")
-        made = ws.make(self.backlog, self.item, self.base)
+        made = ws.make(self.backlog, self.item, self.base, self.cfg)
         self.repo, self.branch = made["repo"], made["branch"]
         folder = store.runs_dir(self.backlog) / "run-1"
         folder.mkdir(parents=True, exist_ok=True)
