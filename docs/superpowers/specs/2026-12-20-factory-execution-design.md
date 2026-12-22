@@ -623,8 +623,8 @@ about a build is answered from Telegram.
 
 **New record keys** (`core.EXECUTION_RECORD_KEYS`): `build`, `verify`, `reviewed`, `pr`,
 `rework`. `review` is already the operator's card, so the review stage's record is
-`reviewed`. `pr` holds the number, the address, the pushed head, who is to merge and
-why, and what the launcher last saw. Carrying any of them moves the file to schema
+`reviewed`. `pr` holds the number, the address, the repository it was opened in (`repo`,
+item 98), the pushed head, who is to merge and why, and what the launcher last saw. Carrying any of them moves the file to schema
 version 5, so an older plugin reports an unsupported version, not a damaged file.
 
 **New config** (all filled from defaults when missing):
@@ -797,7 +797,8 @@ Not yet seen on a real run or the real GitHub:
   (refused), ~~`kill -0`~~ (refused), ~~`defaults write`~~ (refused); `launchctl disable`
   worked and is now denied (item 87). Steps 37 to 39 and 47 to 51 were measured on
   2026-12-22 (item 85). Still to see as kit steps: the denied step 46 and the new steps 53
-  to 56 (what they check was seen in runs 2 and E, item 86).
+  to 56 (what they check was seen in runs 2 and E, item 86), and step 57: the exit status
+  of `gh auth token` run by a program inside a build's Bash (item 111).
 - The texts `gh` gives for a refused merge, a missing check and a protected branch; what
   `baseRefOid` holds after the base moves; the JSON fields `gh pr view` returns; how a
   repository with no checks answers.
@@ -1294,3 +1295,98 @@ item holds.
     down, following no link (`_write_input_copy`). `factory leave` during a build's run does
     not end the run: use `factory stop` (a stated limit). The `run` contract's text in
     `factory.py` now says a SIGTERM raises at once in the run's span.
+97. **A branch deleted on GitHub is pushed again** (final review C, I-1). When a push's
+    lease is refused, `factory_merge._push` asks `fgit.remote_branch` (`git ls-remote`,
+    outside every lock, a `factory/` branch only). At the commit being pushed: done. Absent:
+    one push again with `lease=fgit.NO_BRANCH`, which expects the branch to be absent, so a
+    branch made in between is still refused. At another commit: `BranchMoved`, and the row
+    stays `taken-over`. Tested against a local bare remote.
+98. **A pull request belongs to the repository it was opened in** (final review C, m-1).
+    The `pr` record gains `repo` (owner/name, at most `core.REPO_MAX` = 200 characters), in
+    `core` and the JSON schema together, with no new schema version: 0.16.0 already refuses
+    a version-5 file. `record_open` and `record_pushed` write it. For a row without it,
+    `opened_in` reads the owner and name from `pr.url` when `pr_fact` accepts it, else the
+    remote's slug at the next view is written into the row (no event, no line). While the
+    remote names another repository, nothing is viewed, pushed or merged for that item: the
+    row becomes the operator's with the new reason `repo-changed` ("the remote now names
+    another repository than the one it was opened in"), one `pr-updated` event, and doctor's
+    `remote` line fails, naming the items (at most five) and the repository each was opened
+    in. `repo-changed` is in `HELD_LOCAL`, so nothing pushes such a record.
+99. **An unknown `gh` answer is the item's, not GitHub's** (final review C, I-2). On a read
+    or an opening, `_gh` raises `Unreachable` (ending the step) only for a transport kind
+    or `github_down(e)`; an `unclear` failure joins the step's `problems` and the step goes
+    on. `_GH_ANSWER` gains "no commits between". `fault_kind`, `CLEAN_STEPS` and the idle
+    clear are unchanged in meaning. An item's own fault is the record's reason until
+    `CLEAN_STEPS` (2) steps reach GitHub without a problem, or until a step makes no call and
+    has no fetch due (item 101).
+100. **A row write the 64 KiB bound refuses is the item's problem** (final review C, m-2):
+    `_Step.item` catches `core.BacklogError` beside `GitError` and adds `<id>: <reason>` to
+    the problems. The engine's `_settle` already makes a `set_factory` refusal in a stage's
+    `next` an ordinary failed attempt (`invalid-result`).
+101. **The idle clear counts calls, not waiting items** (final review C, m-6, and D, M2).
+    `_Step.called` is set before every view and push; `idle` is a step that made none and
+    has no fetch due (`mainBehind` set and `git.sync` on). An idle step clears
+    `mergeError` at once, so a fault does not stand while the only item waits for the
+    operator's own push, or with `git.sync` off once nothing waits.
+102. **The step reads the row again before it records a push** (final review C, m-3):
+    `_open` checks under the write lock that the item is still at merge since the same
+    moment with the same record, and uses `record_pushed`; a row that moved gets the
+    `pr-orphaned` event and a line naming the pull request. The step's events are written
+    as each item's row is (`tick_step(..., emit=...)`, m-8), so a tick killed during a later
+    call keeps them.
+103. **Watched away from merge means every stage but `merge` and `done`**
+    (`AWAY_STAGES`, final review C, m-4): groom, triage, questions and screen too. An open
+    pull request of an item away from merge is a line of `factory status` ("open on GitHub:
+    <id> pull request #N, while the item is at <stage>") and of the tab's board
+    (`fxAwayPullText`, final review D, M4).
+104. **A cancelled check waits** (final review C, m-9): `CANCELLED` and `ACTION_REQUIRED`
+    are pending (`WAITING_CONCLUSIONS`) until `checksWaitMinutes`; only `FAILURE`,
+    `TIMED_OUT` and `STARTUP_FAILURE` (`FAILED_CONCLUSIONS`) send the item back.
+105. **What leaves with a pull request open is said** (final review C, m-5). A hard delete
+    (`backlog.py rm`, the tab's delete: `factory_intake.removed_left`) and a discard
+    (`close_finished`) write the `pr-left` event and say what stays on GitHub, as
+    `factory leave` does. `factory leave` deletes no branch and no pull request; the next
+    tick's sweep removes its work folder (final review D, M7).
+106. **The squash commit spells out references** (final review C, m-7): `squash_message`
+    writes the name's `#12` as "no. 12", `GH-12` as "GH 12" and `@name` as "(at)name", so a
+    commit on `main` closes no issue and mentions no one. "main is behind" keeps the first
+    two files git names as in the way (`FILES_SHOWN`, m-10).
+107. **Only a checked address is a link** (final review D, I1). `pulls` sends `url` only
+    when `pr_fact` accepts it with its number, else `null` and `urlRefused: true`; the
+    shipped artifact is added only for such an address. The tab links only what it is sent
+    (and only `https://`), and a refused one shows the number as text and "(its address is
+    not a GitHub pull request)". Checked in headless Chrome with
+    `https://github.com.evil.example/o/r/pull/7`: no link.
+108. **Whether an editor is registered is visible** (final review D, I2). Doctor gains an
+    `editors` line while build is not `off`, after `sandbox`: it names the ports the command
+    sandbox closes, read by the profile's own reader (`store.editor_ports`); it is a note
+    when no editor has registered (only 8765 is closed) and when the list cannot be read
+    (every local TCP connection refused: the safe side, which breaks a test that serves and
+    connects on this computer). It never fails. Every status the server sends carries
+    `editorRegistered` (true or false from `run_server`'s registration, null for a server
+    not started by it), and the tab's health area says when it is false (`fxEditorText`).
+    Upgrade order: upgrade, restart each editor, run `doctor`, then switch a stage on.
+109. **A stage set aside and a `main` behind are in the digest** (final review D, I3).
+    `_faults` adds one line per `state.notNow` entry ("The build stage is set aside:
+    <check>: <detail>", a stage named only when it is one of `core.FACTORY_STAGES`) and one
+    for `mainBehind` while `git.sync` is on ("Local main is behind the remote: <reason>"),
+    after the hold and the merge and commit faults, inside the same cut; minimal says the
+    sentences without their reasons. Doctor gains a `not now` note per stage set aside. No
+    alert is added.
+110. **Telegram says why a pull request needs a look** (final review D, M3). An open pull
+    request whose reasons are all in `READY_REASONS` (mode, route, class, door) "is ready to
+    merge"; any other reason gives "is open and needs a look: <its words>". Item 78's "once
+    per stay" is once per state of the record: in build mode `report` the operator is told
+    once to push and once when it is open (D, M7).
+111. **The hook refuses `gh` in the spellings it refuses `launchctl` in**: inside
+    `sh -c '…'`, by its path, in quotes followed by a space, after a backquote or `$(`; and
+    `git` in quotes before its subcommand (`"git" push`, `'/usr/bin/git' push`). It lets
+    `gh-pages`, `echo gh` and a quoted `'gh',` in a program's own argument list through:
+    what a program's `gh` call meets is the sandbox's, and the kit's new step 57
+    (`subprocess.run(['gh', 'auth', 'token'])`, observed) measures it. `git "push"` is a
+    stated gap. The kit has 57 steps, seven observed.
+112. **Smaller fixes of the final reviews, wave 2.** Doctor shows 200 characters
+    (`TEXT_SHOWN`) of a raised check's message, the merge fault and "main is behind" (D,
+    M1). The tab's event line shows `left`, `who` and `why` (D, M6), and its held reasons
+    include `repo-changed`. Set-up's Step 9 names `docs/backlog/factory/config.json` and its
+    `.gitignore` for the commit after `factory config --set` (D, M5; `setup.py` unchanged).

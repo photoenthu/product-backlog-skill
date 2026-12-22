@@ -753,8 +753,9 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   folder's `input.json`, never the copy's. Why: git runs hooks, filters and `fsmonitor`
   from a repository's own config, and a run can write that config.
 - **The commit is the launcher's, built from the row.** The build's commits are squashed
-  into one, `<id>: <name>`, by the main repository's identity; a tree equal to the base is
-  a failed attempt. The class, the door, the changed tests and the sizes are recorded from
+  into one, `<id>: <name>`, by the main repository's identity, with the name's `#12`,
+  `GH-12` and `@name` spelled out (`squash_message`: "no. 12", "GH 12", "(at)name"); a tree
+  equal to the base is a failed attempt. The class, the door, the changed tests and the sizes are recorded from
   the finished diff (`build.json`), so the gates are a pure function of the row and the
   config.
 - **Verification runs in `sandbox-exec`, with four environment variables.** Writes only in
@@ -806,6 +807,12 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   `/bin/launchctl disable` working from a build on 2026-12-22, and it could switch off the
   factory's own job. A program the build writes can still call it: doctor's `job` line
   reports the job disabled.
+- **The hook refuses `gh` in the spellings it refuses `launchctl` in**: inside `sh -c '…'`,
+  by its path, in quotes followed by a space, after a backquote or `$(`. Not `gh-pages`,
+  `echo gh`, or a quoted `'gh',` in a program's own list: kit step 57 observes what a
+  program's `gh` call meets. `git` in quotes before its subcommand (`"git" push`) is
+  refused too; `git "push"` is not (a stated gap). Why: the plain-word pattern let every
+  one of those through.
 - **Names are compared the way the disk compares them, in one place.**
   `factory_store.fold_name` (NFD, casefold, NFD) is the only fold: doors, protected paths,
   the version files, `workspace.read` and the settings variants all use it, never
@@ -880,8 +887,26 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   github.com remotes get a pull request. Only a pull request the launcher opened, against
   `pr.base`, from the same repository and not a draft, is merged by it; anything else is
   taken over. `merge.pr_fact` is the strict check on a pull request's number and its
-  github.com address, made before either is stored or shown; that address is the only link
-  a Telegram message carries.
+  github.com address. It is made when a pull request is recorded and again wherever the
+  address is shown, because a row can arrive with a pull: `pulls` sends `url` only when it
+  passes (else `null`, with `urlRefused` true), the shipped artifact is added only then, and
+  Telegram's `_address` carries it only then. The tab links only the `url` it is sent and
+  adds no check of its own beyond `https://`; a refused one is the number as text and
+  `urlNote`. Why: `https://github.com.evil.example/...` passed the tab's own test.
+- **A pull request belongs to the repository it was opened in** (`pr.repo`, owner/name, at
+  most `core.REPO_MAX`). `record_open` and `record_pushed` write it; for an older row
+  `opened_in` reads it from `pr.url` when `pr_fact` passes, else the remote's slug at the
+  next view is written silently. While `git.remote` names another repository, nothing is
+  viewed, pushed or merged for it: the row is the operator's with `repo-changed`
+  (`_elsewhere`, one `pr-updated` event), and doctor's `remote` line fails naming the item.
+  No new schema version: 0.16.0 already refuses a version-5 file. Why: a number is only
+  meaningful in its repository, and a remote pointed at a fork would merge someone else's
+  pull request #5.
+- **A branch deleted on GitHub is pushed again, by asking first** (`_push`). When the
+  lease is refused, `fgit.remote_branch` asks `git ls-remote` (outside every lock): at the
+  commit pushed, done; absent, push again with `lease=fgit.NO_BRANCH` (expects absence);
+  anywhere else, `BranchMoved`, and the row stays `taken-over`. Why: a pull request closed
+  with its branch deleted left the rebuilt item unpushable for ever.
 - **Only `factory/` branches are pushed, never `main`.** `fgit.push` refuses any other name
   before git is called. Local `main` is brought up by `fgit.sync_main`: a fast-forward, or
   with `git.sync: merge` a real merge, which git refuses while anything is staged; a merge
@@ -894,17 +919,57 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
 - **A failure to reach GitHub is never an attempt.** It changes no row, goes into
   `state.mergeError` and ends the step; a failure that belongs to one item goes there too
   and the step goes on. A merge call GitHub could not answer is retried at most
-  `MERGE_RETRIES` (5) times; `github_down` alone ends the step on a merge failure.
+  `MERGE_RETRIES` (5) times; `github_down` alone ends the step on a merge failure. On a
+  read or an opening, `_gh` ends the step (`Unreachable`) only on a transport kind or
+  `github_down`: an `unclear` answer is that item's problem. So is a `BacklogError` from a
+  row write (a row at the 64 KiB bound). An item's problem is the record's reason until
+  `CLEAN_STEPS` steps reach GitHub without one, or a step makes no call and has no fetch
+  due (`idle`: `_Step.called`), which clears it at once. Why: one `gh` sentence the sorter
+  did not know stopped the step for every item, and a fault outlived the only item it
+  named.
+- **`fault_kind` decides whether a merge fault is the same one** (digits and hex runs
+  removed by `_VOLATILE`), so one fault is one `merge:` alert. A new varying part in `gh`'s
+  wording must be added there, or Telegram repeats it every tick.
+- **The step's events are written as they happen** (`tick_step(..., emit=...)`, which the
+  tick passes): each item's events go to the log right after its row is written, so a tick
+  killed during a later item's call keeps them. `_open` reads the row again under the lock
+  before writing what the push found (`pr-orphaned` when it moved). The items watched away
+  from merge are `AWAY_STAGES` (every stage but `merge` and `done`). A check `CANCELLED` or
+  `ACTION_REQUIRED` waits (`WAITING_CONCLUSIONS`); only `FAILED_CONCLUSIONS` send back.
 - **The operator's side.** `factory pr --open` and the tab's push button push and open
   (`open_pr`), and `record_pushed` records it wherever the item is now; `canPush` and
   `whyWords` come ready-made from `factory_merge.pulls`, so the tab never shows a button
   that always fails; the tab decides nothing. "Needs you" lists only the operator's pull
   requests. `backlog.REVIEW_WORDS` and the tab's `fxPullRows` say the same words
-  (`PullRequestWordingTest`). `factory leave` drops `pr` and deletes nothing on GitHub or
-  locally (a `pr-left` event names what was left). The in-flight limit (`select.inFlight`)
-  applies only while build is not `off`.
-- **Telegram says a pull request is the operator's once per stay** (`pr:<item>:<since>`),
-  with no buttons; a standing merge fault is one alert (`merge:<since>`).
+  (`PullRequestWordingTest`). `factory leave` drops `pr` and deletes no branch and no pull
+  request (the next tick's sweep removes its work folder; a `pr-left` event names what was
+  left on GitHub), and so do a hard delete (`rm`, the tab's delete: `removed_left`) and a
+  discard (`close_finished`). An open pull request of an item away from merge is a line of
+  `factory status` and of the tab's board (`fxAwayPullText`). The in-flight limit
+  (`select.inFlight`) applies only while build is not `off`.
+- **Telegram says a pull request is the operator's once per state of the record**
+  (`pr:<item>:<since>`: in build mode `report` once to push, once when open), with no
+  buttons; "is ready to merge" only for the reasons in `READY_REASONS` (mode, route,
+  class, door), else "is open and needs a look: <words>". A standing merge fault is one
+  alert (`merge:<since>`).
+- **The digest is where a standing fault is told** (`_faults`): the merge step, commits, a
+  stage set aside (`state.notNow`) and local `main` behind (while `git.sync` is on), after
+  the hold and inside the same cut, fixed sentences only in minimal. An alert first seen in
+  quiet hours is marked as said (`MARKED_AFTER_QUIET`), so a new standing fault needs both.
+  Doctor notes a stage set aside (`not now`). No alert is added for either. Why: a build set
+  aside every tick was silent on Telegram and on doctor.
+- **Doctor's build lines ask as the job asks** (`job_env`, its own session, stdin closed,
+  in `/`), each under `_guarded`, so one raising check is one FAIL line, not the end of
+  doctor; a git, `gh` or exception text keeps `TEXT_SHOWN` (200) characters, enough for
+  git's file names.
+- **`serve` writes `<machine folder>/editors/<port>` at start and removes it at the end**
+  (`register_editor`, `unregister_editor`). A failure is not fatal: it is said on stderr
+  and in every status the server sends (`editorRegistered` false), and the tab says so
+  (`fxEditorText`). Doctor's `editors` line names the ports the sandbox closes, read by the
+  profile's own reader (`store.editor_ports`), and notes none registered or a list that
+  cannot be read (every local port closed: the safe side). Tests name
+  `BACKLOG_FACTORY_MACHINE_DIR`. Why: an editor started before 0.17.0 is open to a
+  verification command, and nothing showed it.
 - **Five guards keep tests off the real world.** `BACKLOG_FACTORY_WORK_DIR` and
   `BACKLOG_FACTORY_TMP_DIR` (work folders and temporary folders:
   `support.temporary_work_dir` sets both), `BACKLOG_FACTORY_GH_BINARY` (a fake `gh`:
@@ -937,7 +1002,7 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   it (run E). Re-run the kit (`tests/fixtures/build_sandbox/measure.py`) after a Claude
   Code upgrade and move `MEASURED_CLI` only with it. Not yet seen on a real run or the real
   GitHub: a real build's cost, length and blocked rate; `gh` and `git push` from the
-  launchd job; `fable` headless; the kit's steps 53 to 56 and the denied step 46 as kit
+  launchd job; `fable` headless; the kit's steps 53 to 57 and the denied step 46 as kit
   steps (what they check was seen in runs 2 and E); `gh`'s real error texts, JSON fields and
   `baseRefOid` after a base moves, and a repository with no checks; a real package install
   under the set-up profile; a linked `.claude`; `@` imports in a headless read-only run; a

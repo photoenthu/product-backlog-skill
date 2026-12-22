@@ -399,7 +399,10 @@ Then report, briefly:
   `auto-prioritize` once there are a few items and goals.
 
 Last, list the files set-up created or changed (the final inspect's `uncommitted`; not the
-verification byproducts) and ask whether to commit them. On a yes,
+verification byproducts) and ask whether to commit them. If Step 8 ran `factory config
+--set`, add `docs/backlog/factory/config.json` and the `.gitignore` beside it when
+`git status` shows them changed or untracked: `uncommitted` does not name them, and only a
+running launcher or editor commits them otherwise. On a yes,
 commit **by explicit path** (`git add -- <paths>` then `git commit -- <paths>`; never
 `git add -A`, `git add .` or `commit -a`). Push only when `project.push_policy` is `auto`;
 otherwise ask (for `branch`, offer a branch and a PR instead of pushing to the primary branch).
