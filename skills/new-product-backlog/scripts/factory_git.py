@@ -344,17 +344,18 @@ def checked_out(root, branch) -> bool:
     return any(line == want for line in out.splitlines())
 
 
-def fetch_one(repo, source, what, timeout, config=()) -> tuple:
+def fetch_one(repo, source, what, timeout, config=(), env=None) -> tuple:
     """Fetch the one ref or commit `what` from the repository at path
     `source` into `repo`, to FETCH_HEAD only: no tags, no submodules, a
     shallow source's boundary taken as it is (--update-shallow; without it
     git refuses the fetch yet exits 0). Returns (the commit FETCH_HEAD
     names, or None when nothing came, what git said as one clean line).
-    `config` is put before git's subcommand (NO_HOOKS, say). Raises
-    GitError only for a time-out or a git that cannot start."""
+    `config` is put before git's subcommand (NO_HOOKS, say), and `env` (a
+    dict) added to git's environment as run() adds it. Raises GitError only
+    for a time-out or a git that cannot start."""
     (Path(repo) / ".git" / "FETCH_HEAD").unlink(missing_ok=True)
     done = _call(repo, [*config, *NO_MAINTENANCE, "fetch", "--no-tags", "--no-recurse-submodules",
-                        "--update-shallow", "--", str(source), what], timeout)
+                        "--update-shallow", "--", str(source), what], timeout, None, env)
     lines = [ln.strip() for ln in (done.stderr or "").splitlines() if ln.strip()]
     marked = [ln for ln in lines if ln.startswith(("fatal:", "error:", "warning:"))]
     said = clean(" ".join(marked) if marked else (lines[0] if lines else "git said nothing"))

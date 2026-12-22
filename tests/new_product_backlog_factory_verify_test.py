@@ -209,7 +209,7 @@ class Project(unittest.TestCase):
         tmps = self.pass_tmps()
         self.assertEqual([t.name.split(".")[-1] for t in tmps], [dirs[0].name])
         return {"dir": dirs[0], "checkout": dirs[0] / "checkout", "home": dirs[0] / "home",
-                "tmp": tmps[0]}
+                "tmp": tmps[0] / ws.PASS_TMP}
 
     def run_dirs(self):
         runs = store.runs_dir(self.backlog)
@@ -665,6 +665,78 @@ class SecondPassNeverFailsTest(Project):
         self.assertEqual(self.of_type("verify-base-incomplete"), [])
 
 
+class SecondPassEdgesTest(Project):
+    def test_an_oserror_from_the_heartbeat_does_not_hide_a_stop(self):
+        self.changed_test()
+        before = copy.deepcopy(self.factory_obj())
+        starts = []
+
+        def change(ctx):
+            ctx = dict(ctx)
+            on_start, beat = ctx["on_start"], ctx["on_heartbeat"]
+
+            def started(pid):
+                on_start(pid)
+                starts.append(pid)
+
+            def heartbeat():
+                if starts:                  # the second pass's first step
+                    store.set_stop(self.backlog, "test", NOW)
+                    raise OSError(28, "No space left on device")
+                beat()
+            ctx.update(on_start=started, on_heartbeat=heartbeat)
+            return ctx
+
+        result = self.tick(self.wrapped(change))
+        self.assertEqual(result["result"], "stopped")
+        self.assertEqual(self.factory_obj(), before)
+        self.assertEqual(self.of_type("verify-base-incomplete"), [])
+
+    def test_any_exception_in_the_second_pass_is_base_incomplete(self):
+        self.changed_test()
+        real = ws.new_pass
+
+        def new_pass(*args, **kwargs):
+            if kwargs.get("base") is not None:
+                raise KeyError("a bug")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(verify.ws, "new_pass", new_pass):
+            self.tick()
+        obj = self.factory_obj()
+        self.assertEqual((obj["stage"], obj["verify"]["baseTests"]), ("review", "fail"))
+        self.assertIn("KeyError", self.of_type("verify-base-incomplete")[0]["reason"])
+
+    def test_leftovers_a_second_pass_saw_before_it_raised_are_reported(self):
+        self.configure(commands=[command("flag", f"if {FIRST_PASS}; then touch \"$HOME/stuck\" "
+                                                 "&& chflags uchg \"$HOME/stuck\"; fi")])
+        self.changed_test()
+        data = core.load(self.backlog)
+        obj = dict(core.get_item(data, self.a)["factory"])
+        obj["build"] = dict(obj["build"], testsChanged=["tests/check.sh", "tests/none.sh"])
+        core.set_factory(data, self.a, obj)
+        core.save(self.backlog, data)
+        with mock.patch.object(ws, "_clear_flags", lambda path: None):
+            self.tick()
+        obj = self.factory_obj()
+        self.assertEqual((obj["stage"], obj["verify"]["baseTests"]), ("review", "fail"))
+        self.assertIn("none.sh", self.of_type("verify-base-incomplete")[0]["reason"])
+        found = self.of_type("verify-leftover")
+        self.assertEqual(len(found), 1)
+        self.assertTrue(found[0]["left"][0].startswith("BL-001/verify/"), found[0]["left"])
+
+    def test_an_output_of_exactly_the_kept_size_keeps_its_first_line(self):
+        first = "first-line-whole"
+        rest = fexec.TAIL_CHARS - len(first) - 1
+        self.configure(commands=[command(
+            "exact", f"printf '%s\\n%0{rest - 1}d\\n' {first} 0; exit 1")])
+        self.make_branch({"src/thing.py": "THING = 1\n"})
+        self.tick()
+        output = self.factory_obj()["verify"]["commands"][0]["output"]
+        self.assertEqual(len(output), fexec.TAIL_CHARS)
+        self.assertTrue(output.startswith(first + "\n"), output[:40])
+
+
 class FreshFoldersTest(Project):
     """Every pass, and every attempt, runs in new folders."""
 
@@ -684,6 +756,7 @@ class FreshFoldersTest(Project):
         self.assertNotEqual(first["dir"], later["dir"])
         self.assertFalse(first["dir"].exists())
         self.assertFalse(first["tmp"].exists())
+        self.assertFalse(first["tmp"].parent.exists())
 
     def test_each_pass_has_its_own_names_and_the_build_folders_are_left_alone(self):
         self.configure(commands=[command("where", f"echo \"$HOME $TMPDIR $PWD\" >> {self.out}")])
@@ -704,7 +777,8 @@ class FreshFoldersTest(Project):
             token = Path(home).parent.name
             self.assertEqual(Path(home), p["verify"] / token / "home")
             self.assertEqual(os.path.realpath(cwd), str(p["verify"] / token / "checkout"))
-            self.assertEqual(Path(tmp), build_tmp.with_name(f"{build_tmp.name}.{token}"))
+            self.assertEqual(Path(tmp),
+                             build_tmp.with_name(f"{build_tmp.name}.{token}") / ws.PASS_TMP)
         self.assertEqual((p["home"] / "build-file").read_text(), "the build's\n")
         self.assertEqual((build_tmp / "build-tmp").read_text(), "the build's\n")
 
@@ -812,14 +886,19 @@ class LeftBehindTest(Project):
 
     def test_a_process_left_behind_cannot_plant_a_hook_in_the_next_checkout(self):
         marker = self.scratch / "hook-ran"
+        target = self.scratch / "target"
         verify_dir = self.paths()["verify"]
         hook = f"#!/bin/sh\\ntouch {marker}\\n"
+        # It cannot list verify/ (the work root is closed to it), so the test
+        # tells it where the next checkout is; it tries any it finds too.
         plant = leave_behind(
-            # Any checkout but its own (told apart by inode, not by path).
             "my $me = (stat('.git'))[1]; "
             "while (time() < $end) { "
-            f"  for my $git (glob({str(verify_dir)!r} . '/*/checkout/.git')) {{ "
-            "    my $id = (stat($git))[1]; next if !defined($id) || $id == $me; "
+            f"  my @found = glob({str(verify_dir)!r} . '/*/checkout/.git'); "
+            f"  if (open(my $t, '<', {str(target)!r})) {{ my $g = <$t>; chomp($g); "
+            "    push(@found, $g); close($t) } "
+            "  for my $git (@found) { "
+            "    my $id = (stat($git))[1]; next if defined($id) && $id == $me; "
             "    mkdir(\"$git/hooks\"); "
             "    if (open(my $f, '>', \"$git/hooks/post-checkout\")) { "
             f"      print $f \"{hook}\"; close($f); chmod(0755, \"$git/hooks/post-checkout\"); "
@@ -827,7 +906,17 @@ class LeftBehindTest(Project):
             "  select(undef, undef, undef, 0.05); }")
         self.configure(commands=[command("plant", f"if {FIRST_PASS}; then {plant}; fi")])
         self.changed_test()
-        self.tick()
+        real = ws.new_pass
+
+        def new_pass(*args, **kwargs):
+            folders = real(*args, **kwargs)
+            if kwargs.get("base") is not None:          # the second pass
+                target.write_text(str(folders["checkout"] / ".git") + "\n")
+                time.sleep(0.5)                         # it tries before any command runs
+            return folders
+
+        with mock.patch.object(verify.ws, "new_pass", new_pass):
+            self.tick()
         pids = self.wait_for_children()
         self.assertEqual(len(pids), 1)
         obj = self.factory_obj()
@@ -838,6 +927,164 @@ class LeftBehindTest(Project):
         self.assertFalse((self.last_pass()["checkout"] / ".git" / "hooks"
                           / "post-checkout").exists())
         self.assertFalse(marker.exists())
+
+
+@requires_sandbox
+class ConfinedTest(Project):
+    """A pass reads nothing in the temporary root or the work root but its
+    own folders, whatever a process left behind makes there, and the
+    launcher never resolves a name found there."""
+
+    def setUp(self):
+        super().setUp()
+        self.configure(sandbox="on")
+        self.addCleanup(self.end_children)
+        self.linked = self.scratch / "linked"
+        self.linked.mkdir()
+        (self.linked / "secret").write_text("linked-secret\n")
+
+    def test_links_planted_in_the_temporary_root_change_nothing_for_another_item(self):
+        root = store.tmp_root()
+        ws.ready_tmp_root(self.backlog)
+        quoted = self.scratch / 'a"b'
+        quoted.mkdir()
+        (root / "ffffffffffff.aaaaaaaaaaaa").symlink_to("/")
+        (root / "ffffffffffff.bbbbbbbbbbbb").symlink_to(quoted)
+        (root / "ffffffffffff.cccccccccccc").mkdir()
+        (root / "ffffffffffff.cccccccccccc" / "t").symlink_to(quoted)
+        work_link = self.work / store.project_key(self.backlog) / "BL-077"
+        work_link.parent.mkdir(parents=True)
+        work_link.symlink_to(quoted)
+        self.configure(commands=[command("tests", "echo fine")])
+        self.changed_test()
+        result = self.tick()
+        self.assertEqual(result["result"], "ok")
+        obj = self.factory_obj()
+        self.assertEqual((obj["stage"], obj["verify"]["passed"], obj["verify"]["baseTests"]),
+                         ("review", True, "pass"))
+        for profile in self.run_dir().glob("*.sb"):
+            text = profile.read_text()
+            self.assertNotIn("ffffffffffff", text)
+            self.assertNotIn("BL-077", text)
+            self.assertNotIn('(subpath "/")', text)
+
+    def test_a_process_left_behind_gives_the_second_pass_nothing_to_read(self):
+        root = store.tmp_root()
+        go = self.scratch / "go"
+        old_file = self.scratch / "oldtmp"
+        ws.ready_tmp_root(self.backlog)
+        planted = root / "eeeeeeeeeeee.planted"
+        planted.mkdir()
+        (planted / "answer").write_text("planted-answer\n")
+        (root / "eeeeeeeeeeee.link").symlink_to(self.linked)
+        # Pass 1 leaves a process that, once pass 2's folders are made, makes
+        # its old TMPDIR again with a file, a link and a listening socket.
+        remake = leave_behind(
+            f"use Socket; while (time() < $end && ! -e {str(go)!r}) "
+            "{ select(undef, undef, undef, 0.05) } "
+            "my $t = $ENV{TMPDIR}; mkdir($t); "
+            "if (open(my $f, '>', \"$t/answer\")) { print $f \"from-pass-1\\n\"; close($f); "
+            "print \"REMADE\\n\" } "
+            f"symlink({str(self.linked)!r}, \"$t/link\"); "
+            "socket(my $s, PF_UNIX, SOCK_STREAM, 0); "
+            "if (bind($s, pack_sockaddr_un(\"$t/s\")) && listen($s, 5)) { "
+            "  while (time() < $end) { my $r = ''; vec($r, fileno($s), 1) = 1; "
+            "    if (select($r, undef, undef, 0.1)) { accept(my $c, $s); "
+            "      print $c \"via-socket\\n\"; close($c) } } }")
+        client = ("import socket, sys; c = socket.socket(socket.AF_UNIX); c.connect(sys.argv[1]); "
+                  "print(c.recv(100).decode().strip())")
+        read = (f"old=$(cat {shlex.quote(str(old_file))}); "
+                f"R={shlex.quote(str(root))}; "
+                "x=$(cat \"$old/answer\" 2>/dev/null) && echo \"READ-FILE $x\"; "
+                "x=$(cat \"$old/link/secret\" 2>/dev/null) && echo \"READ-LINK $x\"; "
+                f"x=$(python3 -c {shlex.quote(client)} \"$old/s\" 2>/dev/null) && echo \"READ-SOCKET $x\"; "
+                "x=$(cat \"$R/eeeeeeeeeeee.planted/answer\" 2>/dev/null) && echo \"READ-PLANTED $x\"; "
+                "x=$(cat \"$R/eeeeeeeeeeee.link/secret\" 2>/dev/null) && echo \"READ-PLANTED-LINK $x\"; "
+                "ls \"$R\" >/dev/null 2>&1 && echo LISTED-ROOT; "
+                f"ls {shlex.quote(str(self.work))} >/dev/null 2>&1 && echo LISTED-WORK; "
+                "true")
+        self.configure(commands=[
+            command("left", f"if {FIRST_PASS}; then {remake}; else sleep 1.5; fi"),
+            command("read", f"if {SECOND_PASS}; then {read}; fi")])
+        self.changed_test()
+        real, seen, starts = ws.new_pass, [], []
+
+        def new_pass(*args, **kwargs):
+            folders = real(*args, **kwargs)
+            seen.append(folders)
+            return folders
+
+        def change(ctx):
+            ctx = dict(ctx)
+            on_start = ctx["on_start"]
+
+            def started(pid):
+                on_start(pid)
+                starts.append(pid)
+                if len(starts) == 3:            # pass 2's first command: its profile is set
+                    old_file.write_text(str(seen[0]["tmp"]))
+                    go.touch()
+            ctx["on_start"] = started
+            return ctx
+
+        with mock.patch.object(verify.ws, "new_pass", new_pass):
+            self.tick(self.wrapped(change))
+        self.wait_for_children()
+        log = (self.run_dir() / verify.LOG_NAME).read_text()
+        obj = self.factory_obj()
+        self.assertEqual((obj["stage"], obj["verify"]["baseTests"]), ("review", "pass"))
+        for word in ("READ-FILE", "READ-LINK", "READ-SOCKET", "READ-PLANTED", "LISTED-ROOT",
+                     "LISTED-WORK", "from-pass-1", "linked-secret", "via-socket",
+                     "planted-answer"):
+            self.assertNotIn(word, log)
+        self.assertNotIn("REMADE", log)          # its old TMPDIR cannot be made again
+        self.assertFalse(os.path.lexists(seen[0]["tmp"]))
+
+    def test_the_passes_own_folders_still_work(self):
+        line = ("cd \"$HOME\" && test \"$(pwd -P)\" = \"$HOME\" && touch h && "
+                "cd \"$TMPDIR\" && test \"$(pwd -P)\" = \"$TMPDIR\" && touch t && "
+                "python3 -c 'import os; assert os.getcwd() == os.path.realpath(\".\") == "
+                "os.environ[\"TMPDIR\"]' && "
+                "python3 -c 'from multiprocessing.connection import Listener, Client; "
+                "l = Listener(); c = Client(l.address); print(\"socket ok\", l.address)' && "
+                "cd \"$(dirname \"$HOME\")/checkout\" && "
+                "test \"$(pwd -P)\" = \"$(dirname \"$HOME\")/checkout\" && "
+                "/bin/sh -c 'pwd -P' >/dev/null && "
+                "python3 -c 'import os; assert os.getcwd() == os.path.realpath(\".\")' && "
+                "git status --porcelain && /usr/bin/env true && echo all-ok")
+        self.configure(commands=[command("own", line)])
+        self.changed_test()
+        self.tick()
+        obj = self.factory_obj()
+        self.assertEqual((obj["stage"], obj["verify"].get("baseTests")), ("review", "pass"),
+                         obj["verify"]["commands"])
+        log = (self.run_dir() / verify.LOG_NAME).read_text()
+        self.assertEqual(log.count("all-ok"), 2)
+        self.assertEqual(log.count("socket ok"), 2)
+
+    def test_a_process_left_behind_that_keeps_writing_does_not_stop_removal(self):
+        writer = leave_behind(
+            # A new name every moment (and the last one gone), so a removal that
+            # lists the folder and then removes it nearly always finds a new one.
+            "chdir($ENV{HOME}); my $i = 0; my $said = 0; while (time() < $end) { "
+            "if (open(my $f, '>', \"f$i\")) { close($f); unlink('f' . ($i - 1)); $i++ } "
+            "else { print \"WRITE-REFUSED\\n\" unless $said++; "
+            "select(undef, undef, undef, 0.01) } }",
+            seconds=12)
+        self.configure(commands=[command("writer", f"if {FIRST_PASS}; then {writer}; fi")])
+        self.changed_test()
+        self.tick()
+        obj = self.factory_obj()
+        self.assertEqual((obj["stage"], obj["verify"]["baseTests"]), ("review", "pass"))
+        self.assertEqual(self.of_type("verify-leftover"), [])
+        self.assertEqual(len(self.pass_dirs()), 1)
+        pid = int(re.search(r"^CHILD=(\d+)$", (self.run_dir() / verify.LOG_NAME).read_text(),
+                            re.M).group(1))
+        os.kill(pid, 0)                         # still alive, and still trying
+        self.assertTrue(ws.remove(self.backlog, "BL-001"))
+        self.assertFalse(self.paths()["dir"].exists())
+        self.wait_for_children()
+        self.assertIn("WRITE-REFUSED", (self.run_dir() / verify.LOG_NAME).read_text())
 
 
 class InterruptTest(Project):
@@ -1023,6 +1270,15 @@ class SandboxOnTest(Project):
         self.assertEqual(self.factory_obj()["verify"]["commands"][0]["name"], "setup:peek")
         self.assertIn("Operation not permitted", output)
 
+    def test_a_hidden_path_a_profile_cannot_hold_is_refused_without_the_path(self):
+        self.configure(hide=['/private/var/secret"name'])
+        self.make_branch({"src/thing.py": "THING = 1\n"})
+        self.tick()
+        obj = self.factory_obj()
+        self.assertEqual((obj["stage"], obj["attempts"]), ("verify", {"verify": 1}))
+        self.assertIn("cannot name a hidden path", obj["lastError"])
+        self.assertNotIn("secret", obj["lastError"])
+
     def test_git_works_in_the_checkout_with_the_main_repository_hidden(self):
         stage, _ = self.verdict("git status --porcelain && git log -1 --format=%H")
         self.assertEqual(stage, "review")
@@ -1165,34 +1421,41 @@ class ValidateTest(unittest.TestCase):
 
 
 class HiddenTest(Project):
-    def test_the_list_names_what_a_command_must_not_read(self):
-        self.make_branch({"src/thing.py": "THING = 1\n"})
-        p = self.paths()
-        p["home"].mkdir(parents=True)
-        p["repo"].mkdir()
-        p["meta"].write_text("{}")
-        build_tmp = ws.ensure_tmp(self.backlog, "BL-001")
-        old = ws.new_pass(self.backlog, self.item(), self.head)
-        (p["dir"].parent / "BL-002").mkdir()
-        (self.work / "ffff0000").mkdir()
-        other_tmp = build_tmp.parent / "0123456789ab"
-        other_tmp.mkdir()
-        mine = ws.new_pass(self.backlog, self.item(), self.head)
-        self.assertFalse(old["dir"].exists())           # the new pass cleared it
-        stray = p["verify"] / "stray"
-        stray.mkdir()
+    def test_the_list_is_the_secrets_the_hide_list_and_the_main_repository(self):
         cfg = store.load_config(self.backlog)
         cfg["stages"]["verify"]["hide"] = ["~/private"]
-        found = verify.hidden_paths(self.backlog, "BL-001", cfg, self.root, mine)
         home = ws.real_home()
-        for path in (os.path.join(home, ".ssh"), os.path.join(home, "private"),
-                     str(self.root), str(p["repo"]), str(p["meta"]), str(p["home"]),
-                     str(stray), str(p["dir"].parent / "BL-002"), str(self.work / "ffff0000"),
-                     str(other_tmp), str(build_tmp)):
-            self.assertIn(path, found)
-        for path in (mine["checkout"], mine["home"], mine["tmp"], mine["dir"], p["verify"],
-                     p["dir"], p["dir"].parent):
-            self.assertNotIn(str(path), found)
+        self.assertEqual(verify.hidden_paths(cfg, self.root),
+                         fexec.hidden(home, ["~/private", str(self.root)]))
+
+    @requires_sandbox
+    def test_the_profile_closes_both_roots_but_the_passes_own_folders(self):
+        self.configure(sandbox="on", hide=["~/private"])
+        self.make_branch({"src/thing.py": "THING = 1\n"})
+        p = self.paths()
+        (self.work / "ffff0000").mkdir()
+        (store.tmp_root()).mkdir(exist_ok=True)
+        (store.tmp_root() / "0123456789ab").mkdir()
+        self.tick()
+        self.assertEqual(self.factory_obj()["stage"], "review")
+        folders = self.last_pass()
+        text = next(self.run_dir().glob("verify.*.sb")).read_text()
+        work, tmp = os.path.realpath(self.work), os.path.realpath(store.tmp_root())
+        self.assertIn(f'(deny file-read* (subpath "{work}") (subpath "{tmp}"))', text)
+        lookups = [work, tmp, str(p["dir"].parent), str(p["dir"]), str(p["verify"]),
+                   str(folders["dir"]), str(folders["tmp"].parent)]
+        self.assertIn("(allow file-read-metadata "
+                      + " ".join(f'(literal "{x}")' for x in lookups) + ")", text)
+        own = [folders["checkout"], folders["home"], folders["tmp"]]
+        self.assertIn("(allow file-read* " + " ".join(f'(subpath "{x}")' for x in own) + ")",
+                      text)
+        for name in ("ffff0000", "0123456789ab", "BL-002"):
+            self.assertNotIn(name, text)
+        self.assertIn(f'(subpath "{os.path.realpath(self.root)}")', text)
+        self.assertIn(os.path.join(ws.real_home(), "private"), text)
+        # The hidden paths come after the confine rules, so they win.
+        self.assertLess(text.index("(allow file-read* (subpath"),
+                        text.index(f'(subpath "{os.path.realpath(self.root)}")'))
 
 
 if __name__ == "__main__":

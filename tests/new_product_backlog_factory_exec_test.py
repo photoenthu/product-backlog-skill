@@ -185,6 +185,65 @@ class ProfileTest(Folder):
         with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):
             self.assertEqual(fexec.folder_problem(real), "it is not this user's")
 
+    def confined(self):
+        """A work root and a tmp root, with a pass's three folders in them."""
+        work, tmp = self.dir / "work", self.dir / "tmp"
+        checkout = work / "proj" / "BL-001" / "verify" / "abc" / "checkout"
+        home = checkout.parent / "home"
+        t = tmp / "0123.abc" / "t"
+        for folder in (checkout, home, t):
+            folder.mkdir(parents=True)
+        return work, tmp, [checkout, home, t]
+
+    def test_confine_closes_each_root_but_the_write_folders(self):
+        work, tmp, own = self.confined()
+        (tmp / "0123.other").symlink_to("/")
+        quoted = self.dir / 'a"b'
+        quoted.mkdir()
+        (work / "proj" / "BL-002").symlink_to(quoted)
+        text = fexec.profile(own, [tmp / "0123.other", work / "proj" / "BL-002",
+                                   self.dir / "hidden"], confine=[work, tmp])
+        self.assertIn(f'(deny file-read* (subpath "{work}") (subpath "{tmp}"))', text)
+        lookups = [work, tmp, work / "proj", work / "proj" / "BL-001",
+                   work / "proj" / "BL-001" / "verify", work / "proj" / "BL-001" / "verify" / "abc",
+                   tmp / "0123.abc"]
+        self.assertIn("(allow file-read-metadata " + " ".join(f'(literal "{x}")' for x in lookups)
+                      + ")", text)
+        self.assertIn("(allow file-read* " + " ".join(f'(subpath "{x}")' for x in own) + ")",
+                      text)
+        self.assertIn(f'(deny file-read* (subpath "{self.dir / "hidden"}"))', text)
+        # What is under a root is never resolved: neither planted name is named.
+        self.assertNotIn("0123.other", text)
+        self.assertNotIn("BL-002", text)
+        self.assertNotIn('(subpath "/")', text)
+        lines = text.splitlines()
+        self.assertLess(lines.index(f'(deny file-read* (subpath "{work}") (subpath "{tmp}"))'),
+                        lines.index(f'(deny file-read* (subpath "{self.dir / "hidden"}"))'))
+
+    def test_confine_refuses_a_link_above_a_write_folder_or_a_whole_root(self):
+        work, tmp, own = self.confined()
+        verify = work / "proj" / "BL-001" / "verify"
+        moved = self.dir / "moved"
+        verify.rename(moved)
+        verify.symlink_to(moved)
+        with self.assertRaises(ValueError) as caught:
+            fexec.profile(own, [], confine=[work, tmp])
+        self.assertIn("it is a link", str(caught.exception))
+        self.assertNotIn(str(self.dir), str(caught.exception))
+        with self.assertRaises(ValueError):
+            fexec.profile([tmp], [], confine=[work, tmp])
+
+    def test_a_refusal_never_names_the_path(self):
+        bad = self.dir / 'secret"name'
+        bad.mkdir()
+        for call in (lambda: fexec.profile([bad], []), lambda: fexec.profile([self.dir], [bad]),
+                     lambda: fexec.profile([self.dir / "missing"], []),
+                     lambda: fexec.command_env(self.dir, tmp=self.dir / "missing")):
+            with self.assertRaises(ValueError) as caught:
+                call()
+            self.assertNotIn("secret", str(caught.exception))
+            self.assertNotIn(str(self.dir), str(caught.exception))
+
     def test_a_path_with_a_quote_a_backslash_or_a_control_character_is_refused(self):
         for name in ('say"hi', "back\\slash", "new\nline", "tab\there", "bell\x07"):
             with self.subTest(name=name):
@@ -347,6 +406,14 @@ class RunTest(Folder):
         return fexec.run(line, cwd=self.dir, env=fexec.command_env(self.dir, tmp=made(self.dir / "tmp")),
                          log=self.dir / "log.txt", **kw)
 
+    def test_cut_is_decided_before_the_cut(self):
+        for n, cut in ((fexec.TAIL_CHARS - 1, False), (fexec.TAIL_CHARS, False),
+                       (fexec.TAIL_CHARS + 1, True)):
+            with self.subTest(n=n):
+                done = self.run_line(f"printf '%0{n}d' 0")
+                self.assertEqual(len(done["tail"]), min(n, fexec.TAIL_CHARS))
+                self.assertIs(done["cut"], cut)
+
     def test_echo(self):
         self.log = self.dir / "log.txt"
         self.log.write_text("earlier output\n")
@@ -378,6 +445,7 @@ class RunTest(Folder):
         done = self.run_line("printf 'a\\033[31mb\\tc\\rd\\n'; head -c 5000 /dev/zero | tr '\\0' x")
         self.assertEqual(len(done["tail"]), 2000)
         self.assertEqual(done["tail"], "x" * 2000)
+        self.assertTrue(done["cut"])
         done = self.run_line("printf 'a\\033[31mb\\tc\\rd\\n'")
         self.assertEqual(done["tail"], "a?[31mb\tc?d\n")
 

@@ -9,12 +9,22 @@
   meta.json {"item", "branch", "base", "madeAt"}, written by make;
 
 and, outside it, the commands' TMPDIR: <tmp root>/<12 hex> for the build
-and <tmp root>/<12 hex>.<token> for each verification pass (store.tmp_root,
-/private/tmp/pbf-<uid>, and store.item_tmp_dir), short so a unix socket
-under it fits in 104 bytes. The tmp root and the item's folders there must
-be real folders owned by this user, the root with mode 0700; anything else
-is a RuntimeError naming the path (another user could have made it first).
-make empties the build's, remove removes them all with the work folder.
+and <tmp root>/<12 hex>.<token>/t for each verification pass (nested, so
+its parent is not a write folder; store.tmp_root, /private/tmp/pbf-<uid>,
+and store.item_tmp_dir), short so a unix socket under it fits in 104 bytes.
+The tmp root and the item's folders there must be real folders owned by
+this user, the root with mode 0700; anything else is a RuntimeError naming
+the path (another user could have made it first). make empties the
+build's, remove removes them all with the work folder.
+
+Removal renames first. A folder to remove (a pass's, the item's work
+folder, a temporary folder) is renamed to <name>.gone-<16 hex> beside it,
+in a folder no profile names as a write folder, and only then deleted.
+After the rename a process left behind that still writes there is refused
+by its own profile, so it cannot keep the delete from finishing. A renamed
+copy that still cannot be deleted is reported (a verify-leftover or
+workspace-leftover event, or sweep's problems) and tried again by the next
+clear_passes, remove or sweep; it never holds the item's name.
 
 A clone holds one commit's history and nothing else of the main
 repository: an empty repository (no template, so no hook from the
@@ -25,7 +35,10 @@ them nor make one reachable from the branch the factory pushes. The fetch
 goes through upload-pack, so objects are copied, never hard-linked (an
 object file shared with the main repository could be damaged from inside
 the clone), and there are no alternates and no remote. Every git call that
-makes or changes a copy passes factory_git.NO_HOOKS.
+makes or changes a copy passes factory_git.NO_HOOKS and runs with no
+per-user or system git configuration (COPY_GIT_ENV), so no filter (git-lfs
+included: a project using it gets pointer files) or driver from the
+operator's config can be started by a file the build wrote.
 
 The rule: git never runs in a folder that a command's sandbox can write, or
 could ever write. A command can write its folder's .git/config
@@ -66,6 +79,7 @@ import time
 from pathlib import Path
 
 import core
+import factory_events as events
 import factory_exec as fexec
 import factory_git as fgit
 import factory_store as store
@@ -82,6 +96,15 @@ UPLOAD_PACK = "git-upload-pack --strict"
 SETUP_HEARTBEAT_SECONDS = 5.0
 PROFILE_NAME = "setup.sb"
 PASS_TOKEN_BYTES = 6            # 12 hex characters: a pass's folders' name
+PASS_TMP = "t"                  # a pass's TMPDIR: <tmp root>/<12 hex>.<token>/t
+GONE = ".gone-"                 # <name>.gone-<16 hex>: a folder set aside to be removed
+GONE_BYTES = 8
+# The environment of every git call that makes or changes a copy: no
+# per-user or system configuration, so a filter (git-lfs), a diff driver or
+# anything else named in the operator's config cannot be started by what a
+# build wrote (.gitattributes, .lfsconfig). The copy's own config is git's
+# defaults, made by init.
+COPY_GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 CHFLAGS = "/usr/bin/chflags"
 CHFLAGS_TIMEOUT = 120
 _SLUG_RUN = re.compile(r"[^a-z0-9]+")
@@ -219,6 +242,55 @@ def ensure_tmp(backlog_path, item_id) -> Path:
     return folder
 
 
+def confine_roots() -> list:
+    """The roots no command may read beyond its own write folders: the work
+    root and the temporary root (factory_exec.profile's `confine`)."""
+    return [store.work_dir(), store.tmp_root()]
+
+
+def _set_aside(path: Path) -> Path | None:
+    """Rename whatever is at `path` (a folder, a link or a file) to a fresh
+    name beside it, <name>.gone-<16 hex>, and return the new path; None when
+    nothing is there, and `path` itself when its name already holds GONE.
+
+    Only for an entry of a folder no profile ever names as a write folder
+    (verify/, the project's folder, the tmp root), so the entry cannot be
+    swapped while this runs, and the new name is one no profile names. Once
+    renamed, a process a command left behind that still writes into it is
+    refused by its own profile (its subpath no longer matches), so the
+    removal that follows cannot lose a race to it. A flag on the top (uchg)
+    would stop the rename, so it is cleared first, without following a
+    link."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if GONE in path.name:
+        return path
+    if stat.S_ISDIR(st.st_mode) and st.st_flags:
+        os.chflags(path, 0, follow_symlinks=False)
+    new = path.with_name(f"{path.name}{GONE}{secrets.token_hex(GONE_BYTES)}")
+    os.rename(path, new)
+    return new
+
+
+def _discard(path: Path, shown: str, problems: list) -> bool:
+    """Set `path` aside (_set_aside), then remove it. A failure to remove
+    the set-aside copy is appended to `problems` as {"path", "reason"} (the
+    path `shown` with the new name, the reason one clean line) and never
+    raised: the next clear_passes, remove or sweep retries it. A failure to
+    set it aside is raised (OSError). Whether something was there."""
+    aside = _set_aside(path)
+    if aside is None:
+        return False
+    try:
+        _remove_one(aside)
+    except (OSError, RuntimeError) as e:
+        problems.append({"path": f"{shown.rsplit('/', 1)[0]}/{aside.name}" if "/" in shown
+                         else aside.name, "reason": fgit.clean(e)})
+    return True
+
+
 def _remove_one(path: Path) -> bool:
     """Remove whatever is at `path`, an entry of a checked folder: a link
     or a file is unlinked, never followed; a folder goes by _rmtree. False
@@ -232,9 +304,9 @@ def _remove_one(path: Path) -> bool:
 
 
 def _pass_tmps(backlog_path, item_id) -> list:
-    """The paths of the item's verification passes' temporary folders
-    (<12 hex>.<anything> under the checked tmp root), sorted; none when the
-    root does not exist."""
+    """The paths of the item's verification passes' temporary folders, and
+    of its folders set aside there (<12 hex>.<anything> under the checked
+    tmp root), sorted; none when the root does not exist."""
     root = _tmp_root(create=False)
     if root is None:
         return []
@@ -244,22 +316,23 @@ def _pass_tmps(backlog_path, item_id) -> list:
     return [root / name for name in names]
 
 
-def _remove_tmp(backlog_path, item_id) -> bool:
+def _remove_tmp(backlog_path, item_id, problems) -> bool:
     """Remove the item's temporary folder and its passes' (or the link or
-    file found at their paths). False when there was none."""
+    file found at their paths), each set aside first (_discard). What cannot
+    be removed once set aside goes to `problems`. False when there was
+    none."""
     if _tmp_root(create=False) is None:
         return False
     folder = store.item_tmp_dir(backlog_path, item_id)
     removed = False
     for path in _pass_tmps(backlog_path, item_id):
-        removed = _remove_one(path) or removed
+        removed = _discard(path, f"tmp/{path.name}", problems) or removed
     if not os.path.lexists(folder):
         return removed
     if _unlink_other(folder):                # never through a link
         return True
     _owned_folder(folder)
-    _rmtree(folder)
-    return True
+    return _discard(folder, f"tmp/{folder.name}", problems)
 
 
 def exists(backlog_path, item_id) -> bool:
@@ -392,7 +465,10 @@ def _clone(root, target: Path, source: str, commit: str, branch=None, deadline=N
     `branch`, made there, or detached), FETCH_HEAD removed, and .factory/
     excluded.
 
-    Every git call in the copy passes factory_git.NO_HOOKS. With
+    Every git call in the copy passes factory_git.NO_HOOKS and runs with
+    COPY_GIT_ENV: no per-user or system git configuration, so a filter
+    named in a .gitattributes the build wrote has no definition and does
+    not run (a project using git-lfs gets pointer files in the copy). With
     `deadline` (a time.monotonic value) each git call is bounded by what is
     left of it as well as by its own limit (factory_exec.TimedOut when that
     runs out), and `check` is called before each.
@@ -415,14 +491,16 @@ def _clone(root, target: Path, source: str, commit: str, branch=None, deadline=N
             _rmtree(target)
     target.mkdir(parents=True)
     _bounded(lambda t: fgit.run(target, [*fgit.NO_HOOKS, "init", "--quiet", "--template=",
-                                         f"--object-format={fmt}"], timeout=t),
+                                         f"--object-format={fmt}"], timeout=t,
+                                env=COPY_GIT_ENV),
              30, deadline, check)
     fetched, said = _bounded(lambda t: fgit.fetch_one(target, root, source, t,
-                                                      config=fgit.NO_HOOKS),
+                                                      config=fgit.NO_HOOKS, env=COPY_GIT_ENV),
                              CLONE_TIMEOUT, deadline, check)
     if fetched is None:
         fetched, by_id = _bounded(lambda t: fgit.fetch_one(target, root, commit, t,
-                                                           config=fgit.NO_HOOKS),
+                                                           config=fgit.NO_HOOKS,
+                                                           env=COPY_GIT_ENV),
                                   CLONE_TIMEOUT, deadline, check)
         if fetched is None:
             raise CopyEmpty("other", f"nothing was fetched from {source} ({said}) or by "
@@ -441,7 +519,7 @@ def _clone(root, target: Path, source: str, commit: str, branch=None, deadline=N
     # -f: a fresh repository's index is empty, and without it git would
     # carry that emptiness over as staged deletions.
     _bounded(lambda t: fgit.run(target, [*fgit.NO_HOOKS, "checkout", "--quiet", "-f", *where],
-                                timeout=t),
+                                timeout=t, env=COPY_GIT_ENV),
              CHECKOUT_TIMEOUT, deadline, check)
     (target / ".git" / "FETCH_HEAD").unlink(missing_ok=True)
     exclude = target / ".git" / "info" / "exclude"
@@ -479,8 +557,13 @@ def make(backlog_path, item, base, cfg) -> dict:
     if not (isinstance(base, str) and _HEX40.fullmatch(base)):
         raise ValueError(f"not a commit: {base!r}")
     branch = fgit.check_factory_branch(branch_name(item))
+    left = []
     try:
-        remove(backlog_path, item["id"])
+        remove(backlog_path, item["id"], left)
+        if left:                        # reported once; the next removal retries them
+            events.append(backlog_path, "workspace-leftover", item=item["id"],
+                          left=[fgit.clean(f"{x['path']}: {x['reason']}", 300)
+                                for x in left][:20])
         p["dir"].mkdir(parents=True)
         ensure_tmp(backlog_path, item["id"])
         source = f"refs/remotes/{cfg['git']['remote']}/{cfg['git']['branch']}"
@@ -494,19 +577,28 @@ def make(backlog_path, item, base, cfg) -> dict:
 
 # ---------------------------------------------------- verification passes ----
 
-def clear_passes(backlog_path, item_id) -> list:
+def clear_passes(backlog_path, item_id, deadline=None, check=None) -> list:
     """Remove what earlier verification passes of the item left: every entry
-    under its verify/ and every one of its passes' temporary folders, never
-    following a link, file flags cleared (_rmtree). What cannot be removed is
-    left where it is and returned as {"path", "reason"} (the path relative
-    to the work root or the tmp root, the reason one clean line); a later
-    pass never uses its name. Nothing when there is no verify/ yet."""
+    under its verify/ and every one of its passes' temporary folders (those
+    set aside before included), each renamed aside first and then removed,
+    never following a link, file flags cleared (_discard). What cannot be
+    removed is left under its new name and returned as {"path", "reason"}
+    (the path relative to the work root or the tmp root, the reason one
+    clean line); a later pass never uses its name, and the next call tries
+    it again. `check` is called before each entry, and with `deadline` (a
+    time.monotonic value) factory_exec.TimedOut is raised once it has
+    passed. Nothing when there is no verify/ yet."""
     p = paths(backlog_path, item_id)
     problems = []
 
     def gone(path, shown):
+        if check is not None:
+            check()
+        if deadline is not None and time.monotonic() >= deadline:
+            raise fexec.TimedOut("the stage passed its time limit while earlier passes "
+                                 "were removed")
         try:
-            _remove_one(path)
+            _discard(path, shown, problems)
         except (OSError, RuntimeError) as e:
             problems.append({"path": shown, "reason": fgit.clean(e)})
 
@@ -530,28 +622,35 @@ def _new_folder(path: Path) -> Path:
 
 
 def new_pass(backlog_path, item, commit, *, base=None, files=(), deadline=None,
-             check=None) -> dict:
+             check=None, found=None) -> dict:
     """The folders of a new verification pass, with `commit` checked out:
     {"token", "dir", "checkout", "home", "tmp", "leftovers"}.
 
-    This is the one way to make a checkout of built code. Three folders are
+    This is the one way to make a checkout of built code. Its folders are
     made under a fresh random token, each with a plain mkdir (mode 0700)
     that fails if the name exists: <item>/verify/<token>/checkout and
-    <item>/verify/<token>/home, and <tmp root>/<12 hex>.<token>. No profile
+    <item>/verify/<token>/home, and <tmp root>/<12 hex>.<token>/t (nested,
+    so the TMPDIR's parent is not a write folder: once it is removed, a
+    process left behind cannot make the name again). No profile
     of an earlier command, pass, attempt or stage names them, so nothing an
     earlier command left running can write where git is about to run, and
     nothing in HOME or TMPDIR comes from an earlier pass. verify/ and
     verify/<token>/ are never write folders.
 
-    Before that, what earlier passes left is removed (clear_passes); what
-    cannot be is listed under "leftovers" and never fails the pass. Then
+    Before that, what earlier passes left is removed (clear_passes, given
+    `deadline` and `check`); what cannot be is listed under "leftovers" and
+    never fails the pass; given a list as `found`, they are also appended
+    to it as soon as they are known, so a caller sees them when this raises
+    later. Then
     checkout/ is filled from the main repository (never from repo/) through
     the item's branch there, which must be at `commit` (CopyMoved
     otherwise), and, with `base` and `files`, each of `files` is put back as
     it was at `base`. Every git call passes factory_git.NO_HOOKS; with
     `deadline` each is bounded by what is left of it too
     (factory_exec.TimedOut), and `check` is called before each. All of this
-    happens before any command can run in the new folders.
+    happens before any command can run in the new folders. Every git call
+    runs without the account's git configuration (COPY_GIT_ENV): a project
+    using git-lfs gets pointer files in the checkout.
 
     Raises GitError (CopyMoved and CopyEmpty, as _clone; file-system
     failures included, and an item folder that is not a real folder
@@ -574,13 +673,15 @@ def new_pass(backlog_path, item, commit, *, base=None, files=(), deadline=None,
         _unlink_other(p["verify"])          # a link or a file there is removed, not followed
         _made(p["verify"])
         _owned_folder(p["verify"])
-        leftovers = clear_passes(backlog_path, item_id)
+        leftovers = clear_passes(backlog_path, item_id, deadline, check)
+        if found is not None:
+            found.extend(leftovers)
         _tmp_root(create=True)
         token = secrets.token_hex(PASS_TOKEN_BYTES)
         folder = _new_folder(p["verify"] / token)
         home = _new_folder(folder / "home")
         mine = store.item_tmp_dir(backlog_path, item_id)
-        tmp = _new_folder(mine.with_name(f"{mine.name}.{token}"))
+        tmp = _new_folder(_new_folder(mine.with_name(f"{mine.name}.{token}")) / PASS_TMP)
     except (OSError, RuntimeError) as e:
         raise _as_git_error("the pass's folders could not be made", e) from None
     target = folder / "checkout"
@@ -591,7 +692,8 @@ def new_pass(backlog_path, item, commit, *, base=None, files=(), deadline=None,
         raise _as_git_error("the checkout could not be made", e) from None
     if base is not None and files:
         _bounded(lambda t: fgit.run(target, [*fgit.NO_HOOKS, "--literal-pathspecs", "checkout",
-                                             "--quiet", base, "--", *files], timeout=t),
+                                             "--quiet", base, "--", *files], timeout=t,
+                                    env=COPY_GIT_ENV),
                  CHECKOUT_TIMEOUT, deadline, check)
     return {"token": token, "dir": folder, "checkout": target, "home": home, "tmp": tmp,
             "leftovers": leftovers}
@@ -666,30 +768,41 @@ def real_home() -> str:
         return str(Path.home())
 
 
-def _inside(path: Path, folder: Path) -> bool:
-    real, top = os.path.realpath(path), os.path.realpath(folder)
-    return real == top or real.startswith(top.rstrip("/") + "/")
+def under_roots(path) -> bool:
+    """Whether `path` is in the work root or the temporary root, by its
+    real path or as written. Only for a path outside both (a run folder's
+    profile): nothing under a root is resolved here beyond the root."""
+    real = os.path.realpath(os.fspath(path))
+    for root in confine_roots():
+        for top in (os.path.realpath(root), os.path.abspath(root)):
+            if real == top or real.startswith(top.rstrip("/") + "/") \
+                    or os.path.abspath(path).startswith(top.rstrip("/") + "/"):
+                return True
+    return False
 
 
 def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
           on_heartbeat=None, heartbeat_seconds=SETUP_HEARTBEAT_SECONDS,
           hide=(), folders=None) -> dict | None:
     """Run each workspace.setup command in `where`, in order, and return the
-    first that failed as {"name", "exit", "seconds", "tail", "timedOut",
-    "replaced"}, else None.
+    first that failed as {"name", "exit", "seconds", "tail", "cut",
+    "timedOut", "replaced"}, else None (`cut`: the tail is only the end of a
+    longer output).
 
     The write folders are `where` (the item's repo/), the item's home/ and
     its temporary folder; or, given `folders` (a verification pass, from
     new_pass), that pass's checkout (which `where` must be), home and tmp.
     Anything else is a ValueError. With stages.verify.sandbox `on`, every
-    command runs under one profile written beside `log` (never where a
-    command can write, so no command can change the rules the next runs
+    command runs under one profile written beside `log` (never in the work
+    or temporary root, so no command can change the rules the next runs
     under), before the first command and from the paths taken then: the
     verification sandbox with the network allowed, writes (and unix
     sockets) only under the write folders (so a command cannot rewrite
-    meta.json or the other clone), and the hidden paths of
+    meta.json or the other clone), no read of the work root or the
+    temporary root but the write folders (confine_roots; nothing found
+    there is listed or resolved), and the hidden paths of
     factory_exec.hidden and stages.verify.hide, then `hide` (absolute paths;
-    the verify stage adds the main repository and the other work folders).
+    the verify stage adds the main repository).
     A write folder that is not a real folder of this user's (a link) is a
     ValueError, never followed. With the sandbox `off` there is no profile
     at all.
@@ -730,12 +843,12 @@ def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
     profile = None
     if cfg["stages"]["verify"]["sandbox"] == "on":
         profile = Path(log).parent / name
-        if any(_inside(profile, d) for d in (p["dir"], where, home, tmp)):
+        if under_roots(profile):
             raise ValueError("the set-up profile must not be written where a command can write")
         text = fexec.profile([where, home, tmp],
                              fexec.hidden(real_home(),
                                           [*cfg["stages"]["verify"]["hide"], *hide]),
-                             network=True)
+                             network=True, confine=confine_roots())
         profile.write_text(text, encoding="utf-8")
     for n, command in enumerate(commands):
         problem = pass_problem(mine)
@@ -743,12 +856,12 @@ def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
             if n == 0:
                 raise RuntimeError(f"a set-up write folder cannot be used: {problem}")
             return {"name": command["name"], "exit": None, "seconds": 0,
-                    "tail": REPLACED.format(what=problem, name=command["name"]),
+                    "tail": REPLACED.format(what=problem, name=command["name"]), "cut": False,
                     "timedOut": False, "replaced": True}
         left = deadline - time.monotonic()
         if left <= 0:
             return {"name": command["name"], "exit": None, "seconds": 0, "tail": "",
-                    "timedOut": True, "replaced": False}
+                    "cut": False, "timedOut": True, "replaced": False}
         try:
             done = fexec.run(command["run"], cwd=where, env=env,
                              timeout=min(float(command["timeoutSeconds"]), left), log=log,
@@ -756,11 +869,12 @@ def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
                              on_heartbeat=on_heartbeat, heartbeat_seconds=heartbeat_seconds)
         except OSError as e:
             return {"name": command["name"], "exit": None, "seconds": 0,
-                    "tail": fgit.clean(f"could not be started: {e}"), "timedOut": False,
-                    "replaced": False}
+                    "tail": fgit.clean(f"could not be started: {e}"), "cut": False,
+                    "timedOut": False, "replaced": False}
         if done["exit"] != 0:
             return {"name": command["name"], "exit": done["exit"], "seconds": done["seconds"],
-                    "tail": done["tail"], "timedOut": done["timedOut"], "replaced": False}
+                    "tail": done["tail"], "cut": done.get("cut", False),
+                    "timedOut": done["timedOut"], "replaced": False}
     return None
 
 
@@ -790,24 +904,49 @@ def _check_item_dir(backlog_path, item_id) -> bool:
     return True
 
 
-def remove(backlog_path, item_id) -> bool:
+def _gone_items(backlog_path, item_id=None) -> list:
+    """The paths of item folders set aside in this project's folder
+    (<id>.gone-<hex>), all or only `item_id`'s, sorted."""
+    project = _project_dir(backlog_path)
+    if not project.is_dir() or project.is_symlink():
+        return []
+    prefix = f"{item_id}{GONE}" if item_id is not None else None
+    with os.scandir(project) as found:
+        names = sorted(e.name for e in found
+                       if GONE in e.name and (prefix is None or e.name.startswith(prefix)))
+    return [project / name for name in names]
+
+
+def remove(backlog_path, item_id, problems=None) -> bool:
     """Remove the item's work folder (its verification passes' folders
     with it) and its temporary folders, the build's and its passes',
-    read-only and flagged files included. False when there was none.
+    read-only and flagged files included, and what earlier removals of the
+    item set aside and could not remove. False when there was none.
+
+    Each folder is renamed aside first (<name>.gone-<hex>, beside it, in a
+    folder no profile names as a write folder) and only then removed, so a
+    process a command left behind that is still writing there is refused
+    from then on and cannot keep the removal from finishing. A set-aside
+    copy that still cannot be removed is appended to `problems` (when a
+    list is given) as {"path", "reason"} and never raised: the item's name
+    is free, and the next remove or sweep tries the copy again.
 
     Refuses (RuntimeError) before removing anything in a test process that
     named no work root or tmp root, and for a work folder or project folder
     that is not a real folder where it should be (a link to elsewhere, say).
     A tmp root that is not this user's with mode 0700, or a temporary folder
-    that cannot be removed, does not keep the work folder: that goes first,
+    that cannot be set aside, does not keep the work folder: that goes first,
     and the problem is raised afterwards (RuntimeError or OSError)."""
+    problems = [] if problems is None else problems
     present = _check_item_dir(backlog_path, item_id)
     try:
-        removed, problem = _remove_tmp(backlog_path, item_id), None
+        removed, problem = _remove_tmp(backlog_path, item_id, problems), None
     except (RuntimeError, OSError) as e:     # reported once the work folder is gone
         removed, problem = False, e
+    for path in _gone_items(backlog_path, item_id):
+        removed = _discard(path, path.name, problems) or removed
     if present:
-        _rmtree(store.item_work_dir(backlog_path, item_id))
+        _discard(store.item_work_dir(backlog_path, item_id), item_id, problems)
     if problem is not None:
         raise problem
     return present or removed
@@ -849,13 +988,50 @@ def sweep(backlog_path, data, problems=None) -> list:
     a list as `problems`, each such folder is appended to it as {"id",
     "reason"} (one clean line), for the caller's event. So is an orphan
     whose work folder went but whose temporary folder did not (a tmp root
-    that is not this user's, say): it is not among the ids returned."""
+    that is not this user's, say): it is not among the ids returned. Then
+    every folder set aside earlier (in the project's folder, and each
+    backlog item's in the tmp root) is tried again; one that still cannot
+    be removed is appended the same way."""
     removed = []
+
+    def note(item_id, reason):
+        if problems is not None:            # left for the operator; the rest still go
+            problems.append({"id": item_id, "reason": fgit.clean(str(reason))})
+
     for item_id in orphans(backlog_path, data):
+        left = []
         try:
-            if remove(backlog_path, item_id):
+            if remove(backlog_path, item_id, left):
                 removed.append(item_id)
         except (RuntimeError, OSError) as e:
-            if problems is not None:         # left for the operator; the rest still go
-                problems.append({"id": item_id, "reason": fgit.clean(str(e))})
+            note(item_id, e)
+        for x in left:
+            note(item_id, f"{x['path']}: {x['reason']}")
+    left = []
+    try:
+        gone = _gone_items(backlog_path)
+    except (RuntimeError, OSError):         # a project folder remove refused: noted above
+        gone = []
+    for path in gone:
+        try:
+            _discard(path, path.name, left)
+        except OSError as e:
+            left.append({"path": path.name, "reason": fgit.clean(e)})
+    try:
+        tmp_root = _tmp_root(create=False)
+    except (RuntimeError, OSError):         # not ours: remove reports it per item
+        tmp_root = None
+    if tmp_root is not None:
+        for item in data.get("items", []):
+            item_id = item.get("id")
+            if not (isinstance(item_id, str) and core.ID_RE.fullmatch(item_id)):
+                continue
+            for path in _pass_tmps(backlog_path, item_id):
+                if GONE in path.name:
+                    try:
+                        _discard(path, f"tmp/{path.name}", left)
+                    except OSError as e:
+                        left.append({"path": f"tmp/{path.name}", "reason": fgit.clean(e)})
+    for x in left:
+        note(x["path"].split(GONE)[0].split("/")[-1], f"{x['path']}: {x['reason']}")
     return removed

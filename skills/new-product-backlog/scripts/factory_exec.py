@@ -94,8 +94,20 @@ A process a command leaves behind that started a session of its own
 and the launcher does not look for it. It lives on, inside its sandbox, with
 write access only to the write folders of its own profile, until it exits.
 That is why a write folder is never a path an earlier profile could name
-(factory_workspace.new_pass), and why profile() and command_env() refuse a
-write folder that is a link.
+(factory_workspace.new_pass), why profile() and command_env() refuse a
+write folder that is a link, and why profile's `confine` exists: such a
+process can make names in the folders it could write (a link at its old
+TMPDIR, say), so a later profile never lists, resolves or tests anything
+under the work root or the temporary root. It closes each root to reading
+and opens only its own write folders, with file-read-metadata on each
+folder between a root and a write folder. Measured on 2026-12-22: with
+those lookup rules a command starts in its checkout, cd's to its HOME and
+TMPDIR, and `pwd -P`, os.getcwd(), os.path.realpath, `git status`,
+/usr/bin/env and a unix socket in TMPDIR all work; with the rule on the
+roots alone, `cd "$HOME"` fails ("Not a directory"). Listing a root, or
+reading a sibling that appears after the profile was written, a link there
+or a socket there, is refused. A message about a path a profile cannot
+hold names what it was, never the path: it can reach a row's lastError.
 """
 from __future__ import annotations
 
@@ -164,14 +176,29 @@ class TimedOut(Exception):
     records it as `timeout`, a failed attempt."""
 
 
-def _real(path) -> str:
-    """`path` made real, for a profile. One a profile string cannot hold
-    safely (a double quote, a backslash, a control character) raises
-    ValueError."""
-    real = os.path.realpath(os.fspath(path))
+def _safe(real, what) -> str:
+    """`real` when a profile string can hold it, else ValueError naming
+    `what`, never the path: the message can reach a row's lastError, and a
+    path there could carry an account name."""
     if any(c in '"\\' or unicodedata.category(c) == "Cc" for c in real):
-        raise ValueError(f"a sandbox profile cannot name this path: {real!r}")
+        raise ValueError(f"a sandbox profile cannot name {what}: its path holds a double "
+                         "quote, a backslash or a control character")
     return real
+
+
+def _real(path, what="a hidden path") -> str:
+    """`path` made real, for a profile (_safe)."""
+    return _safe(os.path.realpath(os.fspath(path)), what)
+
+
+def _inside_lexically(path, root) -> tuple | None:
+    """The parts of `path` below `root`, compared as written (no link is
+    resolved), or None when `path` is not under `root`. () for `root`."""
+    path, root = Path(os.path.abspath(os.fspath(path))), Path(os.path.abspath(os.fspath(root)))
+    try:
+        return path.relative_to(root).parts
+    except ValueError:
+        return None
 
 
 def folder_problem(path) -> str | None:
@@ -196,15 +223,36 @@ def folder_problem(path) -> str | None:
 
 def _write_folder(path) -> str:
     """`path` made real for a profile, after folder_problem found nothing
-    wrong with it (else ValueError)."""
+    wrong with it (else ValueError, without the path)."""
     problem = folder_problem(path)
     if problem is not None:
-        raise ValueError(f"a write folder must be a real folder of this user's ({problem}): "
-                         f"{os.fspath(path)!r}")
-    return _real(path)
+        raise ValueError(f"a write folder must be a real folder of this user's ({problem})")
+    return _real(path, "a write folder")
 
 
-def profile(write_dirs, hide, network=False, closed_ports=None) -> str:
+def _confined_folder(path, root, real_root) -> tuple:
+    """(the real path of `path`, the real paths of the folders between
+    `real_root` and it) for a write folder under a confined root, without
+    resolving anything under the root: each part below it is checked by
+    os.lstat to be a real folder of this user's (never a link), and the real
+    path is the root's real path with those parts added. A process a command
+    left behind may have made a name there; nothing it made is followed."""
+    parts = _inside_lexically(path, root)
+    between, walk = [], real_root
+    for n, part in enumerate(parts):
+        walk = os.path.join(walk, part)
+        lexical = os.path.join(os.path.abspath(os.fspath(root)), *parts[:n + 1])
+        problem = folder_problem(lexical)
+        if problem is not None:
+            raise ValueError(f"a write folder must be a real folder of this user's, and so "
+                             f"must every folder above it in the work or temporary root "
+                             f"({problem})")
+        if n < len(parts) - 1:
+            between.append(_safe(walk, "a work folder"))
+    return _safe(walk, "a write folder"), between
+
+
+def profile(write_dirs, hide, network=False, closed_ports=None, confine=()) -> str:
     """The sandbox-exec profile for a command: writes only under
     `write_dirs` (and a few devices), no reads of `hide`, the keychain
     services and the other ways out above out of reach, no signal to a
@@ -215,13 +263,38 @@ def profile(write_dirs, hide, network=False, closed_ports=None) -> str:
     file is a literal, anything else (a folder, or a path that does not
     exist yet) a subpath. A write folder that is not a real folder owned by
     this user (a link, say) raises ValueError, never followed. `closed_ports`
-    None means
-    factory_store.editor_ports(), every editor's; when that is None too (the
-    registry cannot be read) every TCP port on this computer is closed."""
+    None means factory_store.editor_ports(), every editor's; when that is
+    None too (the registry cannot be read) every TCP port on this computer
+    is closed.
+
+    `confine` names roots (the work root and the temporary root) no part of
+    which a command may read but its own write folders: `(deny file-read*
+    (subpath <root>))` for each, then `(allow file-read-metadata (literal
+    ...))` on each root and on each folder between a root and a write folder
+    (what a path lookup needs, measured: no listing, no read of a file
+    there), then `(allow file-read* (subpath <write folder>))`. Nothing found
+    under a root is listed, resolved or tested: a write folder there is made
+    real from the root's real path and its own parts, each checked by
+    os.lstat (_confined_folder), and a hidden path under a root is left out
+    (the root's rule covers it). The hidden paths come after, so they win.
+
+    A path a profile string cannot hold raises ValueError without the path."""
     lines = ["(version 1)", "(allow default)"]
     if not network:
         lines.extend(NETWORK_RULES)
-    real_dirs = [_write_folder(d) for d in write_dirs]
+    roots = [(os.fspath(r), _real(r, "the work or temporary root")) for r in confine]
+    real_dirs, between = [], []
+    for d in write_dirs:
+        root = next(((r, real) for r, real in roots if _inside_lexically(d, r) is not None),
+                    None)
+        if root is None:
+            real_dirs.append(_write_folder(d))
+            continue
+        if not _inside_lexically(d, root[0]):
+            raise ValueError("a write folder cannot be a whole work or temporary root")
+        real, above = _confined_folder(d, *root)
+        real_dirs.append(real)
+        between.extend(a for a in above if a not in between)
     lines.extend(UNIX_RULES)
     if real_dirs:
         lines.append("(allow network-outbound " + " ".join(
@@ -231,8 +304,18 @@ def profile(write_dirs, hide, network=False, closed_ports=None) -> str:
     writes = [f'(subpath "{d}")' for d in real_dirs]
     lines.append("(deny file-write*)")
     lines.append("(allow file-write* " + " ".join(writes + [DEVICES]) + ")")
+    if roots:
+        lines.append("(deny file-read* " + " ".join(f'(subpath "{real}")' for _r, real in roots)
+                     + ")")
+        lookups = [real for _r, real in roots] + between
+        lines.append("(allow file-read-metadata " + " ".join(f'(literal "{x}")' for x in lookups)
+                     + ")")
+        if real_dirs:
+            lines.append("(allow file-read* " + " ".join(writes) + ")")
     reads = []
     for path in hide:
+        if any(_inside_lexically(path, r) is not None for r, _real_root in roots):
+            continue                    # never resolved: the root's rule covers it
         real = _real(path)
         reads.append(f'(literal "{real}")' if os.path.isfile(real) else f'(subpath "{real}")')
     if reads:
@@ -314,9 +397,9 @@ def command_env(work, *, tmp, home=None) -> dict:
             os.mkdir(home, 0o700)
     for name, folder in (("HOME", home), ("TMPDIR", tmp)):
         problem = folder_problem(folder)
-        if problem is not None:
+        if problem is not None:         # no path: the message can reach a row
             raise ValueError(f"{name} must be an existing real folder of this user's "
-                             f"({problem}): {folder}")
+                             f"({problem})")
     path = os.environ.get("PATH", os.defpath)
     kept = [entry for entry in path.split(os.pathsep) if entry and os.path.isabs(entry)]
     return {"PATH": os.pathsep.join(kept),
@@ -354,22 +437,27 @@ def _end(proc) -> None:
         proc.wait()
 
 
-def _tail(log, offset: int) -> str:
-    """The last TAIL_CHARS characters written to `log` after `offset`, with
-    every control character but a line break and a tab replaced by ?."""
+def _tail(log, offset: int) -> tuple:
+    """(the last TAIL_CHARS characters written to `log` after `offset`, with
+    every control character but a line break and a tab replaced by ?, and
+    whether that is less than all that was written: decided before the cut,
+    so an output of exactly TAIL_CHARS characters is whole)."""
     with open(log, "rb") as f:
         size = os.fstat(f.fileno()).st_size
         start = max(offset, size - (TAIL_CHARS * 4 + 4))
         f.seek(start)
-        text = f.read(size - start).decode("utf-8", "replace")[-TAIL_CHARS:]
-    return "".join(c if c in "\n\t" or unicodedata.category(c) != "Cc" else "?" for c in text)
+        whole = f.read(size - start).decode("utf-8", "replace")
+    text = whole[-TAIL_CHARS:]
+    cut = start > offset or len(whole) > TAIL_CHARS
+    return ("".join(c if c in "\n\t" or unicodedata.category(c) != "Cc" else "?" for c in text),
+            cut)
 
 
 def run(line, *, cwd, env, timeout, log, mark, profile=None, on_start=None,
         on_heartbeat=None, heartbeat_seconds=30.0) -> dict:
     """Run the shell line `line` in `cwd` to its end or its time limit
     (`timeout` seconds, by time.monotonic) and say what happened:
-    {"exit", "seconds", "timedOut", "tooLarge", "tail"}.
+    {"exit", "seconds", "timedOut", "tooLarge", "tail", "cut"}.
 
     `exit` is the shell's exit code. The shell never execs (KEEP_SHELL), so
     a command in the line that a signal killed gives 128 + the signal's
@@ -377,7 +465,8 @@ def run(line, *, cwd, env, timeout, log, mark, profile=None, on_start=None,
     when the shell itself died of a signal, or when this function ended the
     group: at the time limit (`timedOut`), or once the output written since
     the start passed MAX_LOG_BYTES (`tooLarge`), whatever code the shell
-    then exited with. `tail` is the end of what this command wrote to `log`.
+    then exited with. `tail` is the end of what this command wrote to `log`,
+    and `cut` says whether it is only the end (more was written).
     `on_start(pid)` is called once the process exists, `on_heartbeat()` every
     `heartbeat_seconds`. An exception from either, or any BaseException in
     the wait, ends the process group and propagates. After the command
@@ -425,6 +514,7 @@ def run(line, *, cwd, env, timeout, log, mark, profile=None, on_start=None,
             _end(proc)
             raise
     code = proc.returncode
+    tail, cut = _tail(log, offset)
     return {"exit": None if timed_out or too_large or code is None or code < 0 else code,
             "seconds": round(time.monotonic() - started, 3),
-            "timedOut": timed_out, "tooLarge": too_large, "tail": _tail(log, offset)}
+            "timedOut": timed_out, "tooLarge": too_large, "tail": tail, "cut": cut}

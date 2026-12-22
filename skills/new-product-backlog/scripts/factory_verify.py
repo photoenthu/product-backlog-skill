@@ -31,9 +31,9 @@ any command runs in them. No profile of an earlier command, pass, attempt
 or stage names them. A process a command leaves behind (one that started
 its own session) is not ended by the launcher: it lives on, inside its
 sandbox, with write access only to its own pass's folders, until it exits.
-What earlier passes left is removed at the start of a pass; what cannot be
-removed is reported once in that run's next (a verify-leftover event) and
-never reused.
+What earlier passes left is renamed aside and removed at the start of a
+pass; what cannot be removed is reported once in that run's next (a
+verify-leftover event), never reused, and tried again by the next pass.
 
 The verification sandbox, with stages.verify.sandbox `on`: each command runs
 under /usr/bin/sandbox-exec with a profile written to the run folder (which
@@ -44,15 +44,17 @@ its pass's checkout, HOME and temporary folder. Before each command, and
 after the last, those three are checked by os.lstat: one a command
 replaced (with a link, say) ends the pass as the build's failure (it is a
 workspace problem before any command ran). A command cannot read
-factory_exec.hidden under the account's home, stages.verify.hide, the main
-repository (the operator's working files and git objects; the checkout
-needs none of it), the item's repo/, home/ and meta.json, the other entries
-under verify/, the other entries of this project's folder in the work
-root, the other projects' folders there, or the other entries of the
-temporary root. Those are listed when the pass starts: a folder that
-appears later is not covered. sandbox-exec reads the profile before the
-sandbox applies, and the log is a descriptor the launcher opened, so hiding
-the main repository hides neither (measured on 2026-12-21). With the
+anything in the work root or the temporary root but its pass's three
+folders (factory_exec.profile's confine: each root closed, the pass's
+folders opened, file-read-metadata on the folders between), so it reads
+no other pass's, item's or project's folders, and nothing a process left
+behind makes there later, and nothing found there is listed or resolved to
+build the profile. It cannot read factory_exec.hidden under the account's
+home, stages.verify.hide or the main repository (the operator's working
+files and git objects; the checkout needs none of it). sandbox-exec reads
+the profile before the sandbox applies, and the log is a descriptor the
+launcher opened, so hiding the main repository hides neither (measured on
+2026-12-21). With the
 sandbox `off` there is no profile and no sandbox-exec, so none of these
 write, read or network rules exist; HOME, TMPDIR and a scrubbed environment
 are still the pass's.
@@ -103,11 +105,6 @@ NOTE_MAX = 300                  # baseIncomplete and each leftover line
 LEFTOVERS_MAX = 20
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 TOO_LARGE_NOTE = "[ended: its output passed the limit]"
-# What can end the second pass that is not a stop, an interruption or a
-# SIGTERM (BaseExceptions, which pass): a time-out, a checkout or restore
-# that failed, a folder that could not be made.
-SECOND_PASS_ERRORS = (fexec.TimedOut, core.BacklogError, fgit.GitError, RuntimeError,
-                      ValueError, OSError)
 
 
 def verify_limit(item, cfg, ctx) -> int:
@@ -150,11 +147,6 @@ def kept(text, cut=False) -> str:
             text = text[found.end():] if found else ""
     lines = text.split("\n")
     return "\n".join(fgit.cut_paths(line) for line in lines)[-core.OUTPUT_MAX:]
-
-
-def _was_cut(tail) -> bool:
-    """Whether a command's tail is the end of a longer output."""
-    return isinstance(tail, str) and len(tail) >= fexec.TAIL_CHARS
 
 
 # ------------------------------------------------------------- prepare ----
@@ -207,45 +199,14 @@ def verify_prepare(item, cfg, ctx) -> None:
 
 # ----------------------------------------------------------------- run ----
 
-def _others(folder, mine) -> list:
-    """The paths of the entries directly under `folder` but `mine`, sorted;
-    none when it cannot be listed."""
-    try:
-        with os.scandir(folder) as found:
-            names = sorted(entry.name for entry in found)
-    except OSError:
-        return []
-    return [os.path.join(folder, name) for name in names if name != mine]
-
-
-def _work_hidden(backlog_path, item_id, root, folders) -> list:
-    """The main repository's root, then, as they are now: the item's
-    entries but verify/ (repo/, home/, meta.json), the entries of verify/
-    but this pass's, the other entries of the project's folder in the work
-    root, the other projects' folders, and the entries of the temporary root
-    but this pass's temporary folder."""
-    p = ws.paths(backlog_path, item_id)
-    project = p["dir"].parent
-    extra = [os.fspath(root)]
-    extra += _others(p["dir"], p["verify"].name)
-    extra += _others(p["verify"], Path(folders["dir"]).name)
-    extra += _others(project, p["dir"].name)
-    extra += _others(project.parent, project.name)
-    extra += _others(Path(folders["tmp"]).parent, Path(folders["tmp"]).name)
-    return extra
-
-
-def hidden_paths(backlog_path, item_id, cfg, root, folders) -> list:
-    """What a pass's verification and set-up commands may not read (see the
-    module docstring), as factory_exec.hidden gives it: the entries under
-    the account's home and stages.verify.hide, then _work_hidden."""
-    return fexec.hidden(ws.real_home(), [*cfg["stages"]["verify"]["hide"],
-                                         *_work_hidden(backlog_path, item_id, root, folders)])
-
-
-def _inside(path, folder) -> bool:
-    real, top = os.path.realpath(path), os.path.realpath(folder)
-    return real == top or real.startswith(top.rstrip("/") + "/")
+def hidden_paths(cfg, root) -> list:
+    """What a pass's verification and set-up commands may not read besides
+    the work root and the temporary root (which the profile's confine rule
+    closes but for the pass's own folders): factory_exec.hidden under the
+    account's home, stages.verify.hide, and the main repository's root.
+    Nothing found in either root is listed: a process a command left behind
+    can make names there, and the launcher never resolves one."""
+    return fexec.hidden(ws.real_home(), [*cfg["stages"]["verify"]["hide"], os.fspath(root)])
 
 
 def _step(ctx) -> float:
@@ -292,8 +253,10 @@ class _Pass:
             commands, failed, kind, leftovers
 
 
-def _pass(item, cfg, ctx, label, restore=None) -> _Pass:
-    """One pass in new folders (factory_workspace.new_pass)."""
+def _pass(item, cfg, ctx, label, restore=None, found=None) -> _Pass:
+    """One pass in new folders (factory_workspace.new_pass). The leftovers
+    new_pass reports are also appended to `found` as soon as they are known,
+    so they are not lost when the pass raises later."""
     backlog, item_id = ctx["backlog_path"], item["id"]
     record = item["factory"]["build"]
     run_dir = Path(ctx["runDir"])
@@ -302,7 +265,7 @@ def _pass(item, cfg, ctx, label, restore=None) -> _Pass:
     base, files = restore if restore is not None else (None, ())
     try:
         folders = ws.new_pass(backlog, item, record["head"], base=base, files=files,
-                              deadline=ctx["deadline"], check=ctx["on_heartbeat"])
+                              deadline=ctx["deadline"], check=ctx["on_heartbeat"], found=found)
     except fgit.GitError as e:
         raise core.BacklogError(f"the checkout could not be made: {e.text or e.kind}") from None
     leftovers = folders["leftovers"]
@@ -311,15 +274,14 @@ def _pass(item, cfg, ctx, label, restore=None) -> _Pass:
     # pass's first command: no realpath, mkdir or profile after it.
     env = fexec.command_env(ws.paths(backlog, item_id)["dir"], tmp=folders["tmp"],
                             home=folders["home"])
-    extra, profile = [], None
+    extra, profile = [os.fspath(ctx["root"])], None
     if cfg["stages"]["verify"]["sandbox"] == "on":
-        extra = _work_hidden(backlog, item_id, ctx["root"], folders)
-        hide = fexec.hidden(ws.real_home(), [*cfg["stages"]["verify"]["hide"], *extra])
         profile = run_dir / f"{PROFILE_PREFIX}{folders['token']}.sb"
-        if any(_inside(profile, folders[k]) for k in ("checkout", "home", "tmp")):
+        if ws.under_roots(profile):
             raise ValueError("the verify profile must not be written where a command can write")
-        profile.write_text(fexec.profile([where, folders["home"], folders["tmp"]], hide,
-                                         network=False), encoding="utf-8")
+        profile.write_text(fexec.profile([where, folders["home"], folders["tmp"]],
+                                         hidden_paths(cfg, ctx["root"]), network=False,
+                                         confine=ws.confine_roots()), encoding="utf-8")
     _note(log, f"== {label}\n")
     ran = False                         # whether a command has run in this pass's folders
     if cfg["workspace"]["setup"]:
@@ -335,7 +297,7 @@ def _pass(item, cfg, ctx, label, restore=None) -> _Pass:
                 raise fexec.TimedOut("the stage passed its time limit during set-up "
                                      f"command {failed['name']}")
             name = SETUP_PREFIX + failed["name"]
-            output = kept(failed["tail"], _was_cut(failed["tail"]))
+            output = kept(failed["tail"], failed.get("cut", False))
             return _Pass([_entry(name, failed["exit"], failed["seconds"], failed["timedOut"],
                                  output)],
                          {"name": name, "exit": failed["exit"], "output": output}, "setup",
@@ -362,7 +324,7 @@ def _pass(item, cfg, ctx, label, restore=None) -> _Pass:
         if done["exit"] == 0:
             commands.append(_entry(command["name"], 0, done["seconds"], False))
             continue
-        tail, cut = done["tail"], _was_cut(done["tail"])
+        tail, cut = done["tail"], done.get("cut", False)
         if done["tooLarge"]:
             tail = tail.rstrip("\n") + "\n" + TOO_LARGE_NOTE + "\n"
         output = kept(tail, cut)
@@ -416,11 +378,15 @@ def verify_run(item, cfg, ctx) -> dict:
 
     In the first pass, a factory_git.GitError from the checkout is
     core.BacklogError (a failed attempt) with its clean text, and
-    factory_exec.TimedOut is the stage's timeout. In the second pass those,
-    and any other failure but a command's own non-zero exit, record
+    factory_exec.TimedOut is the stage's timeout. In the second pass any
+    Exception, and any failure but a command's own non-zero exit, records
     baseTests `fail` with a reason. What the engine's callbacks raise (a
-    stop, an interruption, a SIGTERM) passes in both, and ends the running
-    command."""
+    stop, an interruption, a SIGTERM) are BaseExceptions: they pass in both,
+    and end the running command. A stop is seen even when the heartbeat
+    raised an OSError before reaching it (a full disk when the state is
+    saved) and the second pass swallowed that: the engine's judge reads the
+    stop switch itself (factory._judge_code), and an interruption is noted
+    in the run record before that save."""
     record = item["factory"]["build"]
     first = _pass(item, cfg, ctx, "pass 1: the build's head")
     result = {"head": record["head"], "passed": first.failed is None,
@@ -429,10 +395,12 @@ def verify_run(item, cfg, ctx) -> dict:
     leftovers = list(first.leftovers)
     changed = record.get("testsChanged") or []
     if first.failed is None and changed:
+        seen = []                       # the second pass's leftovers, kept if it raises
         try:
             second = _pass(item, cfg, ctx, "pass 2: the changed tests as they were at the base",
-                           restore=(record["base"], list(changed)))
-        except SECOND_PASS_ERRORS as e:     # never BaseException: a stop or SIGTERM passes
+                           restore=(record["base"], list(changed)), found=seen)
+        except Exception as e:          # a stop, an interruption, a SIGTERM: BaseException
+            leftovers += seen
             result["baseTests"] = "fail"
             if isinstance(e, fexec.TimedOut):
                 why = "the stage's time ran out"
