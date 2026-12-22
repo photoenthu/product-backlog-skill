@@ -1673,13 +1673,30 @@ class PullRequestAlertTest(unittest.TestCase):
         self.assertEqual(pr_alerts([row], exec_config(detail="minimal")), {
             self.KEY: "A pull request is waiting on BL-001."})
 
-    def test_its_reasons_add_nothing_to_the_alert(self):
+    def test_a_policy_reason_is_ready_to_merge(self):
+        row = at_merge(pr=opened_pr(why=["mode", "route", "class", "door"]))
+        self.assertEqual(pr_alerts([row])[self.KEY].split("\n"),
+                         ["proj: BL-001 Add the guide is ready to merge", PR_URL])
+
+    def test_any_other_reason_says_it_needs_a_look(self):
+        # Review D M3: "is ready to merge" was said for a refused merge too.
         row = at_merge(pr=opened_pr(why=["mode", "door", "refused"]))
-        text = pr_alerts([row])[self.KEY]
-        self.assertEqual(text.split("\n"), ["proj: BL-001 Add the guide is ready to merge",
-                                            PR_URL])
+        self.assertEqual(pr_alerts([row])[self.KEY].split("\n"),
+                         ["proj: BL-001 Add the guide is open and needs a look: GitHub refused "
+                          "the merge.", PR_URL])
+        for why, words in ((["checks-timeout"], "the checks did not finish in time."),
+                           (["escalated"], "the review asked for a person, or could not see "
+                                           "all of the change.")):
+            with self.subTest(why=why):
+                text = pr_alerts([at_merge(pr=opened_pr(why=why))])[self.KEY]
+                self.assertEqual(text.split("\n")[0],
+                                 "proj: BL-001 Add the guide is open and needs a look: " + words)
         taken = at_merge(pr=opened_pr(takenOver=True, why=["taken-over"]))
-        self.assertEqual(pr_alerts([taken])[self.KEY], text)
+        self.assertTrue(pr_alerts([taken])[self.KEY].startswith(
+            "proj: BL-001 Add the guide is open and needs a look: the pull request was changed "
+            "outside the factory."))
+        minimal = pr_alerts([row], exec_config(detail="minimal"))
+        self.assertEqual(minimal, {self.KEY: "A pull request is waiting on BL-001."})
 
     def test_one_not_pushed_waits_for_you_to_push_it(self):
         row = at_merge()
@@ -2115,6 +2132,54 @@ class StandingFaultDigestTest(unittest.TestCase):
         self.assertNotIn("logged", "\n".join(minimal))
         quiet = notify.digest_text("proj", board_like([]), [], "minimal")
         self.assertNotIn("failing", quiet)
+
+
+class SetAsideDigestTest(unittest.TestCase):
+    """Review D I3: a stage set aside and a main that is behind are in the
+    digest's "needs you", after the hold and the faults, in both details."""
+
+    def state(self, **over):
+        return a_state(mergeError={"reason": "gh down", "since": RAISED},
+                       notNow={"build": {"check": "setup", "since": RAISED, "seen": RAISED,
+                                         "item": "BL-001",
+                                         "detail": "npm ci failed: see /Users/me/p/log and "
+                                                   "https://evil.example/x"}},
+                       mainBehind={"by": 3, "since": RAISED,
+                                   "reason": "local main has commits of its own"}, **over)
+
+    def test_full(self):
+        lines = notify.digest_text("proj", board_like([], self.state()), [], "full").split("\n")
+        self.assertEqual(lines[:5], [
+            "proj: daily digest.", "Needs you:", "- The merge step is failing: gh down.",
+            f"- The build stage is set aside: setup: npm ci failed: see {ELLIPSIS}/log and "
+            "https[:]//evil[.]example/x.",
+            "- Local main is behind the remote: local main has commits of its own."])
+
+    def test_minimal_says_fixed_sentences(self):
+        cfg = config(detail="minimal")
+        text = notify.digest_text("proj", board_like([], self.state(), cfg), [], "minimal")
+        self.assertEqual(text.split("\n")[:4], [
+            "Daily digest.", "The merge step is failing.", "The build stage is set aside.",
+            "Local main is behind the remote."])
+        self.assertNotIn("npm", text)
+        self.assertNotIn("commits of its own", text)
+
+    def test_a_stage_word_nobody_knows_is_not_repeated(self):
+        state = a_state(notNow={"https://x.example": {"check": "c", "detail": "d"}})
+        text = notify.digest_text("proj", board_like([], state), [], "minimal")
+        self.assertIn("A stage is set aside.", text.split("\n"))
+        self.assertNotIn("x.example", text)
+
+    def test_main_behind_is_said_only_while_sync_is_on(self):
+        cfg = config()
+        cfg["git"]["sync"] = "off"
+        text = notify.digest_text("proj", board_like([], self.state(), cfg), [], "full")
+        self.assertNotIn("behind", text)
+        self.assertIn("set aside", text)
+
+    def test_nothing_new_is_an_alert(self):
+        self.assertFalse([k for k in notify.alerts(board_like([], self.state()))
+                          if not k.startswith("merge:")])
 
 
 class LinkTest(unittest.TestCase):

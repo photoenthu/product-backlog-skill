@@ -613,11 +613,17 @@ class ViewTest(Gh):
                "conclusion": "SUCCESS"}
         ctx = {"__typename": "StatusContext", "context": "ci/lint", "state": "SUCCESS"}
         self.assertEqual(self.view([run, ctx])["checks"], "passed")
-        for conclusion in ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED",
-                           "STARTUP_FAILURE"):
+        for conclusion in ("FAILURE", "TIMED_OUT", "STARTUP_FAILURE"):
             with self.subTest(conclusion=conclusion):
                 got = self.view([run, dict(run, name="build", conclusion=conclusion)])
                 self.assertEqual((got["checks"], got["failed"]), ("failed", ["build"]))
+        # A run cancelled (by a newer push, by hand) or waiting for an
+        # approval says nothing of the change yet: it is waited for, and the
+        # watch limit gives it to the operator (final review C, m-9).
+        for conclusion in ("CANCELLED", "ACTION_REQUIRED"):
+            with self.subTest(conclusion=conclusion):
+                got = self.view([run, dict(run, name="build", conclusion=conclusion)])
+                self.assertEqual((got["checks"], got["failed"]), ("pending", []))
         for state in ("FAILURE", "ERROR"):
             with self.subTest(state=state):
                 got = self.view([dict(ctx, state=state)])
@@ -648,6 +654,8 @@ class ViewTest(Gh):
                         entry["__typename"] = kind
                     if conclusion in merge.FAILED_CONCLUSIONS:
                         expected = "failed"
+                    elif conclusion in merge.WAITING_CONCLUSIONS:
+                        expected = "pending"
                     elif conclusion in (None, ""):
                         expected = "pending" if status in merge.PENDING_STATUSES else "unknown"
                     elif conclusion in merge.PASSED_CONCLUSIONS and status in (None, "",
@@ -1064,7 +1072,8 @@ class PushAndOpenTest(Project):
         self.set_row()
         self.fake(self.opening())
         facts = merge.push_and_open(self.backlog, self.row(), self.cfg)
-        self.assertEqual(facts, {"number": 5, "url": URL, "head": self.head, "base": "main"})
+        self.assertEqual(facts, {"number": 5, "url": URL, "head": self.head, "base": "main",
+                                 "repo": SLUG})
         self.assertEqual(self.remote_head("refs/heads/" + BRANCH), self.head)
         calls = self.calls()
         self.assertEqual([c["key"] for c in calls], ["pr list", "pr create", "pr list"])
@@ -1232,7 +1241,9 @@ class StepOpenTest(Project):
         self.assertTrue(all(c["lockFree"] for c in self.calls()))
         self.assertIsNone(self.state["mergeError"])
 
-    def test_a_row_that_moved_during_the_push_is_left_alone(self):
+    def test_a_row_that_moved_during_the_push_keeps_the_pull_request(self):
+        # Opened on GitHub whatever the row did: recorded where the row is
+        # now, its stage kept (record_pushed; final review C, m-3).
         self.set_row()
         self.fake(self.opening())
         real = merge.push_and_open
@@ -1248,8 +1259,10 @@ class StepOpenTest(Project):
 
         with mock.patch.object(merge, "push_and_open", moved):
             out = self.step()
-        self.assertEqual(out["lines"], [])
-        self.assertEqual(self.row()["factory"]["pr"]["state"], "local")
+        self.assertEqual(out["lines"], ["factory: BL-001 pull request #5 recorded at merge"])
+        row = self.row()["factory"]
+        self.assertEqual((row["stage"], row["stageSince"], row["pr"]["state"]),
+                         ("merge", at(NOW), "open"))
 
     def test_the_remote_not_on_github_is_a_merge_error(self):
         self.slug.stop()
@@ -1742,8 +1755,10 @@ class StepWatchTest(Project):
         core.set_factory(data, other, dict(core.get_item(data, "BL-001")["factory"],
                                            pr=open_pr(head=self.head, number=6)))
         core.save(self.backlog, data)
-        for text in ("HTTP 503: Service Unavailable", "GraphQL: Something went wrong",
-                     "a text nobody has seen"):
+        # Only GitHub down as a whole ends it; a sentence that may be this
+        # one pull request's is its item's (UnclearGhTest).
+        for text in ("HTTP 503: Service Unavailable", "HTTP 429: too many requests",
+                     "error connecting to api.github.com"):
             with self.subTest(text=text):
                 self.fake({"pr view": {"err": text + "\n", "code": 1}})
                 self.step()
@@ -2256,7 +2271,7 @@ class OpenPrTest(Project):
                 facts = merge.open_pr(self.backlog, "BL-001", config(merge_mode="off",
                                                                      build_mode=mode))
                 self.assertEqual(facts, {"number": 5, "url": URL, "head": self.head,
-                                         "base": "main"})
+                                         "base": "main", "repo": SLUG})
                 self.assertEqual(self.backlog.read_bytes(), before)    # it writes no row
                 self.assertEqual(self.remote_head("refs/heads/" + BRANCH), self.head)
                 self.assertTrue(all(c["lockFree"] for c in self.calls()))
@@ -2544,7 +2559,8 @@ class OpenedMeanwhileTest(Project):
         self.set_row()
         self.fake(self.plan(self.answer()))
         facts = merge.open_pr(self.backlog, "BL-001", self.cfg)
-        self.assertEqual(facts, {"number": 5, "url": URL, "head": self.head, "base": "main"})
+        self.assertEqual(facts, {"number": 5, "url": URL, "head": self.head, "base": "main",
+                                 "repo": SLUG})
         self.assertEqual([c["key"] for c in self.calls()],
                          ["pr list", "pr create", "pr list", "pr view"])
 
@@ -2713,7 +2729,20 @@ class PullsTest(unittest.TestCase):
             "who": "operator", "why": ["mode"], "whyWords": ["merge mode is not on"],
             "takenOver": False, "verify": "passed", "baseTests": None,
             "review": "pass", "withheld": False, "withheldWhat": [], "wouldMerge": False,
-            "canPush": True})
+            "canPush": True, "urlRefused": False})
+
+    def test_only_an_address_pr_fact_accepts_is_sent(self):
+        # The row can arrive with a pull: an address on it is checked again
+        # before it is sent (final review D, I1).
+        for url, sent in ((URL, URL), ("https://github.com.evil.example/o/r/pull/5", None),
+                          ("https://github.com/o/r/pull/6", None),        # not its number
+                          ("javascript:alert(1)", None)):
+            with self.subTest(url=url):
+                [entry] = merge.pulls(self.data(self.row(pr=open_pr(url=url))), config())
+                self.assertEqual((entry["url"], entry["urlRefused"]), (sent, sent is None))
+        it = self.row(pr={"state": "local", "since": at(NOW), "branch": BRANCH})
+        [entry] = merge.pulls(self.data(it), config())
+        self.assertEqual((entry["url"], entry["urlRefused"]), (None, False))
 
     def test_what_the_review_could_not_see_is_listed(self):
         what = ["binary files: 2 (logo.png, font.woff)", "not listed: 3 more changed file(s)"]
@@ -2755,7 +2784,7 @@ class PullsTest(unittest.TestCase):
         self.assertIs(merge.pulls(self.data(it), config())[0]["wouldMerge"], False)
 
     def test_every_reason_is_carried_as_it_is_and_none_would_merge(self):
-        self.assertEqual(len(core.PR_REASONS), 18)
+        self.assertEqual(len(core.PR_REASONS), 19)
         for reason in core.PR_REASONS:
             with self.subTest(reason=reason):
                 it = self.row(pr=open_pr(who="operator", why=[reason]))
@@ -2910,6 +2939,418 @@ class MergeFaultTest(unittest.TestCase):
         for _ in range(merge.CLEAN_STEPS):
             merge.note_failure(state, None, NOW)
         self.assertIsNone(state["mergeError"])
+
+
+# ---------------------------------------------------------- fix wave 2 ----
+
+class _Watching(Project):
+    """StepWatchTest's set-up without its tests: BL-001's pull request #5 is
+    open, its branch pushed."""
+
+    def setUp(self):
+        super().setUp()
+        self.git("push", "-q", "origin", f"{BRANCH}:{BRANCH}")
+        self.set_row(pr=open_pr(head=self.head))
+
+    merged_on_github = StepWatchTest.merged_on_github
+
+
+def second_item(test, pr, files=None, since=None):
+    """BL-002 at merge, younger than BL-001, on its own branch with its own
+    commit, its pull-request record `pr` (given its branch)."""
+    data = core.load(test.backlog)
+    core.add_item(data, name="Second thing", description="x")
+    branch = "factory/BL-002-second-thing"
+    head = plumbed_commit(test.root, test.base, files or {"docs/second.md": "# 2\n"},
+                          message="BL-002: Second thing")
+    fixture_git(test.root, "branch", branch, head)
+    obj = item(head=head, base=test.base, pr=dict(pr, branch=branch))["factory"]
+    obj["build"]["branch"] = branch
+    obj["stageSince"] = since or at(NOW - timedelta(minutes=5))
+    core.set_factory(data, "BL-002", obj)
+    core.save(test.backlog, data)
+    return head, branch
+
+
+class DeletedBranchTest(Project):
+    """A pull request closed on GitHub with its branch deleted there (C-I1):
+    after the rebuild the lease is the old head, which the remote no longer
+    has. The push then expects no branch, and a new pull request opens."""
+
+    def rebuilt_after_a_close(self):
+        new = plumbed_commit(self.root, self.base, {"docs/guide.md": "# Guide 2\n"},
+                             message="BL-001: Add the guide")
+        self.git("branch", "-f", BRANCH, new)
+        closed = dict(open_pr(head=self.head), state="closed")
+        first = merge.first_record(item(head=new, base=self.base, pr=closed), config(), NOW)
+        self.assertEqual(first["head"], self.head)          # the lease of a push long gone
+        self.set_row(pr=first, head=new)
+        self.assertIsNone(self.remote_head("refs/heads/" + BRANCH))
+        return new
+
+    def test_one_tick_pushes_it_again_and_opens_a_new_pull_request(self):
+        new = self.rebuilt_after_a_close()
+        self.fake({"pr list": [{"out": "[]"}, listed(8)],
+                   "pr create": {"out": "https://github.com/o/r/pull/8\n"}})
+        out = self.step(cfg=config(merge_mode="off", build_mode="on"))
+        self.assertEqual(out["lines"], ["factory: BL-001 pull request #8 opened"])
+        self.assertEqual(self.remote_head("refs/heads/" + BRANCH), new)
+        pr = self.row()["factory"]["pr"]
+        self.assertEqual((pr["state"], pr["number"], pr["head"]), ("open", 8, new))
+        self.assertNotIn("taken-over", pr["why"])
+        self.assertIsNone(self.state["mergeError"])
+
+    def test_the_operators_push_does_the_same(self):
+        new = self.rebuilt_after_a_close()
+        self.fake({"pr list": [{"out": "[]"}, listed(8)],
+                   "pr create": {"out": "https://github.com/o/r/pull/8\n"}})
+        facts = merge.open_pr(self.backlog, "BL-001", self.cfg)
+        self.assertEqual((facts["number"], facts["head"]), (8, new))
+        self.assertEqual(self.remote_head("refs/heads/" + BRANCH), new)
+
+    def test_a_branch_there_at_another_commit_is_still_taken_over(self):
+        self.rebuilt_after_a_close()
+        theirs = plumbed_commit(self.root, self.base, {"docs/theirs.md": "x\n"})
+        self.git("push", "-q", "origin", f"{theirs}:refs/heads/{BRANCH}")
+        self.fake(self.opening())
+        out = self.step(cfg=config(merge_mode="off", build_mode="on"))
+        pr = self.row()["factory"]["pr"]
+        self.assertEqual((pr["state"], pr["who"]), ("local", "operator"))
+        self.assertIn("taken-over", pr["why"])
+        self.assertEqual(out["lines"], ["factory: BL-001 is the operator's to push: taken-over"])
+        self.assertEqual(self.remote_head("refs/heads/" + BRANCH), theirs)
+        self.assertEqual(self.calls(), [])
+
+    def test_the_remote_is_asked_for_the_branch(self):
+        self.assertIsNone(fgit.remote_branch(self.root, "origin", BRANCH))
+        self.git("push", "-q", "origin", f"{self.head}:refs/heads/{BRANCH}")
+        self.assertEqual(fgit.remote_branch(self.root, "origin", BRANCH), self.head)
+        with self.assertRaises(ValueError):
+            fgit.remote_branch(self.root, "origin", "main")
+
+
+class UnclearGhTest(Project):
+    """One gh sentence the sorter does not know (C-I2) is that item's
+    problem: the walk goes on to the younger items."""
+
+    TEXT = "a sentence of gh nobody has seen yet"
+
+    def test_an_unclear_opening_does_not_hold_up_a_younger_merged_one(self):
+        self.set_row()                                  # BL-001: local, the oldest
+        head2, _ = second_item(self, dict(open_pr(), number=6,
+                                          url="https://github.com/o/r/pull/6"))
+        self.fake({"pr list": {"out": "[]"}, "pr create": {"err": self.TEXT + "\n", "code": 1},
+                   "pr view": view_answer(state="MERGED", head=head2, base_oid=self.base)})
+        self.step(cfg=config(merge_mode="off", build_mode="on"))
+        second = core.get_item(core.load(self.backlog), "BL-002")
+        self.assertEqual(second["status"], "shipped")
+        self.assertEqual(self.state["mergeError"]["reason"], f"BL-001: {self.TEXT}")
+
+    def test_an_unclear_view_is_that_items_and_github_down_still_ends_the_step(self):
+        self.set_row(pr=open_pr(head=self.head))
+        second_item(self, dict(open_pr(), number=6, url="https://github.com/o/r/pull/6"))
+        for text, views, item_id in ((self.TEXT, 2, "BL-001: "),
+                                     ("GraphQL: Something went wrong", 2, "BL-001: "),
+                                     ("HTTP 503: Service Unavailable", 1, "")):
+            with self.subTest(text=text):
+                self.fake({"pr view": {"err": text + "\n", "code": 1}})
+                self.step()
+                self.assertEqual(len([c for c in self.calls() if c["key"] == "pr view"]), views)
+                self.assertEqual(self.state["mergeError"]["reason"], item_id + text)
+                self.state["mergeError"] = None
+
+    def test_no_commits_between_is_an_answer(self):
+        text = ("pull request create failed: GraphQL: No commits between main and "
+                "factory/BL-001-add-the-guide (createPullRequest)")
+        self.assertEqual(merge.gh_class(fgit.GhError("other", text)), "refused")
+
+    def test_an_items_own_fault_clears_once_its_calls_answer(self):
+        self.set_row(pr=open_pr(head=self.head))
+        self.fake({"pr view": [{"err": self.TEXT + "\n", "code": 1}, self.answer(),
+                               self.answer()]})
+        self.step(NOW)
+        self.assertEqual(self.state["mergeError"]["reason"], f"BL-001: {self.TEXT}")
+        self.step(NOW + timedelta(minutes=10))
+        self.assertEqual(self.state["mergeError"]["clean"], 1)
+        self.step(NOW + timedelta(minutes=20))
+        self.assertIsNone(self.state["mergeError"])
+
+
+class AnotherRepositoryTest(_Watching):
+    """A pull request's number is believed only in the repository it was
+    opened in (C-m1): pr.repo, else the owner/name of pr.url, else the
+    remote's slug when first seen, recorded at the next view."""
+
+    def elsewhere(self, slug="upstream/project", cfg=None):
+        self.slug.stop()
+        try:
+            with mock.patch.object(fgit, "remote_slug", return_value=slug):
+                return self.step(cfg=cfg)
+        finally:
+            self.slug.start()
+
+    def test_a_number_from_another_repository_is_not_asked_about(self):
+        self.fake({"pr view": self.answer(state="MERGED")})
+        out = self.elsewhere()
+        self.assertEqual(self.calls(), [])
+        row = self.row()
+        self.assertEqual((row["status"], row["factory"]["stage"]), ("new", "merge"))
+        pr = row["factory"]["pr"]
+        self.assertEqual((pr["state"], pr["who"]), ("open", "operator"))
+        self.assertIn("repo-changed", pr["why"])
+        self.assertIn(["pr-updated", {"item": "BL-001", "number": 5, "who": "operator",
+                                      "why": pr["why"]}], out["events"])
+        self.assertEqual(out["lines"], ["factory: BL-001 pull request #5 is in o/r, but the "
+                                        "remote now names upstream/project: it is yours"])
+        self.assertEqual(fgit.head_of(self.root, "refs/heads/" + BRANCH), self.head)
+        again = self.elsewhere()
+        self.assertEqual((again, self.calls()), ({"events": [], "lines": []}, []))
+
+    def test_a_recorded_repo_is_compared_without_case(self):
+        self.set_row(pr=open_pr(head=self.head, repo="O/R"))
+        self.fake({"pr view": self.answer()})
+        self.step()
+        self.assertEqual([c["key"] for c in self.calls()], ["pr view"])
+        self.set_row(pr=open_pr(head=self.head, repo="someone/else"))
+        self.elsewhere(slug="o/r")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertIn("repo-changed", self.row()["factory"]["pr"]["why"])
+
+    def test_an_older_row_records_its_repo_at_the_next_view(self):
+        self.assertNotIn("repo", self.row()["factory"]["pr"])
+        self.fake({"pr view": self.answer(checks=[dict(PASSING, status="IN_PROGRESS",
+                                                       conclusion=None)])})
+        self.step()
+        self.assertEqual(self.row()["factory"]["pr"]["repo"], SLUG)
+
+    def test_put_back_where_it_was_it_is_watched_again(self):
+        self.fake({"pr view": self.answer(state="MERGED")})
+        self.elsewhere()
+        self.merged_on_github()
+        self.step(NOW + timedelta(minutes=10))
+        self.assertEqual(self.row()["status"], "shipped")
+
+    def test_a_held_local_record_and_one_away_are_not_asked_about(self):
+        for stage in ("merge", "build"):
+            with self.subTest(stage=stage):
+                self.set_row(pr={"state": "local", "since": at(NOW), "branch": BRANCH,
+                                 "number": 5, "url": URL, "head": self.base, "repo": SLUG,
+                                 "who": "operator", "why": ["taken-over"]})
+                if stage != "merge":
+                    factory.set_stage(self.backlog, "BL-001", stage, now=NOW)
+                self.fake({"pr view": self.answer(state="MERGED")})
+                self.elsewhere()
+                self.assertEqual(self.calls(), [])
+                self.assertEqual(self.row()["status"], "new")
+
+    def test_an_opening_records_the_repo(self):
+        self.set_row()
+        self.fake(self.opening())
+        self.step(cfg=config(merge_mode="off", build_mode="on"))
+        self.assertEqual(self.row()["factory"]["pr"]["repo"], SLUG)
+        facts = {"number": 5, "url": URL, "head": self.head, "base": "main", "repo": SLUG}
+        self.set_row()
+        with core.write_lock(self.backlog):
+            merge.record_pushed(self.backlog, "BL-001", facts, NOW)
+        self.assertEqual(self.row()["factory"]["pr"]["repo"], SLUG)
+
+
+class MovedDuringTheStepTest(Project):
+    """The step pushes and opens from the row as it is (C-m3)."""
+
+    def test_an_item_that_left_while_github_was_asked_is_not_pushed(self):
+        self.git("push", "-q", "origin", f"{BRANCH}:{BRANCH}")
+        self.set_row(pr=open_pr(head=self.head))
+        _, branch2 = second_item(self, {"state": "local", "since": at(NOW)})
+        self.fake({"pr view": self.answer(checks=[dict(PASSING, status="IN_PROGRESS",
+                                                       conclusion="")]),
+                   "pr list": [{"out": "[]"}, listed(6)],
+                   "pr create": {"out": "https://github.com/o/r/pull/6\n"}})
+        real = merge.view
+
+        def view(*args, **kwargs):
+            seen = real(*args, **kwargs)
+            factory.leave(self.backlog, "BL-002", now=NOW)      # the operator, meanwhile
+            return seen
+
+        with mock.patch.object(merge, "view", view):
+            self.step(cfg=config(merge_mode="off", build_mode="on"))
+        self.assertEqual([c["key"] for c in self.calls()], ["pr view"])
+        self.assertIsNone(self.remote_head("refs/heads/" + branch2))
+
+    def test_a_pull_request_opened_for_a_row_that_moved_is_recorded_and_said(self):
+        self.set_row()
+        self.fake(self.opening())
+        real = merge.push_and_open
+
+        def left(*args, **kwargs):
+            facts = real(*args, **kwargs)
+            factory.leave(self.backlog, "BL-001", now=NOW)
+            return facts
+
+        with mock.patch.object(merge, "push_and_open", left):
+            out = self.step()
+        self.assertEqual(len(out["lines"]), 1)
+        self.assertIn("pull request #5", out["lines"][0])
+        self.assertIn("is no longer in the factory", out["lines"][0])
+        self.assertIn(["pr-orphaned", {"item": "BL-001", "number": 5}], out["events"])
+
+
+class WatchedEverywhereTest(_Watching):
+    """An open pull request is watched at every stage but merge and done
+    (C-m4): sent back to groom, then merged on GitHub, it ships."""
+
+    def test_at_groom_a_merge_ships_it(self):
+        factory.set_stage(self.backlog, "BL-001", "groom", now=NOW)
+        self.assertEqual(self.row()["factory"]["pr"]["state"], "open")
+        self.merged_on_github()
+        self.fake({"pr view": self.answer(state="MERGED")})
+        self.step(NOW + timedelta(minutes=10))
+        row = self.row()
+        self.assertEqual((row["status"], row["factory"]["stage"]), ("shipped", "done"))
+
+    def test_every_stage_but_merge_and_done(self):
+        self.assertEqual(set(merge.AWAY_STAGES), set(core.FACTORY_STAGES) - {"merge", "done"})
+
+
+class IdleClearTest(Project):
+    """A step that asked nothing of GitHub or the remote clears a standing
+    fault (D-M2, C-m6): git.sync off keeps main marked, and a local record
+    waiting for the operator's push asks nothing."""
+
+    FAULT = {"reason": "Could not resolve host: github.com", "since": at(NOW), "clean": 1}
+
+    def test_a_record_waiting_for_the_operators_push_asks_nothing(self):
+        self.set_row()
+        self.fake(self.opening())
+        self.state["mergeError"] = dict(self.FAULT)
+        self.step(cfg=config(merge_mode="off", build_mode="report"))
+        self.assertEqual(self.calls(), [])
+        self.assertIsNone(self.state["mergeError"])
+
+    def test_with_sync_off_a_fault_clears_once_nothing_waits(self):
+        cfg = config(merge_mode="off")
+        cfg["git"]["sync"] = "off"
+        self.state["mergeError"] = dict(self.FAULT)
+        self.state["mainBehind"] = {"by": None, "since": at(NOW),
+                                    "reason": "main was not brought up to date: git.sync is off"}
+        self.step(cfg=cfg)
+        self.assertIsNone(self.state["mergeError"])
+
+    def test_a_step_that_asked_and_failed_is_not_idle(self):
+        self.set_row(pr=open_pr(head=self.head))
+        self.fake({"pr view": {"err": "error connecting to api.github.com\n", "code": 1}})
+        self.step()
+        self.assertIsNotNone(self.state["mergeError"])
+
+
+class EventsAsTheyHappenTest(_Watching):
+    """An item's events are written when its row is (C-m8): a tick that dies
+    during a later item's gh call leaves the earlier one's on disk."""
+
+    def test_a_shipped_items_event_survives_a_later_failure(self):
+        second_item(self, dict(open_pr(), number=6, url="https://github.com/o/r/pull/6"))
+        self.merged_on_github()
+        self.fake({"pr view": self.answer(state="MERGED")})
+        cfg = config(merge_mode="off")
+        cfg["enabled"] = True
+        cfg["probe"]["enabled"] = False
+        store.save_config(self.backlog, cfg)
+        real, seen = merge.view, []
+
+        def view(*args, **kwargs):
+            seen.append(args)
+            if len(seen) == 2:
+                raise RuntimeError("the tick dies here")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(merge, "view", view), self.assertRaises(RuntimeError):
+            factory.tick(self.backlog, runner=lambda *a, **k: None, now=NOW, stages={}, jobs={})
+        self.assertEqual(self.row()["status"], "shipped")
+        found = [(e["type"], e.get("item")) for e in events.recent(self.backlog, 50)]
+        self.assertIn(("pr-merged", "BL-001"), found)
+
+    def test_with_an_emitter_the_step_returns_only_its_own_events(self):
+        self.merged_on_github()
+        self.fake({"pr view": self.answer(state="MERGED")})
+        said = []
+        store.save_config(self.backlog, self.cfg)
+        out = merge.tick_step(self.backlog, self.cfg, self.state, NOW,
+                              emit=lambda type_, fields: said.append(type_))
+        self.assertIn("pr-merged", said)
+        self.assertNotIn("pr-merged", [e[0] for e in out["events"]])
+
+
+class ShippedArtifactTest(_Watching):
+    """The artifact a shipped item gains is a checked address (D-I1)."""
+
+    def test_only_a_github_pull_request_is_kept_as_the_artifact(self):
+        for url, kept in ((URL, [{"label": "Pull request", "url": URL}]),
+                          ("https://github.com.evil.example/o/r/pull/5", [])):
+            with self.subTest(url=url):
+                data = core.load(self.backlog)
+                core.edit_item(data, "BL-001", status="pending", artifacts=[])
+                core.save(self.backlog, data)
+                self.set_row(pr=open_pr(head=self.head, url=url, repo=SLUG))
+                self.fake({"pr view": self.answer(state="MERGED")})
+                self.step()
+                row = self.row()
+                self.assertEqual((row["status"], row["artifacts"]), ("shipped", kept))
+                self.git("branch", "-f", BRANCH, self.head)
+
+
+class RowTooLargeTest(Project):
+    """A row at core.FACTORY_MAX_BYTES (C-m2): the write it cannot take is
+    that item's problem, recorded once; the walk and the tick go on."""
+
+    def padded(self):
+        self.git("push", "-q", "origin", f"{BRANCH}:{BRANCH}")
+        self.set_row(pr=open_pr(head=self.head))
+        data = core.load(self.backlog)
+        obj = core.get_item(data, "BL-001")["factory"]
+        commands = obj["verify"]["commands"]
+
+        def room():
+            return core.FACTORY_MAX_BYTES - len(json.dumps(
+                obj, separators=(",", ":"), ensure_ascii=False).encode())
+
+        while room() > core.OUTPUT_MAX + 400:
+            commands.append({"name": f"c{len(commands):02d}", "exit": 0, "seconds": 1.0,
+                             "output": "x" * core.OUTPUT_MAX})
+        commands.append({"name": "pad", "exit": 0, "seconds": 1.0, "output": ""})
+        commands[-1]["output"] = "y" * (room() - 300)
+        self.assertLess(room(), 400)
+        core.set_factory(data, "BL-001", obj)
+        core.save(self.backlog, data)
+        return [{"__typename": "CheckRun", "name": f"check-{n}-" + "n" * 80,
+                 "status": "COMPLETED", "conclusion": "FAILURE"} for n in range(10)]
+
+    def test_the_step_goes_on_and_says_it_once(self):
+        failing = self.padded()
+        head2, _ = second_item(self, dict(open_pr(), number=6,
+                                          url="https://github.com/o/r/pull/6"))
+        self.fake({"pr view": [self.answer(checks=failing),
+                               view_answer(state="MERGED", head=head2, base_oid=self.base),
+                               self.answer(checks=failing)]})
+        said = self.step()["events"]
+        self.assertEqual(core.get_item(core.load(self.backlog), "BL-002")["status"], "shipped")
+        self.assertTrue(self.state["mergeError"]["reason"].startswith("BL-001: "))
+        self.assertIn("bytes as JSON", self.state["mergeError"]["reason"])
+        said += self.step(NOW + timedelta(minutes=10))["events"]
+        self.assertEqual([e[0] for e in said].count("merge-failed"), 1)
+        self.assertEqual(self.row()["factory"]["stage"], "merge")
+
+    def test_the_tick_does_not_fail(self):
+        failing = self.padded()
+        self.fake({"pr view": self.answer(checks=failing)})
+        cfg = config(merge_mode="off")
+        cfg["enabled"] = True
+        cfg["probe"]["enabled"] = False
+        store.save_config(self.backlog, cfg)
+        factory.tick(self.backlog, runner=lambda *a, **k: None, now=NOW, stages={}, jobs={})
+        self.assertNotEqual(store.load_state(self.backlog).get("lastOutcome"), "error")
+        self.assertTrue(store.load_state(self.backlog)["mergeError"]["reason"].startswith(
+            "BL-001: "))
 
 
 if __name__ == "__main__":

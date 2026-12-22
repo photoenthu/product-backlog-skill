@@ -607,7 +607,7 @@ class ServerCommitTest(_Served):
 
 
 STATUS_KEYS = ["blackout", "board", "budget", "config", "counts", "daily", "days", "decisions",
-               "main", "mergeError", "notNow", "now", "precedents", "prs", "recent", "review",
+               "editorRegistered", "main", "mergeError", "notNow", "now", "precedents", "prs", "recent", "review",
                "state", "stopped", "stoppedEverywhere", "telegram"]
 MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
            "tz": "America/New_York"}]
@@ -623,10 +623,27 @@ class FactoryRoutesTest(_Served):
         status, body = self.req("GET", "/api/factory")
         self.assertEqual(status, 200, body)
         self.assertEqual(sorted(body), STATUS_KEYS)
+        self.assertIsNone(body["editorRegistered"])     # not served by run_server
         self.assertIs(body["config"]["enabled"], False)
         self.assertEqual(body["board"], {})
         self.assertEqual(body["budget"]["windows"], [])
         self.assertIsNone(body["state"]["hold"])
+
+    def test_a_hard_delete_of_an_item_with_an_open_pull_request_writes_pr_left(self):
+        # As factory leave says it (final review C, m-5).
+        item_id = self.add()
+        data = core.load(self.path)
+        core.set_factory(data, item_id, {
+            "stage": "merge", "stageSince": "2026-12-22T10:00:00Z", "attempts": {},
+            "pr": {"state": "open", "since": "2026-12-22T10:00:00Z", "number": 5,
+                   "url": "https://github.com/o/r/pull/5", "branch": "factory/BL-001-x"}})
+        core.save(self.path, data)
+        status, body = self.req("DELETE", f"/api/items/{item_id}?mode=hard")
+        self.assertEqual(status, 200, body)
+        import factory_events
+        event = factory_events.recent(self.path, 1)[0]
+        self.assertEqual((event["type"], event["item"], event["number"]),
+                         ("pr-left", item_id, 5))
 
     def test_the_status_carries_a_hold_and_the_budget(self):
         hold = {"kind": "login", "since": "2026-12-14T15:00:00Z", "detail": "refused",
@@ -2217,6 +2234,23 @@ class RunServerRegistryTest(unittest.TestCase):
         self.assertIn(str(port), errors[0])
         status, body = _req("GET", f"http://127.0.0.1:{port}/api/backlog")
         self.assertEqual(status, 200)
+        # Review D I2: the page is told, not only stderr.
+        status, body = _req("GET", f"http://127.0.0.1:{port}/api/factory")
+        self.assertEqual(status, 200)
+        self.assertIs(body["editorRegistered"], False)
+        httpd.shutdown()
+        thread.join(10)
+        httpd.server_close()
+
+    def test_a_registered_editor_says_so_on_every_status(self):
+        httpd, thread, errors = self.serve()
+        port = httpd.server_address[1]
+        self.assertTrue(self.wait_for(lambda: getattr(httpd, "editor_registered", None)))
+        status, body = _req("GET", f"http://127.0.0.1:{port}/api/factory")
+        self.assertIs(body["editorRegistered"], True)
+        status, body = _req("POST", f"http://127.0.0.1:{port}/api/factory/stop")
+        self.assertEqual(status, 200, body)
+        self.assertIs(body["editorRegistered"], True)
         httpd.shutdown()
         thread.join(10)
         httpd.server_close()

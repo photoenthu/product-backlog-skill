@@ -104,8 +104,8 @@ PR_WHO = ("operator", "factory")
 # the push found, then what GitHub showed, then who took it over or said no.
 PR_REASONS = ("mode", "route", "class", "door", "tests-changed", "escalated",
               "tried-to-push", "size", "verify", "review", "tip-moved", "branch-exists",
-              "base-moved", "checks-missing", "checks-unknown", "checks-timeout",
-              "taken-over", "refused")
+              "repo-changed", "base-moved", "checks-missing", "checks-unknown",
+              "checks-timeout", "taken-over", "refused")
 REWORK_FROM = ("verify", "review", "merge", "operator")
 CHECK_STATES = ("none", "pending", "passed", "failed", "unknown")   # pr.seen.checks
 VERIFY_SANDBOX = ("on", "off")
@@ -135,6 +135,7 @@ CRITERIA_MAX = 20              # reviewed.acceptance
 CRITERION_MAX = 300
 WHERE_MAX = 300
 URL_MAX = 300
+REPO_MAX = 200                 # pr.repo: the owner/name the pull request was opened in
 FAILED_CHECKS_MAX = 10         # pr.seen.failed
 CHECK_NAME_MAX = 100
 REWORK_MAX = 10                # rework.count
@@ -882,14 +883,14 @@ def _validate_pr(pr, p: str) -> list[str]:
     problems = _object_problems(
         pr, p, ("state", "since"),
         ("branch", "base", "number", "url", "head", "who", "why", "seen", "checksSince",
-         "noChecks", "mergeAsked", "takenOver", "wouldMerge"))
+         "noChecks", "mergeAsked", "takenOver", "wouldMerge", "repo"))
     if problems:
         return problems
     if pr["state"] not in PR_STATES:
         problems.append(f"{p}.state: must be one of {', '.join(PR_STATES)}")
     problems.extend(_strings(pr, p, ("since", "checksSince")))
     problems.extend(_text_problems(pr, p, {"branch": BRANCH_MAX, "base": BRANCH_MAX,
-                                           "url": URL_MAX}))
+                                           "url": URL_MAX, "repo": REPO_MAX}))
     for key in ("noChecks", "mergeAsked"):      # {head, at}: a reading, an intent
         if key in pr:
             found = pr[key]

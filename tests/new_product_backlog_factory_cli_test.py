@@ -1648,6 +1648,50 @@ class _Rows(_Cli):
         return code, out.getvalue(), err.getvalue()
 
 
+class LeftOnGitHubCliTest(_Rows):
+    """A hard delete of an item whose pull request is open says what stays
+    on GitHub, as `factory leave` does (final review C, m-5)."""
+
+    def test_rm_says_what_stays_and_writes_pr_left(self):
+        item_id = self.put("Add the guide", merge_object(pr=open_record()))
+        code, out, err = self.in_process("rm", str(self.path), item_id)
+        self.assertEqual((code, err), (0, ""), err)
+        self.assertEqual(out.strip(), f"removed {item_id}. Its pull request #5 ({PR_URL}) from "
+                                      f"{PR_BRANCH} stays open on GitHub: merge or close it there")
+        event = factory_events.recent(self.path, 1)[0]
+        self.assertEqual((event["type"], event["item"], event["number"]),
+                         ("pr-left", item_id, 5))
+
+    def test_rm_json_adds_left_only_when_something_stays(self):
+        item_id = self.put("Add the guide", merge_object(pr=open_record()))
+        code, out, _ = self.in_process("rm", str(self.path), item_id, "--json")
+        self.assertEqual(code, 0)
+        shown = json.loads(out)
+        self.assertEqual(sorted(shown), ["left", "removed"])
+        self.assertIn("stays open on GitHub", shown["left"])
+
+    def test_rm_of_an_item_with_nothing_on_github_says_nothing_more(self):
+        item_id = self.put("Add the guide", merge_object())
+        code, out, _ = self.in_process("rm", str(self.path), item_id)
+        self.assertEqual((code, out.strip()), (0, f"removed {item_id}"))
+
+
+class AwayPullRequestCliTest(_Rows):
+    """An item sent back or parked with its pull request still open is said
+    in `factory status` (review D M4: it was on no surface a person reads)."""
+
+    def test_status_names_an_open_pull_request_away_from_merge(self):
+        item_id = self.put("Add the guide", dict(merge_object(pr=open_record()), stage="build"))
+        lines = backlog._factory_lines(factory.status(self.path))
+        self.assertIn(f"open on GitHub: {item_id} pull request #5, while the item is at build",
+                      lines)
+
+    def test_one_at_merge_is_not_repeated(self):
+        self.put("Add the guide", merge_object(pr=open_record()))
+        lines = backlog._factory_lines(factory.status(self.path))
+        self.assertFalse([ln for ln in lines if ln.startswith("open on GitHub")])
+
+
 class FactoryPrsCliTest(_Rows):
     """`factory prs <path> [--json]`: the pull requests and who merges each."""
 
@@ -2366,8 +2410,9 @@ class FactoryDoctorBuildCliTest(unittest.TestCase):
         self.assertTrue(sandbox.startswith("note sandbox: sandbox-exec applies a profile"),
                         sandbox)
         self.assertIn("run the measurement again (tests/fixtures/build_sandbox)", sandbox)
-        self.assertEqual([line.split(":")[0].split()[-1] for line in lines][-7:],
-                         ["sandbox", "gh", "remote", "verify", "main", "job", "workspace"])
+        self.assertEqual([line.split(":")[0].split()[-1] for line in lines][-8:],
+                         ["sandbox", "editors", "gh", "remote", "verify", "main", "job",
+                          "workspace"])
 
     def test_every_line_is_printed_through_shown(self):
         import factory_install

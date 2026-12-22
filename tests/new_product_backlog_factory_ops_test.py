@@ -791,7 +791,8 @@ class ExecutionStatusTest(Project):
         status = factory.status(self.path, NOW)
         self.assertEqual(status["prs"], [{
             "id": a, "name": "A", "since": "2026-12-14T14:30:00Z", "state": "open",
-            "number": 4, "url": "https://github.com/o/r/pull/4", "branch": "factory/BL-001-a",
+            "number": 4, "url": "https://github.com/o/r/pull/4", "urlRefused": False,
+            "branch": "factory/BL-001-a",
             "who": "operator", "why": ["mode"], "whyWords": ["merge mode is not on"],
             "takenOver": False, "verify": "passed", "baseTests": None,
             "review": "pass", "withheld": False, "withheldWhat": [],

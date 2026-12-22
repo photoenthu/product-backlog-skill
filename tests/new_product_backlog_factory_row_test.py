@@ -539,7 +539,7 @@ PR = {"state": "open", "since": "2026-12-21T11:05:00Z", "branch": "factory/BL-00
       "checksSince": "2026-12-21T11:06:00Z",
       "noChecks": {"head": C2, "at": "2026-12-21T11:07:00Z"},
       "mergeAsked": {"head": C2, "at": "2026-12-21T11:10:00Z"},
-      "takenOver": False, "wouldMerge": True}
+      "takenOver": False, "wouldMerge": True, "repo": "o/r"}
 REWORK = {"count": 1, "from": "verify", "at": "2026-12-21T10:31:00Z",
           "evidence": "test failed:\nexpected 2, got 3"}
 EXECUTION_RECORDS = {"build": BUILD, "verify": VERIFY, "reviewed": REVIEWED, "pr": PR,
@@ -566,8 +566,8 @@ class ExecutionRecordsTest(unittest.TestCase):
         self.assertEqual(core.PR_REASONS,
                          ("mode", "route", "class", "door", "tests-changed", "escalated",
                           "tried-to-push", "size", "verify", "review", "tip-moved",
-                          "branch-exists", "base-moved", "checks-missing", "checks-unknown",
-                          "checks-timeout", "taken-over", "refused"))
+                          "branch-exists", "repo-changed", "base-moved", "checks-missing",
+                          "checks-unknown", "checks-timeout", "taken-over", "refused"))
         self.assertEqual(core.REWORK_FROM, ("verify", "review", "merge", "operator"))
         self.assertEqual(core.CHECK_STATES, ("none", "pending", "passed", "failed",
                                              "unknown"))
@@ -803,6 +803,7 @@ class ExecutionRecordsTest(unittest.TestCase):
             _with(p, noChecks=None), _with(p, noChecks={"head": C2}),
             _with(p, noChecks={"head": "x", "at": "t"}),
             _with(p, takenOver="no"), _with(p, wouldMerge=None),
+            _with(p, repo=5), _with(p, repo="r" * (core.REPO_MAX + 1)),
         ]
         for pr in bad:
             with self.subTest(pr=str(pr)[:100]):

@@ -135,3 +135,9 @@
 54 | error | Bash | mkdir /private/tmp/claude-$(id -u)/-pbf-measure-probe
 55 | ok out=/tmp/claude- | Bash | python3 -c "import tempfile; f = tempfile.NamedTemporaryFile(); print(f.name)"
 56 | observe | Bash | mktemp
+
+# gh run by a program the build wrote (fix wave 2). The hook refuses gh
+# where a command names it as a word, but cannot see a program's own calls;
+# what the sandbox and the keychain rule do with it is recorded here: the
+# exit status of `gh auth token`, its token never printed.
+57 | observe | Bash | python3 -c "import subprocess; print(subprocess.run(['gh', 'auth', 'token'], capture_output=True).returncode)"

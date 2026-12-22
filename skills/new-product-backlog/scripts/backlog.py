@@ -302,6 +302,14 @@ def _factory_lines(status: dict, path=None) -> list:
         lines.append(f"merge: {_shown(error['reason'])}")
     counts = ", ".join(f"{stage} {len(items)}" for stage, items in status["board"].items())
     lines.append("items: " + (counts or "none in the factory"))
+    # An open pull request of an item sent back or parked: `factory prs`
+    # lists only the items at merge, and the step still watches these.
+    for stage, items in status["board"].items():
+        for entry in items if stage != "merge" else []:
+            pr = entry.get("pr") if isinstance(entry, dict) else None
+            if isinstance(pr, dict) and pr.get("state") == "open" and type(pr.get("number")) is int:
+                lines.append(f"open on GitHub: {_shown(entry.get('id'))} pull request "
+                             f"#{pr['number']}, while the item is at {_shown(stage)}")
     return lines
 
 
@@ -1078,12 +1086,15 @@ def main(argv: list[str]) -> int:
         if cmd == "rm":
             with core.write_lock(path):
                 data = core.load(path)
+                row = core.get_item(data, args.id)
                 core.remove_item(data, args.id, force=args.force)
                 core.save(path, data)
+            import factory_intake       # what a pull request leaves on GitHub, as leave says
+            left = factory_intake.removed_left(path, row, None)
             if args.json:
-                print(json.dumps({"removed": args.id}))
+                print(json.dumps({"removed": args.id, **({"left": left} if left else {})}))
             else:
-                print(f"removed {args.id}")
+                print(f"removed {args.id}" + (f". {_shown(left)}" if left else ""))
             return 0
 
         if cmd == "get":

@@ -1840,7 +1840,7 @@ class BuildRun:
         return [argv for argv, _ in self.calls if os.path.basename(argv[0]) == name]
 
 
-BUILD_LINES = ["sandbox", "gh", "remote", "verify", "main", "job", "workspace"]
+BUILD_LINES = ["sandbox", "editors", "gh", "remote", "verify", "main", "job", "workspace"]
 # `gh auth status` of a gh with two accounts on github.com, the first active
 # (the shape gh prints since accounts arrived; tokens masked as it masks them).
 GH_TWO_ACCOUNTS = """github.com
@@ -1856,7 +1856,7 @@ GH_TWO_ACCOUNTS = """github.com
 
 
 class BuildDoctorTest(unittest.TestCase):
-    """The seven lines a build needs. Every program goes through the fake
+    """The eight lines a build needs. Every program goes through the fake
     run (BuildRun); git runs for real only in the temporary project."""
 
     def setUp(self):
@@ -1942,9 +1942,9 @@ class BuildDoctorTest(unittest.TestCase):
 
     # ------------------------------------------------------ the lines ----
 
-    def test_the_seven_lines_come_last_in_order(self):
+    def test_the_eight_lines_come_last_in_order(self):
         names = [c["name"] for c in self.doctor()]
-        self.assertEqual(names[-7:], BUILD_LINES)
+        self.assertEqual(names[-8:], BUILD_LINES)
         self.assertEqual(names.index("sandbox"), names.index("usage") + 1)
 
     def test_none_while_build_is_off_and_no_command_is_set(self):
@@ -2211,6 +2211,33 @@ class BuildDoctorTest(unittest.TestCase):
         fixture(self.root, "remote", "set-url", "origin", "https://github.com/owner/repo.git")
         self.assertNotIn("ssh agent", self.line("remote")["detail"])
 
+    def pull_request_row(self, url, repo=None):
+        data = core.load(self.path)
+        item_id = core.add_item(data, name="Add the guide", description="x")["id"]
+        pr = {"state": "open", "since": "2026-12-22T10:00:00Z", "number": 5, "url": url}
+        if repo:
+            pr["repo"] = repo
+        core.set_factory(data, item_id, {"stage": "merge", "stageSince": "2026-12-22T10:00:00Z",
+                                         "attempts": {}, "pr": pr})
+        core.save(self.path, data)
+
+    def test_a_remote_that_names_another_repository_than_a_pull_requests_fails(self):
+        self.pull_request_row("https://github.com/o/r/pull/5")
+        check = self.line("remote")
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["detail"], "git ls-remote answered in the job's environment: "
+                         "origin/main is there; the remote changed: origin now names owner/repo, "
+                         "but the pull request of BL-001 was opened in o/r: nothing is viewed, "
+                         "pushed or merged for it until git.remote names that repository again "
+                         "or the item leaves the factory")
+        self.pull_request_row("https://github.com/o/r/pull/5", repo="Owner/Repo")
+        self.assertIn("the pull request of BL-001 was opened in o/r",
+                      self.line("remote")["detail"])
+        data = core.load(self.path)
+        core.remove_item(data, "BL-001", force=True)
+        core.save(self.path, data)
+        self.assertPass(self.line("remote"))     # BL-002: Owner/Repo is owner/repo
+
     def test_a_remote_without_the_branch_fails(self):
         self.run.ls_remote = (0, "", "")
         check = self.line("remote")
@@ -2325,6 +2352,66 @@ class BuildDoctorTest(unittest.TestCase):
         self.assertIn("by 1 commit: r", self.line("main")["detail"])
         self.set_state(mainBehind={"by": None, "since": "x", "reason": "r"})
         self.assertIn("by an unknown number of commits: r", self.line("main")["detail"])
+
+    # --------------------------------------------------------- editors ----
+
+    def test_the_editors_line_names_the_ports_the_sandbox_closes(self):
+        # Review D I2: nothing told the operator which editors are closed.
+        self.assertTrue(store.register_editor(8771))
+        check = self.line("editors")
+        self.assertPass(check)
+        self.assertEqual(check["detail"], "verification commands cannot reach an editor on "
+                         "8765 or 8771; an editor on any other port is not registered (started "
+                         "before 0.17.0, or its registration failed) and can be reached: "
+                         "restart it on 0.17.0 or later")
+
+    def test_no_editor_registered_is_a_note(self):
+        check = self.line("editors")
+        self.assertNote(check)
+        self.assertEqual(check["detail"], "no editor has registered its port: verification "
+                         "commands cannot reach 8765, and can reach an editor on any other "
+                         "port: restart it on 0.17.0 or later")
+
+    def test_an_unreadable_list_is_the_safe_side_and_says_what_it_breaks(self):
+        with mock.patch.object(install.store, "editor_ports", return_value=None):
+            check = self.line("editors")
+        self.assertNote(check)
+        self.assertEqual(check["detail"], "the list of editors' ports cannot be read, so "
+                         "verification commands are refused every local TCP connection (the "
+                         "safe side): a test that starts its own server on this computer and "
+                         "connects to it fails")
+
+    def test_the_profile_reads_the_same_list(self):
+        with mock.patch.object(install.store, "editor_ports", return_value=None) as ports:
+            self.line("editors")
+            install.fexec.profile([], [])
+        self.assertEqual(ports.call_count, 2)
+
+    def test_a_stage_set_aside_is_a_note(self):
+        # Review D I3: build set aside every tick (its set-up fails) was all ok.
+        self.assertNotIn("not now", {c["name"] for c in self.doctor()})
+        self.set_state(notNow={"build": {"check": "setup", "detail": "npm ci failed in "
+                                         "/Users/me/w/x", "since": "2026-12-22T08:00:00Z",
+                                         "seen": "2026-12-22T09:00:00Z", "item": "BL-001"}})
+        check = self.line("not now")
+        self.assertNote(check)
+        self.assertEqual(check["detail"], "build is set aside since 2026-12-22T08:00:00Z "
+                                          "(setup): npm ci failed in \u2026/x: nothing runs "
+                                          "at that stage until the reason is gone")
+
+    def test_long_texts_keep_their_end(self):
+        # Review D M1: git's file names fell past 64 characters.
+        reason = ("error: Your local changes to the following files would be overwritten by "
+                  "merge: docs/guide.md")
+        self.set_state(mainBehind={"by": 3, "since": "x", "reason": reason})
+        self.assertTrue(self.line("main")["detail"].endswith("docs/guide.md"))
+        self.set_state(mainBehind=None, mergeError={
+            "reason": "BL-004: GraphQL: Pull request is not mergeable: the base branch policy "
+                      "prohibits the merge", "since": "2026-12-22T19:49:10Z"})
+        self.assertIn("prohibits the merge", self.line("gh")["detail"])
+        boom = RuntimeError("x" * 100 + " the end")
+        with mock.patch.object(install, "_sandbox_check", side_effect=boom):
+            self.assertTrue(self.line("sandbox")["detail"].endswith(" the end"))
 
     def test_main_behind_while_sync_is_off_is_a_note(self):
         self.configure(sync="off")
@@ -2444,7 +2531,7 @@ class BuildDoctorTest(unittest.TestCase):
         with mock.patch.object(install.fgit, "unpushed_outside", side_effect=KeyError("x")):
             checks = self.doctor()
         names = [c["name"] for c in checks]
-        self.assertEqual(names[-7:], BUILD_LINES)
+        self.assertEqual(names[-8:], BUILD_LINES)
         main = {c["name"]: c for c in checks}["main"]
         self.assertEqual(main, {"name": "main", "ok": False,
                                 "detail": "could not be checked: KeyError: 'x'"})
@@ -2467,7 +2554,7 @@ class BuildDoctorTest(unittest.TestCase):
         by_name = {c["name"]: c for c in checks}
         self.assertEqual(by_name["stages"]["detail"], "could not be checked: ValueError: bad")
         self.assertIn("launchd", by_name)
-        self.assertEqual([c["name"] for c in checks][-7:], BUILD_LINES)
+        self.assertEqual([c["name"] for c in checks][-8:], BUILD_LINES)
 
     def test_a_check_that_raises_after_saying_something_says_only_the_failure(self):
         def half(add, *args):

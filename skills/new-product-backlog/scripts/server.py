@@ -451,7 +451,7 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                     self._send_json(400, {"error": str(e)})
             elif route == "/api/factory":
                 try:
-                    self._send_json(200, factory.status(path))
+                    self._send_json(200, self._factory_status())
                 except (core.BacklogError, OSError) as e:
                     self._send_json(400, {"error": str(e)})
             elif route == "/api/git":
@@ -573,7 +573,7 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 try:
                     self._read_body()
                     done = act(path, by="editor")
-                    status = factory.status(path)
+                    status = self._factory_status()
                     if act is factory.resume:
                         status["resume"] = done     # busy: the hold is still there
                     return self._send_json(200, status)
@@ -659,7 +659,7 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                     except OSError:
                         pass            # the log is not worth failing a saved setting for
                 # After the lock: the status may spend seconds on git.
-                self._send_json(200, factory.status(path))
+                self._send_json(200, self._factory_status())
             except (core.BacklogError, OSError) as e:
                 self._send_json(400, {"error": str(e)})
 
@@ -675,7 +675,7 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                         raise
                     self._note(result["line"])
                 # After the lock: the status may spend seconds on git.
-                status = factory.status(path)
+                status = self._factory_status()
                 status["settled"] = {k: result[k]
                                      for k in ("item", "action", "stage", "route", "status")}
                 self._send_json(200, status)
@@ -697,7 +697,7 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                         raise
                     self._note(result["line"])
                 # After the lock: the status may spend seconds on git.
-                status = factory.status(path)
+                status = self._factory_status()
                 status["settled"] = {"item": result["item"], "decision": result.get("decision"),
                                      "stage": result["stage"], "summary": result["summary"]}
                 self._send_json(200, status)
@@ -721,7 +721,7 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 with writing():
                     result = factory_decisions.retire(path, pid, factory_store.now_utc(), "tab")
                     self._note(result["line"])
-                status = factory.status(path)           # after the lock, as above
+                status = self._factory_status()           # after the lock, as above
                 status["retired"] = pid
                 self._send_json(200, status)
             except (core.BacklogError, OSError) as e:
@@ -740,9 +740,19 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 print(f"factory: the event log could not be written "
                       f"({e.strerror or type(e).__name__})", file=sys.stderr)
 
+        def _factory_status(self) -> dict:
+            """factory.status, and editorRegistered: whether run_server
+            noted this editor's port in the machine folder (True or False),
+            None when it was not served by run_server. The tab says so when
+            it is False: verification commands can reach this editor."""
+            status = factory.status(path)
+            registered = getattr(self.server, "editor_registered", None)
+            status["editorRegistered"] = registered if isinstance(registered, bool) else None
+            return status
+
         def _answer_settled(self, result: dict, action: str) -> None:
             # After the lock: the status may spend seconds on git.
-            status = factory.status(path)
+            status = self._factory_status()
             status["settled"] = {"item": result["item"], "action": action,
                                  "line": result["line"]}
             self._send_json(200, status)
@@ -846,12 +856,15 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
             try:
                 with writing():
                     data = core.load(path)
+                    row = core.get_item(data, item_id)
                     if mode == "hard":
                         core.remove_item(data, item_id, force=True)
                     else:
                         core.discard_item(data, item_id)
                     core.save(path, data)
                     self._note(f"{item_id}: {'deleted' if mode == 'hard' else 'discarded'}")
+                    if mode == "hard":      # a discard is said by the tick (close_finished)
+                        factory_intake.removed_left(path, row, None)
                     self._send_json(200, data)
             except core.BacklogError as e:
                 self._send_json(400, {"error": str(e)})
@@ -907,8 +920,9 @@ def run_server(path: Path, port: int = factory_store.EDITOR_PORT, host: str = HO
     While it serves, the port is noted in the machine folder
     (factory_store.register_editor), so the factory's verification sandbox
     refuses connections to it: a command a build wrote must not drive the
-    editor. A note that cannot be written is reported and the editor serves
-    anyway."""
+    editor. A note that cannot be written is reported on stderr and to the
+    page (status()'s editorRegistered, from httpd.editor_registered) and the
+    editor serves anyway."""
     import gitsync
 
     path = Path(path)
@@ -931,7 +945,8 @@ def run_server(path: Path, port: int = factory_store.EDITOR_PORT, host: str = HO
     print(f"open {url} (Ctrl-C to stop)")
     _interrupt_on_sigterm()
     try:
-        if not factory_store.register_editor(actual) and not factory_store.machine_escaped():
+        httpd.editor_registered = factory_store.register_editor(actual) is True
+        if not httpd.editor_registered and not factory_store.machine_escaped():
             print(f"could not note port {actual} in the machine folder: the factory's "
                   "verification sandbox will not refuse it", file=sys.stderr)
         httpd.serve_forever()

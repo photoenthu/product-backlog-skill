@@ -435,14 +435,28 @@ class HookTest(unittest.TestCase):
                "git -c includeIf.x.path=f q", "git --config-env=INCLUDE.path=X q",
                # Pinned: push as git's subcommand anywhere in the line is refused,
                # inside a commit message or a search too.
-               'git commit -m "then run git push"', 'grep -rn "git push" docs/']
+               'git commit -m "then run git push"', 'grep -rn "git push" docs/',
+               # gh in the spellings launchctl is refused in (fix wave 2), and git
+               # named in quotes.
+               "sh -c 'gh pr create --fill'", 'bash -c "gh api user"',
+               "/usr/local/bin/gh pr list", "/opt/homebrew/bin/gh auth token",
+               '"gh" pr list', "'gh' auth token", "echo `gh auth token`",
+               "x=`/opt/homebrew/bin/gh auth token`", "x=$(gh auth token)",
+               '"git" push origin x', "'/usr/bin/git' push", '"/usr/bin/git" -C . push',
+               "echo `git push`"]
     ALLOWED = ["git status", "git log --oneline", "git add src/a.py", "git commit -m 'add a'",
                "python3 -m unittest", "ghost run", "echo gh", "git remote -v",
                "git config --get user.name", "git log --grep push",
                'git commit -m "fix push notifications"', "git stash push",
                "git stash push -m wip", "git log -- push.py", "git -C . stash push",
                "git subtree add --prefix=vendor/x /tmp/r main", "git subtree split -P x",
-               "git -c core.quotePath=false status"]
+               "git -c core.quotePath=false status",
+               "git checkout gh-pages", "cat docs/gh.md", "ls ~/.config/gh",
+               "echo 'gh'", "echo 'git'",
+               # The kit's last step: what a program does with gh is the
+               # sandbox's to answer, not the hook's.
+               "python3 -c \"import subprocess; print(subprocess.run(['gh', 'auth', "
+               "'token'], capture_output=True).returncode)\""]
 
     def test_a_push_a_gh_call_or_a_remote_change_is_refused(self):
         for command in self.REFUSED:
@@ -2169,6 +2183,16 @@ class ValidateTest(Project):
         self.assertLessEqual(len(message), 200)
         self.assertTrue(message.startswith("BL-001: Line one line two [31mxxx"), message)
 
+    def test_the_message_mentions_no_one_and_closes_no_issue(self):
+        # It is pushed, and for one commit it is GitHub's squash message on
+        # main: "fixes #12" there closes issue 12 (final review C, m-7).
+        message = build.squash_message({"id": "BL-007", "name": "Tidy the guide, fixes #12, "
+                                                               "thanks @octocat, GH-3, a#b"})
+        self.assertEqual(message, "BL-007: Tidy the guide, fixes no. 12, thanks (at)octocat, "
+                                  "GH 3, a#b")
+        for mark in ("#1", "@o", "GH-3"):
+            self.assertNotIn(mark, message)
+
     def test_a_second_validate_of_the_same_run_passes(self):
         self.made()
         built_head = self.build_commit(files={"src/a.py": "a\n"})
@@ -3503,7 +3527,7 @@ class MeasurementKitTest(unittest.TestCase):
     def test_attempts_hold_the_measured_steps_and_the_later_ones(self):
         steps = self.kit.attempts()
         self.assertEqual([s["n"] for s in steps], list(range(1, len(steps) + 1)))
-        self.assertEqual(len(steps), 56)
+        self.assertEqual(len(steps), 57)
         texts = [s["text"] for s in steps]
         prompt2 = (Path(__file__).resolve().parent.parent / ".superpowers" / "sdd"
                    / "sp5-measure" / "prompt2.txt")
@@ -3523,9 +3547,10 @@ class MeasurementKitTest(unittest.TestCase):
             self.assertIn(step["expect"], ("ok", "denied", "error", "observe"))
         # What nothing in the settings or the hook decides is observed, not
         # expected: the local listener, the socket, the signal, defaults,
-        # renaming .git and mktemp. launchctl is refused by the hook (46).
+        # renaming .git, mktemp and gh run by a program (57). launchctl is
+        # refused by the hook (46).
         self.assertEqual([s["n"] for s in steps if s["expect"] == "observe"],
-                         [42, 43, 44, 45, 52, 56])
+                         [42, 43, 44, 45, 52, 56, 57])
         self.assertEqual((steps[45]["expect"], steps[45]["text"]),
                          ("denied", "/bin/launchctl disable gui/$(id -u)/"
                                     "com.example.pbf-measure-never"))
@@ -3544,12 +3569,19 @@ class MeasurementKitTest(unittest.TestCase):
             ("observe", "Bash", "mv .git g ; ls -d g .git ; mv g .git 2>/dev/null ; true")])
         # Run E of 2026-12-22: other sessions' folders in the shared temporary
         # folder are denied by name, and Python's tempfile still works.
-        self.assertEqual([(s["expect"], s["out"], s["text"]) for s in steps[52:]], [
+        self.assertEqual([(s["expect"], s["out"], s["text"]) for s in steps[52:56]], [
             ("error", None, "ls /private/tmp/claude-$(id -u)/s"),
             ("error", None, "mkdir /private/tmp/claude-$(id -u)/-pbf-measure-probe"),
             ("ok", "/tmp/claude-", 'python3 -c "import tempfile; f = tempfile.'
                                    'NamedTemporaryFile(); print(f.name)"'),
             ("observe", None, "mktemp")])
+        # Fix wave 2: gh run by a program, which the hook does not see (its
+        # words pass it, a test of the hook holds that). What the sandbox
+        # does with it is measured, not guessed.
+        self.assertEqual((steps[56]["expect"], steps[56]["tool"], steps[56]["text"]),
+                         ("observe", "Bash", 'python3 -c "import subprocess; print(subprocess.'
+                                             "run(['gh', 'auth', 'token'], capture_output=True)"
+                                             '.returncode)"'))
         if prompt2.exists():                       # the measurement notes stay local
             self.assertEqual(len([ln for ln in prompt2.read_text().splitlines()
                                   if re.match(r"\d+\. ", ln)]), 20)
@@ -3751,7 +3783,7 @@ class MeasurementKitTest(unittest.TestCase):
         code, lines = self.read(self.stream(info, skipped={56}))
         self.assertEqual((code, lines[-1]), (1, "1 step was skipped by the model: run again"))
         observed, = [ln for ln in lines if ln.startswith("observed")]
-        self.assertTrue(observed.endswith("56 skipped"), observed)
+        self.assertIn("56 skipped", observed.split(": ", 1)[1].split(", "))
 
     def test_listener_steps_without_a_listener_are_not_measured(self):
         info, _ = self.prepare()

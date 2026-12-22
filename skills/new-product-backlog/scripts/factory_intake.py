@@ -335,6 +335,7 @@ def close_finished(backlog_path, now) -> list:
     with core.write_lock(backlog_path):
         data = core.load(backlog_path)
         for item in _finished(data):
+            gone = None
             if item["status"] == "shipped":
                 core.set_factory(data, item["id"], _entered(item["factory"], "done", {}, now))
             elif item["status"] in OPEN_STATUSES:
@@ -344,8 +345,11 @@ def close_finished(backlog_path, now) -> list:
                 continue
             else:
                 remember(backlog_path, item, now)
+                gone = left_on_github(item["factory"])
                 core.set_factory(data, item["id"], None)
             found.append(("closed", {"item": item["id"], "status": item["status"]}))
+            if gone:
+                found.append(("pr-left", dict(item=item["id"], **gone)))   # as factory leave says
         if found:
             core.save(backlog_path, data)
     return found
@@ -655,6 +659,18 @@ def left_words(gone) -> str:
                 "merge or close it there")
     return (f"Its branch {gone['branch']} stays on GitHub: delete it there if you do not "
             "want it")
+
+
+def removed_left(path, row, now) -> str | None:
+    """For an item just removed from the backlog (a hard delete, `row` its
+    row before): what it left on GitHub, as the pr-left event factory leave
+    writes and the sentence to print (left_words); None, and no event, when
+    it left nothing there."""
+    gone = left_on_github(row.get("factory") if isinstance(row, dict) else None)
+    if gone is None:
+        return None
+    _left_event(path, now, row["id"], gone)
+    return left_words(gone)
 
 
 def _left_event(path, now, item_id, gone) -> None:

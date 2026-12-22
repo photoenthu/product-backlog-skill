@@ -889,6 +889,11 @@ def _real_run_refused(run) -> bool:
     return bool(os.environ.get(store.NO_REAL_RUNS_ENV)) and run is subprocess.run
 
 
+# How much of a git, gh or exception text a build line shows: enough for
+# the file names git puts at the end of its message.
+TEXT_SHOWN = 200
+
+
 def _guarded(add, name, check, *args) -> None:
     """check(add, *args), its lines kept until it returns. One that raises
     says only "could not be checked: <ExceptionName>: <message>" under
@@ -898,7 +903,7 @@ def _guarded(add, name, check, *args) -> None:
     try:
         check(lambda *a, **k: said.append((a, k)), *args)
     except Exception as e:                  # noqa: BLE001 - one check, never doctor
-        message = fgit.clean(store.one_line(str(e))) if str(e) else ""
+        message = fgit.clean(store.one_line(str(e), TEXT_SHOWN)) if str(e) else ""
         add(name, False, f"could not be checked: {type(e).__name__}"
                          + (f": {message}" if message else ""))
         return
@@ -908,8 +913,9 @@ def _guarded(add, name, check, *args) -> None:
 
 def _build_checks(add, path, cfg, state, run, home, binary, version) -> None:
     """The lines a build needs, after every other, while stages.build.mode
-    is not off: sandbox, gh, remote, verify, main, job and workspace. While
-    build is off only two can appear, and neither fails: `verify` when a
+    is not off: sandbox, editors, gh, remote, verify, main, job and workspace, then
+    `not now` (a note) for a stage set aside. While build is off only three
+    can appear, and none fails: `not now`, `verify` when a
     set-up or verification command is set (a note, so that set-up can read
     the preflight before build is switched on), and `workspace` when a work
     folder is left over. Every program goes through `run` with the launchd
@@ -920,14 +926,36 @@ def _build_checks(add, path, cfg, state, run, home, binary, version) -> None:
     env = job_env(binary)
     if build_on:
         _guarded(add, "sandbox", _sandbox_check, path, root, version, run)
+        _guarded(add, "editors", _editors_check)
         _guarded(add, "gh", _gh_check, root, cfg, state, run, env)
-        _guarded(add, "remote", _remote_check, root, cfg, run, env)
+        _guarded(add, "remote", _remote_check, root, cfg, run, env, path)
     if build_on or cfg["stages"]["verify"]["commands"] or cfg["workspace"]["setup"]:
         _guarded(add, "verify", _verify_check, path, root, cfg, env, build_on)
     if build_on:
         _guarded(add, "main", _main_check, path, root, cfg, state)
         _guarded(add, "job", _job_check, run, path, root, home)
     _guarded(add, "workspace", _workspace_check, path, build_on, root)
+    _guarded(add, "not now", _not_now_check, state)
+
+
+def _not_now_check(add, state) -> None:
+    """A note per stage the tick sets aside (state["notNow"]: a prepare's
+    not-now reason, factory.NotNow), whatever build's mode: the factory
+    runs nothing at that stage while the reason stands, and every other
+    line can be ok. No line when nothing is set aside."""
+    aside = state.get("notNow") if isinstance(state, dict) else None
+    notes = []
+    for stage, record in sorted(aside.items() if isinstance(aside, dict) else []):
+        if not isinstance(record, dict):
+            continue
+        since = record.get("since")
+        notes.append(f"{fgit.clean(stage, 40)} is set aside"
+                     + (f" since {fgit.clean(since, 40)}" if isinstance(since, str) else "")
+                     + f" ({fgit.clean(record.get('check'), 40)}): "
+                     + fgit.clean(record.get("detail") or "no reason was given", 200)
+                     + ": nothing runs at that stage until the reason is gone")
+    if notes:
+        add("not now", True, "; ".join(notes), note=True)
 
 
 def _sandbox_check(add, path, root, version, run) -> None:
@@ -961,6 +989,35 @@ def _sandbox_check(add, path, root, version, run) -> None:
     _verdict(add, "sandbox", problems, notes, passed)
 
 
+def _editors_check(add) -> None:
+    """The editors' ports the command sandbox closes to verification
+    commands, read by the reader the profile reads (store.editor_ports).
+    Passes naming them when an editor has registered; a note when none has
+    (only store.EDITOR_PORT is closed) or the list cannot be read (every
+    local TCP connection is refused: the safe side, which breaks a test
+    that serves and connects on this computer). Never fails: an editor this
+    computer does not run is not a fault, and the operator compares the
+    ports with the editors they run."""
+    ports = store.editor_ports()
+    if ports is None:
+        add("editors", True, "the list of editors' ports cannot be read, so verification "
+                             "commands are refused every local TCP connection (the safe "
+                             "side): a test that starts its own server on this computer and "
+                             "connects to it fails", note=True)
+        return
+    restart = "restart it on 0.17.0 or later"
+    if ports == [store.EDITOR_PORT]:
+        add("editors", True, f"no editor has registered its port: verification commands "
+                             f"cannot reach {store.EDITOR_PORT}, and can reach an editor on "
+                             f"any other port: {restart}", note=True)
+        return
+    shown = [str(port) for port in ports]
+    named = ", ".join(shown[:-1]) + " or " + shown[-1]
+    add("editors", True, f"verification commands cannot reach an editor on {named}; an editor "
+                         "on any other port is not registered (started before 0.17.0, or its "
+                         f"registration failed) and can be reached: {restart}")
+
+
 GH_LOGIN = ["auth", "status", "--active", "--hostname", "github.com"]
 # An account's block in `gh auth status` (gh's words since accounts came; a
 # gh before them says "Logged in to github.com as ..."), and its active line.
@@ -992,7 +1049,7 @@ def _merge_fault(state):
     error = state.get("mergeError") if isinstance(state, dict) else None
     if not isinstance(error, dict) or not error.get("reason"):
         return None
-    reason = store.one_line(error["reason"])
+    reason = store.one_line(error["reason"], TEXT_SHOWN)
     head = re.match(r"(BL-\d{3,}): ", reason)
     return (f"the merge step's fault since {store.one_line(error.get('since'), 32)}: "
             f"{fgit.clean(reason)}", bool(head and core.ID_RE.fullmatch(head.group(1))))
@@ -1078,7 +1135,43 @@ NO_AGENT = ("the job has no terminal and its own variables name no ssh agent, an
             "asks the same way")
 
 
-def _remote_check(add, root, cfg, run, env) -> None:
+def _elsewhere(path, root, remote) -> str | None:
+    """The sentence for the pull requests the remote no longer names: each
+    open item whose pull-request record has a number opened in another
+    repository than the one `remote` names today (factory_merge.opened_in),
+    which the merge step leaves alone (repo-changed). None when there is
+    none, or the remote is not on github.com (the gh line says so)."""
+    import factory_merge as merge   # here: it is the merge step's rule
+    slug = fgit.remote_slug(root, remote)
+    if slug is None:
+        return None
+    try:
+        items = core.load(path)["items"]
+    except (core.BacklogError, OSError):
+        return None
+    found = []
+    for item in items:
+        obj = item.get("factory")
+        pr = obj.get("pr") if isinstance(obj, dict) else None
+        if not (isinstance(pr, dict) and pr.get("state") in ("open", "local")
+                and isinstance(pr.get("number"), int) and pr["number"] >= 1
+                and item.get("status") not in ("shipped", "discarded")):
+            continue
+        where = merge.opened_in(pr)
+        if where is not None and where.lower() != slug.lower():
+            found.append((item["id"], where))
+    if not found:
+        return None
+    shown = ", ".join(f"{i} was opened in {store.one_line(w, 100)}" for i, w in found[:5])
+    more = f" and {len(found) - 5} more" if len(found) > 5 else ""
+    many = len(found) > 1
+    return (f"the remote changed: {remote} now names {slug}, but the pull "
+            f"request{'s' if many else ''} of {shown}{more}: nothing is viewed, pushed or merged "
+            f"for {'them' if many else 'it'} until git.remote names that repository again or "
+            f"the item leaves the factory")
+
+
+def _remote_check(add, root, cfg, run, env, path=None) -> None:
     """`git ls-remote --heads <remote> <branch>` answers within
     REMOTE_SECONDS in the job's environment, naming the branch. git is
     started as factory_git starts it: in a session of its own (so neither
@@ -1086,13 +1179,19 @@ def _remote_check(add, root, cfg, run, env) -> None:
     launchd), stdin closed, with GIT_TERMINAL_PROMPT, GIT_OPTIONAL_LOCKS and
     NO_REWRITES added to the job's environment and nothing from this shell
     (no SSH_AUTH_SOCK, no GIT_SSH_COMMAND). A failure on an ssh remote says
-    so (NO_AGENT)."""
+    so (NO_AGENT). It also fails while an open item's pull request was
+    opened in another repository than the remote names now (_elsewhere)."""
     remote, branch = cfg["git"]["remote"], cfg["git"]["branch"]
+    moved = _elsewhere(path, root, remote) if path is not None else None
+
+    def say(ok, text):
+        add("remote", ok and moved is None, text + (f"; {moved}" if moved else ""))
+
     if _real_run_refused(run):
         try:
             fgit._guard_remote(root, remote)
         except RuntimeError as e:
-            add("remote", False, f"not checked: {e}")
+            say(False, f"not checked: {e}")
             return
     argv = ["git", "-C", str(root), "ls-remote", "--heads", "--end-of-options", remote, branch]
     try:
@@ -1101,23 +1200,23 @@ def _remote_check(add, root, cfg, run, env) -> None:
                             **fgit.NO_REWRITES),
                    stdin=subprocess.DEVNULL, start_new_session=True)
     except subprocess.TimeoutExpired:
-        add("remote", False, f"git ls-remote {remote} did not answer within {REMOTE_SECONDS} "
-                             "seconds in the job's environment")
+        say(False, f"git ls-remote {remote} did not answer within {REMOTE_SECONDS} "
+                   "seconds in the job's environment")
         return
     except OSError as e:
-        add("remote", False, f"git could not be started: {e.strerror or type(e).__name__}")
+        say(False, f"git could not be started: {e.strerror or type(e).__name__}")
         return
     if done.returncode != 0:
         said = _first_line(done.stderr, done.stdout) or f"exit {done.returncode}"
         ssh = any(_SSH_URL.match(url) for url in fgit._remote_urls(root, remote))
-        add("remote", False, f"git ls-remote {remote} failed in the job's environment: {said}"
-                             + (f"; {NO_AGENT}" if ssh else ""))
+        say(False, f"git ls-remote {remote} failed in the job's environment: {said}"
+                   + (f"; {NO_AGENT}" if ssh else ""))
     elif not any(line.rstrip().endswith(f"\trefs/heads/{branch}")
                  for line in (done.stdout or "").splitlines()):
-        add("remote", False, f"{remote} has no branch {branch} (git.branch)")
+        say(False, f"{remote} has no branch {branch} (git.branch)")
     else:
-        add("remote", True, f"git ls-remote answered in the job's environment: "
-                            f"{remote}/{branch} is there")
+        say(True, f"git ls-remote answered in the job's environment: "
+                  f"{remote}/{branch} is there")
 
 
 def _shims(lines, path) -> list:
@@ -1195,7 +1294,8 @@ def _main_check(add, path, root, cfg, state) -> None:
         count = (f"by {_plural(by, 'commit', 'commits')}"
                  if isinstance(by, int) and not isinstance(by, bool)
                  else "by an unknown number of commits")
-        reason = fgit.clean(store.one_line(behind.get("reason")) or "git did not say why")
+        reason = fgit.clean(store.one_line(behind.get("reason"), TEXT_SHOWN)
+                            or "git did not say why")
         problems.append(f"main is behind {where} {count}: {reason}")
     try:
         folder = Path(path).parent.relative_to(root).as_posix()

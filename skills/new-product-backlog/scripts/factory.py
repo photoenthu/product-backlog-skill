@@ -786,7 +786,8 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
     # watched, and local main is brought up to date. A git or gh failure is
     # recorded as mergeError, never the tick's; any other failure fails it.
     try:
-        step = factory_merge.tick_step(path, cfg, state, now)
+        step = factory_merge.tick_step(path, cfg, state, now, emit=lambda type_, fields:
+                                       events.append(path, type_, now=now, **fields))
     except factory_git.GitError as e:   # GhError too; tick_step keeps its own
         step = {"events": factory_merge.note_failure(state, e.text, now), "lines": []}
     for type_, fields in step["events"]:

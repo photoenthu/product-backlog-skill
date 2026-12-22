@@ -177,13 +177,29 @@ def _env(extra: dict) -> dict:
     return env
 
 
+_FILES_FOLLOW = re.compile(r"would be (overwritten|removed) by")    # git lists them below
+FILES_SHOWN = 2                 # files named after such a line, at most
+
+
 def _said(err: str, out: str = "") -> str:
     """What git said, for an error: its fatal:, error:, remote: and push
     status lines, and any line about credentials (ssh's), else its first
-    line."""
-    lines = [ln.strip() for ln in (err or "").splitlines() if ln.strip()]
-    marked = [ln for ln in lines if ln.startswith(("fatal:", "error:", "!", "remote:"))
-              or _GIT_AUTH.search(ln)]
+    line. A line saying files would be overwritten (or removed) by a merge
+    keeps the first FILES_SHOWN of the indented lines that list them."""
+    raw = [ln for ln in (err or "").splitlines() if ln.strip()]
+    lines = [ln.strip() for ln in raw]
+    marked = []
+    for i, ln in enumerate(lines):
+        if not (ln.startswith(("fatal:", "error:", "!", "remote:")) or _GIT_AUTH.search(ln)):
+            continue
+        marked.append(ln)
+        if _FILES_FOLLOW.search(ln):
+            listed = []
+            for following in raw[i + 1:]:
+                if not following[:1].isspace():
+                    break
+                listed.append(following.strip())
+            marked += listed[:FILES_SHOWN] + (["..."] if len(listed) > FILES_SHOWN else [])
     if marked:
         return " ".join(marked)
     if lines:
@@ -899,12 +915,14 @@ def squash(root, base, head, branch, message, author) -> str:
 def push(root, remote, branch, lease=None, timeout=PUSH_TIMEOUT, commit=None) -> None:
     """Push local `branch` (a factory/ branch, else ValueError before git is
     called) to the same name on `remote`. With `lease` (a commit) the remote
-    branch is replaced only while it is still at that commit. With `commit`
-    (a full commit id) that commit is pushed to the branch's name, whatever
-    the local branch holds now."""
+    branch is replaced only while it is still at that commit; with `lease`
+    "" (NO_BRANCH) it is created only while the remote has no branch of that
+    name. With `commit` (a full commit id) that commit is pushed to the
+    branch's name, whatever the local branch holds now."""
     check_factory_branch(branch)
     for name, value in (("lease", lease), ("commit", commit)):
-        if value is not None and not (isinstance(value, str) and _HEX40.fullmatch(value)):
+        if value is not None and not (isinstance(value, str) and _HEX40.fullmatch(value)) \
+                and not (name == "lease" and value == NO_BRANCH):
             raise ValueError(f"a {name} must be a commit: {value!r}")
     _commit_arg(remote)
     _guard_remote(root, remote, push=True)
@@ -913,6 +931,30 @@ def push(root, remote, branch, lease=None, timeout=PUSH_TIMEOUT, commit=None) ->
     if lease is not None:
         args.append(f"--force-with-lease={ref}:{lease}")
     run(root, args + ["--end-of-options", remote, f"{commit or ref}:{ref}"], timeout=timeout)
+
+
+NO_BRANCH = ""                  # push's lease that expects the remote to have no such branch
+
+
+def remote_branch(root, remote, branch, timeout=FETCH_TIMEOUT) -> str | None:
+    """The commit `remote` has at refs/heads/<branch> (a factory/ branch,
+    else ValueError before git is called), asked with git ls-remote; None
+    when it has no such branch. Writes nothing. A credential failure is
+    GitError("auth", ...), every other failure GitError("network", ...), as
+    for fetch_base. Takes no lock: the caller holds none."""
+    check_factory_branch(branch)
+    _commit_arg(remote)
+    _guard_remote(root, remote)
+    ref = f"refs/heads/{branch}"
+    try:
+        out = run(root, ["ls-remote", "--end-of-options", remote, ref], timeout=timeout)
+    except GitError as e:
+        raise GitError("auth" if e.kind == "auth" else "network", e.text) from None
+    for line in out.splitlines():
+        oid, _, name = line.partition("\t")
+        if name.strip() == ref and _HEXOID.fullmatch(oid.strip()):
+            return oid.strip()
+    return None
 
 
 def delete_branch(root, branch) -> bool:

@@ -259,8 +259,9 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         self.assertEqual(set(pr["properties"]),
                          {"state", "since", "branch", "base", "number", "url", "head", "who",
                           "why", "seen", "checksSince", "noChecks", "mergeAsked", "takenOver",
-                          "wouldMerge"})
+                          "wouldMerge", "repo"})
         pp = pr["properties"]
+        self.assertEqual(pp["repo"], text(core.REPO_MAX))
         self.assertEqual(pp["state"]["enum"], list(core.PR_STATES))
         self.assertEqual(pp["who"]["enum"], list(core.PR_WHO))
         self.assertEqual(pp["branch"], text(core.BRANCH_MAX))

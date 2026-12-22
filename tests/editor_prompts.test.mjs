@@ -53,6 +53,8 @@ const fxBlockedCard = extract("fxBlockedCard");
 const fxCountsText = extract("fxCountsText");
 const fxNotNowLines = extract("fxNotNowLines");
 const fxMergeErrorText = extract("fxMergeErrorText");
+const fxEditorText = extract("fxEditorText");
+const fxAwayPullText = extract("fxAwayPullText");
 
 /* ---------- Whole-script parse guard ----------
  *
@@ -94,7 +96,8 @@ for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBack
                     "fxDailyText", "fxParkedRows", "fxEventText", "fxDraftAfterRemove",
                     "dxCards", "dxDeadlineText", "dxCount", "dxShareText", "dxPrecedentRows",
                     "dxDecideBody", "fxResumeNotice", "fxTelegramLines", "fxPullRows", "fxMainText",
-                    "fxBlockedCard", "fxCountsText", "fxNotNowLines", "fxMergeErrorText"]) {
+                    "fxBlockedCard", "fxCountsText", "fxNotNowLines", "fxMergeErrorText",
+                    "fxEditorText", "fxAwayPullText"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
   assert.ok(
     occurrences >= 2,
@@ -1549,7 +1552,8 @@ for (const canPush of [false, true]) {
 }
 // Held with no pull request yet (a moved tip, a branch already on GitHub): no push either.
 for (const reason of [["tip-moved", "its branch is not at the reviewed commit"],
-                      ["branch-exists", "a branch of that name is already on GitHub"]]) {
+                      ["branch-exists", "a branch of that name is already on GitHub"],
+                      ["repo-changed", "the remote now names another repository"]]) {
   const r = prRow({ state: "local", number: null, url: null, who: "operator", why: [reason[0]],
     whyWords: [reason[1]], canPush: true });
   assert.equal(r.action, "merge", reason[0]);
@@ -1585,11 +1589,18 @@ assert.equal(prRow({ who: "factory", why: ["taken-over"], whyWords: undefined, t
 for (const bad of ["javascript:alert(1)", "http://github.com/o/r/pull/7", " https://x", "HTTPS://x", 7]) {
   const r = prRow({ url: bad });
   assert.equal(r.link, null, String(bad));
-  assert.equal(r.urlNote, "(its address is not an https link)", String(bad));
+  assert.equal(r.urlNote, "(its address is not a GitHub pull request)", String(bad));
   assert.equal(JSON.stringify(r).indexOf("javascript:"), -1);
 }
 assert.equal(prRow({ url: null }).urlNote, null);
 assert.equal(prRow({ url: "" }).urlNote, null);
+// The server sends an address only when factory_merge.pr_fact accepts it;
+// for any other on the row it sends null and urlRefused (final review D, I1).
+const refused = prRow({ url: null, urlRefused: true });
+assert.equal(refused.link, null);
+assert.equal(refused.number, 7);
+assert.equal(refused.urlNote, "(its address is not a GitHub pull request)");
+assert.equal(prRow({ url: null, urlRefused: "yes" }).urlNote, null);
 assert.equal(prRow({ number: "7" }).number, null);
 assert.equal(prRow({ number: 7.5 }).number, null);
 // The results line.
@@ -1720,5 +1731,30 @@ assert.equal(fxEventText({ type: "item-parked", item: "BL-001", stage: "merge", 
   "item-parked · item BL-001 · stage merge · reason r");
 assert.equal(fxEventText({ type: "pr-opened", item: "BL-001", number: 5, stage: "build" }),
   "pr-opened · item BL-001 · number 5 · stage build");
+
+/* ---------- fxEventText: what workspace-leftover and pr-updated say (review D M6) ---------- */
+assert.equal(fxEventText({ type: "workspace-leftover", item: "BL-009", left: ["the folder is busy"] }),
+  "workspace-leftover · item BL-009 · left the folder is busy");
+assert.equal(fxEventText({ type: "pr-updated", item: "BL-001", number: 5, who: "operator",
+                           why: ["mode", "repo-changed"] }),
+  "pr-updated · item BL-001 · number 5 · who operator · why mode, repo-changed");
+
+/* ---------- fxEditorText: this editor not registered (review D I2) ---------- */
+assert.equal(fxEditorText(false),
+  "This editor's port is not registered, so verification commands can reach it: " +
+  "restart it on 0.17.0 or later.");
+for (const quiet of [true, null, undefined, "false", 0]) {
+  assert.equal(fxEditorText(quiet), null, String(quiet));
+}
+
+/* ---------- fxAwayPullText: an open pull request away from merge (review D M4) ---------- */
+assert.equal(fxAwayPullText("build", { pr: { state: "open", number: 5 } }),
+  ". Its pull request #5 is still open on GitHub.");
+assert.equal(fxAwayPullText("parked", { pr: { state: "open", number: 15 } }),
+  ". Its pull request #15 is still open on GitHub.");
+for (const quiet of [["merge", { pr: { state: "open", number: 5 } }], ["build", { pr: { state: "local", number: 5 } }],
+                     ["build", { pr: { state: "open" } }], ["build", { pr: null }], ["build", {}], ["build", null]]) {
+  assert.equal(fxAwayPullText(quiet[0], quiet[1]), "", JSON.stringify(quiet));
+}
 
 console.log("editor_prompts.test.mjs: all assertions passed");

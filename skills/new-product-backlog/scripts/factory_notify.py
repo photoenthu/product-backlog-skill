@@ -419,7 +419,8 @@ def yours(like: dict) -> list:
     """The pull requests at merge that are the operator's now, as
     [(pulls entry, kind, words)], in the order of like["prs"]. None is one
     the factory takes the rest of the way by itself
-    (factory_intake.factory_moves). kind is "merge" for an open one; for a
+    (factory_intake.factory_moves). kind is "merge" for an open one, with
+    `words` its first reason outside READY_REASONS in words (else None); for a
     local record (not pushed) "look" when the push would be refused (a
     reason of factory_merge.HELD_LOCAL, or taken over), with `words` the
     first such reason in factory_merge.REASON_WORDS' words; else "push"
@@ -435,7 +436,13 @@ def yours(like: dict) -> list:
         if not isinstance(pull, dict) or intake.factory_moves(pull, build_mode):
             continue
         if pull.get("state") == "open":
-            found.append((pull, "merge", None))
+            # A reason that is not the item's standing policy came later
+            # than the body that states verification and review: say it.
+            later = [merge.reason_words(r) for r in pull.get("why") or []
+                     if r not in READY_REASONS]
+            if pull.get("takenOver") is True and not later:
+                later = [merge.reason_words("taken-over")]
+            found.append((pull, "merge", later[0] if later else None))
             continue
         if pull.get("state") != "local":
             continue
@@ -447,6 +454,12 @@ def yours(like: dict) -> list:
         elif pull.get("canPush") is True and not merge.tick_pushes(pull, cfg):
             found.append((pull, "push", None))
     return found
+
+
+# The reasons an open pull request is the operator's by the item's own
+# policy, which its body states: "is ready to merge". Any other (refused,
+# checks-*, escalated, taken-over...) is said: "is open and needs a look".
+READY_REASONS = ("mode", "route", "class", "door")
 
 
 def _pr_since(like: dict, pull: dict):
@@ -473,7 +486,9 @@ def _pr_alert(project, pull: dict, kind: str, words) -> str:
     heading = _heading(project, pull)
     if kind == "merge":
         address = _address(pull)
-        return f"{heading} is ready to merge" + (f"\n{address}" if address else "")
+        said = (f"{heading} is open and needs a look: {_sentence(_reason(words))}" if words
+                else f"{heading} is ready to merge")
+        return said + (f"\n{address}" if address else "")
     if kind == "push":
         return f"{heading} is built and waits for you to push it"
     return f"{heading} is built and needs a look: {_reason(words)}"
@@ -637,17 +652,34 @@ def _left(event: dict) -> str:
     return "left the factory. " + _sentence(intake.left_words(gone))
 
 
-def _faults(state: dict) -> list:
+def _faults(state: dict, cfg=None) -> list:
     """[(sentence, reason)] of the standing faults the digest names: the
     merge step failing (state["mergeError"]), then launcher commits
-    (state["commitFailed"]). An alert first seen in quiet hours is marked
-    as said; this is where the operator hears of it."""
+    (state["commitFailed"]), then each stage set aside (state["notNow"],
+    its reason "<check>: <detail>"), then local main behind the remote
+    (state["mainBehind"], only while git.sync is on). An alert first seen
+    in quiet hours is marked as said; this is where the operator hears of
+    it. Every sentence is fixed words: a stage is named only when it is
+    one of core.FACTORY_STAGES, so minimal repeats nothing of the files."""
     found = []
     for key, sentence in (("mergeError", "The merge step is failing"),
                           ("commitFailed", "Commits are failing")):
         fault = state.get(key)
         if isinstance(fault, dict) and isinstance(fault.get("reason"), str):
             found.append((sentence, fault["reason"]))
+    aside = state.get("notNow")
+    for stage, record in sorted(aside.items() if isinstance(aside, dict) else []):
+        if not isinstance(record, dict):
+            continue
+        sentence = (f"The {stage} stage is set aside" if stage in core.FACTORY_STAGES
+                    else "A stage is set aside")
+        parts = [record.get(k) for k in ("check", "detail")]
+        found.append((sentence, ": ".join(p for p in parts if isinstance(p, str) and p)))
+    behind = state.get("mainBehind")
+    sync = ((cfg or {}).get("git") or {}).get("sync")
+    if isinstance(behind, dict) and sync not in (None, "off"):
+        reason = behind.get("reason")
+        found.append(("Local main is behind the remote", reason if isinstance(reason, str) else ""))
     return found
 
 
@@ -692,7 +724,8 @@ def _shipped(found: list) -> dict:
 
 def digest_text(project, like: dict, found, detail) -> str:
     """The daily digest. First what needs you: an operator hold, the
-    standing faults (_faults), open decisions per item, items waiting for
+    standing faults (_faults: the merge step, commits, a stage set aside,
+    main behind), open decisions per item, items waiting for
     Continue, review cards, pull requests to merge, to push or to look at
     (yours; PR_LINES_MAX of them, the rest a count), parked items. The hold
     and the faults come first, so a cut never takes them. Then what was
@@ -718,7 +751,7 @@ def digest_text(project, like: dict, found, detail) -> str:
     parked = list(board.get("parked") or [])
     state = like.get("state") or {}
     hold = _operator_hold(state)
-    faults = _faults(state)
+    faults = _faults(state, like.get("config"))
     found = [e for e in found or [] if isinstance(e, dict)]
     runs = [e for e in found if e.get("type") == "run-finished" and e.get("stage") != "probe"]
     advanced, back = _send_backs(found)

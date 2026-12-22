@@ -2165,7 +2165,9 @@ function fxDailyText(daily, nowIso, stages) {
    others, and the board says the factory merges the rest. The reasons are
    the server's words (whyWords); a server that sends none gives the
    reasons themselves. link is the address only when it starts with
-   https://; any other is not repeated (urlNote says so). withheldWhat is
+   https://: the server sends only one factory_merge.pr_fact accepts, and
+   for any other on the row sends null and urlRefused. Neither is repeated
+   (urlNote says so). withheldWhat is
    what the review could not see, while withheld is true. Every string is
    returned as it is: the DOM code puts it in textContent only. The results'
    words are the command line's (PullRequestWordingTest). [] for anything
@@ -2173,7 +2175,7 @@ function fxDailyText(daily, nowIso, stages) {
 function fxPullRows(prs, buildMode) {
   if (!Array.isArray(prs)) return [];
   const isText = function (v) { return typeof v === "string" && v !== ""; };
-  const HELD = ["taken-over", "tip-moved", "branch-exists"];
+  const HELD = ["taken-over", "tip-moved", "branch-exists", "repo-changed"];
   const rows = [];
   prs.forEach(function (p) {
     if (!p || typeof p !== "object" || Array.isArray(p)) return;
@@ -2181,7 +2183,7 @@ function fxPullRows(prs, buildMode) {
     const since = typeof p.since === "string" ? p.since : null;
     const number = typeof p.number === "number" && Math.floor(p.number) === p.number && p.number > 0
       ? p.number : null;
-    const hasUrl = p.url !== null && p.url !== undefined && p.url !== "";
+    const hasUrl = (p.url !== null && p.url !== undefined && p.url !== "") || p.urlRefused === true;
     const link = isText(p.url) && p.url.indexOf("https://") === 0 ? p.url : null;
     const why = Array.isArray(p.why) ? p.why.filter(isText) : [];
     const words = Array.isArray(p.whyWords) ? p.whyWords.filter(isText) : why;
@@ -2213,7 +2215,7 @@ function fxPullRows(prs, buildMode) {
     const action = push ? "push" : moves ? "wait" : "merge";
     rows.push({ id: String(p.id), name: typeof p.name === "string" ? p.name : "", since: since,
       state: state, number: number, link: link,
-      urlNote: hasUrl && !link ? "(its address is not an https link)" : null,
+      urlNote: hasUrl && !link ? "(its address is not a GitHub pull request)" : null,
       action: action, needsYou: action !== "wait", whoText: whoText,
       whyText: words.join("; "), pushText: pushText, resultText: result,
       withheldWhat: p.withheld === true && Array.isArray(p.withheldWhat) ? p.withheldWhat.filter(isText) : [],
@@ -2309,6 +2311,31 @@ function fxNotNowLines(notNow) {
   });
 }
 // </fxNotNowLines>
+
+// <fxEditorText>
+/* The health line for an editor whose port is not in the machine folder's
+   list (status.editorRegistered false: run_server's registration failed):
+   the command sandbox does not close it. null for true and for anything
+   else (an editor not started by run_server says nothing). */
+function fxEditorText(registered) {
+  if (registered !== false) return null;
+  return "This editor's port is not registered, so verification commands can reach it: " +
+    "restart it on 0.17.0 or later.";
+}
+// </fxEditorText>
+
+// <fxAwayPullText>
+/* What a board entry away from merge adds while its pull request is still
+   open on GitHub (the merge step still watches it; the pull request list
+   shows only items at merge). "" for any other entry. */
+function fxAwayPullText(stage, entry) {
+  const pr = entry && typeof entry === "object" ? entry.pr : null;
+  if (stage === "merge" || !pr || typeof pr !== "object" || pr.state !== "open") return "";
+  const n = pr.number;
+  if (typeof n !== "number" || Math.floor(n) !== n || n < 1) return "";
+  return ". Its pull request #" + n + " is still open on GitHub.";
+}
+// </fxAwayPullText>
 
 // <dxDeadlineText>
 /* What happens to an open decision at its deadline, for its card in the
@@ -4029,6 +4056,8 @@ function fxHealthPanel(fx) {
   fxTelegramLines(fx.telegram).forEach(function (t) {
     lines.push(h("div", { class: "fx-detail fx-tone-warn fx-telegram" }, t));
   });
+  const editor = fxEditorText(fx.editorRegistered);
+  if (editor) lines.push(h("div", { class: "fx-detail fx-tone-warn", id: "fx-editor" }, editor));
   const stop = (fx.stopped || fxHoldResumable(st.hold))
     ? h("button", { class: "btn small primary", type: "button", id: "fx-resume",
         onClick: function () {
@@ -4584,7 +4613,8 @@ function fxBoardPanel(fx) {
         const tries = (it.attempts && it.attempts[s]) || 0;
         return h("div", { "data-id": it.id }, it.id + " " + it.name +
           (tries ? " (failed " + tries + (tries === 1 ? " time)" : " times)") : "") +
-          (s === "merge" && waits.indexOf(String(it.id)) >= 0 ? ". The factory merges it." : ""));
+          (s === "merge" && waits.indexOf(String(it.id)) >= 0 ? ". The factory merges it." : "") +
+          fxAwayPullText(s, it));
       })));
   });
   const body = rows.length
@@ -4627,7 +4657,7 @@ function fxRecordPanel(fx) {
 function fxEventText(e) {
   const shown = ["item", "items", "number", "stage", "from", "outcome", "verdict", "route", "action",
                  "check", "to", "result", "by", "changes", "moved", "held", "count", "branch", "detail",
-                 "error", "reason", "file"];
+                 "error", "reason", "file", "left", "who", "why"];
   const one = function (v) {
     return v !== null && typeof v === "object" ? JSON.stringify(v) : String(v);
   };

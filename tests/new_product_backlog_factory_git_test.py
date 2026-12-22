@@ -1092,6 +1092,17 @@ class SyncTest(Project):
         self.assertEqual(got["result"], "behind")
         self.assertEqual(self.status(), before)
 
+    def test_the_reason_names_the_files_in_the_way(self):
+        # git lists them on the indented lines after its error: line; the
+        # operator needs them (final review C, m-10).
+        self.advance_remote({"README.md": "# Upstream\n", "up.txt": "up\n"})
+        (self.root / "README.md").write_text("# Mine\n")
+        (self.root / "up.txt").write_text("mine\n")
+        got = fgit.sync_main(self.root, "origin", "main", "ff")
+        self.assertEqual(got["result"], "behind")
+        self.assertIn("would be overwritten by merge: README.md", got["reason"])
+        self.assertIn("up.txt", got["reason"])
+
     def test_a_conflict_is_aborted_with_the_tree_as_before(self):
         self.advance_remote({"README.md": "# Upstream\n"})
         local = self.commit(files={"README.md": "# Local\n"})

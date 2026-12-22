@@ -48,9 +48,9 @@ _CONFIG = (r"config(?:\s+(?:set|unset|get|list|edit|rename-section|remove-sectio
 _SET_CONFIG = (r"(?:-c\s*|--config-env(?:=|\s+))[\"']?"
                r"(?i:remote|alias|include|includeif)\.")
 PUSH_PATTERNS = (
-    r"\bgit(?:-(?:" + _PUSH + r")|\b" + _GIT_OPTIONS + r"\s+(?:"
+    r"\bgit(?:-(?:" + _PUSH + r")|(?:[\"'](?=\s)|\b)" + _GIT_OPTIONS + r"\s+(?:"
     + "|".join((_PUSH, _REMOTE, _CONFIG, _SET_CONFIG)) + "))",
-    r"(^|[\s;&|(])gh\s",
+    r"(?<![^\s;&|(`'\"/])gh(?=[\s`)]|[\"']\s)",
     r"\bGIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+)\b",
 )
 # launchctl as a word of its own, wherever it stands: plain, by its path

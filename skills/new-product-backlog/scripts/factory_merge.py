@@ -52,9 +52,11 @@ with the next item. mergeError is one fault for as long as it is the same
 kind (fault_kind: its text without request ids, numbers and ports), with
 one merge-failed event when a new one begins, and it is cleared after
 CLEAN_STEPS steps in a row that reached GitHub and met no failure, or at
-once by a step that had nothing to ask of GitHub or the remote (no item
-waiting, main not behind); a step with work that made no call counts for
-nothing, so a fault that comes and goes is told once (note_failure).
+once by a step that asked nothing of GitHub or the remote (no item needed a
+call: none waits, or each waits for the operator; and main is not to be
+fetched: not behind, or git.sync off), so a fault that comes and goes is
+told once (note_failure). A fault that is one item's ("<id>: ...") clears
+the same way once that item's calls answer, or it leaves merge.
 
 This module must not import factory.py at load (factory.py imports it); it
 takes _entered, _merged and _parked from it inside the functions that need
@@ -94,7 +96,7 @@ GATES = core.PR_REASONS[:10]    # mode ... review: what gates() can say
 # Once said, kept for as long as the pull request is open.
 STICKY = ("checks-missing", "checks-unknown", "checks-timeout", "refused")
 # A local record that carries one of these is the operator's: not pushed again.
-HELD_LOCAL = ("tip-moved", "branch-exists", "taken-over")
+HELD_LOCAL = ("tip-moved", "branch-exists", "repo-changed", "taken-over")
 TRANSPORT = ("network", "timeout", "auth", "missing")   # not the item's fault: mergeError
 STEP_ITEMS = 10                 # items at merge looked at in one step, oldest first
 SETTLE_MINUTES = 10             # a pull request is this old before any merge
@@ -121,7 +123,10 @@ GH_STATES = ("OPEN", "CLOSED", "MERGED")
 MERGEABLE = ("MERGEABLE", "CONFLICTING", "UNKNOWN")
 # statusCheckRollup, by allow-list: anything else is `unknown`, which never merges.
 PASSED_CONCLUSIONS = ("SUCCESS", "NEUTRAL", "SKIPPED")
-FAILED_CONCLUSIONS = ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE")
+FAILED_CONCLUSIONS = ("FAILURE", "TIMED_OUT", "STARTUP_FAILURE")
+# A run cancelled (by a newer push, by hand) or waiting for an approval says
+# nothing of the change yet: waited for, as pending, until the watch limit.
+WAITING_CONCLUSIONS = ("CANCELLED", "ACTION_REQUIRED")
 PENDING_STATUSES = ("QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED", "EXPECTED")
 PASSED_STATES = ("SUCCESS",)
 FAILED_STATES = ("FAILURE", "ERROR")
@@ -141,7 +146,7 @@ _GH_ANSWER = re.compile(
     r"(base|head) branch was modified|head (commit|sha|ref)\b.*(match|modified|changed)|"
     r"expected head|still a draft|is a draft|in draft|merge method|not allowed|not permitted|"
     r"base branch policy|already merged|merge queue|could not resolve to a pullrequest|"
-    r"no pull requests? found|hook declined", re.I)
+    r"no pull requests? found|hook declined|no commits between", re.I)
 # Transient: GitHub could not answer now.
 _GH_TRANSIENT = re.compile(
     r"\bHTTP 5\d\d\b|\b5\d\d (Bad Gateway|Service Unavailable|Gateway Time-?out|"
@@ -169,8 +174,9 @@ class BranchMoved(fgit.GitError):
 
 
 class Unreachable(fgit.GhError):
-    """gh failed in a way that is not an answer about this pull request: the
-    step ends for this tick (gh_class)."""
+    """gh failed in a way that says GitHub, the network or the account
+    cannot be reached (a transport kind, or github_down): the step ends for
+    this tick (_gh)."""
 
 
 def _obj(item) -> dict:
@@ -289,7 +295,7 @@ def first_record(item, cfg, now) -> dict:
     if state in ("open", "local", "closed") and _commit(old.get("head")):
         record["head"] = old["head"]
     if state in ("open", "local"):
-        for key in ("base", "number", "url"):
+        for key in ("base", "number", "url", "repo"):
             if key in old:
                 record[key] = old[key]
         if state == "open" and record.get("head") == _rec(obj, "reviewed").get("head") \
@@ -502,12 +508,15 @@ def github_down(error) -> bool:
 
 
 def _gh(args, timeout=GH_TIMEOUT, input=None) -> str:
-    """fgit.gh for reading and opening. Anything but an answer about the
-    pull request is Unreachable: the step ends, and nothing is the item's."""
+    """fgit.gh for reading and opening. A failure of a transport kind, or
+    one that says GitHub is down as a whole (github_down), is Unreachable:
+    the step ends, and nothing is the item's. Any other (an answer, a 500,
+    a sentence the sorter does not know) is raised as it is: that item's
+    problem, and the walk goes on to the next."""
     try:
         return fgit.gh(args, timeout=timeout, input=input)
     except fgit.GhError as e:
-        if gh_class(e) != "refused":
+        if e.kind in TRANSPORT or github_down(e):
             raise Unreachable(e.kind, e.text) from None
         raise
 
@@ -614,6 +623,34 @@ def _at_head(seen, head) -> bool:
     return seen["state"] == "OPEN" and seen["cross"] is False and seen["head"] == head
 
 
+def _push(root, remote, branch, lease, head) -> None:
+    """Push `head` to `branch` on `remote`, with the lease `lease` (pr.head)
+    when it is a commit. When the remote's branch refuses it (it is not
+    where the lease says, or, with no lease, it exists), the remote is
+    asked where the branch is (factory_git.remote_branch, outside every
+    lock): at `head` already, the push is done; absent (a pull request
+    closed and its branch deleted on GitHub), it is pushed again expecting
+    no branch; anywhere else, BranchMoved."""
+    try:
+        fgit.push(root, remote, branch, lease=lease if _commit(lease) else None, commit=head)
+        return
+    except fgit.GitError as e:
+        if not (e.kind == "refused" and _NOT_FAST_FORWARD.search(e.text)):
+            raise
+        refused = e
+    there = fgit.remote_branch(root, remote, branch)
+    if there == head:
+        return
+    if there is not None:
+        raise BranchMoved(refused.kind, refused.text)
+    try:
+        fgit.push(root, remote, branch, lease=fgit.NO_BRANCH, commit=head)
+    except fgit.GitError as e:
+        if e.kind == "refused" and _NOT_FAST_FORWARD.search(e.text):
+            raise BranchMoved(e.kind, e.text) from None     # created meanwhile
+        raise
+
+
 def push_and_open(backlog_path, item, cfg) -> dict:
     """Push the item's reviewed head to its branch on the remote (with the
     lease pr.head when one was pushed before), then update the open pull
@@ -628,18 +665,12 @@ def push_and_open(backlog_path, item, cfg) -> dict:
     remote not on GitHub; refused for a row or a branch that may not be
     pushed (TipMoved: the branch is not at the reviewed head; BranchMoved:
     the remote's branch is not where the row says); Unreachable when gh
-    could not be answered."""
+    could not be answered. "repo" is the owner/name it was opened in
+    (pr.repo)."""
     root = stages.project_root(Path(backlog_path).resolve())
     repo = _repo(root, cfg)
     head, branch = _pushable(root, item)
-    lease = _rec(_obj(item), "pr").get("head")
-    try:
-        fgit.push(root, cfg["git"]["remote"], branch, lease=lease if _commit(lease) else None,
-                  commit=head)
-    except fgit.GitError as e:
-        if e.kind == "refused" and _NOT_FAST_FORWARD.search(e.text):
-            raise BranchMoved(e.kind, e.text) from None
-        raise
+    _push(root, cfg["git"]["remote"], branch, _rec(_obj(item), "pr").get("head"), head)
     found = _open_one(repo, branch)
     text = body(item)
     if found is not None:
@@ -662,10 +693,40 @@ def push_and_open(backlog_path, item, cfg) -> dict:
         if found is None:
             raise fgit.GhError("other", "gh pr create left no open pull request")
     return {"number": found["number"], "url": found["url"], "head": head,
-            "base": cfg["git"]["branch"]}
+            "base": cfg["git"]["branch"], "repo": repo}
 
 
 WATCH_KEYS = ("seen", "checksSince", "noChecks", "mergeAsked", "takenOver", "wouldMerge")
+
+
+def _opened_here(pr, facts) -> None:
+    """pr.repo from the facts of an opening: the repository it was opened
+    in. A pull request's number is believed only there (opened_in)."""
+    repo = facts.get("repo") if isinstance(facts, dict) else None
+    if isinstance(repo, str) and repo and len(repo) <= core.REPO_MAX:
+        pr["repo"] = repo
+    else:
+        pr.pop("repo", None)
+
+
+def opened_in(pr):
+    """The owner/name of the repository a pull-request record's number
+    belongs to: pr.repo, else the owner/name of pr.url when pr_fact accepts
+    it, else None (a row from before pr.repo with no address to read: the
+    remote's slug is taken as it is the first time it is seen, and recorded
+    at that view)."""
+    repo = pr.get("repo") if isinstance(pr, dict) else None
+    if isinstance(repo, str) and repo:
+        return repo
+    if isinstance(pr, dict) and pr_fact({"number": pr.get("number"), "url": pr.get("url")}):
+        found = _PR_URL.fullmatch(pr["url"])
+        return f"{found.group(1)}/{found.group(2)}"
+    return None
+
+
+def _same_repo(one, two) -> bool:
+    """GitHub's owner/name compare without case."""
+    return isinstance(one, str) and isinstance(two, str) and one.lower() == two.lower()
 
 
 def record_open(backlog_path, item_id, facts, now, since=None) -> dict:
@@ -685,6 +746,7 @@ def record_open(backlog_path, item_id, facts, now, since=None) -> dict:
     pr = {k: v for k, v in _rec(obj, "pr").items() if k not in WATCH_KEYS}
     pr.update(state="open", since=store.iso(now), branch=pr.get("branch") or ws.branch_name(item),
               base=facts["base"], number=facts["number"], url=facts["url"], head=facts["head"])
+    _opened_here(pr, facts)
     core.set_factory(data, item_id, dict(obj, pr=pr))
     core.save(path, data)
     return {"item": item_id, "line": f"factory: {item_id} pull request #{facts['number']} opened",
@@ -734,6 +796,7 @@ def record_pushed(backlog_path, item_id, facts, now, since=None) -> dict:
           if old.get("number") == facts["number"] or k not in WATCH_KEYS}
     pr.update(state="open", since=store.iso(now), branch=old.get("branch") or ws.branch_name(row),
               base=facts["base"], number=facts["number"], url=facts["url"], head=facts["head"])
+    _opened_here(pr, facts)
     core.set_factory(data, item_id, dict(obj, pr=pr))
     core.save(path, data)
     stage = obj.get("stage")
@@ -839,7 +902,10 @@ def send_back(backlog_path, item_id, note, now, since=None) -> dict:
 def pulls(data, cfg) -> list:
     """Every open item at merge, oldest stageSince first, as the operator's
     list of pull requests: {"id", "name", "since" (its stageSince, which an
-    action names), "state", "number", "url", "branch", "who", "why" (the
+    action names), "state", "number", "url" (only an address pr_fact accepts
+    for that number: the row can arrive with a pull, and the tab links what
+    it is sent), "urlRefused" (true when the row holds an address that was
+    not sent), "branch", "who", "why" (the
     row's reasons, as they are), "whyWords" (one sentence per reason, in
     the same order: reason_words, so the tab keeps no table of its own),
     "takenOver" (true or false, from the record), "verify" (passed when the
@@ -865,13 +931,16 @@ def pulls(data, cfg) -> list:
         pr, built = _rec(obj, "pr"), _rec(obj, "build")
         verified, reviewed = _rec(obj, "verify"), _rec(obj, "reviewed")
         state = pr.get("state", "local")
+        url = pr.get("url")
+        checked = pr_fact({"number": pr.get("number"), "url": url})
         why = list(pr.get("why") or [])
         head = built.get("head") if _commit(built.get("head")) else None
         passed = verified.get("passed") is True and head is not None \
             and verified.get("head") == head
         out.append({
             "id": row["id"], "name": row.get("name"), "since": obj.get("stageSince"),
-            "state": state, "number": pr.get("number"), "url": pr.get("url"),
+            "state": state, "number": pr.get("number"), "url": url if checked else None,
+            "urlRefused": bool(url) and not checked,
             "branch": pr.get("branch") or ws.branch_name(row), "who": pr.get("who"),
             "why": why, "whyWords": [reason_words(reason) for reason in why],
             "takenOver": pr.get("takenOver") is True,
@@ -930,6 +999,7 @@ REASON_WORDS = {
     "checks-timeout": "the checks did not finish in time",
     "taken-over": "the pull request was changed outside the factory",
     "refused": "GitHub refused the merge",
+    "repo-changed": "the remote now names another repository than the one it was opened in",
 }
 
 
@@ -947,6 +1017,8 @@ def _run_verdict(status, conclusion) -> str:
         return "unknown"
     if conclusion in FAILED_CONCLUSIONS:
         return "failed"
+    if conclusion in WAITING_CONCLUSIONS:
+        return "pending"
     if conclusion in PASSED_CONCLUSIONS and status in (None, "", "COMPLETED"):
         return "passed"
     return "unknown"
@@ -1220,8 +1292,8 @@ def note_failure(state, reason, now, reached=True, idle=False) -> list:
     (fault_kind) keeps its `since`, shows the latest reason and sets
     `clean` to 0; a failure of another kind, or the first, starts a new
     record (since now) and returns its merge-failed event. A step with no
-    failure (`reason` None) that was `idle` (it had nothing to ask of GitHub
-    or the remote: no item waiting and main not behind) clears the record
+    failure (`reason` None) that was `idle` (it asked nothing of GitHub or
+    the remote: no item needed a call, and main was not to be fetched) clears the record
     at once: nothing is left for the fault to hold up. One that `reached`
     GitHub adds one to `clean`, and the record is cleared at CLEAN_STEPS;
     one that had work and made no call changes nothing. Returns the events
@@ -1261,15 +1333,16 @@ def _at_merge(item) -> bool:
             and item.get("status") not in ("shipped", "discarded"))
 
 
-# Where an item that keeps its pull request can wait: back at build,
-# verify or review (a send-back), at decide (a rebuild that was blocked),
-# or parked (the rework count reached).
-AWAY_STAGES = ("build", "verify", "review", "decide", "parked")
+# Where an item that keeps its pull request can wait: every stage but merge
+# (where it is watched in full) and done: back at build, verify or review (a
+# send-back), at decide (a rebuild that was blocked), parked (the rework
+# count reached), or put back to groom or triage by the operator.
+AWAY_STAGES = tuple(stage for stage in core.FACTORY_STAGES if stage not in ("merge", "done"))
 
 
 def _away(item) -> bool:
     """An open item away from merge (AWAY_STAGES: a send-back, a blocked
-    rebuild or a rework park keeps its record) whose pull request record
+    rebuild, a rework park or a stage set by hand keeps its record) whose pull request record
     knows a pull request: still viewed, for its merge or its close only."""
     obj = item.get("factory")
     if not (isinstance(obj, dict) and obj.get("stage") in AWAY_STAGES
@@ -1283,11 +1356,13 @@ def _away(item) -> bool:
 class _Step:
     """One step's walk over the items at merge."""
 
-    def __init__(self, path, cfg, state, now, out):
+    def __init__(self, path, cfg, state, now, out, emit=None):
         self.path, self.cfg, self.state, self.now, self.out = path, cfg, state, now, out
+        self.emit = emit                # writes an item's events as its row is written
         self.root = stages.project_root(path)
         self.problems, self.shipped, self._slug = [], False, None
         self.reached = False            # GitHub or the remote answered a call of this step
+        self.called = False             # a call to GitHub or the remote was made
         self.unclear = dict(state.get("mergeUnclear") or {})    # as the step found it
 
     def repo(self) -> str:
@@ -1299,19 +1374,29 @@ class _Step:
         return self._slug
 
     def item(self, item) -> None:
-        """One item; a failure that is its own is noted and the walk goes on."""
+        """One item; a failure that is its own is noted and the walk goes on:
+        a git or gh failure that is not a transport kind or Unreachable, and
+        a row write the row cannot take (core.BacklogError: a row at
+        core.FACTORY_MAX_BYTES, say), which never fails the tick."""
         try:
             self._one(item)
         except fgit.GitError as e:
             if e.kind in TRANSPORT or isinstance(e, Unreachable):
                 raise
             self.problems.append(f"{item['id']}: {e.text}")
+        except core.BacklogError as e:
+            self.problems.append(fgit.clean(f"{item['id']}: {e}"))
 
     def _one(self, item) -> None:
         obj = item["factory"]
         pr = _rec(obj, "pr") or {"state": "local"}
         since = obj.get("stageSince")
         number = pr.get("number")
+        if _whole(number) and number >= 1 and pr.get("state") in ("open", "local"):
+            where = opened_in(pr)
+            if where is not None and not _same_repo(where, self.repo()):
+                self._elsewhere(item, since, pr, where)
+                return
         if obj.get("stage") != "merge":
             self._watch_held(item, since, number, away=True)    # _away: back at build
             return
@@ -1326,6 +1411,7 @@ class _Step:
         if not (_whole(number) and number >= 1):
             raise fgit.GitError("other", "the open pull request's record has no number")
         repo = self.repo()
+        self.called = True
         seen = view(repo, number)
         self.reached = True
         if seen["checks"] == "none":
@@ -1335,6 +1421,11 @@ class _Step:
             self._merge(item, since, repo, number, seen)
             return
         self._forget(item["id"])        # a clean reading: what failed before has passed
+        if "repo" not in pr:            # a row from before pr.repo: recorded at this view
+            if decision["do"] == "nothing":
+                decision = {"do": "record", "pr": dict(pr, repo=repo)}
+            elif decision["do"] == "note":
+                decision["pr"].setdefault("repo", repo)
         if decision["do"] == "nothing":
             return
         self._done(item, self._apply(item, since, decision, seen))
@@ -1348,11 +1439,33 @@ class _Step:
         the operator, or build not on), or the pull request of an item back
         at build, verify or review (`away`): viewed for its merge or its
         close only. No push, no edit, no merge call."""
-        seen = view(self.repo(), number)
+        repo = self.repo()
+        self.called = True
+        seen = view(repo, number)
         self.reached = True
         if seen["state"] in ("MERGED", "CLOSED"):
             self._done(item, self._apply(item, since, decide(item, self.cfg, seen, self.now),
                                          seen, away=away))
+
+    def _elsewhere(self, item, since, pr, where) -> None:
+        """A pull request opened in `where` while the remote names another
+        repository: nothing is viewed, pushed or merged for it, and it is
+        the operator's (repo-changed), said once."""
+        if "repo-changed" in (pr.get("why") or []):
+            return
+        away = item["factory"].get("stage") != "merge"
+        self._done(item, self._apply(item, since, {"do": "elsewhere", "where": where,
+                                                   "now": self.repo()}, None, away=away))
+
+    def _say(self, found) -> None:
+        """An item's events: written at once through `emit` when the caller
+        gave one (so a tick that dies on a later item keeps them), else
+        returned with the step's."""
+        for type_, fields in found:
+            if self.emit is not None:
+                self.emit(type_, fields)
+            else:
+                self.out["events"].append([type_, fields])
 
     def _forget(self, item_id) -> None:
         for key in ("mergeRetries", "mergeUnclear"):
@@ -1362,7 +1475,7 @@ class _Step:
         if done is None:
             return                      # the row moved while GitHub was asked
         kind, found, lines = done
-        self.out["events"].extend(found)
+        self._say(found)
         self.out["lines"].extend(lines)
         if kind in ("shipped", "parked"):
             self._clean_up(item)
@@ -1370,13 +1483,26 @@ class _Step:
 
     def _open(self, item, pr, since) -> None:
         """Push and open a local record, in build mode on, unless it is the
-        operator's (HELD_LOCAL). A push the branch's position refused hands
-        the row to the operator once."""
+        operator's (HELD_LOCAL). The row is read again first, and nothing is
+        pushed for one that moved since the step began (the operator took it
+        out meanwhile, say). A push the branch's position refused hands the
+        row to the operator once. A pull request opened for a row that moved
+        during the push is recorded where the row is now (record_pushed), or,
+        when it left the factory, said with its number (pr-orphaned)."""
         if not self._pushes(pr):
             return                      # pushing needs build mode on, or the operator's button
         self.repo()
+        with core.write_lock(self.path):
+            try:
+                row = core.get_item(core.load(self.path), item["id"])
+            except core.BacklogError:
+                return
+        if not _at_merge(row) or row["factory"].get("stageSince") != since \
+                or (_rec(row["factory"], "pr") or {"state": "local"}) != pr:
+            return                      # it moved while GitHub was asked about another
+        self.called = True
         try:
-            facts = push_and_open(self.path, item, self.cfg)
+            facts = push_and_open(self.path, row, self.cfg)
         except TipMoved:
             self._done(item, self._apply(item, since, {"do": "hold", "reason": "tip-moved"}, None))
             return
@@ -1388,10 +1514,11 @@ class _Step:
         self.reached = True
         with core.write_lock(self.path):
             try:
-                done = record_open(self.path, item["id"], facts, self.now, since)
-            except intake.Changed:
-                return
-        self.out["events"].extend(done["events"])
+                done = record_pushed(self.path, item["id"], facts, self.now, since)
+            except intake.Changed as e:
+                done = {"line": store.one_line(f"factory: {e}", 1000), "events": [
+                    ["pr-orphaned", {"item": item["id"], "number": facts["number"]}]]}
+        self._say(done["events"])
         self.out["lines"].append(done["line"])
 
     def _merge(self, item, since, repo, number, seen) -> None:
@@ -1438,7 +1565,7 @@ class _Step:
             self._done(item, self._apply(item, since, {"do": "refused", "text": e.text}, seen))
             return
         self._forget(item_id)
-        self.out["events"].append(["pr-merge-asked", {"item": item_id, "number": number}])
+        self._say([["pr-merge-asked", {"item": item_id, "number": number}]])
 
     def _apply(self, item, since, decision, seen, away=False):
         """Write what `decision` means for the item, under the write lock
@@ -1450,7 +1577,7 @@ class _Step:
         intent's decision then carries as "cfg")."""
         from factory import _entered, _merged, _parked     # here: factory.py imports this module
         item_id, now, do = item["id"], self.now, decision["do"]
-        if away and do not in ("shipped", "park"):
+        if away and do not in ("shipped", "park", "elsewhere"):
             return None
         with core.write_lock(self.path):
             data = core.load(self.path)
@@ -1484,7 +1611,7 @@ class _Step:
             elif do == "shipped":
                 artifacts = list(row.get("artifacts") or [])
                 url = pr.get("url")
-                if isinstance(url, str) and url and not any(
+                if pr_fact({"number": pr.get("number"), "url": url}) and not any(
                         isinstance(a, dict) and a.get("url") == url for a in artifacts):
                     artifacts.append({"label": "Pull request", "url": url})
                 core.edit_item(data, item_id, status="shipped", artifacts=artifacts)
@@ -1523,8 +1650,11 @@ class _Step:
                               for type_, fields in answer.get("events") or []]
                     lines = [f"factory: {item_id} merge -> build"]
             else:
-                if do == "note":
+                if do in ("note", "record"):
                     record = decision["pr"]
+                elif do == "elsewhere":     # another repository's number: the operator's
+                    record = dict(pr, who="operator",
+                                  why=_ordered((pr.get("why") or []) + ["repo-changed"]))
                 elif do == "refused":       # GitHub said no: the pull request is the operator's
                     record = {k: v for k, v in pr.items() if k != "mergeAsked"}
                     record.update(who="operator", why=_ordered((pr.get("why") or []) + ["refused"]))
@@ -1544,6 +1674,12 @@ class _Step:
                                                  "why": record.get("why")}])
                 if do == "hold":
                     lines = [f"factory: {item_id} is the operator's to push: {decision['reason']}"]
+                elif do == "record":
+                    found, lines = [], []   # only where it was opened: nothing to say
+                elif do == "elsewhere":
+                    lines = [f"factory: {item_id} pull request #{pr.get('number')} is in "
+                             f"{decision['where']}, but the remote now names "
+                             f"{decision['now']}: it is yours"]
                 else:
                     lines = [f"factory: {item_id} pull request #{record.get('number')} updated"]
             if kind == "parked":
@@ -1566,8 +1702,8 @@ class _Step:
         except (RuntimeError, OSError) as e:
             left.append({"path": item["id"], "reason": fgit.clean(e)})
         if left:
-            self.out["events"].append(["workspace-leftover", {"item": item["id"], "left": [
-                fgit.clean(f"{x['path']}: {x['reason']}") for x in left][:LEFT_MAX]}])
+            self._say([["workspace-leftover", {"item": item["id"], "left": [
+                fgit.clean(f"{x['path']}: {x['reason']}") for x in left][:LEFT_MAX]}]])
         try:
             fgit.delete_branch(self.root, ws.branch_name(item))
         except ValueError:
@@ -1658,7 +1794,7 @@ def _sync(root, cfg, state, now, out, shipped, step=None):
     return None
 
 
-def tick_step(backlog_path, cfg, state, now) -> dict:
+def tick_step(backlog_path, cfg, state, now, emit=None) -> dict:
     """The tick's merge step, after the decisions' step, in every build mode
     (an open pull request is watched after build is switched off too), and
     never while the factory is switched off or stopped. Nothing inside a
@@ -1684,7 +1820,9 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
     ["mergeUnclear"], ["mergeRetries"] and ["sweepNoted"] are changed in
     place. Returns
     {"events": [[type, fields]], "lines": [...]} for the caller to write
-    and commit."""
+    and commit. With `emit` (a callable of type and fields) each item's
+    events are written through it as soon as its row is, and are not
+    returned: a tick killed during a later item's call keeps them."""
     path = Path(backlog_path).resolve()
     out = {"events": [], "lines": []}
     if windows.blocks(cfg["blackout"], now, 0) is not None:
@@ -1696,10 +1834,9 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
     waiting = sorted((item for item in data["items"] if _at_merge(item) or _away(item)),
                      key=lambda item: (str(item["factory"].get("stageSince") or ""),
                                        item["id"]))[:STEP_ITEMS]
-    # Nothing to ask of GitHub or the remote, decided before any call: no
-    # item waiting (so nothing can ship) and main not behind (no fetch).
-    idle = not waiting and not state.get("mainBehind")
-    step = _Step(path, cfg, state, now, out)
+    # main marked behind asks the remote for a fetch, unless git.sync is off.
+    fetch = bool(state.get("mainBehind")) and cfg["git"]["sync"] != "off"
+    step = _Step(path, cfg, state, now, out, emit)
     failure, stopped = None, False
     try:
         for item in waiting:
@@ -1718,6 +1855,9 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
     if stopped:
         return out
     _sweep(path, state, out)            # local only: it does not wait for GitHub
+    # Nothing was asked of GitHub or the remote: no item needed a call (none
+    # waits, or each waits for the operator) and main is not to be fetched.
+    idle = not step.called and not fetch
     if failure is None:
         failure = _sync(step.root, cfg, state, now, out, step.shipped, step)
     out["events"].extend(note_failure(

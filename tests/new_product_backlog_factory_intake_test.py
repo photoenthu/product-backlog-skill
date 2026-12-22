@@ -773,6 +773,19 @@ class CloseFinishedTest(Backlog):
         payload = stages.groom_input(item, self.cfg, data, self.path)
         self.assertEqual(payload["concern"], intake.REOPENED_CONCERN)
 
+    def test_a_discarded_item_with_an_open_pull_request_says_what_stays(self):
+        pr = {"state": "open", "since": "2026-12-14T10:00:00Z", "number": 5,
+              "url": "https://github.com/o/r/pull/5", "branch": "factory/BL-001-a",
+              "head": "2" * 40}
+        b = self.add("B", stage="merge", pr=pr)
+        self.ship(b, "discarded")
+        found = intake.close_finished(self.path, NOW)
+        self.assertEqual(found, [("closed", {"item": b, "status": "discarded"}),
+                                 ("pr-left", {"item": b, "number": 5,
+                                              "url": "https://github.com/o/r/pull/5",
+                                              "branch": "factory/BL-001-a", "closed": False})])
+        self.assertEqual(intake.closed_line(found), f"factory: closed {b} (discarded)")
+
     def test_a_discarded_item_at_done_leaves_too(self):
         d = self.add("D", stage="done")
         self.ship(d, "discarded")

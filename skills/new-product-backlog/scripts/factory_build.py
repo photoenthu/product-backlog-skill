@@ -144,9 +144,9 @@ _SET_CONFIG = (r"(?:-c\s*|--config-env(?:=|\s+))[\"']?"
 # the operator: a git host there is reachable), and for a plain `git push`
 # the copy having no remote and the deny rule Bash(git push *); not these.
 PUSH_PATTERNS = (
-    r"\bgit(?:-(?:" + _PUSH + r")|\b" + _GIT_OPTIONS + r"\s+(?:"
+    r"\bgit(?:-(?:" + _PUSH + r")|(?:[\"'](?=\s)|\b)" + _GIT_OPTIONS + r"\s+(?:"
     + "|".join((_PUSH, _REMOTE, _CONFIG, _SET_CONFIG)) + "))",
-    r"(^|[\s;&|(])gh\s",
+    r"(?<![^\s;&|(`'\"/])gh(?=[\s`)]|[\"']\s)",
     r"\bGIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+)\b",
 )
 _PUSH_RES = tuple(re.compile(p) for p in PUSH_PATTERNS)
@@ -2048,11 +2048,23 @@ def _tests_changed(root, base, changed, patterns) -> list:
     return sorted(found)
 
 
+# What GitHub reads in a commit message pushed to it: an issue (#12, GH-12,
+# so "fixes #12" closes it once on main) and a mention (@name). Spelled
+# out instead: the title's zero-width breaks are format characters, which
+# factory_git.squash refuses.
+_REFERENCES = ((re.compile(r"#(?=\d)"), "no. "), (re.compile(r"@(?=[A-Za-z0-9])"), "(at)"),
+               (re.compile(r"\b(GH)-(?=\d)", re.I), r"\1 "))
+
+
 def squash_message(item) -> str:
     """The kept commit's message, built by code from the row, never from the
     result: `<id>: <name>` as one line with no control or format character,
-    cut to factory_git.SQUASH_MESSAGE_MAX characters."""
-    return store.one_line(f"{item['id']}: {item.get('name') or ''}", fgit.SQUASH_MESSAGE_MAX)
+    no issue reference and no mention (_REFERENCES), cut to
+    factory_git.SQUASH_MESSAGE_MAX characters."""
+    name = item.get("name") or ""
+    for pattern, spelled in _REFERENCES:
+        name = pattern.sub(spelled, name)
+    return store.one_line(f"{item['id']}: {name}", fgit.SQUASH_MESSAGE_MAX)
 
 
 def squash_author(root) -> dict:

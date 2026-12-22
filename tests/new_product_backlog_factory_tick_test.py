@@ -7224,7 +7224,7 @@ class MergeStepTest(Engine):
             order.append("decisions")
             return real(*args, **kwargs)
 
-        def merge_step(path, cfg, state, now):
+        def merge_step(path, cfg, state, now, emit=None):
             order.append(("merge", cfg["stages"]["build"]["mode"]))
             return {"events": [["pr-opened", {"item": "BL-001", "number": 5}]],
                     "lines": ["factory: BL-001 pull request #5 opened"]}

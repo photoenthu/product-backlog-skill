@@ -350,16 +350,17 @@
                 "base": { "type": "string", "maxLength": 120 },
                 "number": { "type": "integer", "minimum": 0 },
                 "url": { "type": "string", "maxLength": 300 },
+                "repo": { "type": "string", "maxLength": 200 },
                 "head": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
                 "who": { "type": "string", "enum": ["operator", "factory"] },
                 "why": {
-                  "type": "array", "maxItems": 18, "uniqueItems": true,
+                  "type": "array", "maxItems": 19, "uniqueItems": true,
                   "items": {
                     "type": "string",
                     "enum": ["mode", "route", "class", "door", "tests-changed", "escalated",
                              "tried-to-push", "size", "verify", "review", "tip-moved",
-                             "branch-exists", "base-moved", "checks-missing", "checks-unknown",
-                             "checks-timeout", "taken-over", "refused"]
+                             "branch-exists", "repo-changed", "base-moved", "checks-missing",
+                             "checks-unknown", "checks-timeout", "taken-over", "refused"]
                   }
                 },
                 "seen": {
