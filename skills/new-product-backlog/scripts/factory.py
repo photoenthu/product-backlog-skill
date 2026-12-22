@@ -1469,23 +1469,34 @@ def _end_run_left_behind(path, work, spec) -> None:
     and before its stage's validate reads anything (the build's hold): this
     user's processes whose start-up environment holds the run's own
     factory_runner.RUN_ENV (its run id, which the spec put in extraEnv and
-    _checked_spec checked), and sandboxed ones of macOS's own programs
-    whose working folder is the run's (factory_exec.end_left_behind). A
-    left-behind-ended event says how many. Nothing for a run whose spec
-    names none (the front half's runs and the probe have no Bash tool).
-    Never raises; bounded by factory_exec.LEFT_SECONDS. Starts no process:
-    the one Popen of claude stays in factory_runner.run."""
+    _checked_spec checked), and orphaned sandboxed ones whose environment
+    the kernel does not show, working in the run's working folder when that
+    is inside the work or temporary root (the build's copy; a stage working
+    in the main repository is matched by its variable alone)
+    (_end_run_marked). Nothing for a run whose spec names none (the front
+    half's runs and the probe have no Bash tool). Never raises; bounded by
+    factory_exec.LEFT_SECONDS. Starts no process: the one Popen of claude
+    stays in factory_runner.run."""
     value = (spec.get("extraEnv") or {}).get(factory_runner.RUN_ENV)
     if value is None or value != work["runId"]:
         return
+    _end_run_marked(path, value, work.get("item"), work.get("stage"), spec.get("cwd"))
+
+
+def _end_run_marked(path, run_id, item, stage, cwd=None) -> None:
+    """End the processes carrying factory_runner.RUN_ENV=`run_id`
+    (factory_exec.end_left_behind, held to the work and temporary roots),
+    and those in `cwd` by the folder rule when `cwd` is inside one of them,
+    and write a left-behind-ended event when anything was ended or a
+    problem met. Never raises."""
     try:
-        done = factory_exec.end_left_behind(
-            [f"{factory_runner.RUN_ENV}={value}"],
-            [spec["cwd"]] if isinstance(spec.get("cwd"), str) else [],
-            factory_workspace.confine_roots())
+        roots = factory_workspace.confine_roots()
+        folders = [cwd] if factory_exec._strictly_in(cwd, [os.fspath(r) for r in roots]) else []
+        done = factory_exec.end_left_behind([f"{factory_runner.RUN_ENV}={run_id}"], folders,
+                                            roots)
         if done["ended"] or done["problem"]:
-            events.append(path, factory_workspace.LEFT_EVENT, item=work["item"],
-                          stage=work["stage"], count=done["ended"], problem=done["problem"])
+            events.append(path, factory_workspace.LEFT_EVENT, item=item, stage=stage,
+                          count=done["ended"], problem=done["problem"])
     except Exception as e:              # bookkeeping never decides a run
         print(f"factory: processes left behind could not be ended ({type(e).__name__})",
               file=sys.stderr)
@@ -2363,6 +2374,11 @@ def _recover(path, cfg, state, now) -> None:
         return
     killed = _kill_run(run, now)
     info = run if isinstance(run, dict) else {}
+    if isinstance(info.get("id"), str) and factory_exec.RUN_ID.fullmatch(info["id"]):
+        # What the dead tick's run left (a build's commands carry its id) is
+        # ended before the run is charged. A run that carried none matches
+        # nothing.
+        _end_run_marked(path, info["id"], info.get("item"), info.get("stage"))
     # A heartbeat marked it interrupted, and the tick died before judging it:
     # never an attempt, as it would not have been one.
     interrupted = info.get("interrupted") if isinstance(info.get("interrupted"), str) else None

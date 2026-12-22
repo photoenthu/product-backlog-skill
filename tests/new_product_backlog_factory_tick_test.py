@@ -788,6 +788,62 @@ class StageTest(Project):
         self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
         self.assertEqual(self.types(), ["run-abandoned", "stage-failed"])
 
+    def test_recovery_ends_what_the_dead_ticks_run_left_before_charging_it(self):
+        # M4: the run id names its leftovers (factory_runner.RUN_ENV). The
+        # ending is a stand-in here: no process table is read.
+        run_id = "20261214T140000Z-build-" + self.a
+        state = self.state()
+        state["run"] = {"id": run_id, "stage": "groom", "item": self.a,
+                        "startedAt": "2026-12-14T14:00:00Z", "heartbeat": "2026-12-14T14:00:30Z",
+                        "pid": None, "timeoutSeconds": 900, "sessionId": "x"}
+        store.save_state(self.path, state)
+        calls = []
+
+        def ending(marks, folders, roots, procs=None):
+            calls.append((marks, folders, roots, self.factory_of(self.a).get("attempts")))
+            return {"ended": 2, "problem": None}
+
+        with mock.patch.object(factory.factory_exec, "end_left_behind", ending):
+            self.tick(stages={})
+        self.assertEqual(calls, [([f"{factory_runner.RUN_ENV}={run_id}"], [],
+                                  factory.factory_workspace.confine_roots(), {})])
+        self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
+        self.assertEqual(self.types(), ["left-behind-ended", "run-abandoned", "stage-failed"])
+        [found] = [e for e in events.recent(self.path, 50) if e["type"] == "left-behind-ended"]
+        self.assertEqual((found["item"], found["stage"], found["count"]), (self.a, "groom", 2))
+        # A recorded id that is not a run id ends nothing.
+        state = self.state()
+        state["run"] = dict(state.get("run") or {}, id="../x", stage="groom", item=self.a,
+                            startedAt="2026-12-14T14:00:00Z", pid=None, sessionId="x")
+        store.save_state(self.path, state)
+        with mock.patch.object(factory.factory_exec, "end_left_behind", ending):
+            self.tick(stages={})
+        self.assertEqual(len(calls), 1)
+
+    def test_a_runs_working_folder_is_a_folder_to_end_in_only_inside_a_root(self):
+        # I2: a later stage whose working folder is the main repository is
+        # matched by the run's variable alone.
+        calls = []
+
+        def ending(marks, folders, roots, procs=None):
+            calls.append(list(folders))
+            return {"ended": 0, "problem": None}
+
+        run_id = "20261214T140000Z-build-" + self.a
+        work = {"runId": run_id, "item": self.a, "stage": "build"}
+        inside = str(factory.factory_workspace.confine_roots()[0] / "p" / "BL-001" / "build")
+        with mock.patch.object(factory.factory_exec, "end_left_behind", ending):
+            for cwd in (inside, os.path.dirname(self.path), "/", None):
+                factory._end_run_left_behind(self.path, work, {
+                    "cwd": cwd, "extraEnv": {factory_runner.RUN_ENV: run_id}})
+        self.assertEqual(calls, [[inside], [], [], []])
+
+    def test_a_run_id_has_the_shape_the_ending_accepts(self):
+        for stage, item in (("build", self.a), ("probe", None), ("prioritize", None)):
+            with self.subTest(stage=stage):
+                self.assertTrue(factory.factory_exec.RUN_ID.fullmatch(
+                    factory._run_id(NOW, stage, item)))
+
     def test_the_blackout_check_uses_the_stage_run_length(self):
         self.configure(blackout=MARKET)                 # the handler's run may take 15 min
         stages = {"groom": handler()}

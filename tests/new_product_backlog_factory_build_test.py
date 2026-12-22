@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -1039,6 +1040,15 @@ class PrepareTest(Project):
             with self.assertRaises(Made):
                 self.prepare(now=later)
         make.assert_called_once()
+        self.cfg["workspace"]["read"] = []
+        self.assertEqual(self.refusal(now=later), ("setup", "deps failed: the install broke"))
+        # A tool folder put on PATH opens a folder to the set-up too (M8).
+        extra = os.pathsep.join(["/opt/another-tool/bin", os.environ.get("PATH", "")])
+        with mock.patch.dict(os.environ, {"PATH": extra}), \
+                mock.patch.object(build.ws, "make", side_effect=Made) as make:
+            with self.assertRaises(Made):
+                self.prepare(now=later)
+        make.assert_called_once()
 
     @requires_sandbox
     def test_a_setup_failure_under_the_profile_says_how_a_tool_is_opened(self):
@@ -1053,6 +1063,27 @@ class PrepareTest(Project):
     def setup_run(self, run):
         self.cfg["workspace"]["setup"] = [{"name": "deps", "run": run, "timeoutSeconds": 30}]
         self.cfg["stages"]["verify"]["sandbox"] = "on"
+
+    @requires_sandbox
+    def test_a_setup_writes_its_log_with_the_repository_in_a_closed_home(self):
+        # Review I1: with the main repository in the home folder, the set-up
+        # log (in its run folder) was in the closed region, and a program
+        # that examines its own output (cat, node) was refused. The home here
+        # is a stand-in, the test's own folder that holds the repository.
+        home = Path(self.root).parent
+        (home / "Documents").mkdir()
+        (home / "Documents" / ".env").write_text("SECRET=1\n")
+        line = f"cat README.md && ! cat {shlex.quote(str(home / 'Documents' / '.env'))}"
+        if shutil.which("node"):
+            line += " && node -e \"console.log('node-ok')\""
+        self.setup_run(line)
+        with mock.patch.object(ws, "real_home", return_value=str(home)):
+            self.assertIsNone(self.prepare())
+        log = (self.run_dir / "setup.log").read_text()
+        self.assertIn((Path(self.root) / "README.md").read_text(), log)
+        self.assertIn("Operation not permitted", log)
+        self.assertNotIn("SECRET", log)
+        self.assertEqual(log.count("node-ok"), 1 if shutil.which("node") else 0)
 
     @requires_sandbox
     def test_a_setup_cannot_write_the_copys_git_configuration_or_claude(self):
@@ -1133,7 +1164,7 @@ class PrepareTest(Project):
                                            "run": leave_running(ready)}]
         self.assertIsNone(self.prepare())
         home = ws.attempt_paths(self.backlog, "BL-001", self.copy().parent.name)["home"]
-        self.addCleanup(fexec.end_left_behind, [f"HOME={home}"])
+        self.addCleanup(fexec.end_left_behind, [f"HOME={home}"], [], ws.confine_roots())
         pid = child_pid(self.run_dir / "setup.log")
         self.assertTrue(ready.exists())
         self.assertFalse(running(pid))
@@ -2478,11 +2509,23 @@ class TickTest(Project):
     def leaving_runner(self, answer):
         """A runner whose run leaves a process running with the run's own
         environment (its extraEnv, the run id among it), as a Bash command
-        of the model's would."""
+        of the model's would. The run id is made impossible for a real run
+        to carry: factory._run_id is patched to end it with -t<32 random
+        hex>, a part no real id has (a real one ends with its stage or a
+        BL-NNN item), so the mark matches only this test's processes."""
+        own = uuid.uuid4().hex
+        real_run_id = factory._run_id
+        patcher = mock.patch.object(factory, "_run_id",
+                                    lambda *a: f"{real_run_id(*a)}-t{own}")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
         def run(spec, on_start=None, on_heartbeat=None):
             ready = self.scratch / f"ready-{len(self.specs)}"
-            self.addCleanup(fexec.end_left_behind,
-                            [f"BACKLOG_FACTORY_RUN={spec['extraEnv']['BACKLOG_FACTORY_RUN']}"])
+            mark = spec["extraEnv"]["BACKLOG_FACTORY_RUN"]
+            self.assertTrue(mark.endswith(f"-t{own}"))
+            self.addCleanup(fexec.end_left_behind, [f"BACKLOG_FACTORY_RUN={mark}"], [],
+                            ws.confine_roots())
             done = subprocess.run(leave_running(ready), shell=True, capture_output=True,
                                   text=True, timeout=30,
                                   env=dict(os.environ, **spec["extraEnv"]))

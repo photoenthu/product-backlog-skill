@@ -6,8 +6,9 @@ commands and the set-up commands of the factory's config. It is never given
 claude. A model is started in exactly one place, factory_runner.run.
 
 `run` starts one shell line in a process group of its own, with no stdin,
-the environment it is given and nothing else, both outputs appended to a log
-file, a time limit and a heartbeat. With a profile it runs under
+the environment it is given and nothing else, both outputs read through one
+pipe and appended to a log file by `run` itself, a time limit and a
+heartbeat. With a profile it runs under
 /usr/bin/sandbox-exec. Its command line ends with `sh --session-id <mark>`
 (the shell's $0, $1 and $2, harmless to the line; $0 is `sh`, so the shell's
 own errors read "sh: line 1: ..."), the form factory._is_the_run looks for,
@@ -105,11 +106,15 @@ The stages end it afterwards, best effort (end_left_behind): every command
 runs with its pass's or attempt's own HOME and TMPDIR, paths under a fresh
 token nothing else uses, and a process whose start-up environment holds one
 of them is ended (as is a build run's, by BACKLOG_FACTORY_RUN), and so is a
-sandboxed one of macOS's own programs (whose environment the kernel does
-not show) whose working folder is in the pass's folders. Known limits: a
-process that replaced its own environment when it started a new program is
-not found that way, and until it is ended it lives on, inside its sandbox,
-with write access only to the write folders of its own profile.
+sandboxed one whose environment the kernel does not show (macOS's platform
+programs, and others it protects: hardened browsers' helpers, measured on
+2026-12-22) whose working folder is in the pass's folders and that is an
+orphan or the child of one ended. The arguments are held to the work and
+temporary roots (left_problem). Known limits: a process that replaced its
+own environment when it started a new program is not found that way, and
+until it is ended it lives on, inside its sandbox, with write access only
+to the write folders of its own profile; it holds no descriptor to the log
+(`run` reads a pipe and closes it).
 That is why a write folder is never a path an earlier profile could name
 (factory_workspace.make and new_pass), why profile() and command_env() refuse a
 write folder that is a link, and why profile's `confine` exists: such a
@@ -138,12 +143,29 @@ are refused. Without the metadata rule on the home folder itself, `cd
 "$HOME"` fails. Under the real home folder closed (only ~/.local opened from
 PATH), `python3 -m venv`, `python3 -m pip --version`, `node -v`, `npm -v`,
 `git --version`, `cc --version` and `xcrun --find clang` gave the same
-result as without the rule.
+result as without the rule. With /private/tmp and the account's own
+temporary folder closed too (shared_temp, profile's `closed`), measured the
+same day, these and compiling a one-line C file still gave the same result;
+git, cc and xcrun print that their cache file in the account's temporary
+folder cannot be made, and go on.
+
+Known limit, measured on 2026-12-22: a command can read the start-up
+environment of the operator's other processes (the KERN_PROCARGS2 sysctl;
+the kernel hides only protected programs'). None of `(deny process-info*
+(target others))`, `(deny process-info-pidinfo)` (with or without `(target
+others)`), the other process-info-* operations, `(deny sysctl-read ...)` on
+kern.procargs2 by name, prefix or regex, `(deny sysctl-read)` or `(deny
+sysctl*)` stopped the read with a shell, python3, git and node still
+running: `(deny process-info*)` and `(deny process-info-pidinfo)` stop
+every program from starting, and the sysctl rules leave the read working
+(the last two break node).
 """
 from __future__ import annotations
 
 import ctypes
 import os
+import re
+import select
 import signal
 import stat
 import subprocess
@@ -160,6 +182,9 @@ SANDBOX_CHECK_SECONDS = 10
 MAX_LOG_BYTES = 50 * 1024 * 1024    # a command whose output passes this is ended
 TAIL_CHARS = 2000                   # the output kept with a command's result
 POLL_SECONDS = 1.0                  # how often the wait loop looks
+READ_BYTES = 1024 * 1024            # one read of a command's output pipe
+FEED_BYTES = 4 * 1024 * 1024        # read in one pass of the wait loop, at most
+DRAIN_BYTES = 1024 * 1024           # read after the shell's exit, at most
 KILL_GRACE_SECONDS = 5.0            # SIGTERM to SIGKILL
 KEEP_SHELL = "trap : EXIT; "        # keeps the shell as the group leader (see above)
 DEFAULT_LANG = "en_US.UTF-8"
@@ -168,7 +193,14 @@ DEFAULT_LANG = "en_US.UTF-8"
 # A command's kept output can reach a committed record, so its secrets stay out.
 HIDDEN = (".ssh", ".aws", ".azure", ".config/gh", ".config/gcloud", ".netrc", ".npmrc",
           ".pypirc", ".git-credentials", ".gnupg", ".docker", ".kube", ".claude",
-          "Library/Keychains")
+          "Library/Keychains",
+          # Tokens of toolchains whose folders PATH opens (open_list), and
+          # shell and REPL histories.
+          ".config/git/credentials", ".config/op", ".cargo/credentials",
+          ".cargo/credentials.toml", ".gem/credentials", ".composer/auth.json", ".pulumi",
+          ".fly", ".orbstack", ".terraform.d", ".vault-token", ".local/share/atuin",
+          ".bash_history", ".zsh_history", ".zsh_sessions", ".python_history",
+          ".node_repl_history")
 MDNS_SOCKET = "/private/var/run/mDNSResponder"
 # Without the network: TCP and UDP to this computer only.
 NETWORK_RULES = (
@@ -204,12 +236,15 @@ DENY_RULES = (
     "(deny signal)",
     "(allow signal (target same-sandbox))",
 )
-# macOS's own folders in a home folder. A tool folder on PATH inside one of
-# them opens only its parent (or itself), never the whole standard folder.
+# macOS's own folders in a home folder, and the shared ones of the XDG
+# layout. A tool folder on PATH inside one of them opens only its parent (or
+# itself), never the whole folder. Compared by _folded: the volume does not
+# care about case (measured: ~/documents/x/bin was ~/Documents/x/bin).
 STANDARD_FOLDERS = ("Applications", "Desktop", "Documents", "Downloads", "Library", "Movies",
-                    "Music", "Pictures", "Public", "Sites")
+                    "Music", "Pictures", "Public", "Sites", ".cache", ".config", ".local")
 # A folder opened with another it needs: cargo's binaries run rustup's toolchains.
 COMPANIONS = {".cargo": (".rustup",)}
+DARWIN_USER_TEMP_DIR = 65537        # confstr name (sys/unistd.h); os.confstr_names lacks it
 
 
 class TimedOut(Exception):
@@ -293,6 +328,11 @@ def _confined_folder(path, root, real_root) -> tuple:
     return _safe(walk, "a write folder"), between
 
 
+def _folded(text) -> str:
+    """`text` as the file system compares names: NFC, case folded."""
+    return unicodedata.normalize("NFC", os.fspath(text)).casefold()
+
+
 def _between(top, path) -> list:
     """The folders strictly between `top` and `path` (`path` under `top`),
     joined from `top` and `path`'s own parts: nothing is resolved."""
@@ -306,20 +346,29 @@ def _between(top, path) -> list:
 def open_list(home, path, extra=(), keep_out=()) -> list:
     """The folders under `home` a command may read when the home folder is
     closed (profile's `home`), from the `path` it will get (a PATH string)
-    and `extra` (the config's workspace.read: ~/... or absolute). Pure: no
-    folder is listed, resolved or tested; every path is compared as written.
+    and `extra` (the config's workspace.read, each ~/...). Pure: no folder
+    is listed, resolved or tested; every path is compared as written, names
+    NFC and case folded (_folded), as the volume compares them.
 
-    For each absolute entry of `path` lexically under `home`: the child of
-    `home` that holds it is opened, unless that child is one of
-    STANDARD_FOLDERS, when only the entry's parent is (the entry itself
-    when its parent is that folder or `home`). An entry that is `home`
-    opens nothing. With ~/.cargo comes ~/.rustup (COMPANIONS). Then each
-    entry of `extra` under `home` (and not `home` itself). An entry equal
-    to, inside or above a path of `keep_out` (the main repository's root,
-    the work root, the temporary root) is dropped: those have rules of
-    their own, and a folder above the repository would open it. Sorted,
-    each once."""
+    For each absolute entry of `path` lexically under `home`, the first of
+    these that is kept: the child of `home` that holds it, unless that child
+    is one of STANDARD_FOLDERS; the entry's parent (the entry itself when
+    its parent is `home` or a standard folder); the entry itself. An entry
+    that is `home` opens nothing. With ~/.cargo comes ~/.rustup
+    (COMPANIONS). Then each ~/... entry of `extra` (not `home` itself). A
+    folder equal to, inside or above a path of `keep_out` (the main
+    repository's root, the work root, the temporary root) is not kept:
+    those have rules of their own, and a folder above the repository would
+    open it. Sorted, each once."""
     home = os.path.abspath(os.fspath(home))
+    folded_keep = [_folded(os.path.abspath(os.fspath(x))) for x in keep_out]
+    standard = {_folded(x) for x in STANDARD_FOLDERS}
+
+    def kept(folder):
+        folder = _folded(folder)
+        return not any(_inside_lexically(folder, x) is not None
+                       or _inside_lexically(x, folder) is not None for x in folded_keep)
+
     found = []
     for entry in path.split(os.pathsep):
         if not os.path.isabs(entry):
@@ -327,23 +376,17 @@ def open_list(home, path, extra=(), keep_out=()) -> list:
         parts = _inside_lexically(entry, home)
         if not parts:
             continue
-        if parts[0] not in STANDARD_FOLDERS:
-            found.append(os.path.join(home, parts[0]))
-            found += [os.path.join(home, x) for x in COMPANIONS.get(parts[0], ())]
-        elif len(parts) <= 2:
-            found.append(os.path.join(home, *parts))
-        else:
-            found.append(os.path.join(home, *parts[:-1]))
+        child = os.path.join(home, parts[0])
+        tries = [] if _folded(parts[0]) in standard else [child]
+        tries += [os.path.join(home, *parts[:max(len(parts) - 1, 2)]), os.path.join(home, *parts)]
+        chosen = next((x for x in tries if kept(x)), None)
+        if chosen is not None:
+            found.append(chosen)
+            if chosen == child:
+                found += [os.path.join(home, x) for x in COMPANIONS.get(parts[0], ())]
     for entry in extra:
-        if entry.startswith("~/"):
-            entry = os.path.join(home, entry[2:])
-        if os.path.isabs(entry) and _inside_lexically(entry, home):
-            found.append(os.path.abspath(entry))
-
-    def kept(folder):
-        return not any(_inside_lexically(folder, x) is not None
-                       or _inside_lexically(x, folder) is not None for x in keep_out)
-
+        if entry.startswith("~/") and _inside_lexically(os.path.join(home, entry[2:]), home):
+            found.append(os.path.abspath(os.path.join(home, entry[2:])))
     return sorted(x for x in set(found) if kept(x))
 
 
@@ -351,7 +394,7 @@ DENY_WRITE_KINDS = ("literal", "subpath")
 
 
 def profile(write_dirs, hide, network=False, closed_ports=None, confine=(), home=None,
-            home_open=(), deny_write=()) -> str:
+            home_open=(), deny_write=(), closed=()) -> str:
     """The sandbox-exec profile for a command: writes only under
     `write_dirs` (and a few devices), no reads of `hide`, the keychain
     services and the other ways out above out of reach, no signal to a
@@ -388,6 +431,14 @@ def profile(write_dirs, hide, network=False, closed_ports=None, confine=(), home
     folders' read rule and the hidden paths follow, in that order, so a
     hidden path inside an opened folder stays hidden and a command's own
     folders stay readable when a root is in the home folder.
+
+    `closed` names more folders closed to reading the same way, with
+    nothing opened in them (shared_temp: /private/tmp and the account's own
+    temporary folder, which hold other programs' files): `(deny file-read*
+    (subpath ...))`, then file-read-metadata on each and on each folder
+    between one and a root, a write folder or the home folder inside it,
+    right after the write rules, so the home folder's rules, the roots'
+    rules and a command's own folders come after them and win inside them.
 
     `deny_write` names paths under a write folder a command may not write:
     (path, kind) pairs, kind "literal" (a file name: that name only) or
@@ -434,6 +485,22 @@ def profile(write_dirs, hide, network=False, closed_ports=None, confine=(), home
     lines.append("(allow file-write* " + " ".join(writes + [DEVICES]) + ")")
     if denied:
         lines.append("(deny file-write* " + " ".join(denied) + ")")
+    shut = []
+    for folder in closed:
+        real = _real(folder, "a shared temporary folder")
+        if real not in shut:
+            shut.append(real)
+    if shut:
+        lookups = list(shut)
+        inside = [real for _r, real in roots] + loose
+        if home is not None:
+            inside.append(_real(home, "the home folder"))
+        for top in shut:
+            for x in inside:
+                lookups.extend(b for b in _between(top, x) if b not in lookups)
+        lines.append("(deny file-read* " + " ".join(f'(subpath "{x}")' for x in shut) + ")")
+        lines.append("(allow file-read-metadata " + " ".join(f'(literal "{x}")' for x in lookups)
+                     + ")")
     if home is not None:
         real_home = _real(home, "the home folder")
         opened = []
@@ -460,7 +527,7 @@ def profile(write_dirs, hide, network=False, closed_ports=None, confine=(), home
         lookups = [real for _r, real in roots] + between
         lines.append("(allow file-read-metadata " + " ".join(f'(literal "{x}")' for x in lookups)
                      + ")")
-    if (roots or home is not None) and real_dirs:
+    if (roots or home is not None or shut) and real_dirs:
         lines.append("(allow file-read* " + " ".join(writes) + ")")
     reads = []
     for path in hide:
@@ -520,6 +587,22 @@ def _denied_writes(folders, deny_write) -> list:
     return out
 
 
+def shared_temp() -> list:
+    """The shared temporary folders a profile closes (profile's `closed`):
+    /private/tmp and the account's own temporary folder
+    (confstr(_CS_DARWIN_USER_TEMP_DIR), /private/var/folders/.../T), each
+    made real; one that cannot be found is left out. A command's TMPDIR is
+    its own folder under the temporary root, which keeps its own rules."""
+    out = ["/private/tmp"]
+    try:
+        mine = os.confstr(DARWIN_USER_TEMP_DIR)
+    except (OSError, ValueError):
+        mine = None
+    if mine and os.path.isabs(mine):
+        out.append(os.path.realpath(mine))
+    return out
+
+
 def hidden(home, extra=()) -> list:
     """The paths a command may not read: HIDDEN under `home`, then `extra`,
     with a leading ~/ expanded against `home`. An extra entry that is not
@@ -541,22 +624,22 @@ def hidden(home, extra=()) -> list:
 
 def read_problem(entry, home, hide=()) -> str | None:
     """Why `entry` of the config's workspace.read cannot be opened to a
-    command, or None. It is read as hidden reads an extra path (~/...
-    against `home`, or absolute) and must be plain (no empty, "." or ".."
-    part), hold nothing a profile string cannot (a double quote, a
-    backslash, a control character), lie inside `home` and not be `home`
-    itself, and be neither in nor above a hidden path (HIDDEN, then `hide`;
-    an entry of `hide` that hidden refuses is skipped: its own check
-    reports it). The reason never names the entry."""
+    command, or None. It must be written from the home folder (~/..., read
+    against `home`): an absolute path would name the account in a committed
+    config, and fail the check on every other computer. It must be plain
+    (no empty, "." or ".." part), hold nothing a profile string cannot (a
+    double quote, a backslash, a control character), not be `home` itself,
+    and be neither in nor above a hidden path (HIDDEN, then `hide`; an entry
+    of `hide` that hidden refuses is skipped: its own check reports it). The
+    reason never names the entry."""
     home = os.path.abspath(os.fspath(home))
     if entry == "~" or (entry.startswith("~/") and not entry[2:].strip("/")):
         return "cannot be the home folder itself"
-    if entry.startswith("~/"):
-        path, rest = os.path.join(home, entry[2:]), entry[2:]
-    elif os.path.isabs(entry):
-        path, rest = entry, entry[1:]
-    else:
-        return "must be ~/... or an absolute path"
+    if os.path.isabs(entry):
+        return "must be written from the home folder, as ~/..., so the config names no account"
+    if not entry.startswith("~/"):
+        return "must be ~/..."
+    path, rest = os.path.join(home, entry[2:]), entry[2:]
     if any(c in '"\\' or unicodedata.category(c) == "Cc" for c in entry):
         return "must not hold a double quote, a backslash or a control character"
     if any(part in ("", ".", "..") for part in rest.rstrip("/").split("/")):
@@ -617,11 +700,18 @@ def command_env(work, *, tmp, home) -> dict:
         if problem is not None:         # no path: the message can reach a row
             raise ValueError(f"{name} must be an existing real folder of this user's "
                              f"({problem})")
-    path = os.environ.get("PATH", os.defpath)
-    kept = [entry for entry in path.split(os.pathsep) if entry and os.path.isabs(entry)]
-    return {"PATH": os.pathsep.join(kept),
+    return {"PATH": command_path(),
             "LANG": os.environ.get("LANG") or DEFAULT_LANG,
             "HOME": str(home), "TMPDIR": str(tmp)}
+
+
+def command_path() -> str:
+    """The PATH a command gets: the launcher's, its absolute entries only
+    (an empty or relative entry would let a program in the command's own
+    folder win)."""
+    path = os.environ.get("PATH", os.defpath)
+    return os.pathsep.join(entry for entry in path.split(os.pathsep)
+                           if entry and os.path.isabs(entry))
 
 
 def argv(line: str, mark: str, profile=None) -> list:
@@ -666,6 +756,12 @@ SZOMB = 5                           # pbi_status of a process that has ended
 LEFT_GRACE_SECONDS = 2.0            # SIGTERM to SIGKILL
 LEFT_SECONDS = 5.0                  # the whole of end_left_behind, at most
 LEFT_POLL_SECONDS = 0.05
+PARENT_STEPS = 64                   # how far a leftover's parents are followed
+# The variable a build run carries (factory_runner.RUN_ENV: a test keeps the
+# two equal; not imported, to keep this module free of the runner), and the
+# shape of its value (factory._run_id: <UTC stamp>-<stage>[-<item>]).
+RUN_MARK = "BACKLOG_FACTORY_RUN"
+RUN_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z(-[A-Za-z0-9]+)+")
 
 
 class _BsdInfo(ctypes.Structure):
@@ -782,18 +878,63 @@ def _made_real(path, roots) -> str:
     return os.path.abspath(os.fspath(path))
 
 
+def _strictly_in(path, roots) -> bool:
+    """Whether `path` is an absolute path strictly inside one of `roots`
+    (each absolute), compared as written: never a root itself."""
+    return (isinstance(path, str) and os.path.isabs(path)
+            and any(_inside_lexically(path, r) for r in roots))
+
+
+def left_problem(marks, folders, roots) -> str | None:
+    """Why end_left_behind refuses these arguments, or None. Every root must
+    be absolute (and there must be one); every folder strictly inside a
+    root; every mark either HOME= or TMPDIR= and a path strictly inside a
+    root, or RUN_MARK= and a value shaped like a run id (RUN_ID). So no
+    caller can aim it at /, the home folder, the main repository or another
+    program's processes. Never names a path."""
+    roots = [os.fspath(r) for r in roots]
+    if not roots or not all(os.path.isabs(r) for r in roots):
+        return "no work or temporary root to hold them to"
+    for folder in folders:
+        if not _strictly_in(os.fspath(folder), roots):
+            return "a folder outside the work and temporary roots"
+    for mark in marks:
+        name, sep, value = mark.partition("=") if isinstance(mark, str) else ("", "", "")
+        if not sep:
+            return "a mark that is not NAME=value"
+        if name in ("HOME", "TMPDIR"):
+            if not _strictly_in(value, roots):
+                return f"a {name} outside the work and temporary roots"
+        elif name == RUN_MARK:
+            if not RUN_ID.fullmatch(value):
+                return f"a {RUN_MARK} that is not a run id"
+        else:
+            return "a mark that is not HOME, TMPDIR or " + RUN_MARK
+    return None
+
+
 def end_left_behind(marks, folders=(), roots=(), procs=None) -> dict:
     """End what a command left running, best effort: every process of this
     user whose start-up environment holds one of `marks` exactly (a whole
     entry, "HOME=<the pass's home>", say: a mark is never matched as a
     prefix), and, among processes whose environment the kernel does not
-    show (macOS's own programs: _Procs.environment), every sandboxed one
-    whose working folder is in `folders` (paths in `roots` made real by
-    _made_real). Never this process, its parents, or another user's
-    process. SIGTERM, LEFT_GRACE_SECONDS, then SIGKILL to what is left, and
-    each process is read again (its owner, its start time, the mark or the
-    folder) immediately before each signal, so a pid used again by another
-    process is never signalled. The whole is bounded by LEFT_SECONDS.
+    show (_Procs.environment), every sandboxed one whose working folder is
+    in `folders` (paths in `roots` made real by _made_real) and that is an
+    orphan (its parent is launchd, pid 1) or the child of a process matched
+    by either rule. The command's own shell is reaped by then, so what it
+    left reaches launchd through processes it left too; a program the
+    operator runs in such a folder, from a session that is still alive, is
+    not ended. Never this process, its parents, or another user's process.
+    SIGTERM, LEFT_GRACE_SECONDS, then SIGKILL to what is left, and each
+    process is read again (its owner, its start time, the mark or the
+    folder and parent) immediately before each signal, so a pid used again
+    by another process is never signalled. The whole is bounded by
+    LEFT_SECONDS.
+
+    Arguments left_problem refuses end nothing and read nothing: `roots`
+    are the work root and the temporary root (factory_workspace's
+    confine_roots), which hold every folder and every HOME and TMPDIR. No
+    marks and no folders end nothing.
 
     Returns {"ended": how many were signalled, "problem": one line or None}.
     Never raises: a failure to read the process table or to signal is the
@@ -801,8 +942,11 @@ def end_left_behind(marks, folders=(), roots=(), procs=None) -> dict:
 
     Known limits: a process that replaced its own environment when it
     started a new program (exec with another one) is not found by a mark,
-    and one of macOS's own programs that left the folders, or ran without a
-    sandbox, is not found at all. `procs` stands in for _Procs in tests."""
+    and one whose environment is not shown (macOS's platform programs, and
+    others the kernel protects, hardened browsers' helpers among them) that
+    left the folders, ran without a sandbox or has a living parent outside
+    these rules is not found at all. `procs` stands in for _Procs in
+    tests."""
     try:
         return _end_left_behind(marks, folders, roots, procs)
     except Exception as e:             # never the stage's failure
@@ -812,10 +956,14 @@ def end_left_behind(marks, folders=(), roots=(), procs=None) -> dict:
 
 def _end_left_behind(marks, folders, roots, procs) -> dict:
     started = time.monotonic()
-    marks = {os.fsencode(m) for m in marks}
-    folders = [_made_real(f, roots) for f in folders]
+    marks, folders = list(marks), [os.fspath(f) for f in folders]
     if not marks and not folders:
         return {"ended": 0, "problem": None}
+    refused = left_problem(marks, folders, roots)
+    if refused is not None:
+        return {"ended": 0, "problem": f"processes left behind were not looked for ({refused})"}
+    marks = {os.fsencode(m) for m in marks}
+    folders = [_made_real(f, roots) for f in folders]
     procs = procs if procs is not None else _Procs()
     uid = os.getuid()
     spared, pid = {os.getpid()}, os.getpid()
@@ -826,7 +974,7 @@ def _end_left_behind(marks, folders, roots, procs) -> dict:
         pid = known[1] if known is not None else 0
         spared.add(pid)
 
-    def match(pid, start=None):
+    def match(pid, start=None, depth=0):
         """(start time) when `pid` is one to end now, else None."""
         known = procs.info(pid)
         if known is None or known[0] != uid or known[3] or pid in spared \
@@ -837,18 +985,26 @@ def _end_left_behind(marks, folders, roots, procs) -> dict:
             return None
         if env:
             return known[2] if marks.intersection(env) else None
-        if folders and procs.sandboxed(pid):
-            cwd = procs.cwd(pid)
-            if cwd is not None and _under(cwd, folders):
-                return known[2]
+        if not folders or not procs.sandboxed(pid):
+            return None
+        cwd = procs.cwd(pid)
+        if cwd is None or not _under(cwd, folders):
+            return None
+        parent = known[1]
+        if parent == 1 or parent in picked or (
+                depth < PARENT_STEPS and parent not in (0, pid)
+                and match(parent, depth=depth + 1) is not None):
+            return known[2]
         return None
 
-    try:
+    picked = set()                      # matched by the scan: their children stay matched
+    try:                                # while they are being ended
         found = {}
         for pid in procs.pids(uid):
             start = match(pid)
             if start is not None:
                 found[pid] = start
+        picked.update(found)
     except OSError as e:
         return {"ended": 0, "problem": f"the process list could not be read "
                                        f"({e.strerror or type(e).__name__})"}
@@ -914,60 +1070,111 @@ def run(line, *, cwd, env, timeout, log, mark, profile=None, on_start=None,
     (`timeout` seconds, by time.monotonic) and say what happened:
     {"exit", "seconds", "timedOut", "tooLarge", "tail", "cut"}.
 
+    Both outputs go into one pipe, which this function reads (select, at
+    most POLL_SECONDS at a time, so a quiet command costs nothing and a
+    chatty one is read as fast as it writes) and appends to `log` itself: no
+    command holds a descriptor to the log, which is in the main repository,
+    a folder a profile hides (measured: a program that examines its own
+    output, cat, node, /usr/bin/python3, was refused or lost its output when
+    that was a file there), and a process left behind cannot grow it.
+
     `exit` is the shell's exit code. The shell never execs (KEEP_SHELL), so
     a command in the line that a signal killed gives 128 + the signal's
     number (137 for SIGKILL), as the shell reports it. `exit` is None only
     when the shell itself died of a signal, or when this function ended the
-    group: at the time limit (`timedOut`), or once the output written since
-    the start passed MAX_LOG_BYTES (`tooLarge`), whatever code the shell
-    then exited with. `tail` is the end of what this command wrote to `log`,
-    and `cut` says whether it is only the end (more was written).
-    `on_start(pid)` is called once the process exists, `on_heartbeat()` every
-    `heartbeat_seconds`. An exception from either, or any BaseException in
-    the wait, ends the process group and propagates. After the command
-    exits its group gets SIGKILL, so a background child does not outlive it.
-    A command that cannot be started raises OSError. `mark` is the stage
-    run's session id and must be one word."""
+    group: at the time limit (`timedOut`), or once the output read since the
+    start passed MAX_LOG_BYTES (`tooLarge`, checked as each read is
+    written), whatever code the shell then exited with. The run ends when
+    the shell exits, not at the pipe's end: a process left behind may hold
+    its write end for ever. What the pipe already holds then is read
+    (DRAIN_BYTES at most, without waiting) and the pipe closed, so such a
+    process's next write fails. `tail` is the end of what this command
+    wrote to `log`, and `cut` says whether it is only the end (more was
+    written). `on_start(pid)` is called once the process exists,
+    `on_heartbeat()` every `heartbeat_seconds`. An exception from either,
+    or any BaseException in the wait, ends the process group and
+    propagates. After the command exits its group gets SIGKILL, so a
+    background child does not outlive it. A command that cannot be started
+    raises OSError. `mark` is the stage run's session id and must be one
+    word."""
     if not (isinstance(mark, str) and mark and mark.split() == [mark]):
         raise ValueError("mark must be one word")
     started = time.monotonic()
     timed_out = too_large = False
-    with open(log, "ab") as out:
-        offset = os.fstat(out.fileno()).st_size
-        proc = subprocess.Popen(argv(line, mark, profile), cwd=os.fspath(cwd), env=dict(env),
-                                stdin=subprocess.DEVNULL, stdout=out, stderr=out,
-                                start_new_session=True)   # its own group, ended whole
-        try:
-            if on_start is not None:
-                on_start(proc.pid)
-            deadline = started + float(timeout)
-            beat = max(float(heartbeat_seconds), 0.1)
-            next_beat = time.monotonic() + beat
-            while True:
-                now = time.monotonic()
-                if now >= deadline:
-                    _end(proc)
-                    timed_out = True
-                    break
-                try:
-                    proc.wait(timeout=max(0.01, min(POLL_SECONDS, deadline - now,
-                                                    next_beat - now)))
-                    break
-                except subprocess.TimeoutExpired:
-                    pass
-                if os.fstat(out.fileno()).st_size - offset > MAX_LOG_BYTES:
-                    _end(proc)
-                    too_large = True
-                    break
-                if on_heartbeat is not None and time.monotonic() >= next_beat:
-                    next_beat = time.monotonic() + beat
-                    on_heartbeat()
-            # The leader is reaped; a group id outlives its leader while any
-            # member remains, so this reaches a background child and nothing else.
-            _killpg(proc.pid, signal.SIGKILL)
-        except BaseException:
-            _end(proc)
-            raise
+    read_end, write_end = os.pipe()
+    try:
+        os.set_blocking(read_end, False)
+        with open(log, "ab", buffering=0) as out:
+            offset = os.fstat(out.fileno()).st_size
+            written = 0
+
+            def pump(budget) -> bool:
+                """Append what the pipe holds now, up to about `budget`
+                bytes, to the log; True at the pipe's end."""
+                nonlocal written
+                got = 0
+                while got < budget:
+                    try:
+                        chunk = os.read(read_end, READ_BYTES)
+                    except BlockingIOError:
+                        return False
+                    if not chunk:
+                        return True
+                    out.write(chunk)
+                    got += len(chunk)
+                    written += len(chunk)
+                return False
+
+            proc = subprocess.Popen(argv(line, mark, profile), cwd=os.fspath(cwd), env=dict(env),
+                                    stdin=subprocess.DEVNULL, stdout=write_end, stderr=write_end,
+                                    start_new_session=True)   # its own group, ended whole
+            os.close(write_end)
+            write_end = None
+            try:
+                if on_start is not None:
+                    on_start(proc.pid)
+                deadline = started + float(timeout)
+                beat = max(float(heartbeat_seconds), 0.1)
+                next_beat = time.monotonic() + beat
+                ended = False                   # the pipe's end was read
+                while True:
+                    now = time.monotonic()
+                    if now >= deadline:
+                        _end(proc)
+                        timed_out = True
+                        break
+                    wait = max(0.01, min(POLL_SECONDS, deadline - now, next_beat - now))
+                    if ended:
+                        try:
+                            proc.wait(timeout=wait)
+                            break
+                        except subprocess.TimeoutExpired:
+                            pass
+                    else:
+                        if select.select([read_end], [], [], wait)[0]:
+                            ended = pump(FEED_BYTES)
+                            if written > MAX_LOG_BYTES:
+                                _end(proc)
+                                too_large = True
+                                break
+                        if proc.poll() is not None:
+                            break
+                    if on_heartbeat is not None and time.monotonic() >= next_beat:
+                        next_beat = time.monotonic() + beat
+                        on_heartbeat()
+                # The leader is reaped; a group id outlives its leader while any
+                # member remains, so this reaches a background child and nothing else.
+                _killpg(proc.pid, signal.SIGKILL)
+                if not too_large:
+                    pump(DRAIN_BYTES)
+                    too_large = written > MAX_LOG_BYTES
+            except BaseException:
+                _end(proc)
+                raise
+    finally:
+        os.close(read_end)
+        if write_end is not None:
+            os.close(write_end)
     code = proc.returncode
     tail, cut = _tail(log, offset)
     return {"exit": None if timed_out or too_large or code is None or code < 0 else code,

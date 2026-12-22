@@ -330,26 +330,46 @@ profile the launcher writes:
 - no network, except to this computer (tests start local servers); `workspace.setup`
   alone gets the network;
 - no read of `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.netrc`, `~/.npmrc`, `~/.claude`,
-  the keychain files, or what `stages.verify.hide` adds; the keychain services are
-  unreachable;
+  the keychain files, the credential files of common toolchains (git's, cargo's, gem's,
+  composer's, pulumi's, fly's, orbstack's, terraform's, vault's, 1Password's CLI), shell
+  and REPL histories (`factory_exec.HIDDEN` is the list), or what `stages.verify.hide`
+  adds; the keychain services are unreachable;
 - no read of the home folder at all, except the folders that hold tools: each folder of
-  `PATH` that is inside it (the home's child that holds it, such as `~/.local` or
+  `PATH` that is inside it (the home's child that holds it, such as `~/.pyenv` or
   `~/.cargo`, which brings `~/.rustup`; inside a standard folder such as `~/Documents`,
-  the entry's parent) and each entry of `workspace.read` (`~/...` or an absolute path in
-  the home folder, never the home folder itself, never in or above a hidden path; the
-  config refuses anything else). The paths leading to them can be looked up, not listed.
-  A set-up failure under the profile says that a tool outside `PATH` is opened with
-  `workspace.read`. The same rule closes the home folder to the build's set-up;
+  or `~/.local`, `~/.config` or `~/.cache`, only the entry's parent, or the entry itself
+  when it sits right in one, so `~/.local/bin` opens `~/.local/bin`; names compared as
+  the disk compares them, case and Unicode form folded; a folder that would hold the
+  main repository or a work root narrows to the entry) and each entry of
+  `workspace.read` (written `~/...`, never absolute, so the committed config names no
+  account; never the home folder itself, never in or above a hidden path; the config
+  refuses anything else). The paths leading to them can be looked up, not listed. A
+  set-up failure under the profile says that a tool outside `PATH` is opened with
+  `workspace.read`, and so is the folder a program on `PATH` under `~/.local` or
+  `~/.config` links to. The same rule closes the home folder to the build's set-up;
+- no read of `/private/tmp` or of the account's own temporary folder
+  (`/private/var/folders/.../T`), which hold other programs' files; the command's own
+  `TMPDIR` is under the factory's temporary root, which keeps its own rules;
+- a command's output goes through a pipe the launcher reads and copies into the log: no
+  command holds the log (in the main repository's run folder, which is hidden), and a
+  process it leaves behind cannot write to it after the command ends;
 - `/bin/launchctl` cannot be started (a program that speaks to launchd itself is not
   stopped by this);
 - what a command leaves running is ended, best effort, when the pass ends, and before
   the item's folders are made again or removed: a process whose start-up environment
-  holds the pass's `HOME` or `TMPDIR`, or, for a program of macOS's own whose environment
-  the kernel does not show, a sandboxed one working in the pass's folders. A process that
-  replaced its own environment is not found. A build run is marked the same way
-  (`BACKLOG_FACTORY_RUN`) and what it leaves is ended when the run ends. Each time
-  something is ended, or the process list cannot be read, one `left-behind-ended` event
-  says how many;
+  holds the pass's `HOME` or `TMPDIR`, or, for one whose environment the kernel does not
+  show (macOS's platform programs, and other protected ones such as hardened browsers'
+  helpers), a sandboxed one working in the pass's folders whose parent is launchd or a
+  process ended by these rules (so a program the operator runs there from a live session
+  is left alone). Every folder and every `HOME` and `TMPDIR` must lie inside the work or
+  temporary root, or nothing is looked for. A process that replaced its own environment
+  is not found. A build run is marked the same way (`BACKLOG_FACTORY_RUN`, a run id) and
+  what it leaves is ended when the run ends, or by the next tick's recovery when the tick
+  died. Each time something is ended, or the process list cannot be read, a process
+  cannot be signalled or time runs out, one `left-behind-ended` event says how many;
+- a command can still read the start-up environment of the operator's other processes
+  (measured: no sandbox rule stops it without stopping every program), so a token kept
+  in a running program's environment is within its reach;
 - `HOME` and `TMPDIR` point into the work folder, and the environment is `PATH`, `LANG`
   and those two.
 

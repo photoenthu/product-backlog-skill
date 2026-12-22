@@ -318,48 +318,55 @@ def confine_roots() -> list:
 
 
 def home_rules(backlog_path, cfg, env) -> dict:
-    """factory_exec.profile's `home` and `home_open` for a command whose
-    environment is `env`: the account's home folder (real_home) closed to
-    reading but for factory_exec.open_list's folders, built from env's PATH
-    and workspace.read, keeping out the main repository's root and the work
-    and temporary roots (as written and as real paths: each has rules of
-    its own). Nothing under the home folder is resolved."""
+    """factory_exec.profile's `home`, `home_open` and `closed` for a command
+    whose environment is `env`: the account's home folder (real_home)
+    closed to reading but for factory_exec.open_list's folders, built from
+    env's PATH and workspace.read, keeping out the main repository's root
+    and the work and temporary roots (as written and as real paths: each
+    has rules of its own); and the shared temporary folders
+    (factory_exec.shared_temp) closed. Nothing under the home folder is
+    resolved."""
     home = real_home()
-    keep = [os.fspath(_root(backlog_path))]
-    for root in confine_roots():
-        keep += [os.fspath(root), os.path.realpath(root)]
+    root = os.fspath(_root(backlog_path))
+    keep = [root, os.path.realpath(root)]
+    for folder in confine_roots():
+        keep += [os.fspath(folder), os.path.realpath(folder)]
     return {"home": home, "home_open": fexec.open_list(home, env.get("PATH", ""),
-                                                       cfg["workspace"]["read"], keep_out=keep)}
+                                                       cfg["workspace"]["read"], keep_out=keep),
+            "closed": fexec.shared_temp()}
 
 
 # ------------------------------------------------- what commands left ----
 
-LEFT_EVENT = "left-behind-ended"
+LEFT_EVENT = "left-behind-ended"     # {item, stage ("build", "verify" or "sweep"), count, problem?}
 
 
 def _earlier(backlog_path, item_id) -> tuple:
     """(marks, folders) of every attempt and pass the item's folders still
     name (build/<token>, verify/<token>, and the temporary folders, set
     aside or not): each one's HOME and TMPDIR as its commands' environment
-    held them, and its folders. Only names are read, in folders no profile
-    writes; nothing is resolved."""
+    held them, and its folders, those set aside (<name>.gone-<hex>) by the
+    name they have now. Only names are read, in folders no profile writes;
+    nothing is resolved."""
     p = paths(backlog_path, item_id)
-    tokens = set()
+    named = []                                  # (token, the folder as named now)
     for parent in (p["build"], p["verify"]):
         if os.path.isdir(parent) and not os.path.islink(parent):
             with os.scandir(parent) as found:
-                tokens.update(entry.name.split(GONE)[0] for entry in found)
+                named += [(entry.name.split(GONE)[0], parent / entry.name) for entry in found]
     prefix = store.item_tmp_dir(backlog_path, item_id).name + "."
-    tokens.update(path.name[len(prefix):].split(GONE)[0]
-                  for path in _pass_tmps(backlog_path, item_id))
+    named += [(path.name[len(prefix):].split(GONE)[0], path)
+              for path in _pass_tmps(backlog_path, item_id)]
+    named = [(token, folder) for token, folder in named if _TOKEN.fullmatch(token)]
     marks, folders = [], []
-    for token in sorted(t for t in tokens if _TOKEN.fullmatch(t)):
+    for token in sorted({token for token, _folder in named}):
         tmp = _token_tmp(backlog_path, item_id, token)
         for parent in (p["build"], p["verify"]):
             marks.append(f"HOME={parent / token / 'home'}")
             folders.append(parent / token)
         marks.append(f"TMPDIR={tmp}")
         folders.append(tmp)
+    folders += [folder for _token, folder in sorted(named) if folder not in folders]
     return marks, folders
 
 
@@ -1004,7 +1011,8 @@ def collect(backlog_path, item, branch, repo) -> str:
 REPLACED = "a command replaced the work folder {what}, so {name} did not start"
 # Added to a set-up failure's text when its profile closed the home folder.
 HOME_CLOSED_NOTE = ("Set-up commands cannot read the home folder: a tool outside PATH is "
-                    "opened with workspace.read.")
+                    "opened with workspace.read, and so is the folder a program on PATH "
+                    "under ~/.local or ~/.config links to.")
 
 
 def real_home() -> str:
@@ -1051,7 +1059,9 @@ def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
     temporary root but the write folders (confine_roots; nothing found
     there is listed or resolved), no read of the account's home folder but
     the tool folders on the commands' PATH and workspace.read (home_rules),
-    and the hidden paths of factory_exec.hidden and stages.verify.hide, then
+    none of /private/tmp and the account's own temporary folder
+    (factory_exec.shared_temp), and the hidden paths of factory_exec.hidden
+    and stages.verify.hide, then
     `hide` (absolute paths; both stages add the main repository), and no
     write to `deny_write` ((path, kind) pairs under the checkout,
     factory_exec.profile's). The build stage passes the copy's .claude, its
@@ -1259,7 +1269,7 @@ def sweep(backlog_path, data, problems=None) -> list:
     for item_id in orphans(backlog_path, data):
         left = []
         try:
-            if remove(backlog_path, item_id, left):
+            if remove(backlog_path, item_id, left, stage="sweep"):
                 removed.append(item_id)
         except (RuntimeError, OSError) as e:
             note(item_id, e)

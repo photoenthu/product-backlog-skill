@@ -313,11 +313,24 @@ class HiddenTest(unittest.TestCase):
             "/h/me/.config/gcloud", "/h/me/.netrc", "/h/me/.npmrc", "/h/me/.pypirc",
             "/h/me/.git-credentials", "/h/me/.gnupg", "/h/me/.docker", "/h/me/.kube",
             "/h/me/.claude", "/h/me/Library/Keychains",
+            "/h/me/.config/git/credentials", "/h/me/.config/op", "/h/me/.cargo/credentials",
+            "/h/me/.cargo/credentials.toml", "/h/me/.gem/credentials",
+            "/h/me/.composer/auth.json", "/h/me/.pulumi", "/h/me/.fly", "/h/me/.orbstack",
+            "/h/me/.terraform.d", "/h/me/.vault-token", "/h/me/.local/share/atuin",
+            "/h/me/.bash_history", "/h/me/.zsh_history", "/h/me/.zsh_sessions",
+            "/h/me/.python_history", "/h/me/.node_repl_history",
             "/h/me/.vault", "/opt/keys", "/h/me"])
+
+    def test_each_once_and_nothing_inside_another(self):
+        self.assertEqual(len(set(fexec.HIDDEN)), len(fexec.HIDDEN))
+        for a in fexec.HIDDEN:
+            for b in fexec.HIDDEN:
+                if a != b:
+                    self.assertFalse(a.startswith(b + "/"), (a, b))
 
     def test_no_extras_and_the_git_config_stays_readable(self):
         found = fexec.hidden(Path("/h/me"))
-        self.assertEqual(len(found), 14)
+        self.assertEqual(len(found), 31)
         self.assertNotIn("/h/me/.gitconfig", found)
         self.assertNotIn("/h/me/.config/git", found)
 
@@ -566,6 +579,33 @@ class RunTest(Folder):
         done = self.run_line("while true; do echo yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy; done")
         self.assertEqual((done["exit"], done["timedOut"], done["tooLarge"]), (None, False, True))
         self.assertTrue(done["tail"].endswith("y\n") or done["tail"].endswith("y"))
+
+    def test_a_burst_loses_nothing(self):
+        done = self.run_line("python3 -c \"import sys; sys.stdout.write('z' * 2000000)\"; "
+                             "echo end >&2")
+        self.assertEqual(done["exit"], 0, done)
+        self.assertEqual((self.dir / "log.txt").read_bytes(), b"z" * 2000000 + b"end\n")
+
+    def test_the_log_is_never_given_to_the_command(self):
+        done = self.run_line("ls -l /dev/fd/1 /dev/fd/2 | grep -c log.txt; "
+                             "[ -p /dev/stdout ] && echo a-pipe")
+        self.assertEqual(done["tail"], "0\na-pipe\n", done)
+
+    def test_a_process_holding_the_pipe_does_not_hold_the_run(self):
+        # A child in a session of its own keeps the pipe's write end after the
+        # shell exits, and writes later: the run ends with the shell, and the
+        # later write never reaches the log. The child carries this test's
+        # own HOME (a folder made by the test) and is ended by it.
+        home = self.dir / "home"
+        self.addCleanup(fexec.end_left_behind, [f"HOME={home}"], [], [str(self.dir)])
+        line = ("python3 -c \"import os, sys, time; os.setsid(); time.sleep(1.5); "
+                "print('late', flush=True); time.sleep(20)\" & echo started")
+        started = time.monotonic()
+        done = self.run_line(line)
+        self.assertLess(time.monotonic() - started, 1.4)
+        self.assertEqual((done["exit"], done["tail"]), (0, "started\n"))
+        time.sleep(2.5)
+        self.assertEqual((self.dir / "log.txt").read_text(), "started\n")
 
     def test_the_shells_own_errors_name_sh(self):
         done = self.run_line("no-such-command-here")
@@ -1037,7 +1077,6 @@ class OpenListTest(unittest.TestCase):
     def test_a_tool_folder_opens_the_homes_child_that_holds_it(self):
         for entry, wanted in (("/h/me/.pyenv/shims", "/h/me/.pyenv"),
                               ("/h/me/.nvm/versions/node/v24/bin", "/h/me/.nvm"),
-                              ("/h/me/.local/bin", "/h/me/.local"),
                               ("/h/me/go/bin", "/h/me/go"),
                               ("/h/me/miniconda3/bin", "/h/me/miniconda3"),
                               ("/h/me/bin", "/h/me/bin")):
@@ -1055,6 +1094,21 @@ class OpenListTest(unittest.TestCase):
         for name in fexec.STANDARD_FOLDERS:
             with self.subTest(name=name):
                 self.assertEqual(self.open(f"/h/me/{name}/a/b"), [f"/h/me/{name}/a"])
+                self.assertEqual(self.open(f"/h/me/{name}/bin"), [f"/h/me/{name}/bin"])
+
+    def test_the_xdg_folders_open_only_the_entrys_parent_or_itself(self):
+        self.assertEqual(self.open("/h/me/.local/bin"), ["/h/me/.local/bin"])
+        self.assertEqual(self.open("/h/me/.config/x/bin"), ["/h/me/.config/x"])
+        self.assertEqual(self.open("/h/me/.cache/tool/1.0/bin"), ["/h/me/.cache/tool/1.0"])
+
+    def test_standard_folders_are_compared_as_the_volume_compares_names(self):
+        # Measured: on a volume that ignores case, ~/documents/x/bin was
+        # ~/Documents/x/bin, and opening ~/documents opened ~/Documents.
+        self.assertEqual(self.open("/h/me/documents/x/bin"), ["/h/me/documents/x"])
+        self.assertEqual(self.open("/h/me/LIBRARY/x/bin"), ["/h/me/LIBRARY/x"])
+        self.assertEqual(self.open("/h/me/.Config/x/bin"), ["/h/me/.Config/x"])
+        # One name, composed and decomposed: kept out alike.
+        self.assertEqual(self.open("/h/me/cafe\u0301/bin", keep_out=["/h/me/caf\u00e9"]), [])
 
     def test_what_opens_nothing(self):
         for entry in ("/h/me", "/h/me/", "/usr/bin", "/h/meet/bin", "bin", "", "~/bin",
@@ -1064,11 +1118,12 @@ class OpenListTest(unittest.TestCase):
 
     def test_each_once_and_sorted(self):
         self.assertEqual(self.open("/h/me/.pyenv/shims", "/usr/bin", "/h/me/.local/bin",
-                                   "/h/me/.pyenv/bin"), ["/h/me/.local", "/h/me/.pyenv"])
+                                   "/h/me/.pyenv/bin"), ["/h/me/.local/bin", "/h/me/.pyenv"])
 
     def test_the_operators_list(self):
-        self.assertEqual(self.open(extra=["~/tools/sdk", "/h/me/opt/x", "/opt/y", "~"]),
-                         ["/h/me/opt/x", "/h/me/tools/sdk"])
+        # Only ~/... (an absolute entry would name the account: read_problem).
+        self.assertEqual(self.open(extra=["~/tools/sdk", "/h/me/opt/x", "/opt/y", "~", "~/"]),
+                         ["/h/me/tools/sdk"])
 
     def test_the_repository_and_the_roots_are_kept_out(self):
         keep = ["/h/me/Documents/proj", "/h/me/.product-backlog-factory/work", "/private/tmp/pbf"]
@@ -1078,25 +1133,39 @@ class OpenListTest(unittest.TestCase):
                                    "/h/me/.product-backlog-factory/work/p/bin",
                                    "/h/me/.local/bin", keep_out=keep,
                                    extra=["~/Documents/proj", "~/Documents"]),
-                         ["/h/me/.local"])
+                         ["/h/me/.local/bin"])
+
+    def test_the_repository_written_in_another_case_is_kept_out_too(self):
+        self.assertEqual(self.open("/h/me/documents/PROJ/bin", "/h/me/code/App/bin",
+                                   keep_out=["/h/me/Documents/proj", "/h/me/code/app"]), [])
+
+    def test_a_child_above_the_repository_narrows_to_the_entry(self):
+        # ~/code holds the repository: the tool's own folder is opened instead.
+        keep = ["/h/me/code/app"]
+        self.assertEqual(self.open("/h/me/code/bin", keep_out=keep), ["/h/me/code/bin"])
+        self.assertEqual(self.open("/h/me/code/tools/x/bin", keep_out=keep),
+                         ["/h/me/code/tools/x"])
+        self.assertEqual(self.open("/h/me/code/app/bin", keep_out=keep), [])
 
 
 class ReadProblemTest(unittest.TestCase):
     HOME = "/h/me"
 
     def test_good_entries(self):
-        for entry in ("~/tools", "~/tools/sdk/", "/h/me/opt/x", "~/.config/git-tools"):
+        for entry in ("~/tools", "~/tools/sdk/", "~/.config/git-tools", "~/.local/bin"):
             with self.subTest(entry=entry):
                 self.assertIsNone(fexec.read_problem(entry, self.HOME, ["~/.vault"]))
 
     def test_refused_entries(self):
-        for entry, why in (("tools", "must be ~/... or an absolute path"),
-                           ("~user/x", "must be ~/... or an absolute path"),
+        absolute = "must be written from the home folder, as ~/..., so the config names no account"
+        for entry, why in (("tools", "must be ~/..."),
+                           ("~user/x", "must be ~/..."),
                            ("~", "cannot be the home folder itself"),
                            ("~/", "cannot be the home folder itself"),
-                           ("/h/me", "cannot be the home folder itself"),
-                           ("/opt/x", "must be inside the home folder"),
-                           ("/h/meet/x", "must be inside the home folder"),
+                           ("/h/me", absolute),
+                           ("/h/me/opt/x", absolute),
+                           ("/opt/x", absolute),
+                           ("/h/meet/x", absolute),
                            ("~/a/../b", "must be a plain path, with no empty, . or .. part"),
                            ("~/a//b", "must be a plain path, with no empty, . or .. part"),
                            ("~/./b", "must be a plain path, with no empty, . or .. part"),
@@ -1109,7 +1178,9 @@ class ReadProblemTest(unittest.TestCase):
                            ("~/.config", "cannot be in or above a hidden path"),
                            ("~/Library", "cannot be in or above a hidden path"),
                            ("~/.vault/x", "cannot be in or above a hidden path"),
-                           ("/h/me/.vault", "cannot be in or above a hidden path")):
+                           ("~/.local", "cannot be in or above a hidden path"),
+                           ("~/.cargo", "cannot be in or above a hidden path"),
+                           ("~/.local/share/atuin/x", "cannot be in or above a hidden path")):
             with self.subTest(entry=entry):
                 found = fexec.read_problem(entry, self.HOME, ["~/.vault", "relative/x"])
                 self.assertEqual(found, why)
@@ -1117,43 +1188,56 @@ class ReadProblemTest(unittest.TestCase):
 
 
 class HomeProfileTest(Folder):
-    """A stand-in home made by the test, with the work root inside it."""
+    """A stand-in home made by the test, with the work root and the main
+    repository (hidden, as verify and the build's set-up hide it) inside it."""
 
     def setUp(self):
         super().setUp()
         self.home = self.dir / "home"
         self.work, self.tmp = self.home / "work", self.dir / "tmp"
+        self.repo = self.home / "Documents" / "proj"
         self.checkout = self.work / "proj" / "BL-001" / "verify" / "abc" / "checkout"
         self.own_home = self.checkout.parent / "home"
         self.own_tmp = self.tmp / "0123.abc" / "t"
         for folder in (self.checkout, self.own_home, self.own_tmp, self.home / ".pyenv" / "bin",
                        self.home / "tools" / "sdk", self.home / ".config" / "x" / "bin",
-                       self.home / ".config" / "gh", self.home / "Documents" / "other"):
+                       self.home / ".config" / "gh", self.home / "Documents" / "other",
+                       self.home / ".cargo" / "bin", self.home / ".local" / "bin",
+                       self.home / ".local" / "share" / "atuin", self.home / ".local" / "lib",
+                       self.repo / "docs" / "runs" / "r1"):
             folder.mkdir(parents=True)
         (self.home / "Documents" / "other" / ".env").write_text("SECRET=1\n")
         (self.home / ".config" / "gh" / "hosts.yml").write_text("token\n")
+        (self.home / ".cargo" / "credentials.toml").write_text("token\n")
+        (self.home / ".local" / "share" / "atuin" / "history").write_text("history\n")
+        (self.home / ".local" / "lib" / "other").write_text("other\n")
         (self.home / "tools" / "sdk" / "VERSION").write_text("sdk 1\n")
+        (self.checkout / "file.txt").write_text("in the checkout\n")
         tool = self.home / ".pyenv" / "bin" / "fxtool"
         tool.write_text("#!/bin/sh\necho tool-ran\n")
         tool.chmod(0o755)
-        self.path = f"{self.home}/.pyenv/bin:{self.home}/.config/x/bin:/usr/bin:/bin"
+        self.path = os.pathsep.join([f"{self.home}/.pyenv/bin", f"{self.home}/.config/x/bin",
+                                     f"{self.home}/.cargo/bin", f"{self.home}/.local/bin",
+                                     fexec.command_path()])
         self.opened = fexec.open_list(self.home, self.path, ["~/tools/sdk"],
-                                      keep_out=[self.work, self.tmp])
+                                      keep_out=[self.work, self.tmp, self.repo])
 
     def text(self, network=False):
         return fexec.profile([self.checkout, self.own_home, self.own_tmp],
-                             fexec.hidden(self.home), network=network, closed_ports=[],
-                             confine=[self.work, self.tmp], home=self.home,
+                             fexec.hidden(self.home, [str(self.repo)]), network=network,
+                             closed_ports=[], confine=[self.work, self.tmp], home=self.home,
                              home_open=self.opened)
 
     def test_the_order_of_the_read_rules(self):
-        self.assertEqual(self.opened, [str(self.home / ".config"), str(self.home / ".pyenv"),
-                                       str(self.home / "tools" / "sdk")])
+        h = str(self.home)
+        self.assertEqual(self.opened, [f"{h}/.cargo", f"{h}/.config/x", f"{h}/.local/bin",
+                                       f"{h}/.pyenv", f"{h}/.rustup", f"{h}/tools/sdk"])
         lines = self.text().splitlines()
         own = [self.checkout, self.own_home, self.own_tmp]
         wanted = [
-            f'(deny file-read* (subpath "{self.home}"))',
-            f'(allow file-read-metadata (literal "{self.home}") (literal "{self.home}/tools"))',
+            f'(deny file-read* (subpath "{h}"))',
+            f'(allow file-read-metadata (literal "{h}") (literal "{h}/.config") '
+            f'(literal "{h}/.local") (literal "{h}/tools"))',
             "(allow file-read* " + " ".join(f'(subpath "{x}")' for x in self.opened) + ")",
             f'(deny file-read* (subpath "{self.work}") (subpath "{self.tmp}"))',
             None,                                   # the roots' lookups (ConfineTest's)
@@ -1164,7 +1248,8 @@ class HomeProfileTest(Folder):
             if line is not None:
                 self.assertEqual(lines[at + n], line)
         self.assertTrue(lines[at + 6].startswith("(deny file-read* (subpath "))
-        self.assertIn(f'(subpath "{self.home}/.config/gh")', lines[at + 6])
+        self.assertIn(f'(subpath "{h}/.config/gh")', lines[at + 6])
+        self.assertIn(f'(subpath "{self.repo}")', lines[at + 6])
 
     def test_without_home_nothing_of_it(self):
         text = fexec.profile([self.checkout], [], closed_ports=[], home_open=self.opened)
@@ -1179,13 +1264,13 @@ class HomeProfileTest(Folder):
         self.assertNotIn("elsewhere", text)
         self.assertNotIn(f'(subpath "{self.work}/x")', text)
 
-    def run_in(self, line, network=False):
+    def run_in(self, line, network=False, log=None):
         sb = self.dir / f"home-{network}.sb"
         sb.write_text(self.text(network))
         env = dict(fexec.command_env(self.checkout, tmp=self.own_tmp, home=self.own_home),
                    PATH=self.path)
-        return fexec.run(line, cwd=self.checkout, env=env, timeout=30, log=self.dir / "log.txt",
-                         mark="m-home", profile=sb)
+        return fexec.run(line, cwd=self.checkout, env=env, timeout=30,
+                         log=log or self.dir / "log.txt", mark="m-home", profile=sb)
 
     @requires_sandbox
     def test_a_file_elsewhere_in_the_home_folder_is_unreadable(self):
@@ -1204,10 +1289,38 @@ class HomeProfileTest(Folder):
 
     @requires_sandbox
     def test_a_hidden_path_in_an_opened_folder_stays_hidden(self):
-        done = self.run_in(f"ls '{self.home}/.config' && cat '{self.home}/.config/gh/hosts.yml'")
+        done = self.run_in(f"ls '{self.home}/.cargo' && cat '{self.home}/.cargo/credentials.toml'")
         self.assertNotEqual(done["exit"], 0, done)
-        self.assertTrue(done["tail"].startswith("gh\nx\n"), done)
+        self.assertTrue(done["tail"].startswith("bin\ncredentials.toml\n"), done)
         self.assertIn("Operation not permitted", done["tail"])
+
+    @requires_sandbox
+    def test_a_tool_folder_in_local_or_config_opens_only_itself(self):
+        for path in (".local/share/atuin/history", ".local/lib/other", ".config/gh/hosts.yml"):
+            with self.subTest(path=path):
+                done = self.run_in(f"cat '{self.home}/{path}'")
+                self.assertNotEqual(done["exit"], 0, done)
+                self.assertIn("Operation not permitted", done["tail"])
+        done = self.run_in(f"ls '{self.home}/.local/bin' '{self.home}/.config/x'")
+        self.assertEqual(done["exit"], 0, done)
+
+    @requires_sandbox
+    def test_a_log_in_a_hidden_folder_takes_a_program_that_examines_its_output(self):
+        # Measured before the pipe: cat was refused ("stdout: Operation not
+        # permitted"), /usr/bin/python3 lost its output and node aborted.
+        log = self.repo / "docs" / "runs" / "r1" / "setup.log"
+        lines = ["/bin/cat file.txt",
+                 "/usr/bin/python3 -c \"import os, sys; os.fstat(1); print('fstat-ok')\""]
+        wanted = ["in the checkout", "fstat-ok"]
+        if shutil.which("node", path=self.path):
+            lines.append("node -e \"console.log('node-ok')\"")
+            wanted.append("node-ok")
+        for line, out in zip(lines, wanted):
+            with self.subTest(line=line):
+                done = self.run_in(line, log=log)
+                self.assertEqual(done["exit"], 0, done)
+                self.assertEqual(done["tail"], out + "\n")
+        self.assertEqual(log.read_text().splitlines(), wanted)
 
     @requires_sandbox
     def test_the_commands_own_folders_work_with_the_work_root_in_the_home_folder(self):
@@ -1221,6 +1334,56 @@ class HomeProfileTest(Folder):
             os.path.realpath(self.own_tmp), "True", "1"])
         self.assertTrue((self.own_home / "h").exists())
         self.assertTrue((self.own_tmp / "t").exists())
+
+
+class ClosedTest(Folder):
+    """profile's `closed`: a stand-in shared folder made by the test, which
+    holds another program's file and the temporary root."""
+
+    def setUp(self):
+        super().setUp()
+        self.shared = self.dir / "shared"
+        self.work, self.tmp = self.dir / "work", self.shared / "deep" / "tmp"
+        self.checkout = self.work / "p" / "BL-001" / "verify" / "abc" / "checkout"
+        self.own_home = self.checkout.parent / "home"
+        self.own_tmp = self.tmp / "0123.abc" / "t"
+        for folder in (self.checkout, self.own_home, self.own_tmp, self.shared / "other"):
+            folder.mkdir(parents=True)
+        (self.shared / "other" / "note").write_text("someone else's\n")
+
+    def text(self):
+        return fexec.profile([self.checkout, self.own_home, self.own_tmp], [], closed_ports=[],
+                             confine=[self.work, self.tmp], closed=[self.shared])
+
+    def test_the_rules_come_before_the_roots(self):
+        lines = self.text().splitlines()
+        at = lines.index(f'(deny file-read* (subpath "{self.shared}"))')
+        self.assertEqual(lines[at + 1], f'(allow file-read-metadata (literal "{self.shared}") '
+                                        f'(literal "{self.shared}/deep"))')
+        self.assertEqual(lines[at + 2],
+                         f'(deny file-read* (subpath "{self.work}") (subpath "{self.tmp}"))')
+
+    def test_shared_temp(self):
+        found = fexec.shared_temp()
+        self.assertEqual(found[0], "/private/tmp")
+        self.assertLessEqual(len(found), 2)
+        for folder in found[1:]:
+            self.assertEqual(folder, os.path.realpath(folder))
+            self.assertTrue(folder.startswith("/private/var/folders/"), folder)
+
+    @requires_sandbox
+    def test_another_programs_file_is_unreadable_and_the_own_folders_work(self):
+        sb = self.dir / "closed.sb"
+        sb.write_text(self.text())
+        env = fexec.command_env(self.checkout, tmp=self.own_tmp, home=self.own_home)
+        line = (f"cat '{self.shared}/other/note'; ls '{self.shared}'; "
+                'cd "$TMPDIR" && pwd -P && touch t && echo own-ok')
+        done = fexec.run(line, cwd=self.checkout, env=env, timeout=30, log=self.dir / "log.txt",
+                         mark="m-closed", profile=sb)
+        self.assertNotIn("someone else", done["tail"])
+        self.assertEqual(done["tail"].count("Operation not permitted"), 2, done)
+        self.assertTrue(done["tail"].endswith(f"{os.path.realpath(self.own_tmp)}\nown-ok\n"),
+                        done)
 
 
 class FakeProcs:
@@ -1255,9 +1418,11 @@ class FakeProcs:
 
 
 class EndLeftBehindUnitTest(unittest.TestCase):
-    """The rules, with no process signalled: os.kill is replaced."""
+    """The rules, with no process signalled: os.kill is replaced. The roots
+    are /t (a stand-in work root) and /u (a stand-in temporary root)."""
+    ROOTS = ["/t", "/u"]
 
-    def end(self, procs, marks=("HOME=/t/h",), folders=(), on_kill=None):
+    def end(self, procs, marks=("HOME=/t/h",), folders=(), on_kill=None, roots=None):
         killed = []
 
         def kill(pid, sig):
@@ -1268,7 +1433,8 @@ class EndLeftBehindUnitTest(unittest.TestCase):
                 procs.table.pop(pid, None)      # gone at once
 
         with mock.patch.object(fexec.os, "kill", kill):
-            done = fexec.end_left_behind(list(marks), list(folders), procs=procs)
+            done = fexec.end_left_behind(list(marks), list(folders),
+                                         self.ROOTS if roots is None else roots, procs=procs)
         return done, killed
 
     def test_only_an_exact_entry_matches(self):
@@ -1278,6 +1444,13 @@ class EndLeftBehindUnitTest(unittest.TestCase):
         done, killed = self.end(procs)
         self.assertEqual(done, {"ended": 1, "problem": None})
         self.assertEqual(killed, [(101, signal.SIGTERM)])
+
+    def test_a_run_mark_matches_its_exact_run(self):
+        run = "20261221T100000Z-build-BL-001"
+        procs = FakeProcs({111: {"env": [f"{fexec.RUN_MARK}={run}"]},
+                           112: {"env": [f"{fexec.RUN_MARK}={run}-x"]}})
+        done, killed = self.end(procs, marks=[f"{fexec.RUN_MARK}={run}"])
+        self.assertEqual(killed, [(111, signal.SIGTERM)])
 
     def test_never_another_users_process_this_one_or_its_parents(self):
         me, parent = os.getpid(), os.getppid()
@@ -1305,7 +1478,7 @@ class EndLeftBehindUnitTest(unittest.TestCase):
         self.assertEqual((done["ended"], killed), (0, []))
 
     def test_sigkill_after_the_grace_for_one_that_stays(self):
-        procs = FakeProcs({401: {"env": ["TMPDIR=/t/t"]}})
+        procs = FakeProcs({401: {"env": ["TMPDIR=/u/t"]}})
         sent = []
 
         def on_kill(pid, sig):
@@ -1314,7 +1487,7 @@ class EndLeftBehindUnitTest(unittest.TestCase):
                 procs.table.pop(pid)
 
         with mock.patch.object(fexec, "LEFT_GRACE_SECONDS", 0.2):
-            done, _ = self.end(procs, marks=["TMPDIR=/t/t"], on_kill=on_kill)
+            done, _ = self.end(procs, marks=["TMPDIR=/u/t"], on_kill=on_kill)
         self.assertEqual(sent, [signal.SIGTERM, signal.SIGKILL])
         self.assertEqual(done, {"ended": 1, "problem": None})
 
@@ -1336,11 +1509,53 @@ class EndLeftBehindUnitTest(unittest.TestCase):
         done, killed = self.end(procs, folders=["/t/pass"])
         self.assertEqual(killed, [(601, signal.SIGTERM)])
 
+    def test_the_folder_rule_takes_an_orphan_and_its_tree_only(self):
+        sandboxed = {"env": [], "cwd": "/t/pass/checkout", "sb": True}
+        procs = FakeProcs({
+            701: dict(sandboxed, ppid=1),                   # an orphan: matches
+            702: dict(sandboxed, ppid=701),                 # a matching orphan's child
+            703: dict(sandboxed, ppid=702),                 # and its grandchild
+            710: {"env": ["HOME=/t/pass/home"], "ppid": 1},  # matched by its mark
+            711: dict(sandboxed, ppid=710),                 # whose child matches
+            720: {"env": ["TERM=x"], "ppid": 1},            # an operator's session, alive
+            721: dict(sandboxed, ppid=720),                 # its sandboxed shell in the folder
+            722: dict(sandboxed, ppid=721),                 # and that shell's child
+            730: dict(sandboxed, ppid=731),                 # a parent outside the folders
+            731: {"env": [], "cwd": "/elsewhere", "sb": True, "ppid": 1}})
+        done, killed = self.end(procs, marks=["HOME=/t/pass/home"], folders=["/t/pass"])
+        self.assertEqual(sorted(pid for pid, _sig in killed), [701, 702, 703, 710, 711])
+        self.assertEqual(done, {"ended": 5, "problem": None})
+
+    def test_arguments_outside_the_roots_end_nothing_and_read_nothing(self):
+        refused = [
+            ([], ["/"]), ([], [""]), ([], ["/h/someone"]), ([], ["/t"]), ([], ["/u/"]),
+            ([], ["/elsewhere/pass"]), ([], ["/t/../etc"]), ([], ["relative/pass"]),
+            (["HOME=/"], []), (["HOME="], []), (["HOME=/t"], []), (["TMPDIR=/tmp/x"], []),
+            (["HOME=relative"], []), (["HOME=/t/../x"], []), (["PATH=/t/x"], []),
+            (["HOME"], []), ([""], []), ([f"{fexec.RUN_MARK}=x"], []),
+            ([f"{fexec.RUN_MARK}="], []), ([f"{fexec.RUN_MARK}=20261221T100000Z"], []),
+            ([f"{fexec.RUN_MARK}=20261221T100000Z-build BL-001"], []),
+            (["HOME=/t/h"], ["/"]),                     # one bad argument refuses all
+        ]
+        for marks, folders in refused:
+            with self.subTest(marks=marks, folders=folders):
+                with mock.patch.object(fexec, "_Procs", side_effect=AssertionError("read")):
+                    done, killed = self.end(None, marks=marks, folders=folders)
+                self.assertEqual((done["ended"], killed), (0, []))
+                self.assertTrue(done["problem"].startswith(
+                    "processes left behind were not looked for ("), done)
+                self.assertNotIn("someone", done["problem"])
+        for roots in ([], ["relative"], ["/t", "x"]):
+            with self.subTest(roots=roots):
+                with mock.patch.object(fexec, "_Procs", side_effect=AssertionError("read")):
+                    done, killed = self.end(None, roots=roots)
+                self.assertIn("not looked for", done["problem"])
+
     def test_a_failure_is_said_never_raised(self):
         done, killed = self.end(FakeProcs(None))
         self.assertEqual(done["ended"], 0)
         self.assertIn("could not be read", done["problem"])
-        procs = FakeProcs({701: {"env": ["HOME=/t/h"]}})
+        procs = FakeProcs({801: {"env": ["HOME=/t/h"]}})
 
         def refused(pid, sig):
             raise PermissionError(1, "Operation not permitted")
@@ -1349,13 +1564,17 @@ class EndLeftBehindUnitTest(unittest.TestCase):
         self.assertEqual(done, {"ended": 0, "problem": "a process left behind could not be "
                                                       "signalled"})
         with mock.patch.object(fexec, "_Procs", side_effect=RuntimeError("no libproc")):
-            done = fexec.end_left_behind(["HOME=/t/h"])
+            done = fexec.end_left_behind(["HOME=/t/h"], [], ["/t"])
         self.assertEqual(done["ended"], 0)
         self.assertIn("RuntimeError", done["problem"])
 
     def test_nothing_to_look_for_reads_nothing(self):
-        self.assertEqual(fexec.end_left_behind([], [], procs=FakeProcs(None)),
+        self.assertEqual(fexec.end_left_behind([], [], [], procs=FakeProcs(None)),
                          {"ended": 0, "problem": None})
+
+    def test_the_run_mark_is_the_runners(self):
+        import factory_runner
+        self.assertEqual(fexec.RUN_MARK, factory_runner.RUN_ENV)
 
 
 def alive(pid) -> bool:
@@ -1372,8 +1591,10 @@ class EndLeftBehindTest(Folder):
     def setUp(self):
         super().setUp()
         self.mark = f"HOME={self.dir / 'h'}"
+        self.roots = [str(self.dir)]
         self.addCleanup(fexec.end_left_behind, [self.mark, f"HOME={self.dir / 'h2'}",
-                                                f"HOME={self.dir / 'h' / 'x'}"])
+                                                f"HOME={self.dir / 'h' / 'x'}"],
+                        [self.dir / "pass"], self.roots)
 
     def start(self, home, session=True, seconds=20, **kw):
         ready = self.dir / f"ready-{uuid.uuid4().hex}"
@@ -1408,7 +1629,7 @@ class EndLeftBehindTest(Folder):
         pid = int(launcher.stdout)
         self.wait_ready(self.dir / "ready")
         self.assertTrue(alive(pid))
-        done = fexec.end_left_behind([self.mark])
+        done = fexec.end_left_behind([self.mark], [], self.roots)
         self.assertEqual(done, {"ended": 1, "problem": None})
         until = time.time() + 5
         while time.time() < until and fexec._Procs().info(pid) is not None:
@@ -1420,7 +1641,7 @@ class EndLeftBehindTest(Folder):
         target = self.start(self.dir / "h")
         other = self.start(self.dir / "h2")
         deeper = self.start(self.dir / "h" / "x")
-        done = fexec.end_left_behind([self.mark])
+        done = fexec.end_left_behind([self.mark], [], self.roots)
         self.assertEqual(done, {"ended": 1, "problem": None})
         self.assertEqual(target.wait(5), -signal.SIGTERM)
         self.assertIsNone(other.poll())
@@ -1441,7 +1662,8 @@ class EndLeftBehindTest(Folder):
             time.sleep(0.02)
         self.assertTrue(ready.exists())
         started = time.monotonic()
-        self.assertEqual(fexec.end_left_behind([self.mark]), {"ended": 1, "problem": None})
+        self.assertEqual(fexec.end_left_behind([self.mark], [], self.roots),
+                         {"ended": 1, "problem": None})
         self.assertEqual(proc.wait(5), -signal.SIGKILL)
         self.assertLess(time.monotonic() - started, fexec.LEFT_SECONDS + 1)
 
@@ -1453,12 +1675,14 @@ class EndLeftBehindTest(Folder):
             f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
             "if sys.argv[1] == 'parent':\n"
             "    child = subprocess.run([sys.executable, '-c', sys.argv[2], 'child', sys.argv[2],"
-            " sys.argv[3]], capture_output=True, text=True)\n"
+            " sys.argv[3], sys.argv[4]], capture_output=True, text=True)\n"
             "    print(child.stdout.strip())\n"
             "else:\n"
             "    import factory_exec\n"
-            "    print(json.dumps(factory_exec.end_left_behind([sys.argv[3]])))\n")
-        done = subprocess.run([sys.executable, "-c", script, "parent", script, self.mark],
+            "    print(json.dumps(factory_exec.end_left_behind([sys.argv[3]], [],"
+            " [sys.argv[4]])))\n")
+        done = subprocess.run([sys.executable, "-c", script, "parent", script, self.mark,
+                               str(self.dir)],
                               env={"HOME": str(self.dir / "h"), "PATH": "/usr/bin:/bin"},
                               capture_output=True, text=True, timeout=30)
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -1468,26 +1692,44 @@ class EndLeftBehindTest(Folder):
     @requires_sandbox
     def test_a_sandboxed_platform_program_in_the_folders_is_ended(self):
         # /bin/sleep's environment is not shown by the kernel; its working
-        # folder (the test's own) and its sandbox are.
+        # folder (the test's own), its sandbox and its parent (launchd: the
+        # launcher that started it has exited) are.
         work = made(self.dir / "pass" / "checkout")
-        proc = subprocess.Popen([fexec.SANDBOX_EXEC, "-p", "(version 1)(allow default)",
-                                 "/bin/sleep", "20"], cwd=work, stdin=subprocess.DEVNULL,
-                                start_new_session=True)
-        self.addCleanup(proc.wait)
-        self.addCleanup(proc.kill)
+        launcher = subprocess.run(
+            [sys.executable, "-c",
+             "import subprocess, sys\n"
+             "p = subprocess.Popen([sys.argv[1], '-p', '(version 1)(allow default)', "
+             "'/bin/sleep', '20'], start_new_session=True, stdin=subprocess.DEVNULL, "
+             "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+             "print(p.pid)\n", fexec.SANDBOX_EXEC],
+            cwd=work, capture_output=True, text=True, timeout=30)
+        pid = int(launcher.stdout)
         until = time.time() + 5
-        while time.time() < until and not fexec._Procs().sandboxed(proc.pid):
+        while time.time() < until and not fexec._Procs().sandboxed(pid):
             time.sleep(0.02)
         time.sleep(0.2)                                  # sandbox-exec has run /bin/sleep
-        self.assertEqual(fexec._Procs().environment(proc.pid), [])
+        self.assertEqual(fexec._Procs().environment(pid), [])
+        self.assertEqual(fexec._Procs().info(pid)[1], 1)
         outside = subprocess.Popen(["/bin/sleep", "20"], cwd=work, stdin=subprocess.DEVNULL,
                                    start_new_session=True)       # same folder, no sandbox
         self.addCleanup(outside.wait)
         self.addCleanup(outside.kill)
-        done = fexec.end_left_behind([], [self.dir / "pass"])
+        child = subprocess.Popen([fexec.SANDBOX_EXEC, "-p", "(version 1)(allow default)",
+                                  "/bin/sleep", "20"], cwd=work, stdin=subprocess.DEVNULL,
+                                 start_new_session=True)     # sandboxed, but this test's child
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        until = time.time() + 5
+        while time.time() < until and not fexec._Procs().sandboxed(child.pid):
+            time.sleep(0.02)
+        done = fexec.end_left_behind([], [self.dir / "pass"], self.roots)
         self.assertEqual(done, {"ended": 1, "problem": None})
-        self.assertEqual(proc.wait(5), -signal.SIGTERM)
+        until = time.time() + 5
+        while time.time() < until and alive(pid):
+            time.sleep(0.05)
+        self.assertFalse(alive(pid))
         self.assertIsNone(outside.poll())
+        self.assertIsNone(child.poll())
 
 
 if __name__ == "__main__":

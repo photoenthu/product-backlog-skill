@@ -802,10 +802,12 @@ def _one_line(text) -> str:
 
 def setup_digest(cfg) -> str:
     """A digest of what a set-up runs: the commands, the sandbox mode, the
-    hidden paths and the folders opened in the home folder (workspace.read)
-    that shape its sandbox."""
+    hidden paths, and what opens folders in the home folder
+    (workspace.read, and the PATH the commands get, factory_exec.
+    command_path) that shape its sandbox."""
     what = {"setup": cfg["workspace"]["setup"], "sandbox": cfg["stages"]["verify"]["sandbox"],
-            "hide": cfg["stages"]["verify"]["hide"], "read": cfg["workspace"]["read"]}
+            "hide": cfg["stages"]["verify"]["hide"], "read": cfg["workspace"]["read"],
+            "path": fexec.command_path()}
     return hashlib.sha256(json.dumps(what, sort_keys=True).encode()).hexdigest()[:16]
 
 

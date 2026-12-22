@@ -58,10 +58,14 @@ tool folders on its PATH and workspace.read (factory_workspace.home_rules),
 nor factory_exec.hidden inside those, stages.verify.hide or the main
 repository (the operator's working files and git objects; the checkout
 needs none of it). A set-up failure's evidence then says that a tool
-outside PATH is opened with workspace.read. sandbox-exec reads
-the profile before the sandbox applies, and the log is a descriptor the
-launcher opened, so hiding the main repository hides neither (measured on
-2026-12-21). With the
+outside PATH is opened with workspace.read. /private/tmp and the
+account's own temporary folder are closed the same way (shared_temp).
+sandbox-exec reads the profile before the sandbox applies, and a command
+writes its output into a pipe the launcher reads and copies into the log
+(factory_exec.run): it holds no descriptor to the log, which a program
+that examines its own output would otherwise be refused (measured on
+2026-12-22: cat, node, /usr/bin/python3), and a process it leaves behind
+cannot grow it. With the
 sandbox `off` there is no profile and no sandbox-exec, so none of these
 write, read or network rules exist; HOME, TMPDIR and a scrubbed environment
 are still the pass's.

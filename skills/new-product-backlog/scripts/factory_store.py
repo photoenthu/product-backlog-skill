@@ -162,8 +162,10 @@ DEFAULT_CONFIG = {
     # pull request targets, set-up commands for a fresh checkout, paths a
     # build may not change, and the rules for merging without the operator.
     # workspace.read: folders a set-up or verification command may read
-    # (tools that are not on PATH), ~/... or absolute, in the home folder,
-    # which is otherwise closed to every command (factory_exec.read_problem).
+    # (tools that are not on PATH, and the folder a program on PATH under
+    # ~/.local or ~/.config links to), each written ~/... (never absolute:
+    # the config is committed), in the home folder, which is otherwise
+    # closed to every command (factory_exec.read_problem).
     "git": {"remote": "origin", "branch": "main", "sync": "merge"},
     "workspace": {"setup": [], "read": []},
     "protected": [],
@@ -465,10 +467,9 @@ def validate_config(cfg: object) -> list[str]:
 def _validate_read(read, hide) -> list[str]:
     """workspace.read: at most HIDE_MAX strings of at most HIDE_TEXT_MAX
     characters, each one factory_exec.read_problem accepts against the
-    account's home folder and stages.verify.hide (the same rules as hide,
-    and in the home folder, neither the home folder itself nor in or above
-    a hidden path). A problem never names the entry: it can name the
-    account."""
+    account's home folder and stages.verify.hide (written ~/..., plain,
+    neither the home folder itself nor in or above a hidden path). A
+    problem never names the entry: it can name the account."""
     p = "config.workspace.read"
     if not _strings(read, HIDE_MAX, HIDE_TEXT_MAX):
         return [f"{p}: must be a list of at most {HIDE_MAX} strings of at most "

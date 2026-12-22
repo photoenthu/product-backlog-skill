@@ -1670,6 +1670,30 @@ class LeftBehindTest(Project):
         self.assertTrue(found["problem"].startswith("the process list could not be read"))
 
 
+class EarlierTest(Project):
+    """What end_left_behind is given for an item's earlier attempts and
+    passes; nothing is ended here (the ending is a stand-in)."""
+
+    def test_folders_set_aside_are_named_as_they_are_now(self):
+        made = ws.make(self.backlog, item(), self.base, self.cfg, ws.new_token())
+        p = ws.paths(self.backlog, "BL-001")
+        aside = p["build"] / f"{made['token']}{ws.GONE}0123456789abcdef"
+        os.rename(made["dir"], aside)
+        marks, folders = ws._earlier(self.backlog, "BL-001")
+        self.assertIn(f"HOME={made['home']}", marks)
+        self.assertIn(aside, folders)
+        self.assertIn(made["dir"], folders)
+        self.assertIsNone(fexec.left_problem(marks, folders, ws.confine_roots()))
+
+    def test_a_sweep_names_its_ending(self):
+        ws.make(self.backlog, item(), self.base, self.cfg, ws.new_token())
+        with mock.patch.object(fexec, "end_left_behind",
+                               return_value={"ended": 1, "problem": None}):
+            self.assertEqual(ws.sweep(self.backlog, {"items": []}), ["BL-001"])
+        [found] = [e for e in events.recent(self.backlog, 50) if e["type"] == ws.LEFT_EVENT]
+        self.assertEqual((found["item"], found["stage"], found["count"]), ("BL-001", "sweep", 1))
+
+
 class HomeRulesTest(Project):
     def test_the_repository_and_the_roots_are_kept_out(self):
         home = os.path.dirname(self.root)        # a stand-in: the folder holding the repository
@@ -1679,7 +1703,16 @@ class HomeRulesTest(Project):
         with mock.patch.object(ws, "real_home", return_value=home):
             got = ws.home_rules(self.backlog, cfg, {"PATH": path})
         self.assertEqual(got, {"home": home,
-                               "home_open": sorted([f"{home}/.local", f"{home}/tools/sdk"])})
+                               "home_open": sorted([f"{home}/.local/bin", f"{home}/tools/sdk"]),
+                               "closed": fexec.shared_temp()})
+        # A repository named through a link is kept out by its real path too.
+        via = self.scratch / "via"
+        via.symlink_to(home)
+        named = via / os.path.basename(self.root)
+        with mock.patch.object(ws, "real_home", return_value=home), \
+                mock.patch.object(ws, "_root", return_value=named):
+            got = ws.home_rules(self.backlog, cfg, {"PATH": f"{self.root}/x/bin"})
+        self.assertEqual(got["home_open"], [f"{home}/tools/sdk"])
 
 
 if __name__ == "__main__":

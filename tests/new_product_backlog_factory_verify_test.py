@@ -14,6 +14,7 @@ import copy
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -67,10 +68,12 @@ def leave_behind(script, seconds=8):
     """A shell line that starts a perl process in a session of its own,
     which prints CHILD=<pid> (to the verify log) and then runs `script`
     (perl) for at most `seconds`. The parent waits half a second so the
-    child has left the command's process group before the group is ended."""
+    child has left the command's process group before the group is ended.
+    What it prints after its command has ended never reaches the log (the
+    launcher has closed the pipe); it ignores SIGPIPE, so it lives on."""
     body = ("use POSIX; my $p = fork(); if ($p) { select(undef, undef, undef, 0.5); exit 0 } "
-            "POSIX::setsid(); $| = 1; print \"CHILD=$$\\n\"; my $end = time() + "
-            f"{seconds}; {script}")
+            "POSIX::setsid(); $SIG{PIPE} = 'IGNORE'; $| = 1; print \"CHILD=$$\\n\"; "
+            f"my $end = time() + {seconds}; {script}")
     return "/usr/bin/perl -e " + shlex.quote(body)
 
 
@@ -302,11 +305,10 @@ class Project(unittest.TestCase):
             if log.exists():
                 pids += [int(p) for p in re.findall(r"^CHILD=(\d+)$", log.read_text(), re.M)]
         self.assertTrue(pids, "no process was left behind")
-        for pid in pids:
+        for pid in pids:                # read only: no signal, not even 0
             while time.monotonic() < deadline:
-                try:
-                    os.kill(pid, 0)
-                except OSError:
+                known = fexec._Procs().info(pid)
+                if known is None or known[3]:
                     break
                 time.sleep(0.1)
         return pids
@@ -926,8 +928,9 @@ class LeftBehindTest(Project):
         with mock.patch.object(verify.ws, "new_pass", new_pass):
             self.tick()
         self.wait_for_children()
-        self.assertEqual(swapped, [True])
-        self.assertIn("SWAPPED", (self.run_dir() / verify.LOG_NAME).read_text())
+        self.assertEqual(swapped, [True])                  # it acted after its pass
+        # ... and what it printed then never reached the log (review M11).
+        self.assertNotIn("SWAPPED", (self.run_dir() / verify.LOG_NAME).read_text())
         obj = self.factory_obj()
         self.assertEqual(obj["stage"], "review")
         self.assertEqual(obj["verify"]["baseTests"], "fail")     # the write was refused
@@ -974,7 +977,9 @@ class LeftBehindTest(Project):
         obj = self.factory_obj()
         self.assertEqual((obj["stage"], obj["verify"]["baseTests"]), ("review", "pass"))
         log = (self.run_dir() / verify.LOG_NAME).read_text()
-        self.assertIn("DENIED", log)
+        # What it says once its command has ended never reaches the log (the
+        # pipe is closed): the hook's absence is the evidence.
+        self.assertNotIn("DENIED", log)
         self.assertNotIn("PLANTED", log)
         self.assertFalse((self.last_pass()["checkout"] / ".git" / "hooks"
                           / "post-checkout").exists())
@@ -1133,11 +1138,14 @@ class ConfinedTest(Project):
         self.assertEqual(len(self.pass_dirs()), 1)
         pid = int(re.search(r"^CHILD=(\d+)$", (self.run_dir() / verify.LOG_NAME).read_text(),
                             re.M).group(1))
-        os.kill(pid, 0)                         # still alive, and still trying
+        known = fexec._Procs().info(pid)        # read, never signalled: still alive
+        self.assertTrue(known is not None and not known[3])
         self.assertTrue(ws.remove(self.backlog, "BL-001"))
         self.assertFalse(self.paths()["dir"].exists())
         self.wait_for_children()
-        self.assertIn("WRITE-REFUSED", (self.run_dir() / verify.LOG_NAME).read_text())
+        # Its WRITE-REFUSED, printed after its command ended, never reached the
+        # log: the launcher closed the pipe (review M11).
+        self.assertNotIn("WRITE-REFUSED", (self.run_dir() / verify.LOG_NAME).read_text())
 
 
 class LeftRunningTest(Project):
@@ -1202,11 +1210,14 @@ class LeftRunningTest(Project):
 class HomeClosedTest(Project):
     """With the sandbox on, set-up and verification commands read nothing
     in the home folder but the tool folders on PATH and workspace.read: a
-    stand-in home made by the test (real_home patched)."""
+    stand-in home made by the test (real_home patched), the test's own
+    folder that holds the main repository, as a home folder usually does.
+    The verify log is in that repository's run folder, which the profile
+    hides: a program that examines its own output still writes it."""
 
     def setUp(self):
         super().setUp()
-        self.home = self.scratch / "home"
+        self.home = self.root.parent
         for folder in ("Documents/other", "tools/sdk"):
             (self.home / folder).mkdir(parents=True)
         (self.home / "Documents" / "other" / ".env").write_text("SECRET=1\n")
@@ -1218,9 +1229,9 @@ class HomeClosedTest(Project):
     def test_set_up_and_verification_commands_cannot_read_it(self):
         secret = shlex.quote(str(self.home / "Documents" / "other" / ".env"))
         sdk = shlex.quote(str(self.home / "tools" / "sdk" / "VERSION"))
-        # head, not cat: cat stats its standard output, the log, which is in
-        # the hidden main repository, and is refused (as at 5bff86c).
-        read = f"! head -n 1 {secret} && head -n 1 {sdk}"
+        read = f"! cat {secret} && cat {sdk}"
+        if shutil.which("node"):
+            read += " && node -e \"console.log('node-ok')\""
         cfg = self.configure(sandbox="on", setup=[command("deps", read)],
                              commands=[command("tests", read)])
         cfg["workspace"]["read"] = ["~/tools/sdk"]
@@ -1231,12 +1242,14 @@ class HomeClosedTest(Project):
         self.assertEqual(obj["stage"], "review", obj.get("rework"))
         log = (self.run_dir() / verify.LOG_NAME).read_text()
         self.assertEqual(log.count("sdk 1"), 2)
+        self.assertEqual(log.count("node-ok"), 2 if shutil.which("node") else 0)
         self.assertEqual(log.count("Operation not permitted"), 2)
         self.assertNotIn("SECRET", log)
         for profile in self.run_dir().glob("*.sb"):
             text = profile.read_text()
             self.assertIn(f'(deny file-read* (subpath "{self.home}"))', text)
             self.assertIn(f'(subpath "{self.home}/tools/sdk")', text)
+            self.assertIn(f'(subpath "{self.root}")', text)        # the repository, hidden
 
     def test_a_set_up_failure_says_how_a_tool_is_opened(self):
         self.configure(sandbox="on", setup=[command("deps", "echo broke; exit 3")])
