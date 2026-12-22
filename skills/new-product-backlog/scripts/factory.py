@@ -2736,7 +2736,9 @@ def status(backlog_path, now: datetime | None = None) -> dict:
     stop for every factory on this computer ({"at", "by"}, or None), so the
     tab and `factory status` can say it while the project's own hides it.
     `notNow` is state["notNow"]: {stage: {"check", "detail", "since",
-    "seen", "item"}} for each stage whose prepare said not now."""
+    "seen", "item"}} for each stage whose prepare said not now.
+    `state` is state.json less the run record's `cwd` (the run's working
+    folder, under the work root), which only the tick's recovery reads."""
     path = Path(backlog_path).resolve()
     now = now or store.now_utc()
     cfg = store.load_config(path)
@@ -2767,11 +2769,17 @@ def status(backlog_path, now: datetime | None = None) -> dict:
     except (OSError, core.BacklogError):
         figures = None              # the status is for looking: it must still be returned
     state = store.load_state(path)
+    shown_state = dict(state)
+    if isinstance(state.get("run"), dict):
+        # The run's working folder stays in state.json (_recover needs it)
+        # and out of what is shown: a path under the work root is no one's
+        # business on a screen or in a pasted status.
+        shown_state["run"] = {k: v for k, v in state["run"].items() if k != "cwd"}
     out = {
         "now": store.iso(now),
         "config": cfg,
         "budget": figures,
-        "state": state,
+        "state": shown_state,
         "daily": state["daily"],
         "notNow": state["notNow"],
         "stopped": store.stopped(path),

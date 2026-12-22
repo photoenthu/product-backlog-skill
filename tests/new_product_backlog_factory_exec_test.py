@@ -320,6 +320,7 @@ class HiddenTest(unittest.TestCase):
             "/h/me/.terraform.d/credentials.tfrc.json", "/h/me/.vault-token", "/h/me/.local/share/atuin",
             "/h/me/.bash_history", "/h/me/.zsh_history", "/h/me/.zsh_sessions",
             "/h/me/.python_history", "/h/me/.node_repl_history",
+            "/h/me/.local/share/uv/credentials",
             "/h/me/.vault", "/opt/keys", "/h/me"])
 
     def test_each_once_and_nothing_inside_another(self):
@@ -331,7 +332,7 @@ class HiddenTest(unittest.TestCase):
 
     def test_no_extras_and_the_git_config_stays_readable(self):
         found = fexec.hidden(Path("/h/me"))
-        self.assertEqual(len(found), 31)
+        self.assertEqual(len(found), 32)
         self.assertNotIn("/h/me/.gitconfig", found)
         self.assertNotIn("/h/me/.config/git", found)
 
@@ -1150,6 +1151,19 @@ class OpenListTest(unittest.TestCase):
                 self.assertEqual(self.open(f"/h/me/{name}/a/b"), [f"/h/me/{name}/a"])
                 self.assertEqual(self.open(f"/h/me/{name}/bin"), [f"/h/me/{name}/bin"])
 
+    def test_a_data_root_is_never_opened_whole(self):
+        # I-1: an entry right in a data root opens itself; one deeper, its
+        # parent; the data root itself, nothing.
+        for root in fexec.TOO_WIDE:
+            with self.subTest(root=root):
+                self.assertEqual(self.open(f"/h/me/{root}"), [])
+                found = self.open(f"/h/me/{root}/bin")
+                self.assertEqual(found, [f"/h/me/{root}/bin"])
+                self.assertEqual(self.open(f"/h/me/{root}/vendor/bin"),
+                                 [f"/h/me/{root}/vendor"])
+        self.assertEqual(self.open("/h/me/Library/Application Support/Vendor/x/bin"),
+                         ["/h/me/Library/Application Support/Vendor/x"])
+
     def test_the_xdg_folders_open_only_the_entrys_parent_or_itself(self):
         self.assertEqual(self.open("/h/me/.local/bin"), ["/h/me/.local/bin"])
         self.assertEqual(self.open("/h/me/.config/x/bin"), ["/h/me/.config/x"])
@@ -1217,6 +1231,8 @@ class ReadProblemTest(unittest.TestCase):
 
     def test_refused_entries(self):
         absolute = "must be written from the home folder, as ~/..., so the config names no account"
+        WIDE = ("is too wide: it holds other programs' data; name the tool's own folder "
+                "inside it, such as {}/<tool>").format
         for entry, why in (("tools", "must be ~/..."),
                            ("~user/x", "must be ~/..."),
                            ("~", "cannot be the home folder itself"),
@@ -1234,10 +1250,10 @@ class ReadProblemTest(unittest.TestCase):
                                       "control character"),
                            ("~/.ssh", "cannot be in the hidden path ~/.ssh"),
                            ("~/.ssh/keys", "cannot be in the hidden path ~/.ssh"),
-                           ("~/.config", above("~/.config/gh")),
-                           ("~/Library", above("~/Library/Keychains")),
+                           ("~/.config", WIDE("~/.config")),
+                           ("~/Library", WIDE("~/Library")),
                            ("~/.vault/x", "cannot be in the hidden path ~/.vault"),
-                           ("~/.local", above("~/.local/share/atuin")),
+                           ("~/.local", WIDE("~/.local")),
                            ("~/.cargo", above("~/.cargo/credentials")),
                            ("~/.local/share/atuin/x",
                             "cannot be in the hidden path ~/.local/share/atuin"),
@@ -1251,9 +1267,31 @@ class ReadProblemTest(unittest.TestCase):
         self.assertEqual(fexec.read_problem("~/x", self.HOME, ["/h"]),
                          "cannot be in a hidden path of stages.verify.hide")
 
+    def test_too_wide_folders_are_refused_with_what_to_write_instead(self):
+        # I-1: data roots and the shared folders above them are never opened
+        # whole; the tool's own folder inside them is.
+        for entry in ("~/Library", "~/Library/Application Support", "~/Library/Caches",
+                      "~/Library/Containers", "~/Library/Group Containers",
+                      "~/Library/Preferences", "~/.local", "~/.local/share", "~/.config",
+                      "~/.cache", "~/library/application support/", "~/.LOCAL/share"):
+            with self.subTest(entry=entry):
+                found = fexec.read_problem(entry, self.HOME)
+                self.assertIsNotNone(found)
+                self.assertTrue(found.startswith("is too wide: it holds other programs' data; "
+                                                 "name the tool's own folder inside it"), found)
+                self.assertNotIn("/h/me", found)
+        for entry in ("~/Library/Application Support/Vendor", "~/Library/Caches/tool",
+                      "~/Library/Python/3.9", "~/.local/share/uv/tools", "~/.cache/tool",
+                      "~/.local/share/uv/python", "~/.config/tool"):
+            with self.subTest(entry=entry):
+                self.assertIsNone(fexec.read_problem(entry, self.HOME))
+        # uv's credentials are hidden, so uv's folder whole is refused too.
+        self.assertEqual(fexec.read_problem("~/.local/share/uv", self.HOME),
+                         above("~/.local/share/uv/credentials"))
+
     def test_a_folder_inside_one_above_a_hidden_path_is_accepted(self):
         # m10: the message says so; here is the proof.
-        for entry in ("~/.cargo/bin", "~/.local/share/uv", "~/.config/x", "~/.pulumi/bin",
+        for entry in ("~/.cargo/bin", "~/.local/share/uv/tools", "~/.config/x", "~/.pulumi/bin",
                       "~/.fly/bin"):
             with self.subTest(entry=entry):
                 self.assertIsNone(fexec.read_problem(entry, self.HOME))
@@ -1558,53 +1596,160 @@ class ProgramOfTest(unittest.TestCase):
 
 class ClosedProgramsTest(Folder):
     """The preflight on a stand-in home made by the test (real files and
-    links, nothing of the account's): a uv tool's link in ~/.local/bin into
-    ~/.local/share/<tool>, as the reviewer measured."""
+    links, nothing of the account's). It finds a program as the sandboxed
+    shell does (measured, ShellWalkTest): it walks PATH and skips a match
+    the profile closes; it stops at the first match it can see, which must
+    run, and its interpreter with it; an interpreter given as `env NAME`
+    stops at NAME's first match. Cases: a link into ~/.local/share/<tool>,
+    a uv tool (its link, its venv's python, uv's own pythons), uv's python
+    alone, a vendor folder under ~/Library/Application Support, a tool
+    installed twice, and a first match whose interpreter is closed."""
 
     def setUp(self):
         super().setUp()
         self.home = self.dir / "home"
         self.bin = self.home / ".local" / "bin"
+        self.out = self.dir / "out"                # outside the home folder: always open
         self.tool(self.home / ".local" / "share" / "tool" / "bin" / "tool", self.bin / "tool")
         self.tool(self.home / "tools" / "bin" / "own")
         self.tool(self.home / ".ssh" / "bin" / "secret", self.bin / "secret")
         self.tool(self.home / "Documents" / "kit" / "bin" / "doc", self.bin / "doc")
         self.tool(self.home / ".cargo" / "bin" / "crab", self.bin / "crab")
+        # uv: ~/.local/bin/ruff -> tools/ruff/bin/ruff, a script whose
+        # interpreter is the venv's python, a link into uv's own pythons.
+        uv = self.home / ".local" / "share" / "uv"
+        self.binary(uv / "python" / "cpython-3.12" / "bin" / "python3.12")
+        venv = uv / "tools" / "ruff" / "bin"
+        venv.mkdir(parents=True)
+        (venv / "python").symlink_to("../../../python/cpython-3.12/bin/python3.12")
+        self.tool(venv / "ruff", self.bin / "ruff", interpreter=venv / "python")
+        (self.bin / "python3.12").symlink_to(
+            "../share/uv/python/cpython-3.12/bin/python3.12")
+        (uv / "credentials").mkdir()
+        (uv / "credentials" / "credentials.toml").write_text("password = 'x'\n")
+        # A vendor's folder in ~/Library/Application Support.
+        self.tool(self.home / "Library" / "Application Support" / "Vendor" / "bin" / "vendtool",
+                  self.bin / "vendtool")
+        # Installed twice: the first copy closed, the second outside the home.
+        self.tool(self.home / ".local" / "share" / "x" / "dup", self.bin / "dup")
+        self.tool(self.out / "dup")
+        # A first match the shell can see whose interpreter is closed, and a
+        # second copy it never reaches.
+        self.tool(self.home / ".local" / "share" / "y" / "interp")
+        self.tool(self.bin / "scr", interpreter=self.home / ".local" / "share" / "y" / "interp")
+        self.tool(self.out / "scr")
+        # `env NAME`: NAME's first match closed, a second outside.
+        self.tool(self.home / ".local" / "share" / "z" / "pyx", self.bin / "pyx")
+        self.tool(self.out / "pyx")
+        self.write(self.bin / "envscr", "#!/usr/bin/env pyx\n")
+        self.write(self.out / "envok", "#!/usr/bin/env own\n")
         self.repo = self.home / "code" / "app"
         self.tool(self.repo / "bin" / "inrepo", self.bin / "inrepo")
         self.tool(self.repo / "bin" / "repotool")
-        self.path = f"{self.bin}:{self.home / 'tools' / 'bin'}:{self.repo / 'bin'}:/usr/bin:/bin"
+        self.path = (f"{self.bin}:{self.home / 'tools' / 'bin'}:{self.repo / 'bin'}:"
+                     f"{self.out}:/usr/bin:/bin")
 
     @staticmethod
-    def tool(where, link=None):
+    def write(where, text):
         where.parent.mkdir(parents=True, exist_ok=True)
-        where.write_text("#!/bin/sh\necho ran\n")
+        where.write_text(text)
         where.chmod(0o755)
+
+    @classmethod
+    def tool(cls, where, link=None, interpreter="/bin/sh"):
+        cls.write(where, f"#!{interpreter}\necho ran\n")
         if link is not None:
             link.parent.mkdir(parents=True, exist_ok=True)
             link.symlink_to(os.path.relpath(where, link.parent))
 
+    @classmethod
+    def binary(cls, where):
+        cls.write(where, "\x7fnot a script\n")
+
+    def keep(self):
+        return [str(self.repo), str(self.dir / "work"), str(self.dir / "tmp")]
+
     def found(self, lines, read=(), hide=None):
         hide = fexec.hidden(self.home, [str(self.repo)]) if hide is None else hide
-        keep = [str(self.repo), str(self.dir / "work"), str(self.dir / "tmp")]
         return fexec.closed_programs(
-            lines, home=self.home, path=self.path, hide=hide, keep_out=keep,
-            home_open=fexec.open_list(self.home, self.path, read, keep_out=keep))
+            lines, home=self.home, path=self.path, hide=hide, keep_out=self.keep(),
+            home_open=fexec.open_list(self.home, self.path, read, keep_out=self.keep()))
+
+    def one(self, program, match, *folders):
+        return {"program": program, "match": match, "folders": list(folders)}
 
     def test_a_link_into_a_closed_folder_names_the_folder_to_add(self):
         self.assertEqual(self.found(["tool check ."]),
-                         [{"program": "tool", "folder": "~/.local/share/tool"}])
+                         [self.one("tool", "~/.local/bin/tool", "~/.local/share/tool")])
         self.assertEqual(self.found(["tool check ."], read=["~/.local/share/tool"]), [])
+
+    def test_a_uv_tool_names_uvs_tools_and_pythons_never_uv_whole(self):
+        # I-1: uv keeps its credentials in ~/.local/share/uv/credentials.
+        self.assertIn(".local/share/uv/credentials", fexec.HIDDEN)
+        self.assertEqual(self.found(["ruff check ."]),
+                         [self.one("ruff", "~/.local/bin/ruff", "~/.local/share/uv/tools",
+                                   "~/.local/share/uv/python")])
+        # With the tools opened the script is seen, and its interpreter is
+        # what is still closed.
+        self.assertEqual(self.found(["ruff"], read=["~/.local/share/uv/tools"]),
+                         [self.one("ruff", "~/.local/bin/ruff", "~/.local/share/uv/python")])
+        self.assertEqual(self.found(["ruff"], read=["~/.local/share/uv/tools",
+                                                    "~/.local/share/uv/python"]), [])
+
+    def test_uvs_python_alone(self):
+        self.assertEqual(self.found(["python3.12 -m pytest"]),
+                         [self.one("python3.12", "~/.local/bin/python3.12",
+                                   "~/.local/share/uv/python")])
+
+    def test_a_vendor_folder_in_application_support_never_the_whole_folder(self):
+        self.assertEqual(self.found(["vendtool"]),
+                         [self.one("vendtool", "~/.local/bin/vendtool",
+                                   "~/Library/Application Support/Vendor")])
 
     def test_a_standard_folder_and_a_child_above_a_hidden_path_are_never_named(self):
         self.assertEqual(self.found(["doc", "crab"]),
-                         [{"program": "doc", "folder": "~/Documents/kit"},
-                          {"program": "crab", "folder": "~/.cargo/bin"}])
+                         [self.one("doc", "~/.local/bin/doc", "~/Documents/kit"),
+                          self.one("crab", "~/.local/bin/crab", "~/.cargo/bin")])
 
     def test_a_target_in_a_hidden_path_has_no_folder(self):
-        self.assertEqual(self.found(["secret"]), [{"program": "secret", "folder": None}])
+        self.assertEqual(self.found(["secret"]), [self.one("secret", "~/.local/bin/secret")])
         text = fexec.closed_program_text(self.found(["secret"]))
-        self.assertTrue(text.startswith("secret on PATH is in a folder no command may read"))
+        self.assertTrue(text.startswith("secret on PATH (~/.local/bin/secret) is in a folder "
+                                        "no command may read"), text)
+
+    def test_a_tool_installed_twice_whose_first_copy_is_closed_passes(self):
+        # I-2: the sandboxed shell skips the closed copy and runs the next.
+        self.assertEqual(self.found(["dup --version"]), [])
+
+    def test_a_first_match_with_a_closed_interpreter_is_refused(self):
+        # The shell stops at the first match it can see, whatever comes later.
+        self.assertEqual(self.found(["scr"]),
+                         [self.one("scr", "~/.local/bin/scr", "~/.local/share/y")])
+
+    def test_an_env_interpreter_stops_at_its_names_first_match(self):
+        # env's own search does not skip a closed match (measured: 126).
+        self.assertEqual(self.found(["envscr"]),
+                         [self.one("envscr", "~/.local/bin/envscr", "~/.local/share/z")])
+        self.assertEqual(self.found(["envok"]), [])
+
+    def test_no_suggestion_is_ever_too_wide(self):
+        # A property over targets in every standard folder and data root,
+        # at several depths: what is named is never one of the too-wide
+        # folders, a standard folder, or the home folder.
+        wide = {fexec._folded(f"~/{x}") for x in fexec.TOO_WIDE} | {
+            fexec._folded(f"~/{x}") for x in fexec.STANDARD_FOLDERS} | {"~"}
+        tops = list(fexec.TOO_WIDE) + list(fexec.STANDARD_FOLDERS) + [".local/share/uv"]
+        for n, top in enumerate(tops):
+            for depth in range(1, 4):
+                name = f"w{n}d{depth}"
+                rel = Path(top, *[f"p{i}" for i in range(depth)], name)
+                self.tool(self.home / rel, self.bin / name)
+                with self.subTest(target=str(rel)):
+                    found = self.found([name])
+                    for entry in found:
+                        for folder in entry["folders"]:
+                            self.assertNotIn(fexec._folded(folder), wide, entry)
+                            self.assertIsNone(fexec.read_problem(folder, self.home), entry)
 
     def test_what_passes(self):
         # A program outside the home folder, one in an opened tool folder,
@@ -1625,29 +1770,99 @@ class ClosedProgramsTest(Folder):
                                       home_open=[str(self.bin), upper], hide=[])
         self.assertEqual(found, [])
 
-    def test_the_text_names_the_folder_and_no_account(self):
+    def test_the_text_names_the_match_and_the_folders_and_no_account(self):
         text = fexec.closed_program_text(self.found(["tool"]))
-        self.assertEqual(text, 'tool on PATH is in a folder the sandbox closes: add '
-                               '"~/.local/share/tool" to workspace.read')
+        self.assertEqual(text, 'tool on PATH (~/.local/bin/tool) is in a folder the sandbox '
+                               'closes: add "~/.local/share/tool" to workspace.read')
         self.assertNotIn(str(self.dir), text)
+        text = fexec.closed_program_text(self.found(["ruff"]))
+        self.assertEqual(text, 'ruff on PATH (~/.local/bin/ruff) is in a folder the sandbox '
+                               'closes: add "~/.local/share/uv/tools" and '
+                               '"~/.local/share/uv/python" to workspace.read')
+
+    def test_the_preflight_reads_only_an_interpreter_line(self):
+        # Metadata, and the first line of a file that starts with #!: never
+        # more, never a hidden file, never a process.
+        seen = []
+
+        def audit(event, args):
+            if event == "open":
+                seen.append((args[0], args[1]))
+            elif event in ("subprocess.Popen", "os.posix_spawn", "os.exec", "os.listdir",
+                           "os.scandir"):
+                seen.append((event, args))
+
+        sys.addaudithook(audit)
+        self.found(["ruff", "secret", "scr", "envscr", "dup", "tool", "vendtool"])
+        mine = [x for x in seen if not str(x[0]).endswith(".pyc")]
+        seen.clear()
+        for path, mode in mine:
+            self.assertIn(mode, ("r", "rb", None, 0), (path, mode))
+            self.assertNotIn(".ssh", str(path))
+            self.assertNotIn("credentials", str(path))
 
     @requires_sandbox
-    def test_the_folder_named_is_the_one_that_lets_it_run(self):
+    def test_the_folders_named_are_the_ones_that_let_it_run(self):
         work, tmp, home = made(self.dir / "w"), made(self.dir / "t"), made(self.dir / "h")
         env = dict(fexec.command_env(work, tmp=tmp, home=home), PATH=self.path)
-        for read, code in (((), 127), (("~/.local/share/tool",), 0)):
-            with self.subTest(read=read):
-                sb = self.dir / f"tool-{len(read)}.sb"
+        for line, read, code in (("tool", (), 127), ("tool", ("~/.local/share/tool",), 0),
+                                 ("vendtool", ("~/Library/Application Support/Vendor",), 0)):
+            with self.subTest(line=line, read=read):
+                sb = self.dir / f"tool-{line}-{len(read)}.sb"
                 sb.write_text(fexec.profile(
-                    [work, tmp, home], [], closed_ports=[], home=self.home,
-                    home_open=fexec.open_list(self.home, self.path, read)))
-                done = fexec.run("tool", cwd=work, env=env, timeout=30,
+                    [work, tmp, home], fexec.hidden(self.home), closed_ports=[],
+                    home=self.home, home_open=fexec.open_list(self.home, self.path, read)))
+                done = fexec.run(line, cwd=work, env=env, timeout=30,
                                  log=self.dir / "log.txt", mark="m-tool", profile=sb)
                 self.assertEqual(done["exit"], code, done)
                 if code == 0:
                     self.assertEqual(done["tail"], "ran\n")
                 else:
                     self.assertIn("command not found", done["tail"])
+
+
+@requires_sandbox
+class ShellWalkTest(Folder):
+    """What /bin/sh does under the profile when PATH has more than one
+    match (measured on 2026-12-22), which the preflight follows: a first
+    match the profile closes is skipped and the next one runs; a first
+    match it can see but whose interpreter is closed is the one it runs
+    (and fails); env's own search stops at a closed first match (126)."""
+
+    def run_in_profile(self, line):
+        c = ClosedProgramsTest
+        home, out = self.dir / "home", self.dir / "out"
+        lb = home / ".local" / "bin"
+        c.tool(home / ".local" / "share" / "x" / "dup", lb / "dup")
+        c.write(out / "dup", "#!/bin/sh\necho other-dup\n")
+        c.tool(home / ".local" / "share" / "y" / "interp")
+        c.write(lb / "scr", f"#!{home}/.local/share/y/interp\necho script-body-ran-by-sh\n")
+        c.write(out / "scr", "#!/bin/sh\necho other-scr\n")
+        c.tool(home / ".local" / "share" / "z" / "pyx", lb / "pyx")
+        c.write(out / "pyx", "#!/bin/sh\necho other-pyx\n")
+        c.write(lb / "envscr", "#!/usr/bin/env pyx\n")
+        path = f"{lb}:{out}:/usr/bin:/bin"
+        work, tmp, own = made(self.dir / "w"), made(self.dir / "t"), made(self.dir / "h")
+        sb = self.dir / "walk.sb"
+        sb.write_text(fexec.profile([work, tmp, own], fexec.hidden(home), closed_ports=[],
+                                    home=home, home_open=fexec.open_list(home, path)))
+        env = dict(fexec.command_env(work, tmp=tmp, home=own), PATH=path)
+        return fexec.run(line, cwd=work, env=env, timeout=30, log=self.dir / "log.txt",
+                         mark="m-walk", profile=sb)
+
+    def test_a_closed_first_match_is_skipped(self):
+        done = self.run_in_profile("dup")
+        self.assertEqual((done["exit"], done["tail"]), (0, "other-dup\n"))
+
+    def test_a_first_match_with_a_closed_interpreter_is_the_one_run(self):
+        done = self.run_in_profile("scr")
+        self.assertNotIn("other-scr", done["tail"])
+        self.assertIn("script-body-ran-by-sh", done["tail"])  # sh read it as its own script
+
+    def test_envs_search_stops_at_a_closed_first_match(self):
+        done = self.run_in_profile("envscr")
+        self.assertEqual(done["exit"], 126, done)
+        self.assertNotIn("other-pyx", done["tail"])
 
 
 class FakeProcs:

@@ -358,10 +358,11 @@ def home_rules(backlog_path, cfg, env) -> dict:
 
 def program_problem(backlog_path, cfg, lines, hide=()) -> str | None:
     """The preflight of a stage's prepare, with the sandbox on: why one of
-    `lines` (command lines) would not find its program under the profile
+    `lines` (command lines) would not run its program under the profile
     home_rules builds for the PATH the commands get
-    (factory_exec.command_path), in one line naming the program and the
-    folder to add to workspace.read (factory_exec.closed_programs and
+    (factory_exec.command_path), found as the sandboxed shell finds it, in
+    one line naming the program, the match that fails and the folders to
+    add to workspace.read (factory_exec.closed_programs and
     closed_program_text), else None. `hide` adds absolute paths to the
     hidden ones, as setup's does (the main repository). Run by the
     launcher, outside any sandbox; reads no folder under a root."""
@@ -371,10 +372,10 @@ def program_problem(backlog_path, cfg, lines, hide=()) -> str | None:
         secret = fexec.hidden(home, [*cfg["stages"]["verify"]["hide"], *hide])
     except ValueError:
         return None                     # the profile's own check reports it
-    found = fexec.closed_programs(lines, home=home, path=path,
-                                  home_open=home_rules(backlog_path, cfg,
-                                                       {"PATH": path})["home_open"],
-                                  hide=secret, keep_out=_keep_out(backlog_path))
+    rules = home_rules(backlog_path, cfg, {"PATH": path})
+    found = fexec.closed_programs(lines, home=home, path=path, home_open=rules["home_open"],
+                                  hide=secret, keep_out=_keep_out(backlog_path),
+                                  closed=rules["closed"])
     return fexec.closed_program_text(found) if found else None
 
 

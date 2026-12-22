@@ -219,7 +219,11 @@ HIDDEN = (".ssh", ".aws", ".azure", ".config/gh", ".config/gcloud", ".netrc", ".
           ".pulumi/credentials.json", ".fly/config.yml", ".orbstack",
           ".terraform.d/credentials.tfrc.json", ".vault-token", ".local/share/atuin",
           ".bash_history", ".zsh_history", ".zsh_sessions", ".python_history",
-          ".node_repl_history")
+          ".node_repl_history",
+          # uv's index credentials (uv auth login: credentials/credentials.toml
+          # and its lock, measured with uv 0.11.3); its tools and pythons sit
+          # beside them in ~/.local/share/uv.
+          ".local/share/uv/credentials")
 MDNS_SOCKET = "/private/var/run/mDNSResponder"
 # Without the network: TCP and UDP to this computer only.
 NETWORK_RULES = (
@@ -261,6 +265,13 @@ DENY_RULES = (
 # care about case (measured: ~/documents/x/bin was ~/Documents/x/bin).
 STANDARD_FOLDERS = ("Applications", "Desktop", "Documents", "Downloads", "Library", "Movies",
                     "Music", "Pictures", "Public", "Sites", ".cache", ".config", ".local")
+# Folders that hold other programs' data, or the shared folders above them:
+# never opened whole from PATH (open_list), never named by the preflight
+# (closed_programs), and refused in workspace.read (read_problem). The
+# tool's own folder inside one is what is opened or named.
+TOO_WIDE = (".local", ".local/share", ".config", ".cache", "Library",
+            "Library/Application Support", "Library/Caches", "Library/Containers",
+            "Library/Group Containers", "Library/Preferences")
 # A folder opened with another it needs: cargo's binaries run rustup's toolchains.
 COMPANIONS = {".cargo": (".rustup",)}
 DARWIN_USER_TEMP_DIR = 65537        # confstr name (sys/unistd.h); os.confstr_names lacks it
@@ -372,6 +383,10 @@ def _folded(text) -> str:
     return unicodedata.normalize("NFC", os.fspath(text)).casefold()
 
 
+WIDE_FOLDED = frozenset(_folded(x) for x in TOO_WIDE)
+STANDARD_FOLDED = frozenset(_folded(x) for x in STANDARD_FOLDERS)
+
+
 def _between(top, path) -> list:
     """The folders strictly between `top` and `path` (`path` under `top`),
     joined from `top` and `path`'s own parts: nothing is resolved."""
@@ -390,11 +405,11 @@ def open_list(home, path, extra=(), keep_out=()) -> list:
     NFC and case folded (_folded), as the volume compares them.
 
     For each absolute entry of `path` lexically under `home`, the first of
-    these that is kept: the child of `home` that holds it, unless that child
-    is one of STANDARD_FOLDERS; the entry's parent (the entry itself when
-    its parent is `home` or a standard folder); the entry itself. An entry
-    that is `home`, or that is itself a standard folder, opens nothing. With
-    ~/.cargo comes ~/.rustup
+    these that is kept and not too wide (the home folder, one of
+    STANDARD_FOLDERS, one of TOO_WIDE: ~/Library/Application Support and
+    the other data roots are never opened whole): the child of `home` that
+    holds it; the entry's parent; the entry itself. An entry that is itself
+    too wide opens nothing. With ~/.cargo comes ~/.rustup
     (COMPANIONS). Then each ~/... entry of `extra` (not `home` itself). A
     folder equal to, inside or above a path of `keep_out` (the main
     repository's root, the work root, the temporary root) is not kept:
@@ -402,7 +417,10 @@ def open_list(home, path, extra=(), keep_out=()) -> list:
     open it. Sorted, each once."""
     home = os.path.abspath(os.fspath(home))
     folded_keep = [_folded(os.path.abspath(os.fspath(x))) for x in keep_out]
-    standard = {_folded(x) for x in STANDARD_FOLDERS}
+
+    def wide(parts):
+        return (not parts or _folded("/".join(parts)) in WIDE_FOLDED
+                or (len(parts) == 1 and _folded(parts[0]) in STANDARD_FOLDED))
 
     def kept(folder):
         folder = _folded(folder)
@@ -414,15 +432,13 @@ def open_list(home, path, extra=(), keep_out=()) -> list:
         if not os.path.isabs(entry):
             continue
         parts = _inside_lexically(entry, home)
-        if not parts or (len(parts) == 1 and _folded(parts[0]) in standard):
-            continue                    # the home folder, or a whole standard folder
-        child = os.path.join(home, parts[0])
-        tries = [] if _folded(parts[0]) in standard else [child]
-        tries += [os.path.join(home, *parts[:max(len(parts) - 1, 2)]), os.path.join(home, *parts)]
-        chosen = next((x for x in tries if kept(x)), None)
+        if wide(parts):
+            continue                    # the home folder, a standard folder, a data root
+        tries = [p for p in (parts[:1], parts[:-1], parts) if not wide(p)]
+        chosen = next((p for p in tries if kept(os.path.join(home, *p))), None)
         if chosen is not None:
-            found.append(chosen)
-            if chosen == child:
+            found.append(os.path.join(home, *chosen))
+            if len(chosen) == 1:
                 found += [os.path.join(home, x) for x in COMPANIONS.get(parts[0], ())]
     for entry in extra:
         if entry.startswith("~/") and _inside_lexically(os.path.join(home, entry[2:]), home):
@@ -746,6 +762,9 @@ def read_problem(entry, home, hide=()) -> str | None:
         return "must be inside the home folder"
     if not parts:
         return "cannot be the home folder itself"
+    if _folded("/".join(parts)) in WIDE_FOLDED:
+        return ("is too wide: it holds other programs' data; name the tool's own folder inside "
+                f"it, such as ~/{'/'.join(parts)}/<tool>")
     secret = [os.path.join(home, rel) for rel in HIDDEN]
     for extra in hide:
         try:
@@ -793,86 +812,212 @@ def _in_any(path, folded) -> bool:
     return any(_inside_lexically(path, x) is not None for x in folded)
 
 
-def closed_programs(lines, *, home, path, home_open, hide=(), keep_out=()) -> list:
+def _candidates(name, path):
+    """Each file named `name` in an absolute entry of `path`, in order, that
+    the launcher sees as an executable file (links followed)."""
+    for entry in path.split(os.pathsep):
+        if os.path.isabs(entry):
+            found = os.path.join(entry, name)
+            if os.path.isfile(found) and os.access(found, os.X_OK):
+                yield os.path.abspath(found)
+
+
+def _shown(path, homes) -> str:
+    """`path` for a message: ~/... under the home folder (as written), else
+    as it is; only its last part when it holds a quote, a backslash or a
+    control character."""
+    for h in homes:
+        if _inside_lexically(_folded(path), _folded(h)) is not None:
+            path = "~/" + "/".join(Path(path).parts[len(Path(h).parts):])
+            break
+    if any(c in '"\\' or unicodedata.category(c) == "Cc" for c in path):
+        return os.path.basename(path)
+    return path
+
+
+def closed_programs(lines, *, home, path, home_open, hide=(), keep_out=(), closed=()) -> list:
     """The programs of `lines` (command lines) that a profile closing `home`
-    would not let run, each once, as [{"program": its bare name, "folder":
-    "~/..." to add to workspace.read, or None when no such folder can
-    open it}]. The preflight of the build's and verify's prepare (run by the
-    launcher, outside any sandbox), and of factory doctor.
+    (and `closed`, shared_temp) would not let run, each once, in line
+    order, as [{"program": its bare name, "match": the file the sandboxed
+    shell would end up trying (~/... under the home folder), "folders":
+    the ~/... folders to add to workspace.read, or [] when no such folder
+    can open it}]. The preflight of the build's and verify's prepare (run
+    by the launcher, outside any sandbox), and of factory doctor.
 
-    For each line, its program (program_of; a line it skips is skipped) is
-    found on `path` (the PATH string the commands get) with shutil.which.
-    One not found is left alone: it fails as it would have, and may be the
-    build's own script. One found in `keep_out` (the work root, the
-    temporary root, the main repository: folders a command can write, or
-    that have rules of their own) is skipped without being resolved. Else
-    its links are resolved (os.path.realpath: they are the operator's own,
-    in folders no command can write); a target in `keep_out` is skipped
-    too. The found file and then its target are each checked: one in a
-    path of `hide` (factory_exec.hidden's absolute paths) is closed; one
-    under `home` is closed unless it is in a folder of `home_open`
-    (open_list's, for the same `path`). Names are compared NFC and case
-    folded (_folded), the home folder as written and as its real path.
+    A program is found as the sandboxed shell finds it (measured on
+    2026-12-22 under the profile, ShellWalkTest): /bin/sh walks the PATH
+    string `path` in order and skips a match it cannot see (the file, a
+    link on the way, or the link's target closed), so a program installed
+    twice runs from the next copy; it stops at the first match it can see,
+    and that one must run: an interpreter line (#!) whose interpreter is
+    closed makes the shell fail on it (126, or it reads the file as its own
+    script). An interpreter given as `/usr/bin/env NAME` stops at NAME's
+    first match, closed or not (env's own search: 126). So a program is
+    refused when no match can be seen (named by its first match), or when
+    the match the shell would run has a closed interpreter.
 
-    The folder named is the first folder above the closed file, from the
-    home folder down (below a standard folder, never the standard folder
-    itself), that read_problem accepts (with `hide`) and that is neither
-    in nor above a path of `keep_out`: for a uv tool's link in ~/.local/bin,
-    ~/.local/share/uv. Pure but for shutil.which and os.path.realpath."""
+    Seen or closed: a path in `keep_out` (the work root, the temporary root,
+    the main repository) is never followed or read, and a program that
+    reaches one is skipped; a path in `hide` (factory_exec.hidden's absolute
+    paths) is closed; one under `home` is closed unless it is in a folder of
+    `home_open` (open_list's, for the same `path`); one in `closed` and not
+    so opened is closed; anything else is seen. Names are compared NFC and
+    case folded (_folded), the home folder as written and as its real path.
+
+    Metadata only, but for an interpreter line: the first 256 bytes of a
+    file that is neither hidden nor in `keep_out`, read when they start with
+    #!. No folder is listed, no process started.
+
+    Each closed path needs the first folder above it, from the home folder
+    down, that is neither too wide (TOO_WIDE, a standard folder, the home
+    folder) nor refused by read_problem (with `hide`), nor in or above a
+    path of `keep_out`: for a uv tool, ~/.local/share/uv/tools and
+    ~/.local/share/uv/python (uv's credentials are hidden, so never
+    ~/.local/share/uv whole); for a vendor's tool in ~/Library/Application
+    Support, ~/Library/Application Support/<vendor>. A closed path with no
+    such folder (a hidden one, one outside the home folder) leaves
+    "folders" empty."""
     home = os.path.abspath(os.fspath(home))
     homes = [home] + ([os.path.realpath(home)] if os.path.realpath(home) != home else [])
     opened = [_folded(os.path.abspath(os.fspath(x))) for x in home_open]
     secret = [_folded(os.path.abspath(os.fspath(x))) for x in hide]
     keep = [_folded(os.path.abspath(os.fspath(x))) for x in keep_out]
-    standard = {_folded(x) for x in STANDARD_FOLDERS}
+    shut = [_folded(os.path.abspath(os.fspath(x))) for x in closed]
+
+    def below_home(where):
+        for h in homes:
+            if _inside_lexically(_folded(where), _folded(h)) is not None:
+                return Path(where).parts[len(Path(h).parts):]
+        return None
+
+    def state(where):
+        if _in_any(where, keep):
+            return "keep"
+        if _in_any(where, secret):
+            return "hidden"
+        parts = below_home(where)
+        if parts is not None:
+            return "open" if parts and _in_any(os.path.join(home, *parts), opened) else "closed"
+        return "closed" if _in_any(where, shut) else "open"
+
+    def examine(found):
+        """("keep", []) when the way to `found` reaches a kept path, else
+        (None, the closed paths on it: the file, each link, the target)."""
+        hops, at = [], os.path.abspath(found)
+        for _step in range(40):
+            hops.append(at)
+            if state(at) in ("keep", "hidden") or not os.path.islink(at):
+                break
+            at = os.path.normpath(os.path.join(os.path.dirname(at), os.readlink(at)))
+        if state(hops[-1]) not in ("keep", "hidden"):
+            real = os.path.realpath(found)
+            if real not in hops:
+                hops.append(real)
+        if any(state(x) == "keep" for x in hops):
+            return "keep", []
+        return None, [x for x in hops if state(x) != "open"]
+
+    def interpreter(target, depth=0):
+        """The closed paths the interpreter line of `target` needs."""
+        if depth > 3 or state(target) in ("keep", "hidden"):
+            return []
+        try:
+            with open(target, "rb") as f:
+                head = f.read(256)
+        except OSError:
+            return []
+        if not head.startswith(b"#!"):
+            return []
+        words = head[2:].split(b"\n", 1)[0].decode("utf-8", "replace").split()
+        if not words or not os.path.isabs(words[0]):
+            return []
+        kept, needs = examine(words[0])
+        if kept:
+            return []
+        if os.path.basename(words[0]) != "env":
+            return needs + interpreter(os.path.realpath(words[0]), depth + 1)
+        name = next((w for w in words[1:] if not w.startswith("-") and "=" not in w), None)
+        if name is None or "/" in name:
+            return needs
+        first = next(_candidates(name, path), None)
+        if first is None:
+            return needs
+        kept, more = examine(first)        # env's own search stops here, seen or not
+        if kept:
+            return needs
+        return needs + more + interpreter(os.path.realpath(first), depth + 1)
+
+    def too_wide(parts):
+        return (not parts or _folded("/".join(parts)) in WIDE_FOLDED
+                or (len(parts) == 1 and _folded(parts[0]) in STANDARD_FOLDED))
+
+    def folder(where):
+        if state(where) == "hidden":
+            return None
+        parts = below_home(where)
+        if not parts:
+            return None
+        for depth in range(1, len(parts)):
+            if too_wide(parts[:depth]):
+                continue
+            entry = "~/" + "/".join(parts[:depth])
+            full = _folded(os.path.join(home, *parts[:depth]))
+            if read_problem(entry, home, hide) is None and not any(
+                    _inside_lexically(full, x) is not None
+                    or _inside_lexically(x, full) is not None for x in keep):
+                return entry
+        return None
+
     out, seen = [], set()
     for line in lines:
         name = program_of(line)
         if name is None or name in seen:
             continue
         seen.add(name)
-        found = shutil.which(name, path=path)
-        if found is None or not os.path.isabs(found) or _in_any(found, keep):
-            continue
-        real = os.path.realpath(found)
-        if _in_any(real, keep):
-            continue
-        for where in (os.path.abspath(found), real):
-            parts = None                # below the home folder, as written in `where`
-            for h in homes:
-                if _inside_lexically(_folded(where), _folded(h)) is not None:
-                    parts = Path(where).parts[len(Path(h).parts):]
-                    break
-            hidden_here = _in_any(where, secret)
-            if not hidden_here and (not parts or _in_any(os.path.join(home, *parts), opened)):
-                continue                # outside the home folder, or opened there
-            folder = None
-            if parts and not hidden_here:
-                start = 2 if _folded(parts[0]) in standard else 1
-                for depth in range(start, len(parts)):
-                    entry = "~/" + "/".join(parts[:depth])
-                    full = _folded(os.path.join(home, *parts[:depth]))
-                    if read_problem(entry, home, hide) is None and not any(
-                            _inside_lexically(full, x) is not None
-                            or _inside_lexically(x, full) is not None for x in keep):
-                        folder = entry
-                        break
-            out.append({"program": name, "folder": folder})
-            break
+        chosen, first, skipped = None, None, False
+        for found in _candidates(name, path):
+            kept, needs = examine(found)
+            if kept:
+                skipped = True
+                break
+            if not needs:
+                chosen = found
+                break
+            if first is None:
+                first = (found, needs)
+        if skipped or (chosen is None and first is None):
+            continue                    # kept, or not found: it fails as it would have
+        if chosen is not None:
+            match, needs = chosen, interpreter(os.path.realpath(chosen))
+            if not needs:
+                continue
+        else:
+            match, needs = first[0], first[1] + interpreter(os.path.realpath(first[0]))
+        folders = []
+        for where in needs:
+            named = folder(where)
+            if named is None:
+                folders = []
+                break
+            if named not in folders:
+                folders.append(named)
+        out.append({"program": name, "match": _shown(match, homes), "folders": folders})
     return out
 
 
 def closed_program_text(found) -> str:
     """The refusal for closed_programs' first finding, in one line, naming
-    the program by its bare name and the folder in the ~/... form, never an
-    absolute path."""
+    the program by its bare name, the match the shell would try (~/...
+    under the home folder) and the folders in the ~/... form."""
     first = found[0]
-    if first["folder"] is None:
-        return (f"{first['program']} on PATH is in a folder no command may read (a hidden "
-                "path, or one workspace.read cannot open): install it elsewhere, or take its "
-                "folder off PATH")
-    return (f"{first['program']} on PATH is in a folder the sandbox closes: add "
-            f"\"{first['folder']}\" to workspace.read")
+    who = f"{first['program']} on PATH ({first['match']})"
+    if not first["folders"]:
+        return (f"{who} is in a folder no command may read (a hidden path, or one "
+                "workspace.read cannot open): install it elsewhere, or take its folder off "
+                "PATH")
+    names = [f'"{x}"' for x in first["folders"]]
+    joined = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+    return f"{who} is in a folder the sandbox closes: add {joined} to workspace.read"
 
 
 def sandbox_problem(run=subprocess.run):

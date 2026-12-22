@@ -332,27 +332,44 @@ profile the launcher writes:
 - no read of `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.netrc`, `~/.npmrc`, `~/.claude`,
   the keychain files, the credential files of common toolchains (git's, cargo's, gem's,
   composer's, pulumi's and fly's token files, orbstack's folder, terraform's and vault's
-  token files, 1Password's CLI), shell
+  token files, 1Password's CLI, uv's credentials folder `~/.local/share/uv/credentials`,
+  where `uv auth login` writes its tokens, measured), shell
   and REPL histories (`factory_exec.HIDDEN` is the list), or what `stages.verify.hide`
   adds; the keychain services are unreachable;
 - no read of the home folder at all, except the folders that hold tools: each folder of
   `PATH` that is inside it (the home's child that holds it, such as `~/.pyenv` or
   `~/.cargo`, which brings `~/.rustup`; inside a standard folder such as `~/Documents`,
-  or `~/.local`, `~/.config` or `~/.cache`, only the entry's parent, or the entry itself
-  when it sits right in one, so `~/.local/bin` opens `~/.local/bin`; an entry that is the
-  home folder or a standard folder itself opens nothing; names compared as
+  or a folder that holds other programs' data (`factory_exec.TOO_WIDE`: `~/.local`,
+  `~/.local/share`, `~/.config`, `~/.cache`, `~/Library` and its `Application Support`,
+  `Caches`, `Containers`, `Group Containers` and `Preferences`), only the entry's
+  parent, or the entry itself when its parent is one of those, so `~/.local/bin` opens
+  `~/.local/bin`; an entry that is the home folder, a standard folder or one of those
+  itself opens nothing; names compared as
   the disk compares them, case and Unicode form folded; a folder that would hold the
   main repository or a work root narrows to the entry) and each entry of
   `workspace.read` (written `~/...`, never absolute, so the committed config names no
-  account; never the home folder itself, never in or above a hidden path, which the
-  refusal names as `~/...`; the config refuses anything else). The paths leading to them
+  account; never the home folder itself, never one of `TOO_WIDE` (the refusal says to
+  name the tool's own folder inside it, such as `~/Library/Application Support/<vendor>`),
+  never in or above a hidden path, which the refusal names as `~/...`; the config
+  refuses anything else). The paths leading to them
   can be looked up, not listed. A program on `PATH` that is a link into a folder this
   closes (`uv tool`'s and pipx's links in `~/.local/bin` point into `~/.local/share` and
   `~/.local/pipx`) cannot run: before any run the launcher looks up each command's
-  program on that `PATH`, outside the sandbox, and the build's prepare (set-up commands)
-  and verify's prepare (set-up and verification commands) refuse the tick, never an
-  attempt, naming the program and the folder to add to `workspace.read`
-  (`factory_exec.closed_programs`, which `doctor` is to use as well). A line it cannot
+  program on that `PATH`, outside the sandbox, as the sandboxed shell does (measured
+  under the profile): `/bin/sh` walks `PATH` in order and skips a match it cannot see
+  (the file, a link on the way or its target closed), so a tool installed twice runs from
+  the next copy; it stops at the first match it can see, which must run with its
+  interpreter (`#!`; a closed interpreter fails it, 126, or the shell reads the file as
+  its own script); `#!/usr/bin/env NAME` stops at NAME's first match, closed or not. The
+  build's prepare (set-up commands) and verify's prepare (set-up and verification
+  commands) refuse the tick, never an attempt, only when the match the shell would run
+  cannot run or no match can be seen, naming the program, that match and the narrowest
+  folders to add to `workspace.read`: never a folder of `TOO_WIDE`, a standard folder or
+  the home folder, but the next level down (for a uv tool `~/.local/share/uv/tools`, and
+  `~/.local/share/uv/python` when its interpreter is there; for a vendor's tool
+  `~/Library/Application Support/<vendor>`). It reads no file beyond an interpreter line
+  and starts no process (`factory_exec.closed_programs`, which `doctor` is to use as
+  well). A line it cannot
   read (a shell keyword first, a variable set first, a path) is left as it is, and so is
   a program not found. A set-up failure under the profile, and a verification command that
   exits 126 or 127 under it, says that a tool outside `PATH` is opened with
@@ -519,7 +536,9 @@ button only while build is `off`. Every action names `since`, as now.
 - `factory clear-door <path> <id>`: removes a recorded door, and is refused while
   today's door check still finds one (the exit the decisions spec left for here);
 - `factory status` gains `prs:` and `main:` lines; `factory doctor` gains the lines
-  under "Install and doctor".
+  under "Install and doctor". Neither `factory status` nor `--json` shows the running
+  run's working folder (`state.json` keeps it for the tick's recovery) or any other path
+  under the work or temporary root.
 
 **Telegram.** An alert when a pull request becomes yours ("nibmate: BL-012 Fix the
 audit is ready to merge", with the address; `minimal` sends only the id). The digest

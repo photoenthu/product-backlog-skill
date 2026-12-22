@@ -531,6 +531,24 @@ class StatusTest(Project):
         self.assertEqual((status["board"], status["recent"], status["days"]), ({}, [], {}))
         self.assertFalse(store.factory_dir(self.path).exists())      # it creates nothing
 
+    def test_the_runs_working_folder_never_reaches_the_status(self):
+        # Re-review 2 m-E: the run record keeps the build's working folder
+        # for recovery, but status (the tab, factory status, --json) does not
+        # show it: it is an absolute path under the work root.
+        cwd = str(store.item_work_dir(self.path, "BL-001") / "build" / "abc" / "repo")
+        state = store.load_state(self.path)
+        state["run"] = {"id": "20261214T150000Z-build-BL-001", "stage": "build",
+                        "item": "BL-001", "startedAt": "2026-12-14T15:00:00Z",
+                        "heartbeat": "2026-12-14T15:00:00Z", "pid": None,
+                        "timeoutSeconds": 900, "sessionId": "s",
+                        "mark": "20261214T150000Z-build-BL-001.0123456789abcdef", "cwd": cwd}
+        store.save_state(self.path, state)
+        status = factory.status(self.path, NOW)
+        self.assertNotIn("cwd", status["state"]["run"])
+        self.assertEqual(status["state"]["run"]["mark"], state["run"]["mark"])
+        self.assertNotIn(cwd, json.dumps(status))
+        self.assertEqual(store.load_state(self.path)["run"]["cwd"], cwd)    # kept for recovery
+
     def test_everything_the_tab_shows(self):
         cfg = store.load_config(self.path)
         cfg.update(enabled=True, blackout=MARKET)

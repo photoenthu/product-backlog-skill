@@ -1769,8 +1769,8 @@ class HomeRulesTest(Project):
         (home / ".local" / "bin").mkdir(parents=True)
         (home / ".local" / "bin" / "tool").symlink_to("../share/tool/bin/tool")
         env = {"PATH": f"{home}/.local/bin:/usr/bin:/bin"}
-        for read, says in (([], 'tool on PATH is in a folder the sandbox closes: add '
-                                '"~/.local/share/tool" to workspace.read'),
+        for read, says in (([], 'tool on PATH (~/.local/bin/tool) is in a folder the sandbox '
+                                'closes: add "~/.local/share/tool" to workspace.read'),
                            (["~/.local/share/tool"], None)):
             with self.subTest(read=read):
                 cfg = dict(self.cfg, workspace={"setup": [], "read": read})

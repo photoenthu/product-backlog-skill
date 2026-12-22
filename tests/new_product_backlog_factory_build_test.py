@@ -1125,8 +1125,8 @@ class PrepareTest(Project):
                                   side_effect=AssertionError("fetched")):
             check, detail = self.refusal()
             self.assertEqual((check, detail),
-                             ("setup", 'tool on PATH is in a folder the sandbox closes: add '
-                                       '"~/.local/share/tool" to workspace.read'))
+                             ("setup", 'tool on PATH (~/.local/bin/tool) is in a folder the sandbox '
+                                       'closes: add "~/.local/share/tool" to workspace.read'))
             self.assertFalse(self.run_dir.exists())
             self.assertIsNone(ws.read_meta(self.backlog, "BL-001"))
             # Once the folder is opened, prepare goes on (to the fetch here).

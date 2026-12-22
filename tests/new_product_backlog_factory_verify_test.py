@@ -1335,8 +1335,8 @@ class ToolLinkTest(Project):
                 with mock.patch.object(verify.fexec, "sandbox_problem", return_value=None):
                     result = self.tick()
                 self.assertEqual((result["outcome"], result["detail"]),
-                                 (check, 'tool on PATH is in a folder the sandbox closes: add '
-                                         '"~/.local/share/tool" to workspace.read'))
+                                 (check, 'tool on PATH (~/.local/bin/tool) is in a folder the sandbox '
+                                         'closes: add "~/.local/share/tool" to workspace.read'))
                 self.assertNotIn(str(self.home), result["detail"])
                 obj = self.factory_obj()
                 self.assertEqual((obj["stage"], obj["attempts"]), ("verify", {}))

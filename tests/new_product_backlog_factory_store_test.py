@@ -499,7 +499,9 @@ class ExecutionConfigTest(_Project):
             (("git",), {"remote": "up_stream.1", "branch": "release/2.x", "sync": "ff"}),
             (("git",), {"remote": "o" * 60, "branch": "b" * 100, "sync": "off"}),
             (("workspace", "setup"), [dict(command, name=f"s{n}") for n in range(10)]),
-            (("workspace", "read"), ["~/tools/sdk", "~/.local/bin", "~/.cargo/bin"]),
+            (("workspace", "read"), ["~/tools/sdk", "~/.local/bin", "~/.cargo/bin",
+                                     "~/Library/Application Support/Vendor",
+                                     "~/.local/share/uv/tools", "~/.local/share/uv/python"]),
             (("protected",), ["p" * 200] * 100),
             (("merge",), {"method": "rebase", "auto": ["tests"], "classes": {},
                           "maxLines": 100000, "maxFiles": 1000, "checksWaitMinutes": 0}),
@@ -573,6 +575,12 @@ class ExecutionConfigTest(_Project):
             ("config.workspace.read[0]", ("workspace", "read"), ["/opt/tools"]),
             ("config.workspace.read[0]", ("workspace", "read"), ["/h/me/tools"]),
             ("config.workspace.read[0]", ("workspace", "read"), ["~/.local"]),
+            # I-1: too wide, each of them (the tool's own folder inside is good).
+            *[("config.workspace.read[0]", ("workspace", "read"), [wide])
+              for wide in ("~/Library", "~/Library/Application Support", "~/Library/Caches",
+                           "~/Library/Containers", "~/Library/Group Containers",
+                           "~/Library/Preferences", "~/.local/share", "~/.config",
+                           "~/.cache", "~/.local/share/uv")],
             ("config.workspace.read[1]", ("workspace", "read"), ["~/a", "~/a/../b"]),
             ("config.workspace.read[0]", ("workspace", "read"), ['~/a"b']),
             ("config.workspace.read[0]", ("workspace", "read"), ["~/a\nb"]),
