@@ -327,9 +327,10 @@ editor line).
      closed: a command that downloads something, or needs a tool that is not on `PATH`,
      fails there. Say so beside any command that looks like it would.
    - `workspace.setup`: the install command a fresh checkout needs before the commands
-     can run (`npm ci`, `uv sync --frozen`, `pip install -e .`, `bundle install`), in the
-     same form, when the repo has a lock file or CI runs one. Empty when the project
-     needs none.
+     can run (`npm ci`, `uv sync --frozen`, `pip install -e .`, `bundle install`), as a
+     list of the same `{"name": ..., "run": ..., "timeoutSeconds": ...}` objects as
+     `stages.verify.commands`, when the repo has a lock file or CI runs one. An empty list
+     when the project needs none.
    - `protected`: path patterns a build must never change, written as globs from the
      repository's root: the files that carry a version the operator bumps by hand (the
      ones a release changes), and deploy configuration outside the CI folders (`fly.toml`,
@@ -360,7 +361,11 @@ editor line).
    `~/.config`, `~/.local`, `~/.cache` and the other standard folders): when `--set`
    refuses an entry, drop it and say why. When the line says no folder can open the
    program ("install it elsewhere, or take its folder off PATH"), report that instead.
-   Doctor's other lines about a build appear only once build is switched on.
+   Read only the `verify` line here. Doctor also prints lines that are the factory's own
+   set-up, not this step's (`FAIL launchd` while no job is installed, `FAIL login` before
+   a probe has run), and exits 1 because of them: do not report them one by one. At most
+   one line in the report: "run `factory doctor` for the factory's own state". Doctor's
+   other lines about a build appear only once build is switched on.
 6. **Never switch a stage on.** Say in the report that `stages.build.mode` and
    `stages.merge.mode` stay `off` until the operator turns them on (in the editor's
    Factory tab or with `factory config`), and that `factory doctor` checks the rest of

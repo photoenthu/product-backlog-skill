@@ -796,9 +796,11 @@ Not yet seen on a real run or the real GitHub:
   (refused), ~~a listener on 127.0.0.1~~ (refused), ~~a unix socket outside the copy~~
   (refused), ~~`kill -0`~~ (refused), ~~`defaults write`~~ (refused); `launchctl disable`
   worked and is now denied (item 87). Steps 37 to 39 and 47 to 51 were measured on
-  2026-12-22 (item 85). Still to see as kit steps: the denied step 46 and the new steps 53
-  to 56 (what they check was seen in runs 2 and E, item 86), and step 57: the exit status
-  of `gh auth token` run by a program inside a build's Bash (item 111).
+  2026-12-22 (item 85). ~~The denied step 46, steps 53 to 56 and step 57 as kit steps.~~
+  Measured on 2026-12-22 by the kit's fourth run, on the final code, all 57 steps "all as
+  measured": 46 denied; 53 and 54 refused; 55 ok; 56 `mktemp` fails; 57 (`gh auth token`
+  run by a program inside a build's Bash) ran and returned 1: the sandbox keeps the GitHub
+  login from a build (item 113).
 - The texts `gh` gives for a refused merge, a missing check and a protected branch; what
   `baseRefOid` holds after the base moves; the JSON fields `gh pr view` returns; how a
   repository with no checks answers.
@@ -1248,14 +1250,15 @@ item holds.
     still call it. Doctor's `job` line reports the factory's own job when launchd has it
     disabled.
 88. **One fold, the disk's** (final review B, I-1). `factory_store.fold_name` (NFD, then
-    casefold, then NFD) is the one comparison of names for doors, protected paths, version
+    casefold, then NFD; NFC last since item 118) is the one comparison of names for doors, protected paths, version
     files, `workspace.read` and the settings variants. A head in which two paths fold to one
     name, where they did not at the base, is an invalid result naming both (`FOLDED`,
     `fold_collisions`). Probes: `testſ/test_core.py`, `AGENTſ.md` and a Greek final sigma.
 89. **A build may not add a link that leaves the repository** (final review B, M-4,
     decided by the coordinator). In validate, a path whose mode in the head's tree is a link,
-    added or changed since the base, whose target is absolute or climbs out of the root
-    lexically from the link's own folder, is an invalid result naming it (`LINK_OUT`,
+    added or changed since the base, whose target is absolute, climbs out of the root
+    lexically from the link's own folder, or whose target climbs after a name (`d/../x`,
+    item 114), is an invalid result naming it (`LINK_OUT`,
     `links_out`). The target is read from the git object, never through the checkout. A link
     that stays inside, or was at the base, is allowed.
 90. **A backlog below the repository's top level gets no build** (final review B, I-2).
@@ -1311,7 +1314,8 @@ item holds.
     row becomes the operator's with the new reason `repo-changed` ("the remote now names
     another repository than the one it was opened in"), one `pr-updated` event, and doctor's
     `remote` line fails, naming the items (at most five) and the repository each was opened
-    in. `repo-changed` is in `HELD_LOCAL`, so nothing pushes such a record.
+    in. `repo-changed` is in `HELD_LOCAL`, so the tick pushes no such record, and the
+    operator's push refuses one while the remote names another repository (item 116).
 99. **An unknown `gh` answer is the item's, not GitHub's** (final review C, I-2). On a read
     or an opening, `_gh` raises `Unreachable` (ending the step) only for a transport kind
     or `github_down(e)`; an `unclear` failure joins the step's `problems` and the step goes
@@ -1322,7 +1326,8 @@ item holds.
 100. **A row write the 64 KiB bound refuses is the item's problem** (final review C, m-2):
     `_Step.item` catches `core.BacklogError` beside `GitError` and adds `<id>: <reason>` to
     the problems. The engine's `_settle` already makes a `set_factory` refusal in a stage's
-    `next` an ordinary failed attempt (`invalid-result`).
+    `next` an ordinary failed attempt (`invalid-result`). The failed attempt's own write
+    was not guarded; it is now (item 115).
 101. **The idle clear counts calls, not waiting items** (final review C, m-6, and D, M2).
     `_Step.called` is set before every view and push; `idle` is a step that made none and
     has no fetch due (`mainBehind` set and `git.sync` on). An idle step clears
@@ -1348,7 +1353,8 @@ item holds.
     `factory leave` does. `factory leave` deletes no branch and no pull request; the next
     tick's sweep removes its work folder (final review D, M7).
 106. **The squash commit spells out references** (final review C, m-7): `squash_message`
-    writes the name's `#12` as "no. 12", `GH-12` as "GH 12" and `@name` as "(at)name", so a
+    writes the name's `#12` (and `＃12`, item 119) as "no. 12", `GH-12` as "GH 12" and
+    `@name` as "(at)name", and drops an address's scheme (item 119), so a
     commit on `main` closes no issue and mentions no one. "main is behind" keeps the first
     two files git names as in the way (`FILES_SHOWN`, m-10).
 107. **Only a checked address is a link** (final review D, I1). `pulls` sends `url` only
@@ -1360,7 +1366,8 @@ item holds.
 108. **Whether an editor is registered is visible** (final review D, I2). Doctor gains an
     `editors` line while build is not `off`, after `sandbox`: it names the ports the command
     sandbox closes, read by the profile's own reader (`store.editor_ports`); it is a note
-    when no editor has registered (only 8765 is closed) and when the list cannot be read
+    when no editor has registered (only 8765 is closed; one editor registered on 8765 is
+    named as any port, item 120) and when the list cannot be read
     (every local TCP connection refused: the safe side, which breaks a test that serves and
     connects on this computer). It never fails. Every status the server sends carries
     `editorRegistered` (true or false from `run_server`'s registration, null for a server
@@ -1378,7 +1385,7 @@ item holds.
     merge"; any other reason gives "is open and needs a look: <its words>". Item 78's "once
     per stay" is once per state of the record: in build mode `report` the operator is told
     once to push and once when it is open (D, M7).
-111. **The hook refuses `gh` in the spellings it refuses `launchctl` in**: inside
+111. **The hook refuses `gh` in these spellings** (and more since item 117): inside
     `sh -c '…'`, by its path, in quotes followed by a space, after a backquote or `$(`; and
     `git` in quotes before its subcommand (`"git" push`, `'/usr/bin/git' push`). It lets
     `gh-pages`, `echo gh` and a quoted `'gh',` in a program's own argument list through:
@@ -1390,3 +1397,90 @@ item holds.
     M1). The tab's event line shows `left`, `who` and `why` (D, M6), and its held reasons
     include `repo-changed`. Set-up's Step 9 names `docs/backlog/factory/config.json` and its
     `.gitignore` for the commit after `factory config --set` (D, M5; `setup.py` unchanged).
+113. **The kit's 57 steps are measured on the final code** (2026-12-22, its fourth run,
+    "all as measured"). Step 46 (`launchctl`) is denied; 53 and 54 are refused; 55 is ok;
+    56 (`mktemp` with no template) fails; 57 (`gh auth token` run by a program) ran and
+    returned 1, so a program in a build cannot read the GitHub login. The shared temporary
+    folder's sub-folders other than `-*` and `s` (seen empty, names only) are neither
+    denied nor closed: a stated limit beside its listing and its files.
+114. **A link whose target climbs after a name leaves the repository** (re-review B-1).
+    `_leaves` also refuses any target in which a `..` follows a component that is not
+    `..` (`.` and empty components aside). Why: two links, each inside when read as text
+    (`a/b/c/d -> ../../..` and `a/b/c/peek -> d/../../../secret.txt`), read a file above
+    the checkout, because the kernel follows `d` before it applies the `..` after it. With
+    the rule a target is some `..` then names, and a tree holds no entry below a link, so
+    the text is what the kernel does. `src/../x` is refused too, whatever it points at.
+115. **A failed attempt always fits its row** (re-review C-1). `_settle`'s failure path,
+    which recovery's settling goes through too, writes through `_fitted_failure`: the row
+    as built; refused (the 64 KiB bound), with `lastError` (and a `parkedReason`) as
+    `ROW_FULL_ERROR`; refused again, parked with `ROW_FULL_PARK` and without the `verify`
+    record; as a last resort, with only the stage's bookkeeping and `pr`
+    (`_ROW_FULL_KEPT`). The attempt is counted every time, the row is settled before the
+    run record is cleared, and the event keeps the whole error. `factory status` and the
+    tab show `lastOutcome: error` ahead of a run record whose heartbeat is before the last
+    tick's start (`factory.failed_past_a_run`, the same rule in `factoryHealth`): such a
+    record belongs to a run no tick waits on. A live run's heartbeat is after its own
+    tick's start, so it is still "running" whatever the tick before it left.
+116. **`repo-changed`, its neighbours** (re-review B-2). `pr.repo` must be owner/name in
+    `core.REPO_PATTERN` (`core.is_repo`, no part of dots alone; the schema has the
+    pattern), and the step's line goes through `store.one_line`. A local record held as
+    `repo-changed` whose remote names its repository again loses the reason at the next
+    step (`_returned`, a `pr-updated` event; `who` goes back to `factory` when no other
+    reason holds it), so the tick or the operator's button pushes it; an open one gets its
+    reasons from its next view, as before. The operator's push (`open_pr`) is refused while
+    the remote names another repository than the one the record was opened in
+    (`ELSEWHERE_PUSH`, naming both and the two exits: point `git.remote` back, or `factory
+    leave`). Stated limit: a repository renamed or transferred on GitHub holds every item
+    with a pull request as `repo-changed` once the remote is updated, and its merge is
+    never seen; the exit is `factory leave` and marking the item shipped by hand.
+117. **The hook's `gh` rule reaches the end of a command** (re-review B-4). The lookahead
+    after `gh` also takes `;`, `|`, `&`, `<`, `>` and the end, in both copies of the
+    pattern, so `xargs gh`, `sh -c gh`, `gh>out` and `gh<<<x` are refused, and so are
+    `echo gh` and `ls ~/.config/gh`: the hook does not try to tell a mention from a call.
+    The build prompt says a command that names `gh` or `launchctl` anywhere, even in a
+    quoted text or a search pattern, is refused, and to search with the Grep tool.
+118. **The fold ends in NFC** (re-review B-5): `NFC(NFD(casefold(NFD(x))))`. The same
+    names compare equal, and an accented letter is one character again for a pattern's
+    `?` and `[…]` (`caf?.md` matches `café.md` in either form).
+119. **The squash message closes no issue by its address** (re-review B-7). The full-width
+    `＃12` is spelled "no. 12" too, and a scheme (`https://`) is dropped, so `fixes
+    https://github.com/o/r/issues/12` becomes `fixes github.com/o/r/issues/12`.
+    `factory_merge.safe`'s link rule is not used: its zero-width breaks are format
+    characters, which `factory_git.squash` refuses, and `factory_merge` imports
+    `factory_build`.
+120. **Doctor's `editors` line tells none from one on 8765** (re-review B-6).
+    `store.registered_editor_ports` is the one reader (the registered ports, `[]` when
+    none); `editor_ports` (the profile's) adds 8765 to it. The note "no editor has
+    registered" is printed only when none has.
+121. **A link to a pull request must be in the record's repository** (re-review B-3).
+    `factory_merge.own_address`: `pr_fact` with its number and, when the record has
+    `repo`, the address's owner and name equal to it without case. `pulls` (so the tab),
+    Telegram's `_address` and the shipped artifact use it; another repository's pull
+    request of the same number is the number as text and `urlRefused`.
+122. **The digest says when a set-aside reason was last checked** (re-review C-2). In the
+    full digest a `state.notNow` line whose reason no prepare gave for
+    `NOT_NOW_STALE_TICKS` tick intervals ends "; not checked since <seen>", judged by
+    `factory._unchecked` against the state's own `lastTick`, so the digest still reads no
+    clock. Minimal keeps its fixed sentence.
+123. **The tab's Delete says what stays on GitHub** (re-review D-2). The server's hard
+    delete sends `removed_left`'s sentence as `left` beside the backlog (never in the
+    file), and the Backlog tab shows it in a band above the table (`#backlog-notice`,
+    `deleteNotice`), cleared by the next delete or discard. Checked in headless Chrome.
+124. **Doctor's `sandbox` line fails for an unusable temporary root** (the hand trial). A
+    temporary root that is there and is not this user's folder of mode 700 (one of mode
+    755, or a `/private/tmp/pbf-<uid>` someone else made) fails `sandbox` with "the
+    temporary folders could not be read: refusing to use …" (`ws.tmp_root_problem`), and
+    `workspace` leaves that note out. One that does not exist yet is made at first use.
+125. **The pull request's lines say what `baseTests` means** (the hand trial): "(the tests
+    it changed also pass as they were before)" and "(the tests it changed fail as they
+    were before)", in `factory prs` and the tab alike, as the pull request's body says
+    it. "On the base too" read backwards.
+126. **A commit of the launcher's own lines is not "edits in the editor"** (the hand
+    trial). `gitsync.build_message` gives "chore(backlog): factory: N changes" when every
+    line begins `factory: `; the editor's own commits and a mixed one keep "N edits in the
+    editor".
+127. **Away items share the step's places** (re-review B-8). With `AWAY_STAGES` every stage
+    but merge and done, an item parked or at groom with an open pull request takes one of
+    `STEP_ITEMS` (10) places on every tick, oldest first; more than ten would keep younger
+    items at merge from being looked at. Not changed: `select.inFlight` (3) makes such a
+    pile-up unlikely.

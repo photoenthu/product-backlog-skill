@@ -231,9 +231,17 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
 - **`lastOutcome: "error"` is what makes a failing launcher visible.** `factory.tick`
   records it when a tick fails after loading its config and state (a config that cannot be
   loaded and a missing backlog are reported by `factory status` and by the tick's one
-  `error:` line instead); `factory status` and the tab's `factoryHealth` read it.
-  Anything that catches a tick's exception must still record it, or status goes back to
-  saying "idle" while every tick fails.
+  `error:` line instead); `factory status` and the tab's `factoryHealth` read it, ahead of
+  a run record whose heartbeat is before the last tick's start (`failed_past_a_run`: a
+  tick that failed in recovery keeps the dead run's record; a live run's heartbeat is
+  after its tick's start). Anything that catches a tick's exception must still record it,
+  or status goes back to saying "idle" (or "running") while every tick fails.
+- **A failed attempt always fits its row** (`_fitted_failure`). At the 64 KiB bound its
+  `lastError` becomes `ROW_FULL_ERROR`; refused again, the item is parked with
+  `ROW_FULL_PARK` and without its `verify` record; last, with only `_ROW_FULL_KEPT`. The
+  attempt is counted every time and the row settled before the run record is cleared.
+  Why: the refused write left the run record, and every later tick failed in recovery,
+  the queue behind the item, the merge step and Telegram included (re-review C-1).
 - **Stop and resume do not take the write lock** (server routes and CLI). `factory.stop`
   can wait `KILL_GRACE_SECONDS` for a run to end, and neither writes the backlog. `resume`
   takes the tick lock (briefly, and only when a hold needs clearing), because the hold is in
@@ -753,8 +761,9 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   folder's `input.json`, never the copy's. Why: git runs hooks, filters and `fsmonitor`
   from a repository's own config, and a run can write that config.
 - **The commit is the launcher's, built from the row.** The build's commits are squashed
-  into one, `<id>: <name>`, by the main repository's identity, with the name's `#12`,
-  `GH-12` and `@name` spelled out (`squash_message`: "no. 12", "GH 12", "(at)name"); a tree
+  into one, `<id>: <name>`, by the main repository's identity, with the name's `#12` (and
+  the full-width `＃12`), `GH-12` and `@name` spelled out and an address's scheme dropped
+  (`squash_message`: "no. 12", "GH 12", "(at)name", `github.com/o/r/issues/12`); a tree
   equal to the base is a failed attempt. The class, the door, the changed tests and the sizes are recorded from
   the finished diff (`build.json`), so the gates are a pure function of the row and the
   config.
@@ -800,30 +809,37 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   (`factory_build.claude_tmp_denied`), never the folder itself. Why: measured on
   2026-12-22 (kit run 2), a build could list and read other sessions' files there; denying
   the whole folder (runs C and D) made every Bash call fail, the four globbed entries (run
-  E) did not. The folder's listing and files put directly in it stay open (stated limits).
+  E) did not. The folder's listing, files put directly in it and its other sub-folders
+  (neither `-*` nor `s`) stay open (stated limits).
 - **A build never runs `launchctl`.** `permissions.deny` holds `Bash(launchctl *)` and the
   hook refuses any Bash command that names it (`LAUNCHCTL_PATTERNS`, kept equal in
   `factory_build` and `factory_hooks/no_push.py`). Why: kit step 46 measured
   `/bin/launchctl disable` working from a build on 2026-12-22, and it could switch off the
   factory's own job. A program the build writes can still call it: doctor's `job` line
   reports the job disabled.
-- **The hook refuses `gh` in the spellings it refuses `launchctl` in**: inside `sh -c '…'`,
-  by its path, in quotes followed by a space, after a backquote or `$(`. Not `gh-pages`,
-  `echo gh`, or a quoted `'gh',` in a program's own list: kit step 57 observes what a
-  program's `gh` call meets. `git` in quotes before its subcommand (`"git" push`) is
-  refused too; `git "push"` is not (a stated gap). Why: the plain-word pattern let every
-  one of those through.
+- **The hook refuses `gh` in these spellings**: inside `sh -c '…'` or `sh -c gh`, by its
+  path, in quotes followed by a space, after a backquote or `$(`, before a redirect, a
+  pipe or a separator, and at the end of a command (`xargs gh`). So `echo gh` and
+  `ls ~/.config/gh` are refused too: it does not try to tell a mention from a call, and
+  the build prompt says that a command naming `gh` or `launchctl` anywhere is refused (use
+  the Grep tool). Not `gh-pages` or a quoted `'gh',` in a program's own list: kit step 57
+  observes what a program's `gh` call meets. `git` in quotes before its subcommand
+  (`"git" push`) is refused too; `git "push"` is not (a stated gap). Why: the plain-word
+  pattern let every one of those through.
 - **Names are compared the way the disk compares them, in one place.**
-  `factory_store.fold_name` (NFD, casefold, NFD) is the only fold: doors, protected paths,
+  `factory_store.fold_name` (NFD, casefold, NFD, then NFC, so an accented letter is one
+  character for a pattern's `?` or `[…]`) is the only fold: doors, protected paths,
   the version files, `workspace.read` and the settings variants all use it, never
   `.lower()`. A head in which two paths fold to one name that did not at the base is an
   invalid result (`fold_collisions`). Why: `testſ/test_core.py` and `AGENTſ.md` passed a
   `.lower()` check and are one name on macOS, so a checkout holds only one of the two.
 - **A build may not add a link that leaves the repository** (`links_out`: an absolute
-  target, or one that climbs above the root, read from the git object, never through the
-  checkout). Added or retargeted since the base only; a link that was there is left. Why:
-  the review's Read and verify's commands read through it, and what they read can reach
-  the pull request.
+  target, one that climbs above the root, or one whose target climbs after a name
+  (`d/../x`), read from the git object, never through the checkout). Added or retargeted
+  since the base only; a link that was there is left. Why: the review's Read and verify's
+  commands read through it, and what they read can reach the pull request; and a `..`
+  after a name climbs out of that name when it is another link (`d -> ../../..` beside
+  `peek -> d/../../../x`, re-review B-1), which no reading of the text can see.
 - **A build runs only for a backlog at the repository's top level.** `build_prepare`
   raises `NotNow("workspace", …)` when `git rev-parse --show-prefix` is not empty
   (`top_level_problem`, before the fetch), and doctor's `workspace` line fails with the same
@@ -896,10 +912,18 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
 - **A pull request belongs to the repository it was opened in** (`pr.repo`, owner/name, at
   most `core.REPO_MAX`). `record_open` and `record_pushed` write it; for an older row
   `opened_in` reads it from `pr.url` when `pr_fact` passes, else the remote's slug at the
-  next view is written silently. While `git.remote` names another repository, nothing is
-  viewed, pushed or merged for it: the row is the operator's with `repo-changed`
-  (`_elsewhere`, one `pr-updated` event), and doctor's `remote` line fails naming the item.
-  No new schema version: 0.16.0 already refuses a version-5 file. Why: a number is only
+  next view is written silently. `core.is_repo` holds `pr.repo` to owner/name in
+  `REPO_PATTERN` (the schema has the pattern), and the step's line goes through
+  `store.one_line`. While `git.remote` names another repository, nothing is viewed,
+  pushed or merged for it: the row is the operator's with `repo-changed` (`_elsewhere`,
+  one `pr-updated` event), doctor's `remote` line fails naming the item, and the
+  operator's push (`open_pr`) is refused with `ELSEWHERE_PUSH`. Put back, an open record
+  gets its reasons at the next view and a local one loses `repo-changed` at the next step
+  (`_returned`). A repository renamed or transferred on GitHub holds every item with a
+  pull request so once the remote is updated (a stated limit: `factory leave`, then mark
+  it shipped by hand). `pulls`, Telegram's `_address` and the shipped artifact take an
+  address only when `own_address` passes (`pr_fact`, and in `pr.repo` when the record
+  has one). No new schema version: 0.16.0 already refuses a version-5 file. Why: a number is only
   meaningful in its repository, and a remote pointed at a fork would merge someone else's
   pull request #5.
 - **A branch deleted on GitHub is pushed again, by asking first** (`_push`). When the
@@ -944,7 +968,9 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   (`PullRequestWordingTest`). `factory leave` drops `pr` and deletes no branch and no pull
   request (the next tick's sweep removes its work folder; a `pr-left` event names what was
   left on GitHub), and so do a hard delete (`rm`, the tab's delete: `removed_left`) and a
-  discard (`close_finished`). An open pull request of an item away from merge is a line of
+  discard (`close_finished`). The server's hard delete sends that sentence as `left`
+  beside the backlog (never in it), and the Backlog tab shows it in `#backlog-notice`
+  (`deleteNotice`). An open pull request of an item away from merge is a line of
   `factory status` and of the tab's board (`fxAwayPullText`). The in-flight limit
   (`select.inFlight`) applies only while build is not `off`.
 - **Telegram says a pull request is the operator's once per state of the record**
@@ -956,17 +982,23 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   stage set aside (`state.notNow`) and local `main` behind (while `git.sync` is on), after
   the hold and inside the same cut, fixed sentences only in minimal. An alert first seen in
   quiet hours is marked as said (`MARKED_AFTER_QUIET`), so a new standing fault needs both.
-  Doctor notes a stage set aside (`not now`). No alert is added for either. Why: a build set
-  aside every tick was silent on Telegram and on doctor.
+  Doctor notes a stage set aside (`not now`). No alert is added for either. A set-aside
+  reason no prepare gave for `NOT_NOW_STALE_TICKS` intervals adds "not checked since
+  <seen>" in the full digest, judged by `factory._unchecked` against the state's own
+  `lastTick` (the digest reads no clock). Why: a build set aside every tick was silent on
+  Telegram and on doctor.
 - **Doctor's build lines ask as the job asks** (`job_env`, its own session, stdin closed,
   in `/`), each under `_guarded`, so one raising check is one FAIL line, not the end of
   doctor; a git, `gh` or exception text keeps `TEXT_SHOWN` (200) characters, enough for
-  git's file names.
+  git's file names. The `sandbox` line fails for a temporary root that is there but not
+  this user's folder of mode 700 (`ws.tmp_root_problem`, `TMP_UNREAD`), and `workspace`
+  then leaves that note out. Why: in the hand trial both said ok while no pass could run.
 - **`serve` writes `<machine folder>/editors/<port>` at start and removes it at the end**
   (`register_editor`, `unregister_editor`). A failure is not fatal: it is said on stderr
   and in every status the server sends (`editorRegistered` false), and the tab says so
   (`fxEditorText`). Doctor's `editors` line names the ports the sandbox closes, read by the
-  profile's own reader (`store.editor_ports`), and notes none registered or a list that
+  profile's own reader (`store.registered_editor_ports`, under `store.editor_ports`), 8765
+  included when an editor registered it, and notes none registered or a list that
   cannot be read (every local port closed: the safe side). Tests name
   `BACKLOG_FACTORY_MACHINE_DIR`. Why: an editor started before 0.17.0 is open to a
   verification command, and nothing showed it.
@@ -998,12 +1030,14 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   Write tool and Bash are refused each entry, a path that does not exist yet included; a
   local listener, a unix socket outside the copy, `kill -0`, `defaults write` and
   `mv .git g` refused; `launchctl disable` worked, now denied as step 46; the shared
-  temporary folder readable), and the four denied entries of that folder by a run beside
-  it (run E). Re-run the kit (`tests/fixtures/build_sandbox/measure.py`) after a Claude
+  temporary folder readable), the four denied entries of that folder by a run beside
+  it (run E), and every one of the kit's 57 steps by its fourth run on the final code
+  (2026-12-22, "all as measured": step 46 denied; 53 and 54 refused; 55 ok; 56 `mktemp`
+  fails; 57, `gh auth token` run by a program, ran and returned 1, so the sandbox keeps
+  the GitHub login from a build). Re-run the kit (`tests/fixtures/build_sandbox/measure.py`) after a Claude
   Code upgrade and move `MEASURED_CLI` only with it. Not yet seen on a real run or the real
   GitHub: a real build's cost, length and blocked rate; `gh` and `git push` from the
-  launchd job; `fable` headless; the kit's steps 53 to 57 and the denied step 46 as kit
-  steps (what they check was seen in runs 2 and E); `gh`'s real error texts, JSON fields and
+  launchd job; `fable` headless; `gh`'s real error texts, JSON fields and
   `baseRefOid` after a base moves, and a repository with no checks; a real package install
   under the set-up profile; a linked `.claude`; `@` imports in a headless read-only run; a
   200,000-character diff read by the review. The spec's "Not yet measured" keeps the list.
@@ -1023,3 +1057,6 @@ user works on `main` alongside coding sessions, so the one rule that must never 
   write route without it produces edits that never get committed.
 - The server's write lock **is** `committer.lock`; `flush()` takes it. Never call
   `flush()` while holding it.
+- `build_message`: one line is the subject; several are "N edits in the editor", unless
+  every one begins `factory: ` (the launcher's `_commit` uses the same committer): then
+  "factory: N changes".
