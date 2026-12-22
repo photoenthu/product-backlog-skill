@@ -47,6 +47,12 @@ const dxPrecedentRows = extract("dxPrecedentRows");
 const dxDecideBody = extract("dxDecideBody");
 const fxResumeNotice = extract("fxResumeNotice");
 const fxTelegramLines = extract("fxTelegramLines");
+const fxPullRows = extract("fxPullRows");
+const fxMainText = extract("fxMainText");
+const fxBlockedCard = extract("fxBlockedCard");
+const fxCountsText = extract("fxCountsText");
+const fxNotNowLines = extract("fxNotNowLines");
+const fxMergeErrorText = extract("fxMergeErrorText");
 
 /* ---------- Whole-script parse guard ----------
  *
@@ -87,7 +93,8 @@ for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBack
                     "fxHoldResumable", "fxReviewCard", "fxReadyRows", "fxStaleRows", "fxShareText",
                     "fxDailyText", "fxParkedRows", "fxEventText", "fxDraftAfterRemove",
                     "dxCards", "dxDeadlineText", "dxCount", "dxShareText", "dxPrecedentRows",
-                    "dxDecideBody", "fxResumeNotice", "fxTelegramLines"]) {
+                    "dxDecideBody", "fxResumeNotice", "fxTelegramLines", "fxPullRows", "fxMainText",
+                    "fxBlockedCard", "fxCountsText", "fxNotNowLines", "fxMergeErrorText"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
   assert.ok(
     occurrences >= 2,
@@ -1475,5 +1482,205 @@ assert.deepEqual(dxDecideBody("BL-002", S, "continue", { decision: "Q1", change:
   { note: "x", precedent: false }), { id: "BL-002", since: S, continue: true });
 // question never goes with an answer.
 assert.equal("question" in dxDecideBody("BL-001", S, "answer", { decision: "Q1", option: "a", question: "q" }, {}), false);
+
+/* ---------- fxPullRows: the pull requests in "Needs you" ---------- */
+// One entry as status' prs gives it (factory_merge.pulls), the operator's,
+// open, with three reasons in words from the server.
+const pull = (over) => Object.assign({
+  id: "BL-001", name: "Sample", since: "2026-12-20T10:00:00Z", state: "open", number: 7,
+  url: "https://github.com/o/r/pull/7", branch: "factory/BL-001-sample", who: "operator",
+  why: ["mode", "door", "tests-changed"],
+  whyWords: ["merge mode is not on", "it has a one-way door", "it changes or removes existing tests"],
+  takenOver: false, verify: "passed", baseTests: null, review: "pass", withheld: false,
+  wouldMerge: false, canPush: false }, over || {});
+const prRow = (over, mode) => fxPullRows([pull(over)], mode === undefined ? "report" : mode)[0];
+
+// The operator's open one, three reasons: a link, the server's words joined.
+assert.deepEqual(prRow({}), {
+  id: "BL-001", name: "Sample", since: "2026-12-20T10:00:00Z", state: "open", number: 7,
+  link: "https://github.com/o/r/pull/7", urlText: null, action: "merge", whoText: "You merge it.",
+  whyText: "merge mode is not on; it has a one-way door; it changes or removes existing tests",
+  pushText: null, resultText: "verification passed, review passed", canSendBack: true });
+// Without whyWords (a server not restarted since an upgrade): the reasons themselves.
+assert.equal(prRow({ whyWords: undefined }).whyText, "mode; door; tests-changed");
+assert.equal(prRow({ whyWords: "x" }).whyText, "mode; door; tests-changed");
+assert.equal(prRow({ why: [], whyWords: [] }).whyText, "");
+// Not pushed and pushable: the push action, no link, in any build mode.
+const local = { state: "local", number: null, url: null, who: "factory", why: [], whyWords: [],
+                canPush: true };
+const notPushed = prRow(local);
+assert.equal(notPushed.action, "push");
+assert.equal(notPushed.link, null);
+assert.equal(notPushed.number, null);
+assert.equal(notPushed.whoText, "The factory merges it after you push it.");
+assert.equal(notPushed.pushText, null);
+assert.equal(prRow(local, "on").action, "push");
+assert.equal(prRow(local, "on").whoText, "The factory pushes it and merges it.");
+assert.equal(prRow(local, "off").whoText, "The factory merges it after you push it.");
+assert.equal(prRow(Object.assign({}, local, { who: "operator", why: ["mode"], whyWords: ["merge mode is not on"] })).whoText,
+  "You merge it.");
+// canPush false: no push action, and the row says why it cannot be pushed.
+const stuck = prRow({ state: "local", number: null, url: null, why: ["tip-moved"],
+  whyWords: ["its branch is not at the reviewed commit"], canPush: false });
+assert.equal(stuck.action, "merge");
+assert.equal(stuck.pushText, "It cannot be pushed from here.");
+assert.equal(stuck.whyText, "its branch is not at the reviewed commit");
+assert.equal(prRow({ state: "local", number: null, url: null, who: "factory", why: [], whyWords: [],
+  canPush: false }).pushText,
+  "It cannot be pushed from here: its verification and review do not agree on one built commit.");
+assert.equal(prRow({ state: "local", number: null, url: null, canPush: undefined }).action, "merge");
+// A push needs the since an action names.
+assert.equal(prRow(Object.assign({}, local, { since: null })).action, "merge");
+// A local record handed to the operator that knows its number: its link, no push.
+const held = prRow({ state: "local", number: 9, url: "https://github.com/o/r/pull/9",
+  why: ["taken-over"], whyWords: ["the pull request was changed outside the factory"],
+  takenOver: true, canPush: false });
+assert.equal(held.link, "https://github.com/o/r/pull/9");
+assert.equal(held.number, 9);
+assert.equal(held.action, "merge");
+assert.equal(held.pushText, null);
+// The factory will merge it: wait.
+const factoryMerges = prRow({ who: "factory", why: [], whyWords: [], wouldMerge: true });
+assert.equal(factoryMerges.action, "wait");
+assert.equal(factoryMerges.whoText, "The factory merges it.");
+assert.equal(factoryMerges.whyText, "");
+// A local one of the factory's waits only while build is on (the tick pushes it).
+assert.equal(prRow(Object.assign({}, local, { canPush: false }), "on").action, "wait");
+assert.equal(prRow(Object.assign({}, local, { canPush: false }), "report").action, "merge");
+// Taken over: the operator's, whatever who says; an older server's why stands in.
+const taken = prRow({ who: "operator", why: ["taken-over"],
+  whyWords: ["the pull request was changed outside the factory"], takenOver: true });
+assert.equal(taken.action, "merge");
+assert.equal(taken.whoText, "You merge it.");
+assert.equal(taken.whyText, "the pull request was changed outside the factory");
+assert.equal(prRow({ who: "factory", why: [], whyWords: [], takenOver: true }).action, "merge");
+assert.equal(prRow({ who: "factory", why: ["taken-over"], whyWords: undefined, takenOver: undefined }).action,
+  "merge");
+// Only an https:// address is a link; anything else is shown as text.
+for (const bad of ["javascript:alert(1)", "http://github.com/o/r/pull/7", " https://x", "HTTPS://x", 7]) {
+  const r = prRow({ url: bad });
+  assert.equal(r.link, null, String(bad));
+  assert.equal(r.urlText, typeof bad === "string" ? bad : null, String(bad));
+}
+assert.equal(prRow({ number: "7" }).number, null);
+assert.equal(prRow({ number: 7.5 }).number, null);
+// The results line.
+assert.equal(prRow({ withheld: true }).resultText,
+  "verification passed, the review could not see everything (a person merges it)");
+assert.equal(prRow({ baseTests: "fail" }).resultText,
+  "verification passed (the tests fail on the base too), review passed");
+assert.equal(prRow({ baseTests: "pass" }).resultText,
+  "verification passed (the tests pass on the base too), review passed");
+assert.equal(prRow({ review: "escalate" }).resultText, "verification passed, the review asked for a person");
+assert.equal(prRow({ review: "changes" }).resultText, "verification passed, the review asked for changes");
+assert.equal(prRow({ review: null }).resultText, "verification passed, no review");
+assert.equal(prRow({ verify: "failed", review: null }).resultText, "verification failed, no review");
+assert.equal(prRow({ verify: undefined }).resultText, "verification not recorded, review passed");
+// Send back: not for a merged one, and not without a since.
+assert.equal(prRow({ state: "merged" }).canSendBack, false);
+assert.equal(prRow({ since: undefined }).canSendBack, false);
+// The server's text is kept as it is: the DOM puts it in textContent.
+const hostile = prRow({ name: IMG, whyWords: [IMG, 7, "it has a one-way door"] });
+assert.equal(hostile.name, IMG);
+assert.equal(hostile.whyText, IMG + "; it has a one-way door");
+// Missing or damaged input: nothing.
+for (const none of [undefined, null, {}, "x", 7]) assert.deepEqual(fxPullRows(none, "report"), [], String(none));
+assert.deepEqual(fxPullRows([null, "x", 7], "report"), []);
+assert.equal(fxPullRows([pull(), pull({ id: "BL-002" })], undefined).length, 2);
+
+/* ---------- fxMainText: local main in the health area ---------- */
+for (const none of [undefined, null, {}, "x", { sync: "off", behind: null, unpushed: null },
+                    { sync: "merge", behind: null, unpushed: 0 }]) {
+  assert.deepEqual(fxMainText(none), [], JSON.stringify(none));
+}
+const behind = (by, reason) => ({ sync: "merge", unpushed: null,
+  behind: { by: by, since: "2026-12-21T10:00:00Z", reason: reason } });
+assert.deepEqual(fxMainText(behind(3, "your local changes would be overwritten")),
+  ["main is behind by 3 commits: your local changes would be overwritten"]);
+assert.deepEqual(fxMainText(behind(1, "x.")), ["main is behind by 1 commit: x"]);
+assert.deepEqual(fxMainText(behind(null, "another branch is checked out")),
+  ["main is behind: another branch is checked out"]);
+assert.deepEqual(fxMainText(behind(3, undefined)), ["main is behind by 3 commits"]);
+assert.deepEqual(fxMainText({ sync: "merge", behind: null, unpushed: 2 }),
+  ["2 local commits are not on the remote: a build does not include them"]);
+assert.deepEqual(fxMainText({ sync: "merge", behind: null, unpushed: 1 }),
+  ["1 local commit is not on the remote: a build does not include it"]);
+assert.deepEqual(fxMainText(Object.assign(behind(3, "r"), { unpushed: 2 })),
+  ["main is behind by 3 commits: r", "2 local commits are not on the remote: a build does not include them"]);
+
+/* ---------- fxMergeErrorText: the merge step's last failure ---------- */
+assert.equal(fxMergeErrorText({ reason: "gh: HTTP 502: Bad Gateway", since: "2026-12-21T10:00:00Z" }),
+  "The merge step failed: gh: HTTP 502: Bad Gateway (since 2026-12-21T10:00:00Z).");
+assert.equal(fxMergeErrorText({ reason: "the network is down." }), "The merge step failed: the network is down.");
+for (const none of [undefined, null, {}, "x", { reason: "" }, { reason: 7 }]) {
+  assert.equal(fxMergeErrorText(none), null, JSON.stringify(none));
+}
+
+/* ---------- fxBlockedCard and the build-blocked review card ---------- */
+const blockedEntry = (over) => reviewEntry(Object.assign({
+  review: { since: "x", reasons: ["build-blocked"] },
+  build: { at: "t", run: "r9", outcome: "blocked", model: "sonnet",
+           blocked: { question: "Which port does the server use?", tried: "Read the config " + IMG } },
+}, over || {}));
+assert.deepEqual(fxBlockedCard(blockedEntry()),
+  { question: "Which port does the server use?", tried: "Read the config " + IMG });
+assert.deepEqual(fxBlockedCard(blockedEntry({ build: undefined })), { question: "", tried: "" });
+assert.deepEqual(fxBlockedCard(blockedEntry({ build: { outcome: "blocked", blocked: { question: 7 } } })),
+  { question: "", tried: "" });
+assert.equal(fxBlockedCard(reviewEntry({})), null);
+for (const none of [undefined, null, {}, "x"]) assert.equal(fxBlockedCard(none), null, String(none));
+const blockedCard = fxReviewCard(blockedEntry());
+assert.equal(blockedCard.actions.accept, false);
+assert.equal(blockedCard.actions.route, false);
+assert.equal(blockedCard.actions.withoutGroom, false);
+assert.equal(blockedCard.actions.sendBack, true);
+assert.equal(blockedCard.actions.remove, true);
+assert.equal(blockedCard.title, "The build stopped on a question: BL-007 Frobnicate the widget");
+assert.match(blockedCard.acceptNote, /stopped on a question/);
+assert.equal(blockedCard.reasons[0], "The build stopped on a question it could not settle.");
+
+/* ---------- fxCountsText: the selection line's two counts ---------- */
+assert.equal(fxCountsText({ waiting: 2, inFlight: 1, limit: 5, inFlightLimit: 3 }),
+  "2 of 5 waiting on you, 1 of 3 in flight");
+assert.equal(fxCountsText({ waiting: 2, inFlight: 0, limit: 5, inFlightLimit: null }), "2 of 5 waiting on you");
+assert.equal(fxCountsText({ waiting: 0, inFlight: 0, limit: 5, inFlightLimit: 3 }),
+  "0 of 5 waiting on you, 0 of 3 in flight");
+for (const none of [undefined, null, {}, "x", { waiting: "2", limit: 5 }]) {
+  assert.equal(fxCountsText(none), "", JSON.stringify(none));
+}
+
+/* ---------- fxNotNowLines: the stages set aside ---------- */
+const aside = (over) => Object.assign({ check: "sandbox", detail: "sandbox-exec is missing.",
+  since: "2026-12-20T10:00:00Z", seen: "2026-12-21T10:00:00Z", item: "BL-001", unchecked: false }, over || {});
+assert.deepEqual(fxNotNowLines({ build: aside() }),
+  ["Not now: build is set aside (sandbox): sandbox-exec is missing, since 2026-12-20T10:00:00Z."]);
+assert.deepEqual(fxNotNowLines({ build: aside({ unchecked: true }) }),
+  ["Not now: build is set aside (sandbox): sandbox-exec is missing, since 2026-12-20T10:00:00Z; " +
+   "not checked since 2026-12-21T10:00:00Z."]);
+assert.deepEqual(fxNotNowLines({ build: aside({ unchecked: true, seen: undefined }) }),
+  ["Not now: build is set aside (sandbox): sandbox-exec is missing, since 2026-12-20T10:00:00Z; " +
+   "not checked since 2026-12-20T10:00:00Z."]);
+assert.deepEqual(fxNotNowLines({ verify: aside({ since: undefined, check: "work", detail: "the disk is full" }) }),
+  ["Not now: verify is set aside (work): the disk is full."]);
+assert.deepEqual(fxNotNowLines({ verify: aside({ check: "work" }), build: aside() }).map(function (l) {
+  return l.split(" ")[2];
+}), ["build", "verify"]);
+for (const none of [undefined, null, {}, [], "x", { build: null }, { build: "x" }]) {
+  assert.deepEqual(fxNotNowLines(none), [], JSON.stringify(none));
+}
+
+/* ---------- fxEventText: the execution stages' events ---------- */
+assert.equal(fxEventText({ type: "pr-merged", item: "BL-001", number: 5, by: "factory" }),
+  "pr-merged · item BL-001 · number 5 · by factory");
+assert.equal(fxEventText({ type: "sent-back-to-build", item: "BL-001", from: "merge", count: 1 }),
+  "sent-back-to-build · item BL-001 · from merge · count 1");
+assert.equal(fxEventText({ type: "main-updated", result: "fast-forward", by: 3 }),
+  "main-updated · result fast-forward · by 3");
+assert.equal(fxEventText({ type: "pr-left", item: "BL-001", number: 4, url: "https://github.com/o/r/pull/4",
+  branch: "factory/BL-001-x", closed: false }), "pr-left · item BL-001 · number 4 · branch factory/BL-001-x");
+assert.equal(fxEventText({ type: "item-parked", item: "BL-001", stage: "merge", reason: "r" }),
+  "item-parked · item BL-001 · stage merge · reason r");
+assert.equal(fxEventText({ type: "pr-opened", item: "BL-001", number: 5, stage: "build" }),
+  "pr-opened · item BL-001 · number 5 · stage build");
 
 console.log("editor_prompts.test.mjs: all assertions passed");

@@ -1757,6 +1757,36 @@ class FactoryPrsCliTest(_Rows):
         self.assertEqual((shown["review"], shown["withheld"]), ("pass", True))
 
 
+EDITOR = SCRIPTS.parent / "templates" / "editor.html"
+
+
+class PullRequestWordingTest(unittest.TestCase):
+    """The Factory tab's pull-request rows (fxPullRows in editor.html) say what
+    `factory prs` says about a review that could not see everything and about
+    tests that fail on the base too."""
+
+    def block(self):
+        html = EDITOR.read_text(encoding="utf-8")
+        return html.split("// <fxPullRows>")[1].split("// </fxPullRows>")[0]
+
+    def line(self, **over):
+        pull = dict({"id": "BL-001", "name": "Sample", "since": AT_MERGE, "state": "open",
+                     "number": 5, "url": PR_URL, "who": "operator", "why": [], "whyWords": [],
+                     "takenOver": False, "verify": "passed", "baseTests": None, "review": "pass",
+                     "withheld": False}, **over)
+        return backlog._pull_line(pull, json.loads(json.dumps(factory_store.DEFAULT_CONFIG)))
+
+    def test_the_withheld_sentence_is_the_tabs(self):
+        said = self.line(withheld=True).split("verification passed, ")[1]
+        self.assertEqual(said, "the review could not see everything (a person merges it)")
+        self.assertIn(f'", {said}"', self.block())
+
+    def test_the_base_tests_sentence_is_the_tabs(self):
+        said = self.line(baseTests="fail").split("verification passed ")[1].split(",")[0]
+        self.assertEqual(said, "(the tests fail on the base too)")
+        self.assertIn(f'" {said}"', self.block())
+
+
 HOSTILE_HOME = "/Users/somebody/secret/plans"
 
 

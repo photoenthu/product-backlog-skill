@@ -1897,6 +1897,7 @@ function fxReviewCard(entry) {
     "triage-sent-back-again": "Triage would send it back to groom a second time.",
     "too-many-questions": "The factory would have to ask more than five questions about it, " +
       "a second time. Send it back with a note that makes it specific, or remove it.",
+    "build-blocked": "The build stopped on a question it could not settle.",
   };
   const SCORES = [["selfContained", "Self-contained"], ["narrow", "Narrow"],
                   ["unambiguous", "Unambiguous"], ["checkable", "Checkable"]];
@@ -1978,11 +1979,16 @@ function fxReviewCard(entry) {
   const noRoute = verdict === "done" || verdict === "retire";
   // Too vague a second time: the exits are Send back and Remove (the server refuses Accept).
   const tooVague = texts(review.reasons).indexOf("too-many-questions") >= 0;
+  // A build that stopped on a question: the exits are the same two (the server refuses Accept).
+  const blocked = texts(review.reasons).indexOf("build-blocked") >= 0;
   const questions = isObj(entry.questions) ? entry.questions : {};
   let acceptNote = null;
   if (tooVague) {
     acceptNote = id + " would need more than five questions answered before it could be built. " +
       "Send it back with a note that makes it specific, or remove it.";
+  } else if (blocked) {
+    acceptNote = "The build of " + id + " stopped on a question. " +
+      "Send it back with a note that answers it, or remove it.";
   } else if (verdict === "split") {
     acceptNote = "The groom proposes a split. Split " + id + " by hand in the Backlog tab, " +
       "then Send back or Remove it here.";
@@ -2010,7 +2016,8 @@ function fxReviewCard(entry) {
   return {
     id: id,
     since: entry.stageSince,
-    title: (tooVague ? "Too many open questions: " : "") + (shown(entry.name) ? id + " " + shown(entry.name) : id),
+    title: (tooVague ? "Too many open questions: " : blocked ? "The build stopped on a question: " : "") +
+      (shown(entry.name) ? id + " " + shown(entry.name) : id),
     verdict: verdict,
     verdictText: verdict ? "Groom verdict: " + verdict : "No groom verdict",
     summary: groom && isText(groom.summary) ? groom.summary : "",
@@ -2143,6 +2150,152 @@ function fxDailyText(daily, nowIso, stages) {
   return first + " " + second;
 }
 // </fxDailyText>
+
+// <fxPullRows>
+/* The pull requests in "Needs you", one row per entry of status.prs
+   (factory_merge.pulls), oldest first as the server sends them. buildMode is
+   stages.build.mode. action is "push" for a record not yet pushed that the
+   server would push (canPush), "wait" for one the factory takes the rest of
+   the way (who factory, not taken over, open, or local while build is on:
+   intake.factory_moves), else "merge": the operator's. The reasons are the
+   server's words (whyWords); a server that sends none gives the reasons
+   themselves. link is the address only when it starts with https://; any
+   other address is urlText, shown as text. Every string is returned as it
+   is: the DOM code puts it in textContent only. [] for anything but a list. */
+function fxPullRows(prs, buildMode) {
+  if (!Array.isArray(prs)) return [];
+  const isText = function (v) { return typeof v === "string" && v !== ""; };
+  const rows = [];
+  prs.forEach(function (p) {
+    if (!p || typeof p !== "object" || Array.isArray(p)) return;
+    const state = isText(p.state) ? p.state : "local";
+    const since = typeof p.since === "string" ? p.since : null;
+    const number = typeof p.number === "number" && Math.floor(p.number) === p.number && p.number > 0
+      ? p.number : null;
+    const url = typeof p.url === "string" ? p.url : null;
+    const link = url && url.indexOf("https://") === 0 ? url : null;
+    const why = Array.isArray(p.why) ? p.why.filter(isText) : [];
+    const words = Array.isArray(p.whyWords) ? p.whyWords.filter(isText) : why;
+    // takenOver came with whyWords: before it, a taken-over record said so in why.
+    const taken = p.takenOver === true || (p.takenOver === undefined && why.indexOf("taken-over") >= 0);
+    const mine = p.who !== "factory" || taken;
+    const moves = !mine && (state === "open" || (state === "local" && buildMode === "on"));
+    const push = state === "local" && p.canPush === true && since !== null;
+    let whoText;
+    if (mine) whoText = "You merge it.";
+    else if (moves && state === "local") whoText = "The factory pushes it and merges it.";
+    else if (moves) whoText = "The factory merges it.";
+    else whoText = "The factory merges it after you push it.";
+    let pushText = null;
+    if (state === "local" && !push && !link) {
+      pushText = words.length ? "It cannot be pushed from here."
+        : "It cannot be pushed from here: its verification and review do not agree on one built commit.";
+    }
+    let result = "verification " + (p.verify === "passed" ? "passed" : p.verify === "failed" ? "failed" : "not recorded");
+    if (p.baseTests === "fail") result += " (the tests fail on the base too)";
+    else if (p.baseTests === "pass") result += " (the tests pass on the base too)";
+    if (p.withheld === true) result += ", the review could not see everything (a person merges it)";
+    else if (p.review === "pass") result += ", review passed";
+    else if (p.review === "changes") result += ", the review asked for changes";
+    else if (p.review === "escalate") result += ", the review asked for a person";
+    else if (isText(p.review)) result += ", review " + p.review;
+    else result += ", no review";
+    rows.push({ id: String(p.id), name: typeof p.name === "string" ? p.name : "", since: since,
+      state: state, number: number, link: link, urlText: link ? null : url,
+      action: push ? "push" : moves ? "wait" : "merge", whoText: whoText,
+      whyText: words.join("; "), pushText: pushText, resultText: result,
+      canSendBack: since !== null && state !== "merged" });
+  });
+  return rows;
+}
+// </fxPullRows>
+
+// <fxMainText>
+/* Local main in the health area, from status.main ({sync, behind, unpushed}):
+   a line while it is marked behind (behind: {by, since, reason}; by is null
+   when git could not count), and a line while local commits outside the
+   backlog folder are not on the remote. A null says nothing. */
+function fxMainText(main) {
+  if (!main || typeof main !== "object") return [];
+  const lines = [];
+  const count = function (v) { return typeof v === "number" && Math.floor(v) === v && v > 0 ? v : null; };
+  const b = main.behind;
+  if (b && typeof b === "object" && !Array.isArray(b)) {
+    const by = count(b.by);
+    const reason = typeof b.reason === "string" ? b.reason.trim().replace(/[.]+$/, "") : "";
+    lines.push("main is behind" + (by ? " by " + by + (by === 1 ? " commit" : " commits") : "") +
+      (reason ? ": " + reason : ""));
+  }
+  const u = count(main.unpushed);
+  if (u === 1) lines.push("1 local commit is not on the remote: a build does not include it");
+  else if (u) lines.push(u + " local commits are not on the remote: a build does not include them");
+  return lines;
+}
+// </fxMainText>
+
+// <fxMergeErrorText>
+/* The merge step's last failure, from status.mergeError ({reason, since}),
+   one line already cleaned by the server. null when there is none. */
+function fxMergeErrorText(error) {
+  if (!error || typeof error !== "object" || typeof error.reason !== "string" || !error.reason.trim()) {
+    return null;
+  }
+  return "The merge step failed: " + error.reason.trim().replace(/[.]+$/, "") +
+    (typeof error.since === "string" && error.since ? " (since " + error.since + ")" : "") + ".";
+}
+// </fxMergeErrorText>
+
+// <fxBlockedCard>
+/* What a build that stopped on a question left for its review card (review
+   reason build-blocked): the question and what was tried, from the entry's
+   build.blocked, "" for a part that is missing. null for any other entry. */
+function fxBlockedCard(entry) {
+  if (!entry || typeof entry !== "object") return null;
+  const review = entry.review;
+  const reasons = review && typeof review === "object" && Array.isArray(review.reasons) ? review.reasons : [];
+  if (reasons.indexOf("build-blocked") < 0) return null;
+  const build = entry.build && typeof entry.build === "object" ? entry.build : {};
+  const blocked = build.blocked && typeof build.blocked === "object" ? build.blocked : {};
+  return { question: typeof blocked.question === "string" ? blocked.question : "",
+           tried: typeof blocked.tried === "string" ? blocked.tried : "" };
+}
+// </fxBlockedCard>
+
+// <fxCountsText>
+/* The two counts of the selection line, from status.counts ({waiting,
+   inFlight, limit, inFlightLimit}). inFlightLimit is null while build is
+   off: only the waiting count applies then. "" without counts. */
+function fxCountsText(counts) {
+  if (!counts || typeof counts !== "object") return "";
+  const n = function (v) { return typeof v === "number" && isFinite(v) ? v : null; };
+  if (n(counts.waiting) === null || n(counts.limit) === null) return "";
+  let text = counts.waiting + " of " + counts.limit + " waiting on you";
+  if (n(counts.inFlight) !== null && n(counts.inFlightLimit) !== null) {
+    text += ", " + counts.inFlight + " of " + counts.inFlightLimit + " in flight";
+  }
+  return text;
+}
+// </fxCountsText>
+
+// <fxNotNowLines>
+/* The stages set aside ("not now"), from status.notNow ({stage: {check,
+   detail, since, seen, item, unchecked}}), one line each by stage name.
+   unchecked (the server's judgement) adds when the reason was last seen. */
+function fxNotNowLines(notNow) {
+  if (!notNow || typeof notNow !== "object" || Array.isArray(notNow)) return [];
+  const text = function (v) { return typeof v === "string" ? v.trim().replace(/[.]+$/, "") : ""; };
+  return Object.keys(notNow).sort().filter(function (stage) {
+    const r = notNow[stage];
+    return !!r && typeof r === "object" && !Array.isArray(r);
+  }).map(function (stage) {
+    const r = notNow[stage];
+    const since = typeof r.since === "string" && r.since ? r.since : null;
+    const seen = typeof r.seen === "string" && r.seen ? r.seen : since;
+    return "Not now: " + stage + " is set aside (" + text(r.check) + "): " + text(r.detail) +
+      (since ? ", since " + since + (r.unchecked === true ? "; not checked since " + seen : "") : "") + ".";
+  });
+}
+// </fxNotNowLines>
 
 // <dxDeadlineText>
 /* What happens to an open decision at its deadline, for its card in the
@@ -3632,8 +3785,9 @@ function initTheme() {
 //   is where the item stood then (fxWhere): a reload that finds it elsewhere drops it.
 // busy: {id: true} while a review request for the item is out.
 // notes: {id: text}, a note typed into a card, kept across redraws.
+// open: {id: true}, the pull requests whose "Send back with a note" field is open.
 const fxUI = { loadError: null, error: null, notice: null, configDraft: null,
-               msgs: {}, busy: {}, notes: {} };
+               msgs: {}, busy: {}, notes: {}, open: {} };
 let fxTimer = null;
 // Bumped when a review action's status becomes the tab's data: a GET sent
 // before then is older than it and is dropped.
@@ -3810,6 +3964,9 @@ function renderFactory() {
   Object.keys(fxUI.notes).forEach(function (id) {
     if (actionIds.indexOf(id) < 0) delete fxUI.notes[id];
   });
+  Object.keys(fxUI.open).forEach(function (id) {
+    if (actionIds.indexOf(id) < 0) delete fxUI.open[id];
+  });
   root.append(h("div", { class: "fx" },
     fxHealthPanel(fx), fxNeedsYouPanel(fx), fxReadyPanel(fx), fxBudgetPanel(fx), fxBoardPanel(fx),
     fxRecordPanel(fx), fxEventsPanel(fx), fxSettingsPanel(fx)));
@@ -3833,7 +3990,18 @@ function fxHealthPanel(fx) {
         (probe.credentialExpiresAt ? " Login valid until " + fxWhen(probe.credentialExpiresAt) + "." : "")),
   ];
   const daily = fxDailyText(fx.daily, fx.now, cfg.stages);
-  if (daily) lines.push(h("div", { class: "fx-detail", id: "fx-daily" }, daily));
+  const counts = fxCountsText(fx.counts);
+  const countsEl = counts ? h("span", { id: "fx-counts" }, "In the factory: " + counts + ".") : null;
+  if (daily) lines.push(h("div", { class: "fx-detail", id: "fx-daily" }, daily, countsEl ? " " : null, countsEl));
+  else if (countsEl) lines.push(h("div", { class: "fx-detail" }, countsEl));
+  fxMainText(fx.main).forEach(function (t) {
+    lines.push(h("div", { class: "fx-detail fx-tone-warn fx-main" }, t + "."));
+  });
+  const mergeError = fxMergeErrorText(fx.mergeError);
+  if (mergeError) lines.push(h("div", { class: "fx-detail fx-tone-warn", id: "fx-merge-error" }, mergeError));
+  fxNotNowLines(fx.notNow).forEach(function (t) {
+    lines.push(h("div", { class: "fx-detail fx-tone-warn fx-not-now" }, t));
+  });
   if (fx.blackout.next) {
     lines.push(h("div", { class: "fx-detail" },
       "Next blackout window opens " + fxWhen(fx.blackout.next) + "."));
@@ -3892,11 +4060,22 @@ function fxActionIds(fx) {
   });
   fxStaleRows(fx.board).forEach(function (r) { ids.push(String(r.id)); });
   fxParkedRows(fx.board).forEach(function (r) { ids.push(String(r.id)); });
+  fxPullRows(fx.prs, fxBuildMode(fx)).forEach(function (r) { ids.push(r.id); });
   return ids;
+}
+
+/* stages.build.mode, "off" when the config has no build stage (an older server). */
+function fxBuildMode(fx) {
+  const stages = fx && fx.config && fx.config.stages;
+  return stages && stages.build && typeof stages.build.mode === "string" ? stages.build.mode : "off";
 }
 
 function fxSettledText(settled, id) {
   if (!settled || typeof settled !== "object") return id + ": done.";
+  // The pull-request and door routes say what they did in one line of their own.
+  if (typeof settled.line === "string" && settled.line) {
+    return settled.line.replace(/^factory: /, "") + ".";
+  }
   const who = settled.item || id;
   if (settled.action === "accept") {
     return who + ": accepted" + (settled.route ? ", route " + settled.route : "") +
@@ -3911,8 +4090,10 @@ function fxSettledText(settled, id) {
    the status it returns is the tab's new data. A 409 means the item moved since
    the card was drawn: the tab reloads and the server's message is kept for the
    item, so the operator decides again. Any other refusal is said in the card,
-   whose controls work again. */
-async function fxReview(body, ui) {
+   whose controls work again. url is the route, /api/factory/review unless a
+   pull request's row names /api/factory/pr. A 409 from that route can come
+   after it wrote (the push ran while the item moved): the reload shows it. */
+async function fxReview(body, ui, url) {
   const id = String(body.id);
   if (fxUI.busy[id]) return;
   fxUI.busy[id] = true;
@@ -3920,7 +4101,7 @@ async function fxReview(body, ui) {
   ui.say("");
   let data;
   try {
-    data = await api("POST", "/api/factory/review", body);
+    data = await api("POST", url || "/api/factory/review", body);
   } catch (e) {
     delete fxUI.busy[id];
     ui.busy(false);
@@ -3941,6 +4122,7 @@ async function fxReview(body, ui) {
   state.fx = data;
   syncDecisionsBadge();
   delete fxUI.notes[id];
+  delete fxUI.open[id];
   if (body.action === "remove" && fxUI.configDraft != null && data.config &&
       data.config.stages && data.config.stages.select) {
     fxUI.configDraft = fxDraftAfterRemove(fxUI.configDraft, data.config.stages.select.exclude);
@@ -4030,7 +4212,9 @@ function fxCardError(id) {
   return { box: box, say: say };
 }
 
-function fxReviewCardEl(card) {
+/* blocked is fxBlockedCard's answer for the card's entry: the question a build
+   stopped on and what it tried, or null. */
+function fxReviewCardEl(card, blocked) {
   const err = fxCardError(card.id);
   const say = err.say;
   const remove = fxRemoveButton(card.id, function () {
@@ -4044,6 +4228,12 @@ function fxReviewCardEl(card) {
   if (card.reasons.length) {
     kids.push(h("ul", { class: "fx-list fx-reasons" },
       card.reasons.map(function (r) { return h("li", null, r); })));
+  }
+  if (blocked) {
+    kids.push(h("div", { class: "fx-subhead" }, "What the build asked"));
+    kids.push(h("dl", { class: "fx-changes fx-blocked" },
+      h("dt", null, "Question"), h("dd", { class: "fx-pre fx-blocked-question" }, blocked.question || "not given"),
+      h("dt", null, "What it tried"), h("dd", { class: "fx-pre fx-blocked-tried" }, blocked.tried || "not given")));
   }
   if (card.stale) {
     kids.push(h("div", { class: "fx-detail fx-tone-warn fx-stale-signal" }, card.stale,
@@ -4190,9 +4380,85 @@ function fxOpenInBacklog(id) {
   if (row) row.scrollIntoView({ block: "center" });
 }
 
+/* One pull request in "Needs you" (fxPullRows): its link, or the push
+   button, or that it is not pushed; who merges it and why; the results; and
+   "Send back with a note", whose first click opens the note field and whose
+   second sends the item back to build. Every action names the row's since. */
+function fxPullRowEl(row) {
+  const err = fxCardError(row.id);
+  const ui = fxActionUI(err.say, []);
+  const where = [];
+  if (row.link) {
+    where.push(h("a", { class: "fx-pr-link", href: row.link, target: "_blank", rel: "noopener noreferrer" },
+      row.number ? "Pull request #" + row.number : "The pull request"));
+  } else {
+    if (row.number) where.push(h("span", { class: "fx-pr-number" }, "Pull request #" + row.number));
+    if (row.urlText) where.push(h("span", { class: "fx-pre fx-pr-url" }, row.urlText));
+  }
+  if (row.action === "push") {
+    const push = h("button", { class: "btn small primary", type: "button", "data-action": "push",
+      onClick: function () {
+        fxReview({ id: row.id, since: row.since, action: "open" }, ui, "/api/factory/pr");
+      } }, "Push and open the pull request");
+    ui.controls.push(push);
+    where.push(push);
+  } else if (!row.link && !row.number && !row.urlText) {
+    where.push(h("span", { class: "fx-pr-number" }, "Not pushed"));
+  }
+  const who = row.whoText + (row.whyText ? " Why: " + row.whyText + "." : "") +
+    (row.pushText ? " " + row.pushText : "");
+  const result = row.resultText.charAt(0).toUpperCase() + row.resultText.slice(1) + ".";
+  const actions = [];
+  if (row.canSendBack) {
+    const open = !!fxUI.open[row.id] || !!fxUI.notes[row.id];
+    const note = h("input", { type: "text", class: "fx-note fx-pr-note", maxlength: "1000",
+      id: "fx-prnote-" + row.id.replace(/[^\w-]/g, "_"), hidden: !open,
+      "aria-label": "Note for sending " + row.id + " back to build",
+      placeholder: "What should the rebuild change? One line, 1 to 1000 characters." });
+    note.value = fxUI.notes[row.id] || "";
+    note.addEventListener("input", function () {
+      if (note.value) fxUI.notes[row.id] = note.value;
+      else delete fxUI.notes[row.id];
+    });
+    const back = h("button", { class: "btn small", type: "button", "data-action": "send-back" },
+      open ? "Send back to build" : "Send back with a note");
+    back.addEventListener("click", function () {
+      if (note.hidden) {
+        fxUI.open[row.id] = true;
+        note.hidden = false;
+        back.textContent = "Send back to build";
+        note.focus();
+        return;
+      }
+      const text = note.value.trim();
+      if (!text || text.length > 1000) {
+        err.say("Send back needs a note of 1 to 1000 characters" +
+          (text ? " (this one has " + text.length + ")" : "") + ": what the rebuild should change.");
+        return;
+      }
+      fxReview({ id: row.id, since: row.since, action: "send-back", note: text }, ui, "/api/factory/pr");
+    });
+    ui.controls.push(note, back);
+    actions.push(note, back);
+  }
+  ui.el = h("li", { class: "fx-pr", "data-id": row.id, "data-action-kind": row.action },
+    h("div", { class: "fx-card-head" },
+      h("button", { class: "link-btn ts", type: "button", "data-action": "open-item",
+        title: "Open " + row.id + " in the Backlog tab",
+        onClick: function () { fxOpenInBacklog(row.id); } }, row.id),
+      h("span", { class: "fx-pre fx-pr-name" }, row.name), where),
+    h("div", { class: "fx-detail fx-pre fx-pr-who" }, who),
+    h("div", { class: "fx-detail fx-pr-result" }, result),
+    actions.length ? h("div", { class: "fx-card-actions" }, actions) : null, err.box);
+  if (fxUI.busy[row.id]) ui.busy(true);      // drawn again while its request is out
+  return ui.el;
+}
+
 function fxNeedsYouPanel(fx) {
   const board = fx.board || {};
-  const cards = (board.decide || []).map(fxReviewCard).filter(function (c) { return c; });
+  const reviewed = (board.decide || []).filter(function (it) { return fxReviewCard(it); });
+  const cards = reviewed.map(function (it) { return fxReviewCardEl(fxReviewCard(it), fxBlockedCard(it)); });
+  const pulls = fxPullRows(fx.prs, fxBuildMode(fx));
   const stale = fxStaleRows(board);
   const parked = fxParkedRows(board);
   const body = [];
@@ -4203,15 +4469,20 @@ function fxNeedsYouPanel(fx) {
         waiting === 1 ? "1 decision is waiting" : waiting + " decisions are waiting"),
       " in the Decisions tab."));
   }
+  if (pulls.length) {
+    body.push(h("div", { class: "fx-subhead" }, "Pull requests"));
+    body.push(h("ul", { class: "fx-list fx-prs", id: "fx-prs" }, pulls.map(fxPullRowEl)));
+  }
   if (cards.length) {
-    body.push(h("div", { class: "fx-cards", id: "fx-reviews" }, cards.map(fxReviewCardEl)));
+    if (pulls.length) body.push(h("div", { class: "fx-subhead" }, "To review"));
+    body.push(h("div", { class: "fx-cards", id: "fx-reviews" }, cards));
   }
   if (stale.length) {
     body.push(h("div", { class: "fx-subhead" }, "May be out of date"));
     body.push(h("ul", { class: "fx-list", id: "fx-stale" }, stale.map(fxStaleRowEl)));
   }
   if (parked.length) {
-    if (cards.length || stale.length) body.push(h("div", { class: "fx-subhead" }, "Parked"));
+    if (pulls.length || cards.length || stale.length) body.push(h("div", { class: "fx-subhead" }, "Parked"));
     body.push(h("div", { class: "fx-detail" }, "A parked item keeps its place against the " +
       "selection limit until you send it back to groom (with a note for the next groom) or remove it."));
     body.push(h("ul", { class: "fx-list", id: "fx-parked" }, parked.map(fxParkedRowEl)));
@@ -4224,13 +4495,17 @@ function fxReadyPanel(fx) {
   const rows = fxReadyRows(fx.board);
   // An older server sends no review shares: show the panel only when it has rows.
   if (!rows.length && fx.review === undefined) return null;
+  // While build is switched on (or reports), the factory builds them: no prompt to copy.
+  const byHand = fxBuildMode(fx) === "off";
   const body = rows.length
     ? h("table", { class: "fx-table", id: "fx-ready" },
         h("thead", null, h("tr", null, h("th", null, "Item"), h("th", null, "Name"),
           h("th", null, "Route"), h("th", null, "Decisions"), h("th", null, ""))),
         h("tbody", null, rows.map(function (r) {
-          const btn = h("button", { class: "btn small", type: "button", "data-action": "copy" }, "Copy prompt");
-          btn.addEventListener("click", function () {
+          const btn = byHand
+            ? h("button", { class: "btn small", type: "button", "data-action": "copy" }, "Copy prompt")
+            : null;
+          if (btn) btn.addEventListener("click", function () {
             copyToClipboard(implementPrompt([r.id])).then(function (ok) {
               btn.textContent = ok ? "Copied" : "Copy failed";
               setTimeout(function () { btn.textContent = "Copy prompt"; }, 1400);
@@ -4247,7 +4522,8 @@ function fxReadyPanel(fx) {
             h("td", null, btn));
         })))
     : h("div", { class: "fx-detail", id: "fx-ready" }, "Nothing is waiting at build or questions.");
-  return fxPanel("Ready", "Items waiting at build or questions. The count opens their decisions; the button copies the Implement prompt.",
+  return fxPanel("Ready", "Items waiting at build or questions. The count opens their decisions" +
+    (byHand ? "; the button copies the Implement prompt." : "; the factory builds them."),
     null, body);
 }
 
@@ -4324,8 +4600,9 @@ function fxRecordPanel(fx) {
    each shown field that has a value. A list is joined with commas; an object
    (or an object in a list) is shown as JSON. The caller puts it in textContent. */
 function fxEventText(e) {
-  const shown = ["item", "items", "stage", "outcome", "verdict", "route", "action", "check",
-                 "to", "by", "changes", "moved", "held", "detail", "error", "reason", "file"];
+  const shown = ["item", "items", "number", "stage", "from", "outcome", "verdict", "route", "action",
+                 "check", "to", "result", "by", "changes", "moved", "held", "count", "branch", "detail",
+                 "error", "reason", "file"];
   const one = function (v) {
     return v !== null && typeof v === "object" ? JSON.stringify(v) : String(v);
   };
@@ -4380,8 +4657,12 @@ function fxSettingsPanel(fx) {
     "the stage modes in \"stages\" (off, report or on for prioritize, select, groom, triage and " +
     "questions, with their models and limits; screen has a model and limits and follows questions), " +
     "the one-way doors in \"oneWayDoors\" (empty means the built-in list), the hours a reversible " +
-    "decision waits before it takes its recommended answer in \"decisions\" (deadlineHours), and " +
-    "Telegram messages in \"notify\" (telegram off or on, detail full or minimal, quiet hours, the daily digest). " +
+    "decision waits before it takes its recommended answer in \"decisions\" (deadlineHours), " +
+    "Telegram messages in \"notify\" (telegram off or on, detail full or minimal, quiet hours, the daily digest), " +
+    "the execution stages in \"stages\" (build, verify, review and merge, with select.inFlight, how many " +
+    "items may be in flight), the remote and branch a build starts from and how local main is brought up " +
+    "to date in \"git\", set-up commands for a fresh checkout in \"workspace\", the paths a build may not " +
+    "change in \"protected\", and the rules for merging without you in \"merge\". " +
     "Saved to docs/backlog/factory/config.json and committed. " +
     "A changed tickMinutes takes effect after " +
     "\"backlog.py factory launchd <path> install\" is run again.",
