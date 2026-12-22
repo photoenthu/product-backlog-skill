@@ -1498,9 +1498,11 @@ const prRow = (over, mode) => fxPullRows([pull(over)], mode === undefined ? "rep
 // The operator's open one, three reasons: a link, the server's words joined.
 assert.deepEqual(prRow({}), {
   id: "BL-001", name: "Sample", since: "2026-12-20T10:00:00Z", state: "open", number: 7,
-  link: "https://github.com/o/r/pull/7", urlText: null, action: "merge", whoText: "You merge it.",
+  link: "https://github.com/o/r/pull/7", urlNote: null, action: "merge", needsYou: true,
+  whoText: "You merge it.",
   whyText: "merge mode is not on; it has a one-way door; it changes or removes existing tests",
-  pushText: null, resultText: "verification passed, review passed", canSendBack: true });
+  pushText: null, resultText: "verification passed, review passed", withheldWhat: [],
+  canSendBack: true });
 // Without whyWords (a server not restarted since an upgrade): the reasons themselves.
 assert.equal(prRow({ whyWords: undefined }).whyText, "mode; door; tests-changed");
 assert.equal(prRow({ whyWords: "x" }).whyText, "mode; door; tests-changed");
@@ -1531,19 +1533,42 @@ assert.equal(prRow({ state: "local", number: null, url: null, who: "factory", wh
 assert.equal(prRow({ state: "local", number: null, url: null, canPush: undefined }).action, "merge");
 // A push needs the since an action names.
 assert.equal(prRow(Object.assign({}, local, { since: null })).action, "merge");
-// A local record handed to the operator that knows its number: its link, no push.
-const held = prRow({ state: "local", number: 9, url: "https://github.com/o/r/pull/9",
-  why: ["taken-over"], whyWords: ["the pull request was changed outside the factory"],
-  takenOver: true, canPush: false });
-assert.equal(held.link, "https://github.com/o/r/pull/9");
-assert.equal(held.number, 9);
-assert.equal(held.action, "merge");
-assert.equal(held.pushText, null);
+// A local record the merge step handed to the operator with its pull request
+// known (taken over: who operator, why taken-over, the number kept), as a
+// server sends it now (canPush false) and as one before this release sent
+// it (canPush true): its link and its reasons, never a push.
+for (const canPush of [false, true]) {
+  const held = prRow({ state: "local", number: 9, url: "https://github.com/o/r/pull/9",
+    who: "operator", why: ["taken-over"], whyWords: ["the pull request was changed outside the factory"],
+    takenOver: false, canPush: canPush });
+  assert.equal(held.link, "https://github.com/o/r/pull/9", String(canPush));
+  assert.equal(held.number, 9);
+  assert.equal(held.action, "merge");
+  assert.equal(held.pushText, null);
+  assert.equal(held.whyText, "the pull request was changed outside the factory");
+}
+// Held with no pull request yet (a moved tip, a branch already on GitHub): no push either.
+for (const reason of [["tip-moved", "its branch is not at the reviewed commit"],
+                      ["branch-exists", "a branch of that name is already on GitHub"]]) {
+  const r = prRow({ state: "local", number: null, url: null, who: "operator", why: [reason[0]],
+    whyWords: [reason[1]], canPush: true });
+  assert.equal(r.action, "merge", reason[0]);
+  assert.equal(r.pushText, "It cannot be pushed from here.");
+  assert.equal(r.whyText, reason[1]);
+}
+// A rebuild going back onto its own pull request keeps its number and is pushed.
+const rebuilt = prRow({ state: "local", number: 7, url: "https://github.com/o/r/pull/7", who: "factory",
+  why: [], whyWords: [], canPush: true });
+assert.equal(rebuilt.action, "push");
+assert.equal(rebuilt.link, "https://github.com/o/r/pull/7");
 // The factory will merge it: wait.
 const factoryMerges = prRow({ who: "factory", why: [], whyWords: [], wouldMerge: true });
 assert.equal(factoryMerges.action, "wait");
 assert.equal(factoryMerges.whoText, "The factory merges it.");
 assert.equal(factoryMerges.whyText, "");
+assert.equal(factoryMerges.needsYou, false);          // it is on the board, not under "Needs you"
+assert.equal(prRow(local).needsYou, true);
+assert.equal(prRow({}).needsYou, true);
 // A local one of the factory's waits only while build is on (the tick pushes it).
 assert.equal(prRow(Object.assign({}, local, { canPush: false }), "on").action, "wait");
 assert.equal(prRow(Object.assign({}, local, { canPush: false }), "report").action, "merge");
@@ -1556,12 +1581,15 @@ assert.equal(taken.whyText, "the pull request was changed outside the factory");
 assert.equal(prRow({ who: "factory", why: [], whyWords: [], takenOver: true }).action, "merge");
 assert.equal(prRow({ who: "factory", why: ["taken-over"], whyWords: undefined, takenOver: undefined }).action,
   "merge");
-// Only an https:// address is a link; anything else is shown as text.
+// Only an https:// address is a link; any other is not repeated, only noted.
 for (const bad of ["javascript:alert(1)", "http://github.com/o/r/pull/7", " https://x", "HTTPS://x", 7]) {
   const r = prRow({ url: bad });
   assert.equal(r.link, null, String(bad));
-  assert.equal(r.urlText, typeof bad === "string" ? bad : null, String(bad));
+  assert.equal(r.urlNote, "(its address is not an https link)", String(bad));
+  assert.equal(JSON.stringify(r).indexOf("javascript:"), -1);
 }
+assert.equal(prRow({ url: null }).urlNote, null);
+assert.equal(prRow({ url: "" }).urlNote, null);
 assert.equal(prRow({ number: "7" }).number, null);
 assert.equal(prRow({ number: 7.5 }).number, null);
 // The results line.
@@ -1575,7 +1603,13 @@ assert.equal(prRow({ review: "escalate" }).resultText, "verification passed, the
 assert.equal(prRow({ review: "changes" }).resultText, "verification passed, the review asked for changes");
 assert.equal(prRow({ review: null }).resultText, "verification passed, no review");
 assert.equal(prRow({ verify: "failed", review: null }).resultText, "verification failed, no review");
-assert.equal(prRow({ verify: undefined }).resultText, "verification not recorded, review passed");
+assert.equal(prRow({ verify: undefined }).resultText, "verification failed, review passed");
+assert.equal(prRow({ review: "later" }).resultText, "verification passed, review later");
+// What the review could not see: listed under the sentence, each text as it is.
+const what = prRow({ withheld: true, withheldWhat: ["binary files: 2", IMG, 7, ""] });
+assert.deepEqual(what.withheldWhat, ["binary files: 2", IMG]);
+assert.deepEqual(prRow({ withheld: false, withheldWhat: ["x"] }).withheldWhat, []);
+assert.deepEqual(prRow({ withheld: true, withheldWhat: undefined }).withheldWhat, []);
 // Send back: not for a merged one, and not without a since.
 assert.equal(prRow({ state: "merged" }).canSendBack, false);
 assert.equal(prRow({ since: undefined }).canSendBack, false);
@@ -1638,6 +1672,10 @@ assert.equal(blockedCard.actions.remove, true);
 assert.equal(blockedCard.title, "The build stopped on a question: BL-007 Frobnicate the widget");
 assert.match(blockedCard.acceptNote, /stopped on a question/);
 assert.equal(blockedCard.reasons[0], "The build stopped on a question it could not settle.");
+assert.equal(blockedCard.verdictText, null);             // no groom tag on a stopped build
+assert.equal(blockedCard.sendBackText, "Send back with a note");
+assert.equal(fxReviewCard(reviewEntry({})).sendBackText, "Send back");
+assert.equal(fxReviewCard(reviewEntry({})).verdictText, "Groom verdict: revise");
 
 /* ---------- fxCountsText: the selection line's two counts ---------- */
 assert.equal(fxCountsText({ waiting: 2, inFlight: 1, limit: 5, inFlightLimit: 3 }),

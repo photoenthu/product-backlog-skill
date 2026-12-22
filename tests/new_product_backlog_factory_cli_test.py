@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -1672,13 +1673,13 @@ class FactoryPrsCliTest(_Rows):
                            why=["verify", "review", "taken-over"], takenOver=True)))
         self.put("Not in the factory", None)
         self.assertEqual(self.ok("prs").splitlines(), [
-            "BL-002  Add the guide  #5  the factory merges it  verification passed, review pass",
+            "BL-002  Add the guide  #5  the factory merges it  verification passed, review passed",
             "BL-001  Fix the audit  not pushed  you merge it: merge mode is not on; its route "
-            "is not hands-off  verification passed, review pass",
+            "is not hands-off  verification passed, review passed",
             "BL-003  Rename the page  #7  you merge it: the verification of the built commit "
             "did not pass; the review of the built commit did not pass; the pull request was "
             "changed outside the factory  verification failed (the tests fail on the base "
-            "too), review none"])
+            "too), no review"])
 
     def test_a_pull_request_of_the_factorys_that_waits_for_a_push(self):
         # Local, the factory's to merge, while build is off: nothing pushes it.
@@ -1687,7 +1688,7 @@ class FactoryPrsCliTest(_Rows):
                                                    "why": []}))
         self.assertEqual(self.ok("prs").splitlines(), [
             "BL-001  Add the guide  not pushed  the factory merges it after you push it "
-            "(factory pr <path> BL-001 --open)  verification passed, review pass"])
+            "(factory pr <path> BL-001 --open)  verification passed, review passed"])
 
     def test_a_local_record_that_keeps_its_number(self):
         self.put("Add the guide", merge_object(pr={
@@ -1740,7 +1741,7 @@ class FactoryPrsCliTest(_Rows):
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(seen, [False])
         self.assertEqual(out.splitlines(), [
-            "BL-001  Add the guide  #5  the factory merges it  verification passed, review pass"])
+            "BL-001  Add the guide  #5  the factory merges it  verification passed, review passed"])
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_a_review_that_could_not_see_everything_says_so(self):
@@ -1761,9 +1762,42 @@ EDITOR = SCRIPTS.parent / "templates" / "editor.html"
 
 
 class PullRequestWordingTest(unittest.TestCase):
-    """The Factory tab's pull-request rows (fxPullRows in editor.html) say what
-    `factory prs` says about a review that could not see everything and about
-    tests that fail on the base too."""
+    """The Factory tab's pull-request rows (fxPullRows in editor.html) say the
+    results in the words `factory prs` says them: the verification, the
+    base-tests result, each review verdict, no review, and a review that
+    could not see everything. Each part of the command line's results is a
+    string literal of the tab's, in the same order of parts."""
+
+    PARTS = re.compile(r"^(verification (?:passed|failed))( \(the tests (?:fail|pass) on the "
+                       r"base too\))?(, .*)$")
+
+    def results(self, **over):
+        return self.line(**over).split("  ")[-1]
+
+    def test_every_result_has_the_tabs_words(self):
+        block = self.block()
+        cases = [{}, {"verify": "failed"}, {"baseTests": "fail"}, {"baseTests": "pass"},
+                 {"review": "changes"}, {"review": "escalate"}, {"review": None},
+                 {"withheld": True}, {"verify": "failed", "baseTests": "fail", "review": None}]
+        said = set()
+        for over in cases:
+            with self.subTest(**{k: str(v) for k, v in over.items()}):
+                found = self.PARTS.match(self.results(**over))
+                self.assertIsNotNone(found, self.results(**over))
+                verify, base, review = found.groups()
+                self.assertIn(f'"{verify}"', block)
+                if base:
+                    self.assertIn(f'"{base}"', block)
+                self.assertIn(f'"{review}"', block)
+                said.add(self.results(**over))
+        self.assertIn("verification passed, review passed", said)
+        self.assertIn("verification passed (the tests pass on the base too), review passed", said)
+        self.assertIn("verification passed, the review asked for changes", said)
+        self.assertIn("verification passed, the review asked for a person", said)
+        self.assertIn("verification failed (the tests fail on the base too), no review", said)
+        # A verdict a later release adds: as it is, after "review".
+        self.assertEqual(self.results(review="later"), "verification passed, review later")
+        self.assertIn('", review " + p.review', block)
 
     def block(self):
         html = EDITOR.read_text(encoding="utf-8")

@@ -305,6 +305,12 @@ def _factory_lines(status: dict, path=None) -> list:
     return lines
 
 
+# A review's verdict in a pull request's line: the Factory tab's fxPullRows
+# says the same words (PullRequestWordingTest ties them).
+REVIEW_WORDS = {"pass": "review passed", "changes": "the review asked for changes",
+                "escalate": "the review asked for a person"}
+
+
 def _pull_line(pull: dict, cfg: dict) -> str:
     """One pull request for `factory prs`: its id, name, number (or that it
     is not pushed), who merges it and why in words, and the results of the
@@ -329,13 +335,20 @@ def _pull_line(pull: dict, cfg: dict) -> str:
     else:
         who = (f"the factory merges it after you push it (factory pr <path> "
                f"{_shown(pull.get('id'))} --open)")
-    checked = f"verification {pull.get('verify')}"
+    checked = "verification passed" if pull.get("verify") == "passed" else "verification failed"
     if pull.get("baseTests") == "fail":
         checked += " (the tests fail on the base too)"
+    elif pull.get("baseTests") == "pass":
+        checked += " (the tests pass on the base too)"
+    review = pull.get("review")
     if pull.get("withheld") is True:
         checked += ", the review could not see everything (a person merges it)"
+    elif review in REVIEW_WORDS:
+        checked += ", " + REVIEW_WORDS[review]
+    elif review:
+        checked += f", review {review}"
     else:
-        checked += f", review {pull.get('review') or 'none'}"
+        checked += ", no review"
     return "  ".join(_shown(text) for text in (pull.get("id"), pull.get("name") or "", where,
                                                who, checked))
 

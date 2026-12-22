@@ -839,13 +839,17 @@ def pulls(data, cfg) -> list:
     verification of the built commit passed, else failed), "baseTests",
     "review" (the verdict or None), "withheld" (true when the review was not
     shown all of the change: a person merges it, whatever the verdict),
-    "wouldMerge", "canPush"}.
+    "withheldWhat" (what it was not shown: reviewed.withheld, at most
+    core.WITHHELD_MAX short texts, [] when nothing), "wouldMerge",
+    "canPush"}.
     wouldMerge is true only when every gate passes today and nothing on the
     row says a person merges: who is factory, no reason, not taken over.
-    canPush is true only for a local record whose rows agree (_rows_agree:
-    the push would not be refused on the row), so the tab never shows a
-    button that always fails; the branch's tip is checked when it is
-    pressed."""
+    canPush is true only for a local record the operator's push would not
+    refuse for what the row shows (_push_held, _rows_agree, a factory/
+    branch), so the tab never shows a button that always fails; the
+    branch's tip and the remote are checked when it is pressed. A rebuild
+    that goes back onto its own pull request (first_record keeps its
+    number) is not held, and can be pushed."""
     out = []
     rows = sorted((row for row in data.get("items") or [] if _at_merge(row)),
                   key=lambda row: (str(row["factory"].get("stageSince") or ""), row["id"]))
@@ -867,10 +871,33 @@ def pulls(data, cfg) -> list:
             "verify": "passed" if passed else "failed",
             "baseTests": verified.get("baseTests"), "review": reviewed.get("verdict"),
             "withheld": bool(reviewed.get("withheld")),
+            "withheldWhat": [text for text in reviewed.get("withheld") or []
+                             if isinstance(text, str)][:core.WITHHELD_MAX]
+            if isinstance(reviewed.get("withheld"), list) else [],
             "wouldMerge": (not gates(row, cfg) and pr.get("who") == "factory" and not why
                            and pr.get("takenOver") is not True),
-            "canPush": state == "local" and _rows_agree(row)})
+            "canPush": (state == "local" and not _push_held(pr) and _rows_agree(row)
+                        and _factory_branch(row))})
     return out
+
+
+def _push_held(pr) -> bool:
+    """Whether a pull-request record is held for the operator: a HELD_LOCAL
+    reason, or taken over. Something of it is on GitHub already (a branch,
+    or a pull request someone changed), and the push open_pr would make is
+    refused (the tip, or the remote's branch, is not where the row says)."""
+    return pr.get("takenOver") is True or any(reason in HELD_LOCAL
+                                              for reason in pr.get("why") or [])
+
+
+def _factory_branch(item) -> bool:
+    """Whether the item's branch name is a factory/ branch, as _pushable
+    checks it before a push."""
+    try:
+        fgit.check_factory_branch(ws.branch_name(item))
+    except ValueError:
+        return False
+    return True
 
 
 # Each reason a pull request can carry (core.PR_REASONS), in the words the

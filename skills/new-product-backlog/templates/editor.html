@@ -2019,7 +2019,9 @@ function fxReviewCard(entry) {
     title: (tooVague ? "Too many open questions: " : blocked ? "The build stopped on a question: " : "") +
       (shown(entry.name) ? id + " " + shown(entry.name) : id),
     verdict: verdict,
-    verdictText: verdict ? "Groom verdict: " + verdict : "No groom verdict",
+    // A stopped build is about the build, not the groom: no verdict tag.
+    verdictText: blocked ? null : verdict ? "Groom verdict: " + verdict : "No groom verdict",
+    sendBackText: blocked ? "Send back with a note" : "Send back",
     summary: groom && isText(groom.summary) ? groom.summary : "",
     reasons: texts(review.reasons).map(function (r) {
       return Object.prototype.hasOwnProperty.call(REASONS, r) ? REASONS[r] : r;
@@ -2152,19 +2154,26 @@ function fxDailyText(daily, nowIso, stages) {
 // </fxDailyText>
 
 // <fxPullRows>
-/* The pull requests in "Needs you", one row per entry of status.prs
-   (factory_merge.pulls), oldest first as the server sends them. buildMode is
-   stages.build.mode. action is "push" for a record not yet pushed that the
-   server would push (canPush), "wait" for one the factory takes the rest of
-   the way (who factory, not taken over, open, or local while build is on:
-   intake.factory_moves), else "merge": the operator's. The reasons are the
-   server's words (whyWords); a server that sends none gives the reasons
-   themselves. link is the address only when it starts with https://; any
-   other address is urlText, shown as text. Every string is returned as it
-   is: the DOM code puts it in textContent only. [] for anything but a list. */
+/* The pull requests, one row per entry of status.prs (factory_merge.pulls),
+   oldest first as the server sends them. buildMode is stages.build.mode.
+   action is "push" for a record not yet pushed that the server would push
+   (canPush) and that was not handed to the operator (no taken-over,
+   tip-moved or branch-exists: such a push is refused), "wait" for one the
+   factory takes the rest of the way (who factory, not taken over, open, or
+   local while build is on: intake.factory_moves), else "merge": the
+   operator's. needsYou is false only for "wait": "Needs you" lists the
+   others, and the board says the factory merges the rest. The reasons are
+   the server's words (whyWords); a server that sends none gives the
+   reasons themselves. link is the address only when it starts with
+   https://; any other is not repeated (urlNote says so). withheldWhat is
+   what the review could not see, while withheld is true. Every string is
+   returned as it is: the DOM code puts it in textContent only. The results'
+   words are the command line's (PullRequestWordingTest). [] for anything
+   but a list. */
 function fxPullRows(prs, buildMode) {
   if (!Array.isArray(prs)) return [];
   const isText = function (v) { return typeof v === "string" && v !== ""; };
+  const HELD = ["taken-over", "tip-moved", "branch-exists"];
   const rows = [];
   prs.forEach(function (p) {
     if (!p || typeof p !== "object" || Array.isArray(p)) return;
@@ -2172,15 +2181,16 @@ function fxPullRows(prs, buildMode) {
     const since = typeof p.since === "string" ? p.since : null;
     const number = typeof p.number === "number" && Math.floor(p.number) === p.number && p.number > 0
       ? p.number : null;
-    const url = typeof p.url === "string" ? p.url : null;
-    const link = url && url.indexOf("https://") === 0 ? url : null;
+    const hasUrl = p.url !== null && p.url !== undefined && p.url !== "";
+    const link = isText(p.url) && p.url.indexOf("https://") === 0 ? p.url : null;
     const why = Array.isArray(p.why) ? p.why.filter(isText) : [];
     const words = Array.isArray(p.whyWords) ? p.whyWords.filter(isText) : why;
     // takenOver came with whyWords: before it, a taken-over record said so in why.
     const taken = p.takenOver === true || (p.takenOver === undefined && why.indexOf("taken-over") >= 0);
+    const held = taken || why.some(function (r) { return HELD.indexOf(r) >= 0; });
     const mine = p.who !== "factory" || taken;
     const moves = !mine && (state === "open" || (state === "local" && buildMode === "on"));
-    const push = state === "local" && p.canPush === true && since !== null;
+    const push = state === "local" && p.canPush === true && !held && since !== null;
     let whoText;
     if (mine) whoText = "You merge it.";
     else if (moves && state === "local") whoText = "The factory pushes it and merges it.";
@@ -2191,7 +2201,7 @@ function fxPullRows(prs, buildMode) {
       pushText = words.length ? "It cannot be pushed from here."
         : "It cannot be pushed from here: its verification and review do not agree on one built commit.";
     }
-    let result = "verification " + (p.verify === "passed" ? "passed" : p.verify === "failed" ? "failed" : "not recorded");
+    let result = p.verify === "passed" ? "verification passed" : "verification failed";
     if (p.baseTests === "fail") result += " (the tests fail on the base too)";
     else if (p.baseTests === "pass") result += " (the tests pass on the base too)";
     if (p.withheld === true) result += ", the review could not see everything (a person merges it)";
@@ -2200,10 +2210,13 @@ function fxPullRows(prs, buildMode) {
     else if (p.review === "escalate") result += ", the review asked for a person";
     else if (isText(p.review)) result += ", review " + p.review;
     else result += ", no review";
+    const action = push ? "push" : moves ? "wait" : "merge";
     rows.push({ id: String(p.id), name: typeof p.name === "string" ? p.name : "", since: since,
-      state: state, number: number, link: link, urlText: link ? null : url,
-      action: push ? "push" : moves ? "wait" : "merge", whoText: whoText,
+      state: state, number: number, link: link,
+      urlNote: hasUrl && !link ? "(its address is not an https link)" : null,
+      action: action, needsYou: action !== "wait", whoText: whoText,
       whyText: words.join("; "), pushText: pushText, resultText: result,
+      withheldWhat: p.withheld === true && Array.isArray(p.withheldWhat) ? p.withheldWhat.filter(isText) : [],
       canSendBack: since !== null && state !== "merged" });
   });
   return rows;
@@ -4060,7 +4073,7 @@ function fxActionIds(fx) {
   });
   fxStaleRows(fx.board).forEach(function (r) { ids.push(String(r.id)); });
   fxParkedRows(fx.board).forEach(function (r) { ids.push(String(r.id)); });
-  fxPullRows(fx.prs, fxBuildMode(fx)).forEach(function (r) { ids.push(r.id); });
+  fxPullRows(fx.prs, fxBuildMode(fx)).forEach(function (r) { if (r.needsYou) ids.push(r.id); });
   return ids;
 }
 
@@ -4223,7 +4236,7 @@ function fxReviewCardEl(card, blocked) {
   const ui = fxActionUI(say, [remove.el], remove.reset);
   const kids = [h("div", { class: "fx-card-head" },
     h("strong", { class: "fx-card-title" }, card.title),
-    h("span", { class: "fx-tag" }, card.verdictText))];
+    card.verdictText ? h("span", { class: "fx-tag" }, card.verdictText) : null)];
   if (card.summary) kids.push(h("p", { class: "fx-pre fx-summary" }, card.summary));
   if (card.reasons.length) {
     kids.push(h("ul", { class: "fx-list fx-reasons" },
@@ -4317,7 +4330,7 @@ function fxReviewCardEl(card, blocked) {
         return;
       }
       fxReview({ id: card.id, action: "send-back", since: card.since, note: text }, ui);
-    } }, "Send back");
+    } }, card.sendBackText);
   ui.controls.push(note, sendBack);
 
   kids.push(h("div", { class: "fx-card-actions" }, accept));
@@ -4390,10 +4403,10 @@ function fxPullRowEl(row) {
   const where = [];
   if (row.link) {
     where.push(h("a", { class: "fx-pr-link", href: row.link, target: "_blank", rel: "noopener noreferrer" },
-      row.number ? "Pull request #" + row.number : "The pull request"));
+      row.number ? "Pull request #" + row.number + " on GitHub" : "The pull request on GitHub"));
   } else {
     if (row.number) where.push(h("span", { class: "fx-pr-number" }, "Pull request #" + row.number));
-    if (row.urlText) where.push(h("span", { class: "fx-pre fx-pr-url" }, row.urlText));
+    if (row.urlNote) where.push(h("span", { class: "fx-pr-url" }, row.urlNote));
   }
   if (row.action === "push") {
     const push = h("button", { class: "btn small primary", type: "button", "data-action": "push",
@@ -4402,7 +4415,7 @@ function fxPullRowEl(row) {
       } }, "Push and open the pull request");
     ui.controls.push(push);
     where.push(push);
-  } else if (!row.link && !row.number && !row.urlText) {
+  } else if (!row.link && !row.number && !row.urlNote) {
     where.push(h("span", { class: "fx-pr-number" }, "Not pushed"));
   }
   const who = row.whoText + (row.whyText ? " Why: " + row.whyText + "." : "") +
@@ -4446,9 +4459,14 @@ function fxPullRowEl(row) {
       h("button", { class: "link-btn ts", type: "button", "data-action": "open-item",
         title: "Open " + row.id + " in the Backlog tab",
         onClick: function () { fxOpenInBacklog(row.id); } }, row.id),
-      h("span", { class: "fx-pre fx-pr-name" }, row.name), where),
+      // bdi: a direction override in a name stays inside the name.
+      h("bdi", { class: "fx-pre fx-pr-name" }, row.name), where),
     h("div", { class: "fx-detail fx-pre fx-pr-who" }, who),
     h("div", { class: "fx-detail fx-pr-result" }, result),
+    row.withheldWhat.length
+      ? h("ul", { class: "fx-list fx-pre fx-pr-withheld", "aria-label": "What the review could not see" },
+          row.withheldWhat.map(function (w) { return h("li", null, w); }))
+      : null,
     actions.length ? h("div", { class: "fx-card-actions" }, actions) : null, err.box);
   if (fxUI.busy[row.id]) ui.busy(true);      // drawn again while its request is out
   return ui.el;
@@ -4458,7 +4476,9 @@ function fxNeedsYouPanel(fx) {
   const board = fx.board || {};
   const reviewed = (board.decide || []).filter(function (it) { return fxReviewCard(it); });
   const cards = reviewed.map(function (it) { return fxReviewCardEl(fxReviewCard(it), fxBlockedCard(it)); });
-  const pulls = fxPullRows(fx.prs, fxBuildMode(fx));
+  // A pull request the factory takes the rest of the way is not the operator's:
+  // the board says so at merge.
+  const pulls = fxPullRows(fx.prs, fxBuildMode(fx)).filter(function (r) { return r.needsYou; });
   const stale = fxStaleRows(board);
   const parked = fxParkedRows(board);
   const body = [];
@@ -4522,8 +4542,9 @@ function fxReadyPanel(fx) {
             h("td", null, btn));
         })))
     : h("div", { class: "fx-detail", id: "fx-ready" }, "Nothing is waiting at build or questions.");
-  return fxPanel("Ready", "Items waiting at build or questions. The count opens their decisions" +
-    (byHand ? "; the button copies the Implement prompt." : "; the factory builds them."),
+  return fxPanel("Ready", byHand
+    ? "Items waiting at build or questions. The count opens their decisions; the button copies the Implement prompt."
+    : "Items at build, which the factory builds next, and items waiting at questions. The count opens their decisions.",
     null, body);
 }
 
@@ -4553,13 +4574,17 @@ function fxBudgetPanel(fx) {
 }
 
 function fxBoardPanel(fx) {
+  // The pull requests the factory merges itself are said here, not under "Needs you".
+  const waits = fxPullRows(fx.prs, fxBuildMode(fx)).filter(function (r) { return !r.needsYou; })
+    .map(function (r) { return r.id; });
   const rows = FX_STAGES.filter(function (s) { return (fx.board[s] || []).length; }).map(function (s) {
     return h("tr", null,
       h("th", { scope: "row" }, s),
       h("td", null, fx.board[s].map(function (it) {
         const tries = (it.attempts && it.attempts[s]) || 0;
-        return h("div", null, it.id + " " + it.name +
-          (tries ? " (failed " + tries + (tries === 1 ? " time)" : " times)") : ""));
+        return h("div", { "data-id": it.id }, it.id + " " + it.name +
+          (tries ? " (failed " + tries + (tries === 1 ? " time)" : " times)") : "") +
+          (s === "merge" && waits.indexOf(String(it.id)) >= 0 ? ". The factory merges it." : ""));
       })));
   });
   const body = rows.length

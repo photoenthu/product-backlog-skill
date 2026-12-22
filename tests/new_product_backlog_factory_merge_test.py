@@ -2230,6 +2230,91 @@ class OpenPrTest(Project):
         self.assertEqual(self.calls(), [])
 
 
+class CanPushTest(Project):
+    """pulls()[].canPush is true exactly when the operator's push would not be
+    refused for what the row shows, and open_pr agrees. Each held record is
+    made the way the code makes it: by the merge step handing it over."""
+
+    def can_push(self):
+        [entry] = merge.pulls(core.load(self.backlog), self.cfg)
+        return entry["canPush"]
+
+    def refused_before_anything_left(self, words):
+        """open_pr agrees: it refuses, nothing is pushed, gh is not asked and
+        the row is unchanged."""
+        self.replan(self.opening())
+        before = (self.backlog.read_bytes(), len(self.calls()), self.remote_head(
+            "refs/heads/" + BRANCH))
+        with self.assertRaises(core.BacklogError) as caught:
+            merge.open_pr(self.backlog, "BL-001", self.cfg)
+        self.assertTrue(str(caught.exception).startswith("BL-001: "), str(caught.exception))
+        self.assertIn(words, str(caught.exception))
+        self.assertEqual((self.backlog.read_bytes(), len(self.calls()),
+                          self.remote_head("refs/heads/" + BRANCH)), before)
+
+    def test_a_record_the_step_holds_for_a_moved_tip(self):
+        self.set_row()
+        self.git("branch", "-f", BRANCH, plumbed_commit(self.root, self.base, {"docs/x.md": "x\n"}))
+        self.fake(self.opening())
+        self.step()
+        self.assertEqual(self.row()["factory"]["pr"]["why"], ["tip-moved"])
+        self.assertIs(self.can_push(), False)
+        self.refused_before_anything_left("is not at the reviewed commit")
+
+    def test_a_record_the_step_holds_for_a_branch_already_on_github(self):
+        theirs = plumbed_commit(self.root, self.base, {"docs/theirs.md": "x\n"})
+        self.git("push", "-q", "origin", f"{theirs}:refs/heads/{BRANCH}")
+        self.set_row()
+        self.fake(self.opening())
+        self.step()
+        self.assertEqual(self.row()["factory"]["pr"]["why"], ["branch-exists"])
+        self.assertIs(self.can_push(), False)
+        self.refused_before_anything_left("[rejected]")
+
+    def test_a_record_the_step_holds_as_taken_over_keeps_its_number(self):
+        theirs = plumbed_commit(self.root, self.head, {"docs/theirs.md": "x\n"})
+        self.git("push", "-q", "origin", f"{theirs}:refs/heads/{BRANCH}")
+        self.set_row(pr={"state": "local", "since": at(NOW), "branch": BRANCH,
+                         "number": 5, "url": URL, "head": self.base})
+        self.fake(self.opening())
+        self.step()
+        pr = self.row()["factory"]["pr"]
+        self.assertEqual((pr["state"], pr["number"], pr["why"]), ("local", 5, ["taken-over"]))
+        self.assertIs(self.can_push(), False)
+        self.refused_before_anything_left("[rejected]")
+
+    def test_a_rebuild_that_goes_back_onto_its_own_pull_request_can_be_pushed(self):
+        # An open pull request sent back and built again: first_record keeps
+        # its number, address and head (the lease), state local. Not held.
+        self.git("push", "-q", "origin", f"{self.base}:refs/heads/{BRANCH}")
+        before = item(head=self.head, base=self.base, pr=open_pr(head=self.base))
+        record = merge.first_record(before, self.cfg, NOW)
+        self.assertEqual((record["state"], record["number"], record["head"]),
+                         ("local", 5, self.base))
+        self.set_row(pr=record)
+        self.assertIs(self.can_push(), True)
+        self.fake({"pr list": listed(5), "pr edit": {"out": ""}})
+        facts = merge.open_pr(self.backlog, "BL-001", self.cfg)
+        self.assertEqual((facts["number"], facts["head"]), (5, self.head))
+        self.assertEqual([c["key"] for c in self.calls()], ["pr list", "pr edit"])
+
+    def test_what_the_row_refuses_is_not_pushable_and_open_pr_agrees(self):
+        cases = {"a failed verification": {"verify": verify_record(self.head, passed=False)},
+                 "a review that asked for changes": {
+                     "reviewed": reviewed_record(self.head, verdict="changes")},
+                 "an open record": {"pr": open_pr(head=self.head)}}
+        for name, records in cases.items():
+            with self.subTest(case=name):
+                self.set_row(**records)
+                self.assertIs(self.can_push(), False)
+                self.fake(self.opening())
+                with self.assertRaises(core.BacklogError):
+                    merge.open_pr(self.backlog, "BL-001", self.cfg)
+                self.assertEqual(self.calls(), [])
+        self.set_row()
+        self.assertIs(self.can_push(), True)
+
+
 class Rows(unittest.TestCase):
     """A backlog on disk with no git: the row writes alone."""
 
@@ -2517,7 +2602,16 @@ class PullsTest(unittest.TestCase):
             "state": "local", "number": None, "url": None, "branch": BRANCH,
             "who": "operator", "why": ["mode"], "whyWords": ["merge mode is not on"],
             "takenOver": False, "verify": "passed", "baseTests": None,
-            "review": "pass", "withheld": False, "wouldMerge": False, "canPush": True})
+            "review": "pass", "withheld": False, "withheldWhat": [], "wouldMerge": False,
+            "canPush": True})
+
+    def test_what_the_review_could_not_see_is_listed(self):
+        what = ["binary files: 2 (logo.png, font.woff)", "not listed: 3 more changed file(s)"]
+        it = self.row(reviewed=reviewed_record(C2, withheld=list(what)))
+        [entry] = merge.pulls(self.data(it), config())
+        self.assertEqual((entry["withheld"], entry["withheldWhat"]), (True, what))
+        [entry] = merge.pulls(self.data(self.row()), config())
+        self.assertEqual((entry["withheld"], entry["withheldWhat"]), (False, []))
 
     def test_every_reason_comes_with_its_words_in_order(self):
         why = ["route", "door", "refused", "a-reason-from-a-later-release"]
