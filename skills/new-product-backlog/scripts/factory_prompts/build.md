@@ -64,8 +64,9 @@ that and this run does not.
    change.
 4. Commit in small commits, with plain `git add <paths>` naming each path and
    `git commit -m "<message>"`. Never `git -c`, never `--no-verify`, and never commit
-   `.factory/`. The factory's hook refuses any git command line that holds the word
-   push, so keep that word out of your commit messages.
+   `.factory/`. The factory's hook refuses a command line in which `push` follows
+   `git` and its options anywhere, a commit message included, so never write the words
+   "git push" in a commit message.
 5. On `evidence`, fix what it shows and nothing else.
 
 ## The rules

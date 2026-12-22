@@ -11,9 +11,10 @@ commit author comes from the main repository's identity.
   prepare   (code, before the run) the checks that refuse a tick (no
             verification command, a work folder under .claude or a
             temporary root that cannot be used, no sandbox, a fetch that
-            fails, a set-up command that fails on the base), then a fresh
-            work folder on the fetched base, every time, and the set-up
-            commands;
+            fails, project settings a build cannot run beside, a copy that
+            cannot be made, a set-up command that fails on the base), then
+            a fresh work folder on the fetched base, every time, and the
+            set-up commands;
   spec      the run: model and limits by the item's level, the settings
             block, the author, the copy of input.json inside the clone;
   input     the item, its decisions and assumptions, triage's facts, the
@@ -21,10 +22,10 @@ commit author comes from the main repository's identity.
             base, any evidence from an earlier attempt;
   validate  the model's claim decides nothing. The branch is collected
             from the clone into the main repository (the one git contact
-            with a used clone) and every question about the commits is
-            answered there: commits on top of the base, protected paths,
-            version fields; then the facts are written to the run folder
-            as build.json;
+            with a used clone), made one commit on the base, and every
+            question about the change is answered there: commits on top of
+            the base, protected paths, version fields; then the facts are
+            written to the run folder as build.json;
   next      (inside the write lock: no git, no slow work) built goes to
             verify with its build record, blocked to decide with a card.
 
@@ -39,6 +40,7 @@ call time.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import posixpath
@@ -47,12 +49,14 @@ import shlex
 import shutil
 import sys
 import time
+import unicodedata
 import uuid
 from datetime import timedelta
 from pathlib import Path
 
 import core
 import factory_store as store
+import prioritize
 import factory_stages as stages     # first of the factory's modules: it loads the rest in order
 import factory_doors as doors
 import factory_exec as fexec
@@ -66,23 +70,67 @@ PROTECTED = (".factory/**", ".claude/**", "**/.claude/**", "CLAUDE.md", "**/CLAU
              ".github/**", ".gitlab-ci.yml", ".circleci/**", "Jenkinsfile",
              "azure-pipelines.yml", "bitbucket-pipelines.yml", ".gitmodules", ".gitattributes",
              "**/.gitattributes", ".husky/**", ".githooks/**")
+# File names matched in any case (Package.JSON is package.json).
 VERSION_FILES = ("package.json", "pyproject.toml", "Cargo.toml", "setup.py", "setup.cfg",
                  "plugin.json", "marketplace.json", "VERSION", "version.txt")
-VERSION_NAMES = ("VERSION", "version.txt")          # any change to these is a version change
-VERSION_LINE = re.compile(r"(?i)^[+-]\s*\"?version\"?\s*[:=]")
+VERSION_NAMES = ("version", "version.txt")          # any change to these is a version change
+_VERSION_FILES = frozenset(name.lower() for name in VERSION_FILES)
+# Searched anywhere in a changed line of a manifest: a one-line package.json,
+# setup(version=...) and a dependency's { version = ... } all count.
+VERSION_LINE = re.compile(r"""(?i)["']?\bversion["']?\s*[:=]""")
+# git's global options before its subcommand: -C <path>, -c <name>=<value>,
+# --git-dir <path> and the other five that may take their value apart, and
+# any other -x, --x or --x=<value>. At most twelve; a value never starts
+# with "-" and is never the word git alone. Those three bounds keep the
+# pattern linear in practice: a megabyte with ten thousand git words is
+# judged in a few hundredths of a second (a test holds it under half a
+# second). Without the last, "git -c git -c git ..." took ten times longer.
+_ARG = r"(?!git\s)[^\s-]\S*"
+_GIT_OPTIONS = (r"(?:\s+(?:-[Cc]\s+" + _ARG
+                + r"|--(?:git-dir|work-tree|namespace|super-prefix|config-env|attr-source)\s+"
+                + _ARG + r"|-[-\w]+(?:=\S*)?)){0,12}")
+# What may follow them: a push (send-pack and http-push push too), a change
+# of a remote, git config naming a remote's key, and -c or --config-env
+# setting one.
+_PUSH = r"(?:push|send-pack|http-push)\b"
+_REMOTE = r"remote(?:\s+-[-\w]+){0,4}\s+(?:add|set-url|rename|remove|rm)\b"
+_CONFIG = (r"config(?:\s+(?:set|unset|get|list|edit|rename-section|remove-section)\b)?"
+           r"(?:\s+(?:-f|--file|--blob|--type|--default|--comment|--value)\s+" + _ARG
+           + r"|\s+-[-\w]+(?:=\S*)?){0,12}\s+[\"']?remote\.")
+_SET_REMOTE = r"(?:-c\s*|--config-env(?:=|\s+))[\"']?remote\."
 # Searched in a shell command. factory_hooks/no_push.py holds the same list
-# (a test keeps them equal). They err toward refusing.
+# (a test keeps them equal). The first names git's subcommand after git's
+# own options, so `git log --grep push` and `git stash push` pass and
+# `git -C . push` does not; the second is gh. Quoting gets round them
+# (`git "push"`): what stops a push is the clone having no remote, the
+# settings' deny rules and the sandbox's network list, not these.
 PUSH_PATTERNS = (
-    r"\bgit\b[^|;&\n]*\bpush\b",
+    r"\bgit(?:-" + _PUSH + r"|\b" + _GIT_OPTIONS + r"\s+(?:"
+    + "|".join((_PUSH, _REMOTE, _CONFIG, _SET_REMOTE)) + "))",
     r"(^|[\s;&|(])gh\s",
-    r"\bgit\b[^|;&\n]*\bremote\s+(add|set-url|rename|remove|rm)\b",
-    r"\bgit\b[^|;&\n]*\bconfig\b[^|;&\n]*\bremote\.",
 )
 _PUSH_RES = tuple(re.compile(p) for p in PUSH_PATTERNS)
 HOOK_PATH = Path(__file__).resolve().parent / "factory_hooks" / "no_push.py"
 # The measured block's denyRead; the command sandbox's hidden list and the
 # items' temporary root follow it (settings).
 MEASURED_DENY_READ = ("~/.config/gh", "~/.ssh", "~/.netrc")
+# The keys of a project's committed .claude/settings.json a build runs
+# beside. A build loads the project's settings (--setting-sources project),
+# merged with its own block, and those could add a hook, an allow rule, an
+# environment variable or a helper command that runs outside the sandbox.
+# Each key here only changes text or takes a permission away:
+#   $schema              a link for editors; Claude Code ignores it.
+#   includeCoAuthoredBy  whether a commit message carries a trailer.
+#   attribution          the trailer's text in commits and pull requests.
+#   permissions          only with deny and ask: a deny takes a tool away, and
+#                        under dontAsk an ask is a refusal too.
+# Everything else is refused until a run that leaves the project's settings
+# out has been measured.
+SETTINGS_HARMLESS = ("$schema", "includeCoAuthoredBy", "attribution", "permissions")
+SETTINGS_PERMISSIONS = ("deny", "ask")
+SETTINGS_PATH = ".claude/settings.json"
+SETTINGS_MAX = 65536            # bytes read of it at most
+HISTORY_GROWTH_MAX = 500 * 1024 * 1024   # bytes repo/.git may grow by during a build
 FALLBACK_NAME = "backlog-factory"
 FALLBACK_EMAIL = "factory@localhost"
 SETUP_FAILURE_MINUTES = 60      # a set-up that failed on a base is not tried again sooner
@@ -116,18 +164,30 @@ def level(item, cfg) -> str:
 # ----------------------------------------------------------- the patterns ----
 
 def protected_patterns(cfg, backlog_path, root) -> list:
-    """PROTECTED, the backlog's folder relative to `root` with /** (its own
-    file when the backlog sits at the root: protecting "everything" would
-    refuse every build), then the project's own list."""
+    """PROTECTED, the backlog's folder relative to `root` with /**, then the
+    project's own list. When the backlog sits at the root (protecting
+    "everything" would refuse every build): the backlog file, factory/**,
+    and every file of prioritize.owned_paths() instead of the folder."""
     out = list(PROTECTED)
     folder = stages.backlog_folder(root, backlog_path)
     if folder:
         out.append(folder + "/**")
     else:
         try:
-            out.append(Path(backlog_path).resolve().relative_to(Path(root).resolve()).as_posix())
-        except (OSError, ValueError):
-            pass
+            top = Path(root).resolve()
+            at_root = Path(backlog_path).resolve().parent == top
+        except OSError:
+            at_root = False
+        if at_root:
+            found = [Path(backlog_path), "factory/**"] + list(prioritize.owned_paths(backlog_path))
+            for path in found:
+                if isinstance(path, Path):
+                    try:
+                        path = path.resolve().relative_to(top).as_posix()
+                    except (OSError, ValueError):
+                        continue
+                if path not in out:
+                    out.append(path)
     out.extend(cfg.get("protected") or [])
     return out
 
@@ -139,19 +199,20 @@ def _protected(path, patterns) -> bool:
 def version_changes(root, base, head, changed) -> list:
     """The changed paths (a rename's old name too) that change a version: a
     file named VERSION or version.txt, or a manifest of VERSION_FILES with a
-    changed line that sets a version. Sorted."""
+    changed line that sets a version, or whose diff was too long to read
+    whole (factory_git.changed_lines_cut). Names in any case. Sorted."""
     found = []
     for entry in changed:
         for path in (entry.get("path"), entry.get("old")):
             if not path or path in found:
                 continue
-            name = posixpath.basename(path)
+            name = posixpath.basename(path).lower()
             if name in VERSION_NAMES:
                 found.append(path)
-            elif name in VERSION_FILES and any(
-                    VERSION_LINE.match(line)
-                    for line in fgit.changed_lines(root, base, head, path)):
-                found.append(path)
+            elif name in _VERSION_FILES:
+                lines, cut = fgit.changed_lines_cut(root, base, head, path)
+                if cut or any(VERSION_LINE.search(line[1:]) for line in lines):
+                    found.append(path)
     return sorted(found)
 
 
@@ -170,12 +231,29 @@ def path_class(path, cfg) -> str:
 
 # ---------------------------------------------------------- the settings ----
 
+def _others(folder, mine) -> list:
+    """The paths of the entries directly under `folder` but `mine`, sorted;
+    none when it cannot be listed."""
+    try:
+        with os.scandir(folder) as found:
+            names = sorted(entry.name for entry in found)
+    except OSError:
+        return []
+    return [os.path.join(folder, name) for name in names if name != mine]
+
+
 def settings(repo, cfg, hook_command) -> dict:
     """The settings block of a build run in the clone `repo`, as measured
     (sp5-measure/settings2.json), with `R` the clone's real path. denyRead is
     the measured three, then factory_exec's hidden list in the same ~/ form,
     then the real path of the items' temporary root (other items' temporary
-    files are there); denyWrite is the measured three, then that root.
+    files are there), then the item's own verify/ and home/, every other
+    entry of this project's folder in the work root (other items' folders),
+    and every other project's folder in the work root. Those last are the
+    entries there when the block is built: a folder that appears later (an
+    item that starts while this build runs) is not covered. The item folder
+    is the clone's parent, the project folder its parent, the work root
+    theirs. denyWrite is the measured three, then the temporary root.
 
     What keeps a build out of the rest of its work folder (meta.json,
     verify/, home/) and out of other items' folders: Bash runs in the
@@ -185,13 +263,16 @@ def settings(repo, cfg, hook_command) -> dict:
     clone, and nothing adds a directory."""
     real = os.path.realpath(os.fspath(repo))
     tmp = os.path.realpath(store.tmp_root())
+    item = os.path.dirname(real)
+    project = os.path.dirname(item)
+    work = os.path.dirname(project)
     deny_read = list(MEASURED_DENY_READ)
     for rel in fexec.HIDDEN:
-        entry = "~/" + rel
-        if entry not in deny_read:
-            deny_read.append(entry)
-    if tmp not in deny_read:
-        deny_read.append(tmp)
+        deny_read.append("~/" + rel)
+    deny_read += [tmp, os.path.join(item, "verify"), os.path.join(item, "home")]
+    deny_read += _others(project, os.path.basename(item))
+    deny_read += _others(work, os.path.basename(project))
+    deny_read = list(dict.fromkeys(deny_read))
     return {
         "permissions": {
             "defaultMode": "dontAsk",
@@ -353,12 +434,20 @@ def _one_line(text) -> str:
     return fgit.clean(text, DETAIL_MAX)
 
 
-def _remembered(backlog_path, item_id, base, now):
-    """The set-up failure meta.json remembers for `base`, when it is less
-    than SETUP_FAILURE_MINUTES old, else None."""
+def setup_digest(cfg) -> str:
+    """A digest of what a set-up runs: the commands and the sandbox mode."""
+    what = {"setup": cfg["workspace"]["setup"], "sandbox": cfg["stages"]["verify"]["sandbox"]}
+    return hashlib.sha256(json.dumps(what, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _remembered(backlog_path, item_id, base, ran, now):
+    """The set-up failure meta.json remembers for `base` and the same set-up
+    (`ran`, setup_digest), when it is less than SETUP_FAILURE_MINUTES old,
+    else None."""
     meta = ws.read_meta(backlog_path, item_id) or {}
     record = meta.get("setupFailed")
     if not (isinstance(record, dict) and record.get("base") == base
+            and record.get("ran") == ran
             and all(isinstance(record.get(k), str) for k in ("at", "name", "line"))):
         return None
     try:
@@ -379,6 +468,69 @@ def _failure_line(failed) -> str:
     return f"it exited {failed.get('exit')}"
 
 
+def git_bytes(folder):
+    """The bytes of the files under `folder` (a clone's .git), walked with
+    os.scandir and no git, following no link; None when `folder` is not a
+    real folder. An entry that cannot be read counts for nothing."""
+    try:
+        if not os.path.isdir(folder) or os.path.islink(folder):
+            return None
+    except OSError:
+        return None
+    total, stack = 0, [os.fspath(folder)]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as found:
+                for entry in found:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        else:
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def note_history(backlog_path, item_id, repo) -> None:
+    """Record the size of `repo`/.git in meta.json as "gitBytes"."""
+    meta = ws.read_meta(backlog_path, item_id) or {}
+    meta["gitBytes"] = git_bytes(Path(repo) / ".git") or 0
+    store.write_json(ws.paths(backlog_path, item_id)["meta"], meta)
+
+
+def settings_problem(root, base):
+    """Why the project's .claude/settings.json at `base` keeps a build from
+    running beside it, or None (no such file, or only SETTINGS_HARMLESS)."""
+    what = f"the project's {SETTINGS_PATH}"
+    data = fgit.show(root, base, SETTINGS_PATH, SETTINGS_MAX)
+    if data is None:
+        if fgit.exists_in(root, base, SETTINGS_PATH):
+            return f"{what} is not a file of at most {SETTINGS_MAX} bytes"
+        return None
+    try:
+        found = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        found = None
+    if not isinstance(found, dict):
+        return f"{what} is not a JSON object"
+    named = []
+    for key, value in found.items():
+        if key not in SETTINGS_HARMLESS:
+            named.append(key)
+        elif key == "permissions":
+            if not isinstance(value, dict):
+                named.append(key)
+            else:
+                named += [f"{key}.{sub}" for sub in value if sub not in SETTINGS_PERMISSIONS]
+    if not named:
+        return None
+    shown = [store.one_line(name, 80) for name in sorted(named)]
+    return f"{what} sets {_named(shown)}; a build cannot run beside them"
+
+
 def build_prepare(item, cfg, ctx) -> None:
     """Refuse the tick (factory.NotNow, never an attempt) when the build
     cannot start now; else make the item's work folder afresh on the
@@ -387,11 +539,21 @@ def build_prepare(item, cfg, ctx) -> None:
     The set-up commands' log and profile go in ctx["runDir"], outside the
     work folder. Whatever leaves here by an exception (a refusal, a stop or
     a SIGTERM through ctx["check"], a failure) removes the run folder this
-    made first, so a refused tick leaves none. A set-up that failed on a
-    base is remembered in meta.json ("setupFailed": {"base", "at", "name",
-    "line"}, beside repo/; make rewrites the file) and refused again at once,
-    without a clone, while the base is the same and the failure is less than
-    an hour old."""
+    made first, so a refused tick leaves none. ctx["check"] is called before
+    the fetch, before the copy is made and after it (and is the set-up's
+    heartbeat); what it raises passes.
+
+    The project's committed .claude/settings.json is read at the base, in
+    the main repository: anything in it but SETTINGS_HARMLESS refuses the
+    tick ("settings"). A copy that moved or came empty is "fetch"; any other
+    failure to make the work folder is "workspace". The size of the copy's
+    .git is recorded in meta.json ("gitBytes", note_history) for validate.
+
+    A set-up that failed on a base is remembered in meta.json ("setupFailed":
+    {"base", "at", "name", "line", "ran"}, beside repo/; make rewrites the
+    file) and refused again at once, without a clone, while the base and
+    what the set-up runs (setup_digest) are the same and the failure is less
+    than an hour old."""
     import factory                      # at call time: factory imports this module's registry
     NotNow = factory.NotNow
     backlog, root, now = ctx["backlog_path"], ctx["root"], ctx["now"]
@@ -404,22 +566,34 @@ def build_prepare(item, cfg, ctx) -> None:
     problem = fexec.sandbox_problem()
     if problem is not None:
         raise NotNow("sandbox", _one_line(problem))
+    ctx["check"]()
     try:
         base = fgit.fetch_base(root, cfg["git"]["remote"], cfg["git"]["branch"])
     except fgit.GitError as e:
         raise NotNow("fetch", e.text or e.kind) from None
-    remembered = _remembered(backlog, item["id"], base, now)
+    problem = settings_problem(root, base)
+    if problem is not None:
+        raise NotNow("settings", problem)
+    ran = setup_digest(cfg)
+    remembered = _remembered(backlog, item["id"], base, ran, now)
     if remembered is not None:
         raise NotNow("setup", f"{remembered['name']} failed: {remembered['line']}")
+    ctx["check"]()
     run_dir = Path(ctx["runDir"])
     made_here = not run_dir.exists()
     ready = False
     try:                                # never an except BaseException: Terminated passes
         try:
             ws.ensure_tmp(backlog, item["id"])
-        except RuntimeError as e:       # a temporary root another user made, say
+            made = ws.make(backlog, item, base, cfg)
+        except (ws.CopyMoved, ws.CopyEmpty) as e:    # the base moved: the next tick tries again
+            raise NotNow("fetch", e.text or e.kind) from None
+        except fgit.GitError as e:      # a grafts file, a disk that is full
+            raise NotNow("workspace", e.text or e.kind) from None
+        except (RuntimeError, OSError) as e:     # a temporary root another user made, say
             raise NotNow("workspace", _one_line(e)) from None
-        made = ws.make(backlog, item, base, cfg)
+        note_history(backlog, item["id"], made["repo"])
+        ctx["check"]()
         wanted = (ctx.get("spec") or {}).get("cwd")
         if wanted is not None and os.path.realpath(wanted) != os.path.realpath(made["repo"]):
             raise ValueError("the spec's working folder is not this item's clone")
@@ -437,7 +611,7 @@ def build_prepare(item, cfg, ctx) -> None:
                 line = _failure_line(failed)
                 meta = ws.read_meta(backlog, item["id"]) or {}
                 meta["setupFailed"] = {"base": base, "at": store.iso(now),
-                                       "name": failed["name"], "line": line}
+                                       "name": failed["name"], "line": line, "ran": ran}
                 store.write_json(p["meta"], meta)
                 raise NotNow("setup", f"{failed['name']} failed: {line}")
         ready = True
@@ -510,7 +684,8 @@ def _door(changed, cfg):
         for pattern in door.get("paths") or []:
             for path in names:
                 if doors.path_matches(pattern, path):
-                    return {"name": str(door.get("name")), "matched": f"path {path}"}
+                    return {"name": str(door.get("name")),
+                            "matched": store.one_line(f"path {path}", core.PATH_MAX)}
     return None
 
 
@@ -528,21 +703,56 @@ def _tests_changed(root, base, changed, patterns) -> list:
     return sorted(found)[:core.TESTS_CHANGED_MAX]
 
 
+def squash_message(item) -> str:
+    """The kept commit's message, built by code from the row, never from the
+    result: `<id>: <name>` as one line with no control or format character,
+    cut to factory_git.SQUASH_MESSAGE_MAX characters."""
+    return store.one_line(f"{item['id']}: {item.get('name') or ''}", fgit.SQUASH_MESSAGE_MAX)
+
+
+def squash_author(root) -> dict:
+    """{"name", "email"} for factory_git.squash: author()'s, each falling back
+    to FALLBACK_NAME or FALLBACK_EMAIL when squash would refuse it (over 200
+    characters, a control or format character)."""
+    found = author(root)
+
+    def fits(value):
+        return (isinstance(value, str) and value.strip() and len(value) <= 200
+                and not any(unicodedata.category(c) in ("Cc", "Cf") for c in value))
+
+    name, email = found["GIT_AUTHOR_NAME"], found["GIT_AUTHOR_EMAIL"]
+    return {"name": name if fits(name) else FALLBACK_NAME,
+            "email": email if fits(email) else FALLBACK_EMAIL}
+
+
 def build_validate(result, item, ctx) -> list:
     """Problems with a build's result. The branch and the base are read
     from the run folder's input.json, never from the work folder. For
-    `built`, in this order: the branch is collected from the clone (the one
-    git contact with it); it has a commit on top of the base, which is its
-    ancestor; no changed path is protected; no version changes. Every git
-    call after the collect runs in the main repository: no git is ever run
-    in the used clone, and uncommitted work there counts for nothing. Then
-    the facts are written to the run folder as build.json."""
+    `built`, in this order: the clone's .git has not grown by more than
+    HISTORY_GROWTH_MAX since prepare made it (walked without git); the
+    branch is collected from the clone (the one git contact with it); it has
+    a commit on top of the base, which is its ancestor; it is made one
+    commit on the base (factory_git.squash: the build's tree, the factory's
+    author, a message built from the row), so nothing else the build's
+    history holds is kept; no changed path is protected; no version
+    changes. Every git call after the collect runs in the main repository on
+    the kept commit: no git is ever run in the used clone, and uncommitted
+    work there counts for nothing. Then the facts are written to the run
+    folder as build.json, its head the kept commit."""
     problems = _result_problems(result)
     if problems or result["outcome"] == "blocked":
         return problems
     backlog, root, cfg = ctx["backlog_path"], ctx["root"], ctx["cfg"]
     seen = _run_file(backlog, ctx["run"], "input.json")
     branch, base = seen.get("branch"), seen.get("base")
+    p = ws.paths(backlog, item["id"])
+    now_bytes = git_bytes(p["repo"] / ".git")
+    if now_bytes is None:
+        return ["the clone's .git is not a folder"]
+    was = (ws.read_meta(backlog, item["id"]) or {}).get("gitBytes")
+    was = was if isinstance(was, int) and not isinstance(was, bool) else 0
+    if now_bytes - was > HISTORY_GROWTH_MAX:
+        return ["the build's history is too large"]
     try:
         head = ws.collect(backlog, item, branch)
     except (fgit.GitError, ValueError, RuntimeError) as e:
@@ -552,6 +762,14 @@ def build_validate(result, item, ctx) -> list:
         return [f"the base {base[:12]} is not its ancestor: the branch does not start from it"]
     if fgit.commit_count(root, base, head) < 1:
         return [f"the branch has no commit on top of the base {base[:12]}"]
+    try:
+        head = fgit.squash(root, base, head, branch, squash_message(item), squash_author(root))
+    except ValueError as e:
+        if str(e) == "no change":
+            return ["the build changed nothing"]
+        return [f"the branch could not be made one commit: {_one_line(e)}"]
+    except fgit.GitError as e:
+        return [f"the branch could not be made one commit: {e.text or e.kind}"]
     changed = fgit.changed(root, base, head)
     patterns = protected_patterns(cfg, backlog, root)
     hit = []
@@ -594,7 +812,8 @@ def build_next(item, result, ctx) -> dict:
                 "factory": {"build": {"at": store.iso(now), "run": run, "outcome": "blocked",
                                       "model": model,
                                       "blocked": copy.deepcopy(result["blocked"])},
-                            "review": {"since": store.iso(now), "reasons": ["build-blocked"]}},
+                            "review": {"since": store.iso(now), "reasons": ["build-blocked"]},
+                            "verify": None, "reviewed": None},
                 "events": [["build-blocked", {"run": run}]]}
     facts = _run_file(ctx["backlog_path"], run, FACTS_FILE)
     missing = [key for key in FACT_KEYS if key not in facts]

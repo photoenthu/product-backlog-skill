@@ -405,6 +405,19 @@ class ChangedTest(Project):
         big = self.commit(files={"big.txt": "x\n" * 3000})
         self.assertEqual(len(fgit.changed_lines(self.root, head, big, "big.txt")), 2000)
 
+    def test_changed_lines_says_when_it_was_cut(self):
+        base = self.commit(files={"a.txt": "a\n"})
+        head = self.commit(files={"a.txt": "b\n"})
+        self.assertEqual(fgit.changed_lines_cut(self.root, base, head, "a.txt"),
+                         (["-a", "+b"], False))
+        exact = self.commit(files={"a.txt": "x\n" * 1999})      # 1 removed, 1999 added
+        lines, cut = fgit.changed_lines_cut(self.root, head, exact, "a.txt")
+        self.assertEqual((len(lines), cut), (2000, False))
+        big = self.commit(files={"a.txt": "y\n" * 3000})
+        lines, cut = fgit.changed_lines_cut(self.root, exact, big, "a.txt")
+        self.assertEqual((len(lines), cut), (2000, True))
+        self.assertEqual(fgit.changed_lines(self.root, exact, big, "a.txt"), lines)
+
     def test_exists_in_and_show(self):
         head = self.commit(files={"dir/a.txt": "hello\n"})
         self.assertTrue(fgit.exists_in(self.root, head, "dir/a.txt"))

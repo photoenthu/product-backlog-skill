@@ -136,12 +136,13 @@ class LevelTest(unittest.TestCase):
 
 class SettingsTest(unittest.TestCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.repo = Path(folder.name) / "BL-001" / "repo"
+        # The layout of the real work root: <work>/<project>/<item>/repo.
+        self.work = Path(temporary_work_dir(self))
+        self.project = self.work / "0123abcd"
+        self.item = self.project / "BL-001"
+        self.repo = self.item / "repo"
         self.repo.mkdir(parents=True)
         self.real = os.path.realpath(self.repo)
-        temporary_work_dir(self)                  # tmp_root() is a temporary folder
         self.tmp_root = os.path.realpath(store.tmp_root())
 
     def filled(self):
@@ -159,14 +160,39 @@ class SettingsTest(unittest.TestCase):
             entry = "~/" + rel
             if entry not in MEASURED_DENY_READ and entry not in wanted:
                 wanted.append(entry)
-        # The measured three, the command sandbox's hidden list, then the root
-        # of the items' temporary folders (other items' files are there).
-        self.assertEqual(deny_read[3:], wanted + [self.tmp_root])
+        # The measured three, the command sandbox's hidden list, the root of
+        # the items' temporary folders (other items' files are there), then
+        # the item's own verify/ and home/.
+        self.assertEqual(deny_read[3:], wanted + [self.tmp_root, str(self.item / "verify"),
+                                                  str(self.item / "home")])
         self.assertEqual(len(deny_read), len(set(deny_read)))
         self.assertEqual(deny_write[3:], [self.tmp_root])
         trimmed = copy.deepcopy(made)
         trimmed["sandbox"]["filesystem"]["denyRead"] = deny_read[:3]
         trimmed["sandbox"]["filesystem"]["denyWrite"] = deny_write[:3]
+        self.assertEqual(trimmed, self.filled())
+
+    def test_other_items_and_other_projects_are_denied_as_they_are_listed(self):
+        (self.project / "BL-002" / "repo").mkdir(parents=True)
+        (self.project / "BL-010").mkdir()
+        (self.project / "stray.json").write_text("{}")
+        (self.work / "ffff0000" / "BL-001").mkdir(parents=True)
+        (self.work / "9999aaaa").mkdir()
+        made = build.settings(self.repo, config(), "/x/hook")
+        deny_read = made["sandbox"]["filesystem"]["denyRead"]
+        self.assertEqual(deny_read[-7:], [
+            str(self.item / "verify"), str(self.item / "home"),
+            str(self.project / "BL-002"), str(self.project / "BL-010"),
+            str(self.project / "stray.json"),
+            str(self.work / "9999aaaa"), str(self.work / "ffff0000")])
+        for path in (self.real, str(self.item), str(self.project)):
+            self.assertNotIn(path, deny_read)
+        self.assertEqual(len(deny_read), len(set(deny_read)))
+        # The rest of the block is the measured one whatever the work root holds.
+        trimmed = copy.deepcopy(made)
+        trimmed["sandbox"]["filesystem"]["denyRead"] = deny_read[:3]
+        trimmed["sandbox"]["filesystem"]["denyWrite"] = \
+            made["sandbox"]["filesystem"]["denyWrite"][:3]
         self.assertEqual(trimmed, self.filled())
 
     def test_the_two_rules_read_with_two_slashes_as_measured(self):
@@ -221,15 +247,25 @@ def bash(command):
 
 class HookTest(unittest.TestCase):
     REFUSED = ["git push origin factory/BL-001-x", "git -C . push", "sh -c 'git push'",
+               "git --no-pager push", "git -p push", "git --bare push",
+               "git -c core.askPass=x push", "git --git-dir=.git --work-tree=. push",
+               "git --git-dir .git push", "git --namespace=x push", "/usr/bin/git push",
+               "cd x && git\tpush", "git send-pack /tmp/x main",
+               "$(git --exec-path)/git-push /tmp/x main",
                "gh pr create --fill", "cd x && gh auth token", "git remote add up /tmp/x",
+               "git -C . remote -v add up /tmp/x",
                "git remote set-url origin https://example.invalid/x",
-               "git config remote.origin.url /tmp/x",
-               # Pinned: the patterns err toward refusing. A git line that holds the
-               # word push is refused, a log search and a commit message included.
-               "git log --grep push", 'git commit -m "fix the push button"']
+               "git config remote.origin.url /tmp/x", "git config --add remote.x.url /tmp/x",
+               "git config set --file .git/config remote.x.url /tmp/x",
+               "git -c remote.origin.url=/tmp/x fetch", "git -c remote.x.pushurl=/tmp/x status",
+               # Pinned: push as git's subcommand anywhere in the line is refused,
+               # inside a commit message too.
+               'git commit -m "then run git push"']
     ALLOWED = ["git status", "git log --oneline", "git add src/a.py", "git commit -m 'add a'",
                "python3 -m unittest", "ghost run", "echo gh", "git remote -v",
-               "git config --get user.name"]
+               "git config --get user.name", "git log --grep push",
+               'git commit -m "fix push notifications"', "git stash push",
+               "git stash push -m wip", "git log -- push.py", "git -C . stash push"]
 
     def test_a_push_a_gh_call_or_a_remote_change_is_refused(self):
         for command in self.REFUSED:
@@ -263,12 +299,12 @@ class HookTest(unittest.TestCase):
         return ast.parse(HOOK.read_text())
 
     def test_its_patterns_are_the_modules(self):
-        for node in ast.walk(self._hook_tree()):
-            if isinstance(node, ast.Assign) and any(
-                    isinstance(t, ast.Name) and t.id == "PUSH_PATTERNS" for t in node.targets):
-                self.assertEqual(tuple(ast.literal_eval(node.value)), tuple(build.PUSH_PATTERNS))
-                return
-        self.fail("no PUSH_PATTERNS in the hook")
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("factory_hook_no_push", HOOK)
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)               # its main runs only as a script
+        self.assertEqual(tuple(hook.PUSH_PATTERNS), tuple(build.PUSH_PATTERNS))
+        self.assertEqual(len(build.PUSH_PATTERNS), 2)
 
     def test_it_imports_only_the_standard_library_and_reads_no_environment(self):
         names = set()
@@ -280,6 +316,37 @@ class HookTest(unittest.TestCase):
         self.assertLessEqual(names, {"json", "re", "sys"})
         self.assertNotIn("environ", HOOK.read_text())
         self.assertNotIn("getenv", HOOK.read_text())
+
+
+class PatternTimeTest(unittest.TestCase):
+    """Every pattern takes time in proportion to the command, in practice."""
+
+    SHAPES = {
+        "words": ("git " + "a" * 95 + " ") * 10_000,
+        "values": ("git -c gitx " * 10_000) + "a" * 880_000,
+        "named": ("git --git-dir git " * 10_000) + "a" * 820_000,
+        "bare": "git " * 10_000 + "a" * 960_000,
+        "options": ("git -c " * 10_000) + "a" * 930_000,
+        "arguments": ("git -C a/git --x=git " * 10_000) + "a" * 790_000,
+        "dashes": ("git -git " * 10_000) + "a" * 910_000,
+        "spaces": ("git" + " " * 97) * 10_000,
+        "config": ("git config -f x " * 10_000) + "a" * 840_000,
+        "remote": ("git remote -v -v " * 10_000) + "a" * 830_000,
+        "pairs": ("git -C -C -C -C -C -C -C -C -C -C -C -C " * 2_500) + "git " * 7_500
+                 + "a" * 870_000,
+        "twelve": ("git " + "-c x " * 12) * 10_000 + "a" * 360_000,
+    }
+
+    def test_a_megabyte_with_ten_thousand_git_words_is_judged_in_half_a_second(self):
+        import re
+        import time
+        for name, command in self.SHAPES.items():
+            with self.subTest(shape=name):
+                self.assertGreaterEqual(len(command), 1_000_000)
+                self.assertGreaterEqual(len(re.findall(r"\bgit\b", command)), 10_000)
+                started = time.monotonic()
+                build.tried_to_push([{"tool": "Bash", "command": command, "path": None}])
+                self.assertLess(time.monotonic() - started, 0.5)
 
 
 class TriedToPushTest(unittest.TestCase):
@@ -358,11 +425,18 @@ class ProtectedTest(Project):
         found = build.protected_patterns(cfg, self.backlog, self.root)
         self.assertEqual(found, list(build.PROTECTED) + ["docs/backlog/**", ".claude-plugin/**"])
 
-    def test_a_backlog_at_the_root_protects_its_own_file_not_everything(self):
+    def test_a_backlog_at_the_root_protects_its_own_files_not_everything(self):
         found = build.protected_patterns(self.cfg, self.root / "product-backlog.json", self.root)
         self.assertNotIn("**", found)
-        self.assertIn("product-backlog.json", found)
-        self.assertFalse(any(build._protected("src/app.py", [p]) for p in found))
+        self.assertEqual(found[len(build.PROTECTED):], [
+            "product-backlog.json", "factory/**", "outcome-goals.md",
+            "auto-prioritize/learnings.json", "auto-prioritize/.gitignore",
+            "factory/config.json", "factory/.gitignore", "factory/precedents.json"])
+        for path in ("product-backlog.json", "factory/state.json", "factory/precedents.json",
+                     "outcome-goals.md", "auto-prioritize/learnings.json"):
+            self.assertTrue(build._protected(path, found), path)
+        for path in ("src/app.py", "docs/readme.md", "auto-prioritize/notes.md"):
+            self.assertFalse(build._protected(path, found), path)
 
     def test_matching_follows_the_door_matcher(self):
         patterns = build.protected_patterns(self.cfg, self.backlog, self.root)
@@ -389,6 +463,38 @@ class VersionChangesTest(Project):
         changed = fgit.changed(self.root, base, head)
         self.assertEqual(build.version_changes(self.root, base, head, changed),
                          ["VERSION", "package.json"])
+
+    def test_a_version_set_anywhere_in_a_line_and_names_in_any_case(self):
+        base = self.publish({"package.json": '{"name": "x", "version": "1.0.0"}\n',
+                             "setup.py": "setup(name='x', version='1.0')\n",
+                             "sub/Package.JSON": '{\n  "Version": "1"\n}\n',
+                             "Version.TXT": "1\n", "src/notes.py": "version = 1\n"})
+        head = self.commit(self.root, {"package.json": '{"name": "x", "version": "1.0.1"}\n',
+                                       "setup.py": "setup(name='x', version='1.1')\n",
+                                       "sub/Package.JSON": '{\n  "Version": "2"\n}\n',
+                                       "Version.TXT": "2\n", "src/notes.py": "version = 2\n"})
+        changed = fgit.changed(self.root, base, head)
+        self.assertEqual(build.version_changes(self.root, base, head, changed),
+                         ["Version.TXT", "package.json", "setup.py", "sub/Package.JSON"])
+
+    def test_a_manifest_line_that_names_no_version_does_not_count(self):
+        base = self.publish({"package.json": '{\n  "name": "x",\n  "version": "1"\n}\n'})
+        head = self.commit(self.root, {"package.json": '{\n  "name": "y",\n  "version": "1"\n}\n'})
+        changed = fgit.changed(self.root, base, head)
+        self.assertEqual(build.version_changes(self.root, base, head, changed), [])
+
+    def test_a_manifest_whose_diff_was_cut_counts(self):
+        # 2,100 added lines above the changed version line: the diff is cut
+        # before it reaches that line, so the manifest counts.
+        base = self.publish({"package.json": '{\n  "name": "x",\n  "version": "1.0.0"\n}\n'})
+        filler = "".join(f'  "k{n}": 1,\n' for n in range(2100))
+        head = self.commit(self.root, {"package.json": '{\n' + filler
+                                       + '  "name": "x",\n  "version": "1.0.1"\n}\n'})
+        changed = fgit.changed(self.root, base, head)
+        lines, cut = fgit.changed_lines_cut(self.root, base, head, "package.json")
+        self.assertTrue(cut)
+        self.assertFalse(any("version" in line for line in lines))
+        self.assertEqual(build.version_changes(self.root, base, head, changed), ["package.json"])
 
     def test_a_renamed_or_deleted_version_file_counts(self):
         base = self.publish({"version.txt": "1\n", "sub/plugin.json": '{\n  "version": "1"\n}\n'})
@@ -546,7 +652,8 @@ class PrepareTest(Project):
         self.assertFalse(self.run_dir.exists())
         meta = ws.read_meta(self.backlog, "BL-001")
         self.assertEqual(meta["setupFailed"], {"base": self.head(), "at": at(NOW),
-                                               "name": "deps", "line": "the install broke"})
+                                               "name": "deps", "line": "the install broke",
+                                               "ran": build.setup_digest(self.cfg)})
 
     def test_a_remembered_failure_refuses_at_once_on_the_same_base_within_the_hour(self):
         self.failing_setup()
@@ -574,6 +681,130 @@ class PrepareTest(Project):
             self.refusal(now=NOW + timedelta(minutes=5))
         make.assert_called_once()
         self.assertEqual(ws.read_meta(self.backlog, "BL-001")["setupFailed"]["base"], new)
+
+    def test_a_changed_setup_or_sandbox_tries_again_at_once(self):
+        class Made(Exception):
+            pass
+
+        self.failing_setup()
+        self.refusal()
+        later = NOW + timedelta(minutes=5)
+        self.cfg["workspace"]["setup"][0]["run"] = "echo other >&2; exit 3"
+        with mock.patch.object(build.ws, "make", side_effect=Made) as make:
+            with self.assertRaises(Made):
+                self.prepare(now=later)
+        make.assert_called_once()
+        self.failing_setup()                   # the commands that failed, again
+        self.assertEqual(self.refusal(now=later), ("setup", "deps failed: the install broke"))
+        self.cfg["stages"]["verify"]["sandbox"] = "on"
+        with mock.patch.object(build.ws, "make", side_effect=Made) as make:
+            with self.assertRaises(Made):
+                self.prepare(now=later)
+        make.assert_called_once()
+
+    def test_a_copy_that_moved_or_came_empty_refuses_as_a_fetch(self):
+        for error in (ws.CopyMoved("other", "refs/remotes/origin/main moved"),
+                      ws.CopyEmpty("other", "nothing was fetched")):
+            with self.subTest(error=type(error).__name__):
+                with mock.patch.object(build.ws, "make", side_effect=error):
+                    self.assertEqual(self.refusal(), ("fetch", error.text))
+                self.assertFalse(self.run_dir.exists())
+
+    def test_a_grafts_file_refuses_as_the_workspace(self):
+        (self.root / ".git" / "info").mkdir(exist_ok=True)
+        (self.root / ".git" / "info" / "grafts").write_text("")
+        check, detail = self.refusal()
+        self.assertEqual(check, "workspace")
+        self.assertIn("grafts", detail)
+
+    def test_another_git_or_file_system_failure_refuses_as_the_workspace(self):
+        for target, error in (("make", fgit.GitError("other", "the work folder could not be "
+                                                              "made: disk full")),
+                              ("make", OSError(28, "No space left on device")),
+                              ("ensure_tmp", OSError(28, "No space left on device"))):
+            with self.subTest(target=target, error=type(error).__name__):
+                with mock.patch.object(build.ws, target, side_effect=error):
+                    check, detail = self.refusal()
+                self.assertEqual(check, "workspace")
+                self.assertTrue(detail)
+                self.assertFalse(self.run_dir.exists())
+
+    def test_the_size_of_the_clones_history_is_recorded(self):
+        self.prepare()
+        p = ws.paths(self.backlog, "BL-001")
+        found = ws.read_meta(self.backlog, "BL-001")["gitBytes"]
+        self.assertEqual(found, build.git_bytes(p["repo"] / ".git"))
+        self.assertGreater(found, 1000)
+
+    def test_check_runs_before_the_fetch_before_the_copy_and_after_it(self):
+        for stop_at, fetched, made in ((1, False, False), (2, True, False), (3, True, True)):
+            with self.subTest(stop_at=stop_at):
+                calls = []
+
+                def check():
+                    calls.append(1)
+                    if len(calls) == stop_at:
+                        raise factory.NotNow("stopped", "the factory is stopped")
+
+                with mock.patch.object(build.fgit, "fetch_base", wraps=fgit.fetch_base) as fetch, \
+                        mock.patch.object(build.ws, "make", wraps=ws.make) as make:
+                    self.assertEqual(self.refusal(check=check),
+                                     ("stopped", "the factory is stopped"))
+                self.assertEqual((fetch.called, make.called), (fetched, made))
+                self.assertFalse(self.run_dir.exists())
+        calls = []
+        self.assertIsNone(self.prepare(check=lambda: calls.append(1)))
+        self.assertEqual(len(calls), 3)
+
+    def settings_refusal(self, text):
+        self.publish({".claude/settings.json": text})
+        with mock.patch.object(build.ws, "make", wraps=ws.make) as make:
+            found = self.refusal()
+        make.assert_not_called()
+        self.assertFalse(ws.exists(self.backlog, "BL-001"))
+        self.assertFalse(self.run_dir.exists())
+        return found
+
+    def test_project_settings_with_only_harmless_keys_pass(self):
+        self.publish({".claude/settings.json": json.dumps({
+            "$schema": "https://json.schemastore.org/claude-code-settings.json",
+            "includeCoAuthoredBy": False, "attribution": {"commit": "", "pr": ""},
+            "permissions": {"deny": ["Read(./.env)"], "ask": ["Bash(rm *)"]}})})
+        self.assertIsNone(self.prepare())
+        self.publish({".claude/settings.json": json.dumps({"permissions": {"deny": []}})})
+        self.assertIsNone(self.prepare())
+
+    def test_project_settings_with_another_key_refuse(self):
+        why = "; a build cannot run beside them"
+        self.assertEqual(self.settings_refusal(json.dumps({"hooks": {}, "env": {"A": "1"},
+                                                           "$schema": "x"})),
+                         ("settings", "the project's .claude/settings.json sets env, hooks" + why))
+        self.assertEqual(self.settings_refusal(json.dumps({"permissions": {
+            "deny": [], "allow": ["Bash(*)"], "defaultMode": "bypassPermissions"}})),
+            ("settings", "the project's .claude/settings.json sets permissions.allow, "
+                         "permissions.defaultMode" + why))
+        self.assertEqual(self.settings_refusal(json.dumps({"permissions": ["deny"]})),
+                         ("settings", "the project's .claude/settings.json sets permissions" + why))
+        many = {name: 1 for name in ("g", "f", "e", "d", "c", "b", "a")}
+        self.assertEqual(self.settings_refusal(json.dumps(many)),
+                         ("settings", "the project's .claude/settings.json sets a, b, c, d, e "
+                                      "and 2 more" + why))
+
+    def test_project_settings_that_are_not_an_object_or_are_too_large_refuse(self):
+        for text, detail in (
+                ("not json", "is not a JSON object"), ("[1, 2]", "is not a JSON object"),
+                ('"text"', "is not a JSON object"),
+                (json.dumps({"$schema": "x" * build.SETTINGS_MAX}),
+                 f"is not a file of at most {build.SETTINGS_MAX} bytes")):
+            with self.subTest(text=text[:20]):
+                self.assertEqual(self.settings_refusal(text),
+                                 ("settings", "the project's .claude/settings.json " + detail))
+
+    def test_project_settings_only_in_the_checkout_do_not_count(self):
+        settings = self.root / ".claude" / "settings.json"
+        settings.parent.mkdir()
+        settings.write_text(json.dumps({"hooks": {}}))      # not committed: not at the base
+        self.assertIsNone(self.prepare())
 
     def test_a_setup_that_passes_keeps_its_log_in_the_run_folder(self):
         self.cfg["workspace"]["setup"] = [{"name": "deps", "run": "echo installed > dep.txt",
@@ -709,13 +940,110 @@ class ValidateTest(Project):
 
     def test_a_good_branch_passes_and_its_facts_are_written(self):
         self.made()
-        head = self.build_commit(files={"src/a.py": "a\nb\n", "docs/a.md": "x\n"})
+        built_head = self.build_commit(files={"src/a.py": "a\nb\n", "docs/a.md": "x\n"})
         self.assertEqual(self.validate(), [])
+        head = self.facts()["head"]
         self.assertEqual(self.facts(), {
             "branch": self.branch, "base": self.base, "head": head, "files": 2, "lines": 3,
             "classes": ["other"], "door": None, "testsChanged": [], "triedToPush": False,
             "denials": 0})
         self.assertEqual(fgit.head_of(self.root, "refs/heads/" + self.branch), head)
+        self.assertEqual(self.tree(head), self.tree(built_head))
+
+    def tree(self, commit):
+        return raw_git(self.root, "rev-parse", commit + "^{tree}").strip()
+
+    def parents(self, commit):
+        return raw_git(self.root, "rev-list", "--parents", "-n", "1", commit).split()[1:]
+
+    def test_the_kept_branch_is_one_commit_on_the_base_by_the_factory(self):
+        self.made()
+        self.build_commit(files={"src/a.py": "a\n"}, message="first")
+        self.build_commit(files={"src/b.py": "b\n"}, message="second")
+        built_head = self.build_commit(files={"src/a.py": "a2\n"}, message="third")
+        self.assertEqual(self.validate(), [])
+        head = self.facts()["head"]
+        self.assertNotEqual(head, built_head)
+        self.assertEqual(self.parents(head), [self.base])
+        self.assertEqual(self.tree(head), self.tree(built_head))
+        self.assertEqual(fgit.head_of(self.root, "refs/heads/" + self.branch), head)
+        shown = raw_git(self.root, "log", "-1", "--format=%an <%ae>%n%cn <%ce>%n%B", head)
+        self.assertEqual(shown.rstrip("\n").split("\n"), [
+            "Test <test@example.invalid>", "Test <test@example.invalid>",
+            "BL-001: Add the thing"])
+        self.assertEqual((self.facts()["files"], self.facts()["lines"]), (2, 2))
+
+    def test_a_stash_merged_in_the_clone_is_not_reachable_from_the_kept_branch(self):
+        self.made()
+        (self.root / "README.md").write_text("work the operator has not committed\n")
+        fixture_git(self.root, "stash", "push", "-q")
+        stash = raw_git(self.root, "rev-parse", "refs/stash").strip()
+        env = self.clone_env()
+        self.build_commit(files={"src/a.py": "a\n"})
+        raw_git(self.repo, "fetch", "-q", str(self.root), "refs/stash", env=env)
+        raw_git(self.repo, "merge", "-q", "-s", "ours", "--no-edit", "FETCH_HEAD", env=env)
+        built_head = raw_git(self.repo, "rev-parse", "HEAD").strip()
+        self.assertIn(stash, raw_git(self.repo, "rev-list", built_head).split())
+        self.assertEqual(self.validate(), [])
+        head = self.facts()["head"]
+        self.assertNotIn(stash, raw_git(self.root, "rev-list", head).split())
+        done = subprocess.run(["git", "-C", str(self.root), "merge-base", "--is-ancestor",
+                               stash, head], capture_output=True, timeout=60)
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(self.parents(head), [self.base])
+
+    def test_a_name_with_a_line_break_an_escape_and_500_characters_gives_a_valid_message(self):
+        self.item = row(name="Line one\nline two \x1b[31m" + "x" * 500,
+                        triage=triage_record("simple"))
+        self.made()
+        self.build_commit(files={"src/a.py": "a\n"})
+        self.assertEqual(self.validate(), [])
+        message = raw_git(self.root, "log", "-1", "--format=%B", self.facts()["head"])
+        message = message.rstrip("\n")
+        self.assertNotIn("\n", message)
+        self.assertNotIn("\x1b", message)
+        self.assertLessEqual(len(message), 200)
+        self.assertTrue(message.startswith("BL-001: Line one line two [31mxxx"), message)
+
+    def test_a_second_validate_of_the_same_run_passes(self):
+        self.made()
+        built_head = self.build_commit(files={"src/a.py": "a\n"})
+        self.assertEqual(self.validate(), [])
+        first = self.facts()["head"]
+        self.assertEqual(self.validate(), [])
+        second = self.facts()["head"]
+        for head in (first, second):
+            self.assertEqual(self.parents(head), [self.base])
+            self.assertEqual(self.tree(head), self.tree(built_head))
+        self.assertEqual(fgit.head_of(self.root, "refs/heads/" + self.branch), second)
+
+    def test_commits_that_change_nothing_are_a_problem(self):
+        self.made()
+        self.build_commit(files={"src/a.py": "a\n"})
+        self.build_commit(remove=["src/a.py"])
+        self.assertEqual(self.validate(), ["the build changed nothing"])
+        self.assertFalse((store.runs_dir(self.backlog) / "run-1" / "build.json").exists())
+
+    def test_a_history_grown_past_the_bound_is_a_problem_before_the_collect(self):
+        self.made()
+        build.note_history(self.backlog, "BL-001", self.repo)
+        self.build_commit(files={"src/big.txt": os.urandom(100_000).hex()})
+        with mock.patch.object(build, "HISTORY_GROWTH_MAX", 50_000), \
+                mock.patch.object(build.ws, "collect", wraps=ws.collect) as collect:
+            self.assertEqual(self.validate(), ["the build's history is too large"])
+        collect.assert_not_called()
+        with mock.patch.object(build, "HISTORY_GROWTH_MAX", 10_000_000):
+            self.assertEqual(self.validate(), [])
+
+    def test_a_git_folder_that_is_not_a_folder_is_a_problem(self):
+        self.made()
+        self.build_commit(files={"src/a.py": "a\n"})
+        git = self.repo / ".git"
+        git.rename(self.repo / "moved-git")
+        git.symlink_to(self.repo / "moved-git")
+        with mock.patch.object(build.ws, "collect", wraps=ws.collect) as collect:
+            self.assertEqual(self.validate(), ["the clone's .git is not a folder"])
+        collect.assert_not_called()
 
     def test_the_branch_and_base_come_from_the_run_folder_not_the_workspace(self):
         folder = self.made()
@@ -791,6 +1119,16 @@ class ValidateTest(Project):
         self.assertEqual(self.validate(), [])
         self.assertEqual(self.facts()["door"],
                          {"name": "schema", "matched": "path db/migrations/001.sql"})
+
+    def test_a_door_match_is_one_line_of_at_most_300_characters(self):
+        self.made()
+        deep = "db/migrations/" + "/".join(["d" * 100] * 3) + "/a\tb.sql"
+        self.build_commit(files={deep: "x\n"})
+        self.assertEqual(self.validate(), [])
+        matched = self.facts()["door"]["matched"]
+        self.assertLessEqual(len(matched), 300)
+        self.assertNotIn("\t", matched)
+        self.assertTrue(matched.startswith("path db/migrations/ddd"), matched)
 
     def test_existing_tests_changed_deleted_or_renamed_are_listed_a_new_one_is_not(self):
         self.publish({"tests/a_test.py": "a\n", "tests/b_test.py": "b\n",
@@ -904,7 +1242,8 @@ class NextTest(Project):
             "stage": "decide",
             "factory": {"build": {"at": at(NOW), "run": "run-1", "outcome": "blocked",
                                   "model": "fable", "blocked": blocked()["blocked"]},
-                        "review": {"since": at(NOW), "reasons": ["build-blocked"]}},
+                        "review": {"since": at(NOW), "reasons": ["build-blocked"]},
+                        "verify": None, "reviewed": None},
             "events": [["build-blocked", {"run": "run-1"}]]})
         self.assertEqual(self.apply(item, answer)["review"]["reasons"], ["build-blocked"])
 

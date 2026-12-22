@@ -516,6 +516,12 @@ def diff_text(root, base, head, limit) -> str | None:
 def changed_lines(root, base, head, path) -> list:
     """The added and removed lines (with their + or -) of `path`'s diff from
     `base` to `head`, at most CHANGED_LINES_MAX."""
+    return changed_lines_cut(root, base, head, path)[0]
+
+
+def changed_lines_cut(root, base, head, path) -> tuple:
+    """(changed_lines, cut): `cut` is True when the diff held more added and
+    removed lines than CHANGED_LINES_MAX, so the list is not all of them."""
     args = ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
             "--end-of-options", _commit_arg(base), _commit_arg(head), "--", check_path(path)]
 
@@ -528,10 +534,10 @@ def changed_lines(root, base, head, path) -> list:
             elif line.startswith("diff --git"):
                 in_hunk = False
             elif in_hunk and line[:1] in ("+", "-"):
-                out.append(line)
                 if len(out) >= CHANGED_LINES_MAX:
-                    return out, True
-        return out, False
+                    return (out, True), True
+                out.append(line)
+        return (out, False), False
     return _stream(root, args, 30, take)
 
 
