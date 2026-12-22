@@ -997,19 +997,19 @@ def _fold(name) -> str:
     return unicodedata.normalize("NFC", name).casefold()
 
 
-def _variant(names, wanted, folder):
+def _variant(names, wanted, folder, where="the base"):
     """The first of `names` that is not one of `wanted` but folds to one of
-    them, as a refusal, else None."""
+    them, as a refusal naming the commit as `where`, else None."""
     folded = {_fold(w) for w in wanted}
     for name in names:
         if name not in wanted and _fold(name) in folded:
             shown = store.one_line(folder + name, 200)
-            return (f"the base holds {shown}, which a disk that ignores case reads as a settings "
+            return (f"{where} holds {shown}, which a disk that ignores case reads as a settings "
                     f"name: rename it, {SETTINGS_EXIT}")
     return None
 
 
-def base_settings(root, base):
+def base_settings(root, base, where="the base"):
     """(problem, settings) of the project's committed settings at `base`:
     `problem` why a build cannot run beside them, or None; `settings`
     {".claude": whether it is there, path: its bytes or None} for each of
@@ -1024,21 +1024,24 @@ def base_settings(root, base):
     so a .claude that is not a real folder, or a settings file that is not a
     regular file, is refused before its text is read. Then each of
     SETTINGS_FILES may hold only SETTINGS_HARMLESS, with values of the kind
-    Claude Code expects. factory_git.GitError when git cannot read them."""
+    Claude Code expects. A refusal names the commit as `where` (the review
+    checks the build's head the same way). factory_git.GitError when git
+    cannot read them."""
     settings = {".claude": False}
     settings.update({path: None for path in SETTINGS_FILES})
-    problem = _variant(fgit.names(root, base), (".claude",), "")
+    problem = _variant(fgit.names(root, base), (".claude",), "", where)
     if problem is not None:
         return problem, settings
     mode = fgit.mode_of(root, base, ".claude")
     if mode is None:
         return None, settings
     if mode != "040000":
-        return (f"the project's .claude is {_MODES.get(mode, 'not a folder')} at the base, and "
+        return (f"the project's .claude is {_MODES.get(mode, 'not a folder')} at {where}, and "
                 f"a build cannot run beside settings it cannot read: make it a plain folder, "
                 f"{SETTINGS_EXIT}"), settings
     settings[".claude"] = True
-    problem = _variant(fgit.names(root, base, ".claude"), _SETTINGS_NAMES[1:], ".claude/")
+    problem = _variant(fgit.names(root, base, ".claude"), _SETTINGS_NAMES[1:], ".claude/",
+                       where)
     if problem is not None:
         return problem, settings
     for path in SETTINGS_FILES:
@@ -1046,7 +1049,7 @@ def base_settings(root, base):
         if mode is None:
             continue
         if mode not in ("100644", "100755"):
-            return (f"the project's {path} is {_MODES.get(mode, 'not a file')} at the base, and "
+            return (f"the project's {path} is {_MODES.get(mode, 'not a file')} at {where}, and "
                     f"a build cannot run beside settings it cannot read: make it a plain file, "
                     f"{SETTINGS_EXIT}"), settings
         data = fgit.show(root, base, path, SETTINGS_MAX)
@@ -1057,9 +1060,9 @@ def base_settings(root, base):
     return None, settings
 
 
-def settings_problem(root, base):
+def settings_problem(root, base, where="the base"):
     """base_settings' problem alone."""
-    return base_settings(root, base)[0]
+    return base_settings(root, base, where)[0]
 
 
 def _read_plain(path: Path, most: int):

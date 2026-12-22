@@ -1063,6 +1063,27 @@ class NewPassTest(Project):
         self.assertEqual(len(stop), 1)                    # before the first entry went
         self.assertTrue((self.p["verify"] / "x3").is_dir())
 
+    def test_a_token_chosen_before_is_used_and_must_be_fresh(self):
+        token = ws.new_token()
+        named = ws.pass_paths(self.backlog, "BL-001", token)
+        self.assertEqual(set(named), {"token", "dir", "checkout", "home", "tmp"})
+        self.assertFalse(os.path.lexists(named["dir"]))
+        folders = ws.new_pass(self.backlog, item(), self.head, token=token)
+        self.assertEqual(folders["token"], token)
+        for key in ("dir", "checkout", "home", "tmp"):
+            self.assertEqual(folders[key], named[key])
+        self.assertEqual((folders["checkout"] / "tests" / "test_a.py").read_text(),
+                         "a, weakened\n")
+        # The same token again: its folder is removed with the earlier passes,
+        # but a name a profile named is never made twice.
+        with mock.patch.object(ws, "clear_passes", return_value=[]):
+            with self.assertRaises(fgit.GitError):
+                ws.new_pass(self.backlog, item(), self.head, token=token)
+        with self.assertRaises(ValueError):
+            ws.new_pass(self.backlog, item(), self.head, token="not-a-token")
+        with self.assertRaises(ValueError):
+            ws.pass_paths(self.backlog, "BL-001", "../x")
+
     def test_a_link_at_verify_is_unlinked_never_followed(self):
         self.p["verify"].symlink_to(self.outside)
         folders = ws.new_pass(self.backlog, item(), self.head)

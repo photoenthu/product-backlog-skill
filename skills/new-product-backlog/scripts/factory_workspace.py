@@ -8,7 +8,8 @@
             copy's history (hold), <16 hex>/, removed after;
   verify/   one folder per verification pass, <token>/ (a fresh random
             name), holding checkout/ (a checkout made by code) and home/
-            (the pass's HOME);
+            (the pass's HOME); the review's checkout is made the same way
+            (a pass whose home and TMPDIR nothing uses);
   meta.json {"item", "branch", "base", "madeAt", "token"}, written by make
             ("token" names the attempt's folder under build/);
 
@@ -211,6 +212,18 @@ def attempt_paths(backlog_path, item_id, token) -> dict:
     folder = paths(backlog_path, item_id)["build"] / token
     return {"token": token, "dir": folder, "repo": folder / "repo", "home": folder / "home",
             "tmp": _token_tmp(backlog_path, item_id, token)}
+
+
+def pass_paths(backlog_path, item_id, token) -> dict:
+    """{"token", "dir", "checkout", "home", "tmp"} of the verification pass
+    `token`: <item>/verify/<token>/ with checkout/ and home/ in it, and its
+    TMPDIR (_token_tmp). Paths only: new_pass makes them. A stage whose spec
+    must name the checkout before it exists (the review) chooses the token
+    there and hands it to new_pass. ValueError for a token that is not one."""
+    check_token(token)
+    folder = paths(backlog_path, item_id)["verify"] / token
+    return {"token": token, "dir": folder, "checkout": folder / "checkout",
+            "home": folder / "home", "tmp": _token_tmp(backlog_path, item_id, token)}
 
 
 def _owned_folder(path: Path, mode=None) -> None:
@@ -880,12 +893,14 @@ def _new_folder(path: Path) -> Path:
 
 
 def new_pass(backlog_path, item, commit, *, base=None, files=(), deadline=None,
-             check=None, found=None) -> dict:
+             check=None, found=None, token=None) -> dict:
     """The folders of a new verification pass, with `commit` checked out:
     {"token", "dir", "checkout", "home", "tmp", "leftovers"}.
 
     This is the one way to make a checkout of built code. Its folders are
-    made under a fresh random token, each with a plain mkdir (mode 0700)
+    made under a fresh random token (new_token, or `token` when the caller
+    chose one with new_token first: the review's spec names the checkout
+    before it is made), each with a plain mkdir (mode 0700)
     that fails if the name exists: <item>/verify/<token>/checkout and
     <item>/verify/<token>/home, and <tmp root>/<12 hex>.<token>/t (nested,
     so the TMPDIR's parent is not a write folder: once it is removed, a
@@ -914,11 +929,15 @@ def new_pass(backlog_path, item, commit, *, base=None, files=(), deadline=None,
     failures included, and an item folder that is not a real folder
     directly under the project's work root), ValueError for a commit or a
     base that is not one, a path in `files` that is not a plain relative
-    path, or a branch recorded on the row that is not a factory/ branch."""
+    path, a token that is not one, or a branch recorded on the row that is
+    not a factory/ branch. A token whose folder exists after the earlier
+    passes were removed is a GitError (a name is never made twice)."""
     if not (isinstance(commit, str) and _HEX40.fullmatch(commit)):
         raise ValueError(f"not a commit: {commit!r}")
     if base is not None and not (isinstance(base, str) and _HEX40.fullmatch(base)):
         raise ValueError(f"not a commit: {base!r}")
+    if token is not None:
+        check_token(token)
     files = [fgit.check_path(f) for f in files]
     item_id = item["id"]
     p = paths(backlog_path, item_id)
@@ -931,7 +950,7 @@ def new_pass(backlog_path, item, commit, *, base=None, files=(), deadline=None,
         leftovers = clear_passes(backlog_path, item_id, deadline, check)
         if found is not None:
             found.extend(leftovers)
-        token = new_token()
+        token = new_token() if token is None else token
         folder, home, tmp = _fresh_folders(backlog_path, item_id, p["verify"], token)
     except (OSError, RuntimeError) as e:
         raise _as_git_error("the pass's folders could not be made", e) from None

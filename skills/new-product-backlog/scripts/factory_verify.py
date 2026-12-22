@@ -170,6 +170,27 @@ def _head(item):
     return head
 
 
+def branch_at(root, item, head) -> str:
+    """The item's branch, once the main repository at `root` shows that
+    `head` is one of its commits and that the branch is there and at it.
+    core.BacklogError (a failed attempt) otherwise. The review checks the
+    build's head the same way."""
+    try:
+        branch = fgit.check_factory_branch(ws.branch_name(item))
+    except ValueError as e:
+        raise core.BacklogError(f"the item's branch cannot be used: {fgit.clean(e)}") from None
+    if fgit.head_of(root, head) != head:
+        raise core.BacklogError(f"the build's head {head[:12]} is not a commit of the main "
+                                "repository")
+    tip = fgit.head_of(root, "refs/heads/" + branch)
+    if tip is None:
+        raise core.BacklogError(f"the branch {branch} is not in the main repository")
+    if tip != head:
+        raise core.BacklogError(f"the branch {branch} is at {tip[:12]}, not the build's head "
+                                f"{head[:12]}")
+    return branch
+
+
 def verify_prepare(item, cfg, ctx) -> None:
     """Refuse the tick (NotNow, never an attempt) when no verification
     command is set ("verify"), when the sandbox is `on` and cannot be
@@ -191,19 +212,7 @@ def verify_prepare(item, cfg, ctx) -> None:
             raise NotNow("sandbox", fgit.clean(problem, build.DETAIL_MAX))
     head = _head(item)
     root = ctx["root"]
-    try:
-        branch = fgit.check_factory_branch(ws.branch_name(item))
-    except ValueError as e:
-        raise core.BacklogError(f"the item's branch cannot be used: {fgit.clean(e)}") from None
-    if fgit.head_of(root, head) != head:
-        raise core.BacklogError(f"the build's head {head[:12]} is not a commit of the main "
-                                "repository")
-    tip = fgit.head_of(root, "refs/heads/" + branch)
-    if tip is None:
-        raise core.BacklogError(f"the branch {branch} is not in the main repository")
-    if tip != head:
-        raise core.BacklogError(f"the branch {branch} is at {tip[:12]}, not the build's head "
-                                f"{head[:12]}")
+    branch_at(root, item, head)
     try:
         problem = ws.root_problem(ctx["backlog_path"], root, "verify")
         if problem is None:             # checked first: a relative root is never made

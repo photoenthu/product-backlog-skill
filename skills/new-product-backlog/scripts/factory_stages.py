@@ -1542,6 +1542,11 @@ import factory_build  # noqa: E402,F401
 
 import factory_verify  # noqa: E402,F401
 
+# The review stage, a read-only run, likewise in its own module, which
+# registers STAGES["review"] when it loads.
+
+import factory_review  # noqa: E402,F401
+
 TRIAGE_NAMES = ("TRIAGE_SCHEMA", "triage_input", "route", "place_after_triage")
 
 
