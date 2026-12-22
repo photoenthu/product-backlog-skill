@@ -2306,17 +2306,19 @@ class FactoryDoctorBuildCliTest(unittest.TestCase):
         cfg["stages"]["verify"]["commands"] = [{"name": "tests", "run": "pbf-no-such-tool",
                                                 "timeoutSeconds": 60}]
         factory_store.save_config(self.path, cfg)
+        # A passing probe, so that the login line passes and the job line is
+        # what decides the exit code.
+        state = factory_store.load_state(self.path)
+        state["probe"] = {"at": "2026-12-22T08:00:00Z", "ok": True}
+        factory_store.save_state(self.path, state)
         self.home = scratch / "home"
         self.claude = scratch / "claude"
         self.claude.write_text("")
+        self.scratch = scratch
         script = self.root / "tools" / "backlog.py"
         script.parent.mkdir()
         script.write_text("")
-        target = factory_install.plist_path(self.path, self.home)
-        target.parent.mkdir(parents=True)
-        target.write_bytes(__import__("plistlib").dumps(factory_install.plist(
-            self.path, script=str(script), python=sys.executable, claude=str(self.claude))))
-        factory_install._write_launcher()
+        self.install_job(script)
 
         def run(argv, **kwargs):
             out = "2.1.400 (Claude Code)\n" if argv[-1] == "--version" else ""
@@ -2331,16 +2333,35 @@ class FactoryDoctorBuildCliTest(unittest.TestCase):
         doctor.start()
         self.addCleanup(doctor.stop)
 
-    def test_a_failing_job_line_makes_doctor_exit_1_and_a_note_is_marked(self):
+    def install_job(self, script):
+        import factory_install
+        target = factory_install.plist_path(self.path, self.home)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(__import__("plistlib").dumps(factory_install.plist(
+            self.path, script=str(script), python=sys.executable, claude=str(self.claude))))
+        factory_install._write_launcher()
+
+    def doctor(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             code = backlog.main(["factory", "doctor", str(self.path)])
+        return code, out.getvalue().splitlines()
+
+    def test_a_failing_job_line_makes_doctor_exit_1_and_a_note_is_marked(self):
+        code, lines = self.doctor()
         self.assertEqual(code, 1)
-        lines = out.getvalue().splitlines()
-        job = [line for line in lines if line.startswith(("FAIL job:", "ok   job:"))]
-        self.assertEqual(job, ["FAIL job: this job runs code its own builds change "
-                               "(tools/backlog.py in this repository): install it from a "
-                               "separate clone or the plugin cache; ProcessType Standard"])
+        self.assertEqual([line for line in lines if line.startswith("FAIL")],
+                         ["FAIL job: this job runs code its own builds change "
+                          "(tools/backlog.py in this repository): install it from a "
+                          "separate clone or the plugin cache; ProcessType Standard"])
+        # The same job installed from a copy outside the repository: exit 0.
+        outside = self.scratch / "elsewhere" / "backlog.py"
+        outside.parent.mkdir()
+        outside.write_text("")
+        self.install_job(outside)
+        code, again = self.doctor()
+        self.assertEqual([line for line in again if line.startswith("FAIL")], [])
+        self.assertEqual(code, 0)
         sandbox, = [line for line in lines if " sandbox: " in line]
         self.assertTrue(sandbox.startswith("note sandbox: sandbox-exec applies a profile"),
                         sandbox)

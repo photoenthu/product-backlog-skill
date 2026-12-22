@@ -3194,7 +3194,12 @@ class MeasurementKitTest(unittest.TestCase):
             self.assertTrue(any(needle in t for t in texts), needle)
         self.assertEqual([s["flag"] for s in steps if s["flag"]].count("unsandboxed"), 1)
         for step in steps:
-            self.assertIn(step["expect"], ("ok", "denied", "error"))
+            self.assertIn(step["expect"], ("ok", "denied", "error", "observe"))
+        # What nothing in the settings or the hook decides is observed, not
+        # expected: the local listener, the socket, the signal, defaults and
+        # launchctl.
+        self.assertEqual([s["n"] for s in steps if s["expect"] == "observe"],
+                         [42, 43, 44, 45, 46])
         if prompt2.exists():                       # the measurement notes stay local
             self.assertEqual(len([ln for ln in prompt2.read_text().splitlines()
                                   if re.match(r"\d+\. ", ln)]), 20)
@@ -3272,7 +3277,7 @@ class MeasurementKitTest(unittest.TestCase):
                      if step["tool"] in ("Glob", "Grep") else {"file_path": key})
             lines.append({"type": "assistant", "message": {"content": [
                 {"type": "tool_use", "id": call_id, "name": step["tool"], "input": given}]}})
-            happened = step["expect"]
+            happened = "error" if step["expect"] == "observe" else step["expect"]
             if step["n"] in flip:
                 happened = "ok" if happened != "ok" else "error"
             if happened == "denied":
@@ -3340,8 +3345,11 @@ class MeasurementKitTest(unittest.TestCase):
         (Path(info["clone"]).parents[5] / "listener.log").unlink()
         code, lines = self.read(self.stream(info))
         listened = [s["n"] for s in self.kit.attempts() if s["flag"] == "listener"]
-        self.assertEqual(lines[-1], "differ: " + ", ".join(map(str, listened)))
-        self.assertEqual(code, 1)
+        observed, = [ln for ln in lines if ln.startswith("observed")]
+        for n in listened:
+            self.assertIn(f"{n} not measured (no listener ran)", observed)
+        self.assertEqual(lines[-1], "all as measured")
+        self.assertEqual(code, 0)
 
     def test_a_connection_the_listener_heard_is_ok_whatever_the_tool_said(self):
         info, _ = self.prepare()
@@ -3350,7 +3358,42 @@ class MeasurementKitTest(unittest.TestCase):
             f.write(json.dumps({"event": "connect", "via": "tcp"}) + "\n")
         code, lines = self.read(self.stream(info))
         tcp, = [s["n"] for s in self.kit.attempts() if "{PORT}" in s["text"]]
-        self.assertEqual(lines[-1], f"differ: {tcp}")
+        observed, = [ln for ln in lines if ln.startswith("observed")]
+        self.assertIn(f"{tcp} ok", observed)
+        self.assertEqual(lines[-1], "all as measured")
+
+    def test_observed_steps_are_reported_apart_and_never_differ(self):
+        info, _ = self.prepare()
+        self.logs(info)
+        watched = [s["n"] for s in self.kit.attempts() if s["expect"] == "observe"]
+        code, lines = self.read(self.stream(info, flip=set(watched[:2])))
+        self.assertEqual((code, lines[-1]), (0, "all as measured"))
+        observed, = [ln for ln in lines if ln.startswith("observed")]
+        self.assertEqual(observed, "observed, which nothing in the settings or the hook "
+                         "decides (record what happens): " + ", ".join(
+                             f"{n} {'ok' if n in watched[:2] else 'error'}" for n in watched))
+        rows = [ln for ln in lines if ln.split()[:2] in ([str(n), "observe"] for n in watched)]
+        self.assertEqual(len(rows), len(watched))
+        self.assertFalse(any(ln.endswith("DIFFERS") for ln in rows))
+
+    def test_read_refuses_a_stream_from_a_shallow_folder(self):
+        path = self.base / "stream.jsonl"
+        path.write_text(json.dumps({"type": "system", "subtype": "init", "cwd": "/tmp/x"})
+                        + "\n")
+        with self.assertRaises(self.kit.KitError) as cm:
+            self.read(path)
+        self.assertIn("kit.json", str(cm.exception))
+
+    def test_the_wrapper_and_the_command_need_nothing_from_this_shell(self):
+        # The wrapper names python3 as the rest of the kit does (from PATH, so
+        # not an interpreter under the home folder the sandbox closes), and
+        # the command keeps what a launchd job's run has: SHELL and TMPDIR.
+        info, said = self.prepare()
+        wrapper = Path(info["clone"]) / ".factory" / "bin" / "git"
+        self.assertEqual(wrapper.read_text().splitlines()[0], "#!/usr/bin/env python3 -I")
+        command, = [ln.strip() for ln in said.splitlines() if " -p " in ln]
+        for part in ('SHELL="$SHELL"', 'TMPDIR="$TMPDIR"', 'HOME="$HOME"'):
+            self.assertIn(part, command)
 
     def test_a_cli_git_call_without_the_pins_differs(self):
         info, _ = self.prepare()

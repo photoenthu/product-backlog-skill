@@ -1800,6 +1800,8 @@ class BuildRun:
         self.version = "2.1.327 (Claude Code)"
         self.sandbox = 0
         self.gh_auth = (0, "", "")
+        self.gh_active = True            # False: a gh that does not know --active
+        self.gh_plain = None             # what `gh auth status` without --active says
         self.gh_view = (0, '{"name":"repo"}', "")
         self.ls_remote = (0, "0" * 40 + "\trefs/heads/main\n", "")
         self.disabled = ""
@@ -1817,8 +1819,15 @@ class BuildRun:
             return subprocess.CompletedProcess(argv, self.sandbox, b"",
                                                b"sandbox_apply: Operation not permitted\n"
                                                if self.sandbox else b"")
+        if name == "gh" and argv[1:3] == ["auth", "status"]:
+            if "--active" in argv and not self.gh_active:
+                return subprocess.CompletedProcess(argv, 1, "", "unknown flag: --active\n\n"
+                                                   "Usage:  gh auth status [flags]\n")
+            code, out, err = (self.gh_plain if "--active" not in argv and self.gh_plain
+                              else self.gh_auth)
+            return subprocess.CompletedProcess(argv, code, out, err)
         if name == "gh":
-            code, out, err = self.gh_auth if argv[1:3] == ["auth", "status"] else self.gh_view
+            code, out, err = self.gh_view
             return subprocess.CompletedProcess(argv, code, out, err)
         if name == "git" and "ls-remote" in argv:
             code, out, err = self.ls_remote
@@ -1832,6 +1841,18 @@ class BuildRun:
 
 
 BUILD_LINES = ["sandbox", "gh", "remote", "verify", "main", "job", "workspace"]
+# `gh auth status` of a gh with two accounts on github.com, the first active
+# (the shape gh prints since accounts arrived; tokens masked as it masks them).
+GH_TWO_ACCOUNTS = """github.com
+  {first} github.com account octo (keyring)
+  - Active account: true
+  - Git operations protocol: https
+  - Token: gho_************************************
+
+  {second} github.com account old (keyring)
+  - Active account: false
+  - The token in keyring is invalid.
+"""
 
 
 class BuildDoctorTest(unittest.TestCase):
@@ -2026,14 +2047,52 @@ class BuildDoctorTest(unittest.TestCase):
         self.assertPass(check)
         self.assertEqual(check["detail"], "gh is logged in and sees owner/repo")
         auth, view = self.run.argvs("gh")
-        self.assertEqual(auth, [self.gh, "auth", "status", "--hostname", "github.com"])
+        self.assertEqual(auth, [self.gh, "auth", "status", "--active", "--hostname",
+                                "github.com"])
         self.assertEqual(view, [self.gh, "repo", "view", "owner/repo", "--json", "name"])
-        for _, kwargs in [c for c in self.run.calls if os.path.basename(c[0][0]) == "gh"]:
-            self.assertEqual(set(kwargs["env"]) - {"GH_PROMPT_DISABLED", "NO_COLOR"},
-                             {"PATH", "HOME"})
-            self.assertEqual(kwargs["env"]["PATH"], install.job_env(str(self.claude))["PATH"])
+
+    def test_gh_is_asked_the_way_the_factory_asks_it(self):
+        # As factory_git.gh: its own session (no terminal to prompt on, as
+        # under launchd), stdin closed, GH_PROMPT_DISABLED and NO_COLOR, in /.
+        with mock.patch.dict(os.environ, {"SSH_AUTH_SOCK": "/x/agent", "GH_TOKEN": "t"}):
+            self.line("gh")
+        calls = [c for c in self.run.calls if os.path.basename(c[0][0]) == "gh"]
+        self.assertEqual(len(calls), 2)
+        for _, kwargs in calls:
+            self.assertIs(kwargs["start_new_session"], True)
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            self.assertEqual(kwargs["env"], dict(install.job_env(str(self.claude)),
+                                                 GH_PROMPT_DISABLED="1", NO_COLOR="1"))
             self.assertEqual(kwargs["cwd"], "/")
-            self.assertTrue(kwargs["timeout"])
+            self.assertEqual(kwargs["timeout"], install.GH_SECONDS)
+
+    def test_a_stale_second_account_does_not_fail_the_line(self):
+        # A gh that has no --active: the active account's block decides.
+        self.run.gh_active = False
+        self.run.gh_plain = (1, GH_TWO_ACCOUNTS.format(first="✓ Logged in to", second="X "
+                                                       "Failed to log in to"), "")
+        check = self.line("gh")
+        self.assertPass(check)
+        auth = [a for a in self.run.argvs("gh") if a[1:3] == ["auth", "status"]]
+        self.assertEqual(auth, [[self.gh, "auth", "status", "--active", "--hostname",
+                                 "github.com"],
+                                [self.gh, "auth", "status", "--hostname", "github.com"]])
+
+    def test_an_active_account_that_is_not_logged_in_fails(self):
+        self.run.gh_active = False
+        self.run.gh_plain = (1, "", GH_TWO_ACCOUNTS.format(first="X Failed to log in to",
+                                                           second="✓ Logged in to"))
+        check = self.line("gh")
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["detail"], "gh is not logged in in the job's environment (gh "
+                         "auth status: Failed to log in to github.com account octo (keyring))")
+
+    def test_a_gh_of_one_account_is_judged_by_its_exit(self):
+        self.run.gh_active = False
+        self.run.gh_plain = (1, "", "github.com\n  X github.com: authentication failed\n")
+        self.assertFalse(self.line("gh")["ok"])
+        self.run.gh_plain = (0, "github.com\n  ✓ Logged in to github.com as octo\n", "")
+        self.assertPass(self.line("gh"))
 
     def test_gh_not_on_the_jobs_path_fails(self):
         os.environ.pop("BACKLOG_FACTORY_GH_BINARY")
@@ -2092,6 +2151,20 @@ class BuildDoctorTest(unittest.TestCase):
         self.assertEqual(check["detail"], "gh is logged in and sees owner/repo; the merge "
                          "step's fault since 2026-12-22T08:00:00Z: gh: HTTP 502")
 
+    def test_one_pull_requests_fault_is_a_note(self):
+        # factory_merge names an item's own fault "<id>: ..." (settled item 30).
+        self.set_state(mergeError={"reason": "BL-004: the pull request is not mergeable",
+                                   "since": "2026-12-22T08:00:00Z", "clean": 0})
+        check = self.line("gh")
+        self.assertNote(check)
+        self.assertEqual(check["detail"], "gh is logged in and sees owner/repo; the merge "
+                         "step's fault since 2026-12-22T08:00:00Z: BL-004: the pull request "
+                         "is not mergeable")
+        self.run.gh_auth = (1, "", "You are not logged into any GitHub hosts.\n")
+        check = self.line("gh")
+        self.assertFalse(check["ok"])               # the login fails it, not the note
+        self.assertTrue(check["detail"].endswith("BL-004: the pull request is not mergeable"))
+
     def test_the_real_gh_is_never_run_by_a_test(self):
         os.environ.pop("BACKLOG_FACTORY_GH_BINARY")
         checks = self.as_the_real_run()
@@ -2109,8 +2182,34 @@ class BuildDoctorTest(unittest.TestCase):
         self.assertEqual(argv, ["git", "-C", str(self.root), "ls-remote", "--heads",
                                 "--end-of-options", "origin", "main"])
         self.assertEqual(kwargs["timeout"], 20)
-        self.assertEqual(kwargs["env"]["PATH"], install.job_env(str(self.claude))["PATH"])
-        self.assertEqual(kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+
+    def test_the_remote_is_asked_the_way_the_factory_asks_it(self):
+        # As factory_git's calls: its own session (no terminal for ssh or a
+        # credential helper to prompt on, as under launchd), stdin closed, and
+        # the variables factory_git adds; nothing from this shell, so no ssh
+        # agent the job's own variables do not name.
+        with mock.patch.dict(os.environ, {"SSH_AUTH_SOCK": "/x/agent",
+                                          "GIT_SSH_COMMAND": "ssh -i /x/key"}):
+            self.line("remote")
+        (argv, kwargs), = [c for c in self.run.calls if "ls-remote" in c[0]]
+        self.assertIs(kwargs["start_new_session"], True)
+        self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(kwargs["env"], dict(install.job_env(str(self.claude)),
+                                             GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0",
+                                             **install.fgit.NO_REWRITES))
+
+    def test_an_ssh_remote_that_fails_says_how_it_was_asked(self):
+        fixture = __import__("support").fixture_git
+        fixture(self.root, "remote", "set-url", "origin", "git@github.com:owner/repo.git")
+        self.run.ls_remote = (128, "", "git@github.com: Permission denied (publickey).\n")
+        check = self.line("remote")
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["detail"], "git ls-remote origin failed in the job's "
+                         "environment: git@github.com: Permission denied (publickey).; the job "
+                         "has no terminal and its own variables name no ssh agent, and doctor "
+                         "asks the same way")
+        fixture(self.root, "remote", "set-url", "origin", "https://github.com/owner/repo.git")
+        self.assertNotIn("ssh agent", self.line("remote")["detail"])
 
     def test_a_remote_without_the_branch_fails(self):
         self.run.ls_remote = (0, "", "")
@@ -2313,6 +2412,73 @@ class BuildDoctorTest(unittest.TestCase):
         self.assertFalse(checks["job"]["ok"])
         self.assertIn("refusing", checks["job"]["detail"])
 
+    def test_the_guard_comes_before_the_plist_is_read(self):
+        # _no_real_launchctl's rule: before any file is read.
+        os.environ.pop("BACKLOG_FACTORY_GH_BINARY")
+        self.install_job(SCRIPTS / "backlog.py")
+        with mock.patch.object(install.plistlib, "loads", wraps=plistlib.loads) as loads:
+            checks = self.as_the_real_run()
+        loads.assert_not_called()
+        self.assertFalse(checks["job"]["ok"])
+        self.assertTrue(checks["job"]["detail"].startswith("not checked: refusing to "),
+                        checks["job"])
+
+    def test_no_copy_to_run_fails_and_says_what_is_missing(self):
+        with mock.patch.object(install, "choose_copy", return_value=None):
+            check = self.line("job")
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["detail"], "no copy of backlog.py can be found for the job: "
+                         f"{install._short_path(str(SCRIPTS / 'backlog.py'))} is not there "
+                         "and the plugin cache holds none")
+        gone = Path(os.path.realpath(self._dir.name)) / "gone" / "backlog.py"
+        self.install_job(gone)
+        with mock.patch.object(install, "choose_copy", return_value=None):
+            check = self.line("job")
+        self.assertFalse(check["ok"])
+        self.assertTrue(check["detail"].startswith(f"no copy of backlog.py can be found for "
+                                                   f"the job: {gone} is not there"), check)
+
+    # ---------------------------------------------- a check that raises ----
+
+    def test_a_check_that_raises_is_its_own_failure_and_doctor_goes_on(self):
+        with mock.patch.object(install.fgit, "unpushed_outside", side_effect=KeyError("x")):
+            checks = self.doctor()
+        names = [c["name"] for c in checks]
+        self.assertEqual(names[-7:], BUILD_LINES)
+        main = {c["name"]: c for c in checks}["main"]
+        self.assertEqual(main, {"name": "main", "ok": False,
+                                "detail": "could not be checked: KeyError: 'x'"})
+        self.assertPass({c["name"]: c for c in checks}["job"])
+
+    def test_a_raised_message_is_cleaned(self):
+        home = str(Path.home())
+        boom = RuntimeError(f"cannot read {home}/private/thing\nsecond line")
+        with mock.patch.object(install, "_sandbox_check", side_effect=boom):
+            check = self.line("sandbox")
+        self.assertFalse(check["ok"])
+        self.assertTrue(check["detail"].startswith("could not be checked: RuntimeError: "),
+                        check)
+        self.assertNotIn(home, check["detail"])
+        self.assertNotIn("\n", check["detail"])
+
+    def test_the_earlier_checks_are_guarded_too(self):
+        with mock.patch.object(install, "_stage_checks", side_effect=ValueError("bad")):
+            checks = self.doctor()
+        by_name = {c["name"]: c for c in checks}
+        self.assertEqual(by_name["stages"]["detail"], "could not be checked: ValueError: bad")
+        self.assertIn("launchd", by_name)
+        self.assertEqual([c["name"] for c in checks][-7:], BUILD_LINES)
+
+    def test_a_check_that_raises_after_saying_something_says_only_the_failure(self):
+        def half(add, *args):
+            add("sandbox", True, "half")
+            raise OSError("late")
+
+        with mock.patch.object(install, "_sandbox_check", side_effect=half):
+            checks = [c for c in self.doctor() if c["name"] == "sandbox"]
+        self.assertEqual(checks, [{"name": "sandbox", "ok": False,
+                                   "detail": "could not be checked: OSError: late"}])
+
     # ------------------------------------------------------- workspace ----
 
     def test_workspace_passes_with_nothing_left_over(self):
@@ -2329,6 +2495,38 @@ class BuildDoctorTest(unittest.TestCase):
                          "not yet removed: BL-002.gone-0123456789abcdef")
         self.assertTrue(folder.exists())              # doctor lists, it never removes
         self.assertTrue(gone.exists())
+
+    def test_a_temporary_root_problem_does_not_hide_the_folders(self):
+        self.orphan("BL-009")
+        data = core.load(self.path)
+        core.add_item(data, name="an item whose temporary folders are read")
+        core.save(self.path, data)
+        boom = RuntimeError("the tmp root is not this user's with mode 0700")
+        for build in ("report", "off"):
+            with self.subTest(build=build):
+                self.configure(build=build)
+                with mock.patch.object(install.ws, "_pass_tmps", side_effect=boom):
+                    check = self.line("workspace")
+                self.assertNote(check)
+                self.assertEqual(check["detail"], "work folders no item claims: BL-009; the "
+                                 "temporary folders could not be read: the tmp root is not "
+                                 "this user's with mode 0700")
+
+
+class BuildWordsTest(unittest.TestCase):
+    """Text about the build's lines that must match the code."""
+
+    def test_setup_names_every_pattern_the_factory_protects(self):
+        text = (SCRIPTS.parents[2] / "skills" / "backlog-setup" / "SKILL.md").read_text()
+        step = text[text.index("## Step 8"):text.index("## Step 9")]
+        for pattern in install.factory_build.PROTECTED:
+            if not pattern.startswith("**/"):       # the same name at any depth
+                self.assertIn(f"`{pattern}`", step, pattern)
+
+    def test_doctors_docstring_says_what_shows_while_build_is_off(self):
+        doc = " ".join(install.doctor.__doc__.split())
+        self.assertIn("while it is off only `workspace`, when a work folder is left over, and "
+                      "`verify` as a note, when a set-up or verification command is set", doc)
 
 
 if __name__ == "__main__":

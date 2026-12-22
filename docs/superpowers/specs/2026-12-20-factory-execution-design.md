@@ -692,11 +692,11 @@ state gains the merge step's keys (item 83).
 | Line | Passes when |
 |---|---|
 | `sandbox` | `sandbox-exec` runs a trivial command and both roots can be used; a note when Claude Code is not the release the build's settings were measured on |
-| `gh` | `gh` is on the job's `PATH`, the remote is on github.com, `gh` is logged in and can see the repository; a standing merge fault fails it |
-| `remote` | `git ls-remote` on the remote answers with the job's environment |
+| `gh` | `gh` is on the job's `PATH`, the remote is on github.com, the active account is logged in and can see the repository; a standing merge fault fails it unless it is one item's, which is a note |
+| `remote` | `git ls-remote` on the remote answers with the job's environment, started as the factory's git is (its own session: no terminal) |
 | `verify` | at least one command is set and every command's program would run in the sandbox (shown while build is `off` too, as a note, once a set-up or verification command is set) |
 | `main` | local `main` is not behind the remote; a note when it has unpushed commits outside the backlog folder |
-| `job` | the job's copy of the code is outside the repository it builds, and launchd has not disabled the job |
+| `job` | a copy of the code can be found for the job, it is outside the repository it builds, and launchd has not disabled the job |
 | `workspace` | no work folder is left without an item (never a failure: a note, shown while build is `off` too) |
 
 Every line but `verify` and `workspace` is shown only while build is not `off` (item 79).
@@ -1153,7 +1153,9 @@ item holds.
     `measure.py prepare <folder>`, which prints the one `claude` command a person runs,
     `measure.py listen <folder>` in another terminal for the listener steps, and `measure.py
     read <stream file>`, which ends `all as measured` or names the steps that differ. It is
-    run after a Claude Code upgrade.
+    run after a Claude Code upgrade. Steps 42 to 46 (a local listener, a unix socket, a
+    signal, `defaults`, `launchctl`) are `observe`: nothing in the settings or the hook
+    decides them, so `read` lists them on their own line and they never differ.
 81. **`/backlog-setup` proposes the build's settings in its own step** (Step 8): the
     verification commands, `workspace.setup` and `protected`. Its finish is Step 9.
 82. **The records and the config are checked by shape.** `core` checks the five records

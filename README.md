@@ -624,16 +624,18 @@ Each takes `--since TIME` (the item's `stageSince` as you saw it), and is refuse
 | Line | Passes when |
 |---|---|
 | `sandbox` | `sandbox-exec` runs a trivial command and the work and temporary folders can be used; a note when Claude Code is not the version the build's settings were measured on |
-| `gh` | `gh` is on the launchd job's `PATH`, the remote is on github.com, `gh` is logged in and can see the repository; fails while a merge fault stands |
-| `remote` | `git ls-remote` answers with the job's environment |
+| `gh` | `gh` is on the launchd job's `PATH`, the remote is on github.com, the active account is logged in and can see the repository; fails while a merge fault of GitHub, the network or the login stands (one pull request's own fault is a note) |
+| `remote` | `git ls-remote` answers with the job's environment and, as the job has, no terminal (for an ssh remote, no ssh agent either) |
 | `verify` | at least one verification command is set and every command's program can run in the sandbox (also shown while build is `off`, as a note, once a command is set) |
 | `main` | local `main` is not behind the remote; a note when it has commits outside the backlog folder that are not on the remote, which a build would not see |
-| `job` | the job's copy of the plugin is outside the repository it builds, and launchd has not disabled the job |
+| `job` | a copy of the plugin can be found for the job, it is outside the repository it builds, and launchd has not disabled the job |
 | `workspace` | a note listing work folders no item claims (shown while build is `off` too, when there are any) |
+
+A check that cannot finish (an unexpected error) fails its own line, `could not be checked: <error>`, and the lines after it still run.
 
 **Before switching build on in the plugin's own repository** (or any project whose launchd job runs the plugin from a clone or working tree inside that project): install the job from a separate clone. Otherwise the launcher would run whatever code its own merges put on disk; `doctor`'s `job` line fails until you do.
 
-**Measuring the sandbox again.** The build's settings were measured on Claude Code 2.1.327, and `doctor`'s `sandbox` line notes a different version. After a Claude Code upgrade, run the kit in `tests/fixtures/build_sandbox/`: `python3 measure.py prepare <empty folder>` prints one `claude` command; optionally start `python3 measure.py listen <folder>` in a second terminal; run the printed command yourself; then `python3 measure.py read <stream file>` prints each of the 46 steps against what was measured and ends with `all as measured`, or the steps that differ. Nothing in the kit starts `claude` by itself.
+**Measuring the sandbox again.** The build's settings were measured on Claude Code 2.1.327, and `doctor`'s `sandbox` line notes a different version. After a Claude Code upgrade, run the kit in `tests/fixtures/build_sandbox/`: `python3 measure.py prepare <empty folder>` prints one `claude` command; optionally start `python3 measure.py listen <folder>` in a second terminal; run the printed command yourself; then `python3 measure.py read <stream file>` prints each of the 46 steps against what was measured and ends with `all as measured`, or the steps that differ. Five steps (a local listener, a unix socket, a signal, `defaults`, `launchctl`) are only observed: nothing in the settings decides them, so they are listed apart and never differ. Nothing in the kit starts `claude` by itself.
 
 **Stated limits.**
 

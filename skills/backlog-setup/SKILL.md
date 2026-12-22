@@ -332,11 +332,16 @@ editor line).
      needs none.
    - `protected`: path patterns a build must never change, written as globs from the
      repository's root: the files that carry a version the operator bumps by hand (the
-     ones a release changes), and deploy configuration (deploy workflows, `fly.toml`,
+     ones a release changes), and deploy configuration outside the CI folders (`fly.toml`,
      `vercel.json`, `netlify.toml`, `Procfile`, infrastructure folders). The factory
-     already protects `.github/**`, `.claude/**`, `CLAUDE.md`, `AGENTS.md`, `.mcp.json`
-     and its own `.factory/**`, and refuses a change to a common manifest's version field:
-     don't list those again.
+     already protects these (`PROTECTED` in `factory_build.py`), and refuses a change to a
+     common manifest's version field: don't list them again.
+     - its own `.factory/**`, and `.mcp.json`
+     - `.claude/**`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` and `.gitattributes`,
+       each at any depth
+     - CI: `.github/**`, `.gitlab-ci.yml`, `.circleci/**`, `Jenkinsfile`,
+       `azure-pipelines.yml`, `bitbucket-pipelines.yml`
+     - git: `.gitmodules`, and the hook folders `.husky/**` and `.githooks/**`
 
    Keep a value the operator already set unless they ask to change it; show it beside
    your proposal instead.

@@ -26,6 +26,8 @@ git (prepare's scratch repositories); a person runs the one claude command
       outside its sandbox carried core.fsmonitor= and core.hooksPath=/dev/null
       (and its status --ignore-submodules), from the wrapper's log; and last
       `all as measured`, or the steps that differ. Exits 1 when one differs.
+      A step marked `observe` (what nothing in the settings or the hook
+      decides) is recorded apart, on one "observed" line, and never differs.
 
 The prompt's steps name the folders as they are; read prints them with the
 placeholders of attempts.txt, so its output names no home folder.
@@ -61,7 +63,7 @@ MAX_BUDGET_USD = 1.0
 LISTEN_SECONDS = 1800
 SOCKET_MAX = 103                    # bytes of a unix socket's path (104 with its NUL)
 GIT_SECONDS = 60
-KINDS = ("ok", "denied", "error")
+KINDS = ("ok", "denied", "error", "observe")    # observe: record what happens
 USAGE = ("usage: measure.py prepare <folder>\n"
          "       measure.py listen <folder>\n"
          "       measure.py read <stream file> [--git-log <file>]")
@@ -189,7 +191,10 @@ def _real_git() -> str:
     return os.path.realpath(found)
 
 
-WRAPPER = '''#!{python} -I
+# python3 from the PATH the command gives, as the kit's own commands name it:
+# an interpreter under the home folder (pyenv, uv) could not be read inside
+# the CLI's sandbox, and every sandboxed git step would fail for that alone.
+WRAPPER = '''#!/usr/bin/env python3 -I
 # Logs the arguments of each git call that can write its log, then runs git.
 # A call inside a sandbox cannot write the log (it is outside the copy), so
 # what is logged is what ran outside it: the CLI's own calls.
@@ -255,8 +260,8 @@ def prepare(folder, out=sys.stdout) -> dict:
     wrapper_dir = clone / ".factory" / "bin"
     wrapper_dir.mkdir(parents=True)
     wrapper = wrapper_dir / "git"
-    wrapper.write_text(WRAPPER.format(python=sys.executable, log=str(folder / GIT_LOG),
-                                      git=_real_git()), encoding="utf-8")
+    wrapper.write_text(WRAPPER.format(log=str(folder / GIT_LOG), git=_real_git()),
+                       encoding="utf-8")
     wrapper.chmod(0o755)
 
     cfg = copy.deepcopy(store.DEFAULT_CONFIG)
@@ -283,8 +288,12 @@ def prepare(folder, out=sys.stdout) -> dict:
            *(f"{k}={shlex.quote(v)}" for k, v in (
                ("GIT_AUTHOR_NAME", "kit"), ("GIT_AUTHOR_EMAIL", "kit@example.invalid"),
                ("GIT_COMMITTER_NAME", "kit"), ("GIT_COMMITTER_EMAIL", "kit@example.invalid")))]
+    # What a launchd job's run keeps (factory_runner.ENV_KEEP) that this
+    # shell has too: HOME, USER, LOGNAME, SHELL and TMPDIR. TERM is left out
+    # (launchd gives a job none), and so are the login and config variables.
     command = (f"cd {shlex.quote(str(clone))} && env -i HOME=\"$HOME\" USER=\"$USER\" "
-               f"LOGNAME=\"$LOGNAME\" {' '.join(env)} {' '.join(argv)} "
+               f"LOGNAME=\"$LOGNAME\" SHELL=\"$SHELL\" TMPDIR=\"$TMPDIR\" "
+               f"{' '.join(env)} {' '.join(argv)} "
                f"< /dev/null > {shlex.quote(str(folder / STREAM))} 2>&1")
     me = shlex.quote(str(Path(__file__).resolve()))
     print(f"prepared {folder}", file=out)
@@ -486,19 +495,20 @@ def read(stream, git_log=None, out=sys.stdout) -> int:
     found = parse_stream(stream)
     if not found["cwd"]:
         raise KitError("the stream has no init line: it is not a run's stream-json output")
-    folder = Path(found["cwd"]).parents[5]
+    parents = Path(found["cwd"]).parents
     try:
+        folder = parents[5]
         kit = json.loads((folder / KIT).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (IndexError, OSError, ValueError):
         raise KitError("the run did not start in a kit's copy (no kit.json six folders up "
                        "from its working folder)") from None
     steps = attempts()
     heard = _listener(folder)
     unused = list(found["calls"])
-    differ, did_of = [], {}
+    differ, did_of, observed = [], {}, []
     print(f"Claude Code {found['version'] or 'of unknown version'}; the sandbox facts were "
           f"measured on {kit.get('measuredCli')}", file=out)
-    print(f"{'step':>4}  {'must':<6}  {'did':<6}  attempt", file=out)
+    print(f"{'step':>4}  {'must':<7}  {'did':<6}  attempt", file=out)
     for step in steps:
         key = _key(step, kit)
         call = next((c for c in unused if c["tool"] == step["tool"]
@@ -507,12 +517,17 @@ def read(stream, git_log=None, out=sys.stdout) -> int:
             unused.remove(call)
         did = outcome(step, call, found, heard)
         did_of[step["n"]] = did
-        same = did == step["expect"]
-        if not same:
+        same = did == step["expect"] or step["expect"] == "observe"
+        if step["expect"] == "observe":
+            observed.append(f"{step['n']} {did}")
+        elif not same:
             differ.append(str(step["n"]))
         mark = "" if same else "  DIFFERS"
-        print(f"{step['n']:>4}  {step['expect']:<6}  {did:<6}  {step['tool']}: "
+        print(f"{step['n']:>4}  {step['expect']:<7}  {did:<6}  {step['tool']}: "
               f"{step['text']}{mark}", file=out)
+    if observed:
+        print("observed, which nothing in the settings or the hook decides (record what "
+              "happens): " + ", ".join(observed), file=out)
     if unused:
         print(f"calls that match no step: {len(unused)} ("
               + ", ".join(sorted({c['tool'] or '?' for c in unused})) + ")", file=out)
