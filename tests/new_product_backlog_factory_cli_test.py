@@ -88,12 +88,17 @@ class FactoryCliTest(_Cli):
     def test_status_ranks_a_failed_tick_above_a_blackout_like_the_tab(self):
         self.ok("enable")
         cfg = json.loads(self.ok("config"))
-        cfg["blackout"] = [{"days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
-                            "start": "00:00", "end": "23:59", "tz": "UTC"}]
+        # The command line reads the real clock. Two windows, every day, that
+        # together cover all 24 hours (the second runs past midnight), so one
+        # is open whatever the minute. A single 00:00-23:59 window was closed
+        # during 23:59 UTC, and the test failed then.
+        every_day = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+        cfg["blackout"] = [{"days": every_day, "start": "00:00", "end": "12:00", "tz": "UTC"},
+                           {"days": every_day, "start": "12:00", "end": "00:00", "tz": "UTC"}]
         cfg_file = self.root / "cfg.json"
         cfg_file.write_text(json.dumps(cfg))
         self.ok("config", "--set", str(cfg_file))
-        self.assertTrue(self.status()["blackout"]["active"])   # open now (but for 23:59)
+        self.assertTrue(self.status()["blackout"]["active"])   # open now, at any minute
         state = self.path.parent / "factory" / "state.json"
         state.write_text(json.dumps({"lastTick": "2026-12-14T15:00:00Z",
                                      "lastOutcome": "error"}))

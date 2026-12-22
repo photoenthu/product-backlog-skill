@@ -24,10 +24,32 @@ Checked on macOS 27.2 on 2026-12-21:
   The measured verify profile's `(allow network* (local ip "localhost:*") ...)`
     let a connect to a public address through (the local end of an outgoing
     socket matched), and its unix-socket rule let names resolve through
-    mDNSResponder. Below, binding and accepting are allowed on localhost,
-    connecting only to localhost, and unix sockets except mDNSResponder's:
-    a connect to a public address fails with EPERM, a name does not resolve,
-    and a listener on 127.0.0.1, ::1 or a unix socket is reachable.
+    mDNSResponder. Below, binding and accepting are allowed on localhost and
+    connecting only to localhost: a connect to a public address fails with
+    EPERM, a name does not resolve, and a listener on 127.0.0.1 or ::1 is
+    reachable.
+  Unix sockets (UNIX_RULES, with and without the network). `(allow network*
+    (remote unix-socket) ...)` let a command connect to any unix socket on
+    the computer, and some act for whoever connects, outside the sandbox:
+    tmux (send-keys types into the operator's shell), a Docker engine, VS
+    Code's command-line socket, an ssh-agent. Now a command binds unix
+    sockets freely (a bind still needs a write folder) and connects, stream
+    or datagram, only under its write folders: `(deny network-outbound
+    (remote unix-socket))` then one `(path-prefix "<folder>/")` allow per
+    folder. Measured with listeners the probe made: a socket outside every
+    write folder gives EPERM, stream and datagram, under both profiles; one
+    in a write folder connects, and one in a folder that is not a write
+    folder of this profile does not; a path through a symlink (/tmp for
+    /private/tmp) matches its real path; socketpair() works. The network
+    profile adds only MDNS_SOCKET (LOOKUP_RULE), the one socket name lookups
+    need (not tried: no test may reach the network). Without the network it
+    stays refused, so names do not resolve. No other system socket is
+    allowed: this repository's suite passes inside the profile without one.
+  When the editor registry cannot be read (factory_store.editor_ports()
+    None), ALL_LOCAL_TCP, `(deny network-outbound (remote tcp "localhost:*"))`,
+    closes every TCP port on this computer: 127.0.0.1, ::1, "localhost" and
+    ::ffff:127.0.0.1 all gave EPERM, on any port, with and without the
+    network.
   pty.openpty() needs a write of /dev/ptmx and of the /dev/ttys* device it
     hands out. `(allow pseudo-tty)` changes nothing under (allow default).
     No narrower rule names only the pty a command opened, so a command can
@@ -94,13 +116,21 @@ HIDDEN = (".ssh", ".aws", ".azure", ".config/gh", ".config/gcloud", ".netrc", ".
           ".pypirc", ".git-credentials", ".gnupg", ".docker", ".kube", ".claude",
           "Library/Keychains")
 MDNS_SOCKET = "/private/var/run/mDNSResponder"
+# Without the network: TCP and UDP to this computer only.
 NETWORK_RULES = (
     "(deny network*)",
     '(allow network-bind network-inbound (local ip "localhost:*"))',
     '(allow network-outbound (remote ip "localhost:*"))',
-    "(allow network* (remote unix-socket) (local unix-socket))",
-    f'(deny network-outbound (remote unix-socket (path-literal "{MDNS_SOCKET}")))',
 )
+# With and without the network: a command makes unix sockets freely but
+# connects only to those under its write folders (profile adds one allow per
+# folder). The network adds MDNS_SOCKET, which name lookups need.
+UNIX_RULES = (
+    "(allow network* (local unix-socket))",
+    "(deny network-outbound (remote unix-socket))",
+)
+LOOKUP_RULE = f'(allow network-outbound (remote unix-socket (path-literal "{MDNS_SOCKET}")))'
+ALL_LOCAL_TCP = '(deny network-outbound (remote tcp "localhost:*"))'
 DEVICES = ('(literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelper") '
            '(literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$") (regex #"^/dev/fd/")')
 KEYCHAIN_RULE = ('(deny mach-lookup (global-name "com.apple.SecurityServer") '
@@ -139,15 +169,25 @@ def profile(write_dirs, hide, network=False, closed_ports=None) -> str:
     """The sandbox-exec profile for a command: writes only under
     `write_dirs` (and a few devices), no reads of `hide`, the keychain
     services and the other ways out above out of reach, no signal to a
-    process outside the sandbox, no network but this computer's unless
-    `network`, and no connection to a port in `closed_ports` on this
-    computer in any case. A hidden path that is a file is a literal,
-    anything else (a folder, or a path that does not exist yet) a subpath.
-    `closed_ports` None means factory_store.editor_ports(): every editor's."""
+    process outside the sandbox, no TCP or UDP but this computer's unless
+    `network`, no unix socket but those under `write_dirs` (and, with
+    `network`, the name lookups' MDNS_SOCKET), and no connection to a port
+    in `closed_ports` on this computer in any case. A hidden path that is a
+    file is a literal, anything else (a folder, or a path that does not
+    exist yet) a subpath. `closed_ports` None means
+    factory_store.editor_ports(), every editor's; when that is None too (the
+    registry cannot be read) every TCP port on this computer is closed."""
     lines = ["(version 1)", "(allow default)"]
     if not network:
         lines.extend(NETWORK_RULES)
-    writes = [f'(subpath "{_real(d)}")' for d in write_dirs]
+    real_dirs = [_real(d) for d in write_dirs]
+    lines.extend(UNIX_RULES)
+    if real_dirs:
+        lines.append("(allow network-outbound " + " ".join(
+            f'(remote unix-socket (path-prefix "{d.rstrip("/")}/"))' for d in real_dirs) + ")")
+    if network:
+        lines.append(LOOKUP_RULE)
+    writes = [f'(subpath "{d}")' for d in real_dirs]
     lines.append("(deny file-write*)")
     lines.append("(allow file-write* " + " ".join(writes + [DEVICES]) + ")")
     reads = []
@@ -159,6 +199,9 @@ def profile(write_dirs, hide, network=False, closed_ports=None) -> str:
     lines.append(KEYCHAIN_RULE)
     lines.extend(DENY_RULES)
     ports = store.editor_ports() if closed_ports is None else closed_ports
+    if ports is None:                   # the registry cannot be read: every port
+        lines.append(ALL_LOCAL_TCP)
+        return "\n".join(lines) + "\n"
     closed = []
     for port in ports:
         if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:

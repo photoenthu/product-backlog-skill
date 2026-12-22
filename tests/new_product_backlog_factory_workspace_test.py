@@ -448,6 +448,14 @@ class SetupTest(Project):
         self.assertIn(f'(allow file-write* (subpath "{self.where}") (subpath "{p["home"]}") '
                       f'(subpath "{p["tmp"]}") ', text)
         self.assertNotIn(f'(subpath "{p["dir"]}")', text)
+        # Unix sockets: only under the same three folders, plus the one socket
+        # name lookups need (a real install under it is checked by hand).
+        for rule in fexec.UNIX_RULES:
+            self.assertIn(rule, text)
+        self.assertIn(f'(allow network-outbound (remote unix-socket (path-prefix "{self.where}/")) '
+                      f'(remote unix-socket (path-prefix "{p["home"]}/")) '
+                      f'(remote unix-socket (path-prefix "{p["tmp"]}/")))', text)
+        self.assertIn(fexec.LOOKUP_RULE, text)
         for rule in fexec.DENY_RULES:
             self.assertIn(rule, text)
         self.assertIn(".ssh", text)

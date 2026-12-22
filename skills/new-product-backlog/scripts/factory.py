@@ -139,6 +139,11 @@ A handler is a dict of three callables and some optional keys:
               and "deadline" (a time.monotonic value). What it returns is
               the stage result, judged by validate. factory_exec.TimedOut
               is a timeout, anything else it raises a failed attempt.
+              A stop, a blackout window, the wall-clock limit and a
+              SIGTERM are seen only at a command's start, on its heartbeat
+              and when run returns. Long Python work between commands is
+              not interrupted: run must reach a command, or return, within
+              a heartbeat interval.
   "limit":    (item, cfg) -> seconds, with "run": the stage's time limit, a
               whole number from CODE_LIMIT_MIN to CODE_LIMIT_MAX. One that
               raises or is out of range is a failed attempt.
@@ -1442,7 +1447,7 @@ def _begin(path, cfg, state, clock, work, now):
             except Exception as e:
                 print(f"factory: reading Telegram failed ({type(e).__name__})", file=sys.stderr)
         _end_if_stopped(path, state, clock)     # as soon as the read returns: a /stop ends the run
-        _end_if_interrupted(cfg, state, clock)
+        _end_if_interrupted(cfg, state, clock, path)
         store.save_state(path, state)
 
     return (spec, on_start, on_heartbeat, now), None
@@ -1477,7 +1482,7 @@ def _run_code(path, cfg, state, clock, work, now, spec, on_start, on_heartbeat) 
         # blackout are checked here too, and a SIGTERM the handler swallowed
         # is raised again.
         _safe_point()
-        _end_if_interrupted(cfg, state, clock)
+        _end_if_interrupted(cfg, state, clock, path)   # saved when newly set
         stop = store.stopped(path)
         if stop is not None:
             stopped.append(stop_summary(stop))
@@ -1658,16 +1663,22 @@ def _interruption(cfg, run, now):
     return None
 
 
-def _end_if_interrupted(cfg, state, clock) -> None:
+def _end_if_interrupted(cfg, state, clock, path=None) -> None:
     """On every heartbeat, after the stop check: end a run that must end
     (_interruption) and mark it, so _judge calls it interrupted, whether or
-    not the recorded pid could be confirmed and signalled."""
+    not the recorded pid could be confirmed and signalled. Given `path`, a
+    mark newly set is saved before the kill: a tick killed during the kill's
+    grace leaves a record that _recover reads as interrupted, never as an
+    attempt."""
     run = state["run"]
     now = clock()
-    why = run.get("interrupted") or _interruption(cfg, run, now)
+    marked = run.get("interrupted")
+    why = marked or _interruption(cfg, run, now)
     if why is None:
         return
     run["interrupted"] = why
+    if path is not None and not marked:
+        store.save_state(path, state)
     _kill_run(run, now)
 
 

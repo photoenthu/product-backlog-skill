@@ -4,6 +4,7 @@ import errno
 import json
 import math
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1240,22 +1241,76 @@ class EditorRegistryTest(_Machine):
         (folder / "9300").mkdir()                   # a folder by a port's name still counts
         self.assertEqual(store.editor_ports(), [8765, 9100, 9300])
 
-    def test_at_most_64_noted_ports_the_lowest_first(self):
+    def test_more_than_1024_entries_means_the_ports_are_unknown(self):
         folder = self.machine / "editors"
         folder.mkdir(parents=True)
-        for port in range(20000, 20100):
+        self.assertEqual(store.EDITORS_MAX, 1024)
+        for port in range(20000, 21024):
             (folder / str(port)).write_text("1")
-        self.assertEqual(store.EDITORS_MAX, 64)
-        self.assertEqual(store.editor_ports(), [8765] + list(range(20000, 20064)))
+        self.assertEqual(store.editor_ports(), [8765] + list(range(20000, 21024)))
+        (folder / "junk").write_text("1")          # any entry counts toward the cap
+        self.assertIsNone(store.editor_ports())
 
-    def test_an_unreadable_folder_gives_the_default(self):
-        (self.machine).mkdir(parents=True)
+    def test_a_folder_that_cannot_be_listed_means_the_ports_are_unknown(self):
+        self.machine.mkdir(parents=True)
         (self.machine / "editors").write_text("not a folder")
-        self.assertEqual(store.editor_ports(), [8765])
+        self.assertIsNone(store.editor_ports())
         self.assertFalse(store.register_editor(9100))   # the write fails: False, no raise
         self.assertFalse(store.unregister_editor(9100))
+        (self.machine / "editors").unlink()
+        (self.machine / "editors").mkdir()
         with mock.patch.object(os, "listdir", side_effect=PermissionError("no")):
-            self.assertEqual(store.editor_ports(), [8765])
+            self.assertIsNone(store.editor_ports())
+
+    def test_a_missing_folder_is_no_editor_noted(self):
+        self.assertFalse(self.machine.exists())
+        self.assertEqual(store.editor_ports(), [8765])
+        self.machine.mkdir()
+        self.assertEqual(store.editor_ports(), [8765])
+
+    def test_a_machine_folder_that_cannot_be_named_raises_nothing(self):
+        for error in (RuntimeError("no home"), KeyError("HOME"), ValueError("null byte")):
+            with self.subTest(error=error), \
+                    mock.patch.object(store, "machine_dir", side_effect=error):
+                self.assertFalse(store.register_editor(9100))
+                self.assertFalse(store.unregister_editor(9100))
+                self.assertIsNone(store.editor_ports())
+        with mock.patch.object(Path, "mkdir", side_effect=ValueError("bad path")):
+            self.assertFalse(store.register_editor(9100))
+
+    def dead_pid(self):
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        child.wait()                                # reaped: the pid is certainly free
+        return child.pid
+
+    def test_register_prunes_the_notes_of_editors_that_are_gone(self):
+        folder = self.machine / "editors"
+        folder.mkdir(parents=True)
+        dead = self.dead_pid()
+        (folder / "9001").write_text(f"{dead}\n")            # gone: pruned
+        (folder / "9002").write_text(f"{os.getpid()}\n")     # alive: kept
+        (folder / "9003").write_text("not a pid\n")          # unreadable as a pid: kept
+        (folder / "9004").write_text("0\n")                  # never os.kill(0, 0): kept
+        (folder / "9005").write_text("1\n")                  # launchd, refused: kept
+        (folder / "9006").mkdir()                            # cannot be read: kept
+        (folder / "notes").write_text(f"{dead}\n")           # not a port's name: kept
+        self.assertEqual(store.editor_ports(), [8765, 9001, 9002, 9003, 9004, 9005, 9006])
+        self.assertTrue(store.register_editor(9100))
+        self.assertEqual(sorted(os.listdir(folder)),
+                         ["9002", "9003", "9004", "9005", "9006", "9100", "notes"])
+
+    def test_neither_editor_ports_nor_unregister_prunes(self):
+        folder = self.machine / "editors"
+        folder.mkdir(parents=True)
+        (folder / "9001").write_text(f"{self.dead_pid()}\n")
+        self.assertEqual(store.editor_ports(), [8765, 9001])
+        self.assertFalse(store.unregister_editor(9100))
+        self.assertTrue((folder / "9001").exists())
+
+    def test_a_prune_that_fails_does_not_stop_the_note(self):
+        with mock.patch.object(store, "_prune_editors", side_effect=RuntimeError("odd")):
+            self.assertTrue(store.register_editor(9100))
+        self.assertTrue((self.machine / "editors" / "9100").exists())
 
 
 class EditorRegistryEscapeTest(_Project):

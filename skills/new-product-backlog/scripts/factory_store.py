@@ -58,7 +58,7 @@ NO_REAL_RUNS_ENV = "BACKLOG_FACTORY_NO_REAL_RUNS"
 # touches a work folder sets this variable to a temporary folder.
 WORK_ENV = "BACKLOG_FACTORY_WORK_DIR"
 EDITOR_PORT = 8765          # `backlog.py serve`'s default port
-EDITORS_MAX = 64            # registered editor ports read at most
+EDITORS_MAX = 1024          # more entries than this in editors/: the ports are unknown
 
 VERSION = 1
 MODES = ("off", "report", "on")
@@ -948,26 +948,68 @@ def _port(value):
     return value
 
 
+def _is_port_name(name) -> bool:
+    """True for a file name that is a port written plainly: ASCII digits, no
+    sign, no leading zero, from 1 to 65535."""
+    return (isinstance(name, str) and name.isascii() and name.isdigit()
+            and str(int(name)) == name and _port(int(name)) is not None)
+
+
+def _prune_editors(folder: Path) -> None:
+    """Remove the notes in `folder` whose recorded pid is certainly gone
+    (os.kill(pid, 0) raises ProcessLookupError). A note that cannot be read,
+    that holds no positive whole number, or whose check fails any other way
+    (a pid of another user's process gives PermissionError) is left. Called
+    only by register_editor: never by the tick and never by a profile."""
+    for name in os.listdir(folder):
+        if not _is_port_name(name):
+            continue
+        note = folder / name
+        try:
+            text = note.read_text(encoding="utf-8").strip()
+        except (OSError, ValueError):
+            continue
+        if not (text.isascii() and text.isdigit()) or int(text) <= 0:
+            continue
+        try:
+            os.kill(int(text), 0)
+        except ProcessLookupError:
+            try:
+                note.unlink()
+            except OSError:
+                pass
+        except (OSError, OverflowError, ValueError):
+            pass
+
+
 def register_editor(port) -> bool:
     """Note that an editor serves on `port` on this computer: the file
     <machine dir>/editors/<port>, holding the pid, written atomically. The
-    verification sandbox refuses connections to every port noted here
-    (factory_exec.profile). False, and nothing written, for a port that is
-    not one, in a test process that named no machine folder
-    (machine_escaped), or when the write fails. Never raises."""
+    command sandbox refuses connections to every port noted here
+    (factory_exec.profile). First the notes of editors that are certainly
+    gone are removed (_prune_editors). False, and nothing written, for a
+    port that is not one, in a test process that named no machine folder
+    (machine_escaped), or when anything fails. Never raises an Exception."""
     if _port(port) is None or machine_escaped():
         return False
-    target = editors_dir() / str(port)
-    tmp = target.with_name(f".{port}.{os.getpid()}.tmp")
+    tmp = None
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
+        folder = editors_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        try:
+            _prune_editors(folder)
+        except Exception:
+            pass                        # a note left behind closes a port nobody uses
+        target = folder / str(port)
+        tmp = target.with_name(f".{port}.{os.getpid()}.tmp")
         tmp.write_text(f"{os.getpid()}\n", encoding="utf-8")
         os.replace(tmp, target)
-    except OSError:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+    except Exception:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except Exception:
+                pass
         return False
     return True
 
@@ -975,35 +1017,40 @@ def register_editor(port) -> bool:
 def unregister_editor(port) -> bool:
     """Remove the note register_editor wrote for `port`. False when there
     was none, it could not be removed, or in a test process that named no
-    machine folder. Never raises. A note left by an editor that was killed
-    is harmless: it closes a port nobody listens on."""
+    machine folder. Never raises an Exception. A note left by an editor that
+    was killed closes a port nobody listens on, until the next editor
+    registers and prunes it."""
     if _port(port) is None or machine_escaped():
         return False
     try:
         (editors_dir() / str(port)).unlink()
-    except OSError:
+    except Exception:
         return False
     return True
 
 
-def editor_ports() -> list:
+def editor_ports():
     """The ports an editor may serve on here, sorted: EDITOR_PORT and every
-    name in <machine dir>/editors that is a whole number from 1 to 65535
-    (written without a sign or a leading zero). At most EDITORS_MAX noted
-    ports are used, the lowest first. Never raises: a folder that is missing
-    or cannot be read, and a test process that named no machine folder, give
-    EDITOR_PORT alone."""
-    found = set()
-    if not machine_escaped():
-        try:
-            names = os.listdir(editors_dir())
-        except OSError:
-            names = []
-        for name in names:
-            if name.isascii() and name.isdigit() and str(int(name)) == name \
-                    and _port(int(name)) is not None:
-                found.add(int(name))
-    return sorted({EDITOR_PORT} | set(sorted(found)[:EDITORS_MAX]))
+    name in <machine dir>/editors that is a port written plainly
+    (_is_port_name). A machine folder or an editors folder that does not
+    exist gives EDITOR_PORT alone, and so does a test process that named no
+    machine folder (nothing is read).
+
+    None means the ports are unknown, and the caller must treat every port
+    on this computer as an editor's: the editors folder exists but cannot be
+    listed (or is not a folder), the machine folder cannot be named, or it
+    holds more than EDITORS_MAX entries. Never raises an Exception."""
+    if machine_escaped():
+        return [EDITOR_PORT]
+    try:
+        names = os.listdir(editors_dir())
+    except FileNotFoundError:
+        return [EDITOR_PORT]
+    except Exception:
+        return None
+    if len(names) > EDITORS_MAX:
+        return None
+    return sorted({EDITOR_PORT} | {int(name) for name in names if _is_port_name(name)})
 
 
 def machine_stopped():

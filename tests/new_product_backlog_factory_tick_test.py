@@ -6460,6 +6460,34 @@ class CodeStageEndTest(Clocked):
         self.assertNotIn("stage-failed", self.types())
 
 
+    def test_an_interruption_found_at_a_command_start_is_saved_before_the_kill(self):
+        on_disk = []
+        real_kill = factory._kill_run
+
+        def kill(run, now):
+            on_disk.append(("at the kill", (self.state()["run"] or {}).get("interrupted")))
+            return real_kill(run, now)
+
+        with self.moving_clock() as current:
+            def run(item, cfg, ctx):
+                self.command(ctx, "true")
+                current[0] = NOW + timedelta(seconds=600 + factory.WALL_GRACE_SECONDS + 1)
+                try:
+                    self.command(ctx, "true")
+                except BaseException:
+                    pass                    # a careless handler: the record is on disk already
+                on_disk.append(("after", (self.state()["run"] or {}).get("interrupted")))
+                return {"passed": True}
+
+            with mock.patch.object(factory, "_is_the_run", return_value=False), \
+                    mock.patch.object(factory, "_kill_run", kill):
+                result = factory.tick(self.path, runner=never_called,
+                                      stages={"groom": code_handler(run)})
+        why = "its time limit passed while the computer slept"
+        self.assertEqual(on_disk, [("at the kill", why), ("after", why)])
+        self.assertEqual(result["result"], "interrupted")
+        self.assertEqual(self.factory_of(self.a)["attempts"], {})
+
 class CodeStageSigtermTest(Clocked):
     """A SIGTERM during a code stage ends it even when the handler catches
     the raise around its command: it is noted, and comes back at the next

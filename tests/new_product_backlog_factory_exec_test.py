@@ -7,6 +7,7 @@ nest, and this suite is itself run inside one), and a test that starts `ps`
 carries requires_ps."""
 import os
 import pwd
+import shutil
 import signal
 import socket
 import subprocess
@@ -33,9 +34,10 @@ from support import requires_ps, requires_sandbox  # noqa: E402
 NETWORK_LINES = (
     '(deny network*)\n'
     '(allow network-bind network-inbound (local ip "localhost:*"))\n'
-    '(allow network-outbound (remote ip "localhost:*"))\n'
-    '(allow network* (remote unix-socket) (local unix-socket))\n'
-    '(deny network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))\n')
+    '(allow network-outbound (remote ip "localhost:*"))\n')
+UNIX_LINES = ('(allow network* (local unix-socket))\n'
+              '(deny network-outbound (remote unix-socket))\n')
+LOOKUP = '(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))\n'
 DEVICES = ('(literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelper") '
            '(literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$") (regex #"^/dev/fd/")')
 KEYCHAIN = ('(deny mach-lookup (global-name "com.apple.SecurityServer") '
@@ -68,7 +70,8 @@ class ProfileTest(Folder):
         work = self.dir / "work"
         work.mkdir()
         self.assertEqual(fexec.profile([work], []), (
-            "(version 1)\n(allow default)\n" + NETWORK_LINES
+            "(version 1)\n(allow default)\n" + NETWORK_LINES + UNIX_LINES
+            + f'(allow network-outbound (remote unix-socket (path-prefix "{work}/")))\n'
             + "(deny file-write*)\n"
             + f'(allow file-write* (subpath "{work}") {DEVICES})\n' + TAIL))
 
@@ -78,9 +81,34 @@ class ProfileTest(Folder):
         b.mkdir()
         text = fexec.profile([a, str(b)], [], network=True)
         self.assertEqual(text, (
-            "(version 1)\n(allow default)\n(deny file-write*)\n"
+            "(version 1)\n(allow default)\n" + UNIX_LINES
+            + f'(allow network-outbound (remote unix-socket (path-prefix "{a}/")) '
+            + f'(remote unix-socket (path-prefix "{b}/")))\n' + LOOKUP
+            + "(deny file-write*)\n"
             + f'(allow file-write* (subpath "{a}") (subpath "{b}") {DEVICES})\n' + TAIL))
-        self.assertNotIn("network", text[:-len(CLOSED)])    # only the editor port's rule
+        self.assertNotIn("(deny network*)", text)           # TCP and UDP stay open
+
+    def test_the_lookup_socket_only_with_the_network(self):
+        self.assertNotIn("mDNSResponder", fexec.profile([self.dir], []))
+        self.assertIn(LOOKUP, fexec.profile([self.dir], [], network=True))
+
+    def test_no_write_folder_allows_no_unix_socket(self):
+        text = fexec.profile([], [])
+        self.assertIn(UNIX_LINES, text)
+        self.assertNotIn("path-prefix", text)
+
+    def test_an_unreadable_registry_closes_every_local_port(self):
+        (self.dir / "machine" / "editors").mkdir(parents=True)
+        (self.dir / "machine" / "editors" / "9100").write_text("1")
+        with mock.patch.object(os, "listdir", side_effect=PermissionError("no")):
+            self.assertIsNone(store.editor_ports())
+            text = fexec.profile([self.dir], [])
+        self.assertTrue(text.endswith(DENIED + '(deny network-outbound (remote tcp "localhost:*"))\n'))
+        self.assertNotIn("localhost:8765", text)
+        # A list given is used as given, whatever the registry says.
+        with mock.patch.object(store, "editor_ports", return_value=None):
+            self.assertTrue(fexec.profile([self.dir], [], closed_ports=[9001]).endswith(
+                '(deny network-outbound (remote tcp "localhost:9001"))\n'))
 
     def test_a_hidden_folder_a_hidden_file_and_a_missing_path(self):
         folder, file, missing = self.dir / "keys", self.dir / ".netrc", self.dir / "nowhere"
@@ -630,6 +658,119 @@ class SandboxTest(Folder):
         self.assertEqual(self.reach(fexec.profile([self.work], []), *targets), ["1", "open"])
         self.assertTrue(store.unregister_editor(port))
         self.assertEqual(self.reach(fexec.profile([self.work], []), *targets), ["open", "open"])
+
+
+    @requires_sandbox
+    def test_every_local_port_is_refused_when_the_registry_cannot_be_read(self):
+        port = self.listener("127.0.0.1", socket.AF_INET)
+        other = self.listener("127.0.0.1", socket.AF_INET)
+        with mock.patch.object(store, "editor_ports", return_value=None):
+            for network in (False, True):
+                with self.subTest(network=network):
+                    text = fexec.profile([self.work], [], network)
+                    self.assertEqual(self.reach(text, ("127.0.0.1", port), ("localhost", other)),
+                                     ["1", "1"])
+
+    def unix_listener(self, path, datagram=False):
+        """A unix socket at `path`, made outside the sandbox by the test,
+        answering every stream connection."""
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM if datagram
+                               else socket.SOCK_STREAM)
+        server.bind(str(path))
+        self.addCleanup(server.close)
+        if not datagram:
+            server.listen(8)
+
+            def answer():
+                while True:
+                    try:
+                        conn, _ = server.accept()
+                    except OSError:
+                        return
+                    conn.close()
+
+            threading.Thread(target=answer, daemon=True).start()
+        return path
+
+    def reach_unix(self, profile, *paths):
+        """For each path, what a connection (a send for one ending .dg) from
+        inside the sandbox under `profile` gave: "open" or the errno."""
+        (self.work / "reach_unix.py").write_text(
+            "import socket, sys\n"
+            "for p in sys.argv[1:]:\n"
+            "    try:\n"
+            "        if p.endswith('.dg'):\n"
+            "            socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).sendto(b'x', p)\n"
+            "        else:\n"
+            "            s = socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect(p)\n"
+            "        print('open')\n"
+            "    except OSError as e:\n"
+            "        print(e.errno)\n")
+        sb = self.dir / "reach_unix.sb"
+        sb.write_text(profile)
+        done = self.run_line(" ".join([sys.executable, "reach_unix.py"] + [str(p) for p in paths]),
+                             profile=sb)
+        self.assertEqual(done["exit"], 0, done)
+        return done["tail"].split()
+
+    @requires_sandbox
+    def test_a_unix_socket_outside_every_write_folder_is_refused(self):
+        sibling = self.dir / (self.work.name + "-other")   # shares the work folder's prefix
+        sibling.mkdir()
+        targets = [self.unix_listener(self.outside / "o.sock"),
+                   self.unix_listener(self.outside / "o.dg", datagram=True),
+                   self.unix_listener(sibling / "s.sock")]
+        for network in (False, True):
+            with self.subTest(network=network):
+                text = fexec.profile([self.work], [], network)
+                self.assertEqual(self.reach_unix(text, *targets), ["1", "1", "1"])
+        # The same sockets with no unix-socket rule at all were reachable: the
+        # refusal is the rule's.
+        loose = fexec.profile([self.work], [], True).replace(
+            "(deny network-outbound (remote unix-socket))\n", "")
+        self.assertEqual(self.reach_unix(loose, *targets), ["open", "open", "open"])
+
+    @requires_sandbox
+    def test_a_unix_socket_in_a_write_folder_or_its_tmp_connects(self):
+        env = fexec.command_env(self.work)
+        tmp = Path(env["TMPDIR"])
+        self.assertTrue(tmp.is_relative_to(self.work))
+        targets = [self.unix_listener(self.work / "w.sock"),
+                   self.unix_listener(self.work / "w.dg", datagram=True),
+                   self.unix_listener(tmp / "t.sock")]
+        for network in (False, True):
+            with self.subTest(network=network):
+                text = fexec.profile([self.work], [], network)
+                self.assertEqual(self.reach_unix(text, *targets), ["open", "open", "open"])
+
+    @requires_sandbox
+    def test_multiprocessing_makes_its_sockets_in_tmpdir_and_reaches_them(self):
+        # A short folder: multiprocessing puts a socket at
+        # $TMPDIR/pymp-XXXXXXXX/sock-XXXXXXXX only while that path stays under
+        # its limit (92 on macOS in Python 3.14), else it tries /tmp, which the
+        # sandbox refuses. This test's usual folder under /var/folders is too
+        # long for that.
+        short = Path(tempfile.mkdtemp(prefix="fx", dir="/private/tmp"))
+        self.addCleanup(shutil.rmtree, short, True)
+        work = short / "work"
+        work.mkdir()
+        env = fexec.command_env(work)
+        self.assertLess(len(env["TMPDIR"]) + 28, 92)
+        (work / "mp.py").write_text(
+            "import os\n"
+            "from multiprocessing.connection import Client, Listener\n"
+            "with Listener() as listener:\n"
+            "    inside = listener.address.startswith(os.environ['TMPDIR'] + '/')\n"
+            "    with Client(listener.address) as c, listener.accept() as conn:\n"
+            "        c.send('hi')\n"
+            "        print('tmpdir', inside, conn.recv())\n")
+        for network in (False, True):
+            with self.subTest(network=network):
+                sb = self.dir / "mp.sb"
+                sb.write_text(fexec.profile([work], [], network))
+                done = fexec.run(f"{sys.executable} mp.py", cwd=work, env=env, timeout=30,
+                                 log=work / "log.txt", mark="m-sandbox", profile=sb)
+                self.assertEqual((done["exit"], done["tail"]), (0, "tmpdir True hi\n"), done)
 
 
 if __name__ == "__main__":
