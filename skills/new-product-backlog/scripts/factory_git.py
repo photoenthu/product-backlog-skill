@@ -3,11 +3,15 @@
 stdlib, plus factory_store.
 
 git is always started with an argument list and a time limit, never through
-a shell, with the launcher's environment plus GIT_TERMINAL_PROMPT=0 and
-GIT_OPTIONAL_LOCKS=0. A ref or a path that came from data goes after
---end-of-options or after --. A path is checked before git sees it
-(check_path). Nothing here rebases, stashes, or pushes anything but a
-factory/ branch.
+a shell, in a process group of its own (ended whole on a time-out or any
+exception, so a credential helper, an ssh or a hook does not outlive it),
+with the launcher's environment less ENV_DROP (the variables that would aim
+git at another repository or change how it reads its arguments) plus
+GIT_TERMINAL_PROMPT=0 and GIT_OPTIONAL_LOCKS=0. A ref or a path that came
+from data goes after --end-of-options or after --. A path is checked before
+git sees it (check_path). Nothing here rebases, stashes, or pushes anything
+but a factory/ branch. A fetch or a merge in the operator's repository
+carries NO_MAINTENANCE, so it never starts `gc --auto` there.
 
 gh is the binary BACKLOG_FACTORY_GH_BINARY names, else gh on the PATH, with
 GH_PROMPT_DISABLED=1 and NO_COLOR=1. Its callers give it --repo, so it never
@@ -22,9 +26,10 @@ absolute path cut to its last segment, so it can be logged or committed
 without naming a home folder.
 
 Checked with git 2.50.1 on 2026-12-21: `git cat-file -e --end-of-options
-<rev>:<path>` reads the argument as a path ("Not a valid object name
-<cwd>/<rev>"), so cat-file gets no --end-of-options; its argument cannot
-start with "-" (the commit is checked). A fast-forward goes through with an
+<rev>:<path>` and `git cat-file blob --end-of-options <rev>:<path>` work (a
+first note here said otherwise: that "measurement" was zsh reading `$B:a`
+as its own :a modifier, not git). A path "-x" after the colon is "path '-x'
+does not exist", not an option. A fast-forward goes through with an
 unrelated staged change; a real merge refuses it. A rev-list pathspec of
 `:(top)` with `:(top,exclude,literal)<folder>` counts the commits that touch
 a path outside the folder (and so needs no --literal-pathspecs).
@@ -34,6 +39,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -41,8 +47,10 @@ import threading
 import factory_store as store
 
 GH_ENV = "BACKLOG_FACTORY_GH_BINARY"
-KINDS = ("timeout", "network", "refused", "missing", "other")
-GH_KINDS = KINDS + ("auth",)
+# `auth`: the remote or gh refused the credentials (or there were none). It
+# is never `network`, so a caller does not read it as "cannot be reached".
+KINDS = ("timeout", "network", "refused", "missing", "other", "auth")
+GH_KINDS = KINDS
 TEXT_MAX = 300
 FETCH_TIMEOUT = 120
 PUSH_TIMEOUT = 120
@@ -50,8 +58,28 @@ CHANGED_LINES_MAX = 2000
 FACTORY_PREFIX = "factory/"
 SYNC_RESULTS = ("off", "elsewhere", "level", "fast-forward", "merged", "behind")
 CONFLICT_REASON = "the merge would conflict"
+# What sync_main finds before it merges: (the name for --git-path, what it means).
+IN_PROGRESS = (("MERGE_HEAD", "a merge"), ("CHERRY_PICK_HEAD", "a cherry-pick"),
+               ("REVERT_HEAD", "a revert"), ("rebase-merge", "a rebase"),
+               ("rebase-apply", "a rebase"), ("sequencer", "a cherry-pick or a revert"))
+NO_MAINTENANCE = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
+# Dropped from the environment of every git and gh call: each would aim git at
+# another repository, index or object store, or change how it reads its
+# arguments, its config or its helpers. (factory_runner.scrubbed_env keeps a
+# list of what to keep instead; a run needs no git variable at all.)
+ENV_DROP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+            "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+            "GIT_EXEC_PATH", "GIT_EXTERNAL_DIFF", "GIT_PAGER", "GIT_EDITOR",
+            "GIT_SEQUENCE_EDITOR")
+ENV_DROP_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 _BRANCH = re.compile(r"[A-Za-z0-9._/-]{1,120}")
+_GIT_AUTH = re.compile(
+    r"authentication failed|permission denied \(publickey|could not read (username|password)|"
+    r"returned error: 40[13]|permission to \S+ denied|invalid username or password|"
+    r"host key verification failed|terminal prompts disabled", re.I)
 _NETWORK = re.compile(
     r"could not resolve (host|proxy)|unable to access|connection (refused|reset|timed out)|"
     r"network is unreachable|operation timed out|could not read from remote|"
@@ -103,21 +131,25 @@ class GitError(Exception):
 
 
 class GhError(GitError):
-    """gh failed: the kinds of GitError and `auth` (gh is not logged in)."""
+    """gh failed: the kinds of GitError (`auth`: gh is not logged in)."""
     kinds = GH_KINDS
 
 
 def _env(extra: dict) -> dict:
-    env = dict(os.environ)
+    """The launcher's environment less ENV_DROP, plus `extra`."""
+    env = {k: v for k, v in os.environ.items()
+           if k not in ENV_DROP and not k.startswith(ENV_DROP_PREFIXES)}
     env.update(extra)
     return env
 
 
 def _said(err: str, out: str = "") -> str:
-    """What git said, for an error: its fatal: and error: lines, else its
-    first line."""
+    """What git said, for an error: its fatal:, error:, remote: and push
+    status lines, and any line about credentials (ssh's), else its first
+    line."""
     lines = [ln.strip() for ln in (err or "").splitlines() if ln.strip()]
-    marked = [ln for ln in lines if ln.startswith(("fatal:", "error:", "!", "remote:"))]
+    marked = [ln for ln in lines if ln.startswith(("fatal:", "error:", "!", "remote:"))
+              or _GIT_AUTH.search(ln)]
     if marked:
         return " ".join(marked)
     if lines:
@@ -126,6 +158,8 @@ def _said(err: str, out: str = "") -> str:
 
 
 def _kind(text: str) -> str:
+    if _GIT_AUTH.search(text):
+        return "auth"
     if _NETWORK.search(text):
         return "network"
     if _REFUSED.search(text):
@@ -137,15 +171,41 @@ def _git_env() -> dict:
     return _env({"GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"})
 
 
+def _end_group(proc) -> None:
+    """SIGKILL to `proc`'s whole process group, then reap the leader."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    proc.wait()
+
+
+def _run_group(argv, timeout, env, input=None, cwd=None) -> subprocess.CompletedProcess:
+    """Run `argv` to its end in a process group of its own. On a time-out
+    (subprocess.TimeoutExpired, re-raised) or any other exception the whole
+    group is ended first. OSError when it cannot be started."""
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE if input is not None
+                            else subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, errors="replace", env=env,
+                            cwd=cwd, start_new_session=True)
+    try:
+        out, err = proc.communicate(input=input, timeout=timeout)
+    except BaseException:
+        _end_group(proc)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+        raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
 def _call(root, args, timeout, input=None) -> subprocess.CompletedProcess:
     """git in `root`, to its end. Raises GitError only for a time-out or a
     git that cannot be started."""
     argv = ["git", "-C", str(root), *args]
     what = f"git {args[0] if args else ''}".strip()
     try:
-        return subprocess.run(argv, capture_output=True, text=True, errors="replace",
-                              timeout=timeout, env=_git_env(), input=input,
-                              stdin=None if input is not None else subprocess.DEVNULL)
+        return _run_group(argv, timeout, _git_env(), input)
     except subprocess.TimeoutExpired:
         raise GitError("timeout", f"{what} took longer than {timeout:g} seconds") from None
     except OSError as e:
@@ -154,12 +214,14 @@ def _call(root, args, timeout, input=None) -> subprocess.CompletedProcess:
 
 def run(root, args, timeout=30, check=True, input=None) -> str:
     """git's stdout for `args` in `root`. With `check`, an exit code other
-    than 0 raises GitError (kind network, refused or other, by what git
-    said). Raises only GitError."""
+    than 0 raises GitError (kind auth, network, refused or other, by what
+    git said). Raises only GitError."""
     done = _call(root, list(args), timeout, input)
     if check and done.returncode != 0:
         text = _said(done.stderr, done.stdout)
-        raise GitError(_kind(text), text)
+        # The kind is read from everything git said: ssh's "Permission denied
+        # (publickey)" is not on a fatal: line.
+        raise GitError(_kind(f"{done.stderr}\n{text}"), text)
     return done.stdout
 
 
@@ -272,8 +334,9 @@ def fetch_base(root, remote, branch, timeout=FETCH_TIMEOUT) -> str:
     _commit_arg(branch)
     tracking = f"refs/remotes/{remote}/{branch}"
     try:
-        run(root, ["fetch", "--no-tags", "--no-recurse-submodules", "--end-of-options",
-                   remote, f"+refs/heads/{branch}:{tracking}"], timeout=timeout)
+        run(root, [*NO_MAINTENANCE, "fetch", "--no-tags", "--no-recurse-submodules",
+                   "--end-of-options", remote, f"+refs/heads/{branch}:{tracking}"],
+            timeout=timeout)
     except GitError as e:
         raise GitError("network", e.text) from None
     head = head_of(root, tracking)
@@ -328,23 +391,31 @@ def _stream(root, args, timeout, take):
     with tempfile.TemporaryFile() as err:
         try:
             proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=err,
-                                    stdin=subprocess.DEVNULL, env=_git_env())
+                                    stdin=subprocess.DEVNULL, env=_git_env(),
+                                    start_new_session=True)
         except OSError as e:
             raise GitError("missing", f"git could not be started: {e}") from None
         fired = []
 
         def expire():
             fired.append(True)
-            proc.kill()
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
 
         timer = threading.Timer(timeout, expire)
         timer.start()
+        early = False
         try:
             result, early = take(proc.stdout)
         finally:
             timer.cancel()
-            if proc.poll() is None:
-                proc.kill()
+            if proc.poll() is None or early:
+                try:                          # stopped early, or an exception
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
             proc.stdout.close()
             proc.wait()
         if fired and not early:
@@ -398,16 +469,19 @@ def changed_lines(root, base, head, path) -> list:
 def exists_in(root, commit, path) -> bool:
     """Whether `path` exists (a file or a folder) at `commit`."""
     spec = f"{_commit_arg(commit)}:{check_path(path)}"
-    done = _call(root, ["cat-file", "-e", spec], 30)
+    done = _call(root, ["cat-file", "-e", "--end-of-options", spec], 30)
     return done.returncode == 0
 
 
 def show(root, commit, path, limit) -> bytes | None:
-    """The bytes of file `path` at `commit`, or None when it is not there or
-    is longer than `limit` bytes (no more than that is read)."""
-    if not exists_in(root, commit, path):
+    """The bytes of file `path` at `commit`, or None when it is not there,
+    is not a file (a folder, a submodule) or is longer than `limit` bytes
+    (no more than that is read)."""
+    spec = f"{_commit_arg(commit)}:{check_path(path)}"
+    done = _call(root, ["cat-file", "-t", "--end-of-options", spec], 30)
+    if done.returncode != 0 or done.stdout.strip() != "blob":
         return None
-    return _bounded(root, ["cat-file", "blob", f"{commit}:{path}"], limit)
+    return _bounded(root, ["cat-file", "blob", "--end-of-options", spec], limit)
 
 
 # ------------------------------------------------------------- writing ----
@@ -477,56 +551,133 @@ def remote_slug(root, remote) -> str | None:
     return repo_slug(urls[0]) if urls else None
 
 
-def _merge_head(root) -> bool:
-    return head_of(root, "MERGE_HEAD") is not None
+def _git_paths(root, names) -> list:
+    """Where each of `names` lives in `root`'s git folder (`git rev-parse
+    --git-path`, so a worktree or a .git file is handled), as paths."""
+    args = ["rev-parse"]
+    for name in names:
+        args += ["--git-path", name]
+    out = run(root, args, timeout=10).splitlines()
+    if len(out) != len(names):
+        raise GitError("other", "git rev-parse --git-path gave an unexpected answer")
+    return [os.path.join(str(root), rel) for rel in out]
+
+
+def _in_progress(root):
+    """What is in progress in `root` (IN_PROGRESS), or None. Raises GitError
+    when git cannot tell."""
+    found = _git_paths(root, [name for name, _what in IN_PROGRESS])
+    for (_name, what), path in zip(IN_PROGRESS, found):
+        if os.path.lexists(path):
+            return what
+    return None
+
+
+def _lock_exists(root) -> bool | None:
+    try:
+        return os.path.lexists(_git_paths(root, ["index.lock"])[0])
+    except GitError:
+        return None
+
+
+def _own_merge(root, flags, tracking, tip, timeout):
+    """One `git merge` of `tracking` (whose commit is `tip`) by this call,
+    started with no merge in progress. Returns (None, False) when it went
+    through, else (reason, stopped): `stopped` when git did more than refuse
+    (a time-out, or a merge this call started and then aborted), so no
+    second merge may follow. Aborts only this call's own merge: MERGE_HEAD
+    absent before (checked by the caller) and naming `tip` now. Never
+    deletes a lock file; one left behind is named in the reason. Never
+    raises GitError."""
+    try:
+        run(root, [*NO_MAINTENANCE, "merge", *flags, "--no-autostash", "--no-stat",
+                   "--end-of-options", tracking], timeout=timeout)
+        return None, False
+    except GitError as e:
+        failure = e
+    reasons, stopped = [], failure.kind == "timeout"
+    if head_of(root, "MERGE_HEAD") == tip:
+        stopped = True
+        try:
+            conflicted = run(root, ["diff", "--name-only", "--diff-filter=U"],
+                             check=False).strip()
+        except GitError:
+            conflicted = ""
+        try:
+            run(root, ["merge", "--abort"], timeout=60)
+            reasons.append(CONFLICT_REASON if conflicted
+                           else f"git stopped the merge: {failure.text}")
+        except GitError as e:
+            reasons.append(f"git stopped the merge and could not undo it ({e.text}): "
+                           "finish or abort it by hand")
+    else:
+        reasons.append(failure.text)
+    if failure.kind == "timeout":
+        reasons.append("the working tree may be partly updated")
+    if stopped and _lock_exists(root):
+        reasons.append("index.lock was left behind and was not removed")
+    return "; ".join(reasons), stopped
 
 
 def sync_main(root, remote, branch, mode) -> dict:
     """Bring local `branch` up to its remote-tracking ref, when `branch` is
     checked out: a fast-forward, or with mode `merge` a merge when the two
-    have diverged. Returns {"result", "by", "reason"} (SYNC_RESULTS). When
-    git refuses, nothing changed; a merge that stops on a conflict is
-    aborted. Never fetches, rebases, stashes or pushes."""
+    have diverged. Returns {"result", "by", "reason"} (SYNC_RESULTS).
+
+    Nothing is tried while a merge, a cherry-pick, a revert or a rebase is
+    in progress (IN_PROGRESS), or while index.lock exists: that is the
+    operator's work, and the result is `behind`. When git refuses, nothing
+    changed. A merge this call started that stops (on a conflict) is
+    aborted; nothing else is ever aborted. A git failure is never raised:
+    it is `behind`, with git's words. Never fetches, rebases, stashes or
+    pushes."""
     if mode == "off":
         return {"result": "off", "by": None, "reason": None}
     current = current_branch(root)
-    if current != branch:
-        return {"result": "elsewhere", "by": None,
-                "reason": f"{current} is checked out" if current else "HEAD is detached"}
+    if current is not None and current != branch:
+        return {"result": "elsewhere", "by": None, "reason": f"{current} is checked out"}
     tracking = f"refs/remotes/{remote}/{branch}"
-    if head_of(root, tracking) is None:
+    tip = head_of(root, tracking)
+    try:
+        by = commit_count(root, f"refs/heads/{branch}", tracking) if tip else None
+    except GitError:
+        by = None
+    try:
+        busy = _in_progress(root)            # a rebase detaches HEAD: asked first
+    except GitError as e:
+        return {"result": "behind", "by": by,
+                "reason": f"git could not tell whether a merge is in progress: {e.text}"}
+    if busy:
+        return {"result": "behind", "by": by, "reason": f"{busy} is in progress here"}
+    if current is None:
+        return {"result": "elsewhere", "by": None, "reason": "HEAD is detached"}
+    if tip is None:
         return {"result": "behind", "by": None,
                 "reason": f"{remote}/{branch} is not known here"}
-    by = commit_count(root, f"refs/heads/{branch}", tracking)
+    if by is None:
+        return {"result": "behind", "by": None, "reason": "git could not count the commits"}
     if by == 0:
         return {"result": "level", "by": 0, "reason": None}
-    try:
-        run(root, ["merge", "--ff-only", "--no-autostash", "--no-stat", "--end-of-options",
-                   tracking], timeout=60)
+    if _lock_exists(root) is not False:
+        return {"result": "behind", "by": by,
+                "reason": "another git process is running here (index.lock exists)"}
+    reason, stopped = _own_merge(root, ["--ff-only"], tracking, tip, 60)
+    if reason is None:
         return {"result": "fast-forward", "by": by, "reason": None}
-    except GitError as e:
-        refusal = e.text
-        if e.kind == "timeout" or mode != "merge":
-            return {"result": "behind", "by": by, "reason": refusal}
-    try:
-        run(root, ["merge", "--no-edit", "--no-autostash", "--no-stat", "--end-of-options",
-                   tracking], timeout=120)
-        return {"result": "merged", "by": by, "reason": None}
-    except GitError as e:
-        refusal = e.text
-    if _merge_head(root):
-        conflicted = run(root, ["diff", "--name-only", "--diff-filter=U"], check=False).strip()
-        run(root, ["merge", "--abort"], timeout=60)
-        reason = CONFLICT_REASON if conflicted else f"git stopped the merge: {refusal}"
+    if stopped or mode != "merge":
         return {"result": "behind", "by": by, "reason": reason}
-    return {"result": "behind", "by": by, "reason": refusal}
+    reason, _stopped = _own_merge(root, ["--no-edit"], tracking, tip, 120)
+    if reason is None:
+        return {"result": "merged", "by": by, "reason": None}
+    return {"result": "behind", "by": by, "reason": reason}
 
 
 # ------------------------------------------------------------------ gh ----
 
 def gh(args, timeout=30, input=None) -> str:
-    """gh's stdout for `args`. Raises GhError: missing, auth, network,
-    timeout or other."""
+    """gh's stdout for `args`, run in / in a process group of its own (ended
+    whole on a time-out or any exception). Raises GhError: missing, auth,
+    network, timeout or other."""
     binary = os.environ.get(GH_ENV)
     if not binary:
         if os.environ.get(store.NO_REAL_RUNS_ENV):
@@ -537,9 +688,7 @@ def gh(args, timeout=30, input=None) -> str:
             raise GhError("missing", "gh is not installed (not on the PATH)")
     env = _env({"GH_PROMPT_DISABLED": "1", "NO_COLOR": "1"})
     try:
-        done = subprocess.run([binary, *args], capture_output=True, text=True, errors="replace",
-                              timeout=timeout, env=env, input=input, cwd="/",
-                              stdin=None if input is not None else subprocess.DEVNULL)
+        done = _run_group([binary, *args], timeout, env, input, cwd="/")
     except subprocess.TimeoutExpired:
         raise GhError("timeout", f"gh took longer than {timeout:g} seconds") from None
     except OSError as e:

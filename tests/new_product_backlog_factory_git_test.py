@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -22,6 +23,35 @@ import factory_git as fgit  # noqa: E402
 import factory_runner  # noqa: E402
 import factory_store as store  # noqa: E402
 from support import fake_gh, fixture_git, git_project  # noqa: E402
+
+
+def fake_binary(test, name, script) -> str:
+    """A folder holding an executable `name` (a shell script), put first on
+    the PATH for the rest of `test`. Returns the folder."""
+    folder = tempfile.TemporaryDirectory()
+    test.addCleanup(folder.cleanup)
+    path = os.path.join(os.path.realpath(folder.name), name)
+    with open(path, "w") as f:
+        f.write("#!/bin/sh\n" + script)
+    os.chmod(path, 0o755)
+    patcher = mock.patch.dict(os.environ, {
+        "PATH": os.path.dirname(path) + os.pathsep + os.environ["PATH"]})
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    return os.path.dirname(path)
+
+
+def gone(pid, seconds=5.0) -> bool:
+    """Whether process `pid` has ended (and been reaped by its new parent)
+    within `seconds`."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
 
 
 class Project(unittest.TestCase):
@@ -101,7 +131,8 @@ class ErrorTest(unittest.TestCase):
 
     def test_kinds(self):
         with self.assertRaises(ValueError):
-            fgit.GitError("auth", "x")
+            fgit.GitError("cosmic", "x")
+        self.assertEqual(fgit.GitError("auth", "x").kind, "auth")
         self.assertEqual(fgit.GhError("auth", "x").kind, "auth")
         self.assertTrue(issubclass(fgit.GhError, fgit.GitError))
 
@@ -111,17 +142,35 @@ class RunTest(Project):
         self.assertEqual(fgit.run(self.root, ["rev-parse", "HEAD"]).strip(), self.first)
         seen = {}
 
-        def fake(argv, **kw):
-            seen.update(kw, argv=argv)
+        def fake(argv, timeout, env, input=None, cwd=None):
+            seen.update(argv=argv, env=env)
             return subprocess.CompletedProcess(argv, 0, "out", "")
 
-        with mock.patch.object(fgit.subprocess, "run", fake):
+        with mock.patch.object(fgit, "_run_group", fake):
             self.assertEqual(fgit.run(self.root, ["status"]), "out")
         self.assertEqual(seen["argv"], ["git", "-C", str(self.root), "status"])
         self.assertEqual(seen["env"]["GIT_TERMINAL_PROMPT"], "0")
         self.assertEqual(seen["env"]["GIT_OPTIONAL_LOCKS"], "0")
         self.assertEqual(seen["env"]["PATH"], os.environ["PATH"])
-        self.assertNotIn("shell", seen)
+
+    def test_the_variables_that_aim_git_elsewhere_are_dropped(self):
+        other = self.scratch / "other-repo"
+        fixture_git(self.scratch, "init", "-q", "-b", "main", str(other))
+        planted = {name: str(other / ".git") for name in fgit.ENV_DROP}
+        planted.update({"GIT_DIR": str(other / ".git"), "GIT_LITERAL_PATHSPECS": "1",
+                        "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.bare",
+                        "GIT_CONFIG_VALUE_0": "true",
+                        "GIT_CONFIG_PARAMETERS": "'user.name'='Planted'"})
+        head = self.commit(files={"src/code.py": "x = 1\n"})
+        with mock.patch.dict(os.environ, planted):
+            self.assertEqual(fgit.run(self.root, ["rev-parse", "HEAD"]).strip(), head)
+            self.assertEqual(fgit.identity(self.root)["name"], "Test")
+            # Literal pathspecs would read :(top) as a file name and count 0.
+            self.assertEqual(fgit.unpushed_outside(self.root, "origin", "main", "docs"), 1)
+            env = fgit._env({})
+        for name in planted:
+            self.assertNotIn(name, env)
+        self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.environ["GIT_CONFIG_GLOBAL"])
 
     def test_a_refusal_is_a_git_error(self):
         with self.assertRaises(fgit.GitError) as caught:
@@ -130,22 +179,52 @@ class RunTest(Project):
         self.assertEqual(fgit.run(self.root, ["rev-parse", "--verify", "-q", "nope"],
                                   check=False), "")
 
-    def test_a_timeout_and_a_missing_git(self):
-        def slow(argv, **kw):
-            raise subprocess.TimeoutExpired(argv, kw["timeout"])
-
-        with mock.patch.object(fgit.subprocess, "run", slow):
-            with self.assertRaises(fgit.GitError) as caught:
-                fgit.run(self.root, ["status"], timeout=3)
+    def test_a_timeout_ends_git_s_whole_process_group(self):
+        pidfile = self.scratch / "child.pid"
+        fake_binary(self, "git", f'sleep 300 &\necho $! > "{pidfile}"\nsleep 300\n')
+        started = time.monotonic()
+        with self.assertRaises(fgit.GitError) as caught:
+            fgit.run(self.root, ["status"], timeout=1)
         self.assertEqual(caught.exception.kind, "timeout")
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertTrue(gone(int(pidfile.read_text())))
 
-        def gone(argv, **kw):
-            raise FileNotFoundError("git")
+    def test_a_bounded_read_that_times_out_ends_the_group(self):
+        pidfile = self.scratch / "child.pid"
+        fake_binary(self, "git", f'sleep 300 &\necho $! > "{pidfile}"\nsleep 300\n')
+        with self.assertRaises(fgit.GitError) as caught:
+            fgit._stream(self.root, ["diff"], 1, lambda stream: (stream.read(), False))
+        self.assertEqual(caught.exception.kind, "timeout")
+        self.assertTrue(gone(int(pidfile.read_text())))
 
-        with mock.patch.object(fgit.subprocess, "run", gone):
+    def test_a_missing_git(self):
+        with mock.patch.dict(os.environ, {"PATH": str(self.scratch / "nothing-here")}):
             with self.assertRaises(fgit.GitError) as caught:
                 fgit.run(self.root, ["status"])
         self.assertEqual(caught.exception.kind, "missing")
+
+    def test_credential_failures_are_auth(self):
+        texts = (
+            "fatal: unable to access 'https://github.com/o/n.git/': "
+            "The requested URL returned error: 403",
+            "remote: Invalid username or password.\nfatal: Authentication failed for "
+            "'https://github.com/o/n.git/'",
+            "git@github.com: Permission denied (publickey).\nfatal: Could not read from "
+            "remote repository.",
+            "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+            "remote: Permission to o/n.git denied to someone.",
+        )
+        for text in texts:
+            with self.subTest(text=text[:40]):
+                fake_binary(self, "git", f"cat >&2 <<'EOF'\n{text}\nEOF\nexit 128\n")
+                with self.assertRaises(fgit.GitError) as caught:
+                    fgit.run(self.root, ["push", "origin", "factory/BL-001-x"])
+                self.assertEqual(caught.exception.kind, "auth")
+        fake_binary(self, "git", "echo 'fatal: unable to access: Could not resolve host: "
+                                 "github.com' >&2\nexit 128\n")
+        with self.assertRaises(fgit.GitError) as caught:
+            fgit.run(self.root, ["fetch"])
+        self.assertEqual(caught.exception.kind, "network")
 
     def test_input_reaches_git(self):
         out = fgit.run(self.root, ["hash-object", "--stdin"], input="hello\n")
@@ -197,6 +276,24 @@ class FetchTest(Project):
         self.assertEqual(caught.exception.kind, "network")
         self.assertNotIn(str(self.scratch), caught.exception.text)
 
+    def test_no_maintenance_in_the_main_repository(self):
+        seen = []
+        real = fgit.run
+
+        def spy(root, args, **kw):
+            seen.append(list(args))
+            return real(root, args, **kw)
+
+        self.advance_remote({"up.txt": "up\n"})
+        with mock.patch.object(fgit, "run", spy):
+            fgit.fetch_base(self.root, "origin", "main")
+            fgit.sync_main(self.root, "origin", "main", "merge")
+        acting = [a for a in seen if "fetch" in a or ("merge" in a and "--abort" not in a)]
+        self.assertTrue(any("fetch" in a for a in acting))
+        self.assertTrue(any("merge" in a for a in acting))
+        for args in acting:
+            self.assertEqual(args[:4], ["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
+
     def test_a_file_address_passes_the_guard(self):
         fixture_git(self.root, "remote", "add", "byfile", "file://" + str(self.remote))
         self.assertEqual(fgit.fetch_base(self.root, "byfile", "main"), self.first)
@@ -237,6 +334,15 @@ class ChangedTest(Project):
         # a.txt: 2 added, 1 deleted; b.txt: 1 added; bin.dat: one file, no lines.
         self.assertEqual(fgit.sizes(self.root, base, head), {"files": 3, "lines": 4})
 
+    def test_sizes_counts_a_rename_once(self):
+        text = "".join(f"line {n}\n" for n in range(20))
+        base = self.commit(files={"old name.txt": text})
+        fixture_git(self.root, "mv", "--", "old name.txt", "new name.txt")
+        (self.root / "new name.txt").write_text(text + "one more\n")
+        fixture_git(self.root, "add", "--", "new name.txt")
+        head = self.commit(files={"c.txt": "c\n"})
+        self.assertEqual(fgit.sizes(self.root, base, head), {"files": 2, "lines": 2})
+
     def test_diff_text_is_bounded(self):
         head = self.commit(files={"a.txt": "line\n" * 50})
         text = fgit.diff_text(self.root, self.first, head, 100_000)
@@ -260,6 +366,8 @@ class ChangedTest(Project):
         self.assertEqual(fgit.show(self.root, head, "dir/a.txt", 100), b"hello\n")
         self.assertIsNone(fgit.show(self.root, head, "dir/a.txt", 3))
         self.assertIsNone(fgit.show(self.root, self.first, "dir/a.txt", 100))
+        self.assertIsNone(fgit.show(self.root, head, "dir", 100))     # a folder
+        self.assertTrue(fgit.exists_in(self.root, head, "dir"))
 
     def test_a_path_that_could_escape_is_refused(self):
         for bad in ("/etc/passwd", "-p", "a/../b", "..", "a\x00b", "a\nb", "a\rb", ""):
@@ -333,6 +441,22 @@ class UnpushedTest(Project):
         self.assertEqual(fgit.unpushed_outside(self.root, "origin", "main", "docs/backlog"), 2)
         fixture_git(self.root, "update-ref", "-d", "refs/remotes/origin/main")
         self.assertIsNone(fgit.unpushed_outside(self.root, "origin", "main", "docs/backlog"))
+
+
+class IsolationTest(Project):
+    def test_a_per_user_ignore_file_has_no_effect(self):
+        home = self.scratch / "home"
+        for folder in (home / ".config" / "git", Path(os.environ["XDG_CONFIG_HOME"]) / "git"):
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "ignore").write_text("*.txt\n")
+            (folder / "attributes").write_text("*.md -diff\n")
+        (self.root / "note.txt").write_text("n\n")
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            status = fixture_git(self.root, "status", "--porcelain")
+            self.assertIn("?? note.txt", status)
+            head = self.commit(files={"README.md": "# Changed\n"})
+            self.assertEqual(fgit.changed_lines(self.root, self.first, head, "README.md"),
+                             ["-# Project", "+# Changed"])
 
 
 class SlugTest(Project):
@@ -449,6 +573,135 @@ class SyncTest(Project):
         self.assertEqual((self.root / "README.md").read_text(), "# Local\n")
         self.assertEqual((self.root / "notes.txt").read_text(), "dirty\n")
 
+    def operator_merge(self):
+        """The operator's own merge of a topic branch on main, stopped on a
+        conflict in README.md, while origin/main is one commit ahead."""
+        self.advance_remote({"up.txt": "up\n"})
+        fixture_git(self.root, "checkout", "-q", "-b", "topic")
+        self.commit(files={"README.md": "# Topic\n", "t.txt": "t\n"})
+        fixture_git(self.root, "checkout", "-q", "main")
+        self.commit(files={"README.md": "# Mine\n"})
+        done = subprocess.run(["git", "-C", str(self.root), "merge", "--no-edit", "topic"],
+                              capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIsNotNone(fgit.head_of(self.root, "MERGE_HEAD"))
+
+    def snapshot(self):
+        git = self.root / ".git"
+        return {"status": self.status(),
+                "readme": (self.root / "README.md").read_bytes(),
+                "merge_head": (git / "MERGE_HEAD").read_bytes()
+                if (git / "MERGE_HEAD").exists() else None,
+                "index": (git / "index").read_bytes(),
+                "head": fgit.head_of(self.root, "HEAD")}
+
+    def test_an_operator_s_resolved_merge_is_left_alone(self):
+        self.operator_merge()
+        (self.root / "README.md").write_text("RESOLVED BY OPERATOR\n")
+        fixture_git(self.root, "add", "--", "README.md")
+        before = self.snapshot()
+        for mode in ("ff", "merge"):
+            with self.subTest(mode=mode):
+                got = fgit.sync_main(self.root, "origin", "main", mode)
+                self.assertEqual(got, {"result": "behind", "by": 1,
+                                       "reason": "a merge is in progress here"})
+                self.assertEqual(self.snapshot(), before)
+
+    def test_an_operator_s_unresolved_merge_is_left_alone(self):
+        self.operator_merge()
+        before = self.snapshot()
+        got = fgit.sync_main(self.root, "origin", "main", "merge")
+        self.assertEqual(got["reason"], "a merge is in progress here")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_cherry_pick_a_revert_and_a_rebase_in_progress(self):
+        self.advance_remote({"up.txt": "up\n"})
+        fixture_git(self.root, "checkout", "-q", "-b", "topic")
+        picked = self.commit(files={"README.md": "# Topic\n"})
+        fixture_git(self.root, "checkout", "-q", "main")
+        mine = self.commit(files={"README.md": "# Mine\n"})
+        cases = (
+            (["cherry-pick", picked], "a cherry-pick is in progress here", "cherry-pick"),
+            (["revert", "--no-edit", mine], None, "revert"),
+            (["rebase", "topic"], "a rebase is in progress here", "rebase"),
+        )
+        for args, reason, abort in cases:
+            with self.subTest(what=abort):
+                if abort == "revert":
+                    # A revert that stops: revert a commit a later one touches.
+                    self.commit(files={"README.md": "# Mine, again\n"})
+                    args = ["revert", "--no-edit", mine]
+                    reason = "a revert is in progress here"
+                done = subprocess.run(["git", "-C", str(self.root), *args],
+                                      capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+                state = self.status()
+                index = (self.root / ".git" / "index").read_bytes()
+                got = fgit.sync_main(self.root, "origin", "main", "merge")
+                self.assertEqual(got["result"], "behind")
+                self.assertEqual(got["reason"], reason)
+                self.assertEqual(self.status(), state)
+                self.assertEqual((self.root / ".git" / "index").read_bytes(), index)
+                fixture_git(self.root, abort, "--abort")
+
+    def test_a_lookup_that_fails_changes_nothing(self):
+        self.advance_remote({"up.txt": "up\n"})
+        real = fgit.run
+
+        def failing(root, args, **kw):
+            if "--git-path" in args:
+                raise fgit.GitError("other", "fatal: no")
+            return real(root, args, **kw)
+
+        with mock.patch.object(fgit, "run", failing):
+            got = fgit.sync_main(self.root, "origin", "main", "merge")
+        self.assertEqual(got["result"], "behind")
+        self.assertIn("could not tell", got["reason"])
+        self.assertEqual(fgit.head_of(self.root, "main"), self.first)
+
+    def test_an_index_lock_is_never_touched(self):
+        self.advance_remote({"up.txt": "up\n"})
+        lock = self.root / ".git" / "index.lock"
+        lock.write_text("someone else's")
+        got = fgit.sync_main(self.root, "origin", "main", "merge")
+        self.assertEqual(got["result"], "behind")
+        self.assertIn("index.lock", got["reason"])
+        self.assertEqual(lock.read_text(), "someone else's")
+
+    def test_an_abort_that_fails_is_reported_not_raised(self):
+        self.advance_remote({"README.md": "# Upstream\n"})
+        self.commit(files={"README.md": "# Local\n"})
+        real = fgit.run
+
+        def no_abort(root, args, **kw):
+            if "--abort" in args:
+                raise fgit.GitError("other", "fatal: could not abort")
+            return real(root, args, **kw)
+
+        with mock.patch.object(fgit, "run", no_abort):
+            got = fgit.sync_main(self.root, "origin", "main", "merge")
+        self.assertEqual(got["result"], "behind")
+        self.assertIn("could not undo it", got["reason"])
+        self.assertIn("could not abort", got["reason"])
+
+    def test_a_time_out_is_reported_not_raised(self):
+        self.advance_remote({"up.txt": "up\n"})
+        self.commit(files={"local.txt": "l\n"})
+        real = fgit.run
+        calls = []
+
+        def slow(root, args, **kw):
+            if "merge" in args:
+                calls.append(list(args))
+                raise fgit.GitError("timeout", "git merge took longer than 60 seconds")
+            return real(root, args, **kw)
+
+        with mock.patch.object(fgit, "run", slow):
+            got = fgit.sync_main(self.root, "origin", "main", "merge")
+        self.assertEqual(got["result"], "behind")
+        self.assertIn("partly updated", got["reason"])
+        self.assertEqual(len(calls), 1)            # no second merge after a time-out
+
     def test_no_tracking_ref(self):
         fixture_git(self.root, "update-ref", "-d", "refs/remotes/origin/main")
         got = fgit.sync_main(self.root, "origin", "main", "merge")
@@ -488,7 +741,7 @@ class GhTest(unittest.TestCase):
     def test_refused_under_the_guard_without_the_variable(self):
         with mock.patch.dict(os.environ):
             os.environ.pop(fgit.GH_ENV, None)
-            with mock.patch.object(fgit.subprocess, "run") as never:
+            with mock.patch.object(fgit.subprocess, "Popen") as never:
                 with self.assertRaises(RuntimeError):
                     fgit.gh(["pr", "list"])
             never.assert_not_called()
@@ -512,10 +765,13 @@ class GhTest(unittest.TestCase):
                 with self.assertRaises(fgit.GhError) as caught:
                     fgit.gh(["pr", "view", "1"])
                 self.assertEqual(caught.exception.kind, kind)
-        fake_gh(self, "sleep 5\n")
+        pidfile = Path(tempfile.mkdtemp()) / "child.pid"
+        self.addCleanup(lambda: pidfile.unlink(missing_ok=True) or pidfile.parent.rmdir())
+        fake_gh(self, f'sleep 300 &\necho $! > "{pidfile}"\nsleep 300\n')
         with self.assertRaises(fgit.GhError) as caught:
-            fgit.gh(["pr", "list"], timeout=0.5)
+            fgit.gh(["pr", "list"], timeout=1)
         self.assertEqual(caught.exception.kind, "timeout")
+        self.assertTrue(gone(int(pidfile.read_text())))     # the whole group ended
         with mock.patch.dict(os.environ, {fgit.GH_ENV: "/nonexistent/gh"}):
             with self.assertRaises(fgit.GhError) as caught:
                 fgit.gh(["pr", "list"])
@@ -525,7 +781,7 @@ class GhTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PATH": "/nonexistent"}):
             os.environ.pop(fgit.GH_ENV, None)
             os.environ.pop(store.NO_REAL_RUNS_ENV, None)
-            with mock.patch.object(fgit.subprocess, "run") as never:
+            with mock.patch.object(fgit.subprocess, "Popen") as never:
                 with self.assertRaises(fgit.GhError) as caught:
                     fgit.gh(["pr", "list"])
             never.assert_not_called()

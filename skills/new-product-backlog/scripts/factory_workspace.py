@@ -8,10 +8,26 @@
   meta.json {"item", "branch", "base", "madeAt"}, written by make.
 
 A clone is made with --no-hardlinks (an object file shared with the main
-repository could be damaged from inside the clone), and has no remote. Git
-runs in a clone only before anything from the built tree ran there: after
-a build run started, the launcher reads the branch with `collect`, a fetch
-from the clone's path into the main repository, and inspects it there.
+repository could be damaged from inside the clone), and has no remote.
+
+The rule: once a command has run in repo/ or verify/ (a build run, a set-up
+command, a verification command), the launcher runs no git with that folder
+as its repository. Such a command can write the clone's .git/config
+(core.fsmonitor, core.hooksPath, a filter or a diff driver) or its hooks,
+and the launcher's next git call there would run them outside any sandbox.
+So:
+  make      clones from the main repository and runs git in repo/ only
+            before it returns, before any command can run there;
+  checkout  clones verify/ from the main repository, never from repo/;
+  restore   runs git in verify/ only right after checkout, and refuses
+            (RuntimeError) unless checkout made that verify/ in this
+            process and its git files (config, hooks, info, alternates)
+            are as checkout left them; it also overrides core.hooksPath
+            and core.fsmonitor on its command line;
+  collect   is the one contact with a used clone: a fetch run from the
+            main repository's side (see its docstring), after which every
+            question about the commits is answered in the main repository;
+  setup, remove, sweep run no git at all.
 
 Every function that touches a folder refuses (RuntimeError) in a test
 process that named no work root (store.work_escaped), so a test can never
@@ -19,6 +35,7 @@ reach the real work folders.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pwd
@@ -42,6 +59,9 @@ COLLECT_TIMEOUT = 300
 SETUP_HEARTBEAT_SECONDS = 5.0
 PROFILE_NAME = "setup.sb"
 _SLUG_RUN = re.compile(r"[^a-z0-9]+")
+# verify/ folders checkout made in this process, with their git files' digest,
+# until restore uses them (the rule in the module docstring).
+_FRESH: dict = {}
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 
 
@@ -160,40 +180,88 @@ def _clone(root, target: Path, commit: str, branch=None) -> None:
     exclude.write_text(text + EXCLUDE_LINE + "\n", encoding="utf-8")
 
 
+def _as_git_error(what: str, error: Exception) -> fgit.GitError:
+    return fgit.GitError("other", f"{what}: {error}")
+
+
 def make(backlog_path, item, base) -> dict:
     """The item's work folder made afresh: whatever was there removed, then
     repo/ a private clone on the item's branch at `base`. Writes meta.json.
-    Returns {"repo", "branch", "base"}. Raises GitError (or ValueError for a
-    base that is not a commit)."""
+    Returns {"repo", "branch", "base"}.
+
+    Raises GitError for any failure of git or of the file system (a folder
+    that cannot be removed or written included), and ValueError for a base
+    that is not a commit or a recorded branch that is not a factory/ branch.
+    A caller handles those two. (RuntimeError only in a test process that
+    named no work root.)"""
     p = paths(backlog_path, item["id"])
     if not (isinstance(base, str) and _HEX40.fullmatch(base)):
         raise ValueError(f"not a commit: {base!r}")
-    remove(backlog_path, item["id"])
-    branch = branch_name(item)
-    p["dir"].mkdir(parents=True)
-    _clone(_root(backlog_path), p["repo"], base, branch)
-    store.write_json(p["meta"], {"item": item["id"], "branch": branch, "base": base,
-                                 "madeAt": store.iso(store.now_utc())})
+    branch = fgit.check_factory_branch(branch_name(item))
+    try:
+        remove(backlog_path, item["id"])
+        p["dir"].mkdir(parents=True)
+        _clone(_root(backlog_path), p["repo"], base, branch)
+        store.write_json(p["meta"], {"item": item["id"], "branch": branch, "base": base,
+                                     "madeAt": store.iso(store.now_utc())})
+    except (OSError, RuntimeError) as e:
+        raise _as_git_error("the work folder could not be made", e) from None
     return {"repo": p["repo"], "branch": branch, "base": base}
 
 
+def _git_digest(folder: Path) -> str:
+    """A digest of the git files a command could use to make the next git
+    call run something: config, commondir, hooks/, info/ and the object
+    alternates, names and contents."""
+    git = Path(folder) / ".git"
+    h = hashlib.sha256()
+    entries = [git / "config", git / "commondir", git / "objects" / "info" / "alternates"]
+    for sub in ("hooks", "info"):
+        if (git / sub).is_dir():
+            entries.extend(sorted((git / sub).rglob("*")))
+    for path in entries:
+        h.update(str(path.relative_to(git)).encode() + b"\0")
+        if path.is_symlink():
+            h.update(b"link:" + os.readlink(path).encode())
+        elif path.is_file():
+            h.update(path.read_bytes())
+        h.update(b"\0")
+    h.update(repr(sorted(p.name for p in git.iterdir())).encode())
+    return h.hexdigest()
+
+
 def checkout(backlog_path, item, commit) -> Path:
-    """verify/ made afresh: a private clone detached at `commit`, replacing
-    what was there. Returns its path."""
+    """verify/ made afresh: a private clone of the main repository (never of
+    repo/) detached at `commit`, replacing what was there. Returns its path.
+    Raises GitError (file-system failures included) and ValueError for a
+    commit that is not one."""
     p = paths(backlog_path, item["id"])
-    _clone(_root(backlog_path), p["verify"], commit)
+    _FRESH.pop(os.path.realpath(p["verify"]), None)
+    try:
+        _clone(_root(backlog_path), p["verify"], commit)
+    except OSError as e:
+        raise _as_git_error("the checkout could not be made", e) from None
+    _FRESH[os.path.realpath(p["verify"])] = _git_digest(p["verify"])
     return p["verify"]
 
 
 def restore(backlog_path, item_id, base, files) -> None:
     """In a verify/ that checkout has just made, before any command ran in
-    it: each of `files` put back as it was at `base`."""
+    it: each of `files` put back as it was at `base`. Refuses
+    (RuntimeError) a verify/ that checkout did not make in this process, one
+    already restored, or one whose git files changed since (a command ran
+    there): git is never run in a used checkout."""
     if not (isinstance(base, str) and _HEX40.fullmatch(base)):
         raise ValueError(f"not a commit: {base!r}")
     files = [fgit.check_path(f) for f in files]
+    verify = paths(backlog_path, item_id)["verify"]
+    made = _FRESH.pop(os.path.realpath(verify), None)
+    if made is None or not verify.is_dir() or _git_digest(verify) != made:
+        raise RuntimeError("restore runs only on a checkout just made, before any command "
+                           "ran in it")
     if files:
-        fgit.run(paths(backlog_path, item_id)["verify"],
-                 ["--literal-pathspecs", "checkout", "--quiet", base, "--", *files],
+        fgit.run(verify, ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                          "--literal-pathspecs", "checkout", "--quiet", base, "--", *files],
                  timeout=CHECKOUT_TIMEOUT)
 
 
@@ -201,13 +269,28 @@ def collect(backlog_path, item, branch) -> str:
     """The build's branch fetched from repo/ into the main repository's
     branch of the same name, received objects checked. Returns its commit.
     A branch checked out in the main repository is a GitError (git refuses
-    to fetch into it)."""
+    to fetch into it).
+
+    This is the one git contact with a used clone. git runs in the main
+    repository; the clone's side is `git-upload-pack <repo>`, which reads
+    the clone's own config. Measured on git 2.50.1 (2026-12-21) with a clone
+    whose config set core.fsmonitor, core.hooksPath (a hook for every name,
+    pre-upload-pack and post-upload-pack included), uploadpack.packObjectsHook
+    and core.alternateRefsCommand, each writing a marker: the fetch wrote
+    none (a `git status` in the clone ran two at once). git's documentation
+    says uploadpack.packObjectsHook, the one upload-pack key that names a
+    command, is honoured only from protected configuration (system, global,
+    command line), never from the repository's own. The other uploadpack.*
+    keys (hideRefs, allow*SHA1InWant, keepAlive, allowFilter,
+    allowRefInWant) and pack.* change what is sent, not what runs, and
+    fetch.fsckObjects checks what arrives. The fetch carries no
+    --upload-pack and runs no gc here (NO_MAINTENANCE)."""
     fgit.check_factory_branch(branch)
     repo = paths(backlog_path, item["id"])["repo"]
     root = _root(backlog_path)
     ref = f"refs/heads/{branch}"
-    fgit.run(root, ["-c", "fetch.fsckObjects=true", "fetch", "--quiet", "--no-tags",
-                    "--no-recurse-submodules", "--", str(repo), f"+{ref}:{ref}"],
+    fgit.run(root, [*fgit.NO_MAINTENANCE, "-c", "fetch.fsckObjects=true", "fetch", "--quiet",
+                    "--no-tags", "--no-recurse-submodules", "--", str(repo), f"+{ref}:{ref}"],
              timeout=COLLECT_TIMEOUT)
     head = fgit.head_of(root, ref)
     if head is None:
@@ -237,11 +320,13 @@ def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
     first that failed as {"name", "exit", "seconds", "tail", "timedOut"},
     else None.
 
-    With stages.verify.sandbox `on`, every command runs under one profile
-    written beside `log` (never where a command can write, so no command can
-    change the rules the next runs under): the verification sandbox with the
-    network allowed, writes only under the item's work folder, and the
-    hidden paths of factory_exec.hidden and stages.verify.hide. With the
+    `where` is the item's repo/ or verify/ (else ValueError). With
+    stages.verify.sandbox `on`, every command runs under one profile written
+    beside `log` (never where a command can write, so no command can change
+    the rules the next runs under): the verification sandbox with the
+    network allowed, writes only under `where` and the item's home/ and
+    tmp/ (so a command cannot rewrite meta.json or the other clone), and
+    the hidden paths of factory_exec.hidden and stages.verify.hide. With the
     sandbox `off` there is no profile at all.
 
     `deadline` (a time.monotonic value) bounds the whole set: a command gets
@@ -254,16 +339,19 @@ def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
     if not commands:
         return None
     p = paths(backlog_path, item_id)
+    if os.path.realpath(where) not in (os.path.realpath(p["repo"]),
+                                       os.path.realpath(p["verify"])):
+        raise ValueError("set-up commands run in the item's repo/ or verify/ only")
+    env = fexec.command_env(p["dir"])        # makes home/ and tmp/
     profile = None
     if cfg["stages"]["verify"]["sandbox"] == "on":
         profile = Path(log).parent / PROFILE_NAME
-        if _inside(profile, p["dir"]) or _inside(profile, where):
+        if _inside(profile, p["dir"]):
             raise ValueError("the set-up profile must not be written where a command can write")
-        text = fexec.profile([p["dir"]], fexec.hidden(_real_home(),
-                                                      cfg["stages"]["verify"]["hide"]),
+        text = fexec.profile([where, p["home"], p["tmp"]],
+                             fexec.hidden(_real_home(), cfg["stages"]["verify"]["hide"]),
                              network=True)
         profile.write_text(text, encoding="utf-8")
-    env = fexec.command_env(p["dir"])
     for command in commands:
         left = deadline - time.monotonic()
         if left <= 0:
@@ -316,14 +404,17 @@ def orphans(backlog_path, data) -> list:
                   if core.ID_RE.fullmatch(entry.name) and entry.name not in claimed)
 
 
-def sweep(backlog_path, data) -> list:
+def sweep(backlog_path, data, problems=None) -> list:
     """Remove every orphan's work folder; return the ids removed. A folder
-    remove refuses, or cannot remove, is left and the rest still go."""
+    remove refuses, or cannot remove, is left and the rest still go; given
+    a list as `problems`, each such folder is appended to it as {"id",
+    "reason"} (one clean line), for the caller's event."""
     removed = []
     for item_id in orphans(backlog_path, data):
         try:
             if remove(backlog_path, item_id):
                 removed.append(item_id)
-        except (RuntimeError, OSError):
-            continue                         # left for the operator; the rest still go
+        except (RuntimeError, OSError) as e:
+            if problems is not None:         # left for the operator; the rest still go
+                problems.append({"id": item_id, "reason": fgit.clean(str(e))})
     return removed

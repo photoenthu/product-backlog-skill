@@ -67,6 +67,10 @@ def temporary_work_dir(test: unittest.TestCase) -> str:
 
 GH_ENV = "BACKLOG_FACTORY_GH_BINARY"      # factory_git.GH_ENV
 GIT_TIMEOUT = 60
+# The whole global git config of a git_project test: git's default per-user
+# ignore and attributes files (under XDG_CONFIG_HOME or ~/.config/git) are
+# read even with an empty GIT_CONFIG_GLOBAL, unless these name another file.
+GLOBAL_CONFIG = "[core]\n\texcludesFile = /dev/null\n\tattributesFile = /dev/null\n"
 
 
 def _set_env(test: unittest.TestCase, name: str, value: str) -> None:
@@ -99,18 +103,26 @@ def git_project(test: unittest.TestCase) -> dict:
     commit holding a README and an empty backlog at docs/backlog/, and a
     local bare repository as `origin`, pushed. Returns {"root", "backlog",
     "remote"} (real paths). For the rest of the test, git reads no global or
-    system settings (an empty GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM), so a
-    hook, a signing rule or a template on this computer cannot change a
-    result; the identity is set in the repository's own config."""
+    system settings (GIT_CONFIG_GLOBAL names a file holding only
+    GLOBAL_CONFIG, GIT_CONFIG_NOSYSTEM) and no per-user ignore or attributes
+    file (XDG_CONFIG_HOME is an empty temporary folder, and the global file
+    points core.excludesFile and core.attributesFile at /dev/null), so a
+    hook, a signing rule, a template or an ignore rule on this computer
+    cannot change a result; the identity is set in the repository's own
+    config."""
     import core                       # the test module put the scripts on sys.path
 
     folder = tempfile.TemporaryDirectory()
     test.addCleanup(folder.cleanup)
     base = os.path.realpath(folder.name)
     empty = os.path.join(base, "gitconfig")
-    open(empty, "w").close()
+    with open(empty, "w") as f:
+        f.write(GLOBAL_CONFIG)
+    xdg = os.path.join(base, "xdg")
+    os.mkdir(xdg)
     _set_env(test, "GIT_CONFIG_GLOBAL", empty)
     _set_env(test, "GIT_CONFIG_NOSYSTEM", "1")
+    _set_env(test, "XDG_CONFIG_HOME", xdg)
     root = os.path.join(base, "project")
     remote = os.path.join(base, "remote.git")
     os.mkdir(root)

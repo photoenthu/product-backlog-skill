@@ -172,6 +172,22 @@ class MakeTest(Project):
         self.assertFalse((p["repo"] / "leftover.txt").exists())
         self.assertFalse((p["tmp"] / "x").exists())
 
+    def test_a_recorded_branch_that_is_not_a_factory_branch(self):
+        with self.assertRaises(ValueError):
+            ws.make(self.backlog, item(build={"branch": "main"}), self.base)
+        self.assertFalse(ws.exists(self.backlog, "BL-001"))
+
+    def test_a_folder_that_cannot_be_removed_is_a_git_error(self):
+        outside = self.scratch / "elsewhere"
+        outside.mkdir()
+        project = self.work / store.project_key(self.backlog)
+        project.mkdir(parents=True)
+        (project / "BL-001").symlink_to(outside)
+        with self.assertRaises(fgit.GitError) as caught:
+            ws.make(self.backlog, item(), self.base)
+        self.assertEqual(caught.exception.kind, "other")
+        self.assertTrue(outside.is_dir())
+
     def test_a_base_that_is_not_a_commit(self):
         with self.assertRaises(ValueError):
             ws.make(self.backlog, item(), "main")
@@ -199,6 +215,23 @@ class CheckoutTest(Project):
         self.assertEqual(fgit.head_of(self.root, "refs/heads/" + made["branch"]), head)
         self.assertEqual(fgit.current_branch(self.root), "main")
         self.assertEqual(fixture_git(self.root, "status", "--porcelain"), "")
+
+    def test_collect_runs_nothing_planted_in_the_clone(self):
+        made = self.built()
+        repo = made["repo"]
+        marker = self.scratch / "marker"
+        hooks = self.scratch / "hooks"
+        hooks.mkdir()
+        for name in ("pre-upload-pack", "post-upload-pack", "reference-transaction",
+                     "post-checkout", "post-index-change", "fsmonitor-watchman"):
+            (hooks / name).write_text(f"#!/bin/sh\necho {name} >> '{marker}'\ncat >/dev/null\n")
+            os.chmod(hooks / name, 0o755)
+        fixture_git(repo, "config", "core.hooksPath", str(hooks))
+        fixture_git(repo, "config", "core.fsmonitor", f"echo fsmonitor >> '{marker}'; true")
+        head = self.commit(repo, {"src/x.py": "x\n"})
+        marker.unlink(missing_ok=True)       # the commit above ran the clone's own hooks
+        self.assertEqual(ws.collect(self.backlog, item(), made["branch"]), head)
+        self.assertFalse(marker.exists())
 
     def test_collect_into_a_branch_checked_out_in_the_main_repository(self):
         made = self.built()
@@ -228,11 +261,48 @@ class CheckoutTest(Project):
                          "c, long enough to rename\n")
         with self.assertRaises(ValueError):
             ws.restore(self.backlog, "BL-001", self.base2, ["../x"])
+        with self.assertRaises(RuntimeError):               # once per checkout
+            ws.restore(self.backlog, "BL-001", self.base2, ["tests/test_a.py"])
         # A new checkout replaces what was there.
         (verify / "stray.txt").write_text("from a command\n")
         verify = ws.checkout(self.backlog, item(), head)
         self.assertFalse((verify / "stray.txt").exists())
         self.assertEqual((verify / "tests" / "test_a.py").read_text(), "a, weakened\n")
+
+
+class RestoreRuleTest(Project):
+    built = CheckoutTest.built
+
+    def setUp(self):
+        super().setUp()
+        made = self.built()
+        self.head = self.commit(made["repo"], {"tests/test_a.py": "a, weakened\n"})
+        ws.collect(self.backlog, item(), made["branch"])
+        self.marker = self.scratch / "marker"
+
+    def test_a_checkout_a_command_changed_is_refused(self):
+        verify = ws.checkout(self.backlog, item(), self.head)
+        fixture_git(verify, "config", "core.fsmonitor", f"touch '{self.marker}'; true")
+        with self.assertRaises(RuntimeError):
+            ws.restore(self.backlog, "BL-001", self.base2, ["tests/test_a.py"])
+        self.assertFalse(self.marker.exists())
+        self.assertEqual((verify / "tests" / "test_a.py").read_text(), "a, weakened\n")
+
+    def test_a_planted_hook_is_refused(self):
+        verify = ws.checkout(self.backlog, item(), self.head)
+        hook = verify / ".git" / "hooks" / "post-checkout"
+        hook.write_text(f"#!/bin/sh\ntouch '{self.marker}'\n")
+        os.chmod(hook, 0o755)
+        with self.assertRaises(RuntimeError):
+            ws.restore(self.backlog, "BL-001", self.base2, ["tests/test_a.py"])
+        self.assertFalse(self.marker.exists())
+
+    def test_a_checkout_not_made_here_is_refused(self):
+        verify = ws.checkout(self.backlog, item(), self.head)
+        ws._FRESH.clear()                     # as in another process
+        with self.assertRaises(RuntimeError):
+            ws.restore(self.backlog, "BL-001", self.base2, ["tests/test_a.py"])
+        self.assertTrue(verify.is_dir())
 
 
 class RemoveTest(Project):
@@ -291,6 +361,21 @@ class SweepTest(Project):
         self.assertEqual(sorted(p.name for p in project.iterdir()),
                          ["BL-001", "BL-003", "not-an-item"])
         self.assertEqual(ws.orphans(self.backlog, data), [])
+
+    def test_a_folder_that_cannot_be_removed_is_reported(self):
+        outside = self.scratch / "elsewhere"
+        outside.mkdir()
+        project = self.work / store.project_key(self.backlog)
+        project.mkdir(parents=True)
+        (project / "BL-009").symlink_to(outside)
+        (project / "BL-010").mkdir()
+        problems = []
+        self.assertEqual(ws.sweep(self.backlog, {"items": []}, problems), ["BL-010"])
+        self.assertEqual([p["id"] for p in problems], ["BL-009"])
+        self.assertIn("refusing to remove", problems[0]["reason"])
+        self.assertNotIn("\n", problems[0]["reason"])
+        self.assertTrue(outside.is_dir())
+        self.assertEqual(ws.sweep(self.backlog, {"items": []}), [])     # no list: still fine
 
     def test_no_project_folder(self):
         self.assertEqual(ws.orphans(self.backlog, {"items": []}), [])
@@ -359,13 +444,49 @@ class SetupTest(Project):
         text = profiles[0].read_text()
         self.assertNotIn("(deny network*)", text)        # set-up gets the network
         self.assertIn("(deny file-write*)", text)
-        self.assertIn(f'(subpath "{ws.paths(self.backlog, "BL-001")["dir"]}")', text)
+        p = ws.paths(self.backlog, "BL-001")
+        self.assertIn(f'(allow file-write* (subpath "{self.where}") (subpath "{p["home"]}") '
+                      f'(subpath "{p["tmp"]}") ', text)
+        self.assertNotIn(f'(subpath "{p["dir"]}")', text)
         for rule in fexec.DENY_RULES:
             self.assertIn(rule, text)
         self.assertIn(".ssh", text)
         # Every editor port is closed to set-up too, network or not: the last rule.
         self.assertIn('(remote tcp "localhost:8765")', text.splitlines()[-1])
         self.assertTrue(text.splitlines()[-1].startswith("(deny network-outbound "))
+
+    @requires_sandbox
+    def test_a_command_in_repo_cannot_write_verify_or_the_meta_file(self):
+        p = ws.paths(self.backlog, "BL-001")
+        p["verify"].mkdir()
+        meta = p["meta"].read_bytes()
+        cfg = self.with_setup([
+            {"name": "other", "run": f"echo x > '{p['verify']}/planted'", "timeoutSeconds": 30},
+        ])
+        got = self.call(cfg)
+        self.assertNotEqual(got["exit"], 0)
+        cfg = self.with_setup([
+            {"name": "meta", "run": f"echo x > '{p['meta']}'", "timeoutSeconds": 30}])
+        got = self.call(cfg)
+        self.assertNotEqual(got["exit"], 0)
+        self.assertFalse((p["verify"] / "planted").exists())
+        self.assertEqual(p["meta"].read_bytes(), meta)
+        cfg = self.with_setup([
+            {"name": "own", "run": 'touch here.txt "$HOME/h.txt" "$TMPDIR/t.txt"',
+             "timeoutSeconds": 30}])
+        self.assertIsNone(self.call(cfg))
+        self.assertTrue((self.where / "here.txt").exists())
+        self.assertTrue((p["home"] / "h.txt").exists())
+        self.assertTrue((p["tmp"] / "t.txt").exists())
+
+    def test_set_up_runs_only_in_repo_or_verify(self):
+        cfg = self.with_setup([{"name": "one", "run": "true", "timeoutSeconds": 30}],
+                              sandbox="off")
+        for where in (ws.paths(self.backlog, "BL-001")["dir"], self.scratch):
+            with self.subTest(where=where):
+                with self.assertRaises(ValueError):
+                    ws.setup(self.backlog, "BL-001", cfg, where, self.log, "mark-1",
+                             time.monotonic() + 60)
 
     def test_the_profile_may_not_sit_where_a_command_can_write(self):
         cfg = self.with_setup([{"name": "one", "run": "true", "timeoutSeconds": 30}])
