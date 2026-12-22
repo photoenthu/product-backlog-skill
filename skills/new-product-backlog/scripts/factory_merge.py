@@ -1180,6 +1180,15 @@ def note_failure(state, reason, now) -> list:
     return [["merge-failed", {"reason": reason}]]
 
 
+def tick_pushes(pr, cfg) -> bool:
+    """Whether the tick pushes a local record `pr` (the row's record or a
+    pulls entry: its "why") by itself: build mode on, and no reason that
+    holds it for the operator (HELD_LOCAL). The one rule: the step's push
+    and what Telegram says about a record not pushed read it."""
+    return (store.stage_mode(cfg, "build") == "on"
+            and not any(reason in HELD_LOCAL for reason in pr.get("why") or []))
+
+
 def _at_merge(item) -> bool:
     obj = item.get("factory")
     return (isinstance(obj, dict) and obj.get("stage") == "merge"
@@ -1263,9 +1272,8 @@ class _Step:
         self._done(item, self._apply(item, since, decision, seen))
 
     def _pushes(self, pr) -> bool:
-        """Whether _open would push this local record."""
-        return (store.stage_mode(self.cfg, "build") == "on"
-                and not any(reason in HELD_LOCAL for reason in pr.get("why") or []))
+        """Whether _open would push this local record (tick_pushes)."""
+        return tick_pushes(pr, self.cfg)
 
     def _watch_held(self, item, since, number, away=False) -> None:
         """A local record with a pull request that is not pushed (held for
