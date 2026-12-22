@@ -858,20 +858,23 @@ def squash(root, base, head, branch, message, author) -> str:
     return new
 
 
-def push(root, remote, branch, lease=None, timeout=PUSH_TIMEOUT) -> None:
+def push(root, remote, branch, lease=None, timeout=PUSH_TIMEOUT, commit=None) -> None:
     """Push local `branch` (a factory/ branch, else ValueError before git is
     called) to the same name on `remote`. With `lease` (a commit) the remote
-    branch is replaced only while it is still at that commit."""
+    branch is replaced only while it is still at that commit. With `commit`
+    (a full commit id) that commit is pushed to the branch's name, whatever
+    the local branch holds now."""
     check_factory_branch(branch)
-    if lease is not None and not (isinstance(lease, str) and _HEX40.fullmatch(lease)):
-        raise ValueError(f"a lease must be a commit: {lease!r}")
+    for name, value in (("lease", lease), ("commit", commit)):
+        if value is not None and not (isinstance(value, str) and _HEX40.fullmatch(value)):
+            raise ValueError(f"a {name} must be a commit: {value!r}")
     _commit_arg(remote)
     _guard_remote(root, remote, push=True)
     ref = f"refs/heads/{branch}"
     args = ["push", "--no-follow-tags", "--recurse-submodules=no"]
     if lease is not None:
         args.append(f"--force-with-lease={ref}:{lease}")
-    run(root, args + ["--end-of-options", remote, f"{ref}:{ref}"], timeout=timeout)
+    run(root, args + ["--end-of-options", remote, f"{commit or ref}:{ref}"], timeout=timeout)
 
 
 def delete_branch(root, branch) -> bool:

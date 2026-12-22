@@ -1091,7 +1091,9 @@ class NextTest(Project):
                   "acceptance": passed()["acceptance"], "findings": passed()["findings"]}
         self.assertEqual(got, {"stage": "merge",
                                "factory": {"reviewed": record,
-                                           "pr": {"state": "local", "since": at(NOW)}},
+                                           "pr": {"state": "local", "since": at(NOW),
+                                                  "branch": BRANCH, "who": "operator",
+                                                  "why": ["mode", "route", "class", "size"]}},
                                "events": [["reviewed", {"run": "run-1", "verdict": "pass",
                                                         "blockers": 0}]]})
         self.assertEqual(core._validate_reviewed(record, "reviewed"), [])
@@ -1134,12 +1136,14 @@ class NextTest(Project):
         # At the limit, with one more allowed, it goes back.
         self.assertEqual(self.answer(changes(), item=item, maxRework=2)["stage"], "build")
 
-    def test_a_pull_request_record_already_there_is_kept(self):
+    def test_a_pull_request_already_open_is_kept_for_the_next_push(self):
         item = self.item()
         item["factory"]["pr"] = {"state": "open", "since": at(NOW - timedelta(days=1)),
-                                 "branch": BRANCH, "number": 7}
+                                 "branch": "factory/BL-001-its-first-name", "number": 7}
         got = self.answer(passed(), item=item)
-        self.assertEqual(got["factory"]["pr"], item["factory"]["pr"])
+        self.assertEqual(got["factory"]["pr"], {
+            "state": "local", "since": at(NOW), "branch": "factory/BL-001-its-first-name",
+            "number": 7, "who": "operator", "why": ["mode", "route", "class", "size"]})
 
     def test_the_model_is_the_one_the_run_used_not_the_config_now(self):
         cfg = copy.deepcopy(self.cfg)
@@ -1252,7 +1256,8 @@ class TickTest(Project):
         head = obj["build"]["head"]
         self.assertEqual((obj["reviewed"]["verdict"], obj["reviewed"]["head"],
                           obj["reviewed"]["model"]), ("pass", head, "opus"))
-        self.assertEqual(obj["pr"], {"state": "local", "since": at(NOW)})
+        self.assertEqual(obj["pr"], {"state": "local", "since": at(NOW), "branch": BRANCH,
+                                     "who": "operator", "why": ["mode", "class"]})
         spec = self.reviews[0]
         self.assertEqual(Path(spec["cwd"]), made[0]["checkout"].resolve())
         run_dir = Path(spec["resultPath"]).parent
@@ -1274,8 +1279,12 @@ class TickTest(Project):
         self.assertEqual([(e["item"], e["verdict"], e["blockers"]) for e in found],
                          [(self.a, "pass", 0)])
         self.assertEqual(core.validate(core.load(self.backlog)), [])
-        # Nothing runs at merge yet: the next tick does nothing.
+        # The next tick runs nothing; the merge step finds the remote is not
+        # on GitHub and says so, and leaves the row as it was.
         self.assertEqual(self.tick()["outcome"], "idle")
+        self.assertEqual(self.obj()["pr"]["state"], "local")
+        self.assertEqual(store.load_state(self.backlog)["mergeError"]["reason"],
+                         "the remote is not a GitHub repository")
 
     def test_a_review_asking_for_changes_sends_the_findings_to_the_next_build(self):
         self.verdicts = [changes(), passed()]

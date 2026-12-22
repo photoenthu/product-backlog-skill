@@ -1554,7 +1554,18 @@ class SandboxOnTest(Project):
 
     def test_other_items_and_other_projects_cannot_be_read(self):
         p = self.paths()
-        other_item = p["dir"].parent / "BL-002"
+        self.verdict("true")
+        # BL-002 is a real item whose stage keeps its work folder (the tick's
+        # sweep removes a folder no item claims), at a stage behind BL-001's,
+        # so it is not run first.
+        data = core.load(self.backlog)
+        other = core.add_item(data, name="Another thing", description="Another thing.",
+                              priority="low")["id"]
+        core.set_factory(data, other, {"stage": "build", "stageSince": at(NOW),
+                                       "attempts": {}, "selectedAt": at(NOW)})
+        core.save(self.backlog, data)
+        self.assertEqual(other, "BL-002")
+        other_item = p["dir"].parent / other
         other_project = self.work / "ffff0000"
         for folder in (other_item, other_project):
             folder.mkdir(parents=True)

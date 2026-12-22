@@ -941,10 +941,22 @@ def tried_to_push(denials) -> bool:
                for d in denials or [])
 
 
-def path_class(path, cfg) -> str:
-    """The auto-merge class of `path`. A stand-in until the merge stage
-    (factory_merge.path_class) exists: every path is `other`."""
-    return "other"
+def change_classes(changed, cfg) -> list:
+    """The auto-merge classes of a change (factory_merge.path_class), sorted,
+    for build.classes: a rename's old path counts as a deletion, and a path
+    in no class adds factory_merge.UNCLASSED, which no configured class can
+    be named, so the class gate fails for it. More than core.CLASSES_MAX
+    classes keep the marker first, so a list cut short never passes."""
+    import factory_merge as merge       # here: factory_merge imports this module
+    found = set()
+    for entry in changed:
+        found.add(merge.path_class(entry["path"], entry["status"], cfg) or merge.UNCLASSED)
+        if entry.get("old"):
+            found.add(merge.path_class(entry["old"], "D", cfg) or merge.UNCLASSED)
+    ordered = sorted(found)
+    if len(ordered) > core.CLASSES_MAX:
+        ordered = [merge.UNCLASSED] + [c for c in ordered if c != merge.UNCLASSED]
+    return ordered[:core.CLASSES_MAX]
 
 
 # ---------------------------------------------------------- the settings ----
@@ -1916,8 +1928,8 @@ def _validate_held(result, item, ctx, branch, base, repo) -> list:
     denials = ctx.get("denials") or []
     sizes = fgit.sizes(root, base, head)
     facts = {"branch": branch, "base": base, "head": head, "files": sizes["files"],
-             "lines": sizes["lines"],
-             "classes": sorted({path_class(e["path"], cfg) for e in changed})[:core.CLASSES_MAX],
+             "lines": sizes["lines"], "binary": len(fgit.binary_paths(root, base, head)),
+             "classes": change_classes(changed, cfg),
              "door": _door(changed, cfg),
              "testsChanged": _tests_changed(root, base, changed,
                                             cfg["stages"]["verify"]["testPaths"]),
@@ -1952,6 +1964,8 @@ def build_next(item, result, ctx) -> dict:
               "complexity": complexity}
     record.update({key: facts[key] for key in ("branch", "base", "head", "files", "lines",
                                                 "classes")})
+    if "binary" in facts:       # an older build.json has none: the size gate then fails
+        record["binary"] = facts["binary"]
     record["summary"] = result["summary"]
     for key in ("choices", "checks", "followUps"):
         if key in result:

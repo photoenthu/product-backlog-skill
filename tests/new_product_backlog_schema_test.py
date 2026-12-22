@@ -161,9 +161,9 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         self.assertEqual(set(build["required"]), {"at", "run", "outcome", "model"})
         self.assertEqual(set(build["properties"]),
                          {"at", "run", "outcome", "model", "complexity", "branch", "base",
-                          "head", "files", "lines", "classes", "summary", "choices", "checks",
-                          "followUps", "door", "testsChanged", "triedToPush", "denials",
-                          "blocked"})
+                          "head", "files", "lines", "binary", "classes", "summary", "choices",
+                          "checks", "followUps", "door", "testsChanged", "triedToPush",
+                          "denials", "blocked"})
         bp = build["properties"]
         self.assertEqual(bp["outcome"]["enum"], list(core.BUILD_OUTCOMES))
         self.assertEqual(bp["complexity"]["enum"], list(core.COMPLEXITIES))
@@ -172,6 +172,7 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         self.assertEqual(bp["head"], commit)
         self.assertEqual(bp["files"], {"type": "integer", "minimum": 0})
         self.assertEqual(bp["lines"], {"type": "integer", "minimum": 0})
+        self.assertEqual(bp["binary"], {"type": "integer", "minimum": 0})
         self.assertEqual(bp["classes"], {"type": "array", "maxItems": core.CLASSES_MAX,
                                          "items": text(core.CLASS_NAME_MAX)})
         self.assertEqual(bp["summary"], text(core.SUMMARY_MAX))

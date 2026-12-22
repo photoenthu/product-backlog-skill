@@ -750,9 +750,9 @@ def _wholes(record: dict, p: str, keys: tuple) -> list[str]:
 def _validate_build(build, p: str) -> list[str]:
     problems = _object_problems(
         build, p, ("at", "run", "outcome", "model"),
-        ("complexity", "branch", "base", "head", "files", "lines", "classes", "summary",
-         "choices", "checks", "followUps", "door", "testsChanged", "triedToPush", "denials",
-         "blocked"))
+        ("complexity", "branch", "base", "head", "files", "lines", "binary", "classes",
+         "summary", "choices", "checks", "followUps", "door", "testsChanged", "triedToPush",
+         "denials", "blocked"))
     if problems:
         return problems
     problems.extend(_strings(build, p, ("at", "run", "model")))
@@ -762,7 +762,7 @@ def _validate_build(build, p: str) -> list[str]:
         problems.append(f"{p}.complexity: must be one of {', '.join(COMPLEXITIES)}")
     problems.extend(_text_problems(build, p, {"branch": BRANCH_MAX, "summary": SUMMARY_MAX}))
     problems.extend(_commits(build, p, ("base", "head")))
-    problems.extend(_wholes(build, p, ("files", "lines", "denials")))
+    problems.extend(_wholes(build, p, ("files", "lines", "binary", "denials")))
     problems.extend(_bools(build, p, ("triedToPush",)))
     if "classes" in build and not _texts(build["classes"], CLASSES_MAX, CLASS_NAME_MAX):
         problems.append(f"{p}.classes: must be a list of at most {CLASSES_MAX} strings "

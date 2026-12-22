@@ -748,6 +748,16 @@ class ExecutionStateTest(_Project):
         store.save_state(self.path, state)
         again = store.load_state(self.path, strict=True)
         self.assertEqual((again["mainBehind"], again["mergeError"]), (behind, error))
+        # By how much may be unknown (factory_git.sync_main's by of None).
+        unknown = dict(behind, by=None)
+        self.assertEqual(self.put(mainBehind=unknown)["mainBehind"], unknown)
+
+    def test_the_sweep_problems_said(self):
+        self.assertEqual(store.EMPTY_STATE["sweepNoted"], [])
+        self.assertEqual(self.put(sweepNoted=["BL-001: x"])["sweepNoted"], ["BL-001: x"])
+        for bad in ("x", [1], None, {}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.put(sweepNoted=bad)["sweepNoted"], [])
 
     def test_malformed_records_are_dropped(self):
         behind = {"by": 3, "since": "2026-12-21T10:00:00Z", "reason": "local changes"}

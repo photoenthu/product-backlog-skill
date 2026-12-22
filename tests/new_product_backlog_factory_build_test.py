@@ -34,6 +34,7 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 import core  # noqa: E402
 import factory  # noqa: E402
 import factory_build as build  # noqa: E402
+import factory_merge as merge  # noqa: E402
 import factory_events as events  # noqa: E402
 import factory_exec as fexec  # noqa: E402
 import factory_git as fgit  # noqa: E402
@@ -1850,10 +1851,19 @@ class ValidateTest(Project):
         head = self.facts()["head"]
         self.assertEqual(self.facts(), {
             "branch": self.branch, "base": self.base, "head": head, "files": 2, "lines": 3,
-            "classes": ["other"], "door": None, "testsChanged": [], "triedToPush": False,
-            "denials": 0})
+            "binary": 0, "classes": [merge.UNCLASSED, "docs"], "door": None,
+            "testsChanged": [], "triedToPush": False, "denials": 0})
         self.assertEqual(fgit.head_of(self.root, "refs/heads/" + self.branch), head)
         self.assertEqual(self.tree(head), self.tree(built_head))
+
+    def test_binary_files_and_classes_are_counted(self):
+        self.made()
+        self.build_commit(files={"docs/a.md": "x\n", "docs/b.bin": "a\x00b\n",
+                                 "tests/new_test.py": "assert True\n"})
+        self.assertEqual(self.validate(), [])
+        facts = self.facts()
+        self.assertEqual((facts["files"], facts["binary"], facts["classes"]),
+                         (3, 1, ["docs", "tests"]))
 
     def tree(self, commit):
         return raw_git(self.root, "rev-parse", commit + "^{tree}").strip()
@@ -2663,7 +2673,7 @@ class NextTest(Project):
         folder = store.runs_dir(self.backlog) / "run-1"
         folder.mkdir(parents=True, exist_ok=True)
         facts = {"branch": "factory/BL-001-add-the-thing", "base": "a" * 40, "head": "b" * 40,
-                 "files": 2, "lines": 7, "classes": ["other"],
+                 "files": 2, "lines": 7, "binary": 1, "classes": ["docs"],
                  "door": {"name": "schema", "matched": "path db/x.sql"},
                  "testsChanged": ["tests/a_test.py"], "triedToPush": True, "denials": 3}
         facts.update(over)
@@ -2689,7 +2699,7 @@ class NextTest(Project):
         self.assertEqual(record, {
             "at": at(NOW), "run": "run-1", "outcome": "built", "model": "sonnet",
             "complexity": "simple", "branch": facts["branch"], "base": facts["base"],
-            "head": facts["head"], "files": 2, "lines": 7, "classes": ["other"],
+            "head": facts["head"], "files": 2, "lines": 7, "binary": 1, "classes": ["docs"],
             "summary": "Added the thing.", "choices": built()["choices"],
             "checks": built()["checks"], "followUps": ["Document it."],
             "door": facts["door"], "testsChanged": ["tests/a_test.py"], "triedToPush": True,

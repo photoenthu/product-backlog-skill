@@ -205,6 +205,7 @@ EMPTY_STATE = {
     "dueNoted": [],            # the decisions whose passed deadline was already logged
     "mainBehind": None,        # {"by", "since", "reason"}: local main is behind the remote
     "mergeError": None,        # {"reason", "since"}: the last failure to reach the remote
+    "sweepNoted": [],          # the work-folder sweep's problems already logged
     # {stage: {"check", "detail", "since", "seen", "item"}}: a stage whose
     # prepare said not now, set aside for its tick. `since` is when the reason
     # began, `seen` when a prepare last gave it. Cleared when its prepare
@@ -902,9 +903,14 @@ def load_state(backlog_path, strict: bool = False) -> dict:
     if not (isinstance(due, list) and all(isinstance(d, str) for d in due)):
         state["dueNoted"] = []
     behind = state["mainBehind"]
-    if not (isinstance(behind, dict) and _whole(behind.get("by"), 0, 10**9)
+    # `by` None: git could not count the commits (factory_git.sync_main).
+    if not (isinstance(behind, dict) and "by" in behind
+            and (behind["by"] is None or _whole(behind["by"], 0, 10**9))
             and isinstance(behind.get("since"), str) and isinstance(behind.get("reason"), str)):
         state["mainBehind"] = None
+    noted = state["sweepNoted"]
+    if not (isinstance(noted, list) and all(isinstance(n, str) for n in noted)):
+        state["sweepNoted"] = []
     error = state["mergeError"]
     if not (isinstance(error, dict) and isinstance(error.get("reason"), str)
             and isinstance(error.get("since"), str)):

@@ -7186,5 +7186,59 @@ class CodeStageSigtermTest(Clocked):
         self.assert_ended_as_a_sigterm_tick()
 
 
+class MergeStepTest(Engine):
+    """The merge step's place in the tick: after the decisions' step, in
+    every build mode, its events written and its lines committed. The step
+    itself is tested in new_product_backlog_factory_merge_test.py."""
+
+    def test_it_runs_after_the_decisions_step_whatever_the_build_mode(self):
+        order = []
+        real = factory.decisions.tick_step
+
+        def decisions_step(*args, **kwargs):
+            order.append("decisions")
+            return real(*args, **kwargs)
+
+        def merge_step(path, cfg, state, now):
+            order.append(("merge", cfg["stages"]["build"]["mode"]))
+            return {"events": [["pr-opened", {"item": "BL-001", "number": 5}]],
+                    "lines": ["factory: BL-001 pull request #5 opened"]}
+
+        committed = []
+        with mock.patch.object(factory.decisions, "tick_step", decisions_step), \
+                mock.patch.object(factory.factory_merge, "tick_step", merge_step), \
+                mock.patch.object(factory, "_commit",
+                                  lambda path, lines, state=None, now=None:
+                                  committed.append(list(lines)) or {"state": "off"}):
+            self.tick()
+        self.assertEqual(order, ["decisions", ("merge", "off")])
+        self.assertIn("pr-opened", self.types())
+        self.assertIn(["factory: BL-001 pull request #5 opened"], committed)
+
+    def test_not_while_stopped_or_switched_off(self):
+        with mock.patch.object(factory.factory_merge, "tick_step") as step:
+            store.set_stop(self.path, "test", NOW)
+            self.tick()
+            store.clear_stop(self.path)
+            self.configure(enabled=False)
+            self.tick()
+        step.assert_not_called()
+
+    def test_an_unexpected_error_fails_the_tick(self):
+        with mock.patch.object(factory.factory_merge, "tick_step",
+                               side_effect=ValueError("boom")):
+            with self.assertRaises(ValueError):
+                self.tick()
+        self.assertEqual(self.state()["lastOutcome"], "error")
+
+    def test_a_git_or_gh_error_does_not_fail_the_tick(self):
+        for error in (factory.factory_git.GitError("refused", "no"),
+                      factory.factory_git.GhError("other", "gh said no")):
+            with self.subTest(error=error), \
+                    mock.patch.object(factory.factory_merge, "tick_step", side_effect=error):
+                self.assertNotEqual(self.tick()["outcome"], "error")
+                self.assertEqual(self.state()["mergeError"]["reason"], error.text)
+
+
 if __name__ == "__main__":
     unittest.main()

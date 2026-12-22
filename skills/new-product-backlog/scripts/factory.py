@@ -11,8 +11,10 @@ code that a test can drive with a fake.
   3. refuse if the factory is switched off or stopped; then, in code, move
      shipped items to done and let discarded ones leave (factory_intake.py);
      settle decisions past their deadline (mode on) and move items ready
-     to leave decide to build (factory_decisions.py); forget a commit
-     failure once nothing owned is left to commit
+     to leave decide to build (factory_decisions.py); open, watch and
+     merge pull requests and bring local main up to date (factory_merge.py,
+     in every build mode); forget a commit failure once nothing owned is
+     left to commit
   4. find work: the login probe when it is due (daily, on a hold's schedule,
      to read a stale meter before an item runs, or to judge an item run that
      failed without saying why), else a job that is due today (a run that
@@ -74,7 +76,9 @@ import core
 import factory_decisions as decisions
 import factory_events as events
 import factory_exec
+import factory_git
 import factory_intake as intake
+import factory_merge
 import factory_governor as governor
 import factory_machine as machine
 import factory_notify as notify
@@ -775,6 +779,17 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
         events.append(path, type_, now=now, **fields)
     if step["line"]:
         _commit(path, [step["line"]], state, now)
+    # Then, in code and in every build mode: pull requests are opened and
+    # watched, and local main is brought up to date. A git or gh failure is
+    # recorded as mergeError, never the tick's; any other failure fails it.
+    try:
+        step = factory_merge.tick_step(path, cfg, state, now)
+    except factory_git.GitError as e:   # GhError too; tick_step keeps its own
+        step = {"events": factory_merge.note_failure(state, e.text, now), "lines": []}
+    for type_, fields in step["events"]:
+        events.append(path, type_, now=now, **fields)
+    if step["lines"]:
+        _commit(path, step["lines"], state, now)
     _forget_commit_failure(path, state)
     stages, jobs = handlers
     _forget_not_now(path, state, stages)

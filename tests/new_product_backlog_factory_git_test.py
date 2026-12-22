@@ -659,6 +659,17 @@ class PushTest(Project):
         self.assertEqual(self.remote_head("factory/BL-001-x"), two)
         self.assertIsNone(self.remote_head("main-copy"))
 
+    def test_push_a_named_commit_whatever_the_branch_is_now(self):
+        fixture_git(self.root, "checkout", "-q", "-b", "factory/BL-001-x")
+        one = self.commit(files={"a.txt": "a\n"})
+        self.commit(files={"b.txt": "b\n"})              # the branch moved on since
+        fixture_git(self.root, "checkout", "-q", "main")
+        fgit.push(self.root, "origin", "factory/BL-001-x", commit=one)
+        self.assertEqual(self.remote_head("factory/BL-001-x"), one)
+        for bad in ("HEAD", "main", one[:12], "-" + one[1:]):
+            with self.subTest(commit=bad), self.assertRaises(ValueError):
+                fgit.push(self.root, "origin", "factory/BL-001-x", commit=bad)
+
     def test_only_factory_branches_are_pushed(self):
         calls = []
         with mock.patch.object(fgit, "run", lambda *a, **k: calls.append(a)):

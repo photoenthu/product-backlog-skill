@@ -46,7 +46,7 @@ and decides the next stage.
   next      (inside the write lock: no git, no slow work) the reviewed
             record, with the model the run used and what it was not shown
             (`withheld`); `pass` and `escalate` go to merge with a
-            pull-request record, `changes` back to build with the findings
+            pull-request record (factory_merge.first_record), `changes` back to build with the findings
             as evidence (factory_build.back), or parks a return past the
             rework limit.
 
@@ -733,19 +733,6 @@ def review_validate(result, item, ctx) -> list:
 
 # ---------------------------------------------------------------------- next ----
 
-def first_record(item, cfg, now) -> dict:
-    """The item's pull-request record on its way to merge.
-
-    A stand-in, replaced by factory_merge.first_record in Task 9 of the
-    execution plan: a pull-request record the row already holds is kept as
-    it is (it carries pr.branch, which names the item's branch), else
-    {"state": "local", "since": now}."""
-    pr = (item.get("factory") or {}).get("pr")
-    if isinstance(pr, dict):
-        return copy.deepcopy(pr)
-    return {"state": "local", "since": store.iso(now)}
-
-
 def _finding_line(entry) -> str:
     where = entry["file"] + (f":{entry['line']}" if entry.get("line") is not None else "")
     return f"{entry['severity']} {where} {entry['text']}"
@@ -792,9 +779,10 @@ def review_next(item, result, ctx) -> dict:
             said["escalated"] = True
     seen = ["reviewed", said]
     if result["verdict"] in ("pass", "escalate"):
+        import factory_merge as merge   # here: factory_merge imports this module
         view = dict(item, factory=dict(item.get("factory") or {}, reviewed=record))
         return {"stage": "merge",
-                "factory": {"reviewed": record, "pr": first_record(view, cfg, now)},
+                "factory": {"reviewed": record, "pr": merge.first_record(view, cfg, now)},
                 "events": [seen]}
     answer = build.back(item, cfg, "review", evidence(findings), now)
     answer["factory"] = dict(answer.get("factory") or {}, reviewed=record)

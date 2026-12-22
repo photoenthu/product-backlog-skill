@@ -212,6 +212,7 @@
                 "head": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
                 "files": { "type": "integer", "minimum": 0 },
                 "lines": { "type": "integer", "minimum": 0 },
+                "binary": { "type": "integer", "minimum": 0 },
                 "classes": { "type": "array", "maxItems": 20,
                              "items": { "type": "string", "maxLength": 40 } },
                 "summary": { "type": "string", "maxLength": 2000 },
