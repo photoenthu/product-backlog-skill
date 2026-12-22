@@ -754,10 +754,12 @@ class SpecTest(Project):
 
     def test_the_author_is_the_repositorys_identity(self):
         spec = build.build_spec(row(), self.cfg, self.result_path(), self.ctx())
+        value = spec["extraEnv"].pop("BACKLOG_FACTORY_RUN")
+        self.assertTrue(fexec.is_run_value(value, "run-1"), value)     # m6: <run>.<16 hex>
         self.assertEqual(spec["extraEnv"], {
             "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
             "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
-            "BACKLOG_FACTORY_RUN": "run-1", "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_COUNT": "2",
             "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
             "GIT_CONFIG_KEY_1": "safe.bareRepository", "GIT_CONFIG_VALUE_1": "explicit"})
 
@@ -765,10 +767,12 @@ class SpecTest(Project):
         fixture_git(self.root, "config", "--unset", "user.name")
         fixture_git(self.root, "config", "--unset", "user.email")
         spec = build.build_spec(row(), self.cfg, self.result_path(), self.ctx())
+        value = spec["extraEnv"].pop("BACKLOG_FACTORY_RUN")
+        self.assertTrue(fexec.is_run_value(value, "run-1"), value)     # m6: <run>.<16 hex>
         self.assertEqual(spec["extraEnv"], {
             "GIT_AUTHOR_NAME": "backlog-factory", "GIT_AUTHOR_EMAIL": "factory@localhost",
             "GIT_COMMITTER_NAME": "backlog-factory", "GIT_COMMITTER_EMAIL": "factory@localhost",
-            "BACKLOG_FACTORY_RUN": "run-1", "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_COUNT": "2",
             "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
             "GIT_CONFIG_KEY_1": "safe.bareRepository", "GIT_CONFIG_VALUE_1": "explicit"})
 
@@ -1063,6 +1067,34 @@ class PrepareTest(Project):
     def setup_run(self, run):
         self.cfg["workspace"]["setup"] = [{"name": "deps", "run": run, "timeoutSeconds": 30}]
         self.cfg["stages"]["verify"]["sandbox"] = "on"
+
+    def test_a_setup_tool_behind_a_link_into_a_closed_folder_is_refused_before_the_fetch(self):
+        # I-A: on a stand-in home (the test's own folder that holds the
+        # repository), a uv tool's link in ~/.local/bin into ~/.local/share.
+        home = Path(self.root).parent
+        target = home / ".local" / "share" / "tool" / "bin" / "tool"
+        target.parent.mkdir(parents=True)
+        target.write_text("#!/bin/sh\necho ran\n")
+        target.chmod(0o755)
+        (home / ".local" / "bin").mkdir(parents=True)
+        (home / ".local" / "bin" / "tool").symlink_to("../share/tool/bin/tool")
+        self.setup_run("tool sync")
+        path = {"PATH": f"{home}/.local/bin:" + os.environ.get("PATH", "")}
+        with mock.patch.object(ws, "real_home", return_value=str(home)), \
+                mock.patch.dict(os.environ, path), \
+                mock.patch.object(build.fexec, "sandbox_problem", return_value=None), \
+                mock.patch.object(build.fgit, "fetch_base",
+                                  side_effect=AssertionError("fetched")):
+            check, detail = self.refusal()
+            self.assertEqual((check, detail),
+                             ("setup", 'tool on PATH is in a folder the sandbox closes: add '
+                                       '"~/.local/share/tool" to workspace.read'))
+            self.assertFalse(self.run_dir.exists())
+            self.assertIsNone(ws.read_meta(self.backlog, "BL-001"))
+            # Once the folder is opened, prepare goes on (to the fetch here).
+            self.cfg["workspace"]["read"] = ["~/.local/share/tool"]
+            with self.assertRaises(AssertionError):
+                self.prepare()
 
     @requires_sandbox
     def test_a_setup_writes_its_log_with_the_repository_in_a_closed_home(self):
@@ -2508,11 +2540,14 @@ class TickTest(Project):
 
     def leaving_runner(self, answer):
         """A runner whose run leaves a process running with the run's own
-        environment (its extraEnv, the run id among it), as a Bash command
-        of the model's would. The run id is made impossible for a real run
-        to carry: factory._run_id is patched to end it with -t<32 random
+        environment (its extraEnv, the run's value among it), as a Bash
+        command of the model's would. The value's own random part (m6) is
+        no real run's, and the run id is made impossible for a real run to
+        carry too: factory._run_id is patched to end it with -t<32 random
         hex>, a part no real id has (a real one ends with its stage or a
-        BL-NNN item), so the mark matches only this test's processes."""
+        BL-NNN item), so the mark matches only this test's processes. The
+        run record holds the value and the working folder while it runs
+        (m5, m6: what a later tick's recovery ends by)."""
         own = uuid.uuid4().hex
         real_run_id = factory._run_id
         patcher = mock.patch.object(factory, "_run_id",
@@ -2523,7 +2558,9 @@ class TickTest(Project):
         def run(spec, on_start=None, on_heartbeat=None):
             ready = self.scratch / f"ready-{len(self.specs)}"
             mark = spec["extraEnv"]["BACKLOG_FACTORY_RUN"]
-            self.assertTrue(mark.endswith(f"-t{own}"))
+            self.assertTrue(mark.split(".")[0].endswith(f"-t{own}"), mark)
+            record = store.load_state(self.backlog)["run"]
+            self.assertEqual((record["mark"], record["cwd"]), (mark, spec["cwd"]))
             self.addCleanup(fexec.end_left_behind, [f"BACKLOG_FACTORY_RUN={mark}"], [],
                             ws.confine_roots())
             done = subprocess.run(leave_running(ready), shell=True, capture_output=True,
@@ -2557,8 +2594,8 @@ class TickTest(Project):
         found = [e for e in events.recent(self.backlog, 100) if e["type"] == "left-behind-ended"]
         self.assertEqual([(e["item"], e["stage"], e["count"]) for e in found],
                          [(self.a, "build", 1)])
-        self.assertEqual(self.specs[0]["extraEnv"]["BACKLOG_FACTORY_RUN"],
-                         Path(self.specs[0]["resultPath"]).parent.name)
+        self.assertTrue(fexec.is_run_value(self.specs[0]["extraEnv"]["BACKLOG_FACTORY_RUN"],
+                                           Path(self.specs[0]["resultPath"]).parent.name))
 
     @requires_ps
     def test_what_a_failed_build_run_left_running_is_ended_too(self):

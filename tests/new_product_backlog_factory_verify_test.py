@@ -16,6 +16,7 @@ import re
 import shlex
 import shutil
 import signal
+import errno
 import subprocess
 import sys
 import tempfile
@@ -75,6 +76,28 @@ def leave_behind(script, seconds=8):
             "POSIX::setsid(); $SIG{PIPE} = 'IGNORE'; $| = 1; print \"CHILD=$$\\n\"; "
             f"my $end = time() + {seconds}; {script}")
     return "/usr/bin/perl -e " + shlex.quote(body)
+
+
+def said(pid, seconds=5.0, until=None) -> str:
+    """What a process left behind says through its own command line (perl's
+    $0, read with ps: it has no other way out once the launcher closed the
+    pipe), once `until(text)` holds or `seconds` have passed; "" when it is
+    gone or is not one of the test's (it says "leftover ..."). Read only."""
+    deadline = time.monotonic() + seconds
+    text = ""
+    while True:
+        done = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True,
+                              text=True, timeout=10)
+        text = done.stdout.strip()
+        text = text if text.startswith("leftover ") else ""
+        if until is None or until(text) or time.monotonic() >= deadline:
+            return text
+        time.sleep(0.1)
+
+
+def counted(text, name) -> int:
+    found = re.search(rf"\b{name}=(\d+)", text)
+    return int(found.group(1)) if found else 0
 
 
 def not_found(test):
@@ -939,48 +962,63 @@ class LeftBehindTest(Project):
         for profile in self.run_dir().glob("*.sb"):
             self.assertNotIn(str(outside), profile.read_text())
 
+    @requires_ps
     def test_a_process_left_behind_cannot_plant_a_hook_in_the_next_checkout(self):
         marker = self.scratch / "hook-ran"
-        target = self.scratch / "target"
         verify_dir = self.paths()["verify"]
         hook = f"#!/bin/sh\\ntouch {marker}\\n"
-        # It cannot list verify/ (the work root is closed to it), so the test
-        # tells it where the next checkout is; it tries any it finds too.
+        # It can neither list verify/ nor read the test's folders (both are
+        # closed to it), so the second pass's token is chosen now and its
+        # .git is named in the script; it tries it every moment. m3: it says
+        # what it tried in its command line ($0, with the last errno), which
+        # the test reads while the second pass's checkout exists.
+        second = ws.new_token()
+        git_dir = verify_dir / second / "checkout" / ".git"
         plant = leave_behind(
-            "my $me = (stat('.git'))[1]; "
-            "while (time() < $end) { "
-            f"  my @found = glob({str(verify_dir)!r} . '/*/checkout/.git'); "
-            f"  if (open(my $t, '<', {str(target)!r})) {{ my $g = <$t>; chomp($g); "
-            "    push(@found, $g); close($t) } "
-            "  for my $git (@found) { "
-            "    my $id = (stat($git))[1]; next if defined($id) && $id == $me; "
-            "    mkdir(\"$git/hooks\"); "
-            "    if (open(my $f, '>', \"$git/hooks/post-checkout\")) { "
-            f"      print $f \"{hook}\"; close($f); chmod(0755, \"$git/hooks/post-checkout\"); "
-            "      print \"PLANTED\\n\"; } else { print \"DENIED\\n\"; } } "
-            "  select(undef, undef, undef, 0.05); }")
+            "my ($tried, $planted, $denied, $errno) = (0, 0, 0, 0); "
+            "while (time() < $end) { $tried++; "
+            f"  my $git = {str(git_dir)!r}; "
+            "  mkdir(\"$git/hooks\"); "
+            "  if (open(my $f, '>', \"$git/hooks/post-checkout\")) { "
+            f"    print $f \"{hook}\"; close($f); chmod(0755, \"$git/hooks/post-checkout\"); "
+            "    $planted++ } else { $denied++; $errno = $! + 0 } "
+            "  $0 = \"leftover tried=$tried planted=$planted denied=$denied errno=$errno\"; "
+            "  select(undef, undef, undef, 0.05); }",
+            seconds=30)
         self.configure(commands=[command("plant", f"if {FIRST_PASS}; then {plant}; fi")])
         self.changed_test()
-        real = ws.new_pass
+        real, during = ws.new_pass, []
 
         def new_pass(*args, **kwargs):
+            if kwargs.get("base") is None:
+                return real(*args, **kwargs)
+            kwargs["token"] = second                    # the second pass
             folders = real(*args, **kwargs)
-            if kwargs.get("base") is not None:          # the second pass
-                target.write_text(str(folders["checkout"] / ".git") + "\n")
-                time.sleep(0.5)                         # it tries before any command runs
+            self.assertTrue((folders["checkout"] / ".git").is_dir())
+            log = (self.run_dir() / verify.LOG_NAME).read_text()
+            [pid] = [int(p) for p in re.findall(r"^CHILD=(\d+)$", log, re.M)]
+            during.append(said(pid))
+            time.sleep(0.5)                             # it tries before any command runs
+            during.append(said(pid))
             return folders
 
         with mock.patch.object(verify.ws, "new_pass", new_pass):
             self.tick()
-        pids = self.wait_for_children()
-        self.assertEqual(len(pids), 1)
+        self.end_children()
+        self.wait_for_children()
         obj = self.factory_obj()
         self.assertEqual((obj["stage"], obj["verify"]["baseTests"]), ("review", "pass"))
-        log = (self.run_dir() / verify.LOG_NAME).read_text()
+        # It went on trying while the second pass's checkout existed, and
+        # every try was refused by the sandbox: ENOENT (measured: the closed
+        # work root hides the name itself, though .git is there) or EPERM.
+        first, last = during
+        self.assertGreater(counted(last, "tried"), counted(first, "tried"), during)
+        self.assertEqual(counted(last, "planted"), 0, during)
+        self.assertEqual(counted(last, "denied"), counted(last, "tried"), during)
+        self.assertIn(counted(last, "errno"), (errno.ENOENT, errno.EPERM), during)
         # What it says once its command has ended never reaches the log (the
-        # pipe is closed): the hook's absence is the evidence.
-        self.assertNotIn("DENIED", log)
-        self.assertNotIn("PLANTED", log)
+        # pipe is closed).
+        self.assertNotIn("leftover", (self.run_dir() / verify.LOG_NAME).read_text())
         self.assertFalse((self.last_pass()["checkout"] / ".git" / "hooks"
                           / "post-checkout").exists())
         self.assertFalse(marker.exists())
@@ -1120,13 +1158,14 @@ class ConfinedTest(Project):
         self.assertEqual(log.count("all-ok"), 2)
         self.assertEqual(log.count("socket ok"), 2)
 
+    @requires_ps
     def test_a_process_left_behind_that_keeps_writing_does_not_stop_removal(self):
         writer = leave_behind(
             # A new name every moment (and the last one gone), so a removal that
             # lists the folder and then removes it nearly always finds a new one.
             "chdir($ENV{HOME}); my $i = 0; my $said = 0; while (time() < $end) { "
             "if (open(my $f, '>', \"f$i\")) { close($f); unlink('f' . ($i - 1)); $i++ } "
-            "else { print \"WRITE-REFUSED\\n\" unless $said++; "
+            "else { $said++; $0 = \"leftover refused=$said\"; "
             "select(undef, undef, undef, 0.01) } }",
             seconds=12)
         self.configure(commands=[command("writer", f"if {FIRST_PASS}; then {writer}; fi")])
@@ -1142,10 +1181,11 @@ class ConfinedTest(Project):
         self.assertTrue(known is not None and not known[3])
         self.assertTrue(ws.remove(self.backlog, "BL-001"))
         self.assertFalse(self.paths()["dir"].exists())
+        # m3: it went on trying, and was refused once its folder was gone.
+        text = said(pid, until=lambda t: counted(t, "refused") > 0)
+        self.end_children()
         self.wait_for_children()
-        # Its WRITE-REFUSED, printed after its command ended, never reached the
-        # log: the launcher closed the pipe (review M11).
-        self.assertNotIn("WRITE-REFUSED", (self.run_dir() / verify.LOG_NAME).read_text())
+        self.assertGreater(counted(text, "refused"), 0, text)
 
 
 class LeftRunningTest(Project):
@@ -1260,6 +1300,89 @@ class HomeClosedTest(Project):
         self.assertTrue(obj["rework"]["evidence"].endswith("\n" + ws.HOME_CLOSED_NOTE))
         self.assertTrue(obj["rework"]["evidence"].startswith("setup:deps failed (exit 3):"))
         self.assertNotIn(str(self.home), obj["rework"]["evidence"])
+
+
+class ToolLinkTest(Project):
+    """I-A: a program on PATH that is a link into a folder the profile
+    closes, as `uv tool` and pipx make them: ~/.local/bin/tool into
+    ~/.local/share/tool, in a stand-in home made by the test (real_home
+    patched; the test's own folder holding the main repository) and on
+    the PATH the commands get."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.root.parent
+        target = self.home / ".local" / "share" / "tool" / "bin" / "tool"
+        target.parent.mkdir(parents=True)
+        target.write_text("#!/bin/sh\necho tool-ran\n")
+        target.chmod(0o755)
+        (self.home / ".local" / "bin").mkdir(parents=True)
+        (self.home / ".local" / "bin" / "tool").symlink_to("../share/tool/bin/tool")
+        for patcher in (mock.patch.object(ws, "real_home", return_value=str(self.home)),
+                        mock.patch.dict(os.environ, {"PATH": f"{self.home}/.local/bin:"
+                                                             + os.environ["PATH"]})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_prepare_names_the_folder_and_charges_nothing(self):
+        for setup, commands, check in (([], [command("tests", "tool check .")], "verify"),
+                                       ([command("deps", "tool sync")],
+                                        [command("tests", "echo fine")], "setup")):
+            with self.subTest(check=check):
+                self.configure(sandbox="on", setup=setup, commands=commands)
+                if not hasattr(self, "a"):
+                    self.make_branch({"src/thing.py": "THING = 1\n"})
+                with mock.patch.object(verify.fexec, "sandbox_problem", return_value=None):
+                    result = self.tick()
+                self.assertEqual((result["outcome"], result["detail"]),
+                                 (check, 'tool on PATH is in a folder the sandbox closes: add '
+                                         '"~/.local/share/tool" to workspace.read'))
+                self.assertNotIn(str(self.home), result["detail"])
+                obj = self.factory_obj()
+                self.assertEqual((obj["stage"], obj["attempts"]), ("verify", {}))
+                self.assertNotIn("rework", obj)
+                self.assertEqual(self.run_dirs(), [])
+        # With the sandbox off there is no profile, and nothing to refuse.
+        self.configure(sandbox="off", setup=[], commands=[command("tests", "tool check .")])
+        self.tick()
+        self.assertEqual(self.factory_obj()["stage"], "review")
+
+    @requires_sandbox
+    def test_it_runs_once_the_folder_is_in_workspace_read(self):
+        cfg = self.configure(sandbox="on", setup=[command("deps", "tool sync")],
+                             commands=[command("tests", "tool check .")])
+        cfg["workspace"]["read"] = ["~/.local/share/tool"]
+        store.save_config(self.backlog, cfg)
+        self.make_branch({"src/thing.py": "THING = 1\n"})
+        self.tick()
+        obj = self.factory_obj()
+        self.assertEqual(obj["stage"], "review", obj.get("rework"))
+        self.assertEqual((self.run_dir() / verify.LOG_NAME).read_text().count("tool-ran"), 2)
+
+    @requires_sandbox
+    def test_a_program_the_shell_cannot_run_says_how_a_tool_is_opened(self):
+        # I-A 2: exit 127 (or 126) under a profile that closes the home folder.
+        self.configure(sandbox="on", commands=[command("tests", "no-such-tool-here check")])
+        self.make_branch({"src/thing.py": "THING = 1\n"})
+        self.tick()
+        evidence = self.factory_obj()["rework"]["evidence"]
+        self.assertTrue(evidence.startswith("tests failed (exit 127):"), evidence)
+        self.assertTrue(evidence.endswith("\n" + ws.HOME_CLOSED_NOTE), evidence)
+
+    def test_the_note_is_only_for_126_and_127_with_the_sandbox_on(self):
+        self.make_branch({"src/thing.py": "THING = 1\n"})
+        cfg = store.load_config(self.backlog)
+        for code, sandbox, noted in ((127, "on", True), (126, "on", True), (3, "on", False),
+                                     (127, "off", False)):
+            with self.subTest(code=code, sandbox=sandbox):
+                result = {"head": self.head, "passed": False, "sandbox": sandbox,
+                          "commands": [{"name": "tests", "exit": code, "seconds": 0.1,
+                                        "output": "x"}],
+                          "failed": {"name": "tests", "exit": code, "output": "x"}}
+                answer = verify.verify_next(self.item(), result,
+                                            {"now": NOW, "cfg": cfg, "run": "r-v"})
+                evidence = answer["factory"]["rework"]["evidence"]
+                self.assertIs(evidence.endswith("\n" + ws.HOME_CLOSED_NOTE), noted)
 
 
 class InterruptTest(Project):

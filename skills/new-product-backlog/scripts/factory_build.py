@@ -772,9 +772,11 @@ def build_spec(item, cfg, result_path, ctx) -> dict:
     """The run, in a new attempt's copy: a fresh token (factory_workspace
     .new_token) names <item>/build/<token>/repo, which prepare makes. The
     engine asks the spec once per run, so every run gets its own copy. The
-    run's environment carries the commit author and its own run id
-    (factory_runner.RUN_ENV), by which the engine ends what the run's
-    commands left running once it is over (factory._end_run_left_behind),
+    run's environment carries the commit author and its own value of
+    factory_runner.RUN_ENV (factory_exec.run_value: the run id and 16
+    random hex digits, recorded in the run record), by which the engine
+    ends what the run's commands left running once it is over, or after a
+    dead tick (factory._end_run_left_behind, factory._recover),
     and the git pins (factory_runner.git_pins_env): the claude process is
     not sandboxed and may run git in the copy, whose own configuration then
     cannot name an fsmonitor command or have a bare repository found."""
@@ -787,7 +789,7 @@ def build_spec(item, cfg, result_path, ctx) -> dict:
     spec.update(tools=TOOLS, noSkills=True, permissionMode="dontAsk", cwd=repo,
                 settingsJson=settings(repo, cfg, hook_command()),
                 extraEnv=dict(author(stages.project_root(backlog)),
-                              **{factory_runner.RUN_ENV: ctx["run"]},
+                              **{factory_runner.RUN_ENV: fexec.run_value(ctx["run"])},
                               **factory_runner.git_pins_env()),
                 jsonSchema=BUILD_SCHEMA,
                 inputCopy=copy_path)
@@ -1180,6 +1182,12 @@ def build_prepare(item, cfg, ctx) -> None:
     the fetch, before the copy is made and after it (and is the set-up's
     heartbeat); what it raises passes.
 
+    With the sandbox on, a set-up command whose program on PATH the profile
+    would not let run (factory_workspace.program_problem: a link into a
+    folder it closes, a uv tool's or pipx's in ~/.local/bin) refuses the
+    tick ("setup") before the fetch, naming the folder to add to
+    workspace.read.
+
     The project's committed settings are read at the base, in the main
     repository (base_settings): anything a build cannot run beside refuses
     the tick ("settings"), and so does git failing to read them. The base's
@@ -1226,6 +1234,11 @@ def build_prepare(item, cfg, ctx) -> None:
     problem = fexec.sandbox_problem()
     if problem is not None:
         raise NotNow("sandbox", _one_line(problem))
+    if cfg["stages"]["verify"]["sandbox"] == "on" and cfg["workspace"]["setup"]:
+        problem = ws.program_problem(backlog, cfg, [c["run"] for c in cfg["workspace"]["setup"]],
+                                     hide=[os.fspath(root)])
+        if problem is not None:
+            raise NotNow("setup", _one_line(problem))
     ctx["check"]()
     try:
         base = fgit.fetch_base(root, cfg["git"]["remote"], cfg["git"]["branch"])

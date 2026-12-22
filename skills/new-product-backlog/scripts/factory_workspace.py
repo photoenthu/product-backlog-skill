@@ -330,23 +330,52 @@ def confine_roots() -> list:
     return [store.work_dir(), store.tmp_root()]
 
 
-def home_rules(backlog_path, cfg, env) -> dict:
-    """factory_exec.profile's `home`, `home_open` and `closed` for a command
-    whose environment is `env`: the account's home folder (real_home)
-    closed to reading but for factory_exec.open_list's folders, built from
-    env's PATH and workspace.read, keeping out the main repository's root
-    and the work and temporary roots (as written and as real paths: each
-    has rules of its own); and the shared temporary folders
-    (factory_exec.shared_temp) closed. Nothing under the home folder is
-    resolved."""
-    home = real_home()
+def _keep_out(backlog_path) -> list:
+    """The main repository's root and the work and temporary roots, as
+    written and as real paths: each has rules of its own."""
     root = os.fspath(_root(backlog_path))
     keep = [root, os.path.realpath(root)]
     for folder in confine_roots():
         keep += [os.fspath(folder), os.path.realpath(folder)]
+    return keep
+
+
+def home_rules(backlog_path, cfg, env) -> dict:
+    """factory_exec.profile's `home`, `home_open`, `closed` and `caches`
+    for a command whose environment is `env`: the account's home folder
+    (real_home) closed to reading but for factory_exec.open_list's folders,
+    built from env's PATH and workspace.read, keeping out the main
+    repository's root and the work and temporary roots (_keep_out); and the
+    shared temporary folders (factory_exec.shared_temp) closed but for the
+    tool shims' cache (factory_exec.temp_caches). Nothing under the home
+    folder is resolved."""
+    home = real_home()
     return {"home": home, "home_open": fexec.open_list(home, env.get("PATH", ""),
-                                                       cfg["workspace"]["read"], keep_out=keep),
-            "closed": fexec.shared_temp()}
+                                                       cfg["workspace"]["read"],
+                                                       keep_out=_keep_out(backlog_path)),
+            "closed": fexec.shared_temp(), "caches": fexec.temp_caches()}
+
+
+def program_problem(backlog_path, cfg, lines, hide=()) -> str | None:
+    """The preflight of a stage's prepare, with the sandbox on: why one of
+    `lines` (command lines) would not find its program under the profile
+    home_rules builds for the PATH the commands get
+    (factory_exec.command_path), in one line naming the program and the
+    folder to add to workspace.read (factory_exec.closed_programs and
+    closed_program_text), else None. `hide` adds absolute paths to the
+    hidden ones, as setup's does (the main repository). Run by the
+    launcher, outside any sandbox; reads no folder under a root."""
+    path = fexec.command_path()
+    home = real_home()
+    try:
+        secret = fexec.hidden(home, [*cfg["stages"]["verify"]["hide"], *hide])
+    except ValueError:
+        return None                     # the profile's own check reports it
+    found = fexec.closed_programs(lines, home=home, path=path,
+                                  home_open=home_rules(backlog_path, cfg,
+                                                       {"PATH": path})["home_open"],
+                                  hide=secret, keep_out=_keep_out(backlog_path))
+    return fexec.closed_program_text(found) if found else None
 
 
 # ------------------------------------------------- what commands left ----
@@ -1028,9 +1057,10 @@ def collect(backlog_path, item, branch, repo) -> str:
 # ---------------------------------------------------------- set-up ----
 
 REPLACED = "a command replaced the work folder {what}, so {name} did not start"
-# Added to a set-up failure's text when its profile closed the home folder.
-HOME_CLOSED_NOTE = ("Set-up commands cannot read the home folder: a tool outside PATH is "
-                    "opened with workspace.read, and so is the folder a program on PATH "
+# Added to a set-up failure's text, and to a verification command's that
+# exited 126 or 127, when its profile closed the home folder.
+HOME_CLOSED_NOTE = ("Commands in the sandbox cannot read the home folder: a tool outside PATH "
+                    "is opened with workspace.read, and so is the folder a program on PATH "
                     "under ~/.local or ~/.config links to.")
 
 
@@ -1149,9 +1179,10 @@ def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
                              timeout=min(float(command["timeoutSeconds"]), left), log=log,
                              mark=mark, profile=profile, on_start=on_start,
                              on_heartbeat=on_heartbeat, heartbeat_seconds=heartbeat_seconds)
-        except OSError as e:
+        except OSError as e:            # not started, or its output could not be written
             return {"name": command["name"], "exit": None, "seconds": 0,
-                    "tail": fgit.clean(f"could not be started: {e}"), "cut": False,
+                    "tail": fgit.clean(f"could not be started, or its output could not be "
+                                       f"written: {e}"), "cut": False,
                     "timedOut": False, "replaced": False}
         if done["exit"] != 0:
             return {"name": command["name"], "exit": done["exit"], "seconds": done["seconds"],

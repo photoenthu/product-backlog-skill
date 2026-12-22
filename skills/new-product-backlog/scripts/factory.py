@@ -1204,7 +1204,8 @@ def _checked_spec(make, handler, cwd_later=False, run=None):
     why): its spec raised, lacks a key, is structured without a schema,
     names a working directory that is gone (a removed worktree, say: the
     item's failure, never a hold), or carries a factory_runner.RUN_ENV that
-    is not `run`, its own run id (a job's spec may carry none). With
+    is not a value of `run`, its own run id (factory_exec.is_run_value: the
+    id, a dot and 16 random hex digits; a job's spec may carry none). With
     `cwd_later` (a handler with prepare) the directory need not exist yet:
     _run checks it after prepare."""
     try:
@@ -1217,7 +1218,7 @@ def _checked_spec(make, handler, cwd_later=False, run=None):
     if handler.get("result") == "structured" and "jsonSchema" not in spec:
         return None, "a structured stage needs a jsonSchema in its spec"
     named = (spec.get("extraEnv") or {}).get(factory_runner.RUN_ENV)
-    if named is not None and (run is None or named != run):
+    if named is not None and not factory_exec.is_run_value(named, run):
         return None, f"spec names a run that is not its own in {factory_runner.RUN_ENV}"
     cwd = spec.get("cwd")
     if cwd is not None and not (isinstance(cwd, (str, os.PathLike))
@@ -1468,8 +1469,9 @@ def _end_run_left_behind(path, work, spec) -> None:
     """End what a model run's commands left running, once the run is over
     and before its stage's validate reads anything (the build's hold): this
     user's processes whose start-up environment holds the run's own
-    factory_runner.RUN_ENV (its run id, which the spec put in extraEnv and
-    _checked_spec checked), and orphaned sandboxed ones whose environment
+    factory_runner.RUN_ENV (its value, the run id and a random part, which
+    the spec put in extraEnv and _checked_spec checked), and orphaned
+    sandboxed ones whose environment
     the kernel does not show, working in the run's working folder when that
     is inside the work or temporary root (the build's copy; a stage working
     in the main repository is matched by its variable alone)
@@ -1478,21 +1480,21 @@ def _end_run_left_behind(path, work, spec) -> None:
     factory_exec.LEFT_SECONDS. Starts no process: the one Popen of claude
     stays in factory_runner.run."""
     value = (spec.get("extraEnv") or {}).get(factory_runner.RUN_ENV)
-    if value is None or value != work["runId"]:
+    if not factory_exec.is_run_value(value, work["runId"]):
         return
     _end_run_marked(path, value, work.get("item"), work.get("stage"), spec.get("cwd"))
 
 
-def _end_run_marked(path, run_id, item, stage, cwd=None) -> None:
-    """End the processes carrying factory_runner.RUN_ENV=`run_id`
+def _end_run_marked(path, value, item, stage, cwd=None) -> None:
+    """End the processes carrying factory_runner.RUN_ENV=`value`
     (factory_exec.end_left_behind, held to the work and temporary roots),
     and those in `cwd` by the folder rule when `cwd` is inside one of them,
     and write a left-behind-ended event when anything was ended or a
     problem met. Never raises."""
     try:
         roots = factory_workspace.confine_roots()
-        folders = [cwd] if factory_exec._strictly_in(cwd, [os.fspath(r) for r in roots]) else []
-        done = factory_exec.end_left_behind([f"{factory_runner.RUN_ENV}={run_id}"], folders,
+        folders = [cwd] if factory_exec.strictly_in(cwd, [os.fspath(r) for r in roots]) else []
+        done = factory_exec.end_left_behind([f"{factory_runner.RUN_ENV}={value}"], folders,
                                             roots)
         if done["ended"] or done["problem"]:
             events.append(path, factory_workspace.LEFT_EVENT, item=item, stage=stage,
@@ -1600,6 +1602,13 @@ def _begin(path, cfg, state, clock, work, now):
                     "model": spec["model"], "capUsd": spec["maxBudgetUsd"]}
     if is_job:
         state["run"]["job"] = work["stage"]     # so _recover counts it against the job
+    mark = (spec.get("extraEnv") or {}).get(factory_runner.RUN_ENV)
+    if factory_exec.is_run_value(mark, work["runId"]):
+        # So a tick's recovery ends what the run left by the same value and
+        # working folder (_recover), never by the run id alone.
+        state["run"]["mark"] = mark
+        cwd = spec.get("cwd")
+        state["run"]["cwd"] = os.fspath(cwd) if isinstance(cwd, (str, os.PathLike)) else None
     store.save_state(path, state)
     events.append(path, "run-started", now=now, run=work["runId"], stage=work["stage"],
                   item=work["item"], model=spec["model"], capUsd=spec["maxBudgetUsd"])
@@ -2374,11 +2383,14 @@ def _recover(path, cfg, state, now) -> None:
         return
     killed = _kill_run(run, now)
     info = run if isinstance(run, dict) else {}
-    if isinstance(info.get("id"), str) and factory_exec.RUN_ID.fullmatch(info["id"]):
-        # What the dead tick's run left (a build's commands carry its id) is
-        # ended before the run is charged. A run that carried none matches
-        # nothing.
-        _end_run_marked(path, info["id"], info.get("item"), info.get("stage"))
+    if factory_exec.is_run_value(info.get("mark"), info.get("id")) \
+            and factory_exec.RUN_VALUE.fullmatch(info["mark"]):
+        # What the dead tick's run left (a build's commands carry its value)
+        # is ended before the run is charged, by that value and in its
+        # working folder (inside a root only). A record without one (an
+        # older plugin's, or a run that carried none) ends nothing.
+        _end_run_marked(path, info["mark"], info.get("item"), info.get("stage"),
+                        info.get("cwd") if isinstance(info.get("cwd"), str) else None)
     # A heartbeat marked it interrupted, and the tick died before judging it:
     # never an attempt, as it would not have been one.
     interrupted = info.get("interrupted") if isinstance(info.get("interrupted"), str) else None

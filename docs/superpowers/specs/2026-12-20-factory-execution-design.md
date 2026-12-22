@@ -331,25 +331,38 @@ profile the launcher writes:
   alone gets the network;
 - no read of `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.netrc`, `~/.npmrc`, `~/.claude`,
   the keychain files, the credential files of common toolchains (git's, cargo's, gem's,
-  composer's, pulumi's, fly's, orbstack's, terraform's, vault's, 1Password's CLI), shell
+  composer's, pulumi's and fly's token files, orbstack's folder, terraform's and vault's
+  token files, 1Password's CLI), shell
   and REPL histories (`factory_exec.HIDDEN` is the list), or what `stages.verify.hide`
   adds; the keychain services are unreachable;
 - no read of the home folder at all, except the folders that hold tools: each folder of
   `PATH` that is inside it (the home's child that holds it, such as `~/.pyenv` or
   `~/.cargo`, which brings `~/.rustup`; inside a standard folder such as `~/Documents`,
   or `~/.local`, `~/.config` or `~/.cache`, only the entry's parent, or the entry itself
-  when it sits right in one, so `~/.local/bin` opens `~/.local/bin`; names compared as
+  when it sits right in one, so `~/.local/bin` opens `~/.local/bin`; an entry that is the
+  home folder or a standard folder itself opens nothing; names compared as
   the disk compares them, case and Unicode form folded; a folder that would hold the
   main repository or a work root narrows to the entry) and each entry of
   `workspace.read` (written `~/...`, never absolute, so the committed config names no
-  account; never the home folder itself, never in or above a hidden path; the config
-  refuses anything else). The paths leading to them can be looked up, not listed. A
-  set-up failure under the profile says that a tool outside `PATH` is opened with
+  account; never the home folder itself, never in or above a hidden path, which the
+  refusal names as `~/...`; the config refuses anything else). The paths leading to them
+  can be looked up, not listed. A program on `PATH` that is a link into a folder this
+  closes (`uv tool`'s and pipx's links in `~/.local/bin` point into `~/.local/share` and
+  `~/.local/pipx`) cannot run: before any run the launcher looks up each command's
+  program on that `PATH`, outside the sandbox, and the build's prepare (set-up commands)
+  and verify's prepare (set-up and verification commands) refuse the tick, never an
+  attempt, naming the program and the folder to add to `workspace.read`
+  (`factory_exec.closed_programs`, which `doctor` is to use as well). A line it cannot
+  read (a shell keyword first, a variable set first, a path) is left as it is, and so is
+  a program not found. A set-up failure under the profile, and a verification command that
+  exits 126 or 127 under it, says that a tool outside `PATH` is opened with
   `workspace.read`, and so is the folder a program on `PATH` under `~/.local` or
   `~/.config` links to. The same rule closes the home folder to the build's set-up;
 - no read of `/private/tmp` or of the account's own temporary folder
-  (`/private/var/folders/.../T`), which hold other programs' files; the command's own
-  `TMPDIR` is under the factory's temporary root, which keeps its own rules;
+  (`/private/var/folders/.../T`), which hold other programs' files, except the cache of
+  Apple's tool shims there (`xcrun_db*`: without it `/usr/bin/git` and `/usr/bin/python3`
+  print two error lines at every start, measured); the command's own `TMPDIR` is under
+  the factory's temporary root, which keeps its own rules;
 - a command's output goes through a pipe the launcher reads and copies into the log: no
   command holds the log (in the main repository's run folder, which is hidden), and a
   process it leaves behind cannot write to it after the command ends;
@@ -361,12 +374,18 @@ profile the launcher writes:
   show (macOS's platform programs, and other protected ones such as hardened browsers'
   helpers), a sandboxed one working in the pass's folders whose parent is launchd or a
   process ended by these rules (so a program the operator runs there from a live session
-  is left alone). Every folder and every `HOME` and `TMPDIR` must lie inside the work or
-  temporary root, or nothing is looked for. A process that replaced its own environment
-  is not found. A build run is marked the same way (`BACKLOG_FACTORY_RUN`, a run id) and
-  what it leaves is ended when the run ends, or by the next tick's recovery when the tick
-  died. Each time something is ended, or the process list cannot be read, a process
-  cannot be signalled or time runs out, one `left-behind-ended` event says how many;
+  is left alone; a sandboxed program the operator detached on purpose there, from a
+  session that has since ended, is ended too, and the folder is removed right after).
+  Every folder and every `HOME` and `TMPDIR` must lie inside the work or temporary root,
+  and each root at least two folders below `/`, or nothing is looked for. A process that
+  replaced its own environment is not found. A build run is marked the same way
+  (`BACKLOG_FACTORY_RUN`, its run id and 16 random hex digits, kept in the run record with
+  its working folder) and what it leaves is ended when the run ends, or by the next
+  tick's recovery when the tick died, by the recorded value and in that folder (a record
+  without the value ends nothing). Each time something is ended, or the arguments are
+  refused, the process list cannot be read, a process cannot be signalled or time runs
+  out, one `left-behind-ended` event says how many (none when nothing was looked for) and
+  why;
 - a command can still read the start-up environment of the operator's other processes
   (measured: no sandbox rule stops it without stopping every program), so a token kept
   in a running program's environment is within its reach;

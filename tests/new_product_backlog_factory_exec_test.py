@@ -315,8 +315,9 @@ class HiddenTest(unittest.TestCase):
             "/h/me/.claude", "/h/me/Library/Keychains",
             "/h/me/.config/git/credentials", "/h/me/.config/op", "/h/me/.cargo/credentials",
             "/h/me/.cargo/credentials.toml", "/h/me/.gem/credentials",
-            "/h/me/.composer/auth.json", "/h/me/.pulumi", "/h/me/.fly", "/h/me/.orbstack",
-            "/h/me/.terraform.d", "/h/me/.vault-token", "/h/me/.local/share/atuin",
+            "/h/me/.composer/auth.json", "/h/me/.pulumi/credentials.json",
+            "/h/me/.fly/config.yml", "/h/me/.orbstack",
+            "/h/me/.terraform.d/credentials.tfrc.json", "/h/me/.vault-token", "/h/me/.local/share/atuin",
             "/h/me/.bash_history", "/h/me/.zsh_history", "/h/me/.zsh_sessions",
             "/h/me/.python_history", "/h/me/.node_repl_history",
             "/h/me/.vault", "/opt/keys", "/h/me"])
@@ -592,20 +593,68 @@ class RunTest(Folder):
         self.assertEqual(done["tail"], "0\na-pipe\n", done)
 
     def test_a_process_holding_the_pipe_does_not_hold_the_run(self):
-        # A child in a session of its own keeps the pipe's write end after the
-        # shell exits, and writes later: the run ends with the shell, and the
-        # later write never reaches the log. The child carries this test's
-        # own HOME (a folder made by the test) and is ended by it.
+        """m2: a child that has left the command's group (it made `ready` after
+        its setsid, and the shell waits for that before it exits) keeps the
+        pipe's write end and writes later. The run ends with the shell, the
+        child's later write fails (EPIPE, errno 32: the launcher closed the
+        pipe) and never reaches the log. Against a run that gave the command
+        the log file itself, the late write lands in the log and `said` is
+        "wrote". The child carries this test's own HOME (a folder made by the
+        test) and is ended by it."""
         home = self.dir / "home"
         self.addCleanup(fexec.end_left_behind, [f"HOME={home}"], [], [str(self.dir)])
-        line = ("python3 -c \"import os, sys, time; os.setsid(); time.sleep(1.5); "
-                "print('late', flush=True); time.sleep(20)\" & echo started")
+        script = self.dir / "child.py"
+        script.write_text(
+            "import os, sys, time\n"
+            "os.setsid()\n"
+            "open(sys.argv[1], 'w').close()\n"
+            "time.sleep(1.5)\n"
+            "try:\n"
+            "    print('late', flush=True)\n"
+            "    said = 'wrote'\n"
+            "except OSError as e:\n"
+            "    said = str(e.errno)\n"
+            "open(sys.argv[2], 'w').write(said)\n"
+            "time.sleep(20)\n")
+        ready, said = self.dir / "ready", self.dir / "said"
+        line = (f"python3 {script} {ready} {said} & "
+                f"until [ -e {ready} ]; do sleep 0.02; done; echo started")
         started = time.monotonic()
         done = self.run_line(line)
         self.assertLess(time.monotonic() - started, 1.4)
         self.assertEqual((done["exit"], done["tail"]), (0, "started\n"))
-        time.sleep(2.5)
+        until = time.monotonic() + 10
+        while time.monotonic() < until and not said.exists():
+            time.sleep(0.05)
+        time.sleep(0.1)
+        self.assertEqual(said.read_text(), "32")
         self.assertEqual((self.dir / "log.txt").read_text(), "started\n")
+
+    def test_a_descriptor_above_1024_is_read(self):
+        """m1: select.select refuses a descriptor at or above FD_SETSIZE; the
+        run uses a selector. The test raises its own soft limit, holds
+        descriptors until the pipe's number is above 1100, and puts both
+        back."""
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = 1400
+        if hard != resource.RLIM_INFINITY and hard < want:
+            self.skipTest("the hard limit on open files is below 1400")
+        if soft == resource.RLIM_INFINITY or soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        held = []
+        self.addCleanup(lambda: [os.close(fd) for fd in held])
+        base = os.open(os.devnull, os.O_RDONLY)
+        held.append(base)
+        while held[-1] < 1100:
+            held.append(os.dup(base))
+        done = self.run_line("echo above-1024; echo err >&2")
+        self.assertEqual((done["exit"], done["tail"]), (0, "above-1024\nerr\n"))
+        r, w = os.pipe()                # what the run's pipe got: above 1100
+        os.close(r)
+        os.close(w)
+        self.assertGreater(r, 1100)
 
     def test_the_shells_own_errors_name_sh(self):
         done = self.run_line("no-such-command-here")
@@ -798,8 +847,11 @@ class SandboxTest(Folder):
 
     @requires_sandbox
     def test_a_command_still_signals_its_own_child_and_itself(self):
-        done = self.run_line("sleep 60 & kill $!; wait $! 2>/dev/null; echo child $?; "
-                             "kill -0 $$ && echo self")
+        # The pause lets the child reach sleep: a SIGTERM sent while the
+        # forked shell is still setting its signals up can be lost (seen once,
+        # under a loaded full run: the line waited its 30 s out).
+        done = self.run_line("sleep 60 & sleep 0.2; kill $!; wait $! 2>/dev/null; "
+                             "echo child $?; kill -0 $$ && echo self")
         self.assertEqual(done["exit"], 0, done)
         self.assertTrue(done["tail"].endswith("child 143\nself\n"), done)
 
@@ -1090,9 +1142,11 @@ class OpenListTest(unittest.TestCase):
         self.assertEqual(self.open("/h/me/Library/Python/3.9/bin"), ["/h/me/Library/Python/3.9"])
         self.assertEqual(self.open("/h/me/Documents/tools/x/bin"), ["/h/me/Documents/tools/x"])
         self.assertEqual(self.open("/h/me/Applications/bin"), ["/h/me/Applications/bin"])
-        self.assertEqual(self.open("/h/me/Library"), ["/h/me/Library"])
         for name in fexec.STANDARD_FOLDERS:
             with self.subTest(name=name):
+                # m8: a standard folder as an entry opens nothing.
+                self.assertEqual(self.open(f"/h/me/{name}"), [])
+                self.assertEqual(self.open(f"/h/me/{name.upper()}/"), [])
                 self.assertEqual(self.open(f"/h/me/{name}/a/b"), [f"/h/me/{name}/a"])
                 self.assertEqual(self.open(f"/h/me/{name}/bin"), [f"/h/me/{name}/bin"])
 
@@ -1148,6 +1202,11 @@ class OpenListTest(unittest.TestCase):
         self.assertEqual(self.open("/h/me/code/app/bin", keep_out=keep), [])
 
 
+def above(hidden):
+    return (f"cannot be above the hidden path {hidden} (a folder inside it that holds no "
+            "hidden path can be)")
+
+
 class ReadProblemTest(unittest.TestCase):
     HOME = "/h/me"
 
@@ -1173,18 +1232,31 @@ class ReadProblemTest(unittest.TestCase):
                                      "control character"),
                            ("~/a\nb", "must not hold a double quote, a backslash or a "
                                       "control character"),
-                           ("~/.ssh", "cannot be in or above a hidden path"),
-                           ("~/.ssh/keys", "cannot be in or above a hidden path"),
-                           ("~/.config", "cannot be in or above a hidden path"),
-                           ("~/Library", "cannot be in or above a hidden path"),
-                           ("~/.vault/x", "cannot be in or above a hidden path"),
-                           ("~/.local", "cannot be in or above a hidden path"),
-                           ("~/.cargo", "cannot be in or above a hidden path"),
-                           ("~/.local/share/atuin/x", "cannot be in or above a hidden path")):
+                           ("~/.ssh", "cannot be in the hidden path ~/.ssh"),
+                           ("~/.ssh/keys", "cannot be in the hidden path ~/.ssh"),
+                           ("~/.config", above("~/.config/gh")),
+                           ("~/Library", above("~/Library/Keychains")),
+                           ("~/.vault/x", "cannot be in the hidden path ~/.vault"),
+                           ("~/.local", above("~/.local/share/atuin")),
+                           ("~/.cargo", above("~/.cargo/credentials")),
+                           ("~/.local/share/atuin/x",
+                            "cannot be in the hidden path ~/.local/share/atuin"),
+                           ("~/media/x", "cannot be in the hidden path ~/media")):
             with self.subTest(entry=entry):
-                found = fexec.read_problem(entry, self.HOME, ["~/.vault", "relative/x"])
+                found = fexec.read_problem(entry, self.HOME,
+                                           ["~/.vault", "relative/x", "/h/me/media"])
                 self.assertEqual(found, why)
                 self.assertNotIn("/h/me", found)
+        # m10: a hidden path outside the home folder is never named.
+        self.assertEqual(fexec.read_problem("~/x", self.HOME, ["/h"]),
+                         "cannot be in a hidden path of stages.verify.hide")
+
+    def test_a_folder_inside_one_above_a_hidden_path_is_accepted(self):
+        # m10: the message says so; here is the proof.
+        for entry in ("~/.cargo/bin", "~/.local/share/uv", "~/.config/x", "~/.pulumi/bin",
+                      "~/.fly/bin"):
+            with self.subTest(entry=entry):
+                self.assertIsNone(fexec.read_problem(entry, self.HOME))
 
 
 class HomeProfileTest(Folder):
@@ -1386,6 +1458,198 @@ class ClosedTest(Folder):
                         done)
 
 
+@requires_sandbox
+class ShimCacheTest(Folder):
+    """I-B: Apple's /usr/bin/git and /usr/bin/python3 are xcrun shims that
+    read their cache in the account's own temporary folder. Under a profile
+    that closes that folder (shared_temp) they print nothing on stderr when
+    the cache stays readable (temp_caches), and the folder still cannot be
+    listed. The test's own folder is inside that temporary folder."""
+
+    def setUp(self):
+        super().setUp()
+        if len(fexec.shared_temp()) < 2:
+            self.skipTest("the account's temporary folder is not closed here")
+        self.home, self.tmp = made(self.dir / "home"), made(self.dir / "tmp")
+        self.work = made(self.dir / "work")
+        self.sb = self.dir / "shims.sb"
+        self.sb.write_text(fexec.profile([self.work, self.home, self.tmp], [], closed_ports=[],
+                                         closed=fexec.shared_temp(),
+                                         caches=fexec.temp_caches()))
+
+    def run_line(self, line):
+        env = fexec.command_env(self.dir, tmp=self.tmp, home=self.home)
+        return fexec.run(line, cwd=self.work, env=env, timeout=60,
+                         log=self.dir / "log.txt", mark="m-shims", profile=self.sb)
+
+    def test_the_shims_print_nothing_on_stderr(self):
+        for argv in (["/usr/bin/git", "--version"], ["/usr/bin/python3", "-c", "pass"]):
+            with self.subTest(program=argv[0]):
+                if not os.path.exists(argv[0]):
+                    self.skipTest(f"{argv[0]} is not here")
+                subprocess.run(argv, capture_output=True, timeout=60)  # the cache, unsandboxed
+                line = " ".join(argv) + " 2>&1 >/dev/null"
+                done = self.run_line(line)
+                self.assertEqual((done["exit"], done["tail"]), (0, ""), done)
+
+    def test_the_temporary_folder_still_cannot_be_listed(self):
+        done = self.run_line(f"ls {fexec.shared_temp()[1]} >/dev/null")
+        self.assertNotEqual(done["exit"], 0)
+        self.assertIn("Operation not permitted", done["tail"])
+
+
+class CacheProfileTest(Folder):
+    def test_the_cache_rule_follows_the_closed_rules(self):
+        shared = made(self.dir / "shared")
+        lines = fexec.profile([made(self.dir / "w")], [], closed_ports=[], closed=[shared],
+                              caches=[f"{shared}/xcrun_db", f"{shared}/xcrun_db"]).splitlines()
+        at = lines.index(f'(deny file-read* (subpath "{shared}"))')
+        self.assertTrue(lines[at + 1].startswith("(allow file-read-metadata "))
+        self.assertEqual(lines[at + 2], "(allow file-read* (regex #\"^"
+                         + str(shared).replace(".", "[.]").replace("+", "[+]")
+                         + '/xcrun_db"))')
+
+    def test_a_regex_never_holds_a_backslash(self):
+        self.assertEqual(fexec.regex_prefix("/private/var/folders/a_b/c-1+d/T/x.y"),
+                         "^/private/var/folders/a_b/c-1[+]d/T/x[.]y")
+        for path in ("/a b/T", "/a\\b", '/a"b', "/a(b", "/a*b", "/a$b", "/a\nb", "/caf\u00e9"):
+            with self.subTest(path=path):
+                self.assertIsNone(fexec.regex_prefix(path))
+                with self.assertRaises(ValueError):
+                    fexec.profile([made(self.dir / "w")], [], closed_ports=[], caches=[path])
+
+    def test_a_temporary_folder_a_regex_cannot_name_stays_open(self):
+        with mock.patch.object(fexec.os, "confstr", return_value="/private/var/folders/a b/T"):
+            self.assertEqual(fexec.shared_temp(), ["/private/tmp"])
+            self.assertEqual(fexec.temp_caches(), [])
+        with mock.patch.object(fexec.os, "confstr", side_effect=ValueError("unknown")):
+            self.assertEqual(fexec.shared_temp(), ["/private/tmp"])
+            self.assertEqual(fexec.temp_caches(), [])
+        found = fexec.temp_caches()
+        if len(fexec.shared_temp()) == 2:
+            self.assertEqual(found, [fexec.shared_temp()[1] + "/xcrun_db"])
+
+    def test_a_root_near_the_top_is_refused(self):
+        # m7
+        for root in ("/", "/private", "//", "/tmp/.."):
+            with self.subTest(root=root):
+                with self.assertRaises(ValueError):
+                    fexec.profile([], [], closed_ports=[], confine=[root])
+        self.assertFalse(fexec.short_root("/private/tmp"))
+
+
+class ProgramOfTest(unittest.TestCase):
+    def test_the_first_plain_word(self):
+        for line, program in (("ruff check .", "ruff"), ("pytest -q && ruff", "pytest"),
+                              ("'pre-commit' run", "pre-commit"), ("  make  # a note", "make"),
+                              ("python3.12 -m x", "python3.12"), ("g++ -v", "g++")):
+            with self.subTest(line=line):
+                self.assertEqual(fexec.program_of(line), program)
+
+    def test_lines_it_leaves_alone(self):
+        for line in ('echo "open', "", "   ", "# only a note", "FOO=1 ruff", "./tool",
+                     "/usr/bin/env ruff", "(cd x && ruff)", "{ ruff; }", "if ruff; then :; fi",
+                     "cd sub && ruff", "! ruff", "exec ruff", "command ruff", "time ruff",
+                     "test -e x", "[ -e x ]", ". ./env", "source env", "$TOOL run",
+                     "`tool`", "<in ruff", "~/bin/x"):
+            with self.subTest(line=line):
+                self.assertIsNone(fexec.program_of(line))
+
+
+class ClosedProgramsTest(Folder):
+    """The preflight on a stand-in home made by the test (real files and
+    links, nothing of the account's): a uv tool's link in ~/.local/bin into
+    ~/.local/share/<tool>, as the reviewer measured."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.dir / "home"
+        self.bin = self.home / ".local" / "bin"
+        self.tool(self.home / ".local" / "share" / "tool" / "bin" / "tool", self.bin / "tool")
+        self.tool(self.home / "tools" / "bin" / "own")
+        self.tool(self.home / ".ssh" / "bin" / "secret", self.bin / "secret")
+        self.tool(self.home / "Documents" / "kit" / "bin" / "doc", self.bin / "doc")
+        self.tool(self.home / ".cargo" / "bin" / "crab", self.bin / "crab")
+        self.repo = self.home / "code" / "app"
+        self.tool(self.repo / "bin" / "inrepo", self.bin / "inrepo")
+        self.tool(self.repo / "bin" / "repotool")
+        self.path = f"{self.bin}:{self.home / 'tools' / 'bin'}:{self.repo / 'bin'}:/usr/bin:/bin"
+
+    @staticmethod
+    def tool(where, link=None):
+        where.parent.mkdir(parents=True, exist_ok=True)
+        where.write_text("#!/bin/sh\necho ran\n")
+        where.chmod(0o755)
+        if link is not None:
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(os.path.relpath(where, link.parent))
+
+    def found(self, lines, read=(), hide=None):
+        hide = fexec.hidden(self.home, [str(self.repo)]) if hide is None else hide
+        keep = [str(self.repo), str(self.dir / "work"), str(self.dir / "tmp")]
+        return fexec.closed_programs(
+            lines, home=self.home, path=self.path, hide=hide, keep_out=keep,
+            home_open=fexec.open_list(self.home, self.path, read, keep_out=keep))
+
+    def test_a_link_into_a_closed_folder_names_the_folder_to_add(self):
+        self.assertEqual(self.found(["tool check ."]),
+                         [{"program": "tool", "folder": "~/.local/share/tool"}])
+        self.assertEqual(self.found(["tool check ."], read=["~/.local/share/tool"]), [])
+
+    def test_a_standard_folder_and_a_child_above_a_hidden_path_are_never_named(self):
+        self.assertEqual(self.found(["doc", "crab"]),
+                         [{"program": "doc", "folder": "~/Documents/kit"},
+                          {"program": "crab", "folder": "~/.cargo/bin"}])
+
+    def test_a_target_in_a_hidden_path_has_no_folder(self):
+        self.assertEqual(self.found(["secret"]), [{"program": "secret", "folder": None}])
+        text = fexec.closed_program_text(self.found(["secret"]))
+        self.assertTrue(text.startswith("secret on PATH is in a folder no command may read"))
+
+    def test_what_passes(self):
+        # A program outside the home folder, one in an opened tool folder,
+        # one that is not found, one in the repository (never resolved),
+        # a link into it, and lines the preflight cannot read.
+        self.assertEqual(self.found(["ls -la", "own", "no-such-program-here", "repotool",
+                                     "inrepo", 'tool "open', "FOO=1 tool", "cd x && tool",
+                                     "./tool"]), [])
+
+    def test_each_program_once_in_the_order_of_the_lines(self):
+        self.assertEqual([x["program"] for x in self.found(["crab", "tool", "crab -v", "doc"])],
+                         ["crab", "tool", "doc"])
+
+    def test_names_are_compared_as_the_volume_compares_them(self):
+        # The open list written in another case still opens the target.
+        upper = str(self.home / ".LOCAL" / "share" / "tool")
+        found = fexec.closed_programs(["tool"], home=self.home, path=self.path,
+                                      home_open=[str(self.bin), upper], hide=[])
+        self.assertEqual(found, [])
+
+    def test_the_text_names_the_folder_and_no_account(self):
+        text = fexec.closed_program_text(self.found(["tool"]))
+        self.assertEqual(text, 'tool on PATH is in a folder the sandbox closes: add '
+                               '"~/.local/share/tool" to workspace.read')
+        self.assertNotIn(str(self.dir), text)
+
+    @requires_sandbox
+    def test_the_folder_named_is_the_one_that_lets_it_run(self):
+        work, tmp, home = made(self.dir / "w"), made(self.dir / "t"), made(self.dir / "h")
+        env = dict(fexec.command_env(work, tmp=tmp, home=home), PATH=self.path)
+        for read, code in (((), 127), (("~/.local/share/tool",), 0)):
+            with self.subTest(read=read):
+                sb = self.dir / f"tool-{len(read)}.sb"
+                sb.write_text(fexec.profile(
+                    [work, tmp, home], [], closed_ports=[], home=self.home,
+                    home_open=fexec.open_list(self.home, self.path, read)))
+                done = fexec.run("tool", cwd=work, env=env, timeout=30,
+                                 log=self.dir / "log.txt", mark="m-tool", profile=sb)
+                self.assertEqual(done["exit"], code, done)
+                if code == 0:
+                    self.assertEqual(done["tail"], "ran\n")
+                else:
+                    self.assertIn("command not found", done["tail"])
+
+
 class FakeProcs:
     """Stands in for factory_exec._Procs: a table the test writes."""
 
@@ -1419,10 +1683,10 @@ class FakeProcs:
 
 class EndLeftBehindUnitTest(unittest.TestCase):
     """The rules, with no process signalled: os.kill is replaced. The roots
-    are /t (a stand-in work root) and /u (a stand-in temporary root)."""
-    ROOTS = ["/t", "/u"]
+    are /t/w (a stand-in work root) and /u/w (a stand-in temporary root)."""
+    ROOTS = ["/t/w", "/u/w"]
 
-    def end(self, procs, marks=("HOME=/t/h",), folders=(), on_kill=None, roots=None):
+    def end(self, procs, marks=("HOME=/t/w/h",), folders=(), on_kill=None, roots=None):
         killed = []
 
         def kill(pid, sig):
@@ -1438,30 +1702,31 @@ class EndLeftBehindUnitTest(unittest.TestCase):
         return done, killed
 
     def test_only_an_exact_entry_matches(self):
-        procs = FakeProcs({101: {"env": ["HOME=/t/h"]}, 102: {"env": ["HOME=/t/h2"]},
-                           103: {"env": ["HOME=/t/h/x"]}, 104: {"env": ["XHOME=/t/h"]},
-                           105: {"env": ["TMPDIR=/t/h"]}})
+        procs = FakeProcs({101: {"env": ["HOME=/t/w/h"]}, 102: {"env": ["HOME=/t/w/h2"]},
+                           103: {"env": ["HOME=/t/w/h/x"]}, 104: {"env": ["XHOME=/t/w/h"]},
+                           105: {"env": ["TMPDIR=/t/w/h"]}})
         done, killed = self.end(procs)
         self.assertEqual(done, {"ended": 1, "problem": None})
         self.assertEqual(killed, [(101, signal.SIGTERM)])
 
     def test_a_run_mark_matches_its_exact_run(self):
-        run = "20261221T100000Z-build-BL-001"
+        run = "20261221T100000Z-build-BL-001.0123456789abcdef"
         procs = FakeProcs({111: {"env": [f"{fexec.RUN_MARK}={run}"]},
-                           112: {"env": [f"{fexec.RUN_MARK}={run}-x"]}})
+                           112: {"env": [f"{fexec.RUN_MARK}={run[:-1]}0"]},
+                           113: {"env": [f"{fexec.RUN_MARK}={run.split('.')[0]}"]}})
         done, killed = self.end(procs, marks=[f"{fexec.RUN_MARK}={run}"])
         self.assertEqual(killed, [(111, signal.SIGTERM)])
 
     def test_never_another_users_process_this_one_or_its_parents(self):
         me, parent = os.getpid(), os.getppid()
-        procs = FakeProcs({201: {"env": ["HOME=/t/h"], "uid": os.getuid() + 1},
-                           me: {"env": ["HOME=/t/h"], "ppid": parent},
-                           parent: {"env": ["HOME=/t/h"], "ppid": 1}})
+        procs = FakeProcs({201: {"env": ["HOME=/t/w/h"], "uid": os.getuid() + 1},
+                           me: {"env": ["HOME=/t/w/h"], "ppid": parent},
+                           parent: {"env": ["HOME=/t/w/h"], "ppid": 1}})
         done, killed = self.end(procs)
         self.assertEqual((done["ended"], killed), (0, []))
 
     def test_a_pid_used_again_is_never_signalled(self):
-        procs = FakeProcs({301: {"env": ["HOME=/t/h"], "start": (5, 0)}})
+        procs = FakeProcs({301: {"env": ["HOME=/t/w/h"], "start": (5, 0)}})
         real_info = procs.info
         asked = []
 
@@ -1478,7 +1743,7 @@ class EndLeftBehindUnitTest(unittest.TestCase):
         self.assertEqual((done["ended"], killed), (0, []))
 
     def test_sigkill_after_the_grace_for_one_that_stays(self):
-        procs = FakeProcs({401: {"env": ["TMPDIR=/u/t"]}})
+        procs = FakeProcs({401: {"env": ["TMPDIR=/u/w/t"]}})
         sent = []
 
         def on_kill(pid, sig):
@@ -1487,12 +1752,12 @@ class EndLeftBehindUnitTest(unittest.TestCase):
                 procs.table.pop(pid)
 
         with mock.patch.object(fexec, "LEFT_GRACE_SECONDS", 0.2):
-            done, _ = self.end(procs, marks=["TMPDIR=/u/t"], on_kill=on_kill)
+            done, _ = self.end(procs, marks=["TMPDIR=/u/w/t"], on_kill=on_kill)
         self.assertEqual(sent, [signal.SIGTERM, signal.SIGKILL])
         self.assertEqual(done, {"ended": 1, "problem": None})
 
     def test_bounded_in_time_and_said(self):
-        procs = FakeProcs({501: {"env": ["HOME=/t/h"]}})
+        procs = FakeProcs({501: {"env": ["HOME=/t/w/h"]}})
         with mock.patch.object(fexec, "LEFT_GRACE_SECONDS", 0.1), \
                 mock.patch.object(fexec, "LEFT_SECONDS", 0.4):
             started = time.monotonic()
@@ -1502,40 +1767,44 @@ class EndLeftBehindUnitTest(unittest.TestCase):
         self.assertIn("still running", done["problem"])
 
     def test_a_hidden_environment_falls_back_to_a_sandboxed_working_folder(self):
-        procs = FakeProcs({601: {"env": [], "cwd": "/t/pass/checkout/src", "sb": True},
-                           602: {"env": [], "cwd": "/t/pass/checkout", "sb": False},
-                           603: {"env": [], "cwd": "/t/passed", "sb": True},
-                           604: {"env": ["PATH=/bin"], "cwd": "/t/pass", "sb": True}})
-        done, killed = self.end(procs, folders=["/t/pass"])
+        procs = FakeProcs({601: {"env": [], "cwd": "/t/w/pass/checkout/src", "sb": True},
+                           602: {"env": [], "cwd": "/t/w/pass/checkout", "sb": False},
+                           603: {"env": [], "cwd": "/t/w/passed", "sb": True},
+                           604: {"env": ["PATH=/bin"], "cwd": "/t/w/pass", "sb": True}})
+        done, killed = self.end(procs, folders=["/t/w/pass"])
         self.assertEqual(killed, [(601, signal.SIGTERM)])
 
     def test_the_folder_rule_takes_an_orphan_and_its_tree_only(self):
-        sandboxed = {"env": [], "cwd": "/t/pass/checkout", "sb": True}
+        sandboxed = {"env": [], "cwd": "/t/w/pass/checkout", "sb": True}
         procs = FakeProcs({
             701: dict(sandboxed, ppid=1),                   # an orphan: matches
             702: dict(sandboxed, ppid=701),                 # a matching orphan's child
             703: dict(sandboxed, ppid=702),                 # and its grandchild
-            710: {"env": ["HOME=/t/pass/home"], "ppid": 1},  # matched by its mark
+            710: {"env": ["HOME=/t/w/pass/home"], "ppid": 1},  # matched by its mark
             711: dict(sandboxed, ppid=710),                 # whose child matches
             720: {"env": ["TERM=x"], "ppid": 1},            # an operator's session, alive
             721: dict(sandboxed, ppid=720),                 # its sandboxed shell in the folder
             722: dict(sandboxed, ppid=721),                 # and that shell's child
             730: dict(sandboxed, ppid=731),                 # a parent outside the folders
             731: {"env": [], "cwd": "/elsewhere", "sb": True, "ppid": 1}})
-        done, killed = self.end(procs, marks=["HOME=/t/pass/home"], folders=["/t/pass"])
+        done, killed = self.end(procs, marks=["HOME=/t/w/pass/home"], folders=["/t/w/pass"])
         self.assertEqual(sorted(pid for pid, _sig in killed), [701, 702, 703, 710, 711])
         self.assertEqual(done, {"ended": 5, "problem": None})
 
     def test_arguments_outside_the_roots_end_nothing_and_read_nothing(self):
         refused = [
-            ([], ["/"]), ([], [""]), ([], ["/h/someone"]), ([], ["/t"]), ([], ["/u/"]),
-            ([], ["/elsewhere/pass"]), ([], ["/t/../etc"]), ([], ["relative/pass"]),
-            (["HOME=/"], []), (["HOME="], []), (["HOME=/t"], []), (["TMPDIR=/tmp/x"], []),
-            (["HOME=relative"], []), (["HOME=/t/../x"], []), (["PATH=/t/x"], []),
+            ([], ["/"]), ([], [""]), ([], ["/h/someone"]), ([], ["/t/w"]), ([], ["/u/w/"]),
+            ([], ["/elsewhere/pass"]), ([], ["/t/w/../etc"]), ([], ["relative/pass"]),
+            (["HOME=/"], []), (["HOME="], []), (["HOME=/t/w"], []), (["TMPDIR=/tmp/x"], []),
+            (["HOME=relative"], []), (["HOME=/t/w/../x"], []), (["PATH=/t/w/x"], []),
             (["HOME"], []), ([""], []), ([f"{fexec.RUN_MARK}=x"], []),
             ([f"{fexec.RUN_MARK}="], []), ([f"{fexec.RUN_MARK}=20261221T100000Z"], []),
             ([f"{fexec.RUN_MARK}=20261221T100000Z-build BL-001"], []),
-            (["HOME=/t/h"], ["/"]),                     # one bad argument refuses all
+            # m6: a run id alone, or with a random part of another shape.
+            ([f"{fexec.RUN_MARK}=20261221T100000Z-build-BL-001"], []),
+            ([f"{fexec.RUN_MARK}=20261221T100000Z-build-BL-001.0123456789ABCDEF"], []),
+            ([f"{fexec.RUN_MARK}=20261221T100000Z-build-BL-001.0123456789abcde"], []),
+            (["HOME=/t/w/h"], ["/"]),                     # one bad argument refuses all
         ]
         for marks, folders in refused:
             with self.subTest(marks=marks, folders=folders):
@@ -1545,7 +1814,9 @@ class EndLeftBehindUnitTest(unittest.TestCase):
                 self.assertTrue(done["problem"].startswith(
                     "processes left behind were not looked for ("), done)
                 self.assertNotIn("someone", done["problem"])
-        for roots in ([], ["relative"], ["/t", "x"]):
+        # m7: a root too near the top of the disk refuses the call.
+        for roots in ([], ["relative"], ["/t/w", "x"], ["/"], ["/t"], ["/t/w", "/private"],
+                      ["//"]):
             with self.subTest(roots=roots):
                 with mock.patch.object(fexec, "_Procs", side_effect=AssertionError("read")):
                     done, killed = self.end(None, roots=roots)
@@ -1555,7 +1826,7 @@ class EndLeftBehindUnitTest(unittest.TestCase):
         done, killed = self.end(FakeProcs(None))
         self.assertEqual(done["ended"], 0)
         self.assertIn("could not be read", done["problem"])
-        procs = FakeProcs({801: {"env": ["HOME=/t/h"]}})
+        procs = FakeProcs({801: {"env": ["HOME=/t/w/h"]}})
 
         def refused(pid, sig):
             raise PermissionError(1, "Operation not permitted")
@@ -1564,7 +1835,7 @@ class EndLeftBehindUnitTest(unittest.TestCase):
         self.assertEqual(done, {"ended": 0, "problem": "a process left behind could not be "
                                                       "signalled"})
         with mock.patch.object(fexec, "_Procs", side_effect=RuntimeError("no libproc")):
-            done = fexec.end_left_behind(["HOME=/t/h"], [], ["/t"])
+            done = fexec.end_left_behind(["HOME=/t/w/h"], [], ["/t/w"])
         self.assertEqual(done["ended"], 0)
         self.assertIn("RuntimeError", done["problem"])
 

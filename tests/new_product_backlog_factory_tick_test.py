@@ -792,10 +792,13 @@ class StageTest(Project):
         # M4: the run id names its leftovers (factory_runner.RUN_ENV). The
         # ending is a stand-in here: no process table is read.
         run_id = "20261214T140000Z-build-" + self.a
+        value = run_id + ".0123456789abcdef"
+        inside = str(factory.factory_workspace.confine_roots()[0] / "p" / self.a / "build")
         state = self.state()
         state["run"] = {"id": run_id, "stage": "groom", "item": self.a,
                         "startedAt": "2026-12-14T14:00:00Z", "heartbeat": "2026-12-14T14:00:30Z",
-                        "pid": None, "timeoutSeconds": 900, "sessionId": "x"}
+                        "pid": None, "timeoutSeconds": 900, "sessionId": "x",
+                        "mark": value, "cwd": inside}
         store.save_state(self.path, state)
         calls = []
 
@@ -805,20 +808,26 @@ class StageTest(Project):
 
         with mock.patch.object(factory.factory_exec, "end_left_behind", ending):
             self.tick(stages={})
-        self.assertEqual(calls, [([f"{factory_runner.RUN_ENV}={run_id}"], [],
+        # m5, m6: by the recorded value, in the recorded working folder.
+        self.assertEqual(calls, [([f"{factory_runner.RUN_ENV}={value}"], [inside],
                                   factory.factory_workspace.confine_roots(), {})])
         self.assertEqual(self.factory_of(self.a)["attempts"], {"groom": 1})
         self.assertEqual(self.types(), ["left-behind-ended", "run-abandoned", "stage-failed"])
         [found] = [e for e in events.recent(self.path, 50) if e["type"] == "left-behind-ended"]
         self.assertEqual((found["item"], found["stage"], found["count"]), (self.a, "groom", 2))
-        # A recorded id that is not a run id ends nothing.
-        state = self.state()
-        state["run"] = dict(state.get("run") or {}, id="../x", stage="groom", item=self.a,
-                            startedAt="2026-12-14T14:00:00Z", pid=None, sessionId="x")
-        store.save_state(self.path, state)
-        with mock.patch.object(factory.factory_exec, "end_left_behind", ending):
-            self.tick(stages={})
-        self.assertEqual(len(calls), 1)
+        # A record without a value (an older plugin's), with one that is not
+        # its id's, or with an id that is not a run id ends nothing.
+        for extra in ({}, {"mark": run_id}, {"mark": value.replace(self.a, "BL-999")},
+                      {"id": "../x", "mark": "../x.0123456789abcdef"}):
+            with self.subTest(extra=extra):
+                state = self.state()
+                state["run"] = dict({"id": run_id, "stage": "groom", "item": self.a,
+                                     "startedAt": "2026-12-14T14:00:00Z", "pid": None,
+                                     "sessionId": "x"}, **extra)
+                store.save_state(self.path, state)
+                with mock.patch.object(factory.factory_exec, "end_left_behind", ending):
+                    self.tick(stages={})
+                self.assertEqual(len(calls), 1)
 
     def test_a_runs_working_folder_is_a_folder_to_end_in_only_inside_a_root(self):
         # I2: a later stage whose working folder is the main repository is
@@ -830,12 +839,17 @@ class StageTest(Project):
             return {"ended": 0, "problem": None}
 
         run_id = "20261214T140000Z-build-" + self.a
+        value = run_id + ".0123456789abcdef"
         work = {"runId": run_id, "item": self.a, "stage": "build"}
         inside = str(factory.factory_workspace.confine_roots()[0] / "p" / "BL-001" / "build")
         with mock.patch.object(factory.factory_exec, "end_left_behind", ending):
             for cwd in (inside, os.path.dirname(self.path), "/", None):
                 factory._end_run_left_behind(self.path, work, {
-                    "cwd": cwd, "extraEnv": {factory_runner.RUN_ENV: run_id}})
+                    "cwd": cwd, "extraEnv": {factory_runner.RUN_ENV: value}})
+            # m6: the run id alone, or another run's value, ends nothing.
+            for named in (run_id, "20261214T140000Z-build-BL-999.0123456789abcdef"):
+                factory._end_run_left_behind(self.path, work, {
+                    "cwd": inside, "extraEnv": {factory_runner.RUN_ENV: named}})
         self.assertEqual(calls, [[inside], [], [], []])
 
     def test_a_run_id_has_the_shape_the_ending_accepts(self):
@@ -4010,7 +4024,8 @@ class SpecRulesTest(Engine):
                                                        run="r-1")[1], None)
                 # A run id in the environment is the run's own, or none at all.
                 named = (spec.get("extraEnv") or {}).get(factory_runner.RUN_ENV)
-                self.assertIn(named, (None, "r-1"))
+                self.assertTrue(named is None
+                                or factory.factory_exec.is_run_value(named, "r-1"), named)
                 if named is not None:
                     self.assertIsNotNone(factory._checked_spec(lambda: spec, h,
                                                                cwd_later="prepare" in h,

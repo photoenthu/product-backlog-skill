@@ -6,7 +6,9 @@ checkout of what the build made, and the result decides the next stage.
   prepare   (before the run) refuses the tick (factory.NotNow, never an
             attempt) when no verification command is set, when
             stages.verify.sandbox is `on` and sandbox-exec cannot apply a
-            profile, or when the temporary root cannot be used; a row with
+            profile, when the temporary root cannot be used, or when a
+            command's program on PATH would not run in the sandbox
+            (factory_workspace.program_problem); a row with
             no build head, or whose branch in the main repository is
             missing or not at that head, is a failed attempt;
   run       one pass: factory_workspace.new_pass (new folders, the item's
@@ -57,9 +59,12 @@ build the profile. It cannot read the account's home folder, but for the
 tool folders on its PATH and workspace.read (factory_workspace.home_rules),
 nor factory_exec.hidden inside those, stages.verify.hide or the main
 repository (the operator's working files and git objects; the checkout
-needs none of it). A set-up failure's evidence then says that a tool
-outside PATH is opened with workspace.read. /private/tmp and the
-account's own temporary folder are closed the same way (shared_temp).
+needs none of it). The evidence of a set-up failure, or of a verification
+command that exited 126 or 127, then says that a tool outside PATH is
+opened with workspace.read; a program on PATH that is a link into a closed
+folder is refused in prepare, naming the folder. /private/tmp and the
+account's own temporary folder are closed the same way (shared_temp), but
+for Apple's tool shims' cache (temp_caches).
 sandbox-exec reads the profile before the sandbox applies, and a command
 writes its output into a pipe the launcher reads and copies into the log
 (factory_exec.run): it holds no descriptor to the log, which a program
@@ -106,6 +111,10 @@ LOG_NAME = "verify.log"
 PROFILE_PREFIX = "verify."      # verify.<token>.sb in the run folder, one per pass
 HEARTBEAT_SECONDS = 5.0
 SETUP_PREFIX = "setup:"
+# The shell's exits for a program it could not run (126: found, not runnable;
+# 127: not found): under a profile that closes the home folder, often the
+# sandbox, so the evidence carries factory_workspace.HOME_CLOSED_NOTE.
+NOT_RUN_EXITS = (126, 127)
 CHECK_NAME = "check:work-folders"   # the entry of a pass a replaced work folder ended
 RESULT_KEYS = ("head", "passed", "sandbox", "commands", "failed")
 RESULT_OPTIONAL = ("baseTests", "baseIncomplete", "leftovers")
@@ -197,7 +206,11 @@ def verify_prepare(item, cfg, ctx) -> None:
     applied ("sandbox"), or when the work root or the temporary root cannot
     be used (ws.root_problem: relative, or the work root inside the
     repository; or a temporary root not this user's) ("workspace"), never
-    blamed on the build. Raise core.BacklogError (a failed attempt) for a row with
+    blamed on the build; and, with the sandbox on, when a set-up command's
+    ("setup") or a verification command's ("verify") program would not run
+    under the profile (factory_workspace.program_problem: a link on PATH
+    into a folder the profile closes, named with the folder to add to
+    workspace.read). Raise core.BacklogError (a failed attempt) for a row with
     no build head, a head that is not a commit of the main repository, or
     an item branch there that is missing or not at that head. Writes
     nothing in ctx["runDir"]."""
@@ -221,6 +234,15 @@ def verify_prepare(item, cfg, ctx) -> None:
         raise NotNow("workspace", fgit.clean(e, build.DETAIL_MAX)) from None
     if problem is not None:
         raise NotNow("workspace", problem)
+    if cfg["stages"]["verify"]["sandbox"] == "on":
+        # A program the profile would not let run is the sandbox's business,
+        # never a failure charged to the build.
+        for check, commands in (("setup", cfg["workspace"]["setup"]),
+                                ("verify", cfg["stages"]["verify"]["commands"])):
+            problem = ws.program_problem(ctx["backlog_path"], cfg,
+                                         [c["run"] for c in commands], hide=[os.fspath(root)])
+            if problem is not None:
+                raise NotNow(check, fgit.clean(problem, build.DETAIL_MAX))
 
 
 # ----------------------------------------------------------------- run ----
@@ -578,7 +600,8 @@ def verify_next(item, result, ctx) -> dict:
         return {"stage": "review", "factory": {"verify": record}, "events": found}
     failed = result["failed"]
     evidence = f"{failed['name']} failed ({_how(result)}):\n{failed['output']}"
-    if failed["name"].startswith(SETUP_PREFIX) and result["sandbox"] == "on":
+    if result["sandbox"] == "on" and (failed["name"].startswith(SETUP_PREFIX)
+                                      or failed["exit"] in NOT_RUN_EXITS):
         evidence += "\n" + ws.HOME_CLOSED_NOTE
     answer = build.back(item, cfg, "verify", evidence, now)
     answer["factory"] = dict(answer.get("factory") or {}, verify=record)

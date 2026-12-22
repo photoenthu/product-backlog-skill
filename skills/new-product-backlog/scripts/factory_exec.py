@@ -145,9 +145,20 @@ PATH), `python3 -m venv`, `python3 -m pip --version`, `node -v`, `npm -v`,
 `git --version`, `cc --version` and `xcrun --find clang` gave the same
 result as without the rule. With /private/tmp and the account's own
 temporary folder closed too (shared_temp, profile's `closed`), measured the
-same day, these and compiling a one-line C file still gave the same result;
-git, cc and xcrun print that their cache file in the account's temporary
-folder cannot be made, and go on.
+same day, these and compiling a one-line C file still gave the same
+result, but Apple's shims (/usr/bin/git, /usr/bin/python3, cc, xcrun)
+printed two "couldn't create cache file '<user temp>/xcrun_db-...'" lines
+on stderr at every start, which breaks a command that compares its stderr
+or captures 2>&1. With the cache readable (temp_caches, profile's
+`caches`) /usr/bin/git --version and /usr/bin/python3 -c pass print
+nothing on stderr, and listing the folder is still refused.
+
+A program on PATH that is a link into a folder the profile keeps closed
+(a uv tool's or pipx's link in ~/.local/bin, whose target is under
+~/.local/share or ~/.local/pipx) cannot run: the shell says "command not
+found" (127). closed_programs finds such a program before a run, outside
+the sandbox, and the stages' prepare refuse the tick naming the folder to
+add to workspace.read.
 
 Known limit, measured on 2026-12-22: a command can read the start-up
 environment of the operator's other processes (the KERN_PROCARGS2 sysctl;
@@ -165,7 +176,10 @@ from __future__ import annotations
 import ctypes
 import os
 import re
-import select
+import secrets
+import selectors
+import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -196,9 +210,14 @@ HIDDEN = (".ssh", ".aws", ".azure", ".config/gh", ".config/gcloud", ".netrc", ".
           "Library/Keychains",
           # Tokens of toolchains whose folders PATH opens (open_list), and
           # shell and REPL histories.
+          # A tool whose folder also holds its program has only its token file
+          # here (Pulumi's and flyctl's installers put their CLIs in ~/.pulumi/bin
+          # and ~/.fly/bin); OrbStack's ~/.orbstack/bin only reaches its engine's
+          # socket, which no command may connect to.
           ".config/git/credentials", ".config/op", ".cargo/credentials",
-          ".cargo/credentials.toml", ".gem/credentials", ".composer/auth.json", ".pulumi",
-          ".fly", ".orbstack", ".terraform.d", ".vault-token", ".local/share/atuin",
+          ".cargo/credentials.toml", ".gem/credentials", ".composer/auth.json",
+          ".pulumi/credentials.json", ".fly/config.yml", ".orbstack",
+          ".terraform.d/credentials.tfrc.json", ".vault-token", ".local/share/atuin",
           ".bash_history", ".zsh_history", ".zsh_sessions", ".python_history",
           ".node_repl_history")
 MDNS_SOCKET = "/private/var/run/mDNSResponder"
@@ -245,6 +264,26 @@ STANDARD_FOLDERS = ("Applications", "Desktop", "Documents", "Downloads", "Librar
 # A folder opened with another it needs: cargo's binaries run rustup's toolchains.
 COMPANIONS = {".cargo": (".rustup",)}
 DARWIN_USER_TEMP_DIR = 65537        # confstr name (sys/unistd.h); os.confstr_names lacks it
+# Files in the account's temporary folder a command may read though the
+# folder is closed: Apple's tool shims (/usr/bin/git, /usr/bin/python3, cc)
+# read their cache there, and print two error lines at every start when
+# they cannot (measured on 2026-12-22; see shared_temp).
+TEMP_CACHES = ("xcrun_db",)
+# Characters a path may hold to be written into a profile's regex: every
+# other one keeps the folder open (shared_temp) rather than risk a pattern
+# that matches more than the path.
+REGEX_PLAIN = re.compile(r"[A-Za-z0-9/_.+-]+")
+# The first word of a command line that the preflight (closed_programs)
+# leaves alone: the shell's keywords and builtins, whose meaning is the
+# shell's, not a program's on PATH.
+SHELL_WORDS = frozenset(
+    "! { } [ [[ ]] . : alias bg bind break builtin caller case cd command compgen complete "
+    "continue declare dirs disown do done echo elif else enable esac eval exec exit export "
+    "false fc fg fi for function getopts hash help history if in jobs kill let local logout "
+    "popd printf pushd pwd read readonly return select set shift shopt source suspend test "
+    "then time times trap true type typeset ulimit umask unalias unset until wait "
+    "while".split())
+PROGRAM_WORD = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+@-]*")
 
 
 class TimedOut(Exception):
@@ -354,7 +393,8 @@ def open_list(home, path, extra=(), keep_out=()) -> list:
     these that is kept: the child of `home` that holds it, unless that child
     is one of STANDARD_FOLDERS; the entry's parent (the entry itself when
     its parent is `home` or a standard folder); the entry itself. An entry
-    that is `home` opens nothing. With ~/.cargo comes ~/.rustup
+    that is `home`, or that is itself a standard folder, opens nothing. With
+    ~/.cargo comes ~/.rustup
     (COMPANIONS). Then each ~/... entry of `extra` (not `home` itself). A
     folder equal to, inside or above a path of `keep_out` (the main
     repository's root, the work root, the temporary root) is not kept:
@@ -374,8 +414,8 @@ def open_list(home, path, extra=(), keep_out=()) -> list:
         if not os.path.isabs(entry):
             continue
         parts = _inside_lexically(entry, home)
-        if not parts:
-            continue
+        if not parts or (len(parts) == 1 and _folded(parts[0]) in standard):
+            continue                    # the home folder, or a whole standard folder
         child = os.path.join(home, parts[0])
         tries = [] if _folded(parts[0]) in standard else [child]
         tries += [os.path.join(home, *parts[:max(len(parts) - 1, 2)]), os.path.join(home, *parts)]
@@ -393,8 +433,26 @@ def open_list(home, path, extra=(), keep_out=()) -> list:
 DENY_WRITE_KINDS = ("literal", "subpath")
 
 
+def regex_prefix(path) -> str | None:
+    """A profile regex matching every path that starts with `path`, or
+    None when `path` holds a character outside REGEX_PLAIN: no backslash
+    is ever written (a dot and a plus are written as one-character
+    classes)."""
+    path = os.fspath(path)
+    if not REGEX_PLAIN.fullmatch(path):
+        return None
+    return "^" + path.replace(".", "[.]").replace("+", "[+]")
+
+
+def short_root(path) -> bool:
+    """Whether `path` is too near the top to be a work or temporary root:
+    `/`, or a folder with fewer than two parts below it (/private, /Users),
+    as written."""
+    return len(Path(os.path.abspath(os.fspath(path))).parts) < 3
+
+
 def profile(write_dirs, hide, network=False, closed_ports=None, confine=(), home=None,
-            home_open=(), deny_write=(), closed=()) -> str:
+            home_open=(), deny_write=(), closed=(), caches=()) -> str:
     """The sandbox-exec profile for a command: writes only under
     `write_dirs` (and a few devices), no reads of `hide`, the keychain
     services and the other ways out above out of reach, no signal to a
@@ -439,6 +497,10 @@ def profile(write_dirs, hide, network=False, closed_ports=None, confine=(), home
     between one and a root, a write folder or the home folder inside it,
     right after the write rules, so the home folder's rules, the roots'
     rules and a command's own folders come after them and win inside them.
+    `caches` names files there a command may still read, each with every
+    name it begins (temp_caches: Apple's tool shims' cache), as `(allow
+    file-read* (regex #"^<path>"))` right after the closed rules; one that
+    cannot be written as a regex (regex_prefix) raises ValueError.
 
     `deny_write` names paths under a write folder a command may not write:
     (path, kind) pairs, kind "literal" (a file name: that name only) or
@@ -455,10 +517,13 @@ def profile(write_dirs, hide, network=False, closed_ports=None, confine=(), home
     stays allowed. A path that is not strictly under a write folder, or a
     kind that is not one of DENY_WRITE_KINDS, raises ValueError.
 
-    A path a profile string cannot hold raises ValueError without the path."""
+    A path a profile string cannot hold raises ValueError without the path,
+    and so does a root of `confine` that short_root refuses."""
     lines = ["(version 1)", "(allow default)"]
     if not network:
         lines.extend(NETWORK_RULES)
+    if any(short_root(r) for r in confine):
+        raise ValueError("a work or temporary root must be at least two folders below /")
     roots = [(os.fspath(r), _real(r, "the work or temporary root")) for r in confine]
     real_dirs, between, loose = [], [], []
     for d in write_dirs:
@@ -501,6 +566,16 @@ def profile(write_dirs, hide, network=False, closed_ports=None, confine=(), home
         lines.append("(deny file-read* " + " ".join(f'(subpath "{x}")' for x in shut) + ")")
         lines.append("(allow file-read-metadata " + " ".join(f'(literal "{x}")' for x in lookups)
                      + ")")
+    patterns = []
+    for cache in caches:
+        pattern = regex_prefix(cache)
+        if pattern is None:
+            raise ValueError("a sandbox profile cannot name a cache: its path holds a character "
+                             "a pattern cannot")
+        if pattern not in patterns:
+            patterns.append(pattern)
+    if patterns:
+        lines.append("(allow file-read* " + " ".join(f'(regex #"{x}")' for x in patterns) + ")")
     if home is not None:
         real_home = _real(home, "the home folder")
         opened = []
@@ -587,20 +662,42 @@ def _denied_writes(folders, deny_write) -> list:
     return out
 
 
+def _user_temp():
+    """The account's own temporary folder, made real, or None when it
+    cannot be found or a profile's regex cannot name it (regex_prefix)."""
+    try:
+        mine = os.confstr(DARWIN_USER_TEMP_DIR)
+    except (OSError, ValueError):
+        return None
+    if not (mine and os.path.isabs(mine)):
+        return None
+    mine = os.path.realpath(mine)
+    return mine if regex_prefix(mine) is not None else None
+
+
 def shared_temp() -> list:
     """The shared temporary folders a profile closes (profile's `closed`):
     /private/tmp and the account's own temporary folder
     (confstr(_CS_DARWIN_USER_TEMP_DIR), /private/var/folders/.../T), each
-    made real; one that cannot be found is left out. A command's TMPDIR is
-    its own folder under the temporary root, which keeps its own rules."""
-    out = ["/private/tmp"]
-    try:
-        mine = os.confstr(DARWIN_USER_TEMP_DIR)
-    except (OSError, ValueError):
-        mine = None
-    if mine and os.path.isabs(mine):
-        out.append(os.path.realpath(mine))
-    return out
+    made real. The second is left out (open) when it cannot be found, or
+    when its path holds a character a profile's regex cannot (regex_prefix):
+    closed without its cache (temp_caches), Apple's /usr/bin/git and
+    /usr/bin/python3 print two "couldn't create cache file" lines at every
+    start, which a command comparing its output would fail on. A command's
+    TMPDIR is its own folder under the temporary root, which keeps its own
+    rules."""
+    mine = _user_temp()
+    return ["/private/tmp"] + ([mine] if mine is not None else [])
+
+
+def temp_caches() -> list:
+    """Profile's `caches`: TEMP_CACHES in the account's own temporary
+    folder, when shared_temp closes it. Measured on 2026-12-22: with
+    `(allow file-read* (regex #"^<user temp>/xcrun_db"))` after the closed
+    rules, /usr/bin/git --version and /usr/bin/python3 print nothing on
+    stderr, and the folder still cannot be listed."""
+    mine = _user_temp()
+    return [os.path.join(mine, name) for name in TEMP_CACHES] if mine is not None else []
 
 
 def hidden(home, extra=()) -> list:
@@ -631,7 +728,7 @@ def read_problem(entry, home, hide=()) -> str | None:
     double quote, a backslash, a control character), not be `home` itself,
     and be neither in nor above a hidden path (HIDDEN, then `hide`; an entry
     of `hide` that hidden refuses is skipped: its own check reports it). The
-    reason never names the entry."""
+    reason never names the entry, and names a hidden path only as ~/..."""
     home = os.path.abspath(os.fspath(home))
     if entry == "~" or (entry.startswith("~/") and not entry[2:].strip("/")):
         return "cannot be the home folder itself"
@@ -655,10 +752,127 @@ def read_problem(entry, home, hide=()) -> str | None:
             secret.extend(hidden(home, [extra])[len(HIDDEN):])
         except ValueError:
             continue
-    if any(_inside_lexically(path, x) is not None or _inside_lexically(x, path) is not None
-           for x in secret):
-        return "cannot be in or above a hidden path"
+    for x in secret:
+        if _inside_lexically(path, x) is not None:
+            return f"cannot be in {_named(x, home)}"
+        if _inside_lexically(x, path) is not None:
+            return (f"cannot be above {_named(x, home)} (a folder inside it "
+                    "that holds no hidden path can be)")
     return None
+
+
+def _named(path, home) -> str:
+    """A hidden path for a message: ~/... under `home`, else only that it is
+    one the config hides (an absolute path could name the account)."""
+    parts = _inside_lexically(path, home)
+    if parts:
+        return "the hidden path ~/" + "/".join(parts)
+    return "a hidden path of stages.verify.hide"
+
+
+def program_of(line) -> str | None:
+    """The program a command line starts, for closed_programs: its first
+    word (shlex.split, comments dropped), or None when the line does not
+    parse, is empty, starts with a shell keyword or builtin (SHELL_WORDS),
+    sets variables first (NAME=value), or starts with anything but a plain
+    name (a path, a subshell, a redirection). Not a shell: a line it cannot
+    read is left to run as it is."""
+    try:
+        words = shlex.split(line, comments=True)
+    except ValueError:
+        return None
+    if not words or words[0] in SHELL_WORDS or not PROGRAM_WORD.fullmatch(words[0]):
+        return None
+    return words[0]
+
+
+def _in_any(path, folded) -> bool:
+    """Whether `path` is equal to or inside one of `folded` (paths already
+    _folded), compared as the volume compares names."""
+    path = _folded(os.path.abspath(path))
+    return any(_inside_lexically(path, x) is not None for x in folded)
+
+
+def closed_programs(lines, *, home, path, home_open, hide=(), keep_out=()) -> list:
+    """The programs of `lines` (command lines) that a profile closing `home`
+    would not let run, each once, as [{"program": its bare name, "folder":
+    "~/..." to add to workspace.read, or None when no such folder can
+    open it}]. The preflight of the build's and verify's prepare (run by the
+    launcher, outside any sandbox), and of factory doctor.
+
+    For each line, its program (program_of; a line it skips is skipped) is
+    found on `path` (the PATH string the commands get) with shutil.which.
+    One not found is left alone: it fails as it would have, and may be the
+    build's own script. One found in `keep_out` (the work root, the
+    temporary root, the main repository: folders a command can write, or
+    that have rules of their own) is skipped without being resolved. Else
+    its links are resolved (os.path.realpath: they are the operator's own,
+    in folders no command can write); a target in `keep_out` is skipped
+    too. The found file and then its target are each checked: one in a
+    path of `hide` (factory_exec.hidden's absolute paths) is closed; one
+    under `home` is closed unless it is in a folder of `home_open`
+    (open_list's, for the same `path`). Names are compared NFC and case
+    folded (_folded), the home folder as written and as its real path.
+
+    The folder named is the first folder above the closed file, from the
+    home folder down (below a standard folder, never the standard folder
+    itself), that read_problem accepts (with `hide`) and that is neither
+    in nor above a path of `keep_out`: for a uv tool's link in ~/.local/bin,
+    ~/.local/share/uv. Pure but for shutil.which and os.path.realpath."""
+    home = os.path.abspath(os.fspath(home))
+    homes = [home] + ([os.path.realpath(home)] if os.path.realpath(home) != home else [])
+    opened = [_folded(os.path.abspath(os.fspath(x))) for x in home_open]
+    secret = [_folded(os.path.abspath(os.fspath(x))) for x in hide]
+    keep = [_folded(os.path.abspath(os.fspath(x))) for x in keep_out]
+    standard = {_folded(x) for x in STANDARD_FOLDERS}
+    out, seen = [], set()
+    for line in lines:
+        name = program_of(line)
+        if name is None or name in seen:
+            continue
+        seen.add(name)
+        found = shutil.which(name, path=path)
+        if found is None or not os.path.isabs(found) or _in_any(found, keep):
+            continue
+        real = os.path.realpath(found)
+        if _in_any(real, keep):
+            continue
+        for where in (os.path.abspath(found), real):
+            parts = None                # below the home folder, as written in `where`
+            for h in homes:
+                if _inside_lexically(_folded(where), _folded(h)) is not None:
+                    parts = Path(where).parts[len(Path(h).parts):]
+                    break
+            hidden_here = _in_any(where, secret)
+            if not hidden_here and (not parts or _in_any(os.path.join(home, *parts), opened)):
+                continue                # outside the home folder, or opened there
+            folder = None
+            if parts and not hidden_here:
+                start = 2 if _folded(parts[0]) in standard else 1
+                for depth in range(start, len(parts)):
+                    entry = "~/" + "/".join(parts[:depth])
+                    full = _folded(os.path.join(home, *parts[:depth]))
+                    if read_problem(entry, home, hide) is None and not any(
+                            _inside_lexically(full, x) is not None
+                            or _inside_lexically(x, full) is not None for x in keep):
+                        folder = entry
+                        break
+            out.append({"program": name, "folder": folder})
+            break
+    return out
+
+
+def closed_program_text(found) -> str:
+    """The refusal for closed_programs' first finding, in one line, naming
+    the program by its bare name and the folder in the ~/... form, never an
+    absolute path."""
+    first = found[0]
+    if first["folder"] is None:
+        return (f"{first['program']} on PATH is in a folder no command may read (a hidden "
+                "path, or one workspace.read cannot open): install it elsewhere, or take its "
+                "folder off PATH")
+    return (f"{first['program']} on PATH is in a folder the sandbox closes: add "
+            f"\"{first['folder']}\" to workspace.read")
 
 
 def sandbox_problem(run=subprocess.run):
@@ -758,10 +972,27 @@ LEFT_SECONDS = 5.0                  # the whole of end_left_behind, at most
 LEFT_POLL_SECONDS = 0.05
 PARENT_STEPS = 64                   # how far a leftover's parents are followed
 # The variable a build run carries (factory_runner.RUN_ENV: a test keeps the
-# two equal; not imported, to keep this module free of the runner), and the
-# shape of its value (factory._run_id: <UTC stamp>-<stage>[-<item>]).
+# two equal; not imported, to keep this module free of the runner), the
+# shape of a run id (factory._run_id: <UTC stamp>-<stage>[-<item>]), and the
+# shape of the variable's value (run_value: the run id, a dot, 16 random hex
+# digits, so a run of another project admitted in the same second for an
+# item of the same id never carries it).
 RUN_MARK = "BACKLOG_FACTORY_RUN"
 RUN_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z(-[A-Za-z0-9]+)+")
+RUN_VALUE = re.compile(r"[0-9]{8}T[0-9]{6}Z(-[A-Za-z0-9]+)+\.[0-9a-f]{16}")
+RUN_SECRET = re.compile(r"[0-9a-f]{16}")
+
+
+def run_value(run_id) -> str:
+    """RUN_MARK's value for the run `run_id`: <run id>.<16 random hex>."""
+    return f"{run_id}.{secrets.token_hex(8)}"
+
+
+def is_run_value(value, run_id) -> bool:
+    """Whether `value` is a run_value of `run_id`."""
+    return (isinstance(value, str) and isinstance(run_id, str) and bool(run_id)
+            and value.startswith(run_id + ".")
+            and RUN_SECRET.fullmatch(value[len(run_id) + 1:]) is not None)
 
 
 class _BsdInfo(ctypes.Structure):
@@ -878,7 +1109,7 @@ def _made_real(path, roots) -> str:
     return os.path.abspath(os.fspath(path))
 
 
-def _strictly_in(path, roots) -> bool:
+def strictly_in(path, roots) -> bool:
     """Whether `path` is an absolute path strictly inside one of `roots`
     (each absolute), compared as written: never a root itself."""
     return (isinstance(path, str) and os.path.isabs(path)
@@ -887,27 +1118,30 @@ def _strictly_in(path, roots) -> bool:
 
 def left_problem(marks, folders, roots) -> str | None:
     """Why end_left_behind refuses these arguments, or None. Every root must
-    be absolute (and there must be one); every folder strictly inside a
-    root; every mark either HOME= or TMPDIR= and a path strictly inside a
-    root, or RUN_MARK= and a value shaped like a run id (RUN_ID). So no
-    caller can aim it at /, the home folder, the main repository or another
-    program's processes. Never names a path."""
+    be absolute and at least two folders below / (short_root; and there must
+    be one); every folder strictly inside a root; every mark either HOME= or
+    TMPDIR= and a path strictly inside a root, or RUN_MARK= and a value
+    shaped like run_value's (RUN_VALUE). So no caller can aim it at /, the
+    home folder, the main repository or another program's processes. Never
+    names a path."""
     roots = [os.fspath(r) for r in roots]
     if not roots or not all(os.path.isabs(r) for r in roots):
         return "no work or temporary root to hold them to"
+    if any(short_root(r) for r in roots):
+        return "a work or temporary root too near the top of the disk"
     for folder in folders:
-        if not _strictly_in(os.fspath(folder), roots):
+        if not strictly_in(os.fspath(folder), roots):
             return "a folder outside the work and temporary roots"
     for mark in marks:
         name, sep, value = mark.partition("=") if isinstance(mark, str) else ("", "", "")
         if not sep:
             return "a mark that is not NAME=value"
         if name in ("HOME", "TMPDIR"):
-            if not _strictly_in(value, roots):
+            if not strictly_in(value, roots):
                 return f"a {name} outside the work and temporary roots"
         elif name == RUN_MARK:
-            if not RUN_ID.fullmatch(value):
-                return f"a {RUN_MARK} that is not a run id"
+            if not RUN_VALUE.fullmatch(value):
+                return f"a {RUN_MARK} that is not a run's own value"
         else:
             return "a mark that is not HOME, TMPDIR or " + RUN_MARK
     return None
@@ -945,8 +1179,11 @@ def end_left_behind(marks, folders=(), roots=(), procs=None) -> dict:
     and one whose environment is not shown (macOS's platform programs, and
     others the kernel protects, hardened browsers' helpers among them) that
     left the folders, ran without a sandbox or has a living parent outside
-    these rules is not found at all. `procs` stands in for _Procs in
-    tests."""
+    these rules is not found at all. And the orphan rule ends a sandboxed
+    program the operator detached on purpose (nohup from a sandboxed
+    session that has since ended) if it works in one of `folders`: those
+    folders are removed right after, so it could not have gone on there.
+    `procs` stands in for _Procs in tests."""
     try:
         return _end_left_behind(marks, folders, roots, procs)
     except Exception as e:             # never the stage's failure
@@ -1070,8 +1307,8 @@ def run(line, *, cwd, env, timeout, log, mark, profile=None, on_start=None,
     (`timeout` seconds, by time.monotonic) and say what happened:
     {"exit", "seconds", "timedOut", "tooLarge", "tail", "cut"}.
 
-    Both outputs go into one pipe, which this function reads (select, at
-    most POLL_SECONDS at a time, so a quiet command costs nothing and a
+    Both outputs go into one pipe, which this function reads (a selector,
+    at most POLL_SECONDS at a time, so a quiet command costs nothing and a
     chatty one is read as fast as it writes) and appends to `log` itself: no
     command holds a descriptor to the log, which is in the main repository,
     a folder a profile hides (measured: a program that examines its own
@@ -1102,8 +1339,14 @@ def run(line, *, cwd, env, timeout, log, mark, profile=None, on_start=None,
     started = time.monotonic()
     timed_out = too_large = False
     read_end, write_end = os.pipe()
+    watch = None
     try:
         os.set_blocking(read_end, False)
+        # A selector, not select.select: that refuses a descriptor at or
+        # above FD_SETSIZE (1024), which a launcher started from a terminal
+        # with many files open can be given.
+        watch = selectors.DefaultSelector()
+        watch.register(read_end, selectors.EVENT_READ)
         with open(log, "ab", buffering=0) as out:
             offset = os.fstat(out.fileno()).st_size
             written = 0
@@ -1120,7 +1363,9 @@ def run(line, *, cwd, env, timeout, log, mark, profile=None, on_start=None,
                         return False
                     if not chunk:
                         return True
-                    out.write(chunk)
+                    view = memoryview(chunk)
+                    while view:                 # a short write is finished, never dropped
+                        view = view[out.write(view) or 0:]
                     got += len(chunk)
                     written += len(chunk)
                 return False
@@ -1151,7 +1396,7 @@ def run(line, *, cwd, env, timeout, log, mark, profile=None, on_start=None,
                         except subprocess.TimeoutExpired:
                             pass
                     else:
-                        if select.select([read_end], [], [], wait)[0]:
+                        if watch.select(wait):
                             ended = pump(FEED_BYTES)
                             if written > MAX_LOG_BYTES:
                                 _end(proc)
@@ -1172,6 +1417,8 @@ def run(line, *, cwd, env, timeout, log, mark, profile=None, on_start=None,
                 _end(proc)
                 raise
     finally:
+        if watch is not None:
+            watch.close()
         os.close(read_end)
         if write_end is not None:
             os.close(write_end)

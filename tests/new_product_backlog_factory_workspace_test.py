@@ -1725,7 +1725,7 @@ class HomeRulesTest(Project):
             got = ws.home_rules(self.backlog, cfg, {"PATH": path})
         self.assertEqual(got, {"home": home,
                                "home_open": sorted([f"{home}/.local/bin", f"{home}/tools/sdk"]),
-                               "closed": fexec.shared_temp()})
+                               "closed": fexec.shared_temp(), "caches": fexec.temp_caches()})
         # A repository named through a link is kept out by its real path too.
         via = self.scratch / "via"
         via.symlink_to(home)
@@ -1734,6 +1734,34 @@ class HomeRulesTest(Project):
                 mock.patch.object(ws, "_root", return_value=named):
             got = ws.home_rules(self.backlog, cfg, {"PATH": f"{self.root}/x/bin"})
         self.assertEqual(got["home_open"], [f"{home}/tools/sdk"])
+
+    def test_the_preflight_names_a_program_behind_a_link(self):
+        # I-A, on a stand-in home: the folder holding the repository.
+        home = Path(os.path.dirname(self.root))
+        target = home / ".local" / "share" / "tool" / "bin" / "tool"
+        target.parent.mkdir(parents=True)
+        target.write_text("#!/bin/sh\necho ran\n")
+        target.chmod(0o755)
+        (home / ".local" / "bin").mkdir(parents=True)
+        (home / ".local" / "bin" / "tool").symlink_to("../share/tool/bin/tool")
+        env = {"PATH": f"{home}/.local/bin:/usr/bin:/bin"}
+        for read, says in (([], 'tool on PATH is in a folder the sandbox closes: add '
+                                '"~/.local/share/tool" to workspace.read'),
+                           (["~/.local/share/tool"], None)):
+            with self.subTest(read=read):
+                cfg = dict(self.cfg, workspace={"setup": [], "read": read})
+                with mock.patch.object(ws, "real_home", return_value=str(home)), \
+                        mock.patch.dict(os.environ, env):
+                    found = ws.program_problem(self.backlog, cfg, ["tool -v", "ls"],
+                                               hide=[str(self.root)])
+                self.assertEqual(found, says)
+        # A program in the repository is never resolved, nor named.
+        (self.root / "bin").mkdir(exist_ok=True)
+        (self.root / "bin" / "mine").symlink_to(target)
+        cfg = dict(self.cfg, workspace={"setup": [], "read": []})
+        with mock.patch.object(ws, "real_home", return_value=str(home)), \
+                mock.patch.dict(os.environ, {"PATH": f"{self.root}/bin:/usr/bin"}):
+            self.assertIsNone(ws.program_problem(self.backlog, cfg, ["mine"]))
 
 
 if __name__ == "__main__":
