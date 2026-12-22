@@ -87,7 +87,7 @@ import factory_governor as governor
 import factory_verify as verify
 import factory_workspace as ws
 
-INPUT_COPY = build.INPUT_COPY       # (".factory", "input.json") inside the checkout
+INPUT_COPY = store.INPUT_COPY       # (".factory", "input.json") inside the checkout
 CHECKOUT_SECONDS = 900              # prepare's checkout, all its git calls together
 DETAIL_MAX = 600                    # a settings problem, as the attempt's error
 LEFTOVERS_MAX = 20

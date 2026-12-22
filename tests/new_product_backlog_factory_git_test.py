@@ -55,6 +55,62 @@ def gone(pid, seconds=5.0) -> bool:
     return False
 
 
+BY_PATH_RUNNERS = {"_run_path", "_call_path", "_stream", "_bounded"}
+
+
+def path_rule_breaks(source) -> list:
+    """The top-level functions of `source` (factory_git's text) that call
+    check_path and reach a process other than through BY_PATH_RUNNERS: by a
+    call to subprocess or os, or to a function of the module that reaches
+    one (worked out from the module's own calls, so a new runner counts)."""
+    import ast
+    tree = ast.parse(source)
+    funcs = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+
+    def calls(node):
+        names, direct = set(), False
+        for n in ast.walk(node):
+            if isinstance(n, ast.Call):
+                f = n.func
+                if isinstance(f, ast.Name):
+                    names.add(f.id)
+                elif isinstance(f, ast.Attribute):
+                    root = f
+                    while isinstance(root, ast.Attribute):
+                        root = root.value
+                    if isinstance(root, ast.Name) and root.id in ("subprocess", "os") \
+                            and not (root.id == "os" and f.attr in ("devnull",)):
+                        if root.id == "subprocess" or f.attr in ("system", "popen", "spawnv",
+                                                                 "execv", "execvp", "killpg",
+                                                                 "posix_spawn"):
+                            direct = True
+        return names & set(funcs), direct
+
+    graph = {name: calls(node) for name, node in funcs.items()}
+    reaches = {name for name, (_names, direct) in graph.items() if direct}
+    grown = True
+    while grown:
+        grown = False
+        for name, (names, _direct) in graph.items():
+            if name not in reaches and names & reaches:
+                reaches.add(name)
+                grown = True
+    breaks = []
+    for name, (names, direct) in graph.items():
+        if name == "check_path" or "check_path" not in names:
+            continue
+        others = (names & reaches) - BY_PATH_RUNNERS - path_helpers(graph)
+        if direct or others:
+            breaks.append(name)
+    return breaks
+
+
+def path_helpers(graph) -> set:
+    """The functions that call check_path themselves: one may call another,
+    since each is held to the rule on its own."""
+    return {name for name, (names, _direct) in graph.items() if "check_path" in names}
+
+
 class Project(unittest.TestCase):
     """A git_project, with the machine folder and the work root pointed at
     temporary folders."""
@@ -473,26 +529,27 @@ class ChangedTest(Project):
         self.assertIsNone(fgit.mode_of(self.root, head, ":(exclude)z.py"))
 
     def test_every_helper_that_names_a_path_reads_it_as_stored_and_literally(self):
-        # Minor 6: a function of factory_git that hands git a path (it calls
-        # check_path) must go through a by-path runner, which adds AS_STORED
-        # and --literal-pathspecs, so neither can be forgotten.
-        import ast
-        tree = ast.parse(Path(fgit.__file__).read_text())
-        runners = {"_run_path", "_call_path", "_stream", "_bounded"}
-        exempt = {"check_path"}                 # the check itself
-        found = []
-        for node in tree.body:
-            if not isinstance(node, ast.FunctionDef) or node.name in exempt:
-                continue
-            called = {n.func.id for n in ast.walk(node)
-                      if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
-            if "check_path" in called:
-                found.append(node.name)
-                self.assertTrue(called & runners, f"{node.name} names a path outside a runner")
-                self.assertFalse(called & {"run", "_call"},
-                                 f"{node.name} names a path through run or _call")
-        self.assertGreaterEqual(len(found), 6, found)
+        # Minor 6 of re-review 2, Minor 2 of re-review 3: a function of
+        # factory_git that hands git a path (it calls check_path) may reach a
+        # process only through a by-path runner, which adds AS_STORED and
+        # --literal-pathspecs. Anything else that reaches one (run, _call,
+        # _run_group, _batch, subprocess, os, or a new runner) is refused.
+        self.assertEqual(path_rule_breaks(Path(fgit.__file__).read_text()), [])
         self.assertEqual(fgit.by_path(["x"]), [*fgit.AS_STORED, "--literal-pathspecs", "x"])
+
+    def test_the_path_rule_catches_a_git_call_outside_the_runners(self):
+        # The reviewer's mutation: show's first call made through _run_group.
+        text = Path(fgit.__file__).read_text()
+        old = 'done = _call_path(root, ["cat-file", "-t", "--end-of-options", spec],\n' \
+              '                      _left(deadline, timeout, "cat-file"))'
+        self.assertIn(old, text)
+        for new in ('done = _run_group(["git", "-C", str(root), "cat-file", "-t", spec], 30, '
+                    '_git_env())',
+                    'done = _call(root, ["cat-file", "-t", "--end-of-options", spec], 30)',
+                    'done = subprocess.run(["git", "cat-file", "-t", spec])',
+                    'done = _batch(root, ["--batch-check"], [spec])'):
+            with self.subTest(new=new):
+                self.assertIn("show", path_rule_breaks(text.replace(old, new)))
 
     def test_line_counts_says_how_many_lines_changed_and_which_are_binary(self):
         base = self.write_bytes({"a.txt": b"a\n", "bin.dat": b"x\n", "same.txt": b"s\n" * 9})
@@ -575,6 +632,51 @@ class ChangedTest(Project):
         self.assertEqual(fgit.links(self.root, self.first), {})
         with self.assertRaises(fgit.GitError):
             fgit.links(self.root, head, limit=2)
+
+    def test_each_call_gets_the_time_left_when_it_starts(self):
+        # Minor 1 of re-review 3: a helper that makes several git calls gives
+        # each what is left of `deadline` when it starts, and starts none
+        # when nothing is left.
+        head = plumbed_commit(self.root, self.first, {"t.md": "t\n"},
+                              links={"l1": "t.md", "l2": "t.md"})
+        now, seen = [1000.0], []
+        real_group, real_stream = fgit._run_group, fgit._stream
+
+        def group(argv, timeout, *args, **kwargs):
+            seen.append(timeout)
+            now[0] += 10
+            return real_group(argv, timeout, *args, **kwargs)
+
+        def stream(root, args, timeout, take):
+            seen.append(timeout)
+            now[0] += 10
+            return real_stream(root, args, timeout, take)
+
+        with mock.patch.object(fgit, "_clock", lambda: now[0]), \
+                mock.patch.object(fgit, "_run_group", group), \
+                mock.patch.object(fgit, "_stream", stream):
+            self.assertEqual(set(fgit.links(self.root, head, deadline=1035.0)), {"l1", "l2"})
+            self.assertEqual(seen, [35.0, 25.0, 15.0])
+            seen.clear()
+            now[0] = 1000.0
+            self.assertEqual(fgit.show(self.root, head, "t.md", 100, deadline=1015.0), b"t\n")
+            self.assertEqual(seen, [15.0, 5.0])
+            seen.clear()
+            now[0] = 1000.0
+            with self.assertRaises(fgit.GitError) as caught:
+                fgit.links(self.root, head, deadline=1015.0)
+            self.assertEqual(caught.exception.kind, "timeout")
+            self.assertEqual(seen, [15.0, 5.0])          # the third call never started
+
+    def test_call_names_the_subcommand_when_it_times_out(self):
+        # Minor 4 of re-review 3: not "-c", which by_path puts first.
+        head = plumbed_commit(self.root, self.first, {"t.md": "t\n"})
+        for call in (lambda: fgit.is_file(self.root, head, "t.md", timeout=1e-6),
+                     lambda: fgit.mode_of(self.root, head, "t.md", timeout=1e-6)):
+            with self.assertRaises(fgit.GitError) as caught:
+                call()
+            self.assertEqual(caught.exception.kind, "timeout")
+            self.assertRegex(caught.exception.text, r"^git (cat-file|ls-tree) took longer")
 
     def test_a_link_larger_than_the_bound_is_refused_from_its_header(self):
         blob = self.root / "big-target"

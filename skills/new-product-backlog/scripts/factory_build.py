@@ -195,7 +195,7 @@ HEARTBEAT_SECONDS = ws.SETUP_HEARTBEAT_SECONDS
 NAMED_MAX = 5                   # paths named in one problem
 PROFILE_PATH = ".claude/backlog-helpers.yml"
 SKILL_PATH = ".claude/skills/pr-from-backlog/SKILL.md"
-INPUT_COPY = (".factory", "input.json")
+INPUT_COPY = store.INPUT_COPY
 FACTS_FILE = "build.json"
 FACT_KEYS = ("branch", "base", "head", "files", "lines", "classes", "door", "testsChanged",
              "triedToPush", "denials")
@@ -321,9 +321,10 @@ def base_links(root, base, step=None) -> list:
     reads nothing, and its walk stops at the bound with everything visited
     kept. factory_git.GitError when the links cannot be read (more than
     factory_git.LINKS_MAX of them included). `step` (no argument), when
-    given, is called first and returns the seconds left for the read."""
-    targets = fgit.links(root, base) if step is None else fgit.links(root, base,
-                                                                     timeout=step())
+    given, is called first and returns the seconds left: each of the reads
+    gets what is left of that when it starts."""
+    targets = fgit.links(root, base) if step is None else fgit.links(
+        root, base, deadline=_clock() + step())
     folded = {}
     for link in targets:
         folded.setdefault(_fold(link), link)
@@ -450,12 +451,20 @@ def linked_protected(root, base, changed, patterns, links=None, step=None) -> li
 # as a space; then the path is resolved from the importing file's folder
 # ("/" absolute, "~/" the home folder). It takes no trailing punctuation off
 # and has no filter for a URL: "@https://x/y.md" is read as a relative path.
-# Not mirrored, since they only make it read less: it skips markdown code
-# spans and blocks and HTML comments, refuses a token whose first character
-# is not a letter, digit, ".", "_" or "-" (bar "./", "~/" and "/"), filters
-# some paths by type, and at read time skips a file whose extension is not
-# on its list of text extensions. Here every reading is protected: the token
-# whole, the CLI's reading, and each without trailing punctuation.
+# The pattern runs on each text token of the file as marked lexes it (it
+# recurses into bold, emphasis, links and quotes), so "^" matches wherever a
+# text token starts: after "**", "_", a link's "[", a quote's ">", an
+# escape, inline html, a code span. The file is read as it is, so a
+# byte-order mark stays, and JavaScript's \s holds U+FEFF (but not \x1c to
+# \x1f or \x85, which Python's holds). Not mirrored, since they only make
+# it read less: it skips markdown code spans and blocks and HTML comments,
+# refuses a token whose first character is not a letter, digit, ".", "_" or
+# "-" (bar "./", "~/" and "/"), filters some paths by type, and at read time
+# skips a file whose extension is not on its list of text extensions.
+# Here every "@" starts a possible token, whatever comes before it (so an
+# address protects its domain's name beside the file, which names nothing
+# in most projects), a token ends where JavaScript sees a space, and every
+# reading is protected (_readings).
 INSTRUCTION_NAMES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md")
 RULES_FOLDER = (".claude", "rules")     # every .md file under it, in any folder
 IMPORT_DEPTH = 5                # steps of @ imports followed from an instruction file
@@ -463,12 +472,17 @@ IMPORT_FILES_MAX = 500          # files read for imports, at most
 IMPORT_READ_MAX = 256 * 1024    # bytes of one such file read, at most
 IMPORTS_MAX = 2000              # imported paths kept, at most
 IMPORT_SECONDS = 120            # the whole import check, its git calls together
-# An import: "@" at the start of a line or after a space, then a path up to
-# the next space ("\ " is a space in the path). Inside a code span or a code
-# block it is taken as an import too: protecting too much is accepted.
-_IMPORT = re.compile(r"(?:^|(?<=\s))@((?:\\ |[^\s])+)", re.M)
-_CLI_TOKEN = re.compile(r"(?:[^\s\\]|\\ )+")      # what the CLI takes of a token
-_TRAILING = ".,;:!?)]}'\"`>*_"   # punctuation after a path in a sentence
+_clock = time.monotonic         # what the import check's deadline is measured on (tests replace it)
+# JavaScript's \s, which ends the CLI's token: Python's \s differs.
+_JS_SPACE = r"\t\n\x0b\x0c\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+# A possible import: any "@", then a path up to the next space ("\ " is a
+# space in the path). Taken in a lookahead, so an "@" inside a token starts
+# one of its own. Inside a code span or a code block it is taken as an
+# import too: protecting too much is accepted.
+_IMPORT = re.compile(r"@(?=((?:\\ |[^" + _JS_SPACE + r"])+))")
+_CLI_TOKEN = re.compile(r"(?:[^" + _JS_SPACE + r"\\]|\\ )+")   # what the CLI takes of a token
+_TRAILING = ".,;:!?)]}'\"`>*_"   # punctuation and markdown closers after a path
+_CLOSER = re.compile(r"[)\]*`<]")  # a markdown closer inside a token: the text may end there
 
 
 def imports_exit(stage="build") -> str:
@@ -512,10 +526,14 @@ def starts_chain(path) -> bool:
 
 def _readings(token) -> list:
     """The paths one @ token (as _IMPORT takes it, "\\ " not yet read) may
-    name: the token whole, the CLI's reading of it (up to a backslash not
+    name: the token whole and the CLI's reading of it (up to a backslash not
     before a space, cut at the first "#"; none when that leaves nothing),
-    each with "\\ " read as a space, and each also without trailing
-    punctuation. In that order, once each."""
+    each with "\\ " read as a space; and of each, itself, itself without
+    trailing punctuation and markdown closers (_TRAILING, repeated), the
+    part before its first markdown closer inside it (_CLOSER: where a bold,
+    a link's label, a code span or inline html ends the text token the CLI
+    reads), and that part without trailing punctuation. In that order, once
+    each."""
     words = [token.replace("\\ ", " ")]
     cli = _CLI_TOKEN.match(token)
     if cli:
@@ -524,7 +542,8 @@ def _readings(token) -> list:
             words.append(word)
     out = []
     for word in words:
-        for each in (word, word.rstrip(_TRAILING)):
+        cut = _CLOSER.split(word, 1)[0]
+        for each in (word, word.rstrip(_TRAILING), cut, cut.rstrip(_TRAILING)):
             if each and each not in out:
                 out.append(each)
     return out
@@ -635,6 +654,8 @@ def instruction_imports(paths, read, ends=None) -> dict:
         if data is None:
             continue
         text = data.decode("utf-8", "replace")
+        if text.startswith("\ufeff"):          # a byte-order mark is not part of a token
+            text = text[1:]
         folders = list(dict.fromkeys((posixpath.dirname(named), posixpath.dirname(real))))
         for target in _import_targets(text, folders):
             leads = through_links(target, ends)
@@ -670,9 +691,10 @@ def _imports_in(root, commit, paths, ends, step=None) -> dict:
     def read(path):
         if path not in paths or path in ends:
             return None
-        left = {} if step is None else {"timeout": step()}
-        data = fgit.show(root, commit, path, IMPORT_READ_MAX, **left)
-        if data is None and fgit.is_file(root, commit, path, **left):
+        until = {} if step is None else {"deadline": _clock() + step()}
+        data = fgit.show(root, commit, path, IMPORT_READ_MAX, **until)
+        if data is None and fgit.is_file(root, commit, path,
+                                         **({} if step is None else {"timeout": step()})):
             raise ImportsUnread(f"{store.one_line(path, 200)} is larger than the bound of "
                                 f"{IMPORT_READ_MAX} bytes")
         return data
@@ -721,13 +743,13 @@ def imports_problem(root, base, head, changed, links=None, check=None, stage="bu
     through. A tree that cannot be read, or imports that cannot all be read,
     are a problem too (it fails closed), saying which commit and what the
     operator can do; `stage` ("build" or "review") is the stage asking."""
-    deadline = time.monotonic() + IMPORT_SECONDS
+    deadline = _clock() + IMPORT_SECONDS
     side = ["base"]
 
     def step():
         if check is not None:
             check()
-        left = deadline - time.monotonic()
+        left = deadline - _clock()
         if left <= 0:
             raise ImportsTimedOut(f"the check took longer than {IMPORT_SECONDS} seconds")
         return left

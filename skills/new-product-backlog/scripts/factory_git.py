@@ -43,6 +43,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 import unicodedata
 from pathlib import Path
 
@@ -225,6 +226,25 @@ NO_REWRITES = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull}
 # Every function here that names a path goes through _run_path, _call_path
 # or _stream, which apply it; a test reads this file to keep it so.
 AS_STORED = ("-c", "core.precomposeunicode=false")
+_clock = time.monotonic         # what a `deadline` is measured on (tests replace it)
+
+
+def _subcommand(args) -> str:
+    """The git subcommand in `args`: the first that is neither an option nor
+    an option's value (by_path puts "-c" and its setting first)."""
+    return next((a for a in args if not a.startswith("-") and "=" not in a), "")
+
+
+def _left(deadline, timeout, what) -> float:
+    """The seconds one git call may take: `timeout`, or less when
+    `deadline` (on _clock) is nearer, measured as the call starts.
+    GitError("timeout") when nothing is left, so the call never starts."""
+    if deadline is None:
+        return timeout
+    left = deadline - _clock()
+    if left <= 0:
+        raise GitError("timeout", f"git {what} was not started: its time was spent")
+    return min(timeout, left)
 
 
 def by_path(args) -> list:
@@ -274,7 +294,7 @@ def _call(root, args, timeout, input=None, env=None) -> subprocess.CompletedProc
     the allow-list. Raises GitError only for a time-out or a git that cannot
     be started."""
     argv = ["git", "-C", str(root), *args]
-    what = f"git {args[0] if args else ''}".strip()
+    what = f"git {_subcommand(args)}".strip()
     try:
         return _run_group(argv, timeout, _git_env(env), input)
     except subprocess.TimeoutExpired:
@@ -540,8 +560,8 @@ def _stream(root, args, timeout, take):
             proc.stdout.close()
             proc.wait()
         if fired and not early:
-            what = next((a for a in args if not a.startswith("-") and "=" not in a), "")
-            raise GitError("timeout", f"git {what} took longer than {timeout:g} seconds")
+            raise GitError("timeout", f"git {_subcommand(args)} took longer than {timeout:g} "
+                                      "seconds")
         if not early and proc.returncode != 0:
             err.seek(0)
             text = _said(err.read().decode("utf-8", "replace"))
@@ -727,18 +747,19 @@ def listing(root, commit, timeout=None) -> list:
     return found
 
 
-def links(root, commit, limit=None, timeout=None) -> dict:
+def links(root, commit, limit=None, timeout=None, deadline=None) -> dict:
     """{path: target} of every symbolic link in `commit`'s tree, the target
     as the link holds it (relative or absolute, never resolved). GitError
     ("other") when there are more than `limit` (LINKS_MAX, read when called,
     when None), or when a link's blob is
     larger than LINK_TARGET_MAX bytes (its size is read from git's header
     first, so no such blob is read). `timeout` bounds each of its three git
-    calls (120 seconds when None)."""
+    calls (120 seconds when None), and with `deadline` (on _clock) each gets
+    at most what is left of it when it starts (_left)."""
     limit = LINKS_MAX if limit is None else limit
     timeout = 120 if timeout is None else timeout
     listing = run(root, ["ls-tree", "-r", "-z", "--full-tree", "--end-of-options",
-                         _commit_arg(commit)], timeout=timeout)
+                         _commit_arg(commit)], timeout=_left(deadline, timeout, "ls-tree"))
     found = []
     for record in listing.split("\0"):
         meta, tab, name = record.partition("\t")
@@ -749,14 +770,17 @@ def links(root, commit, limit=None, timeout=None) -> dict:
         raise GitError("other", f"the tree holds more than {limit} symbolic links")
     if not found:
         return {}
-    headers = _batch(root, ["--batch-check"], [oid for _, oid in found], timeout).split(b"\n")
+    headers = _batch(root, ["--batch-check"], [oid for _, oid in found],
+                     _left(deadline, timeout, "cat-file")).split(b"\n")
     for (name, oid), header in zip(found, headers):
         parts = header.decode("ascii", "replace").split(" ")
         if len(parts) != 3 or parts[1] != "blob" or not parts[2].isdigit():
             raise GitError("other", f"git cat-file gave no blob for the link {name}")
         if int(parts[2]) > LINK_TARGET_MAX:
             raise GitError("other", f"the link {name} holds more than {LINK_TARGET_MAX} bytes")
-    data, pos, out = _batch(root, ["--batch"], [oid for _, oid in found], timeout), 0, {}
+    data = _batch(root, ["--batch"], [oid for _, oid in found],
+                  _left(deadline, timeout, "cat-file"))
+    pos, out = 0, {}
     for name, oid in found:
         end = data.find(b"\n", pos)
         header = data[pos:end].decode("ascii", "replace").split(" ")
@@ -782,15 +806,19 @@ def exists_in(root, commit, path) -> bool:
     return done.returncode == 0
 
 
-def show(root, commit, path, limit, timeout=30) -> bytes | None:
+def show(root, commit, path, limit, timeout=30, deadline=None) -> bytes | None:
     """The bytes of file `path` at `commit`, or None when it is not there,
     is not a file (a folder, a submodule) or is longer than `limit` bytes
-    (no more than that is read). `timeout` bounds each of its two git calls."""
+    (no more than that is read). `timeout` bounds each of its two git calls,
+    and with `deadline` (on _clock) each gets at most what is left of it
+    when it starts (_left)."""
     spec = f"{_commit_arg(commit)}:{check_path(path)}"
-    done = _call_path(root, ["cat-file", "-t", "--end-of-options", spec], timeout)
+    done = _call_path(root, ["cat-file", "-t", "--end-of-options", spec],
+                      _left(deadline, timeout, "cat-file"))
     if done.returncode != 0 or done.stdout.strip() != "blob":
         return None
-    return _bounded(root, ["cat-file", "blob", "--end-of-options", spec], limit, timeout)
+    return _bounded(root, ["cat-file", "blob", "--end-of-options", spec], limit,
+                    _left(deadline, timeout, "cat-file"))
 
 
 # ------------------------------------------------------------- writing ----

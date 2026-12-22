@@ -72,6 +72,10 @@ MODEL_ALIASES = ("fable", "opus", "sonnet", "haiku")
 SYNC_MODES = ("merge", "ff", "off")            # git.sync
 MERGE_METHODS = ("squash", "merge", "rebase")  # merge.method
 SANDBOX_MODES = ("on", "off")                  # stages.verify.sandbox
+# Where a stage's input is copied inside an item's checkout. Here, not in
+# factory_build, so factory_review can read it at load: factory_build is still
+# half-loaded when factory_stages loads factory_review on factory_build's behalf.
+INPUT_COPY = (".factory", "input.json")
 # The stages with no mode of their own, and the stage whose mode they follow.
 FOLLOWS = {"screen": "questions", "verify": "build", "review": "build"}
 _REMOTE = re.compile(r"[A-Za-z0-9._-]{1,60}")      # fullmatch, as every pattern below
