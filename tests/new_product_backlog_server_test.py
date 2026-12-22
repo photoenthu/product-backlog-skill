@@ -605,8 +605,8 @@ class ServerCommitTest(_Served):
         self.assertEqual(self.req("GET", "/api/git")[1]["pending"], 0)
 
 
-STATUS_KEYS = ["blackout", "board", "budget", "config", "daily", "days", "decisions", "now",
-               "precedents", "recent", "review", "state", "stopped", "stoppedEverywhere",
+STATUS_KEYS = ["blackout", "board", "budget", "config", "daily", "days", "decisions", "notNow",
+               "now", "precedents", "recent", "review", "state", "stopped", "stoppedEverywhere",
                "telegram"]
 MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
            "tz": "America/New_York"}]

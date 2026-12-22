@@ -193,7 +193,8 @@ class SchemaTest(unittest.TestCase):
         h = stages.STAGES["triage"]
         self.assertEqual((h["result"], h["context"]), ("structured", True))
         self.assertEqual(set(h), {"context", "input", "spec", "result", "validate", "next"})
-        spec = h["spec"]({"id": "BL-001"}, config(triage="on"), Path("/x/runs/r-1/result.json"))
+        spec = h["spec"]({"id": "BL-001"}, config(triage="on"),
+                         Path("/x/runs/r-1/result.json"), {})
         self.assertEqual((spec["tools"], spec["noSkills"], spec["model"]),
                          ("Read,Grep,Glob", True, "opus"))
         self.assertIs(spec["jsonSchema"], triage.TRIAGE_SCHEMA)

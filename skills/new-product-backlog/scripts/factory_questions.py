@@ -352,7 +352,7 @@ def questions_next(item, result, ctx) -> dict:
     return placed
 
 
-def _questions_spec(item, cfg, result_path) -> dict:
+def _questions_spec(item, cfg, result_path, ctx) -> dict:
     text = stages.prompt("questions").replace("{input}",
                                               str(Path(result_path).parent / "input.json"))
     return stages.stage_spec(cfg, "questions", text, jsonSchema=QUESTIONS_SCHEMA)
@@ -546,7 +546,7 @@ def screen_next(item, result, ctx) -> dict:
                                         verdicts=result["verdicts"])
 
 
-def _screen_spec(item, cfg, result_path) -> dict:
+def _screen_spec(item, cfg, result_path, ctx) -> dict:
     text = stages.prompt("screen").replace("{input}",
                                            str(Path(result_path).parent / "input.json"))
     return stages.stage_spec(cfg, "screen", text, jsonSchema=SCREEN_SCHEMA)

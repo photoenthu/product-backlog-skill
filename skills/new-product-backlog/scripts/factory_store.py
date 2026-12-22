@@ -200,6 +200,10 @@ EMPTY_STATE = {
     "dueNoted": [],            # the decisions whose passed deadline was already logged
     "mainBehind": None,        # {"by", "since", "reason"}: local main is behind the remote
     "mergeError": None,        # {"reason", "since"}: the last failure to reach the remote
+    # {stage: {"check", "detail", "since", "item"}}: a stage whose prepare said
+    # not now, set aside for its tick. Cleared when its prepare passes, or when
+    # the stage is switched off or has no item left.
+    "notNow": {},
 }
 RESET_NOTE = "setAside"        # load_state(strict=True): the name a damaged file was set aside as
 
@@ -871,6 +875,10 @@ def load_state(backlog_path, strict: bool = False) -> dict:
     if not (isinstance(error, dict) and isinstance(error.get("reason"), str)
             and isinstance(error.get("since"), str)):
         state["mergeError"] = None
+    aside = state["notNow"]
+    state["notNow"] = {k: v for k, v in aside.items()
+                       if isinstance(v, dict) and isinstance(v.get("check"), str)
+                       and isinstance(v.get("detail"), str)} if isinstance(aside, dict) else {}
     return state
 
 

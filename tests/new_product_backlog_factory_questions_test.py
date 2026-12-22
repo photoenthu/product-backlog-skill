@@ -174,7 +174,7 @@ class SchemaTest(unittest.TestCase):
         self.assertEqual((h["result"], h["context"]), ("structured", True))
         self.assertEqual(set(h), {"context", "input", "spec", "result", "validate", "next"})
         spec = h["spec"]({"id": "BL-001"}, config(questions="on"),
-                         Path("/x/runs/r-1/result.json"))
+                         Path("/x/runs/r-1/result.json"), {})
         self.assertEqual((spec["tools"], spec["noSkills"], spec["model"]),
                          ("Read,Grep,Glob", True, "opus"))
         self.assertIs(spec["jsonSchema"], questions.QUESTIONS_SCHEMA)
@@ -862,7 +862,7 @@ class ScreenSchemaTest(unittest.TestCase):
         self.assertEqual((h["result"], h["context"]), ("structured", True))
         self.assertEqual(set(h), {"context", "input", "spec", "result", "validate", "next"})
         spec = h["spec"]({"id": "BL-001"}, config(questions="on"),
-                         Path("/x/runs/r-2/result.json"))
+                         Path("/x/runs/r-2/result.json"), {})
         self.assertEqual((spec["tools"], spec["noSkills"], spec["model"]),
                          ("Read,Grep,Glob", True, "opus"))
         self.assertIs(spec["jsonSchema"], questions.SCREEN_SCHEMA)

@@ -731,6 +731,18 @@ class ExecutionStateTest(_Project):
             with self.subTest(bad=bad):
                 self.assertIsNone(self.put(mergeError=bad)["mergeError"])
 
+    def test_the_stages_set_aside(self):
+        self.assertEqual(store.EMPTY_STATE["notNow"], {})
+        good = {"check": "fetch", "detail": "no remote", "since": "2026-12-21T10:00:00Z",
+                "item": "BL-001"}
+        self.assertEqual(self.put(notNow={"build": good})["notNow"], {"build": good})
+        for bad in ("x", [], 5, None):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.put(notNow=bad)["notNow"], {})
+        kept = self.put(notNow={"build": good, "verify": "x", "merge": {"check": "x"},
+                                "docs": {"check": 1, "detail": "d"}})["notNow"]
+        self.assertEqual(kept, {"build": good})
+
 
 class WorkFolderTest(_Project):
     def environ(self, **values):

@@ -1504,7 +1504,7 @@ def groom_shortcut(item, cfg, data, now, backlog_path):
     return placed
 
 
-def _groom_spec(item, cfg, result_path) -> dict:
+def _groom_spec(item, cfg, result_path, ctx) -> dict:
     text = prompt("groom").replace("{input}", str(Path(result_path).parent / "input.json"))
     return stage_spec(cfg, "groom", text, jsonSchema=GROOM_SCHEMA)
 

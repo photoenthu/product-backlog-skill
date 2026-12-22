@@ -279,6 +279,9 @@ def _factory_lines(status: dict, path=None) -> list:
     if failed:
         lines.append(f"commit: FAILED at {failed.get('at')}: {failed['reason']} (the backlog's "
                      "changes stay uncommitted until a launcher commit succeeds)")
+    for stage, record in sorted((status.get("notNow") or {}).items()):
+        lines.append(f"not now: {_shown(stage)}: {_shown(record.get('check'))}: "
+                     f"{_shown(record.get('detail'))}")
     lines += _telegram_line(status, path)
     lines += _decisions_line(status, path)
     counts = ", ".join(f"{stage} {len(items)}" for stage, items in status["board"].items())

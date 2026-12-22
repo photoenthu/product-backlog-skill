@@ -1284,7 +1284,7 @@ class GroomSchemaTest(unittest.TestCase):
         self.assertEqual((h["result"], h["context"]), ("structured", True))
         cfg = config(groom="on")
         result_path = Path("/x/runs/r-1/result.json")
-        spec = h["spec"]({"id": "BL-001"}, cfg, result_path)
+        spec = h["spec"]({"id": "BL-001"}, cfg, result_path, {})
         self.assertEqual((spec["tools"], spec["noSkills"], spec["model"]),
                          ("Read,Grep,Glob", True, "opus"))
         self.assertIs(spec["jsonSchema"], stages.GROOM_SCHEMA)

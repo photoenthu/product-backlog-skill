@@ -114,10 +114,11 @@ STAGES: dict = factory_stages.STAGES    # the production registry lives there
 mode in cfg["stages"] is off has no handler for the tick, so its items wait.
 A handler is a dict of three callables and some optional keys:
 
-  "spec":     (item: dict, cfg: dict, result_path: Path) -> dict
-              The run to start: prompt, model, maxTurns, maxBudgetUsd,
-              timeoutSeconds and tools (a string; "" means no tools), plus
-              optional cwd, settings, permissionMode (one of
+  "spec":     (item: dict, cfg: dict, result_path: Path[, ctx]) -> dict
+              Asked once per run, when its work is chosen (ctx: see
+              "context"). The run to start: prompt, model, maxTurns,
+              maxBudgetUsd, timeoutSeconds and tools (a string; "" means
+              no tools), plus optional cwd, settings, permissionMode (one of
               factory_runner.PERMISSION_MODES), extraEnv (the commit
               author, factory_runner.EXTRA_ENV), jsonSchema (see
               factory_runner), settingsJson (an object, written to the run
@@ -144,9 +145,9 @@ A handler is a dict of three callables and some optional keys:
               and when run returns. Long Python work between commands is
               not interrupted: run must reach a command, or return, within
               a heartbeat interval.
-  "limit":    (item, cfg) -> seconds, with "run": the stage's time limit, a
-              whole number from CODE_LIMIT_MIN to CODE_LIMIT_MAX. One that
-              raises or is out of range is a failed attempt.
+  "limit":    (item, cfg[, ctx]) -> seconds, with "run": the stage's time
+              limit, a whole number from CODE_LIMIT_MIN to CODE_LIMIT_MAX.
+              One that raises or is out of range is a failed attempt.
   "result":   optional. "structured": the result is the run's
               structured_output (the spec sets jsonSchema). Absent: the
               prompt must tell the skill to write its result as JSON to
@@ -194,9 +195,14 @@ A handler is a dict of three callables and some optional keys:
               noted, which prepare must let pass: never catch BaseException
               there). Pass check as the heartbeat of a command prepare runs
               (factory_exec.run): it then ends the command at once. Raising
-              NotNow(check, detail) refuses
-              the tick with that check: no attempt, no run folder, no run
-              record, logged when the reason changes. Anything else it raises
+              NotNow(check, detail) is no attempt and leaves no run folder
+              and no run record. With check "stopped" or "blackout" (what
+              check raises) it refuses the tick. With any other check it
+              sets the stage aside for the rest of the tick
+              (state["notNow"], a stage-not-now event when the check or the
+              detail changes) and the tick chooses again without that stage;
+              when nothing else is due, the tick is refused with the first
+              such check, as a refused tick always was. Anything else it raises
               (a NotNow without a name or a detail included) is a failed
               attempt and the tick ends there. The spec's cwd need not exist
               before prepare; one that does not exist after it is a failed
@@ -204,14 +210,18 @@ A handler is a dict of three callables and some optional keys:
               log); one that raises removes what it made first, and the
               refusal the engine may make after it (a blackout window the
               run would now reach) removes the folder.
-  "context":  optional. True: input, validate and next each get one more,
-              last argument, ctx = {"cfg", "data", "backlog_path", "root",
-              "now", "run"}; validate's also has "denials", the run's denied
-              tool calls (factory_runner.denials). "data" is a deep copy of
-              the backlog as the engine holds it then (as the run was
-              chosen, for input and validate; as loaded for the write, for
-              next), "root" is the project root and "run" the run id (for
-              input, of the run about to start). next runs inside
+  "context":  optional. True: spec (or limit), input, validate and next
+              each get one more, last argument, ctx = {"cfg", "data",
+              "backlog_path", "root", "now", "run"}; validate's also has
+              "denials", the run's denied tool calls
+              (factory_runner.denials). A spec or limit that does not take it
+              raises, a failed attempt like any other. "data" is a deep copy
+              of the backlog as the engine holds it then (as the run was
+              chosen, for spec, input and validate; as loaded for the write,
+              for next), "root" is the project root and "run" the run id (for
+              spec and input, of the run about to start). "now" is when the
+              work was chosen for spec and limit, and the run's start for
+              input (taken again after a prepare). next runs inside
               core.write_lock: it must not take the lock, run git or do slow
               work.
 """
@@ -222,9 +232,10 @@ day_settled = factory_jobs.day_settled
 
 
 class NotNow(Exception):
-    """Raised by a handler's prepare: this tick is refused, through _refuse,
-    with `check` (a short name) as its outcome and `detail` (one line) as its
-    reason. Never the item's failure and never an attempt."""
+    """Raised by a handler's prepare: not now, with `check` (a short name)
+    and `detail` (one line) as the reason. A check in TICK_WIDE_NOT_NOW
+    refuses the tick, through _refuse; any other sets the stage aside for
+    the tick (see _admit). Never the item's failure and never an attempt."""
 
     def __init__(self, check, detail):
         super().__init__(check, detail)
@@ -232,6 +243,18 @@ class NotNow(Exception):
 
     def __str__(self):
         return f"{self.check}: {self.detail}"
+
+
+TICK_WIDE_NOT_NOW = ("stopped", "blackout")    # what prepare's check raises: ends the tick
+
+
+class _SetAside(Exception):
+    """Raised by _begin when a prepare said not now for its stage only.
+    Caught in _admit, never outside it."""
+
+    def __init__(self, refusal):
+        super().__init__(str(refusal))
+        self.refusal = refusal
 
 
 class Terminated(BaseException):
@@ -698,7 +721,20 @@ def _tick(path, cfg, state, runner, clock, handlers) -> dict:
 
 def _admit(path, cfg, state, runner, clock, handlers) -> dict:
     """Every check between a tick and a run, in order, then the run.
-    `handlers` is (stages, jobs), each holding only what is switched on."""
+    `handlers` is (stages, jobs), each holding only what is switched on.
+
+    A prepare that says not now for its stage only (_SetAside) sets that
+    stage aside: the tick chooses again as if the stage had no handler,
+    through every check again, so a build that cannot start does not hold
+    up a groom. Each stage is set aside at most once, so the loop ends.
+    Items already looked at in this tick are not asked again, and neither
+    are the jobs (all of them were asked before any item was chosen).
+
+    The machine's run slot is given back before choosing again and taken
+    again for the next work, by the same rule as any work: the slot is held
+    only while one piece of work is prepared and run. A factory waiting in
+    the machine's queue then goes first, and this tick is refused as
+    "machine". A tick that runs nothing leaves the slot free."""
     now = clock()
     _recover(path, cfg, state, now)
     _upkeep(path, cfg, state, now)
@@ -725,31 +761,76 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
     if step["line"]:
         _commit(path, [step["line"]], state, now)
     _forget_commit_failure(path, state)
-    _safe_point()                       # before work is chosen
-    work = _next_work(path, cfg, state, now, *handlers)
-    if work is None:
-        state["refused"] = None
-        return {"outcome": "idle"}
-    code = work.get("code") is True     # a stage done by code: no model, no hold, no budget
-    hold = state.get("hold")
-    if hold is not None and not code and not _passes_hold(cfg, hold, work, now):
-        return _refuse(path, state, now, "hold", f"{hold.get('kind')}: {hold.get('detail')}")
-    refused = _blackout(path, cfg, state, now, work["spec"]["timeoutSeconds"])
-    if refused is not None:
-        return refused
-    if work["kind"] != "probe" and not code:
-        refused = _budget(path, cfg, state, now, work)
+    stages, jobs = handlers
+    _forget_not_now(path, state, stages)
+    set_aside = []                      # this tick's refusals, in the order met
+    tried = set()                       # the items looked at in this tick
+    while True:
+        _safe_point()                   # before work is chosen
+        work = _next_work(path, cfg, state, now, stages, jobs, tried=tried,
+                          again=bool(set_aside))
+        if work is None:
+            if set_aside:
+                # Nothing else is due: refused as a refused tick always was.
+                return _refuse(path, state, now, set_aside[0].check, set_aside[0].detail)
+            state["refused"] = None
+            return {"outcome": "idle"}
+        code = work.get("code") is True     # a stage done by code: no model, no hold, no budget
+        hold = state.get("hold")
+        if hold is not None and not code and not _passes_hold(cfg, hold, work, now):
+            return _refuse(path, state, now, "hold",
+                           f"{hold.get('kind')}: {hold.get('detail')}")
+        refused = _blackout(path, cfg, state, now, work["spec"]["timeoutSeconds"])
         if refused is not None:
             return refused
-    # Last, because it is the only check shared with other projects: a
-    # factory that its own checks would refuse must not take up a place.
-    with machine.turn(path, _project_root(path).name, now, cfg["tickMinutes"],
-                      alive=_is_the_run) as turn:
-        if not turn["held"]:
-            return _refuse(path, state, now, "machine", turn["detail"])
-        # The standing refusal is cleared in _run, once a handler's prepare
-        # has not refused the tick.
-        return _run(path, cfg, state, runner, clock, work, now)
+        if work["kind"] != "probe" and not code:
+            refused = _budget(path, cfg, state, now, work)
+            if refused is not None:
+                return refused
+        try:
+            # Last, because it is the only check shared with other projects: a
+            # factory that its own checks would refuse must not take up a place.
+            with machine.turn(path, _project_root(path).name, now, cfg["tickMinutes"],
+                              alive=_is_the_run) as turn:
+                if not turn["held"]:
+                    return _refuse(path, state, now, "machine", turn["detail"])
+                # The standing refusal is cleared in _run, once a handler's
+                # prepare has not refused the tick.
+                return _run(path, cfg, state, runner, clock, work, now)
+        except _SetAside as aside:      # the slot is free again here
+            now = clock()               # a prepare can take a while
+            _note_not_now(path, state, work, aside.refusal, now)
+            set_aside.append(aside.refusal)
+            stages = {name: h for name, h in stages.items() if name != work["stage"]}
+
+
+def _note_not_now(path, state, work, refusal, now) -> None:
+    """Record that `work`'s stage is set aside: state["notNow"][stage], and
+    a stage-not-now event when the check or the detail changed, so a
+    refusal that stands is one line."""
+    stage = work["stage"]
+    record = state.setdefault("notNow", {}).get(stage)
+    if (isinstance(record, dict) and record.get("check") == refusal.check
+            and record.get("detail") == refusal.detail):
+        record["item"] = work["item"]
+        return
+    events.append(path, "stage-not-now", now=now, stage=stage, item=work["item"],
+                  check=refusal.check, detail=refusal.detail)
+    state["notNow"][stage] = {"check": refusal.check, "detail": refusal.detail,
+                              "since": store.iso(now), "item": work["item"]}
+
+
+def _forget_not_now(path, state, stages) -> None:
+    """Drop the refusal of a stage that is switched off or has no item left
+    to run (its prepare passing clears it in _begin)."""
+    if not state.get("notNow"):
+        return
+    data = core.load(path)
+    waiting = {item["factory"]["stage"] for item in data["items"]
+               if item.get("factory") and item.get("status") not in ("shipped", "discarded")}
+    for stage in list(state["notNow"]):
+        if stage not in stages or stage not in waiting or stage in SKIP_STAGES:
+            del state["notNow"][stage]
 
 
 def _blackout(path, cfg, state, now, seconds):
@@ -868,15 +949,18 @@ def _with_context(handler, args, path, cfg, data, now, run) -> tuple:
     return args
 
 
-def _next_work(path, cfg, state, now, stages, jobs):
+def _next_work(path, cfg, state, now, stages, jobs, tried=None, again=False):
     """The probe when it is due; else a job that is due today; else the
     first item whose stage has a handler, furthest along first, then highest
-    priority, then lowest id. Job and item work carry the meter they were judged by, read
-    once here."""
-    work = _next_job(path, cfg, state, now, jobs)
+    priority, then lowest id. Job and item work carry the meter they were
+    judged by, read once here. `again`: choosing again after a stage was
+    set aside, when the jobs and the day's selection were already asked;
+    `tried` holds the items already looked at in this tick (see _next_item)."""
+    work = None if again else _next_job(path, cfg, state, now, jobs)
     if work is None:
-        _select(path, cfg, state, now, jobs)
-        work = _next_item(path, cfg, now, stages, state)
+        if not again:
+            _select(path, cfg, state, now, jobs)
+        work = _next_item(path, cfg, now, stages, state, tried)
     if work is not None:
         try:
             work["meter"] = machine.read_meter()
@@ -978,18 +1062,21 @@ def _job_failed(path, cfg, state, name, error, now) -> None:
         events.append(path, gave_up[0], now=now, **gave_up[1])
 
 
-def _next_item(path, cfg, now, stages, state=None):
+def _next_item(path, cfg, now, stages, state=None, tried=None):
     """The first item whose stage has a handler, with the run it asks for. A
     handler whose shortcut answers settles its item here, with no run; one
     whose shortcut or spec fails is that item's failed attempt; either way
     the next is tried. The item whose failure waits for the probe
-    (state["suspect"]) is skipped."""
+    (state["suspect"]) is skipped, and so is every item in `tried` (a set):
+    each item looked at is added to it, so choosing again in the same tick
+    never asks an item's shortcut or spec twice."""
     if not stages:
         return None
+    tried = set() if tried is None else tried
     waiting = ((state or {}).get("suspect") or {}).get("item")
     data = core.load(path)
     ready = [item for item in data["items"]
-             if item.get("factory") and item["id"] != waiting
+             if item.get("factory") and item["id"] != waiting and item["id"] not in tried
              and item["factory"]["stage"] in stages
              and item["factory"]["stage"] not in SKIP_STAGES
              and item.get("status") not in ("shipped", "discarded")]
@@ -1000,18 +1087,21 @@ def _next_item(path, cfg, now, stages, state=None):
     for item in ready:
         stage = item["factory"]["stage"]
         handler = stages[stage]
+        tried.add(item["id"])
         if "shortcut" in handler and _shortcut(path, cfg, handler, item, data, now, state):
             data = core.load(path)      # the row was written: later answers see it
             continue
         run_id = _run_id(now, stage, item["id"])
         result_path = store.runs_dir(path) / run_id / "result.json"
         code = "run" in handler or "spec" not in handler
+        # One context for this run's spec (or limit): the engine asks it once.
+        extra = _with_context(handler, (), path, cfg, data, now, run_id)
         if code:
-            spec, why = _code_spec(handler, item, cfg)
+            spec, why = _code_spec(handler, item, cfg, extra)
         else:
             # A handler with prepare may make its working folder there.
-            spec, why = _checked_spec(lambda: handler["spec"](item, cfg, result_path), handler,
-                                      cwd_later="prepare" in handler)
+            spec, why = _checked_spec(lambda: handler["spec"](item, cfg, result_path, *extra),
+                                      handler, cwd_later="prepare" in handler)
         if why is not None:         # a handler is foreign code: its failure is the item's
             _item_failed(path, cfg, stage, item["id"], why, now, state)
             data = core.load(path)
@@ -1056,11 +1146,12 @@ def _shortcut(path, cfg, handler, item, data, now, state=None) -> bool:
     return True
 
 
-def _code_spec(handler, item, cfg):
+def _code_spec(handler, item, cfg, extra=()):
     """(spec, None) for a stage done by code, else (None, why): the handler
     gives both spec and run, or neither, has no limit, or its limit raised
     or is not a whole number of seconds in range. The spec carries what
-    admission reads: the time limit, and no model and no cap."""
+    admission reads: the time limit, and no model and no cap. `extra` is
+    (ctx,) for a handler with "context": True, else ()."""
     if "spec" in handler and "run" in handler:
         return None, "a handler gives both spec and run"
     if "run" not in handler:
@@ -1068,7 +1159,7 @@ def _code_spec(handler, item, cfg):
     if "limit" not in handler:
         return None, "a stage done by code needs a limit"
     try:                            # a copy: a handler is foreign code
-        seconds = handler["limit"](copy.deepcopy(item), cfg)
+        seconds = handler["limit"](copy.deepcopy(item), cfg, *extra)
     except Exception as e:
         return None, f"limit raised: {type(e).__name__}: {e}"
     if not (isinstance(seconds, int) and not isinstance(seconds, bool)
@@ -1366,13 +1457,19 @@ def _begin(path, cfg, state, clock, work, now):
         # leaves the standing refusal as it was, so a repeated one is one line.
         refusal, why = _prepare(path, cfg, clock, work, now)
         if refusal is not None:
-            return None, _refuse(path, state, clock(), refusal.check, refusal.detail)
+            # No run folder is left by a refusal. Nothing of the engine's is
+            # in it yet, and a prepare should have removed what it made.
+            shutil.rmtree(Path(work["resultPath"]).parent, ignore_errors=True)
+            if refusal.check in TICK_WIDE_NOT_NOW:
+                return None, _refuse(path, state, clock(), refusal.check, refusal.detail)
+            raise _SetAside(refusal)    # _admit chooses again without this stage
         if why is None and not code and not os.path.isdir(spec["cwd"]):
             why = "prepare left no working directory"
         if why is not None:
             _admitted(state, work)
             _item_failed(path, cfg, work["stage"], work["item"], why, now, state)
             return None, {"outcome": "idle"}
+        (state.get("notNow") or {}).pop(work["stage"], None)    # it passed: not set aside
         now = clock()
         _safe_point()
         # Admission's look ahead is stale after a long prepare: a window the
@@ -2540,7 +2637,9 @@ def status(backlog_path, now: datetime | None = None) -> dict:
     `telegram` is telegram_status: Telegram as this project sees it.
     `stopped` names the project's own stop first; `stoppedEverywhere` is the
     stop for every factory on this computer ({"at", "by"}, or None), so the
-    tab and `factory status` can say it while the project's own hides it."""
+    tab and `factory status` can say it while the project's own hides it.
+    `notNow` is state["notNow"]: {stage: {"check", "detail", "since",
+    "item"}} for each stage whose prepare said not now."""
     path = Path(backlog_path).resolve()
     now = now or store.now_utc()
     cfg = store.load_config(path)
@@ -2577,6 +2676,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         "budget": figures,
         "state": state,
         "daily": state["daily"],
+        "notNow": state["notNow"],
         "stopped": store.stopped(path),
         "stoppedEverywhere": store.machine_stopped(),
         "blackout": {"active": hit is not None,

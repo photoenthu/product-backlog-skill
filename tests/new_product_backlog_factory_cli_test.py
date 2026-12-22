@@ -217,6 +217,21 @@ class FactoryCliTest(_Cli):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.splitlines()[0], "factory: waiting")
 
+    def test_status_names_each_stage_set_aside(self):
+        self.ok("enable")                                   # enable and status only: no tick
+        state = self.path.parent / "factory" / "state.json"
+        aside = {"verify": {"check": "setup", "detail": "npm ci failed: \x1b[2Jgone",
+                            "since": "2026-12-14T15:00:00Z", "item": "BL-002"},
+                 "build": {"check": "fetch", "detail": "the remote could not be reached",
+                           "since": "2026-12-14T15:00:00Z", "item": "BL-001"}}
+        state.write_text(json.dumps({"notNow": aside}))
+        lines = self.ok("status").splitlines()
+        self.assertEqual(lines[0], "factory: idle")
+        shown = [line for line in lines if line.startswith("not now: ")]
+        self.assertEqual(shown, ["not now: build: fetch: the remote could not be reached",
+                                 "not now: verify: setup: npm ci failed: [2Jgone"])
+        self.assertEqual(self.status()["notNow"], aside)
+
     @staticmethod
     def soon():
         """A reset three days ahead, so that this week's ledger covers now."""

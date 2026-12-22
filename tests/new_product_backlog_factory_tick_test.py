@@ -640,9 +640,10 @@ class ClockTest(Project):
 
 
 def handler(target="triage", problems=None):
-    """A stage handler as a later sub-project would register it."""
+    """A stage handler as a later sub-project would register it. Its spec
+    takes the context too, so a test may add "context": True."""
     return {
-        "spec": lambda item, cfg, result_path: {
+        "spec": lambda item, cfg, result_path, *ctx: {
             "prompt": f"groom {item['id']} and write {result_path}", "model": "opus",
             "maxTurns": 40, "maxBudgetUsd": 5, "timeoutSeconds": 900, "tools": "Read"},
         "validate": lambda result, item: list(problems or []),
@@ -3835,6 +3836,86 @@ class ContextTest(Engine):
         self.assertEqual(result["result"], "ok")
         self.assertEqual(counts, {"input": 3, "validate": 2, "next": 2})
 
+    def test_spec_receives_the_same_context_as_input(self):
+        seen = {}
+        base = handler()
+
+        def spec(item, cfg, result_path, ctx):
+            seen["spec"] = copy.deepcopy(ctx)
+            ctx["data"]["items"].clear()        # its own copy: input must not see this
+            return base["spec"](item, cfg, result_path)
+
+        def make_input(item, cfg, data, ctx):
+            seen["input"] = copy.deepcopy(ctx)
+            return {}
+
+        h = dict(base, context=True, spec=spec, input=make_input,
+                 validate=lambda result, item, ctx: [], next=lambda item, result, ctx: "triage")
+        result = self.tick(self.writes(), stages={"groom": h})
+        self.assertEqual(result["result"], "ok")
+        self.assertEqual(set(seen["spec"]), self.CONTEXT_KEYS)
+        self.assertEqual(seen["spec"], seen["input"])
+        self.assertEqual(seen["spec"]["run"], result["run"])
+        self.assertEqual(seen["spec"]["backlog_path"], self.path)
+        self.assertEqual([i["id"] for i in seen["input"]["data"]["items"]], [self.a])
+
+    def test_spec_and_limit_get_no_context_without_the_key(self):
+        counts = {}
+        base = handler()
+
+        def spec(*args):
+            counts["spec"] = len(args)
+            return base["spec"](*args)
+
+        self.assertEqual(self.tick(self.writes(), stages={"groom": dict(base, spec=spec)})
+                         ["result"], "ok")
+
+        def limit(*args):
+            counts["limit"] = len(args)
+            return 600
+
+        self.add("B")
+        code = code_handler(limit=limit)
+        self.assertEqual(self.tick(never_called, stages={"groom": code},
+                                   now=NOW + timedelta(minutes=10))["result"], "ok")
+        self.assertEqual(counts, {"spec": 3, "limit": 2})
+
+    def test_limit_receives_the_context_when_asked(self):
+        seen = []
+
+        def limit(item, cfg, ctx):
+            seen.append(copy.deepcopy(ctx))
+            return 600
+
+        code = code_handler(limit=limit, context=True,
+                            validate=lambda result, item, ctx: [],
+                            next=lambda item, result, ctx: "triage")
+        result = self.tick(never_called, stages={"groom": code})
+        self.assertEqual(result["result"], "ok")
+        self.assertEqual(set(seen[0]), self.CONTEXT_KEYS)
+        self.assertEqual((seen[0]["run"], seen[0]["now"], seen[0]["root"]),
+                         (result["run"], NOW, self.root))
+
+    def test_a_spec_or_limit_that_does_not_take_the_context_is_a_failed_attempt(self):
+        base = handler()
+        narrow = dict(base, context=True,
+                      spec=lambda item, cfg, result_path: base["spec"](item, cfg, result_path))
+        self.assertEqual(self.tick(self.writes(), stages={"groom": narrow}),
+                         {"outcome": "idle"})
+        state = self.factory_of(self.a)
+        self.assertEqual(state["attempts"], {"groom": 1})
+        self.assertTrue(state["lastError"].startswith("spec raised: TypeError"),
+                        state["lastError"])
+        self.assertEqual(self.specs, [])
+        code = code_handler(limit=lambda item, cfg: 600, context=True)
+        self.assertEqual(self.tick(never_called, stages={"groom": code},
+                                   now=NOW + timedelta(minutes=10)), {"outcome": "idle"})
+        state = self.factory_of(self.a)
+        self.assertEqual(state["stage"], "parked")       # maxAttempts is 2
+        self.assertIn("limit raised: TypeError", state["parkedReason"])
+        self.assertEqual([e["type"] for e in self.of_type("stage-failed")
+                          + self.of_type("item-parked")], ["stage-failed", "item-parked"])
+
 
 DENIALS = [{"tool": "Bash", "command": "git push origin HEAD", "path": None},
            {"tool": "Write", "command": None, "path": "/work/outside.txt"}]
@@ -3858,7 +3939,9 @@ class SpecRulesTest(Engine):
         self.assertTrue(factory_stages.STAGES)
         for name, h in factory_stages.STAGES.items():
             with self.subTest(stage=name):
-                spec = h["spec"](copy.deepcopy(item), copy.deepcopy(cfg), result_path)
+                extra = factory._with_context(h, (), self.path, cfg, core.load(self.path), NOW,
+                                              "r-1")
+                spec = h["spec"](copy.deepcopy(item), copy.deepcopy(cfg), result_path, *extra)
                 self.assertIsNone(factory._bad_spec_key(spec))
                 # As _next_item asks it: a handler with prepare makes its cwd there.
                 self.assertEqual(factory._checked_spec(lambda: spec, h,
@@ -5523,6 +5606,249 @@ class PrepareTest(Clocked):
         self.assertEqual(asked, [])
 
 
+FETCH = "the remote could not be reached"
+
+
+class SetAsideTest(Clocked):
+    """A prepare that says not now for its stage sets the stage aside for the
+    tick: the tick chooses again without it."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_modes(build="on")
+        self.b = self.add("B", stage="build")       # further along than A (groom): first
+        self.asked = []
+        self.reason = [("fetch", FETCH)]
+
+    def refusing(self, base=None):
+        def prepare(item, cfg, ctx):
+            self.asked.append(item["id"])
+            if self.reason[0] is not None:
+                raise factory.NotNow(*self.reason[0])
+        return preparing(prepare, base or handler("verify"))
+
+    def queue(self):
+        return json.loads((self.machine_dir / "queue.json").read_text())
+
+    def not_now(self):
+        return [{k: e[k] for k in ("stage", "item", "check", "detail")}
+                for e in self.of_type("stage-not-now")]
+
+    def test_a_build_that_says_not_now_lets_the_groom_run_in_the_same_tick(self):
+        result = self.tick(self.writes(), stages={"build": self.refusing(), "groom": handler()})
+        self.assertEqual((result["outcome"], result["stage"], result["item"], result["result"]),
+                         ("ran", "groom", self.a, "ok"))
+        self.assertEqual(self.asked, [self.b])
+        self.assertEqual(len(self.specs), 1)
+        self.assertEqual(self.factory_of(self.b), {
+            "stage": "build", "stageSince": "2026-12-14T00:00:00Z", "attempts": {}})
+        state = self.state()
+        self.assertEqual(state["notNow"], {"build": {
+            "check": "fetch", "detail": FETCH, "since": "2026-12-14T15:00:00Z", "item": self.b}})
+        self.assertEqual((state["refused"], state["lastOutcome"], state["run"]),
+                         (None, "ran", None))
+        self.assertEqual(self.not_now(), [{"stage": "build", "item": self.b, "check": "fetch",
+                                           "detail": FETCH}])
+        self.assertNotIn("tick-refused", self.types())
+        # Only the groom's run folder: the build left none.
+        self.assertEqual([p.name for p in store.runs_dir(self.path).iterdir()], [result["run"]])
+        self.assertEqual((self.queue()["waiting"], self.queue()["running"]), ({}, {}))
+        self.assertEqual(factory.status(self.path, NOW)["notNow"], state["notNow"])
+
+    def test_a_standing_refusal_is_one_event_until_its_detail_changes_and_clears_on_a_pass(self):
+        stages = {"build": self.refusing(), "groom": handler()}
+        results = [self.tick(self.writes(), stages=stages, now=NOW + timedelta(minutes=10 * i))
+                   for i in range(3)]
+        self.assertEqual(results[0]["stage"], "groom")
+        # A is at triage now (no handler): nothing else is due.
+        self.assertEqual(results[1:], [{"outcome": "fetch", "detail": FETCH}] * 2)
+        self.assertEqual(len(self.not_now()), 1)
+        self.assertEqual(self.types().count("tick-refused"), 1)
+        self.assertEqual(self.state()["notNow"]["build"]["since"], "2026-12-14T15:00:00Z")
+        self.reason[0] = ("fetch", "the remote refused the key")
+        self.tick(self.writes(), stages=stages, now=NOW + timedelta(minutes=30))
+        self.assertEqual([e["detail"] for e in self.not_now()],
+                         [FETCH, "the remote refused the key"])
+        self.assertEqual(self.state()["notNow"]["build"]["since"], "2026-12-14T15:30:00Z")
+        self.assertEqual(self.factory_of(self.b)["attempts"], {})
+        self.assertNotIn("lastError", self.factory_of(self.b))
+        self.reason[0] = None
+        passed = self.tick(self.writes(), stages=stages, now=NOW + timedelta(minutes=40))
+        self.assertEqual((passed["stage"], passed["item"], passed["result"]),
+                         ("build", self.b, "ok"))
+        state = self.state()
+        self.assertEqual((state["notNow"], state["refused"]), ({}, None))
+        self.assertEqual(len(self.not_now()), 2)
+
+    def test_two_stages_both_refusing(self):
+        c = self.add("C", stage="triage")
+        self.reason = [("fetch", FETCH)]
+
+        def triage_prepare(item, cfg, ctx):
+            self.asked.append(item["id"])
+            raise factory.NotNow("workspace", "the work folder is full")
+
+        stages = {"build": self.refusing(), "triage": preparing(triage_prepare),
+                  "groom": handler()}
+        result = self.tick(self.writes(), stages=stages)
+        self.assertEqual((result["stage"], result["item"]), ("groom", self.a))
+        self.assertEqual(self.asked, [self.b, c])
+        self.assertEqual(sorted(self.state()["notNow"]), ["build", "triage"])
+        self.assertEqual([(e["stage"], e["check"]) for e in self.not_now()],
+                         [("build", "fetch"), ("triage", "workspace")])
+        self.assertEqual((self.factory_of(self.b)["attempts"], self.factory_of(c)["attempts"]),
+                         ({}, {}))
+        # Again with nothing else due: refused with the first stage's reason.
+        self.asked.clear()
+        later = self.tick(self.writes(), stages=stages, now=NOW + timedelta(minutes=10))
+        self.assertEqual(later, {"outcome": "fetch", "detail": FETCH})
+        # A is at triage now, before C by id: the stage is asked once, for A.
+        self.assertEqual(self.asked, [self.b, self.a])
+        self.assertEqual(len(self.not_now()), 2)        # same reasons: no new event
+        self.assertEqual(self.state()["notNow"]["triage"]["item"], self.a)
+        self.assertEqual(self.state()["refused"]["check"], "fetch")
+
+    def test_a_refusing_stage_with_nothing_else_due_is_a_refused_tick(self):
+        stages = {"build": self.refusing()}             # A at groom has no handler
+        for i in range(3):
+            result = self.tick(self.writes(), stages=stages, now=NOW + timedelta(minutes=10 * i))
+            self.assertEqual(result, {"outcome": "fetch", "detail": FETCH})
+        self.assertEqual(self.asked, [self.b] * 3)
+        self.assertEqual(self.types().count("tick-refused"), 1)
+        self.assertEqual(len(self.not_now()), 1)
+        self.assertNotIn("run-started", self.types())
+        self.assertEqual(self.specs, [])
+        self.assertEqual(self.factory_of(self.b)["attempts"], {})
+        self.assertFalse(store.runs_dir(self.path).exists())
+        state = self.state()
+        self.assertIsNone(state["run"])
+        self.assertEqual((state["refused"]["check"], state["refused"]["detail"],
+                          state["lastOutcome"]), ("fetch", FETCH, "fetch"))
+        self.assertEqual((self.queue()["waiting"], self.queue()["running"]), ({}, {}))
+
+    def test_the_stop_from_check_still_ends_the_tick(self):
+        def prepare(item, cfg, ctx):
+            store.set_stop(self.path, "test", NOW)
+            ctx["check"]()
+
+        result = self.tick(self.writes(), stages={"build": preparing(prepare, handler("verify")),
+                                                  "groom": handler()})
+        self.assertEqual(result["outcome"], "stopped")
+        self.assertEqual(self.specs, [])
+        self.assertEqual(self.state()["notNow"], {})
+        self.assertEqual(self.not_now(), [])
+        self.assertEqual(self.factory_of(self.a)["stage"], "groom")
+
+    def test_a_blackout_from_check_still_ends_the_tick(self):
+        self.configure(blackout=LATE_WINDOW)
+        with self.moving_clock() as current:
+            def prepare(item, cfg, ctx):
+                current[0] = NOW + timedelta(minutes=21)
+                ctx["check"]()
+
+            result = self.clocked_tick(self.writes(),
+                                       stages={"build": preparing(prepare, handler("verify")),
+                                               "groom": handler()})
+        self.assertEqual(result, {"outcome": "blackout",
+                                  "detail": "in a blackout window until 2026-12-14T16:00:00Z"})
+        self.assertEqual(self.specs, [])
+        self.assertEqual(self.state()["notNow"], {})
+
+    def test_a_sigterm_noted_during_a_refusing_prepare_ends_the_tick(self):
+        previous = factory.install_sigterm()
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+
+        def prepare(item, cfg, ctx):
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(0.2)             # noted here: no run is going
+            raise factory.NotNow("fetch", FETCH)
+
+        with self.assertRaises(factory.Terminated):
+            self.tick(self.writes(), stages={"build": preparing(prepare, handler("verify")),
+                                             "groom": handler()})
+        self.assertEqual(self.specs, [])
+        self.assertNotIn("run-started", self.types())
+        self.assertEqual(self.state()["lastOutcome"], factory.ENDED_TICK)
+
+    def test_the_daily_job_runs_while_a_stage_is_set_aside(self):
+        due = ["not yet"]
+        calls = []
+
+        def job_due(cfg, data, state, now, path):
+            calls.append(now)
+            return due[0]
+
+        jobs = {"prioritize": dict(a_job(), due=job_due)}
+        stages = {"build": self.refusing()}
+        first = self.tick(self.writes(), stages=stages, jobs=jobs)
+        self.assertEqual(first, {"outcome": "fetch", "detail": FETCH})
+        self.assertEqual(len(calls), 1)                 # the jobs are not asked again
+        due[0] = None
+        second = self.tick(self.writes(), stages=stages, jobs=jobs,
+                           now=NOW + timedelta(minutes=10))
+        self.assertEqual((second["outcome"], second["stage"], second["result"]),
+                         ("ran", "prioritize", "ok"))
+        self.assertTrue(is_job(self.specs[-1]))
+        self.assertEqual(self.state()["notNow"]["build"]["check"], "fetch")
+        self.assertEqual((self.queue()["waiting"], self.queue()["running"]), ({}, {}))
+        third = self.tick(self.writes(), stages=stages, jobs=jobs,
+                          now=NOW + timedelta(minutes=20))
+        self.assertEqual(third, {"outcome": "fetch", "detail": FETCH})
+        self.assertEqual(len(self.not_now()), 1)
+
+    def test_an_item_looked_at_before_the_stage_was_set_aside_is_not_asked_again(self):
+        v = self.add("V", stage="verify")                # further along than B: first
+        asked = []
+        base = handler("review")
+
+        def spec(item, cfg, result_path):
+            asked.append(item["id"])
+            raise ValueError("no spec")
+
+        stages = {"verify": dict(base, spec=spec), "build": self.refusing(),
+                  "groom": handler()}
+        result = self.tick(self.writes(), stages=stages)
+        self.assertEqual((result["stage"], result["item"]), ("groom", self.a))
+        self.assertEqual(asked, [v])
+        self.assertEqual(self.factory_of(v)["attempts"], {"verify": 1})
+
+    def test_the_slot_is_given_back_before_choosing_again(self):
+        held = []
+
+        def during(spec, on_start, on_heartbeat):
+            held.append(sorted(e["path"] for e in self.queue()["running"].values()))
+            Path(spec["resultPath"]).write_text(json.dumps({"verdict": "stands"}))
+
+        def prepare(item, cfg, ctx):
+            held.append(sorted(e["path"] for e in self.queue()["running"].values()))
+            raise factory.NotNow("fetch", FETCH)
+
+        result = self.tick(self.runner(during=during),
+                           stages={"build": preparing(prepare, handler("verify")),
+                                   "groom": handler()})
+        self.assertEqual(result["stage"], "groom")
+        key = str(self.path.resolve())
+        self.assertEqual(held, [[key], [key]])          # one slot each time, never two
+        self.assertEqual((self.queue()["waiting"], self.queue()["running"]), ({}, {}))
+
+    def test_a_stage_switched_off_or_with_no_item_left_is_forgotten(self):
+        stages = {"build": self.refusing()}
+        self.tick(self.writes(), stages=stages)
+        self.assertIn("build", self.state()["notNow"])
+        self.set_modes(build="off")
+        self.tick(self.writes(), stages=stages, now=NOW + timedelta(minutes=10))
+        self.assertEqual(self.state()["notNow"], {})
+        self.set_modes(build="on")
+        self.tick(self.writes(), stages=stages, now=NOW + timedelta(minutes=20))
+        self.assertIn("build", self.state()["notNow"])
+        data = core.load(self.path)
+        core.set_factory(data, self.b, {"stage": "decide", "stageSince": "2026-12-14T15:00:00Z",
+                                        "attempts": {}})
+        core.save(self.path, data)
+        self.tick(self.writes(), stages=stages, now=NOW + timedelta(minutes=30))
+        self.assertEqual(self.state()["notNow"], {})
+
+
 class InterruptTest(Clocked):
     def sleeping_binary(self):
         fake = self.root.parent / (self.root.name + "-claude")
@@ -5655,7 +5981,7 @@ class InterruptTest(Clocked):
 def code_handler(run=None, limit=600, target="triage", problems=None, **extra):
     """A handler whose stage is done by code: `run` in place of `spec`."""
     out = {"run": run or (lambda item, cfg, ctx: {"passed": True}),
-           "limit": limit if callable(limit) else (lambda item, cfg: limit),
+           "limit": limit if callable(limit) else (lambda item, cfg, *ctx: limit),
            "validate": lambda result, item: list(problems or []),
            "next": lambda item, result: target}
     out.update(extra)

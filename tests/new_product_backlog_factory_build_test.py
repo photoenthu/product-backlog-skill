@@ -408,7 +408,7 @@ class SpecTest(Project):
         for complexity in core.COMPLEXITIES:
             with self.subTest(complexity=complexity):
                 obj = row(triage=triage_record(complexity))
-                spec = build.build_spec(obj, self.cfg, self.result_path())
+                spec = build.build_spec(obj, self.cfg, self.result_path(), self.ctx())
                 wanted = self.cfg["stages"]["build"]["byComplexity"][complexity]
                 for key in ("model", "maxTurns", "maxBudgetUsd", "timeoutSeconds"):
                     self.assertEqual(spec[key], wanted[key])
@@ -416,7 +416,7 @@ class SpecTest(Project):
 
     def test_the_run_is_the_build_run(self):
         obj = row(triage=triage_record("simple"))
-        spec = build.build_spec(obj, self.cfg, self.result_path())
+        spec = build.build_spec(obj, self.cfg, self.result_path(), self.ctx())
         repo = os.path.realpath(ws.paths(self.backlog, "BL-001")["repo"])
         self.assertEqual(spec["tools"], "Bash,Edit,Write,Read,Glob,Grep")
         self.assertEqual(spec["tools"], build.TOOLS)
@@ -431,7 +431,7 @@ class SpecTest(Project):
         self.assertNotIn("settings", spec)
 
     def test_the_author_is_the_repositorys_identity(self):
-        spec = build.build_spec(row(), self.cfg, self.result_path())
+        spec = build.build_spec(row(), self.cfg, self.result_path(), self.ctx())
         self.assertEqual(spec["extraEnv"], {
             "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
             "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid"})
@@ -439,23 +439,17 @@ class SpecTest(Project):
     def test_without_an_identity_the_factory_is_the_author(self):
         fixture_git(self.root, "config", "--unset", "user.name")
         fixture_git(self.root, "config", "--unset", "user.email")
-        spec = build.build_spec(row(), self.cfg, self.result_path())
+        spec = build.build_spec(row(), self.cfg, self.result_path(), self.ctx())
         self.assertEqual(spec["extraEnv"], {
             "GIT_AUTHOR_NAME": "backlog-factory", "GIT_AUTHOR_EMAIL": "factory@localhost",
             "GIT_COMMITTER_NAME": "backlog-factory", "GIT_COMMITTER_EMAIL": "factory@localhost"})
 
     def test_a_value_the_runner_would_refuse_falls_back_alone(self):
         fixture_git(self.root, "config", "user.name", "N" * 300)
-        spec = build.build_spec(row(), self.cfg, self.result_path())
+        spec = build.build_spec(row(), self.cfg, self.result_path(), self.ctx())
         self.assertEqual(spec["extraEnv"]["GIT_AUTHOR_NAME"], "backlog-factory")
         self.assertEqual(spec["extraEnv"]["GIT_COMMITTER_EMAIL"], "test@example.invalid")
         self.assertIsNone(factory._bad_spec_key(spec))
-
-    def test_the_backlog_is_found_from_the_run_folder(self):
-        self.assertEqual(build.backlog_of_run(self.result_path()), self.backlog)
-        other = self.backlog.parent / "notes.json"
-        other.write_text("{}")
-        self.assertEqual(build.backlog_of_run(self.result_path()), self.backlog)
 
 
 # --------------------------------------------------------------- prepare ----
@@ -471,7 +465,8 @@ class PrepareTest(Project):
 
     def prepare(self, now=NOW, check=None, cfg=None):
         ctx = self.ctx(now=now, runDir=self.run_dir, check=check or (lambda: None),
-                       spec=build.build_spec(self.item, self.cfg, self.run_dir / "result.json"))
+                       spec=build.build_spec(self.item, self.cfg, self.run_dir / "result.json",
+                                             self.ctx()))
         return build.build_prepare(copy.deepcopy(self.item), cfg or self.cfg, ctx)
 
     def refusal(self, **kw):

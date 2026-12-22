@@ -313,24 +313,6 @@ def _result_problems(result) -> list:
 
 # ---------------------------------------------------------------- the spec ----
 
-def backlog_of_run(result_path) -> Path:
-    """The backlog a run belongs to, from its result path
-    (<backlog folder>/factory/runs/<run>/result.json). A handler's spec is
-    not given the backlog path, and the work folder is keyed by it. The
-    factory keeps one backlog per folder (factory/ beside it holds its
-    config, state and runs), so it is product-backlog.json there, else the
-    one JSON file there. ValueError when that cannot be told; prepare also
-    checks that the spec's folder is the item's own clone."""
-    folder = Path(result_path).parents[3]
-    named = folder / "product-backlog.json"
-    if named.is_file():
-        return named
-    found = sorted(p for p in folder.glob("*.json") if p.is_file())
-    if len(found) == 1:
-        return found[0]
-    raise ValueError("cannot tell which file is the backlog in its folder")
-
-
 def author(root) -> dict:
     """The four commit-author variables from the main repository's user.name
     and user.email. A value missing, or one the runner would refuse
@@ -351,8 +333,8 @@ def author(root) -> dict:
             "GIT_COMMITTER_EMAIL": safe("GIT_COMMITTER_EMAIL", email, FALLBACK_EMAIL)}
 
 
-def build_spec(item, cfg, result_path) -> dict:
-    backlog = backlog_of_run(result_path)
+def build_spec(item, cfg, result_path, ctx) -> dict:
+    backlog = ctx["backlog_path"]
     repo = os.path.realpath(ws.paths(backlog, item["id"])["repo"])
     limits = cfg["stages"]["build"]["byComplexity"][level(item, cfg)]
     copy_path = os.path.join(repo, *INPUT_COPY)

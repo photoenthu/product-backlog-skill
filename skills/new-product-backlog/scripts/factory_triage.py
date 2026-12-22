@@ -457,7 +457,7 @@ def triage_next(item, result, ctx) -> dict:
     return placed
 
 
-def _triage_spec(item, cfg, result_path) -> dict:
+def _triage_spec(item, cfg, result_path, ctx) -> dict:
     text = stages.prompt("triage").replace("{input}", str(Path(result_path).parent / "input.json"))
     return stages.stage_spec(cfg, "triage", text, jsonSchema=TRIAGE_SCHEMA)
 
