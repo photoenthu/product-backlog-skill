@@ -43,6 +43,8 @@ import signal
 import subprocess
 import tempfile
 import threading
+import unicodedata
+from pathlib import Path
 
 import factory_store as store
 
@@ -185,8 +187,19 @@ def _kind(text: str) -> str:
     return "other"
 
 
+# Every git call here sees the objects as they are: no replace ref (a
+# `git replace` could change the tree squash keeps) and no graft (an empty
+# graft file; measured on git 2.50.1: /dev/null works and, in a repository
+# with no info/grafts, prints nothing). git does not pass either variable to
+# the upload-pack of a local fetch, so a grafts file in the main repository
+# still widens what a fetch sends: factory_workspace refuses to copy from
+# such a repository.
+NO_REWRITES = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull}
+
+
 def _git_env(extra=None) -> dict:
-    return _env({"GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", **(extra or {})})
+    return _env({"GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", **NO_REWRITES,
+                 **(extra or {})})
 
 
 def _end_group(proc) -> None:
@@ -292,14 +305,44 @@ def identity(root) -> dict | None:
 
 
 def current_branch(root) -> str | None:
-    """The checked-out branch's short name, or None (a detached HEAD, or git
-    could not tell)."""
+    """The branch checked out in `root`'s worktree, as its name under
+    refs/heads/, or None (a detached HEAD, or git could not tell). Read from
+    the full ref name: `--short` gives "heads/<name>" when a tag shares the
+    name."""
     try:
-        done = _call(root, ["symbolic-ref", "--quiet", "--short", "HEAD"], 30)
+        done = _call(root, ["symbolic-ref", "--quiet", "HEAD"], 30)
     except GitError:
         return None
-    name = done.stdout.strip()
-    return name if done.returncode == 0 and name else None
+    ref = done.stdout.strip()
+    if done.returncode != 0 or not ref.startswith("refs/heads/") or ref == "refs/heads/":
+        return None
+    return ref[len("refs/heads/"):]
+
+
+def checked_out(root, branch) -> bool:
+    """Whether any worktree of `root`'s repository (the main one or a linked
+    one) has `branch` checked out, from `git worktree list --porcelain`.
+    GitError when git cannot tell."""
+    want = f"branch refs/heads/{branch}"
+    out = run(root, ["worktree", "list", "--porcelain"])
+    return any(line == want for line in out.splitlines())
+
+
+def fetch_one(repo, source, what, timeout) -> tuple:
+    """Fetch the one ref or commit `what` from the repository at path
+    `source` into `repo`, to FETCH_HEAD only: no tags, no submodules, a
+    shallow source's boundary taken as it is (--update-shallow; without it
+    git refuses the fetch yet exits 0). Returns (the commit FETCH_HEAD
+    names, or None when nothing came, what git said as one clean line).
+    Raises GitError only for a time-out or a git that cannot start."""
+    (Path(repo) / ".git" / "FETCH_HEAD").unlink(missing_ok=True)
+    done = _call(repo, [*NO_MAINTENANCE, "fetch", "--no-tags", "--no-recurse-submodules",
+                        "--update-shallow", "--", str(source), what], timeout)
+    lines = [ln.strip() for ln in (done.stderr or "").splitlines() if ln.strip()]
+    marked = [ln for ln in lines if ln.startswith(("fatal:", "error:", "warning:"))]
+    said = clean(" ".join(marked) if marked else (lines[0] if lines else "git said nothing"))
+    fetched = head_of(repo, "FETCH_HEAD") if done.returncode == 0 else None
+    return fetched, said
 
 
 def head_of(root, ref) -> str | None:
@@ -513,9 +556,13 @@ def show(root, commit, path, limit) -> bytes | None:
 # ------------------------------------------------------------- writing ----
 
 def _one_line(value, what, limit) -> str:
+    """`value` when it is one line of 1 to `limit` characters holding no
+    control or format character (Unicode categories Cc and Cf: line breaks,
+    ESC, NUL, bidi overrides); else ValueError."""
     if not (isinstance(value, str) and value.strip() and len(value) <= limit
-            and not any(c in value for c in "\n\r\x00")):
-        raise ValueError(f"{what} must be one line of 1 to {limit} characters")
+            and not any(unicodedata.category(c) in ("Cc", "Cf") for c in value)):
+        raise ValueError(f"{what} must be one line of 1 to {limit} characters, with no "
+                         "control or format character")
     return value
 
 
@@ -526,14 +573,21 @@ def squash(root, base, head, branch, message, author) -> str:
 
     So nothing but the build's tree is kept and pushed: a merge in the
     build's history (of an object it should never have seen) is not
-    reachable from the result. `branch` is moved from `head` only: a ref
-    that moved since is a GitError, as is a branch checked out in the main
-    repository. ValueError, before git is called, for a branch that is not
-    factory/, a message that is empty, over SQUASH_MESSAGE_MAX characters
-    or more than one line, an author that is not a name and an email of one
-    line each, and a base or head that is not a full commit id; after, for
-    a head whose tree is the base's ("no change") and a base that is not an
-    ancestor of head."""
+    reachable from the result. Replace refs and grafts are ignored
+    (NO_REWRITES), so the tree is exactly `head`'s. The commit is written as
+    UTF-8 whatever the operator's i18n.commitEncoding, so it carries no
+    encoding header.
+
+    ValueError, before git is called, for a branch that is not factory/, a
+    message that is empty, over SQUASH_MESSAGE_MAX characters or holds a
+    control or format character (a line break, ESC, a bidi override), an
+    author that is not a name and an email of the same kind, and a base or
+    head that is not a full commit id; after, for a head whose tree is the
+    base's ("no change") and a base that is not an ancestor of head.
+    GitError for a branch that any worktree has checked out (found by its
+    full name) and for a ref that moved from `head` (update-ref is given the
+    old value). That last refusal comes after commit-tree, so it leaves the
+    new commit object behind, dangling, for gc to prune; nothing names it."""
     check_factory_branch(branch)
     _one_line(message, "the message", SQUASH_MESSAGE_MAX)
     if not isinstance(author, dict):
@@ -543,8 +597,9 @@ def squash(root, base, head, branch, message, author) -> str:
     for value in (base, head):
         if not (isinstance(value, str) and _HEX40.fullmatch(value)):
             raise ValueError(f"not a commit: {value!r}")
-    if current_branch(root) == branch:
-        raise GitError("refused", f"{branch} is checked out in the main repository")
+    if checked_out(root, branch):
+        raise GitError("refused", f"{branch} is checked out in a worktree of the main "
+                                  "repository")
     trees = [run(root, ["rev-parse", "--verify", "--end-of-options", f"{c}^{{tree}}"]).strip()
              for c in (base, head)]
     if trees[0] == trees[1]:
@@ -553,7 +608,8 @@ def squash(root, base, head, branch, message, author) -> str:
         raise ValueError("the base is not an ancestor of the head")
     who = {"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
            "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email}
-    new = run(root, ["commit-tree", "--no-gpg-sign", "-p", base, "-F", "-",
+    new = run(root, ["-c", "i18n.commitEncoding=UTF-8", "commit-tree", "--no-gpg-sign",
+                     "-p", base, "-F", "-",
                      "--end-of-options", trees[1]], input=message + "\n", env=who).strip()
     if not _HEX40.fullmatch(new):
         raise GitError("other", "git commit-tree gave no commit")
@@ -580,11 +636,14 @@ def push(root, remote, branch, lease=None, timeout=PUSH_TIMEOUT) -> None:
 
 def delete_branch(root, branch) -> bool:
     """Delete local `branch` (a factory/ branch, else ValueError). False when
-    it does not exist or is checked out."""
+    it does not exist, when any worktree has it checked out, or when git
+    cannot tell."""
     check_factory_branch(branch)
-    if current_branch(root) == branch or head_of(root, f"refs/heads/{branch}") is None:
+    if head_of(root, f"refs/heads/{branch}") is None:
         return False
     try:
+        if checked_out(root, branch):
+            return False
         run(root, ["branch", "-D", "--end-of-options", branch])
     except GitError:
         return False                         # checked out in another worktree, say

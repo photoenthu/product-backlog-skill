@@ -291,6 +291,25 @@ class TmpFolderTest(Project):
         self.assertEqual([x["id"] for x in problems], ["BL-002"])
         self.assertFalse(ws.paths(self.backlog, "BL-002")["dir"].exists())
 
+    def test_a_link_swapped_in_after_the_mkdir_is_not_followed(self):
+        outside, snapshot = self.outside()
+        before = snapshot()
+        folder = self.scratch / "made"
+        real = os.mkdir
+
+        def mkdir_then_swap(path, mode=0o777, **kw):
+            real(path, mode, **kw)
+            if Path(path) == folder:
+                os.rmdir(path)
+                os.symlink(outside, path)
+
+        with mock.patch.object(os, "mkdir", mkdir_then_swap):
+            ws._made(folder)
+        self.assertTrue(folder.is_symlink())
+        self.assertEqual(snapshot(), before)
+        with self.assertRaises(RuntimeError):
+            ws._owned_folder(folder)
+
     def test_modes_are_0700_whatever_the_umask(self):
         for mask in (0, 0o277):
             with self.subTest(umask=oct(mask)):
@@ -451,24 +470,120 @@ class OnlyTheBaseTest(Project):
         self.assertEqual(fixture_git(verify, "rev-list", "--count", head), "3\n")
         self.assertEqual(fixture_git(verify, "for-each-ref"), "")
 
-    def test_a_base_that_moved_is_a_git_error(self):
+    def test_a_base_that_moved_is_reported_as_moved(self):
         newer = self.commit(self.root, {"src/c.py": "c\n"})
         fixture_git(self.root, "update-ref", "refs/remotes/origin/main", newer)
-        with self.assertRaises(fgit.GitError) as caught:
+        with self.assertRaises(ws.CopyMoved) as caught:
             ws.make(self.backlog, item(), self.base, self.cfg)
         self.assertIn("moved", caught.exception.text)
+        self.assertEqual(caught.exception.kind, "other")
+        # The same through the fetch by id, the ref being hidden.
+        fixture_git(self.root, "config", "uploadpack.hideRefs", "refs/remotes")
+        with self.assertRaises(ws.CopyMoved):
+            ws.make(self.backlog, item(), self.base, self.cfg)
+
+    def test_a_fetch_that_brings_nothing_is_reported_as_that(self):
+        calls = []
+
+        def nothing(repo, source, what, timeout):
+            calls.append(what)
+            return None, "warning: nothing for you"
+
+        with mock.patch.object(fgit, "fetch_one", nothing):
+            with self.assertRaises(ws.CopyEmpty) as caught:
+                ws.make(self.backlog, item(), self.base, self.cfg)
+        self.assertNotIsInstance(caught.exception, ws.CopyMoved)
+        self.assertIn("nothing was fetched", caught.exception.text)
+        self.assertIn("warning: nothing for you", caught.exception.text)
+        self.assertEqual(calls, ["refs/remotes/origin/main", self.base])
+
+    def test_a_hidden_remote_tracking_ref_is_fetched_by_its_commit(self):
+        fixture_git(self.root, "config", "uploadpack.hideRefs", "refs/remotes")
+        repo = ws.make(self.backlog, item(), self.base, self.cfg)["repo"]
+        self.assertEqual(fgit.head_of(repo, "HEAD"), self.base)
+        self.absent(repo)
+
+    def test_grafts_in_the_main_repository_are_refused(self):
+        grafts = self.root / ".git" / "info" / "grafts"
+        grafts.parent.mkdir(exist_ok=True)
+        grafts.write_text(f"{self.base} {self.stash}\n")
+        # git outside this module follows the graft; every call here does not.
+        self.assertNotEqual(fixture_git(self.root, "rev-list", "--count", self.base), "2\n")
+        self.assertEqual(fgit.run(self.root, ["rev-list", "--count", self.base]), "2\n")
+        with self.assertRaises(fgit.GitError) as caught:
+            ws.make(self.backlog, item(), self.base, self.cfg)
+        self.assertEqual(caught.exception.kind, "refused")
+        self.assertIn("grafts", caught.exception.text)
+        self.assertFalse(ws.paths(self.backlog, "BL-001")["repo"].exists())
+        with self.assertRaises(fgit.GitError):
+            ws.checkout(self.backlog, item(), self.base)
+        self.assertFalse(ws.paths(self.backlog, "BL-001")["verify"].exists())
+
+    def test_a_global_sha256_default_changes_nothing(self):
+        with open(os.environ["GIT_CONFIG_GLOBAL"], "a") as f:
+            f.write("[init]\n\tdefaultObjectFormat = sha256\n")
+        made = ws.make(self.backlog, item(), self.base, self.cfg)
+        self.assertEqual(fixture_git(made["repo"], "rev-parse", "--show-object-format"),
+                         "sha1\n")
+        fixture_git(made["repo"], "config", "user.name", "Build")
+        fixture_git(made["repo"], "config", "user.email", "build@example.invalid")
+        head = self.commit(made["repo"], {"src/b.py": "b\n"})
+        ws.collect(self.backlog, item(), made["branch"])
+        verify = ws.checkout(self.backlog, item(), head)
+        self.assertEqual(fgit.head_of(verify, "HEAD"), head)
 
     def test_a_branch_not_at_the_commit_is_a_git_error(self):
         made = ws.make(self.backlog, item(), self.base, self.cfg)
         fixture_git(made["repo"], "config", "user.name", "Build")
         fixture_git(made["repo"], "config", "user.email", "build@example.invalid")
         head = self.commit(made["repo"], {"src/b.py": "b\n"})
-        with self.assertRaises(fgit.GitError):                  # not collected yet
+        with self.assertRaises(ws.CopyEmpty):                   # not collected yet
             ws.checkout(self.backlog, item(), head)
         ws.collect(self.backlog, item(), made["branch"])
-        with self.assertRaises(fgit.GitError) as caught:
+        with self.assertRaises(ws.CopyMoved) as caught:
             ws.checkout(self.backlog, item(), self.base)
         self.assertIn("moved", caught.exception.text)
+
+
+class ShallowTest(Project):
+    """A shallow main repository (git clone --depth 1) gives a copy as
+    shallow as itself."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("b", "c"):
+            self.commit(self.root, {f"src/{name}.py": name + "\n"})
+        fixture_git(self.root, "push", "-q", "origin", "main")
+        remote = fixture_git(self.root, "remote", "get-url", "origin").strip()
+        shallow = self.scratch / "shallow"
+        fixture_git(self.scratch, "clone", "-q", "--depth", "1", "file://" + remote,
+                    str(shallow))
+        fixture_git(shallow, "config", "user.name", "Test")
+        fixture_git(shallow, "config", "user.email", "test@example.invalid")
+        self.root = shallow
+        self.backlog = shallow / "docs" / "backlog" / "product-backlog.json"
+        self.cfg = store.load_config(self.backlog)
+        self.base = fgit.head_of(shallow, "refs/remotes/origin/main")
+
+    def test_make_and_checkout(self):
+        self.assertEqual(fixture_git(self.root, "rev-parse", "--is-shallow-repository"),
+                         "true\n")
+        made = ws.make(self.backlog, item(), self.base, self.cfg)
+        repo = made["repo"]
+        self.assertEqual(fgit.head_of(repo, "HEAD"), self.base)
+        self.assertEqual(fixture_git(repo, "rev-parse", "--is-shallow-repository"), "true\n")
+        self.assertEqual(fixture_git(repo, "rev-list", "--count", self.base),
+                         fixture_git(self.root, "rev-list", "--count", self.base))
+        self.assertEqual(fixture_git(repo, "rev-list", "--count", self.base), "1\n")
+        fixture_git(repo, "config", "user.name", "Build")
+        fixture_git(repo, "config", "user.email", "build@example.invalid")
+        head = self.commit(repo, {"src/d.py": "d\n"})
+        self.assertEqual(ws.collect(self.backlog, item(), made["branch"]), head)
+        verify = ws.checkout(self.backlog, item(), head)
+        self.assertEqual(fgit.head_of(verify, "HEAD"), head)
+        self.assertEqual(fixture_git(verify, "rev-parse", "--is-shallow-repository"),
+                         "true\n")
+        self.assertEqual(fixture_git(verify, "rev-list", "--count", head), "2\n")
 
 
 class CheckoutTest(Project):

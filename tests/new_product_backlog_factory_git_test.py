@@ -575,13 +575,60 @@ class SquashTest(Project):
             fgit.squash(self.root, self.first, two, BRANCH, "Checked out", AUTHOR)
         self.assertEqual(fgit.head_of(self.root, "refs/heads/" + BRANCH), two)
 
+    def test_a_tag_named_like_the_branch_does_not_hide_it(self):
+        (two,) = self.branch({"a.txt": "a\n"})
+        fixture_git(self.root, "checkout", "-q", BRANCH)
+        fixture_git(self.root, "tag", BRANCH)
+        # The short name git gives is now ambiguous: "heads/factory/BL-001-x".
+        self.assertEqual(fixture_git(self.root, "symbolic-ref", "--short", "HEAD").strip(),
+                         "heads/" + BRANCH)
+        self.assertEqual(fgit.current_branch(self.root), BRANCH)
+        with self.assertRaises(fgit.GitError):
+            fgit.squash(self.root, self.first, two, BRANCH, "Checked out", AUTHOR)
+        self.assertEqual(fgit.head_of(self.root, "refs/heads/" + BRANCH), two)
+        self.assertFalse(fgit.delete_branch(self.root, BRANCH))
+
+    def test_a_branch_held_by_a_linked_worktree_is_refused(self):
+        (two,) = self.branch({"a.txt": "a\n"})
+        fixture_git(self.root, "worktree", "add", "-q", str(self.scratch / "wt"), BRANCH)
+        self.assertEqual(fgit.current_branch(self.root), "main")
+        self.assertTrue(fgit.checked_out(self.root, BRANCH))
+        self.assertFalse(fgit.checked_out(self.root, "factory/BL-002-y"))
+        with self.assertRaises(fgit.GitError) as caught:
+            fgit.squash(self.root, self.first, two, BRANCH, "Held", AUTHOR)
+        self.assertIn("worktree", caught.exception.text)
+        self.assertEqual(fgit.head_of(self.root, "refs/heads/" + BRANCH), two)
+        self.assertFalse(fgit.delete_branch(self.root, BRANCH))
+        self.assertEqual(fgit.head_of(self.root, "refs/heads/" + BRANCH), two)
+
+    def test_a_replace_ref_does_not_change_the_tree_kept(self):
+        one, two = self.branch({"a.txt": "a\n"}, {"b.txt": "b\n"})
+        fixture_git(self.root, "replace", two, one)
+        real = fixture_git(self.root, "--no-replace-objects", "rev-parse",
+                           two + "^{tree}").strip()
+        self.assertNotEqual(fixture_git(self.root, "rev-parse", two + "^{tree}").strip(), real)
+        new = fgit.squash(self.root, self.first, two, BRANCH, "Both files", AUTHOR)
+        self.assertEqual(self.parsed(new)["fields"]["tree"], [real])
+
+    def test_a_foreign_commit_encoding_writes_no_encoding_header(self):
+        (two,) = self.branch({"a.txt": "a\n"})
+        fixture_git(self.root, "config", "i18n.commitEncoding", "ISO-8859-1")
+        new = fgit.squash(self.root, self.first, two, BRANCH, "Caf\u00e9 (BL-001)", AUTHOR)
+        raw = subprocess.run(["git", "-C", str(self.root), "cat-file", "commit", new],
+                             capture_output=True, check=True, timeout=30).stdout
+        header, _, message = raw.partition(b"\n\n")
+        self.assertNotIn(b"\nencoding ", b"\n" + header)
+        self.assertEqual(message, "Caf\u00e9 (BL-001)\n".encode("utf-8"))
+
     def test_refusals_before_git_is_called(self):
         good = (self.root, self.first, "1" * 40, BRANCH, "Fine", AUTHOR)
         bad = [dict(branch="main"), dict(branch="feature/x"), dict(message=""),
                dict(message="   "), dict(message="x" * 201), dict(message="one\ntwo"),
                dict(message="one\r"), dict(author={"name": "N"}),
                dict(author={"name": "N", "email": "a\nb"}), dict(author="N <e>"),
-               dict(base="main"), dict(head="HEAD")]
+               dict(base="main"), dict(head="HEAD"), dict(message="\x1b[31mred"),
+               dict(message="a\u202eb"), dict(message="a\x7fb"), dict(message="a\u200bb"),
+               dict(message="a\tb"), dict(author={"name": "N\x1b]0;x", "email": "e@x"})]
         names = ("root", "base", "head", "branch", "message", "author")
         calls = []
         with mock.patch.object(fgit, "_call", lambda *a, **k: calls.append(a)):
@@ -661,6 +708,13 @@ class SyncTest(Project):
     def test_level(self):
         self.assertEqual(fgit.sync_main(self.root, "origin", "main", "merge"),
                          {"result": "level", "by": 0, "reason": None})
+
+    def test_a_tag_named_main_is_not_another_branch(self):
+        fixture_git(self.root, "tag", "main")
+        head = self.advance_remote({"up.txt": "up\n"})
+        self.assertEqual(fgit.sync_main(self.root, "origin", "main", "ff"),
+                         {"result": "fast-forward", "by": 1, "reason": None})
+        self.assertEqual(fgit.head_of(self.root, "refs/heads/main"), head)
 
     def test_fast_forward_keeps_an_unrelated_dirty_file(self):
         head = self.advance_remote({"up.txt": "up\n"})

@@ -154,7 +154,9 @@ def _made(folder: Path) -> None:
         os.mkdir(folder, 0o700)
     except FileExistsError:
         return
-    os.chmod(folder, 0o700)
+    # Never through a link swapped in after the mkdir (lchmod semantics, which
+    # this macOS has: os.chmod is in os.supports_follow_symlinks).
+    os.chmod(folder, 0o700, follow_symlinks=False)
 
 
 def _tmp_root(create: bool) -> Path | None:
@@ -251,14 +253,53 @@ def _rmtree(path: Path) -> None:
     shutil.rmtree(path)
 
 
+class CopyMoved(fgit.GitError):
+    """The ref a copy is made from is not at the commit asked for: it moved
+    (a fetch in the main repository raced fetch_base, say). Not the item's
+    fault; the next tick tries again."""
+
+
+class CopyEmpty(fgit.GitError):
+    """A fetch into a new copy brought nothing, neither by the ref's name nor
+    by the commit's id. `text` holds what git said."""
+
+
+def _copy_source_check(root) -> str:
+    """The main repository's object format, after refusing (GitError,
+    "refused") one with a grafts file: git does not pass GIT_GRAFT_FILE to
+    the upload-pack of a local fetch (measured on git 2.50.1), so its grafts
+    would add commits, a stash say, to what the copy receives."""
+    fmt = fgit.run(root, ["rev-parse", "--show-object-format"]).strip()
+    if fmt not in ("sha1", "sha256"):
+        raise fgit.GitError("other", f"an unknown object format: {fmt!r}")
+    # Not `--git-path info/grafts`: that answers GIT_GRAFT_FILE, which every
+    # call here sets (factory_git.NO_REWRITES). upload-pack reads the file in
+    # the common folder.
+    common = fgit.run(root, ["rev-parse", "--git-common-dir"]).strip()
+    common = common if os.path.isabs(common) else os.path.join(root, common)
+    if os.path.lexists(os.path.join(common, "info", "grafts")):
+        raise fgit.GitError("refused", "the main repository has a grafts file (info/grafts), "
+                                       "which would add other commits to a copy: convert it "
+                                       "with git replace --convert-graft-file, or remove it")
+    return fmt
+
+
 def _clone(root, target: Path, source: str, commit: str, branch=None) -> None:
     """A private copy of `commit` and its history at `target`, and nothing
-    else of the main repository: `git init` with no template, then, from
-    inside it and before anything else touches it, the main repository's
-    ref `source` fetched by path (one ref, no tags, no submodules), checked
-    to be exactly `commit` (GitError when it moved in between: the caller's
-    next tick tries again), checked out (on `branch`, made there, or
-    detached), FETCH_HEAD removed, and .factory/ excluded."""
+    else of the main repository: `git init` with no template and the main
+    repository's object format (not the operator's init.defaultObjectFormat),
+    then, from inside it and before anything else touches it, the main
+    repository's ref `source` fetched by path (one ref, no tags, no
+    submodules; a shallow repository gives an equally shallow copy). When
+    that brings nothing (a ref hidden by uploadpack.hideRefs, say), the
+    commit is fetched once by its id and `source` is read in the main
+    repository instead. Then checked to be exactly `commit`, checked out (on
+    `branch`, made there, or detached), FETCH_HEAD removed, and .factory/
+    excluded.
+
+    CopyMoved when `source` is at another commit, CopyEmpty when nothing
+    came (both GitError, kind other); GitError("refused") for a main
+    repository with grafts (_copy_source_check)."""
     if not (isinstance(commit, str) and _HEX40.fullmatch(commit)):
         raise ValueError(f"not a commit: {commit!r}")
     if not (isinstance(source, str) and source.startswith("refs/")
@@ -266,20 +307,27 @@ def _clone(root, target: Path, source: str, commit: str, branch=None) -> None:
         raise ValueError(f"not a ref: {source!r}")
     if branch is not None:
         fgit.check_factory_branch(branch)
+    fmt = _copy_source_check(root)
     if target.exists() or target.is_symlink():
         if target.is_symlink():
             target.unlink()
         else:
             _rmtree(target)
     target.mkdir(parents=True)
-    fgit.run(target, ["init", "--quiet", "--template="])
-    fgit.run(target, [*fgit.NO_MAINTENANCE, "fetch", "--quiet", "--no-tags",
-                      "--no-recurse-submodules", "--", str(root), source],
-             timeout=CLONE_TIMEOUT)
-    fetched = fgit.head_of(target, "FETCH_HEAD")
-    if fetched != commit:
-        raise fgit.GitError("other", f"{source} is at {(fetched or 'nothing')[:12]}, not "
+    fgit.run(target, ["init", "--quiet", "--template=", f"--object-format={fmt}"])
+    fetched, said = fgit.fetch_one(target, root, source, CLONE_TIMEOUT)
+    if fetched is None:
+        fetched, by_id = fgit.fetch_one(target, root, commit, CLONE_TIMEOUT)
+        if fetched is None:
+            raise CopyEmpty("other", f"nothing was fetched from {source} ({said}) or by "
+                                     f"{commit[:12]} ({by_id})")
+        now = fgit.head_of(root, source)
+        if now != commit:
+            raise CopyMoved("other", f"{source} is at {(now or 'nothing')[:12]}, not "
                                      f"{commit[:12]}: it moved while the copy was made")
+    if fetched != commit:
+        raise CopyMoved("other", f"{source} is at {fetched[:12]}, not {commit[:12]}: it moved "
+                                 "while the copy was made")
     if branch is None:
         where = ["--detach", "--end-of-options", commit]
     else:
@@ -308,7 +356,7 @@ def make(backlog_path, item, base, cfg) -> dict:
 
     repo/ is filled from the main repository's remote-tracking ref
     refs/remotes/<git.remote>/<git.branch> of `cfg` (the one fetch_base
-    updated), which must still be `base`: a GitError when it moved. It holds
+    updated), which must still be `base`: CopyMoved when it moved. It holds
     the base's history and nothing else (see the module's docstring).
     Measured on this repository (2026-12-21, 241 commits, 2432 objects): a
     `git clone --no-hardlinks` and checkout took 0.79 s, this init, fetch
@@ -360,11 +408,13 @@ def _git_digest(folder: Path) -> str:
 def checkout(backlog_path, item, commit) -> Path:
     """verify/ made afresh, detached at `commit`, replacing what was there.
     Returns its path. It is filled from the main repository (never from
-    repo/) through the item's branch there, which must be at `commit` (a
-    GitError otherwise): only that commit and its history reach verify/.
-    Raises GitError (file-system failures included, and an item folder that
-    is not a real folder directly under the project's work root) and
-    ValueError for a commit that is not one."""
+    repo/) through the item's branch there, which must be at `commit`
+    (CopyMoved otherwise): only that commit and its history reach verify/.
+    Raises GitError (CopyMoved and CopyEmpty, as _clone; file-system
+    failures included, and an item folder that is not a real folder
+    directly under the project's work root), and ValueError for a commit
+    that is not one or for a branch recorded on the row (pr.branch,
+    build.branch) that is not a factory/ branch."""
     p = paths(backlog_path, item["id"])
     _FRESH.pop(os.path.realpath(p["verify"]), None)
     source = "refs/heads/" + fgit.check_factory_branch(branch_name(item))
