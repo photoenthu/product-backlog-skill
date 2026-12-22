@@ -1495,5 +1495,606 @@ class FactoryTelegramCliTest(_Cli):
                                      "factory on this computer)"])
 
 
+# ------------------------------------------------------ pull requests ----
+#
+# `factory prs`, `factory pr ... --open | --send-back` and `factory
+# clear-door`. No test here runs the real gh or reaches GitHub: gh is a fake
+# (support.planned_gh, named by BACKLOG_FACTORY_GH_BINARY), the remote is a
+# local bare repository (support.git_project), and its GitHub name comes from
+# patching factory_git.remote_slug, in this process.
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
+import factory_git  # noqa: E402
+import factory_intake  # noqa: E402
+import factory_merge  # noqa: E402
+from support import (gh_calls, git_project, planned_gh, plumbed_commit,  # noqa: E402
+                     fixture_git, temporary_work_dir)
+
+C1, C2, C3 = "1" * 40, "2" * 40, "3" * 40
+PR_BRANCH = "factory/BL-001-add-the-guide"
+PR_URL = "https://github.com/o/r/pull/5"
+AT_MERGE = "2026-12-22T09:40:00Z"
+PR_FORMS = "give one of: factory pr <path> <id> --open; factory pr <path> <id> --send-back NOTE"
+
+
+def build_record(base, head, **over):
+    return dict({"at": "2026-12-22T08:00:00Z", "run": "r-build", "outcome": "built",
+                 "model": "sonnet", "complexity": "simple", "branch": PR_BRANCH, "base": base,
+                 "head": head, "files": 1, "lines": 1, "binary": 0, "classes": ["docs"],
+                 "summary": "Added the guide.", "choices": [], "followUps": [], "door": None,
+                 "testsChanged": [], "triedToPush": False, "denials": 0}, **over)
+
+
+def merge_object(head=C2, base=C1, pr=None, since=AT_MERGE, **records):
+    """A factory object at merge whose build, verification and review agree."""
+    obj = {"stage": "merge", "stageSince": since, "attempts": {},
+           "triage": {"at": "2026-12-21T10:00:00Z", "run": "r-triage", "route": "hands-off",
+                      "door": None},
+           "build": build_record(base, head),
+           "verify": {"at": "2026-12-22T09:00:00Z", "run": "r-verify", "head": head,
+                      "passed": True, "sandbox": "off",
+                      "commands": [{"name": "tests", "exit": 0, "seconds": 0.1}]},
+           "reviewed": {"at": "2026-12-22T09:30:00Z", "run": "r-review", "head": head,
+                        "model": "opus", "verdict": "pass", "reason": "It does what it asks."},
+           "pr": pr if pr is not None else {"state": "local", "since": since,
+                                            "branch": PR_BRANCH}}
+    obj.update(records)
+    return {k: v for k, v in obj.items() if v is not None}
+
+
+def open_record(**over):
+    return dict({"state": "open", "since": AT_MERGE, "branch": PR_BRANCH, "base": "main",
+                 "number": 5, "url": PR_URL, "head": C2, "who": "factory", "why": []}, **over)
+
+
+DOOR = {"name": "money", "matched": 'word "invoice" in the name'}
+
+
+def door_object(stage="build", since="2026-12-21T10:00:00Z", door=DOOR, **records):
+    """An item at `stage` whose triage recorded a door."""
+    obj = {"stage": stage, "stageSince": since, "attempts": {},
+           "triage": {"at": "2026-12-21T10:00:00Z", "run": "r-triage",
+                      "door": dict(door) if door else None,
+                      "route": "operator-merges", "confirmedBy": None, "evaluated": True,
+                      "questions": [],
+                      "scores": {"selfContained": 2, "narrow": 2, "unambiguous": 2,
+                                 "checkable": 2}}}
+    obj.update(records)
+    return obj
+
+
+def _counting_lock(taken):
+    real = core.write_lock
+
+    def counting(path):
+        taken.append(path)
+        return real(path)
+    return counting
+
+
+def _flock_held(directory) -> bool:
+    """Whether anyone holds the backlog's write lock on `directory`."""
+    import fcntl
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+class _Rows(_Cli):
+    """A backlog with no git: rows written straight through core."""
+
+    def put(self, name, obj, **fields):
+        data = core.load(self.path)
+        item = core.add_item(data, name=name, description="A change.", **fields)
+        if obj is not None:
+            core.set_factory(data, item["id"], obj)
+        core.save(self.path, data)
+        return item["id"]
+
+    def row(self, item_id):
+        return core.get_item(core.load(self.path), item_id)
+
+    def state(self, **values):
+        folder = self.path.parent / "factory"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "state.json").write_text(json.dumps(values))
+
+    def set_config(self, change):
+        cfg = json.loads(self.ok("config"))
+        change(cfg)
+        cfg_file = self.root / "cfg.json"
+        cfg_file.write_text(json.dumps(cfg))
+        self.ok("config", "--set", str(cfg_file))
+
+    def in_process(self, *argv):
+        """backlog.main in this process, with the machine and work folders
+        the subprocess runs get. Returns (exit code, stdout, stderr)."""
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {k: self.env[k] for k in (
+                "BACKLOG_FACTORY_MACHINE_DIR", "BACKLOG_FACTORY_WORK_DIR")}), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = backlog.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+
+class FactoryPrsCliTest(_Rows):
+    """`factory prs <path> [--json]`: the pull requests and who merges each."""
+
+    def test_none(self):
+        self.assertEqual(self.ok("prs").splitlines(), ["no pull requests"])
+        shown = json.loads(self.ok("prs", "--json"))
+        self.assertEqual(sorted(shown), ["main", "prs"])
+        self.assertEqual(shown["prs"], [])
+
+    def test_one_line_per_pull_request_oldest_first(self):
+        self.put("Fix the audit", merge_object(
+            since="2026-12-22T09:50:00Z",
+            pr={"state": "local", "since": "2026-12-22T09:50:00Z", "branch": "factory/BL-001-x",
+                "who": "operator", "why": ["mode", "route"]}))
+        self.put("Add the guide", merge_object(pr=open_record()))
+        self.put("Rename the page", merge_object(
+            since="2026-12-22T09:55:00Z",
+            verify={"at": "2026-12-22T09:00:00Z", "run": "r-v", "head": C2, "passed": False,
+                    "sandbox": "off", "baseTests": "fail",
+                    "commands": [{"name": "tests", "exit": 1, "seconds": 0.1}]},
+            reviewed=None,
+            pr=open_record(number=7, url="https://github.com/o/r/pull/7", who="operator",
+                           why=["verify", "review", "taken-over"], takenOver=True)))
+        self.put("Not in the factory", None)
+        self.assertEqual(self.ok("prs").splitlines(), [
+            "BL-002  Add the guide  #5  the factory merges it  verification passed, review pass",
+            "BL-001  Fix the audit  not pushed  you merge it: merge mode is not on; its route "
+            "is not hands-off  verification passed, review pass",
+            "BL-003  Rename the page  #7  you merge it: the verification of the built commit "
+            "did not pass; the review of the built commit did not pass; the pull request was "
+            "changed outside the factory  verification failed (the tests fail on the base "
+            "too), review none"])
+
+    def test_a_pull_request_of_the_factorys_that_waits_for_a_push(self):
+        # Local, the factory's to merge, while build is off: nothing pushes it.
+        self.put("Add the guide", merge_object(pr={"state": "local", "since": AT_MERGE,
+                                                   "branch": PR_BRANCH, "who": "factory",
+                                                   "why": []}))
+        self.assertEqual(self.ok("prs").splitlines(), [
+            "BL-001  Add the guide  not pushed  the factory merges it after you push it "
+            "(factory pr <path> BL-001 --open)  verification passed, review pass"])
+
+    def test_a_local_record_that_keeps_its_number(self):
+        self.put("Add the guide", merge_object(pr={
+            "state": "local", "since": AT_MERGE, "branch": PR_BRANCH, "number": 5,
+            "url": PR_URL, "who": "operator", "why": ["mode"]}))
+        self.assertIn("  not pushed (#5)  ", self.ok("prs"))
+
+    def test_json(self):
+        self.put("Add the guide", merge_object(pr=open_record()))
+        shown = json.loads(self.ok("prs", "--json"))
+        self.assertEqual([(p["id"], p["number"], p["who"], p["since"]) for p in shown["prs"]],
+                         [("BL-001", 5, "factory", AT_MERGE)])
+        self.assertEqual(shown["main"], {"sync": "merge", "behind": None, "unpushed": None})
+
+    def test_the_main_line_when_main_is_behind(self):
+        for by, words in ((3, " by 3 commits"), (1, " by 1 commit"), (None, "")):
+            with self.subTest(by=by):
+                self.state(mainBehind={"by": by, "since": "2026-12-22T09:00:00Z",
+                                       "reason": "a merge is in progress here"})
+                self.assertEqual(self.ok("prs").splitlines(), [
+                    "no pull requests",
+                    f"main: behind origin/main{words} (a merge is in progress here)"])
+
+    def test_no_main_line_while_sync_is_off(self):
+        self.state(mainBehind={"by": 3, "since": "2026-12-22T09:00:00Z",
+                               "reason": "main was not brought up to date: git.sync is off"})
+        self.set_config(lambda cfg: cfg["git"].update(sync="off"))
+        self.assertEqual(self.ok("prs").splitlines(), ["no pull requests"])
+
+    def test_every_reason_has_words_and_no_words_name_a_reason_that_is_gone(self):
+        self.assertEqual(sorted(factory_merge.REASON_WORDS), sorted(core.PR_REASONS))
+        for reason in core.PR_REASONS:
+            words = factory_merge.REASON_WORDS[reason]
+            self.assertTrue(isinstance(words, str) and words and words == words.strip(), reason)
+            self.assertNotIn(";", words)        # the line joins them with "; "
+        self.assertEqual(len(set(factory_merge.REASON_WORDS.values())), len(core.PR_REASONS))
+
+    def test_it_writes_nothing_and_computes_the_status_with_no_lock_held(self):
+        self.put("Add the guide", merge_object(pr=open_record()))
+        before = self.path.read_bytes()
+        seen, real = [], factory.status
+
+        def status(*args, **kw):
+            seen.append(_flock_held(self.path.parent))
+            return real(*args, **kw)
+
+        with mock.patch.object(factory, "status", status):
+            code, out, err = self.in_process("factory", "prs", str(self.path))
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(seen, [False])
+        self.assertEqual(self.path.read_bytes(), before)
+
+
+HOSTILE_HOME = "/Users/somebody/secret/plans"
+
+
+class HostileTextTest(_Rows):
+    """What `factory prs` and `factory status` print from the backlog and the
+    state is one clean line each, with no absolute path in it."""
+
+    def setUp(self):
+        super().setUp()
+        self.put(f"Fix {HOSTILE_HOME}/a.md\x1b[2J\nforged: line", merge_object(
+            pr=open_record(who="operator", why=["refused"])))
+        self.state(mainBehind={"by": 2, "since": "2026-12-22T09:00:00Z",
+                               "reason": f"could not merge {self.root}/project/.git/index"},
+                   mergeError={"reason": f"gh failed: {HOSTILE_HOME}/x.log\x1b[31m",
+                               "since": "2026-12-22T09:00:00Z"})
+
+    def test_nothing_printed_holds_a_path_or_a_control_character(self):
+        for args in (("prs",), ("status",)):
+            with self.subTest(args=args):
+                out = self.ok(*args)
+                self.assertNotIn(str(self.root), out)
+                self.assertNotIn("/Users/somebody", out)
+                self.assertNotIn("\x1b", out)
+                self.assertFalse([line for line in out.splitlines()
+                                  if line.startswith("forged")], out)
+        prs = self.ok("prs").splitlines()
+        self.assertTrue(prs[0].startswith("BL-001  Fix …/a.md [2J forged: line  #5  you merge "
+                                          "it: GitHub refused the merge  "), prs[0])
+        self.assertEqual(prs[1], "main: behind origin/main by 2 commits (could not merge …/index)")
+        status = self.ok("status").splitlines()
+        self.assertIn("merge: gh failed: …/x.log [31m", status)
+
+
+class FactoryStatusPullRequestLinesTest(_Rows):
+    """`factory status` gains prs:, main: and merge: lines."""
+
+    def lines(self, prefix):
+        return [line for line in self.ok("status").splitlines() if line.startswith(prefix)]
+
+    def test_none_of_them_on_a_fresh_project(self):
+        for prefix in ("prs:", "main:", "merge:"):
+            self.assertEqual(self.lines(prefix), [], prefix)
+
+    def test_the_prs_line_counts_who_merges_each(self):
+        self.put("Add the guide", merge_object(pr=open_record()))
+        self.put("Fix the audit", merge_object(pr=open_record(number=6, who="operator",
+                                                              why=["door"])))
+        self.put("Rename the page", merge_object(pr={"state": "local", "since": AT_MERGE,
+                                                     "branch": PR_BRANCH, "who": "factory",
+                                                     "why": []}))
+        # The third is the factory's, but build is off: it waits for a push.
+        self.assertEqual(self.lines("prs:"), ["prs: 2 waiting on you, 1 the factory will merge"])
+        self.set_config(lambda cfg: cfg["stages"]["build"].update(mode="on"))
+        self.assertEqual(self.lines("prs:"), ["prs: 1 waiting on you, 2 the factory will merge"])
+
+    def test_an_item_shipped_by_hand_is_not_counted(self):
+        a = self.put("Add the guide", merge_object(pr=open_record()))
+        r = _run("edit", str(self.path), a, "--status", "shipped", env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lines("prs:"), [])
+
+    def test_the_main_line(self):
+        self.state(mainBehind={"by": 4, "since": "2026-12-22T09:00:00Z",
+                               "reason": "the merge stopped on a conflict"})
+        self.assertEqual(self.lines("main:"),
+                         ["main: behind origin/main by 4 commits (the merge stopped on a "
+                          "conflict)"])
+        self.set_config(lambda cfg: cfg["git"].update(sync="off"))
+        self.assertEqual(self.lines("main:"), [])
+
+    def test_the_merge_line(self):
+        self.state(mergeError={"reason": "BL-001: HTTP 502: Bad Gateway",
+                               "since": "2026-12-22T09:00:00Z"})
+        self.assertEqual(self.lines("merge:"), ["merge: BL-001: HTTP 502: Bad Gateway"])
+
+    def test_the_lines_come_before_the_items_line(self):
+        self.put("Add the guide", merge_object(pr=open_record()))
+        self.state(mergeError={"reason": "down", "since": "2026-12-22T09:00:00Z"})
+        lines = self.ok("status").splitlines()
+        self.assertEqual(lines[-3:], ["prs: 0 waiting on you, 1 the factory will merge",
+                                      "merge: down", "items: merge 1"])
+
+
+class FactoryPrSendBackCliTest(_Rows):
+    """`factory pr <path> <id> --send-back NOTE [--since TIME]`."""
+
+    def setUp(self):
+        super().setUp()
+        self.a = self.put("Add the guide", merge_object(pr=open_record()))
+
+    def test_it_goes_back_to_build_with_the_note(self):
+        self.assertEqual(self.ok("pr", self.a, "--send-back", "Use the README's tone.").strip(),
+                         f"{self.a}: sent back to build")
+        obj = self.row(self.a)["factory"]
+        self.assertEqual((obj["stage"], obj["rework"]["evidence"], obj["rework"]["from"]),
+                         ("build", "Use the README's tone.", "operator"))
+        self.assertEqual(obj["pr"]["number"], 5)                  # kept
+        event = self.status()["recent"][0]
+        self.assertEqual((event["type"], event["item"], event["by"]),
+                         ("pr-sent-back", self.a, "cli"))
+
+    def test_since_names_the_item_the_operator_saw(self):
+        before = self.path.read_bytes()
+        r = self.factory("pr", self.a, "--send-back", "x", "--since", "2026-12-01T00:00:00Z")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.strip(),
+                         f"error: {self.a} changed since you looked (it is now at merge since "
+                         f"{AT_MERGE}); look at it again before you send it back")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.ok("pr", self.a, "--send-back", "x", "--since", AT_MERGE).strip(),
+                         f"{self.a}: sent back to build")
+
+    def test_a_refusal_is_one_error_line_and_writes_nothing(self):
+        b = self.put("Not at merge", door_object())
+        before = self.path.read_bytes()
+        for args, message in (((self.a, "--send-back", "x" * 1001),
+                               "note: must be at most 1000 characters, not 1001"),
+                              ((self.a, "--send-back", "  "), "note: must not be empty"),
+                              ((b, "--send-back", "x"),
+                               f"{b} is at build: only an item at merge is sent back to build"),
+                              (("BL-999", "--send-back", "x"), "BL-999")):
+            with self.subTest(args=args):
+                r = self.factory("pr", *args)
+                self.assertEqual((r.returncode, r.stdout), (1, ""))
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
+                self.assertTrue(r.stderr.startswith("error: "), r.stderr)
+                self.assertIn(message, r.stderr)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_exactly_one_of_open_and_send_back(self):
+        before = self.path.read_bytes()
+        for args in ((), ("--open", "--send-back", "x"), ("--since", AT_MERGE)):
+            with self.subTest(args=args):
+                r = self.factory("pr", self.a, *args)
+                self.assertEqual(r.returncode, 1)
+                self.assertEqual(r.stderr.strip(), "error: " + PR_FORMS)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.factory("pr", self.a, "--sendback", "x").returncode, 2)
+
+    def test_the_help_says_what_no_since_means(self):
+        help_text = " ".join(self.ok("pr", "BL-001", "--help").split())
+        self.assertIn("--since", help_text)
+        self.assertIn("acts on the item as it is now", help_text)
+
+    def test_the_write_lock_is_taken_once_and_the_line_committed(self):
+        taken = []
+        with mock.patch.object(backlog.core, "write_lock", _counting_lock(taken)), \
+                mock.patch.object(factory, "_commit") as commit:
+            code, out, err = self.in_process("factory", "pr", str(self.path), self.a,
+                                             "--send-back", "Again.")
+        self.assertEqual((code, err), (0, ""), err)
+        self.assertEqual(len(taken), 1)
+        commit.assert_called_once()
+        self.assertEqual(commit.call_args[0][0], self.path.resolve())
+        self.assertEqual(commit.call_args[0][1], [f"factory: {self.a} sent back to build"])
+
+    def test_a_refusal_commits_nothing(self):
+        with mock.patch.object(factory, "_commit") as commit:
+            code, out, err = self.in_process("factory", "pr", str(self.path), self.a,
+                                             "--send-back", "x", "--since", "2026-01-01")
+        self.assertEqual(code, 1)
+        commit.assert_not_called()
+
+
+class FactoryClearDoorCliTest(_Rows):
+    """`factory clear-door <path> <id> [--since TIME]`."""
+
+    def test_it_clears_a_door_the_check_no_longer_finds(self):
+        a = self.put("Export the weekly report", door_object())
+        self.assertEqual(self.ok("clear-door", a).strip(), f"{a}: door cleared")
+        triage = self.row(a)["factory"]["triage"]
+        self.assertIsNone(triage["door"])
+        self.assertEqual(triage["route"], "hands-off")
+        event = self.status()["recent"][0]
+        self.assertEqual((event["type"], event["door"], event["by"]),
+                         ("door-cleared", "money", "cli"))
+
+    def test_refused_while_the_check_still_finds_one(self):
+        a = self.put("Export the invoice report", door_object())
+        before = self.path.read_bytes()
+        r = self.factory("clear-door", a)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.strip(),
+                         f"error: {a}: the door check still finds money on this item: change "
+                         "the item or the project's oneWayDoors first")
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_a_stale_since_writes_nothing_and_the_right_one_clears(self):
+        a = self.put("Export the weekly report", door_object())
+        before = self.path.read_bytes()
+        r = self.factory("clear-door", a, "--since", "2026-12-01T00:00:00Z")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"error: {a} changed since you looked", r.stderr)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.ok("clear-door", a, "--since", "2026-12-21T10:00:00Z").strip(),
+                         f"{a}: door cleared")
+
+    def test_no_door_and_not_in_the_factory(self):
+        a = self.put("Export the weekly report", door_object(door=None))
+        b = self.put("Not in the factory", None)
+        for item_id, message in ((a, f"{a} has no recorded door to clear"),
+                                 (b, f"{b} is not in the factory")):
+            r = self.factory("clear-door", item_id)
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(r.stderr.strip(), "error: " + message)
+
+    def test_the_write_lock_is_taken_once_and_the_line_committed(self):
+        a = self.put("Export the weekly report", door_object())
+        taken = []
+        with mock.patch.object(backlog.core, "write_lock", _counting_lock(taken)), \
+                mock.patch.object(factory, "_commit") as commit:
+            code, out, err = self.in_process("factory", "clear-door", str(self.path), a)
+        self.assertEqual((code, err), (0, ""), err)
+        self.assertEqual(len(taken), 1)
+        self.assertEqual(commit.call_args[0][1], [f"factory: {a} door cleared"])
+
+    def built_door_item(self):
+        head = C3
+        return self.put("Export the weekly report", door_object(
+            stage="merge", build=build_record(C1, head, door={"name": "schema",
+                                                              "matched": "path db/1.sql"}),
+            pr={"state": "local", "since": "2026-12-21T10:00:00Z", "branch": PR_BRANCH}))
+
+    def test_what_the_build_changed_is_read_before_the_lock(self):
+        a = self.built_door_item()
+        seen = []
+
+        def changed(root, base, head):
+            seen.append(_flock_held(self.path.parent))
+            return [{"path": "docs/guide.md", "status": "A", "old": None}]
+
+        with mock.patch.object(factory_git, "changed", changed), \
+                mock.patch.object(factory, "_commit"):
+            code, out, err = self.in_process("factory", "clear-door", str(self.path), a)
+        self.assertEqual((code, err), (0, ""), err)
+        self.assertEqual(seen, [False])
+        obj = self.row(a)["factory"]
+        self.assertEqual((obj["build"]["door"], obj["triage"]["door"]), (None, None))
+
+    def test_a_build_that_moved_since_its_change_was_read_is_refused(self):
+        a = self.built_door_item()
+        before = self.path.read_bytes()
+        stale = {"build": {"base": C1, "head": C2}, "paths": []}    # not the row's build
+        with mock.patch.object(factory_intake, "door_facts", return_value=stale), \
+                mock.patch.object(factory_git, "changed") as changed, \
+                mock.patch.object(factory, "_commit") as commit:
+            code, out, err = self.in_process("factory", "clear-door", str(self.path), a)
+        self.assertEqual(code, 1)
+        self.assertEqual(err.strip(), f"error: {a} was built again since its change was read; "
+                                      "look at it again before you clear its door")
+        changed.assert_not_called()                 # no git under the lock, ever
+        commit.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_a_change_that_cannot_be_read_is_refused_before_the_lock(self):
+        a = self.built_door_item()
+        taken = []
+        with mock.patch.object(factory_git, "changed",
+                               side_effect=factory_git.GitError("other", "bad object")), \
+                mock.patch.object(backlog.core, "write_lock", _counting_lock(taken)):
+            code, out, err = self.in_process("factory", "clear-door", str(self.path), a)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{a}: what the build changed could not be read (bad object)", err)
+        self.assertEqual(taken, [])
+        b = self.put("Not in the factory", None)
+        code, out, err = self.in_process("factory", "clear-door", str(self.path), b)
+        self.assertIn(f"{b} is not in the factory", err)
+
+
+class FactoryPrOpenCliTest(unittest.TestCase):
+    """`factory pr <path> <id> --open`: the push and gh run with no lock held;
+    the write lock is then taken once, for the record."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        scratch = Path(os.path.realpath(folder.name))
+        patcher = mock.patch.dict(os.environ, {"BACKLOG_FACTORY_MACHINE_DIR":
+                                               str(scratch / "machine")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        temporary_work_dir(self)
+        p = git_project(self)
+        self.root, self.path, self.remote = p["root"], p["backlog"], p["remote"]
+        slug = mock.patch.object(factory_git, "remote_slug", return_value="o/r")
+        slug.start()
+        self.addCleanup(slug.stop)
+        base = fixture_git(self.root, "rev-parse", "main").strip()
+        self.head = plumbed_commit(self.root, base, {"docs/guide.md": "# Guide\n"},
+                                   message="BL-001: Add the guide")
+        fixture_git(self.root, "branch", PR_BRANCH, self.head)
+        data = core.load(self.path)
+        core.add_item(data, name="Add the guide", description="Add a guide.")
+        core.set_factory(data, "BL-001", merge_object(head=self.head, base=base))
+        core.save(self.path, data)
+        self.opening = {"pr list": [{"out": "[]"}, {"out": json.dumps(
+            [{"number": 5, "url": PR_URL, "isCrossRepository": False}])}],
+            "pr create": {"out": PR_URL + "\n"}}
+
+    def run_cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = backlog.main(["factory", "pr", str(self.path), "BL-001", *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def row(self):
+        return core.get_item(core.load(self.path), "BL-001")
+
+    def remote_head(self):
+        done = subprocess.run(["git", "--git-dir", str(self.remote), "rev-parse", "--verify",
+                               "--quiet", "refs/heads/" + PR_BRANCH],
+                              capture_output=True, text=True)
+        return done.stdout.strip() or None
+
+    def test_it_pushes_opens_and_records_the_pull_request(self):
+        log = planned_gh(self, self.opening, self.path.parent)
+        taken = []
+        with mock.patch.object(backlog.core, "write_lock", _counting_lock(taken)), \
+                mock.patch.object(factory, "_commit") as commit:
+            code, out, err = self.run_cli("--open")
+        self.assertEqual((code, err), (0, ""), err)
+        self.assertEqual(out.strip(), f"BL-001: pull request #5 opened: {PR_URL}")
+        self.assertEqual(self.remote_head(), self.head)
+        calls = gh_calls(log)
+        self.assertEqual([c["key"] for c in calls], ["pr list", "pr create", "pr list"])
+        self.assertTrue(all(c["lockFree"] for c in calls), calls)
+        self.assertEqual(len(taken), 1)
+        self.assertEqual(commit.call_args[0][1], ["factory: BL-001 pull request #5 opened"])
+        pr = self.row()["factory"]["pr"]
+        self.assertEqual((pr["state"], pr["number"], pr["head"]), ("open", 5, self.head))
+        event = factory_events.recent(self.path, 1)[0]
+        self.assertEqual((event["type"], event["number"], event["by"]),
+                         ("pr-opened", 5, "cli"))
+
+    def test_a_gh_that_fails_takes_no_lock_and_writes_nothing(self):
+        planned_gh(self, {"pr list": {"err": "HTTP 502: Bad Gateway\n", "code": 1}},
+                   self.path.parent)
+        before = self.path.read_bytes()
+        taken = []
+        with mock.patch.object(backlog.core, "write_lock", _counting_lock(taken)), \
+                mock.patch.object(factory, "_commit") as commit:
+            code, out, err = self.run_cli("--open")
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(err.strip(), "error: BL-001: HTTP 502: Bad Gateway")
+        self.assertEqual((taken, self.path.read_bytes()), ([], before))
+        commit.assert_not_called()
+
+    def test_a_stale_since_pushes_nothing(self):
+        log = planned_gh(self, self.opening, self.path.parent)
+        code, out, err = self.run_cli("--open", "--since", "2026-12-01T00:00:00Z")
+        self.assertEqual(code, 1)
+        self.assertIn("BL-001 changed since you looked", err)
+        self.assertEqual(gh_calls(log), [])
+        self.assertIsNone(self.remote_head())
+
+    def test_an_item_that_moves_during_the_push_is_not_recorded_and_says_so(self):
+        planned_gh(self, self.opening, self.path.parent)
+        real = factory_merge.open_pr
+
+        def open_then_move(*args, **kw):
+            facts = real(*args, **kw)
+            data = core.load(self.path)       # the tick sent it back meanwhile
+            core.set_factory(data, "BL-001", dict(self.row()["factory"],
+                                                  stageSince="2026-12-22T09:59:00Z"))
+            core.save(self.path, data)
+            return facts
+
+        with mock.patch.object(factory_merge, "open_pr", open_then_move), \
+                mock.patch.object(factory, "_commit") as commit:
+            code, out, err = self.run_cli("--open")        # no --since: the one seen first
+        self.assertEqual(code, 1)
+        self.assertEqual(err.strip(),
+                         f"error: BL-001: pull request #5 is open on GitHub ({PR_URL}), but "
+                         "BL-001 has moved since: nothing was written")
+        self.assertEqual(self.row()["factory"]["pr"]["state"], "local")
+        commit.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

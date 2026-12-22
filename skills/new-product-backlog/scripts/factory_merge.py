@@ -776,6 +776,37 @@ def pulls(data, cfg) -> list:
     return out
 
 
+# Each reason a pull request can carry (core.PR_REASONS), in the words the
+# operator reads: `factory prs` says these, and the tab and Telegram are to
+# say the same. A test keeps one entry per reason, and none for a reason
+# that is gone.
+REASON_WORDS = {
+    "mode": "merge mode is not on",
+    "route": "its route is not hands-off",
+    "class": "it changes files the factory may not merge alone",
+    "door": "it has a one-way door",
+    "tests-changed": "it changes or removes existing tests",
+    "escalated": "the review says a person merges it",
+    "tried-to-push": "the build tried to push",
+    "size": "it is larger than the merge limits",
+    "verify": "the verification of the built commit did not pass",
+    "review": "the review of the built commit did not pass",
+    "tip-moved": "its branch is not at the reviewed commit",
+    "branch-exists": "a branch of that name is already on GitHub",
+    "base-moved": "the base branch moved since the build",
+    "checks-missing": "a workflow exists but no checks reported",
+    "checks-unknown": "a check reported a result the factory does not know",
+    "checks-timeout": "the checks did not finish in time",
+    "taken-over": "the pull request was changed outside the factory",
+    "refused": "GitHub refused the merge",
+}
+
+
+def reason_words(reason) -> str:
+    """A reason in words; one this release does not know, as it is."""
+    return REASON_WORDS.get(reason, str(reason))
+
+
 # --------------------------------------------------------- watching one ----
 
 def _run_verdict(status, conclusion) -> str:

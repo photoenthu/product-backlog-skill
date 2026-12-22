@@ -207,3 +207,58 @@ def fake_gh(test: unittest.TestCase, script: str) -> str:
     os.chmod(path, 0o755)
     _set_env(test, GH_ENV, path)
     return path
+
+
+def planned_gh(test: unittest.TestCase, plan: dict, lock_dir) -> str:
+    """A fake gh (fake_gh) that answers from `plan` and logs each call: its
+    arguments, its stdin and whether the backlog's write lock (a flock on
+    `lock_dir`, the backlog's folder) was free while it ran. `plan` maps
+    "<gh's first two arguments>" to one answer ({"out", "err", "code"}) or
+    to a list of answers for the first, second, ... call. Returns the log's
+    path; gh_calls reads it."""
+    import json
+    import sys
+    folder = tempfile.TemporaryDirectory()
+    test.addCleanup(folder.cleanup)
+    base = os.path.realpath(folder.name)
+    plan_path, log_path = os.path.join(base, "plan.json"), os.path.join(base, "calls.jsonl")
+    with open(plan_path, "w") as f:
+        json.dump(plan, f)
+    fake_gh(test, f"""#!{sys.executable}
+import fcntl, json, os, sys
+PLAN, LOG, LOCKDIR = {plan_path!r}, {log_path!r}, {str(lock_dir)!r}
+args = sys.argv[1:]
+data = sys.stdin.read() if "--body-file" in args else ""
+free = True
+fd = os.open(LOCKDIR, os.O_RDONLY)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    fcntl.flock(fd, fcntl.LOCK_UN)
+except BlockingIOError:
+    free = False
+os.close(fd)
+key = " ".join(args[:2])
+seen = 0
+if os.path.exists(LOG):
+    with open(LOG) as f:
+        seen = sum(1 for line in f if json.loads(line)["key"] == key)
+with open(LOG, "a") as f:
+    f.write(json.dumps({{"key": key, "args": args, "stdin": data, "lockFree": free}}) + "\\n")
+with open(PLAN) as f:
+    answer = json.load(f).get(key, {{}})
+if isinstance(answer, list):
+    answer = answer[min(seen, len(answer) - 1)]
+sys.stderr.write(answer.get("err", ""))
+sys.stdout.write(answer.get("out", ""))
+sys.exit(answer.get("code", 0))
+""")
+    return log_path
+
+
+def gh_calls(log_path) -> list:
+    """The calls a planned_gh logged, in order."""
+    import json
+    if not os.path.exists(log_path):
+        return []
+    with open(log_path) as f:
+        return [json.loads(line) for line in f.read().splitlines()]

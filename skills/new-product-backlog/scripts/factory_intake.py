@@ -873,7 +873,36 @@ def doors_found(item, cfg, changed=()) -> list:
     return names
 
 
-def clear_door(backlog_path, item_id: str, cfg: dict, now, since=None) -> dict:
+def _build_of(built):
+    """What a door_facts reading was taken for: the finished build's base
+    and head, or None for no finished build."""
+    return None if built is None else {"base": built.get("base"), "head": built.get("head")}
+
+
+def door_facts(backlog_path, item_id: str, cfg: dict) -> dict:
+    """What clear_door needs from git, read with NO lock held, before the
+    caller takes core.write_lock: {"build": {"base", "head"} of the finished
+    build the paths were read for, or None when the item has none (then no
+    git is run), "paths": every path that build changed (a rename's old name
+    too)}. An item that is gone, not in the factory or closed runs no git
+    either: clear_door refuses it. A change that cannot be read is
+    clear_door's own refusal ("what the build changed could not be read"),
+    raised here. `cfg` is the config clear_door will be given; the reading
+    does not depend on it today."""
+    path = Path(backlog_path).resolve()
+    try:
+        item = core.get_item(core.load(path), item_id)
+    except core.BacklogError:
+        return {"build": None, "paths": []}
+    obj = item.get("factory") if isinstance(item.get("factory"), dict) else {}
+    built = obj.get("build") if _built(obj.get("build")) else None
+    if built is None or item.get("status") in CLOSED_STATUSES:
+        return {"build": None, "paths": []}
+    return {"build": _build_of(built),
+            "paths": _changed_paths(stages.project_root(path), item_id, built)}
+
+
+def clear_door(backlog_path, item_id: str, cfg: dict, now, since=None, facts=None) -> dict:
     """The operator removes a door recorded on an item: the triage record's
     and, for a finished build, the build record's. A record with no door
     key counts as a door, as the gates read it, and is cleared the same
@@ -893,10 +922,14 @@ def clear_door(backlog_path, item_id: str, cfg: dict, now, since=None) -> dict:
     them; every other reason stays as it is. The item stays where it is.
 
     `since` as for review. A shipped or discarded item is refused. The
-    caller holds core.write_lock: this function takes no lock, and its only
-    git is local (the build's change), within that git's own time limit.
-    One save. Returns {"item", "line", "events"} for the caller to write
-    and commit; a refusal writes nothing."""
+    caller holds core.write_lock: this function takes no lock and runs no
+    git. What the build changed comes in `facts`, which the caller read
+    with door_facts before it took the lock. An item with a finished build
+    and no `facts` is refused (a caller's mistake fails closed, never falls
+    back to git under the lock); facts read for another build than the
+    row's (it was built again between the read and the lock) are
+    intake.Changed. One save. Returns {"item", "line", "events"} for the
+    caller to write and commit; a refusal writes nothing."""
     path = Path(backlog_path).resolve()
     if since is not None and not isinstance(since, str):
         raise core.BacklogError("since must be a string")
@@ -916,7 +949,19 @@ def clear_door(backlog_path, item_id: str, cfg: dict, now, since=None) -> dict:
     recorded = [r for r in (triage, built) if _has_door(r)]
     if not recorded:
         raise core.BacklogError(f"{item_id} has no recorded door to clear")
-    changed = _changed_paths(stages.project_root(path), item_id, built) if built else []
+    if facts is None:
+        if built is not None:
+            raise core.BacklogError(f"{item_id}: what the build changed was not read before the "
+                                    "write lock: nothing was written")
+        changed = []
+    elif not (isinstance(facts, dict) and isinstance(facts.get("paths"), list)):
+        raise core.BacklogError(f"{item_id}: the door facts are not readable: nothing was "
+                                "written")
+    elif facts.get("build") != _build_of(built):
+        raise Changed(f"{item_id} was built again since its change was read; look at it again "
+                      "before you clear its door")
+    else:
+        changed = facts["paths"]
     found = doors_found(item, cfg, changed)
     if found:
         more = f" and {len(found) - 1} more" if len(found) > 1 else ""

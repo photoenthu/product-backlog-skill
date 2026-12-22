@@ -40,6 +40,11 @@ Subcommands:
   factory decide <path> <id> --continue
        [--since TIME]                  (answer a decision, dispute an assumption, or go on)
   factory precedents <path> [--retire D-NNN] [--json]
+  factory prs <path> [--json]          (the pull requests at merge, and who merges each)
+  factory pr <path> <id> --open | --send-back NOTE [--since TIME]
+                                       (push and open its pull request, or send it back to build)
+  factory clear-door <path> <id> [--since TIME]
+                                       (remove a recorded door today's door check no longer finds)
   factory doctor <path> [--probe]      (is this project ready? --probe starts one real run)
   factory launchd <path> install|uninstall|print
   factory telegram <path> setup|test|status|install|uninstall|poll
@@ -58,7 +63,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import core  # noqa: E402
 
-__version__ = "1.4"
+__version__ = "1.5"
 
 
 def default_backlog_path(root: str | Path | None = None) -> Path:
@@ -284,9 +289,98 @@ def _factory_lines(status: dict, path=None) -> list:
                      f"{_shown(record.get('detail'))}" + _not_now_times(record))
     lines += _telegram_line(status, path)
     lines += _decisions_line(status, path)
+    prs = status.get("prs") or []
+    if prs:
+        mine = sum(1 for pull in prs if _factory_moves(pull, cfg))
+        lines.append(f"prs: {len(prs) - mine} waiting on you, {mine} the factory will merge")
+    lines += _main_line(status)
+    error = status.get("mergeError")
+    if isinstance(error, dict) and error.get("reason"):
+        lines.append(f"merge: {_shown(error['reason'])}")
     counts = ", ".join(f"{stage} {len(items)}" for stage, items in status["board"].items())
     lines.append("items: " + (counts or "none in the factory"))
     return lines
+
+
+def _factory_moves(pull: dict, cfg: dict) -> bool:
+    """Whether the factory takes a pull request (an entry of status' prs)
+    the rest of the way by itself, as the in-flight count reads it
+    (factory_intake._flying): the factory's to merge, not taken over, and
+    open on GitHub, or local while build mode on pushes it."""
+    import factory_store
+    state = pull.get("state")
+    return (pull.get("who") == "factory" and "taken-over" not in (pull.get("why") or [])
+            and (state == "open"
+                 or (state == "local" and factory_store.stage_mode(cfg, "build") == "on")))
+
+
+def _pull_line(pull: dict, cfg: dict) -> str:
+    """One pull request for `factory prs`: its id, name, number (or that it
+    is not pushed), who merges it and why in words, and the results of the
+    verification and the review. Every text through _shown."""
+    import factory_merge
+    number = pull.get("number")
+    number = f"#{number}" if type(number) is int else None
+    state = pull.get("state")
+    if state == "open":
+        where = number or "open"
+    elif state == "local":
+        where = "not pushed" + (f" ({number})" if number else "")
+    else:
+        where = " ".join(x for x in (number, str(state)) if x)
+    if pull.get("who") != "factory":
+        words = [factory_merge.reason_words(reason) for reason in pull.get("why") or []]
+        who = "you merge it" + (": " + "; ".join(words) if words else "")
+    elif _factory_moves(pull, cfg):
+        who = "the factory merges it"
+    else:
+        who = (f"the factory merges it after you push it (factory pr <path> "
+               f"{_shown(pull.get('id'))} --open)")
+    checked = f"verification {pull.get('verify')}"
+    if pull.get("baseTests") == "fail":
+        checked += " (the tests fail on the base too)"
+    checked += f", review {pull.get('review') or 'none'}"
+    return "  ".join(_shown(text) for text in (pull.get("id"), pull.get("name") or "", where,
+                                               who, checked))
+
+
+def _main_line(status: dict) -> list:
+    """`main: behind <remote>/<branch> by <n> commits (<reason>)` while
+    local main is marked behind (status' main.behind; None while git.sync is
+    off), without the count when git could not count."""
+    behind = (status.get("main") or {}).get("behind")
+    if not isinstance(behind, dict):
+        return []
+    git = status["config"]["git"]
+    by = behind.get("by")
+    count = f" by {by} commit{'' if by == 1 else 's'}" if type(by) is int else ""
+    return [f"main: behind {_shown(git['remote'])}/{_shown(git['branch'])}{count} "
+            f"({_shown(behind.get('reason'))})"]
+
+
+def _stage_since(path: Path, item_id: str):
+    """The item's stageSince as it is now, or None when it cannot be read
+    (the action then refuses it with its own words)."""
+    try:
+        obj = core.get_item(core.load(path), item_id).get("factory")
+    except core.BacklogError:
+        return None
+    return obj.get("stageSince") if isinstance(obj, dict) else None
+
+
+def _settled(path: Path, result: dict, now) -> None:
+    """After the write lock: commit the action's line, then write its
+    events (by the command line). The log is not worth failing a saved row
+    for: a failure to write it is one line on stderr."""
+    import factory
+    import factory_events
+    factory._commit(path.resolve(), [result["line"]])
+    try:
+        for kind, fields in result.get("events") or []:
+            factory_events.append(path, kind, now=now, by="cli", **fields)
+    except OSError as e:
+        print(f"factory: the event log could not be written "
+              f"({e.strerror or type(e).__name__})", file=sys.stderr)
 
 
 def _not_now_times(record: dict) -> str:
@@ -306,6 +400,9 @@ def _not_now_times(record: dict) -> str:
 DECIDE_FORMS = ("factory decide <path> <id> <Qn> --option KEY | --text TEXT; "
                 "factory decide <path> <id> --assumption N --text TEXT; "
                 "factory decide <path> <id> --continue")
+
+
+PR_FORMS = "give one of: factory pr <path> <id> --open; factory pr <path> <id> --send-back NOTE"
 
 
 def _decide_form(args) -> str:
@@ -649,6 +746,55 @@ def _factory(args, path: Path) -> int:
             print("\n".join(map(_precedent_line, listed)) if listed else "no precedents yet")
         return 0
 
+    if action == "prs":                      # reads, writes nothing; status() takes no lock
+        status = factory.status(path)
+        if args.json:
+            print(json.dumps({"prs": status["prs"], "main": status["main"]}, indent=2))
+            return 0
+        lines = [_pull_line(pull, status["config"]) for pull in status["prs"]]
+        print("\n".join((lines or ["no pull requests"]) + _main_line(status)))
+        return 0
+
+    if action == "pr":
+        import factory_intake
+        import factory_merge
+        if args.open == (args.send_back is not None):
+            raise core.BacklogError(PR_FORMS)
+        now = factory_store.now_utc()
+        if args.send_back is not None:
+            with core.write_lock(path):         # taken once: send_back takes none itself
+                result = factory_merge.send_back(path, args.id, args.send_back, now,
+                                                 since=args.since)
+            _settled(path, result, now)
+            print(f"{args.id}: sent back to build")
+            return 0
+        cfg = factory_store.load_config(path)
+        # Without --since, the stageSince seen now: a row that moves during
+        # the push is then not written over.
+        since = args.since if args.since is not None else _stage_since(path, args.id)
+        facts = factory_merge.open_pr(path, args.id, cfg, since=since)  # the network: no lock
+        try:
+            with core.write_lock(path):         # taken once, for the record only
+                result = factory_merge.record_open(path, args.id, facts, now, since)
+        except factory_intake.Changed as e:
+            raise factory_intake.Changed(f"{args.id}: pull request #{facts['number']} is open "
+                                         f"on GitHub ({facts['url']}), but {e}") from None
+        _settled(path, result, now)
+        print(_shown(f"{args.id}: pull request #{facts['number']} opened: {facts['url']}"))
+        return 0
+
+    if action == "clear-door":
+        import factory_intake
+        cfg = factory_store.load_config(path)
+        facts = factory_intake.door_facts(path, args.id, cfg)     # its git: before the lock
+        now = factory_store.now_utc()
+        with core.write_lock(path):             # taken once: clear_door runs no git
+            result = factory_intake.clear_door(path, args.id, cfg, now, since=args.since,
+                                               facts=facts)
+        _settled(path, result, now)
+        print(f"{args.id}: door cleared")
+        return 0
+
     if action == "doctor":
         import factory_install
         checks = factory_install.doctor(path, probe=args.probe)
@@ -805,6 +951,23 @@ def build_parser() -> argparse.ArgumentParser:
     fp = fsub.add_parser("precedents"); fp.add_argument("path")
     fp.add_argument("--retire", metavar="D-NNN", help="retire this precedent")
     fp.add_argument("--json", action="store_true", help="print the precedents as JSON")
+    fp = fsub.add_parser("prs"); fp.add_argument("path")
+    fp.add_argument("--json", action="store_true",
+                    help="print the pull requests and main's state as JSON")
+    fp = fsub.add_parser("pr"); fp.add_argument("path"); fp.add_argument("id")
+    fp.add_argument("--open", action="store_true",
+                    help="push the reviewed commit and open its pull request")
+    fp.add_argument("--send-back", dest="send_back", metavar="NOTE",
+                    help="send it back to build with this note (at most 1,000 characters)")
+    fp.add_argument("--since", metavar="TIME",
+                    help="the item's stageSince as you saw it (factory status --json); the "
+                         "action is refused if the item has moved since. Without it the "
+                         "action acts on the item as it is now")
+    fp = fsub.add_parser("clear-door"); fp.add_argument("path"); fp.add_argument("id")
+    fp.add_argument("--since", metavar="TIME",
+                    help="the item's stageSince as you saw it; the door is not cleared if the "
+                         "item has moved since. Without it the action acts on the item as it "
+                         "is now")
     fp = fsub.add_parser("doctor"); fp.add_argument("path")
     fp.add_argument("--probe", action="store_true",
                     help="start one real headless run now to check the login")

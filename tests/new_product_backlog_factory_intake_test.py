@@ -1253,8 +1253,12 @@ class ClearDoorTest(Review):
         core.save(self.path, data)
 
     def clear(self, item_id, cfg=None, since=None):
+        """The callers' two steps: the facts with no lock held, then the
+        write lock once around clear_door."""
+        facts = intake.door_facts(self.path, item_id, cfg or self.cfg)
         with core.write_lock(self.path):
-            return intake.clear_door(self.path, item_id, cfg or self.cfg, NOW, since=since)
+            return intake.clear_door(self.path, item_id, cfg or self.cfg, NOW, since=since,
+                                     facts=facts)
 
     def refused(self, item_id, message, error=core.BacklogError, **kw):
         before = self.path.read_bytes()
@@ -1397,6 +1401,78 @@ class ClearBuildDoorTest(ClearDoorTest):
                                              door={"name": "credentials",
                                                    "matched": "path docs/auth/x.md"}))
         self.assertIn("door", merge.gates(self.item(a), cfg))
+
+    def test_no_git_process_is_started_while_the_write_lock_is_held(self):
+        import fcntl
+        import subprocess
+        a = self.waiting(stage="build", triage=triage_record(scores=dict(ALL_TWOS)))
+        self.set_records(a, build=self.built({"docs/guide.md": "# Guide\n"},
+                                             door={"name": "schema", "matched": "path x.sql"}))
+        started, real = [], subprocess.Popen
+
+        def held():
+            fd = os.open(self.path.parent, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                return False
+            except BlockingIOError:
+                return True
+            finally:
+                os.close(fd)
+
+        def popen(args, *rest, **kw):
+            if os.path.basename(str(args[0])) == "git":
+                started.append(held())
+            return real(args, *rest, **kw)
+
+        with mock.patch.object(subprocess, "Popen", popen):
+            self.clear(a)
+        self.assertTrue(started)                    # door_facts read the build's change
+        self.assertNotIn(True, started)             # and nothing ran under the lock
+        self.assertIsNone(self.item(a)["factory"]["build"]["door"])
+
+    def test_a_build_that_moved_between_the_read_and_the_lock_is_changed(self):
+        a = self.waiting(stage="build", triage=triage_record(scores=dict(ALL_TWOS)))
+        self.set_records(a, build=self.built({"docs/guide.md": "# Guide\n"},
+                                             door={"name": "schema", "matched": "path x.sql"}))
+        facts = intake.door_facts(self.path, a, self.cfg)
+        self.set_records(a, build=self.built({"docs/other.md": "# Other\n"},
+                                             door={"name": "schema", "matched": "path x.sql"}))
+        before = self.path.read_bytes()
+        with core.write_lock(self.path), self.assertRaises(intake.Changed) as caught:
+            intake.clear_door(self.path, a, self.cfg, NOW, facts=facts)
+        self.assertEqual(str(caught.exception), f"{a} was built again since its change was "
+                                                "read; look at it again before you clear its door")
+        self.assertEqual(self.path.read_bytes(), before)
+        # Facts that say no build, for an item that has one now, are the same.
+        with core.write_lock(self.path), self.assertRaises(intake.Changed):
+            intake.clear_door(self.path, a, self.cfg, NOW, facts={"build": None, "paths": []})
+
+    def test_a_built_item_without_facts_is_refused_and_runs_no_git(self):
+        a = self.waiting(stage="build", triage=triage_record(scores=dict(ALL_TWOS)))
+        self.set_records(a, build=self.built({"docs/guide.md": "# Guide\n"},
+                                             door={"name": "schema", "matched": "path x.sql"}))
+        before = self.path.read_bytes()
+        for facts, message in ((None, "what the build changed was not read before the write "
+                                      "lock: nothing was written"),
+                               ({"build": None}, "the door facts are not readable")):
+            with self.subTest(facts=facts), \
+                    mock.patch.object(intake.fgit, "changed") as changed, \
+                    core.write_lock(self.path), self.assertRaises(core.BacklogError) as caught:
+                intake.clear_door(self.path, a, self.cfg, NOW, facts=facts)
+            self.assertIn(f"{a}: {message}", str(caught.exception))
+            changed.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_door_facts_run_no_git_without_a_finished_build(self):
+        a = self.waiting(stage="build", triage=triage_record(scores=dict(ALL_TWOS)))
+        with mock.patch.object(intake.fgit, "changed") as changed:
+            self.assertEqual(intake.door_facts(self.path, a, self.cfg),
+                             {"build": None, "paths": []})
+            self.assertEqual(intake.door_facts(self.path, "BL-999", self.cfg),
+                             {"build": None, "paths": []})
+        changed.assert_not_called()
 
     def test_a_build_record_with_no_door_key_is_a_door(self):
         a = self.waiting(stage="build", triage=triage_record(scores=dict(ALL_TWOS)))

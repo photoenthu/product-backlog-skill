@@ -861,6 +861,9 @@ class RequestOriginTest(_Served):
                 ("PUT", "/api/factory/config", {"config": {}}),
                 ("POST", "/api/factory/decide", {"id": item, "since": "x", "continue": True}),
                 ("POST", "/api/factory/precedents/retire", {"id": "D-001"}),
+                ("POST", "/api/factory/pr", {"id": item, "since": "x", "action": "send-back",
+                                             "note": "x"}),
+                ("POST", "/api/factory/clear-door", {"id": item, "since": "x"}),
                 ("POST", "/api/factory/stop", {})):
             status, _ = self.raw(method, route, body, evil)
             self.assertEqual(status, 403, (method, route))
@@ -1642,6 +1645,432 @@ class DecisionCommitTest(_Waiting):
                           "docs/backlog/product-backlog.json"])
         self.assertEqual(self.git("status", "--porcelain").strip(), "")
 
+
+# ------------------------------------------------------ pull requests ----
+#
+# POST /api/factory/pr and POST /api/factory/clear-door. No test runs the
+# real gh or reaches GitHub: gh is a fake (support.planned_gh, named by
+# BACKLOG_FACTORY_GH_BINARY), the remote is a local bare repository
+# (support.git_project), and its GitHub name comes from patching
+# factory_git.remote_slug in this process, where the server runs.
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
+import factory_git  # noqa: E402
+import factory_intake  # noqa: E402
+import factory_merge  # noqa: E402
+from support import (fixture_git, gh_calls, git_project, planned_gh,  # noqa: E402
+                     plumbed_commit, temporary_work_dir)
+
+C1, C2, C3 = "1" * 40, "2" * 40, "3" * 40
+PR_BRANCH = "factory/BL-001-add-the-guide"
+PR_URL = "https://github.com/o/r/pull/5"
+AT_MERGE = "2026-12-22T09:40:00Z"
+DOOR_SINCE = "2026-12-21T10:00:00Z"
+
+
+def _build_record(base, head, **over):
+    return dict({"at": "2026-12-22T08:00:00Z", "run": "r-build", "outcome": "built",
+                 "model": "sonnet", "complexity": "simple", "branch": PR_BRANCH, "base": base,
+                 "head": head, "files": 1, "lines": 1, "binary": 0, "classes": ["docs"],
+                 "summary": "Added the guide.", "choices": [], "followUps": [], "door": None,
+                 "testsChanged": [], "triedToPush": False, "denials": 0}, **over)
+
+
+def _merge_object(head=C2, base=C1, pr=None):
+    return {"stage": "merge", "stageSince": AT_MERGE, "attempts": {},
+            "triage": {"at": "2026-12-21T10:00:00Z", "run": "r-triage", "route": "hands-off",
+                       "door": None},
+            "build": _build_record(base, head),
+            "verify": {"at": "2026-12-22T09:00:00Z", "run": "r-verify", "head": head,
+                       "passed": True, "sandbox": "off",
+                       "commands": [{"name": "tests", "exit": 0, "seconds": 0.1}]},
+            "reviewed": {"at": "2026-12-22T09:30:00Z", "run": "r-review", "head": head,
+                         "model": "opus", "verdict": "pass", "reason": "It does what it asks."},
+            "pr": pr or {"state": "local", "since": AT_MERGE, "branch": PR_BRANCH}}
+
+
+def _door_object(stage="build", **records):
+    obj = {"stage": stage, "stageSince": DOOR_SINCE, "attempts": {},
+           "triage": {"at": DOOR_SINCE, "run": "r-triage",
+                      "door": {"name": "money", "matched": 'word "invoice" in the name'},
+                      "route": "operator-merges", "confirmedBy": None, "evaluated": True,
+                      "questions": [], "scores": {"selfContained": 2, "narrow": 2,
+                                                  "unambiguous": 2, "checkable": 2}}}
+    obj.update(records)
+    return obj
+
+
+class _PullRequestRoutes(_Served):
+    def prepare(self):
+        self.committer = _NotingCommitter()
+
+    def raw(self, route, body, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=30)
+        try:
+            data = body if isinstance(body, bytes) else json.dumps(body).encode()
+            conn.request("POST", route, body=data,
+                         headers=dict({"Content-Type": "application/json"}, **(headers or {})))
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read().decode() or "null")
+        finally:
+            conn.close()
+
+    def put(self, name, obj):
+        data = core.load(self.path)
+        item = core.add_item(data, name=name, description="A change.")
+        core.set_factory(data, item["id"], obj)
+        core.save(self.path, data)
+        return item["id"]
+
+    def row(self, item_id):
+        return core.get_item(core.load(self.path), item_id)
+
+    def lock_seen_by_status(self):
+        """Patch the server's factory.status to record whether either write
+        lock was held when it ran; returns the list it fills."""
+        seen, real = [], factory.status
+
+        def status(*args, **kw):
+            seen.append((self.committer.lock.locked(), _flock_held(self.path.parent)))
+            return real(*args, **kw)
+
+        patcher = mock.patch.object(server.factory, "status", status)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return seen
+
+
+class FactoryPrRouteTest(_PullRequestRoutes):
+    """POST /api/factory/pr {id, since, action: open | send-back, note?}."""
+
+    def setUp(self):
+        super().setUp()
+        self.a = self.put("Add the guide", _merge_object())
+
+    def test_send_back_returns_the_status_and_notes_the_line(self):
+        seen = self.lock_seen_by_status()
+        status, body = self.raw("/api/factory/pr", {"id": self.a, "since": AT_MERGE,
+                                                    "action": "send-back",
+                                                    "note": "Use the README's tone."})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(sorted(k for k in body if k != "settled"), STATUS_KEYS)
+        self.assertEqual(body["settled"], {"item": self.a, "action": "send-back",
+                                           "line": f"factory: {self.a} sent back to build"})
+        self.assertEqual(body["board"]["build"][0]["id"], self.a)
+        obj = self.row(self.a)["factory"]
+        self.assertEqual((obj["stage"], obj["rework"]["evidence"]),
+                         ("build", "Use the README's tone."))
+        self.assertEqual(self.committer.lines, [f"factory: {self.a} sent back to build"])
+        self.assertEqual(seen, [(False, False)])
+        event = factory_events.recent(self.path, 1)[0]
+        self.assertEqual((event["type"], event["item"], event["by"]),
+                         ("pr-sent-back", self.a, "editor"))
+
+    def test_a_bad_body_is_a_400_that_takes_no_lock(self):
+        before = self.path.read_bytes()
+        a = self.a
+        cases = [
+            (b"not json", "not valid JSON"),
+            ({"since": AT_MERGE, "action": "open"}, "id must be a non-empty string"),
+            ({"id": 7, "since": AT_MERGE, "action": "open"}, "id must be a non-empty string"),
+            ({"id": a, "action": "open"}, "since must be a string"),
+            ({"id": a, "since": None, "action": "open"}, "since must be a string"),
+            ({"id": a, "since": 5, "action": "open"}, "since must be a string"),
+            ({"id": a, "since": AT_MERGE}, "action must be open or send-back"),
+            ({"id": a, "since": AT_MERGE, "action": "merge"}, "action must be open or send-back"),
+            ({"id": a, "since": AT_MERGE, "action": "send-back"}, "a send-back needs a note"),
+            ({"id": a, "since": AT_MERGE, "action": "send-back", "note": 5},
+             "note must be a string"),
+            ({"id": a, "since": AT_MERGE, "action": "send-back", "note": "x" * 1001},
+             "note: must be at most 1000 characters, not 1001"),
+            ({"id": a, "since": AT_MERGE, "action": "send-back", "note": " "},
+             "note: must not be empty"),
+            ({"id": a, "since": AT_MERGE, "action": "open", "note": "x"},
+             "note goes only with send-back"),
+            ({"id": a, "since": AT_MERGE, "action": "open", "force": True},
+             "unknown field: force"),
+        ]
+        with core.write_lock(self.path):            # a bad body never waits for it
+            for body, message in cases:
+                with self.subTest(body=body):
+                    status, answer = self.raw("/api/factory/pr", body)
+                    self.assertEqual(status, 400, answer)
+                    self.assertIn(message, answer["error"])
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.committer.lines, [])
+
+    def test_a_since_that_is_not_the_items_is_a_409_that_writes_nothing(self):
+        before = self.path.read_bytes()
+        for body in ({"id": self.a, "since": "2026-12-01T00:00:00Z", "action": "send-back",
+                      "note": "x"},
+                     {"id": self.a, "since": "", "action": "open"}):
+            with self.subTest(body=body):
+                status, answer = self.raw("/api/factory/pr", body)
+                self.assertEqual(status, 409, answer)
+                self.assertTrue(answer["error"].startswith(
+                    f"{self.a} changed since you looked (it is now at merge since {AT_MERGE})"),
+                    answer)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.committer.lines, [])
+
+    def test_a_refusal_is_a_400_with_its_text(self):
+        b = self.put("Not at merge", _door_object())
+        for body, message in (
+                ({"id": b, "since": DOOR_SINCE, "action": "send-back", "note": "x"},
+                 f"{b} is at build: only an item at merge is sent back to build"),
+                ({"id": b, "since": DOOR_SINCE, "action": "open"},
+                 f"{b} is at build, not at merge: nothing is pushed"),
+                ({"id": "BL-999", "since": AT_MERGE, "action": "open"}, "BL-999")):
+            with self.subTest(body=body):
+                status, answer = self.raw("/api/factory/pr", body)
+                self.assertEqual(status, 400, answer)
+                self.assertIn(message, answer["error"])
+        self.assertEqual(self.committer.lines, [])
+
+    def test_a_cross_site_origin_is_refused(self):
+        before = self.path.read_bytes()
+        status, body = self.raw("/api/factory/pr", {"id": self.a, "since": AT_MERGE,
+                                                    "action": "send-back", "note": "x"},
+                                {"Origin": "http://evil.example"})
+        self.assertEqual((status, body), (403, {"error": "cross-site request refused"}))
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_the_write_lock_is_taken_once(self):
+        taken, real = [], core.write_lock
+
+        def counting(path):
+            taken.append(path)
+            return real(path)
+
+        with mock.patch.object(core, "write_lock", counting):
+            status, body = self.raw("/api/factory/pr", {"id": self.a, "since": AT_MERGE,
+                                                        "action": "send-back", "note": "x"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(len(taken), 1)
+
+    def test_any_other_failure_is_answered(self):
+        with mock.patch.object(server.factory_merge, "send_back", side_effect=KeyError("pr")):
+            status, body = self.raw("/api/factory/pr", {"id": self.a, "since": AT_MERGE,
+                                                        "action": "send-back", "note": "x"})
+        self.assertEqual(status, 500)
+        self.assertIn("KeyError", body["error"])
+        self.assertEqual(self.committer.lines, [])
+
+
+class FactoryClearDoorRouteTest(_PullRequestRoutes):
+    """POST /api/factory/clear-door {id, since}."""
+
+    def test_it_clears_and_returns_the_status(self):
+        a = self.put("Export the weekly report", _door_object())
+        seen = self.lock_seen_by_status()
+        status, body = self.raw("/api/factory/clear-door", {"id": a, "since": DOOR_SINCE})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(sorted(k for k in body if k != "settled"), STATUS_KEYS)
+        self.assertEqual(body["settled"], {"item": a, "action": "clear-door",
+                                           "line": f"factory: {a} door cleared"})
+        self.assertIsNone(self.row(a)["factory"]["triage"]["door"])
+        self.assertEqual(self.committer.lines, [f"factory: {a} door cleared"])
+        self.assertEqual(seen, [(False, False)])
+        event = factory_events.recent(self.path, 1)[0]
+        self.assertEqual((event["type"], event["door"], event["by"]),
+                         ("door-cleared", "money", "editor"))
+
+    def test_a_missing_or_stale_since(self):
+        a = self.put("Export the weekly report", _door_object())
+        before = self.path.read_bytes()
+        with core.write_lock(self.path):            # a bad body never waits for it
+            for body, message in ((b"[]", "request body must be a JSON object"),
+                                  ({"id": a}, "since must be a string"),
+                                  ({"id": a, "since": None}, "since must be a string"),
+                                  ({"since": DOOR_SINCE}, "id must be a non-empty string"),
+                                  ({"id": a, "since": DOOR_SINCE, "door": "money"},
+                                   "unknown field: door")):
+                with self.subTest(body=body):
+                    status, answer = self.raw("/api/factory/clear-door", body)
+                    self.assertEqual(status, 400, answer)
+                    self.assertIn(message, answer["error"])
+        status, answer = self.raw("/api/factory/clear-door",
+                                  {"id": a, "since": "2026-12-01T00:00:00Z"})
+        self.assertEqual(status, 409, answer)
+        self.assertIn(f"{a} changed since you looked", answer["error"])
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.committer.lines, [])
+
+    def test_refused_while_the_check_still_finds_a_door(self):
+        a = self.put("Export the invoice report", _door_object())
+        status, body = self.raw("/api/factory/clear-door", {"id": a, "since": DOOR_SINCE})
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"], f"{a}: the door check still finds money on this item: "
+                                        "change the item or the project's oneWayDoors first")
+        self.assertEqual(self.committer.lines, [])
+
+    def test_a_cross_site_origin_is_refused(self):
+        a = self.put("Export the weekly report", _door_object())
+        before = self.path.read_bytes()
+        status, body = self.raw("/api/factory/clear-door", {"id": a, "since": DOOR_SINCE},
+                                {"Origin": "http://evil.example"})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_the_write_lock_is_taken_once(self):
+        a = self.put("Export the weekly report", _door_object())
+        taken, real = [], core.write_lock
+
+        def counting(path):
+            taken.append(path)
+            return real(path)
+
+        with mock.patch.object(core, "write_lock", counting):
+            status, body = self.raw("/api/factory/clear-door", {"id": a, "since": DOOR_SINCE})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(len(taken), 1)
+
+    def test_what_the_build_changed_is_read_before_the_lock(self):
+        a = self.put("Export the weekly report", _door_object(
+            stage="merge", build=_build_record(C1, C3, door={"name": "schema",
+                                                            "matched": "path db/1.sql"}),
+            pr={"state": "local", "since": DOOR_SINCE, "branch": PR_BRANCH}))
+        seen = []
+
+        def changed(root, base, head):
+            seen.append((self.committer.lock.locked(), _flock_held(self.path.parent)))
+            return [{"path": "docs/guide.md", "status": "A", "old": None}]
+
+        with mock.patch.object(factory_git, "changed", changed):
+            status, body = self.raw("/api/factory/clear-door", {"id": a, "since": DOOR_SINCE})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(seen, [(False, False)])
+        self.assertIsNone(self.row(a)["factory"]["build"]["door"])
+
+    def test_a_build_that_moved_between_the_read_and_the_lock_is_a_409(self):
+        a = self.put("Export the weekly report", _door_object(
+            stage="merge", build=_build_record(C1, C3, door={"name": "schema",
+                                                            "matched": "path db/1.sql"}),
+            pr={"state": "local", "since": DOOR_SINCE, "branch": PR_BRANCH}))
+        real = factory_intake.door_facts
+
+        def read_then_rebuild(*args, **kw):
+            facts = real(*args, **kw)
+            data = core.load(self.path)             # a rebuild lands in between
+            obj = core.get_item(data, a)["factory"]
+            core.set_factory(data, a, dict(obj, build=dict(obj["build"], head=C2)))
+            core.save(self.path, data)
+            return facts
+
+        with mock.patch.object(factory_git, "changed",
+                               return_value=[{"path": "docs/guide.md", "status": "A",
+                                              "old": None}]) as changed, \
+                mock.patch.object(server.factory_intake, "door_facts", read_then_rebuild):
+            status, body = self.raw("/api/factory/clear-door", {"id": a, "since": DOOR_SINCE})
+        self.assertEqual(status, 409, body)
+        self.assertEqual(body["error"], f"{a} was built again since its change was read; look "
+                                        "at it again before you clear its door")
+        self.assertEqual(changed.call_count, 1)     # door_facts' read only: none in the lock
+        self.assertIsNotNone(self.row(a)["factory"]["build"]["door"])
+        self.assertEqual(self.committer.lines, [])
+
+
+class FactoryPrOpenRouteTest(_PullRequestRoutes):
+    """POST /api/factory/pr with action open, in a git project whose remote is
+    a local bare repository: the push and gh run before writing(); only the
+    record is written inside it."""
+
+    def setUp(self):
+        temporary_work_dir(self)
+        p = git_project(self)
+        self.project = p
+        super().setUp()
+        slug = mock.patch.object(factory_git, "remote_slug", return_value="o/r")
+        slug.start()
+        self.addCleanup(slug.stop)
+        root = p["root"]
+        base = fixture_git(root, "rev-parse", "main").strip()
+        self.head = plumbed_commit(root, base, {"docs/guide.md": "# Guide\n"},
+                                   message="BL-001: Add the guide")
+        fixture_git(root, "branch", PR_BRANCH, self.head)
+        self.a = self.put("Add the guide", _merge_object(head=self.head, base=base))
+        self.opening = {"pr list": [{"out": "[]"}, {"out": json.dumps(
+            [{"number": 5, "url": PR_URL, "isCrossRepository": False}])}],
+            "pr create": {"out": PR_URL + "\n"}}
+
+    def prepare(self):
+        # The served backlog is the git project's, not _Served's own.
+        super().prepare()
+        self.path = self.project["backlog"]
+        self.root = self.project["root"]
+
+    def test_it_pushes_opens_and_records_the_pull_request(self):
+        log = planned_gh(self, self.opening, self.path.parent)
+        seen = self.lock_seen_by_status()
+        status, body = self.raw("/api/factory/pr", {"id": self.a, "since": AT_MERGE,
+                                                    "action": "open"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["settled"], {"item": self.a, "action": "open",
+                                           "line": f"factory: {self.a} pull request #5 opened"})
+        calls = gh_calls(log)
+        self.assertEqual([c["key"] for c in calls], ["pr list", "pr create", "pr list"])
+        self.assertTrue(all(c["lockFree"] for c in calls), calls)
+        pr = self.row(self.a)["factory"]["pr"]
+        self.assertEqual((pr["state"], pr["number"], pr["head"]), ("open", 5, self.head))
+        self.assertEqual(body["prs"][0]["number"], 5)
+        self.assertEqual(self.committer.lines, [f"factory: {self.a} pull request #5 opened"])
+        self.assertEqual(seen, [(False, False)])
+        event = factory_events.recent(self.path, 1)[0]
+        self.assertEqual((event["type"], event["by"]), ("pr-opened", "editor"))
+
+    def test_the_write_lock_is_not_held_while_gh_runs(self):
+        planned_gh(self, self.opening, self.path.parent)
+        held = []
+        real = factory_merge.push_and_open
+
+        def watched(*args, **kw):
+            held.append((self.committer.lock.locked(), _flock_held(self.path.parent)))
+            return real(*args, **kw)
+
+        taken, real_lock = [], core.write_lock
+
+        def counting(path):
+            taken.append(path)
+            return real_lock(path)
+
+        with mock.patch.object(factory_merge, "push_and_open", watched), \
+                mock.patch.object(core, "write_lock", counting):
+            status, body = self.raw("/api/factory/pr", {"id": self.a, "since": AT_MERGE,
+                                                        "action": "open"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(held, [(False, False)])
+        self.assertEqual(len(taken), 1)
+
+    def test_a_gh_that_fails_is_a_400_and_writes_nothing(self):
+        planned_gh(self, {"pr list": {"err": "HTTP 502: Bad Gateway\n", "code": 1}},
+                   self.path.parent)
+        before = self.path.read_bytes()
+        status, body = self.raw("/api/factory/pr", {"id": self.a, "since": AT_MERGE,
+                                                    "action": "open"})
+        self.assertEqual((status, body), (400, {"error": "BL-001: HTTP 502: Bad Gateway"}))
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.committer.lines, [])
+
+    def test_an_item_that_moves_during_the_push_is_a_409(self):
+        planned_gh(self, self.opening, self.path.parent)
+        real = factory_merge.open_pr
+
+        def open_then_move(*args, **kw):
+            facts = real(*args, **kw)
+            data = core.load(self.path)
+            core.set_factory(data, self.a, dict(self.row(self.a)["factory"],
+                                                stageSince="2026-12-22T09:59:00Z"))
+            core.save(self.path, data)
+            return facts
+
+        with mock.patch.object(factory_merge, "open_pr", open_then_move):
+            status, body = self.raw("/api/factory/pr", {"id": self.a, "since": AT_MERGE,
+                                                        "action": "open"})
+        self.assertEqual(status, 409, body)
+        self.assertEqual(body["error"], f"{self.a}: pull request #5 is open on GitHub "
+                                        f"({PR_URL}), but {self.a} has moved since: nothing "
+                                        "was written")
+        self.assertEqual(self.committer.lines, [])
 
 
 class RunServerRegistryTest(unittest.TestCase):

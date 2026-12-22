@@ -60,6 +60,19 @@ Routes:
                                    continue), stage, summary}
   POST   /api/factory/precedents/retire -> retire a precedent (body: {id: D-NNN});
                                    the status, plus retired: the id
+  POST   /api/factory/pr        -> the operator's action on a pull request at
+                                   merge (body: {id, since, action: open|send-back,
+                                   note (send-back only)}); open pushes and opens
+                                   it before the write lock is taken and only
+                                   records it inside; 409 when the item has moved
+                                   since; the status, plus settled: {item, action,
+                                   line}
+  POST   /api/factory/clear-door -> remove a recorded door today's door check
+                                   no longer finds (body: {id, since}); what the
+                                   build changed is read before the write lock;
+                                   409 when the item has moved or was built again
+                                   since; the status, plus settled: {item, action:
+                                   "clear-door", line}
 
 Only requests addressed to localhost are answered (the Host header must be
 127.0.0.1, localhost or [::1]), and a write that carries an Origin header must
@@ -92,6 +105,8 @@ import factory
 import factory_decisions
 import factory_events
 import factory_intake
+import factory_merge
+import factory_stages
 import factory_store
 import prioritize
 
@@ -243,6 +258,48 @@ def decide_args(body: dict) -> dict:
         raise core.BacklogError(DECIDE_FORMS)
     return dict(out, form="answer", decision=decision, option=option,
                 change="change" in body)
+
+
+PR_FIELDS = ("id", "since", "action", "note")
+PR_ACTIONS = ("open", "send-back")
+
+
+def _id_and_since(body: dict, fields) -> tuple:
+    """The `id` and `since` every pull-request action names, both required,
+    after refusing any field not in `fields`."""
+    for key in body:
+        if key not in fields:
+            raise core.BacklogError(f"unknown field: {key}")
+    item_id = body.get("id")
+    if not (isinstance(item_id, str) and item_id):
+        raise core.BacklogError("id must be a non-empty string")
+    since = body.get("since")
+    if not isinstance(since, str):
+        raise core.BacklogError("since must be a string: the stageSince of the item as "
+                                "you saw it")
+    return item_id, since
+
+
+def pr_args(body: dict) -> dict:
+    """What POST /api/factory/pr asks for, from a request body, with every
+    type checked and the note held to the send-back's own rule
+    (factory_stages.operator_line, as factory_merge.send_back holds it), so
+    a bad body is refused before any lock and any network call."""
+    item_id, since = _id_and_since(body, PR_FIELDS)
+    action = body.get("action")
+    if not (isinstance(action, str) and action in PR_ACTIONS):
+        raise core.BacklogError("action must be open or send-back")
+    note = body.get("note")
+    if action == "open":
+        if "note" in body:
+            raise core.BacklogError("note goes only with send-back")
+    elif note is None:
+        raise core.BacklogError("a send-back needs a note")
+    elif not isinstance(note, str):
+        raise core.BacklogError("note must be a string")
+    else:
+        note = factory_stages.operator_line("note", note, core.SEND_BACK_NOTE_MAX)
+    return {"item_id": item_id, "since": since, "action": action, "note": note}
 
 
 def settle(backlog_path, args: dict, now) -> dict:
@@ -528,6 +585,10 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 return self._post_factory_decide()
             if route == "/api/factory/precedents/retire":
                 return self._post_precedent_retire()
+            if route == "/api/factory/pr":
+                return self._post_factory_pr()
+            if route == "/api/factory/clear-door":
+                return self._post_factory_clear_door()
             handlers = {
                 "/api/items": self._post_item,
                 "/api/prioritize/decide": self._post_decide,
@@ -667,6 +728,72 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 self._send_json(400, {"error": str(e)})
             except Exception as e:      # any other failure is answered, not dropped
                 self._send_json(500, {"error": f"the retire failed: {e!r}"})
+
+        def _events(self, result: dict) -> None:
+            """Write an action's events (by the editor), after the lock. The
+            log is not worth failing a saved row for."""
+            try:
+                for kind, fields in result.get("events") or []:
+                    factory_events.append(path, kind, by="editor", **fields)
+            except OSError:
+                pass
+
+        def _answer_settled(self, result: dict, action: str) -> None:
+            # After the lock: the status may spend seconds on git.
+            status = factory.status(path)
+            status["settled"] = {"item": result["item"], "action": action,
+                                 "line": result["line"]}
+            self._send_json(200, status)
+
+        def _post_factory_pr(self):
+            try:
+                args = pr_args(self._read_body())       # before any lock
+                item_id, since, now = args["item_id"], args["since"], factory_store.now_utc()
+                if args["action"] == "open":
+                    cfg = factory_store.load_config(path)
+                    # The push and gh: the network, before writing().
+                    facts = factory_merge.open_pr(path, item_id, cfg, since=since)
+                    with writing():
+                        try:
+                            result = factory_merge.record_open(path, item_id, facts, now, since)
+                        except factory_intake.Changed as e:
+                            raise factory_intake.Changed(
+                                f"{item_id}: pull request #{facts['number']} is open on "
+                                f"GitHub ({facts['url']}), but {e}") from None
+                        self._note(result["line"])
+                else:
+                    with writing():
+                        result = factory_merge.send_back(path, item_id, args["note"], now,
+                                                         since=since)
+                        self._note(result["line"])
+                self._events(result)
+                self._answer_settled(result, args["action"])
+            except factory_intake.Changed as e:
+                self._send_json(409, {"error": str(e)})
+            except (core.BacklogError, OSError) as e:
+                self._send_json(400, {"error": str(e)})
+            except Exception as e:      # any other failure is answered, not dropped
+                self._send_json(500, {"error": f"the pull request action failed: {e!r}"})
+
+        def _post_factory_clear_door(self):
+            try:
+                item_id, since = _id_and_since(self._read_body(), ("id", "since"))
+                cfg = factory_store.load_config(path)
+                # What the build changed, from git: before writing(), which runs none.
+                facts = factory_intake.door_facts(path, item_id, cfg)
+                with writing():
+                    result = factory_intake.clear_door(path, item_id, cfg,
+                                                       factory_store.now_utc(), since=since,
+                                                       facts=facts)
+                    self._note(result["line"])
+                self._events(result)
+                self._answer_settled(result, "clear-door")
+            except factory_intake.Changed as e:
+                self._send_json(409, {"error": str(e)})
+            except (core.BacklogError, OSError) as e:
+                self._send_json(400, {"error": str(e)})
+            except Exception as e:      # any other failure is answered, not dropped
+                self._send_json(500, {"error": f"the door could not be cleared: {e!r}"})
 
         def _add_kwargs(self, body: dict) -> dict:
             kwargs = self._kwargs_from_body(body)
