@@ -1970,6 +1970,65 @@ class StepWatchTest(Project):
         self.assertEqual([e[0] for e in out["events"]], ["merge-failed"])
         self.assertEqual(self.state["mergeError"]["since"], at(NOW + timedelta(minutes=10)))
 
+    def fault_then(self, gone):
+        """A fault is recorded with BL-001 waiting; then `gone` takes it out of
+        merge, and nothing else waits."""
+        self.fake({"pr view": self.failing("error connecting to api.github.com")})
+        self.step(NOW)
+        self.assertIsNotNone(self.state["mergeError"])
+        gone()
+
+    def shipped_by_hand(self):
+        data = core.load(self.backlog)
+        core.edit_item(data, "BL-001", status="shipped")
+        core.save(self.backlog, data)
+
+    def cleared_at_once(self, gone):
+        import factory_notify as notify
+        self.fault_then(gone)
+        before = len(self.calls())
+        self.step(NOW + timedelta(minutes=10))
+        self.assertEqual(len(self.calls()), before)      # nothing was asked
+        self.assertIsNone(self.state["mergeError"])
+        like = notify.status_like({"items": []}, self.cfg, self.state, "proj")
+        self.assertNotIn("failing", notify.digest_text("proj", like, [], "full"))
+
+    def test_a_fault_whose_item_was_shipped_by_hand_is_cleared(self):
+        self.cleared_at_once(self.shipped_by_hand)
+
+    def test_a_fault_whose_item_left_is_cleared(self):
+        self.cleared_at_once(lambda: factory.leave(self.backlog, "BL-001", NOW))
+
+    def test_main_behind_still_has_something_to_ask(self):
+        self.fault_then(self.shipped_by_hand)
+        self.state["mainBehind"] = {"by": None, "since": at(NOW), "reason": "a fetch failed"}
+        self.step(NOW + timedelta(minutes=10))
+        self.assertIsNotNone(self.state["mergeError"])              # the fetch answered: one clean step
+        self.assertEqual(self.state["mergeError"]["clean"], 1)
+
+    def test_a_blackout_or_a_stop_keeps_the_fault(self):
+        self.fault_then(self.shipped_by_hand)
+        cfg = copy.deepcopy(self.cfg)
+        cfg["blackout"] = [{"days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+                            "start": "00:00", "end": "23:59", "tz": "UTC"}]
+        self.step(NOW + timedelta(minutes=10), cfg=cfg)
+        self.assertIsNotNone(self.state["mergeError"])
+        store.set_stop(self.backlog, "test", NOW)
+        self.step(NOW + timedelta(minutes=20))
+        self.assertIsNotNone(self.state["mergeError"])
+
+    def test_a_fault_after_an_idle_clear_is_a_new_fault(self):
+        self.fault_then(self.shipped_by_hand)
+        self.step(NOW + timedelta(minutes=10))
+        self.assertIsNone(self.state["mergeError"])
+        data = core.load(self.backlog)
+        core.edit_item(data, "BL-001", status="pending")
+        core.save(self.backlog, data)
+        self.set_row(pr=open_pr(head=self.head))
+        out = self.step(NOW + timedelta(minutes=20))
+        self.assertEqual([e[0] for e in out["events"]], ["merge-failed"])
+        self.assertEqual(self.state["mergeError"]["since"], at(NOW + timedelta(minutes=20)))
+
     def test_nothing_in_a_blackout_window(self):
         cfg = config(merge_mode="on")
         cfg["blackout"] = [{"days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],

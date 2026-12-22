@@ -50,10 +50,11 @@ an attempt. Any other git or gh failure belongs to its item: the item is
 left as it is, the reason is recorded the same way, and the step goes on
 with the next item. mergeError is one fault for as long as it is the same
 kind (fault_kind: its text without request ids, numbers and ports), with
-one merge-failed event when a new one begins, and it is cleared only after
-CLEAN_STEPS steps in a row that reached GitHub and met no failure (a step
-that made no call counts for nothing), so a fault that comes and goes is
-told once (note_failure).
+one merge-failed event when a new one begins, and it is cleared after
+CLEAN_STEPS steps in a row that reached GitHub and met no failure, or at
+once by a step that had nothing to ask of GitHub or the remote (no item
+waiting, main not behind); a step with work that made no call counts for
+nothing, so a fault that comes and goes is told once (note_failure).
 
 This module must not import factory.py at load (factory.py imports it); it
 takes _entered, _merged and _parked from it inside the functions that need
@@ -1213,17 +1214,23 @@ def fault_kind(reason) -> str:
     return " ".join(_VOLATILE.sub(" ", str(reason)).lower().split())
 
 
-def note_failure(state, reason, now, reached=True) -> list:
+def note_failure(state, reason, now, reached=True, idle=False) -> list:
     """Record a step's outcome in state["mergeError"] ({"reason", "since",
     "clean"}). A failure (`reason`) of the kind the record holds
     (fault_kind) keeps its `since`, shows the latest reason and sets
     `clean` to 0; a failure of another kind, or the first, starts a new
     record (since now) and returns its merge-failed event. A step with no
-    failure (`reason` None) that `reached` GitHub adds one to `clean`, and
-    the record is cleared at CLEAN_STEPS; one that made no call changes
-    nothing. Returns the events to write."""
+    failure (`reason` None) that was `idle` (it had nothing to ask of GitHub
+    or the remote: no item waiting and main not behind) clears the record
+    at once: nothing is left for the fault to hold up. One that `reached`
+    GitHub adds one to `clean`, and the record is cleared at CLEAN_STEPS;
+    one that had work and made no call changes nothing. Returns the events
+    to write."""
     previous = state.get("mergeError")
     previous = previous if isinstance(previous, dict) else None
+    if reason is None and idle:
+        state["mergeError"] = None
+        return []
     if reason is None:
         if previous is None or not reached:
             return []
@@ -1689,6 +1696,9 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
     waiting = sorted((item for item in data["items"] if _at_merge(item) or _away(item)),
                      key=lambda item: (str(item["factory"].get("stageSince") or ""),
                                        item["id"]))[:STEP_ITEMS]
+    # Nothing to ask of GitHub or the remote, decided before any call: no
+    # item waiting (so nothing can ship) and main not behind (no fetch).
+    idle = not waiting and not state.get("mainBehind")
     step = _Step(path, cfg, state, now, out)
     failure, stopped = None, False
     try:
@@ -1712,5 +1722,5 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
         failure = _sync(step.root, cfg, state, now, out, step.shipped, step)
     out["events"].extend(note_failure(
         state, failure or (step.problems[0] if step.problems else None), now,
-        reached=step.reached))
+        reached=step.reached, idle=idle))
     return out

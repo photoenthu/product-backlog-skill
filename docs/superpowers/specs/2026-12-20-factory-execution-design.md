@@ -882,9 +882,10 @@ text above, the item holds.
 37. **A merge fault is told once, and again in the morning.** `mergeError` is one fault for
     as long as it is the same kind: its text with every word that holds a digit (a request
     id, a port, a count) and every long hexadecimal run left out (`fault_kind`). The record
-    keeps its `since` and shows the latest text. It is cleared only after two steps in a row
-    that reached GitHub and met no failure; a step that made no call counts for nothing. So
-    a fault that comes and goes is one alert. The digest names a standing merge fault and a
+    keeps its `since` and shows the latest text. It is cleared after two steps in a row that
+    reached GitHub and met no failure, or at once by a step that had nothing to ask of
+    GitHub or the remote (no item waiting, main not behind); a step with work that made no
+    call counts for nothing. So a fault that comes and goes is one alert. The digest names a standing merge fault and a
     standing commit failure first in "Needs you", after an operator hold, so one first seen
     in quiet hours (whose alert is then marked as said) is told in the morning.
 38. **The digest keeps what matters most.** Its "Needs you" order is the hold, the faults,
