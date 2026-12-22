@@ -377,11 +377,11 @@ class DigestTextTest(unittest.TestCase):
         self.assertEqual(text, "\n".join([
             "proj: daily digest.",
             "Needs you:",
+            "- The factory is held: overage.",
             "- BL-012 Export: 2 open decisions.",
             "- BL-013 Continue me: waiting for Continue.",
             "- BL-014 Review me: a review card waits.",
             "- BL-015 Stuck: parked.",
-            "- The factory is held: overage.",
             "Done in the last 24 hours:",
             "- Runs: 2.",
             "- BL-020: groom to triage.",
@@ -414,9 +414,9 @@ class DigestTextTest(unittest.TestCase):
             "Daily digest.",
             "Needs you: 2 open decisions, 1 waiting for Continue, 1 review card, 1 parked, "
             "1 operator hold, 0 pull requests to merge, 0 to push, 0 to look at.",
-            "Last 24 hours: 2 runs, 1 advanced, 1 shipped, 0 merged by the factory, "
-            "0 merged by you, 0 sent back to build, 0 pull requests closed, 0 left with a "
-            "pull request or branch.",
+            "Last 24 hours: 2 runs, 1 advanced, 1 shipped (0 merged by the factory, 0 by you), "
+            "0 sent back to build, 0 pull requests closed, 0 left with a pull request or "
+            "branch.",
             "In place of asking: 3 assumed, 2 settled by default or precedent."]))
         for name in ("Export", "BL-0", "proj"):
             self.assertNotIn(name, text)
@@ -1289,7 +1289,8 @@ class PathTest(unittest.TestCase):
                 "C:/x", "file:///Users/me/x"]
         for text in kept:
             with self.subTest(text=text):
-                self.assertEqual(notify.plain(text, 200), text)
+                # An address is no path (its link is broken apart: LinkTest).
+                self.assertEqual(notify.plain(text, 200, keep_links=True), text)
         cut = {"(/Users/me/x/y.json)": f"({ELLIPSIS}/y.json)",
                "Read /Users/me/x.": f"Read {ELLIPSIS}/x.",
                '"~/notes/plan.txt",': f'"{ELLIPSIS}/plan.txt",',
@@ -1417,7 +1418,7 @@ class ThirdFixTest(Sending):
                 self.assertEqual(notify.plain(text, 200), shown)
         for text in ("a=b/c/d", "https://x.example/s?q=/a/b/c", "`scripts/x.py`"):
             with self.subTest(text=text):
-                self.assertEqual(notify.plain(text, 200), text)
+                self.assertEqual(notify.plain(text, 200, keep_links=True), text)
 
     def test_a_home_folder_shows_no_account_name(self):
         cut = {"/Users/alice": ELLIPSIS, "/home/alice": ELLIPSIS,
@@ -1744,9 +1745,9 @@ class PullRequestAlertTest(unittest.TestCase):
         self.assertEqual(list(pr_alerts([at_merge(pr=bare)])), [f"pr:BL-001:{SINCE}"])
 
     def test_the_address_line_survives_plain_and_a_bad_one_is_left_out(self):
-        self.assertEqual(notify.plain(PR_URL, core.URL_MAX), PR_URL)
+        self.assertEqual(notify.plain(PR_URL, core.URL_MAX, keep_links=True), PR_URL)
         long = "https://github.com/" + "o" * 120 + "/" + "r" * 120 + "/pull/123456789"
-        self.assertEqual(notify.plain(long, core.URL_MAX), long)
+        self.assertEqual(notify.plain(long, core.URL_MAX, keep_links=True), long)
         row = at_merge(pr=opened_pr(number=123456789, url=long))
         self.assertEqual(pr_alerts([row])[self.KEY].split("\n")[1], long)
         for bad in ("javascript:alert(1)", "https://evil.example/o/r/pull/5",
@@ -1918,13 +1919,13 @@ class PullRequestDigestTest(unittest.TestCase):
             "commit.",
             "Done in the last 24 hours:",
             "- Runs: 0.",
-            "- BL-030: merged by the factory.",
-            "- BL-031: merged by you.",
+            "- BL-030: shipped, merged by the factory.",
+            "- BL-031: shipped, merged by you.",
             "- BL-032: sent back to build from verify.",
             "- BL-033: sent back to build by you.",
             "- BL-034: pull request #6 was closed; it stays parked.",
-            "- BL-035: left the factory. Its pull request #7 (https://github.com/o/r/pull/7) "
-            "from factory/BL-035-x stays open on GitHub: merge or close it there.",
+            "- BL-035: left the factory. Its pull request #7 from factory/BL-035-x stays open "
+            "on GitHub: merge or close it there.",
             "- BL-036: left the factory. Its branch factory/BL-036-y stays on GitHub: delete "
             "it there if you do not want it.",
             "- BL-037: left the factory. Its pull request #8 was closed; its branch "
@@ -1939,9 +1940,9 @@ class PullRequestDigestTest(unittest.TestCase):
             "Daily digest.",
             "Needs you: 0 open decisions, 0 waiting for Continue, 0 review cards, 0 parked, "
             "0 operator holds, 1 pull request to merge, 1 to push, 1 to look at.",
-            "Last 24 hours: 0 runs, 0 advanced, 0 shipped, 1 merged by the factory, "
-            "1 merged by you, 2 sent back to build, 1 pull request closed, 3 left with a "
-            "pull request or branch.",
+            "Last 24 hours: 0 runs, 0 advanced, 2 shipped (1 merged by the factory, 1 by you), "
+            "2 sent back to build, 1 pull request closed, 3 left with a pull request or "
+            "branch.",
             "In place of asking: 0 assumed, 0 settled by default or precedent."]))
         for word in ("BL-0", "Merge me", "proj", "github"):
             self.assertNotIn(word, text)
@@ -1957,7 +1958,7 @@ class PullRequestDigestTest(unittest.TestCase):
         lines = text.split("\n")
         self.assertFalse([line for line in lines if line.startswith("- forged")])
         self.assertNotIn("‮", text)
-        self.assertIn("- BL-1 forged line: merged.", lines)
+        self.assertIn("- BL-1 forged line: shipped.", lines)
         self.assertIn("- BL-3: the pull request was closed; it stays parked.", lines)
         self.assertIn("- BL-5: left the factory.", lines)
 
@@ -2014,6 +2015,226 @@ class PullRequestSendTest(Sending):
         [sent] = self.fake.sent
         self.assertEqual(sent["text"].split("\n")[1], url)
         self.assertLessEqual(units(sent["text"]), notify.MESSAGE_MAX)
+
+
+# ------------------------------------------------------- fix round 1 ----
+
+import factory_merge as merge  # noqa: E402
+
+REQUEST = ("GraphQL: Something went wrong while executing your query. Please include "
+           "`C3D4:5E6F:{n}A2B:3C4D:{n}5A1B2C3` when reporting this issue.")
+
+
+def ticks(steps, cfg=None, start=NOW, items=(), minutes=10):
+    """Drive the merge fault and the plan tick by tick, as the tick does:
+    each step is a failure's reason, None (a clean step that reached
+    GitHub) or "commit:<reason>" (a launcher commit refused). Every send
+    succeeds. Returns the actions sent, with their time."""
+    cfg = cfg or exec_config(digest={"at": "08:00", "tz": "UTC"})
+    state = a_state()
+    notify.repaired(state)
+    state["notified"]["digestDay"] = notify.digest_days(cfg, start)[1]
+    sent = []
+    for n, step in enumerate(steps):
+        now = start + timedelta(minutes=minutes * n)
+        if isinstance(step, str) and step.startswith("commit:"):
+            state["commitFailed"] = state.get("commitFailed") or {
+                "at": store.iso(now), "since": store.iso(now), "reason": step[7:]}
+        else:
+            merge.note_failure(state, step, now)
+        for action in notify.plan({"items": list(items)}, cfg, state, now, project="proj",
+                                  key=KEY):
+            notify._record(state["notified"], action, now, {"message_id": n + 1})
+            if action["do"] == "send":
+                sent.append((now, action))
+    return sent
+
+
+def alerts_sent(sent, prefix):
+    return [a for _, a in sent if a["kind"] == "alert" and a["key"].startswith(prefix)]
+
+
+class MergeFaultToldOnceTest(unittest.TestCase):
+    def test_a_request_id_that_changes_on_every_call_is_one_alert(self):
+        sent = ticks([REQUEST.format(n=n) for n in (1, 2, 3)])
+        self.assertEqual(len(alerts_sent(sent, "merge:")), 1)
+
+    def test_a_fault_that_comes_and_goes_is_one_alert(self):
+        down = "error connecting to api.github.com"
+        sent = ticks([down, None, down, None, down])
+        self.assertEqual(len(alerts_sent(sent, "merge:")), 1)
+
+    def test_another_kind_after_a_clean_spell_is_a_new_alert(self):
+        sent = ticks(["error connecting to api.github.com", None, None,
+                      "To get started with GitHub CLI, please run:  gh auth login"])
+        said = alerts_sent(sent, "merge:")
+        self.assertEqual(len(said), 2)
+        self.assertIn("gh auth login", said[1]["text"])
+
+
+class StandingFaultDigestTest(unittest.TestCase):
+    NIGHT = [{"days": list(notify.windows.DAYS), "start": "22:00", "end": "07:00",
+              "tz": "UTC"}]
+    EVENING = datetime(2026, 12, 19, 21, 0, tzinfo=timezone.utc)
+
+    def night(self, fault):
+        cfg = exec_config(quiet=self.NIGHT, digest={"at": "08:00", "tz": "UTC"})
+        # 21:00 to 08:10 the next morning; the fault begins at 23:00, in quiet hours.
+        steps = [None] * 12 + [fault] * 56
+        return ticks(steps, cfg=cfg, start=self.EVENING)
+
+    def test_gh_logged_out_in_quiet_hours_is_in_the_next_digest(self):
+        sent = self.night("To get started with GitHub CLI, please run:  gh auth login")
+        self.assertEqual(alerts_sent(sent, "merge:"), [])
+        *before, digest = [a for _, a in sent if a["kind"] == "digest"]
+        self.assertEqual([a["day"] for a in before + [digest]], ["2026-12-19", "2026-12-20"])
+        self.assertNotIn("failing", before[0]["text"])
+        self.assertIn("- The merge step is failing: To get started with GitHub CLI, please "
+                      "run: gh auth login.", digest["text"].split("\n"))
+
+    def test_a_failed_commit_in_quiet_hours_is_in_the_next_digest(self):
+        sent = self.night("commit:lint: refused")
+        self.assertEqual(alerts_sent(sent, "commit:"), [])
+        *before, digest = [a for _, a in sent if a["kind"] == "digest"]
+        self.assertEqual([a["day"] for a in before + [digest]], ["2026-12-19", "2026-12-20"])
+        self.assertNotIn("failing", before[0]["text"])
+        self.assertIn("- Commits are failing: lint: refused.", digest["text"].split("\n"))
+
+    def test_both_details(self):
+        state = a_state(mergeError={"reason": "gh is not logged in /Users/someone/x",
+                                    "since": RAISED},
+                        commitFailed={"at": RAISED, "since": RAISED, "reason": "hook t.me/x"})
+        full = notify.digest_text("proj", board_like([], state), [], "full").split("\n")
+        self.assertEqual(full[:4], ["proj: daily digest.", "Needs you:",
+                                    "- The merge step is failing: gh is not logged in \u2026/x.",
+                                    "- Commits are failing: hook t[.]me/x."])
+        minimal = notify.digest_text("proj", board_like([], state, config(detail="minimal")),
+                                     [], "minimal").split("\n")
+        self.assertEqual(minimal[:3], ["Daily digest.", "The merge step is failing.",
+                                       "Commits are failing."])
+        self.assertNotIn("logged", "\n".join(minimal))
+        quiet = notify.digest_text("proj", board_like([]), [], "minimal")
+        self.assertNotIn("failing", quiet)
+
+
+class LinkTest(unittest.TestCase):
+    """m1: no backlog or model text supplies a tappable link or a mention."""
+
+    def test_links_and_mentions_are_broken_visibly(self):
+        self.assertEqual(
+            notify.plain("see https://evil.example/x, www.evil.example and t.me/evil "
+                         "(@someone) HTTP://X.ORG/a.", 300),
+            "see https[:]//evil[.]example/x, www[.]evil[.]example and t[.]me/evil "
+            "([@]someone) HTTP[:]//X[.]ORG/a.")
+        for kept in ("a@b", "file.py", "v1.2", "3.10/3.11", "scripts/x.py", "x://"[:1],
+                     "@", "email@x"):
+            with self.subTest(kept=kept):
+                self.assertEqual(notify.plain(kept, 100), kept)
+
+    def test_breaking_is_done_once_and_within_the_limit(self):
+        once = notify.plain("https://a.b/c @d", 100)
+        self.assertEqual(notify.plain(once, 100), once)
+        self.assertLessEqual(len(notify.plain("https://" + "a." * 60, 50)), 50)
+
+    def test_the_pull_requests_own_address_alone_stays_a_link(self):
+        self.assertEqual(notify.plain(PR_URL, core.URL_MAX, keep_links=True), PR_URL)
+        row = at_merge(name="https://github.com/o/r/pull/9 @team", pr=opened_pr())
+        text = pr_alerts([row])[PullRequestAlertTest.KEY]
+        self.assertEqual(text.split("\n"), [
+            "proj: BL-001 https[:]//github[.]com/o/r/pull/9 [@]team is ready to merge",
+            PR_URL])
+
+    def test_a_parked_item_and_a_decision_carry_no_link(self):
+        parked = item("BL-007", "Read t.me/joinchat", stage="parked", parkedFrom="triage",
+                      parkedReason="see https://x.example/log")
+        [text] = notify.alerts(board_like([parked])).values()
+        self.assertEqual(text, "proj: BL-007 Read t[.]me/joinchat is parked (it was at "
+                               "triage): see https[:]//x[.]example/log.")
+        d = decision(question="Use www.example.com or @ops?",
+                     options=[{"key": "a", "label": "https://a.example", "leadsTo": "x"},
+                              {"key": "b", "label": "B", "leadsTo": "t.me/b"}])
+        text = notify.decision_text("www.proj", item(), d, "on", "full", "UTC", now=NOW)
+        self.assertNotRegex(text, r"://|www\.|t\.me/|(^|\s)@\w")
+        self.assertIn("Use www[.]example[.]com or [@]ops?", text)
+        self.assertTrue(text.startswith("www[.]proj: BL-012 Export the report\n"))
+
+    def test_the_pull_requests_own_text_on_github_is_unchanged(self):
+        # factory_merge.safe breaks links its own way, for GitHub.
+        self.assertEqual(merge.safe("see https://x.example @me", 100),
+                         "see https:\u200b//x.example @\u200bme")
+
+
+class DigestOrderTest(unittest.TestCase):
+    """m2: the hold and the faults first, at most five pull requests, then
+    the parked items and what was done."""
+
+    def setUp(self):
+        self.items = [at_merge(f"BL-{n:03d}", "N" * 80, pr=opened_pr(number=n + 1,
+                                                                     url=f"https://github.com/o/r/pull/{n + 1}"))
+                      for n in range(100, 150)]
+        self.items.append(item("BL-200", "Stuck", stage="parked"))
+        self.state = a_state(hold={"kind": "api-billing", "since": SINCE, "detail": "x"},
+                             mergeError={"reason": "gh is not logged in", "since": RAISED},
+                             commitFailed={"at": RAISED, "since": RAISED, "reason": "hook"})
+
+    def test_fifty_pull_requests(self):
+        like = board_like(self.items, self.state)
+        lines = notify.digest_text("proj", like, [an_event("closed", item="BL-010",
+                                                           status="shipped")], "full").split("\n")
+        self.assertEqual(lines[2:5], ["- The factory is held: api-billing.",
+                                      "- The merge step is failing: gh is not logged in.",
+                                      "- Commits are failing: hook."])
+        pulls = [line for line in lines if "to merge." in line]
+        self.assertEqual(len(pulls), 5)
+        self.assertEqual(pulls[0], "- BL-100 " + "N" * 80 + ": pull request #101 to merge.")
+        self.assertIn("- And 45 more pull requests.", lines)
+        self.assertIn("- BL-200 Stuck: parked.", lines)
+        self.assertLess(lines.index("- And 45 more pull requests."),
+                        lines.index("- BL-200 Stuck: parked."))
+        self.assertIn("- BL-010: shipped.", lines)
+        self.assertNotIn("More in the editor.", lines)
+        minimal = notify.digest_text("proj", like, [], "minimal")
+        self.assertIn("50 pull requests to merge", minimal)
+
+    def test_a_cut_never_takes_the_hold_or_a_fault(self):
+        many = self.items + [item(f"BL-{n:03d}", "\U0001F680" * 80, stage="parked")
+                             for n in range(300, 400)]
+        text = notify.digest_text("proj", board_like(many, self.state), [], "full")
+        self.assertLessEqual(units(text), notify.DIGEST_MAX)
+        self.assertTrue(text.endswith("\nMore in the editor."))
+        for line in ("- The factory is held: api-billing.",
+                     "- The merge step is failing: gh is not logged in.",
+                     "- Commits are failing: hook."):
+            self.assertIn(line, text.split("\n"))
+
+
+class DoneOnceTest(unittest.TestCase):
+    """m3 and m4: one line per send-back, and shipped counts what the
+    factory merged, no item twice."""
+
+    def test_a_send_back_is_one_line_and_one_count(self):
+        found = [an_event("stage-advanced", item="BL-032", stage="merge", to="build"),
+                 an_event("sent-back-to-build", item="BL-032", **{"from": "merge", "count": 1}),
+                 an_event("stage-advanced", item="BL-040", stage="review", to="merge")]
+        lines = notify.digest_text("proj", board_like([]), found, "full").split("\n")
+        self.assertEqual([line for line in lines if "BL-032" in line],
+                         ["- BL-032: sent back to build from merge."])
+        self.assertIn("- BL-040: review to merge.", lines)
+        minimal = notify.digest_text("proj", board_like([]), found, "minimal")
+        self.assertIn("1 advanced,", minimal)
+        self.assertIn("1 sent back to build", minimal)
+
+    def test_what_the_factory_merged_is_shipped(self):
+        found = [an_event("closed", item="BL-010", status="shipped"),
+                 an_event("pr-merged", item="BL-030", number=3, by="factory"),
+                 an_event("pr-merged", item="BL-031", number=4, by="operator"),
+                 an_event("closed", item="BL-031", status="shipped")]
+        lines = notify.digest_text("proj", board_like([]), found, "full").split("\n")
+        self.assertEqual([line for line in lines if "shipped" in line],
+                         ["- BL-010: shipped.", "- BL-030: shipped, merged by the factory.",
+                          "- BL-031: shipped, merged by you."])
+        minimal = notify.digest_text("proj", board_like([]), found, "minimal")
+        self.assertIn("3 shipped (1 merged by the factory, 1 by you),", minimal)
 
 
 if __name__ == "__main__":

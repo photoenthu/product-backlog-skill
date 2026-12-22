@@ -45,11 +45,15 @@ first checks that the item is still at merge since the same moment. A row
 that moved meanwhile is left as it is. A failure to reach GitHub or the
 remote (TRANSPORT, what gh_class calls transient or does not understand
 when reading, and a merge call's failure that github_down names) changes
-no row, is recorded as state["mergeError"] with one merge-failed event when
-its reason changes, and ends the step; it is never an attempt. Any other
-git or gh failure belongs to its item: the item is left as it is, the
-reason is recorded the same way, and the step goes on with the next item.
-A step that met no failure clears mergeError.
+no row, is recorded as state["mergeError"] and ends the step; it is never
+an attempt. Any other git or gh failure belongs to its item: the item is
+left as it is, the reason is recorded the same way, and the step goes on
+with the next item. mergeError is one fault for as long as it is the same
+kind (fault_kind: its text without request ids, numbers and ports), with
+one merge-failed event when a new one begins, and it is cleared only after
+CLEAN_STEPS steps in a row that reached GitHub and met no failure (a step
+that made no call counts for nothing), so a fault that comes and goes is
+told once (note_failure).
 
 This module must not import factory.py at load (factory.py imports it); it
 takes _entered, _merged and _parked from it inside the functions that need
@@ -341,7 +345,7 @@ def safe(text, limit, markdown=True) -> str:
     text with a backslash, so it starts no heading, list or quote. Without
     (a title, which GitHub shows as plain text) only the zero-width spaces
     are added. A cut keeps whole characters' writings and ends "..."."""
-    pieces = _pieces(notify.plain(text, limit), markdown)
+    pieces = _pieces(notify.plain(text, limit, keep_links=True), markdown)
     if sum(len(p) for p in pieces) <= limit:
         return "".join(pieces)
     out, used, room = [], 0, max(0, limit - 3)
@@ -568,11 +572,13 @@ _PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/p
                      re.ASCII)
 
 
-def _pr_fact(entry) -> bool:
+def pr_fact(entry) -> bool:
     """Whether gh's {"number", "url"} of a pull request may be stored and
     shown: a whole number from 1 to PR_NUMBER_MAX (not a bool) and an
     address _PR_URL matches in full, at most core.URL_MAX characters, whose
-    number is that number. Anything else is an answer not understood."""
+    number is that number. Anything else is an answer not understood. The
+    one rule: what gh answers is stored only so, and Telegram shows an
+    address only so (factory_notify)."""
     url = entry.get("url") if isinstance(entry, dict) else None
     number = entry.get("number") if isinstance(entry, dict) else None
     if not (isinstance(number, int) and not isinstance(number, bool)
@@ -591,7 +597,7 @@ def _open_one(repo, branch):
     out = _gh(["pr", "list", "--repo", repo, "--head", branch, "--state", "open",
                "--json", LIST_FIELDS])
     found = _json(out, "gh pr list")
-    if not (isinstance(found, list) and all(_pr_fact(entry) for entry in found)):
+    if not (isinstance(found, list) and all(pr_fact(entry) for entry in found)):
         raise fgit.GhError("other", "gh pr list gave an answer that is not a list of "
                                     "pull requests")
     ours = [entry for entry in found if entry.get("isCrossRepository") is False]
@@ -696,10 +702,10 @@ def record_pushed(backlog_path, item_id, facts, now, since=None) -> dict:
     else the message to give the operator (the caller still answers that
     the item moved). intake.Changed, writing nothing, when the item is gone,
     left the factory or is closed; it names the pull request to close.
-    Facts that are not a pull request (_pr_fact) are a BacklogError and
+    Facts that are not a pull request (pr_fact) are a BacklogError and
     nothing is written. The caller holds core.write_lock, once, around it.
     Every message is one clean line (store.one_line)."""
-    if not (isinstance(facts, dict) and _pr_fact(facts)):
+    if not (isinstance(facts, dict) and pr_fact(facts)):
         raise core.BacklogError(f"{item_id}: the pull request gh named is not one the factory "
                                 "understands: nothing was written")
     named = f"{item_id}: pull request #{facts['number']} ({facts['url']}) is open on GitHub"
@@ -1193,17 +1199,43 @@ class _StepFailed(Exception):
         self.reason = reason
 
 
-def note_failure(state, reason, now) -> list:
-    """Record `reason` as state["mergeError"] (None clears it), keeping its
-    `since` while the reason stands. Returns the merge-failed event to
-    write, only when the reason changed."""
+CLEAN_STEPS = 2                 # clean steps that reached GitHub before mergeError clears
+# What changes from one call to the next in the same fault: a word holding a
+# digit (a request id, a port, an address, a count, an item's id) or a long
+# run of hexadecimal letters (a request id of letters alone).
+_VOLATILE = re.compile(r"\S*\d\S*|\b[0-9a-f]{8,}\b", re.I)
+
+
+def fault_kind(reason) -> str:
+    """The kind of a failure's text: the text without what changes from one
+    call to the next in the same fault (_VOLATILE), lower case, its spaces
+    collapsed. Two reasons of one kind are one fault."""
+    return " ".join(_VOLATILE.sub(" ", str(reason)).lower().split())
+
+
+def note_failure(state, reason, now, reached=True) -> list:
+    """Record a step's outcome in state["mergeError"] ({"reason", "since",
+    "clean"}). A failure (`reason`) of the kind the record holds
+    (fault_kind) keeps its `since`, shows the latest reason and sets
+    `clean` to 0; a failure of another kind, or the first, starts a new
+    record (since now) and returns its merge-failed event. A step with no
+    failure (`reason` None) that `reached` GitHub adds one to `clean`, and
+    the record is cleared at CLEAN_STEPS; one that made no call changes
+    nothing. Returns the events to write."""
+    previous = state.get("mergeError")
+    previous = previous if isinstance(previous, dict) else None
     if reason is None:
-        state["mergeError"] = None
+        if previous is None or not reached:
+            return []
+        clean = previous.get("clean")
+        clean = (clean if isinstance(clean, int) and not isinstance(clean, bool) else 0) + 1
+        state["mergeError"] = None if clean >= CLEAN_STEPS else dict(previous, clean=clean)
         return []
-    previous = state.get("mergeError") or {}
-    if previous.get("reason") == reason:
+    if previous is not None and isinstance(previous.get("since"), str) \
+            and fault_kind(previous.get("reason")) == fault_kind(reason):
+        state["mergeError"] = {"reason": reason, "since": previous["since"], "clean": 0}
         return []
-    state["mergeError"] = {"reason": reason, "since": store.iso(now)}
+    state["mergeError"] = {"reason": reason, "since": store.iso(now), "clean": 0}
     return [["merge-failed", {"reason": reason}]]
 
 
@@ -1248,6 +1280,7 @@ class _Step:
         self.path, self.cfg, self.state, self.now, self.out = path, cfg, state, now, out
         self.root = stages.project_root(path)
         self.problems, self.shipped, self._slug = [], False, None
+        self.reached = False            # GitHub or the remote answered a call of this step
         self.unclear = dict(state.get("mergeUnclear") or {})    # as the step found it
 
     def repo(self) -> str:
@@ -1287,6 +1320,7 @@ class _Step:
             raise fgit.GitError("other", "the open pull request's record has no number")
         repo = self.repo()
         seen = view(repo, number)
+        self.reached = True
         if seen["checks"] == "none":
             seen["workflow"] = _workflows(self.root, seen["head"])
         decision = decide(item, self.cfg, seen, self.now)
@@ -1308,6 +1342,7 @@ class _Step:
         at build, verify or review (`away`): viewed for its merge or its
         close only. No push, no edit, no merge call."""
         seen = view(self.repo(), number)
+        self.reached = True
         if seen["state"] in ("MERGED", "CLOSED"):
             self._done(item, self._apply(item, since, decide(item, self.cfg, seen, self.now),
                                          seen, away=away))
@@ -1339,9 +1374,11 @@ class _Step:
             self._done(item, self._apply(item, since, {"do": "hold", "reason": "tip-moved"}, None))
             return
         except BranchMoved:
+            self.reached = True         # the remote answered: the branch is not where it was
             reason = "taken-over" if _commit(pr.get("head")) else "branch-exists"
             self._done(item, self._apply(item, since, {"do": "hold", "reason": reason}, None))
             return
+        self.reached = True
         with core.write_lock(self.path):
             try:
                 done = record_open(self.path, item["id"], facts, self.now, since)
@@ -1591,10 +1628,10 @@ def _note_sync(state, result, now, out) -> None:
     state["mainBehind"] = None
 
 
-def _sync(root, cfg, state, now, out, shipped):
+def _sync(root, cfg, state, now, out, shipped, step=None):
     """After something shipped, or while main is behind: fetch the base and
     bring local main up to date. Returns a failure's reason for mergeError,
-    or None."""
+    or None. A fetch that worked marks `step` as having reached the remote."""
     if not (shipped or state.get("mainBehind")):
         return None
     git = cfg["git"]
@@ -1608,6 +1645,8 @@ def _sync(root, cfg, state, now, out, shipped):
             reason = fgit.clean(f"the remote could not be fetched after a merge: {e.text}")
             _behind(state, None, reason, now, out)
         return e.text
+    if step is not None:
+        step.reached = True
     _note_sync(state, fgit.sync_main(root, git["remote"], git["branch"], git["sync"]), now, out)
     return None
 
@@ -1670,7 +1709,8 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
         return out
     _sweep(path, state, out)            # local only: it does not wait for GitHub
     if failure is None:
-        failure = _sync(step.root, cfg, state, now, out, step.shipped)
+        failure = _sync(step.root, cfg, state, now, out, step.shipped, step)
     out["events"].extend(note_failure(
-        state, failure or (step.problems[0] if step.problems else None), now))
+        state, failure or (step.problems[0] if step.problems else None), now,
+        reached=step.reached))
     return out

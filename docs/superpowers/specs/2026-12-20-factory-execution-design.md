@@ -879,3 +879,20 @@ text above, the item holds.
     `merge`. A close parks the item; a parked item stays parked, and the close is recorded
     once. A send-back drops the merge intent, so a merge seen later is the operator's
     unless the factory asks again.
+37. **A merge fault is told once, and again in the morning.** `mergeError` is one fault for
+    as long as it is the same kind: its text with every word that holds a digit (a request
+    id, a port, a count) and every long hexadecimal run left out (`fault_kind`). The record
+    keeps its `since` and shows the latest text. It is cleared only after two steps in a row
+    that reached GitHub and met no failure; a step that made no call counts for nothing. So
+    a fault that comes and goes is one alert. The digest names a standing merge fault and a
+    standing commit failure first in "Needs you", after an operator hold, so one first seen
+    in quiet hours (whose alert is then marked as said) is told in the morning.
+38. **The digest keeps what matters most.** Its "Needs you" order is the hold, the faults,
+    open decisions, items waiting for Continue, review cards, at most five pull requests
+    (the rest a count), parked items. A send-back is told once (its stage advance is left
+    out), and what the factory or the operator merged is counted as shipped.
+39. **No text in a message is a link but the pull request's own address.** Telegram makes
+    an address, `www.`, `t.me/` and an `@name` tappable in plain text. Every piece of
+    backlog or model text is written with them broken visibly (`[:]//`, `[.]`, `[@]`):
+    `factory_notify.plain` drops a zero-width space. The address on the alert's second
+    line, accepted by `factory_merge.pr_fact`, is the one link.

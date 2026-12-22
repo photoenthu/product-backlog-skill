@@ -19,8 +19,9 @@ state["notified"], kept key by key (Task 9 keeps readError in it):
   readError   why the last read failed (factory._telegram_read)
 
 Every text that came from a file goes through `plain` (one line, no control
-or line-separator character, no code fence, cut to its limit). No message
-sets parse_mode. A decision's context is never sent, and no text holds the
+or line-separator character, no code fence, no link or mention, cut to its
+limit). The one link a message carries is a pull request's own address, on
+its own line. No message sets parse_mode. A decision's context is never sent, and no text holds the
 token or a path beyond a file name.
 
 This module never imports factory.py at load (factory.py imports it), nor
@@ -56,7 +57,8 @@ REFUSED_MAX = 2                    # refused sends (400) that end a send step
 NAME_MAX = 80                      # an item's name in a message
 PROJECT_MAX = 80                   # the project's folder name
 REASON_MAX = 200                   # a hold's detail, a parked item's or a commit's reason
-LEFT_MAX = 800                     # what a pr-left event says, its address and branch in it
+LEFT_MAX = 600                     # what a pr-left event says, its branch in it
+PR_LINES_MAX = 5                   # pull requests named in the digest; the rest are a count
 KIND_MAX = 40
 ID_MAX = 40
 QUIET_SEEN_MAX = 200
@@ -87,19 +89,23 @@ _SPACED = stages.NOT_ONE_LINE      # control characters, line and paragraph sepa
 _ENDS = (".", "!", "?")
 NETWORK = ("send", "edit")         # a forget with a text is an edit too
 # The alerts that, first seen in quiet hours, are marked as said when they
-# end (the digest lists parked items and pull requests); a decision and an
-# operator hold are sent then.
+# end (the digest names parked items, pull requests and standing faults); a
+# decision and an operator hold are sent then.
 MARKED_AFTER_QUIET = ("parked:", "commit:", "pr:", "merge:")
 
 
 # ------------------------------------------------------------------ texts ----
 
-def plain(text, limit: int) -> str:
+def plain(text, limit: int, keep_links: bool = False) -> str:
     """`text` as one plain line of at most `limit` characters: control and
     line-separator characters become spaces, runs of space one, a code
     fence is broken, format characters (but the two joiners) and lone
     surrogates go, a real absolute path is cut to its last segment
-    (_short_paths), and a longer text is cut, ending "..."."""
+    (_short_paths), a link or a mention is broken (_unlinked) unless
+    `keep_links`, and a longer text is cut, ending "...". Only the
+    pull request's own address, which factory_merge.pr_fact accepted, and
+    factory_merge.safe (which breaks links its own way, for GitHub) keep
+    links."""
     text = "" if text is None else str(text)
     out = []
     for char in text:
@@ -108,6 +114,8 @@ def plain(text, limit: int) -> str:
             continue
         out.append(" " if category in _SPACED else char)
     text = _short_paths(" ".join("".join(out).split()))
+    if not keep_links:
+        text = _unlinked(text)
     while stages.FENCE in text:
         text = text.replace(stages.FENCE, "``")
     if len(text) <= limit:
@@ -174,6 +182,37 @@ def _short_path(word: str) -> str:
 def _short_paths(text: str) -> str:
     """Every real absolute path in `text` cut to its last segment (_short_path)."""
     return " ".join(_short_path(word) for word in text.split(" "))
+
+
+_LINK_STARTS = ("www.", "t.me/")
+_MENTION = re.compile(r"@[A-Za-z0-9_]")
+
+
+def _unlink(word: str) -> str:
+    """`word` with a link or a mention in it broken, visibly (a zero-width
+    space would be dropped by plain, and no format character goes to the
+    phone): in a word holding :// or starting www. or t.me/, :// is written
+    [:]// and each . is [.]; a word starting with @ and a name has [@].
+    Punctuation around the word stays outside (as in _short_path). Done
+    once, it is not done again: [:]// holds no ://."""
+    end = len(word.rstrip(_TRAILING))
+    start = _lead(word, 0, end)
+    body = word[start:end]
+    low = body.lower()
+    if "://" in low or low.startswith(_LINK_STARTS):
+        body = body.replace("://", "[:]//").replace(".", "[.]")
+    elif _MENTION.match(body):
+        body = "[@]" + body[1:]
+    else:
+        return word
+    return word[:start] + body + word[end:]
+
+
+def _unlinked(text: str) -> str:
+    """Every link and mention in `text` broken (_unlink): Telegram makes
+    them tappable in a plain text, and a name or a model's words must not
+    put a link beside the one the operator is to tap."""
+    return " ".join(_unlink(word) for word in text.split(" "))
 
 
 def units(text: str) -> int:
@@ -422,11 +461,12 @@ def _pr_since(like: dict, pull: dict):
 
 def _address(pull: dict):
     """The pull request's address when it is one GitHub gives
-    (factory_merge._pr_fact, with its number), plain; else None."""
+    (factory_merge.pr_fact, with its number), plain and still a link: the
+    one link a message carries. Else None."""
     import factory_merge as merge           # here: factory_merge imports this module
-    if not merge._pr_fact({"number": pull.get("number"), "url": pull.get("url")}):
+    if not merge.pr_fact({"number": pull.get("number"), "url": pull.get("url")}):
         return None
-    return plain(pull["url"], core.URL_MAX)
+    return plain(pull["url"], core.URL_MAX, keep_links=True)
 
 
 def _pr_alert(project, pull: dict, kind: str, words) -> str:
@@ -446,7 +486,8 @@ def alerts(like: dict) -> dict:
     failures with this reason began; a record without it uses its at),
     "pr:<item>:<since>" for each pull request that is the operator's
     (yours; since: the record's, _pr_since), "merge:<since>" while the
-    merge step fails (state["mergeError"], since: when its reason began)."""
+    merge step fails (state["mergeError"], since: when that kind of fault
+    began, factory_merge.note_failure)."""
     project = plain(like.get("project"), PROJECT_MAX)
     minimal = _detail(like) == "minimal"
     state = like.get("state") or {}
@@ -582,29 +623,85 @@ def _number(value):
 
 
 def _left(event: dict) -> str:
-    """What a pr-left event says, in factory_intake.left_words' words; its
-    address only when it is one GitHub gives (_address)."""
+    """What a pr-left event says, in factory_intake.left_words' words,
+    without its address: the alert's address is the only link a message
+    carries."""
     import factory_intake as intake         # here, as in yours
     number = _number(event.get("number"))
     branch = event.get("branch")
     branch = (plain(branch, core.PATH_MAX) or None) if isinstance(branch, str) else None
     gone = {"number": number, "branch": branch, "closed": event.get("closed") is True,
-            "url": _address({"number": number, "url": event.get("url")})}
+            "url": None}
     if gone["branch"] is None and (number is None or gone["closed"]):
         return "left the factory."
     return "left the factory. " + _sentence(intake.left_words(gone))
 
 
+def _faults(state: dict) -> list:
+    """[(sentence, reason)] of the standing faults the digest names: the
+    merge step failing (state["mergeError"]), then launcher commits
+    (state["commitFailed"]). An alert first seen in quiet hours is marked
+    as said; this is where the operator hears of it."""
+    found = []
+    for key, sentence in (("mergeError", "The merge step is failing"),
+                          ("commitFailed", "Commits are failing")):
+        fault = state.get(key)
+        if isinstance(fault, dict) and isinstance(fault.get("reason"), str):
+            found.append((sentence, fault["reason"]))
+    return found
+
+
+def _send_backs(found: list) -> tuple:
+    """(stage advances, send-backs) of the events: a stage advance to build
+    that a sent-back-to-build event of the same item and stage explains is
+    left out, so a send-back is told once."""
+    explained: dict = {}
+    for e in found:
+        if e.get("type") == "sent-back-to-build":
+            key = (e.get("item"), e.get("from"))
+            explained[key] = explained.get(key, 0) + 1
+    advanced = []
+    for e in found:
+        if e.get("type") != "stage-advanced":
+            continue
+        key = (e.get("item"), e.get("stage"))
+        if e.get("to") == "build" and explained.get(key):
+            explained[key] -= 1
+            continue
+        advanced.append(e)
+    back = [e for e in found if e.get("type") in ("sent-back-to-build", "pr-sent-back")]
+    return advanced, back
+
+
+def _shipped(found: list) -> dict:
+    """{item: who merged it ("factory", "operator" or None)} of what
+    shipped: a closed event with status shipped, or a pull request merged
+    (which ships its item). One entry per item, in the order of the events;
+    a merge names who merged it."""
+    shipped: dict = {}
+    for e in found:
+        item = e.get("item")
+        if e.get("type") == "closed" and e.get("status") == "shipped":
+            shipped.setdefault(item, None)
+        elif e.get("type") == "pr-merged":
+            by = e.get("by") if e.get("by") in ("factory", "operator") else None
+            if by is not None or item not in shipped:
+                shipped[item] = by
+    return shipped
+
+
 def digest_text(project, like: dict, found, detail) -> str:
-    """The daily digest. First what needs you (open decisions per item,
-    items waiting for Continue, review cards, pull requests to merge, to
-    push or to look at (yours), parked items, an operator hold), then what
-    was done in the last 24 hours (runs, items that advanced, shipped,
-    merged by the factory or by you, sent back to build, pull requests
-    closed, items that left with a pull request or a branch on GitHub),
-    then what was assumed or defaulted in place of asking. `found` are the
-    events of the last 24 hours. Cut to DIGEST_MAX, ending MORE when cut.
-    Minimal: counts only."""
+    """The daily digest. First what needs you: an operator hold, the
+    standing faults (_faults), open decisions per item, items waiting for
+    Continue, review cards, pull requests to merge, to push or to look at
+    (yours; PR_LINES_MAX of them, the rest a count), parked items. The hold
+    and the faults come first, so a cut never takes them. Then what was
+    done in the last 24 hours: runs, items that advanced, what shipped
+    (_shipped: a merge names who merged), sent back to build (once each,
+    _send_backs), pull requests closed, items that left with a pull request
+    or a branch on GitHub. Then what was assumed or defaulted in place of
+    asking. `found` are the events of the last 24 hours. Cut to DIGEST_MAX,
+    ending MORE when cut. Minimal: counts and fixed sentences only."""
     board = like.get("board") or {}
     mode = (like.get("decisions") or {}).get("mode")
     open_items, waiting, review = [], [], []
@@ -619,26 +716,25 @@ def digest_text(project, like: dict, found, detail) -> str:
                 dict(entry, stage="decide"), mode):
             waiting.append(entry)           # Continue refuses an item never screened
     parked = list(board.get("parked") or [])
-    hold = _operator_hold(like.get("state") or {})
+    state = like.get("state") or {}
+    hold = _operator_hold(state)
+    faults = _faults(state)
     found = [e for e in found or [] if isinstance(e, dict)]
     runs = [e for e in found if e.get("type") == "run-finished" and e.get("stage") != "probe"]
-    advanced = [e for e in found if e.get("type") == "stage-advanced"]
-    shipped = [e for e in found if e.get("type") == "closed" and e.get("status") == "shipped"]
+    advanced, back = _send_backs(found)
+    shipped = _shipped(found)
+    by_factory = sum(1 for by in shipped.values() if by == "factory")
+    by_you = sum(1 for by in shipped.values() if by == "operator")
     assumed = sum(e.get("assumed") for e in found
                   if e.get("type") == "questions-screened" and _whole(e.get("assumed")))
     defaulted = [e for e in found if e.get("type") == "decision-settled"
                  and e.get("by") in ("default", "precedent")]
     pulls = yours(like)
     to = {kind: [p for p, k, _ in pulls if k == kind] for kind in ("merge", "push", "look")}
-    merged = [e for e in found if e.get("type") == "pr-merged"]
-    by_factory = [e for e in merged if e.get("by") == "factory"]
-    by_you = [e for e in merged if e.get("by") == "operator"]
-    back = [e for e in found if e.get("type") in ("sent-back-to-build", "pr-sent-back")]
     closed = [e for e in found if e.get("type") == "pr-closed"]
     left = [e for e in found if e.get("type") == "pr-left"]
     if detail == "minimal":
-        return "\n".join([
-            "Daily digest.",
+        return "\n".join(["Daily digest."] + [f"{sentence}." for sentence, _ in faults] + [
             "Needs you: " + ", ".join([
                 _plural(sum(n for _, n in open_items), "open decision"),
                 f"{len(waiting)} waiting for Continue",
@@ -647,10 +743,9 @@ def digest_text(project, like: dict, found, detail) -> str:
                 _plural(len(to["merge"]), "pull request") + " to merge",
                 f"{len(to['push'])} to push", f"{len(to['look'])} to look at"]) + ".",
             f"Last 24 hours: {_plural(len(runs), 'run')}, {len(advanced)} advanced, "
-            f"{len(shipped)} shipped, {len(by_factory)} merged by the factory, "
-            f"{len(by_you)} merged by you, {len(back)} sent back to build, "
-            f"{_plural(len(closed), 'pull request')} closed, {len(left)} left with a pull "
-            "request or branch.",
+            f"{len(shipped)} shipped ({by_factory} merged by the factory, {by_you} by you), "
+            f"{len(back)} sent back to build, {_plural(len(closed), 'pull request')} closed, "
+            f"{len(left)} left with a pull request or branch.",
             f"In place of asking: {assumed} assumed, {len(defaulted)} settled by default or "
             "precedent."])
 
@@ -659,10 +754,13 @@ def digest_text(project, like: dict, found, detail) -> str:
 
     heading = plain(project, PROJECT_MAX)
     lines = [f"{heading}: daily digest." if heading else "Daily digest.", "Needs you:"]
-    needs = [f"- {named(e)}: {_plural(n, 'open decision')}." for e, n in open_items]
+    needs = [f"- The factory is held: {plain(hold.get('kind'), KIND_MAX)}."] if hold else []
+    needs += [f"- {sentence}: {_sentence(_reason(reason))}" if _reason(reason)
+              else f"- {sentence}." for sentence, reason in faults]
+    needs += [f"- {named(e)}: {_plural(n, 'open decision')}." for e, n in open_items]
     needs += [f"- {named(e)}: waiting for Continue." for e in waiting]
     needs += [f"- {named(e)}: a review card waits." for e in review]
-    for pull, kind, words in pulls:
+    for pull, kind, words in pulls[:PR_LINES_MAX]:
         if kind == "merge":
             number = _number(pull.get("number"))
             what = f"pull request #{number}" if number is not None else "a pull request"
@@ -671,17 +769,16 @@ def digest_text(project, like: dict, found, detail) -> str:
             needs.append(f"- {named(pull)}: built, waits for you to push it.")
         else:
             needs.append(f"- {named(pull)}: built, needs a look: {_sentence(_reason(words))}")
+    if len(pulls) > PR_LINES_MAX:
+        needs.append(f"- And {_plural(len(pulls) - PR_LINES_MAX, 'more pull request')}.")
     needs += [f"- {named(e)}: parked." for e in parked]
-    if hold:
-        needs.append(f"- The factory is held: {plain(hold.get('kind'), KIND_MAX)}.")
     lines += needs or ["- Nothing."]
     lines += ["Done in the last 24 hours:", f"- Runs: {len(runs)}."]
     lines += [f"- {_id(e.get('item'))}: {plain(e.get('stage'), KIND_MAX)} to "
               f"{plain(e.get('to'), KIND_MAX)}." for e in advanced]
-    lines += [f"- {_id(e.get('item'))}: shipped." for e in shipped]
-    for e in merged:
-        who = {"factory": " by the factory", "operator": " by you"}.get(e.get("by"), "")
-        lines.append(f"- {_id(e.get('item'))}: merged{who}.")
+    for item_id, by in shipped.items():
+        who = {"factory": ", merged by the factory", "operator": ", merged by you"}.get(by, "")
+        lines.append(f"- {_id(item_id)}: shipped{who}.")
     for e in back:
         if e.get("type") == "pr-sent-back":
             lines.append(f"- {_id(e.get('item'))}: sent back to build by you.")
@@ -790,7 +887,7 @@ def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=Non
     when it ends, each decision still open and each operator hold
     still in force is sent, while a parked item, a failed commit, a pull
     request that is yours or a failing merge step held back is marked as
-    said (the digest lists the first and the third). Order: what changes
+    said: the next digest names each of them while it stands. Order: what changes
     only the record, then edits and forgets, decisions, alerts, the
     digest."""
     notified = clean_notified((state or {}).get("notified"))

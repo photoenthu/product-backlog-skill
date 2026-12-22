@@ -1625,7 +1625,7 @@ class StepWatchTest(Project):
         out = self.step(NOW + timedelta(minutes=10), cfg=cfg)
         self.assertEqual(len(self.merges()), 2)
         self.assertIn(["pr-merge-asked", {"item": "BL-001", "number": 5}], out["events"])
-        self.assertIsNone(self.state["mergeError"])
+        self.assertEqual(self.state["mergeError"]["clean"], 1)  # cleared by a second clean step
 
     def test_the_config_as_it_is_now_decides_the_intent(self):
         for name, change in (("merge off", lambda c: c["stages"]["merge"].update(mode="off")),
@@ -1886,6 +1886,8 @@ class StepWatchTest(Project):
         self.assertEqual(self.state["mergeError"]["since"], at(NOW))
         self.replan({"pr view": self.answer()})
         self.step(NOW + timedelta(minutes=40))
+        self.assertIsNotNone(self.state["mergeError"])         # one clean step: not yet
+        self.step(NOW + timedelta(minutes=50))
         self.assertIsNone(self.state["mergeError"])
 
     def test_a_network_failure_after_a_merge_leaves_main_marked_behind(self):
@@ -1918,6 +1920,55 @@ class StepWatchTest(Project):
         self.assertEqual(self.row()["factory"]["attempts"], {})
         self.assertIn("gh auth login", self.state["mergeError"]["reason"])
         self.assertEqual([e[0] for e in out["events"]], ["merge-failed"])
+
+    def failing(self, text):
+        return {"err": text + "\n", "code": 1}
+
+    def test_a_fault_whose_text_varies_is_one_fault(self):
+        # GitHub's request id changes on every call: the same fault.
+        texts = [f"GraphQL: Something went wrong while executing your query. Please include "
+                 f"`C3D4:5E6F:{n}A2B:3C4D:{n}5A1B2C3` when reporting this issue." for n in (1, 2, 3)]
+        self.fake({"pr view": [self.failing(t) for t in texts]})
+        said = []
+        for n in range(3):
+            said += self.step(NOW + timedelta(minutes=10 * n))["events"]
+        self.assertEqual([e[0] for e in said], ["merge-failed"])
+        self.assertEqual(self.state["mergeError"]["since"], at(NOW))
+        self.assertIn("C3D4:5E6F:3A2B", self.state["mergeError"]["reason"])    # the latest
+
+    def test_a_fault_that_comes_and_goes_is_one_fault(self):
+        down = self.failing("error connecting to api.github.com")
+        self.fake({"pr view": [down, self.answer(), down, self.answer(), down]})
+        said = []
+        for n in range(5):
+            said += self.step(NOW + timedelta(minutes=10 * n))["events"]
+            self.assertIsNotNone(self.state["mergeError"])
+            self.assertEqual(self.state["mergeError"]["since"], at(NOW))
+        self.assertEqual([e[0] for e in said if e[0] == "merge-failed"], ["merge-failed"])
+
+    def test_it_clears_after_two_clean_steps_and_another_kind_is_a_new_fault(self):
+        down = self.failing("error connecting to api.github.com")
+        auth = {"err": "To get started with GitHub CLI, please run:  gh auth login\n",
+                "code": 4}
+        self.fake({"pr view": [down, self.answer(), self.answer(), auth]})
+        self.step(NOW)
+        self.step(NOW + timedelta(minutes=10))
+        self.assertIsNotNone(self.state["mergeError"])          # one clean step: not yet
+        self.step(NOW + timedelta(minutes=20))
+        self.assertIsNone(self.state["mergeError"])
+        out = self.step(NOW + timedelta(minutes=30))
+        self.assertEqual([e[0] for e in out["events"]], ["merge-failed"])
+        self.assertEqual(self.state["mergeError"]["since"], at(NOW + timedelta(minutes=30)))
+
+    def test_another_kind_of_fault_while_failing_is_a_new_fault(self):
+        down = self.failing("error connecting to api.github.com")
+        auth = {"err": "To get started with GitHub CLI, please run:  gh auth login\n",
+                "code": 4}
+        self.fake({"pr view": [down, auth]})
+        self.step(NOW)
+        out = self.step(NOW + timedelta(minutes=10))
+        self.assertEqual([e[0] for e in out["events"]], ["merge-failed"])
+        self.assertEqual(self.state["mergeError"]["since"], at(NOW + timedelta(minutes=10)))
 
     def test_nothing_in_a_blackout_window(self):
         cfg = config(merge_mode="on")
@@ -2717,7 +2768,7 @@ class PrFactTest(unittest.TestCase):
         for number, url in ((5, URL), (1, "https://github.com/o/r/pull/1"),
                             (123456, "https://github.com/My-Org.x/repo_name.js/pull/123456")):
             with self.subTest(url=url):
-                self.assertTrue(merge._pr_fact({"number": number, "url": url}))
+                self.assertTrue(merge.pr_fact({"number": number, "url": url}))
 
     def test_anything_else_is_refused(self):
         hostile = [
@@ -2736,13 +2787,13 @@ class PrFactTest(unittest.TestCase):
         ]
         for url in hostile:
             with self.subTest(url=url):
-                self.assertFalse(merge._pr_fact({"number": 5, "url": url}))
+                self.assertFalse(merge.pr_fact({"number": 5, "url": url}))
         for number in (0, -1, True, 5.0, "5", None, 10 ** 10):
             with self.subTest(number=number):
-                self.assertFalse(merge._pr_fact({"number": number,
+                self.assertFalse(merge.pr_fact({"number": number,
                                                  "url": f"https://github.com/o/r/pull/{number}"}))
         for entry in (None, [], "x", {}):
-            self.assertFalse(merge._pr_fact(entry))
+            self.assertFalse(merge.pr_fact(entry))
 
 
 class HostilePrListTest(Project):
@@ -2761,6 +2812,45 @@ class HostilePrListTest(Project):
         self.assertEqual(str(caught.exception), "BL-001: gh pr list gave an answer that is not "
                                                 "a list of pull requests")
         self.assertEqual(self.backlog.read_bytes(), before)
+
+
+class MergeFaultTest(unittest.TestCase):
+    """state["mergeError"]: one fault for as long as it is the same kind,
+    cleared after CLEAN_STEPS clean steps that reached GitHub."""
+
+    def test_the_kind_drops_ids_numbers_and_ports(self):
+        same = [("Please include `C3D4:5E6F:1A2B:3C4D:65A1B2C3` when reporting this issue.",
+                 "Please include `D2C8:3B7F:9F8E:7D6C:0BADF00D` when reporting this issue."),
+                ("read tcp 192.168.1.2:54321->140.82.112.3:443: read: connection reset by peer",
+                 "read tcp 192.168.1.2:60111->140.82.113.4:443: read: connection reset by peer"),
+                ("You have exceeded a secondary rate limit. Please wait 60 seconds "
+                 "(request ID deadbeefcafe0001).",
+                 "You have exceeded a secondary rate limit. Please wait 120 seconds "
+                 "(request ID feedface00000002)."),
+                ("BL-001: HTTP 502: Bad Gateway", "BL-002: HTTP 502: Bad Gateway")]
+        for one, two in same:
+            with self.subTest(one=one):
+                self.assertEqual(merge.fault_kind(one), merge.fault_kind(two))
+        self.assertNotEqual(merge.fault_kind("error connecting to api.github.com"),
+                            merge.fault_kind("gh auth login"))
+        self.assertNotEqual(merge.fault_kind("HTTP 502: Bad Gateway"),
+                            merge.fault_kind("HTTP 401: Bad credentials"))
+
+    def test_a_clean_step_counts_only_when_it_reached_github(self):
+        state = {"mergeError": None}
+        self.assertEqual(merge.note_failure(state, "down 1", NOW), [["merge-failed",
+                                                                    {"reason": "down 1"}]])
+        for n in range(5):
+            self.assertEqual(merge.note_failure(state, None, NOW, reached=False), [])
+        self.assertEqual(state["mergeError"]["reason"], "down 1")
+        merge.note_failure(state, None, NOW)
+        self.assertEqual(state["mergeError"]["clean"], 1)
+        self.assertEqual(merge.note_failure(state, "down 2", NOW + timedelta(minutes=1)), [])
+        self.assertEqual(state["mergeError"], {"reason": "down 2", "since": at(NOW),
+                                               "clean": 0})
+        for _ in range(merge.CLEAN_STEPS):
+            merge.note_failure(state, None, NOW)
+        self.assertIsNone(state["mergeError"])
 
 
 if __name__ == "__main__":

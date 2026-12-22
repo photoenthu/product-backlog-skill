@@ -208,7 +208,7 @@ EMPTY_STATE = {
     "notified": None,          # {"decisions": {...}, "alerts": {...}, ...}: what was sent
     "dueNoted": [],            # the decisions whose passed deadline was already logged
     "mainBehind": None,        # {"by", "since", "reason"}: local main is behind the remote
-    "mergeError": None,        # {"reason", "since"}: the last failure to reach the remote
+    "mergeError": None,        # {"reason", "since", "clean"}: the merge step's standing fault
     "sweepNoted": [],          # the work-folder sweep's problems already logged
     "mergeUnclear": {},        # {item id: text}: a gh pr merge failure not yet understood
     "mergeRetries": {},        # {item id: n}: gh pr merge failures GitHub could not answer
