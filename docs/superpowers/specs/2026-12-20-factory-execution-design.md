@@ -320,6 +320,24 @@ profile the launcher writes:
 - no read of `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.netrc`, `~/.npmrc`, `~/.claude`,
   the keychain files, or what `stages.verify.hide` adds; the keychain services are
   unreachable;
+- no read of the home folder at all, except the folders that hold tools: each folder of
+  `PATH` that is inside it (the home's child that holds it, such as `~/.local` or
+  `~/.cargo`, which brings `~/.rustup`; inside a standard folder such as `~/Documents`,
+  the entry's parent) and each entry of `workspace.read` (`~/...` or an absolute path in
+  the home folder, never the home folder itself, never in or above a hidden path; the
+  config refuses anything else). The paths leading to them can be looked up, not listed.
+  A set-up failure under the profile says that a tool outside `PATH` is opened with
+  `workspace.read`. The same rule closes the home folder to the build's set-up;
+- `/bin/launchctl` cannot be started (a program that speaks to launchd itself is not
+  stopped by this);
+- what a command leaves running is ended, best effort, when the pass ends, and before
+  the item's folders are made again or removed: a process whose start-up environment
+  holds the pass's `HOME` or `TMPDIR`, or, for a program of macOS's own whose environment
+  the kernel does not show, a sandboxed one working in the pass's folders. A process that
+  replaced its own environment is not found. A build run is marked the same way
+  (`BACKLOG_FACTORY_RUN`) and what it leaves is ended when the run ends. Each time
+  something is ended, or the process list cannot be read, one `left-behind-ended` event
+  says how many;
 - `HOME` and `TMPDIR` point into the work folder, and the environment is `PATH`, `LANG`
   and those two.
 
@@ -499,7 +517,7 @@ version 5, so an older plugin reports an unsupported version, not a damaged file
 
 ```
 git        {remote "origin", branch "main", sync "merge"}
-workspace  {setup []}
+workspace  {setup [], read []}
 protected  []
 stages.build   {mode off, maxRework 1, network [], byComplexity {simple, moderate, complex}}
 stages.verify  {commands [], testPaths ["tests/**", "**/*_test.*", "**/*.test.*"],

@@ -83,6 +83,7 @@ import factory_runner
 import factory_stages
 import factory_store as store
 import factory_windows as windows
+import factory_workspace
 
 PROBE_PROMPT = "Reply with exactly: OK"
 RUN_DIR_DAYS = 7                # a run's result folder is kept this long
@@ -1123,7 +1124,7 @@ def _next_item(path, cfg, now, stages, state=None, tried=None):
         else:
             # A handler with prepare may make its working folder there.
             spec, why = _checked_spec(lambda: handler["spec"](item, cfg, result_path, *extra),
-                                      handler, cwd_later="prepare" in handler)
+                                      handler, cwd_later="prepare" in handler, run=run_id)
         if why is not None:         # a handler is foreign code: its failure is the item's
             _item_failed(path, cfg, stage, item["id"], why, now, state)
             data = core.load(path)
@@ -1198,13 +1199,14 @@ def _item_failed(path, cfg, stage, item_id, why, now, state=None) -> None:
     _announce(path, note, item_id, stage, now, state)
 
 
-def _checked_spec(make, handler, cwd_later=False):
+def _checked_spec(make, handler, cwd_later=False, run=None):
     """(spec, None) for the run a handler or a job asks for, else (None,
-    why): its spec raised, lacks a key, is structured without a schema, or
+    why): its spec raised, lacks a key, is structured without a schema,
     names a working directory that is gone (a removed worktree, say: the
-    item's failure, never a hold). With `cwd_later` (a handler with
-    prepare) the directory need not exist yet: _run checks it after
-    prepare."""
+    item's failure, never a hold), or carries a factory_runner.RUN_ENV that
+    is not `run`, its own run id (a job's spec may carry none). With
+    `cwd_later` (a handler with prepare) the directory need not exist yet:
+    _run checks it after prepare."""
     try:
         spec = dict(make())
     except Exception as e:
@@ -1214,6 +1216,9 @@ def _checked_spec(make, handler, cwd_later=False):
         return None, f"spec is missing or has a bad {bad}"
     if handler.get("result") == "structured" and "jsonSchema" not in spec:
         return None, "a structured stage needs a jsonSchema in its spec"
+    named = (spec.get("extraEnv") or {}).get(factory_runner.RUN_ENV)
+    if named is not None and (run is None or named != run):
+        return None, f"spec names a run that is not its own in {factory_runner.RUN_ENV}"
     cwd = spec.get("cwd")
     if cwd is not None and not (isinstance(cwd, (str, os.PathLike))
                                 and (cwd_later or os.path.isdir(cwd))):
@@ -1388,6 +1393,8 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
     finally:
         if state["run"] is not None:
             state["run"]["pid"] = None  # the runner has ended and reaped the group
+        if entered:                     # before validate, whatever the outcome
+            _end_run_left_behind(path, work, spec)
     finished = clock()
     outcome, error, stage_result = _judge(path, work, done, cfg, finished,
                                           state["run"].get("interrupted"))
@@ -1455,6 +1462,33 @@ def _run(path, cfg, state, runner, clock, work, now) -> dict:
     _announce_job(path, job_note, finished, state)
     return {"outcome": "ran", "run": work["runId"], "stage": work["stage"],
             "item": work["item"], "result": outcome}
+
+
+def _end_run_left_behind(path, work, spec) -> None:
+    """End what a model run's commands left running, once the run is over
+    and before its stage's validate reads anything (the build's hold): this
+    user's processes whose start-up environment holds the run's own
+    factory_runner.RUN_ENV (its run id, which the spec put in extraEnv and
+    _checked_spec checked), and sandboxed ones of macOS's own programs
+    whose working folder is the run's (factory_exec.end_left_behind). A
+    left-behind-ended event says how many. Nothing for a run whose spec
+    names none (the front half's runs and the probe have no Bash tool).
+    Never raises; bounded by factory_exec.LEFT_SECONDS. Starts no process:
+    the one Popen of claude stays in factory_runner.run."""
+    value = (spec.get("extraEnv") or {}).get(factory_runner.RUN_ENV)
+    if value is None or value != work["runId"]:
+        return
+    try:
+        done = factory_exec.end_left_behind(
+            [f"{factory_runner.RUN_ENV}={value}"],
+            [spec["cwd"]] if isinstance(spec.get("cwd"), str) else [],
+            factory_workspace.confine_roots())
+        if done["ended"] or done["problem"]:
+            events.append(path, factory_workspace.LEFT_EVENT, item=work["item"],
+                          stage=work["stage"], count=done["ended"], problem=done["problem"])
+    except Exception as e:              # bookkeeping never decides a run
+        print(f"factory: processes left behind could not be ended ({type(e).__name__})",
+              file=sys.stderr)
 
 
 def _begin(path, cfg, state, clock, work, now):

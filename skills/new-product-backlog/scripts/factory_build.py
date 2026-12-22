@@ -731,7 +731,10 @@ def author(root) -> dict:
 def build_spec(item, cfg, result_path, ctx) -> dict:
     """The run, in a new attempt's copy: a fresh token (factory_workspace
     .new_token) names <item>/build/<token>/repo, which prepare makes. The
-    engine asks the spec once per run, so every run gets its own copy."""
+    engine asks the spec once per run, so every run gets its own copy. The
+    run's environment carries the commit author and its own run id
+    (factory_runner.RUN_ENV), by which the engine ends what the run's
+    commands left running once it is over (factory._end_run_left_behind)."""
     backlog = ctx["backlog_path"]
     repo = os.path.realpath(ws.attempt_paths(backlog, item["id"], ws.new_token())["repo"])
     limits = cfg["stages"]["build"]["byComplexity"][level(item, cfg)]
@@ -740,7 +743,9 @@ def build_spec(item, cfg, result_path, ctx) -> dict:
     spec.update({key: limits[key] for key in stages.RUN_SETTINGS})
     spec.update(tools=TOOLS, noSkills=True, permissionMode="dontAsk", cwd=repo,
                 settingsJson=settings(repo, cfg, hook_command()),
-                extraEnv=author(stages.project_root(backlog)), jsonSchema=BUILD_SCHEMA,
+                extraEnv=dict(author(stages.project_root(backlog)),
+                              **{factory_runner.RUN_ENV: ctx["run"]}),
+                jsonSchema=BUILD_SCHEMA,
                 inputCopy=copy_path)
     return spec
 
@@ -752,10 +757,11 @@ def _one_line(text) -> str:
 
 
 def setup_digest(cfg) -> str:
-    """A digest of what a set-up runs: the commands, the sandbox mode and the
-    hidden paths that shape its sandbox."""
+    """A digest of what a set-up runs: the commands, the sandbox mode, the
+    hidden paths and the folders opened in the home folder (workspace.read)
+    that shape its sandbox."""
     what = {"setup": cfg["workspace"]["setup"], "sandbox": cfg["stages"]["verify"]["sandbox"],
-            "hide": cfg["stages"]["verify"]["hide"]}
+            "hide": cfg["stages"]["verify"]["hide"], "read": cfg["workspace"]["read"]}
     return hashlib.sha256(json.dumps(what, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -1127,7 +1133,13 @@ def build_prepare(item, cfg, ctx) -> None:
     remembered in meta.json ("setupFailed": {"base", "at", "ran", "check",
     "detail"}; make rewrites the file) and refused again at once, without a
     clone, while the base and what the set-up runs (setup_digest) are the
-    same and the refusal is less than an hour old."""
+    same and the refusal is less than an hour old. With the sandbox on, a
+    set-up failure's detail ends with factory_workspace.HOME_CLOSED_NOTE
+    (the set-up could not read the home folder).
+
+    However the set-up ends, what its commands left running is ended
+    (factory_workspace.end_left_behind), and make ends what earlier
+    attempts and passes left before it removes their folders."""
     import factory                      # at call time: factory imports this module's registry
     NotNow = factory.NotNow
     backlog, root, now = ctx["backlog_path"], ctx["root"], ctx["now"]
@@ -1195,8 +1207,12 @@ def build_prepare(item, cfg, ctx) -> None:
                 raise NotNow("workspace", _one_line(e)) from None
             except ValueError:
                 raise NotNow("workspace", SETUP_UNUSABLE) from None
+            finally:                    # whatever ended the set-up: nothing is swallowed
+                ws.end_left_behind(backlog, item["id"], "build", made)
             if failed is not None:
                 detail = f"{failed['name']} failed: {_failure_line(failed)}"
+                if cfg["stages"]["verify"]["sandbox"] == "on":
+                    detail += " " + ws.HOME_CLOSED_NOTE
                 _remember(backlog, item["id"], base, ran, now, "setup", detail)
                 raise NotNow("setup", detail)
             detail = settings_after_setup(made["repo"], before)

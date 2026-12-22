@@ -3950,7 +3950,15 @@ class SpecRulesTest(Engine):
                 self.assertIsNone(factory._bad_spec_key(spec))
                 # As _next_item asks it: a handler with prepare makes its cwd there.
                 self.assertEqual(factory._checked_spec(lambda: spec, h,
-                                                       cwd_later="prepare" in h)[1], None)
+                                                       cwd_later="prepare" in h,
+                                                       run="r-1")[1], None)
+                # A run id in the environment is the run's own, or none at all.
+                named = (spec.get("extraEnv") or {}).get(factory_runner.RUN_ENV)
+                self.assertIn(named, (None, "r-1"))
+                if named is not None:
+                    self.assertIsNotNone(factory._checked_spec(lambda: spec, h,
+                                                               cwd_later="prepare" in h,
+                                                               run="r-2")[1])
         self.assertTrue(factory_stages.JOBS)
         for name, job in factory_stages.JOBS.items():
             with self.subTest(job=name):

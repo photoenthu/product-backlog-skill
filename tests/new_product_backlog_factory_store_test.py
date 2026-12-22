@@ -422,7 +422,7 @@ class ExecutionConfigTest(_Project):
 
     def test_the_defaults(self):
         self.assertEqual(store.DEFAULT_CONFIG["git"], self.GIT)
-        self.assertEqual(store.DEFAULT_CONFIG["workspace"], {"setup": []})
+        self.assertEqual(store.DEFAULT_CONFIG["workspace"], {"setup": [], "read": []})
         self.assertEqual(store.DEFAULT_CONFIG["protected"], [])
         self.assertEqual(store.DEFAULT_CONFIG["merge"], self.MERGE)
         for name in ("build", "verify", "review", "merge", "select"):
@@ -457,7 +457,7 @@ class ExecutionConfigTest(_Project):
         self.write(cfg)
         loaded = store.load_config(self.path)
         self.assertEqual(loaded["git"], dict(self.GIT, branch="trunk"))
-        self.assertEqual(loaded["workspace"], {"setup": []})
+        self.assertEqual(loaded["workspace"], {"setup": [], "read": []})
         self.assertEqual(loaded["merge"], dict(self.MERGE, maxLines=50,
                                                classes={"api": ["api/**"]}, auto=["api"]))
         build = StagesConfigTest.STAGES["build"]
@@ -499,6 +499,7 @@ class ExecutionConfigTest(_Project):
             (("git",), {"remote": "up_stream.1", "branch": "release/2.x", "sync": "ff"}),
             (("git",), {"remote": "o" * 60, "branch": "b" * 100, "sync": "off"}),
             (("workspace", "setup"), [dict(command, name=f"s{n}") for n in range(10)]),
+            (("workspace", "read"), ["~/tools/sdk", "~/.local", "~/.cargo/bin"]),
             (("protected",), ["p" * 200] * 100),
             (("merge",), {"method": "rebase", "auto": ["tests"], "classes": {},
                           "maxLines": 100000, "maxFiles": 1000, "checksWaitMinutes": 0}),
@@ -560,6 +561,19 @@ class ExecutionConfigTest(_Project):
             ("config.git.sync", ("git", "sync"), "rebase"),
             ("config.workspace", ("workspace",), []),
             ("config.workspace", ("workspace",), {"setup": [], "x": 1}),
+            ("config.workspace", ("workspace",), {"setup": []}),
+            ("config.workspace.read", ("workspace", "read"), "~/tools"),
+            ("config.workspace.read", ("workspace", "read"), [5]),
+            ("config.workspace.read", ("workspace", "read"), ["~/t"] * 51),
+            ("config.workspace.read[0]", ("workspace", "read"), ["tools"]),
+            ("config.workspace.read[0]", ("workspace", "read"), ["~"]),
+            ("config.workspace.read[0]", ("workspace", "read"), ["~/"]),
+            ("config.workspace.read[0]", ("workspace", "read"), ["~/.ssh"]),
+            ("config.workspace.read[0]", ("workspace", "read"), ["~/.ssh/keys"]),
+            ("config.workspace.read[0]", ("workspace", "read"), ["/opt/tools"]),
+            ("config.workspace.read[1]", ("workspace", "read"), ["~/a", "~/a/../b"]),
+            ("config.workspace.read[0]", ("workspace", "read"), ['~/a"b']),
+            ("config.workspace.read[0]", ("workspace", "read"), ["~/a\nb"]),
             ("config.workspace.setup", ("workspace", "setup"), "make"),
             ("config.workspace.setup", ("workspace", "setup"),
              [dict(c, name=f"s{n}") for n in range(11)]),

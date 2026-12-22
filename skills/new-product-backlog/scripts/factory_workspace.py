@@ -50,9 +50,13 @@ could ever write. A command can write its folder's .git/config
 (core.fsmonitor, core.hooksPath, a filter or a diff driver), its hooks, or
 (a build's) its .git/commondir, and the launcher's next git call there
 would run them outside any sandbox. A process a command leaves behind (one
-that started its own session) is not ended by the launcher: it lives on,
-inside its sandbox, with write access only to the folders its profile
-named, until it exits. So no folder is ever named by two profiles: every
+that started its own session) is ended afterwards, best effort
+(end_left_behind: by the HOME and TMPDIR its environment started with, at
+the end of a pass, after a build's set-up and before earlier folders are
+removed); one that replaced its own environment when it started a new
+program is not found that way, and lives on, inside its sandbox, with
+write access only to the folders its profile named, until it exits. So no
+folder is ever named by two profiles: every
 build attempt and every verification pass gets folders under a fresh token
 (new_token), and
   make      fills a new attempt's repo/ from the main repository and runs
@@ -311,6 +315,80 @@ def confine_roots() -> list:
     """The roots no command may read beyond its own write folders: the work
     root and the temporary root (factory_exec.profile's `confine`)."""
     return [store.work_dir(), store.tmp_root()]
+
+
+def home_rules(backlog_path, cfg, env) -> dict:
+    """factory_exec.profile's `home` and `home_open` for a command whose
+    environment is `env`: the account's home folder (real_home) closed to
+    reading but for factory_exec.open_list's folders, built from env's PATH
+    and workspace.read, keeping out the main repository's root and the work
+    and temporary roots (as written and as real paths: each has rules of
+    its own). Nothing under the home folder is resolved."""
+    home = real_home()
+    keep = [os.fspath(_root(backlog_path))]
+    for root in confine_roots():
+        keep += [os.fspath(root), os.path.realpath(root)]
+    return {"home": home, "home_open": fexec.open_list(home, env.get("PATH", ""),
+                                                       cfg["workspace"]["read"], keep_out=keep)}
+
+
+# ------------------------------------------------- what commands left ----
+
+LEFT_EVENT = "left-behind-ended"
+
+
+def _earlier(backlog_path, item_id) -> tuple:
+    """(marks, folders) of every attempt and pass the item's folders still
+    name (build/<token>, verify/<token>, and the temporary folders, set
+    aside or not): each one's HOME and TMPDIR as its commands' environment
+    held them, and its folders. Only names are read, in folders no profile
+    writes; nothing is resolved."""
+    p = paths(backlog_path, item_id)
+    tokens = set()
+    for parent in (p["build"], p["verify"]):
+        if os.path.isdir(parent) and not os.path.islink(parent):
+            with os.scandir(parent) as found:
+                tokens.update(entry.name.split(GONE)[0] for entry in found)
+    prefix = store.item_tmp_dir(backlog_path, item_id).name + "."
+    tokens.update(path.name[len(prefix):].split(GONE)[0]
+                  for path in _pass_tmps(backlog_path, item_id))
+    marks, folders = [], []
+    for token in sorted(t for t in tokens if _TOKEN.fullmatch(t)):
+        tmp = _token_tmp(backlog_path, item_id, token)
+        for parent in (p["build"], p["verify"]):
+            marks.append(f"HOME={parent / token / 'home'}")
+            folders.append(parent / token)
+        marks.append(f"TMPDIR={tmp}")
+        folders.append(tmp)
+    return marks, folders
+
+
+def end_left_behind(backlog_path, item_id, stage, folders=None) -> int:
+    """End what commands left running (factory_exec.end_left_behind), best
+    effort, and say so in one left-behind-ended event ({"item", "stage",
+    "count", "problem"?}: no command line, no path) when anything was ended
+    or the process table could not be read. With `folders` ({"dir", "home",
+    "tmp"} of one attempt or pass: make's or new_pass's), the processes
+    whose environment holds that HOME or TMPDIR; without, those of every
+    attempt and pass the item's folders still name (_earlier: what an
+    earlier tick left). Never raises; returns how many were ended."""
+    try:
+        if folders is not None:
+            marks = [f"HOME={folders['home']}", f"TMPDIR={folders['tmp']}"]
+            places = [folders["dir"], folders["tmp"]]
+        else:
+            marks, places = _earlier(backlog_path, item_id)
+        done = fexec.end_left_behind(marks, places, confine_roots())
+    except (OSError, RuntimeError, ValueError, KeyError) as e:
+        done = {"ended": 0, "problem": f"the item's folders could not be read "
+                                       f"({type(e).__name__})"}
+    if done["ended"] or done["problem"]:
+        try:
+            events.append(backlog_path, LEFT_EVENT, item=item_id, stage=stage,
+                          count=done["ended"], problem=done["problem"])
+        except OSError:
+            pass
+    return done["ended"]
 
 
 def _set_aside(path: Path) -> Path | None:
@@ -658,7 +736,7 @@ def make(backlog_path, item, base, cfg, token) -> dict:
     branch = fgit.check_factory_branch(branch_name(item))
     left = []
     try:
-        remove(backlog_path, item["id"], left)
+        remove(backlog_path, item["id"], left, stage="build")
         if left:                        # reported once; the next removal retries them
             events.append(backlog_path, "workspace-leftover", item=item["id"],
                           left=[fgit.clean(f"{x['path']}: {x['reason']}", 300)
@@ -742,9 +820,12 @@ def clear_passes(backlog_path, item_id, deadline=None, check=None) -> list:
     clean line); a later pass never uses its name, and the next call tries
     it again. `check` is called before each entry, and with `deadline` (a
     time.monotonic value) factory_exec.TimedOut is raised once it has
-    passed. Nothing when there is no verify/ yet."""
+    passed. Nothing when there is no verify/ yet. Before anything is
+    renamed, what the commands of earlier attempts and passes left running
+    is ended (end_left_behind)."""
     p = paths(backlog_path, item_id)
     problems = []
+    end_left_behind(backlog_path, item_id, "verify")
 
     def gone(path, shown):
         if check is not None:
@@ -906,6 +987,9 @@ def collect(backlog_path, item, branch, repo) -> str:
 # ---------------------------------------------------------- set-up ----
 
 REPLACED = "a command replaced the work folder {what}, so {name} did not start"
+# Added to a set-up failure's text when its profile closed the home folder.
+HOME_CLOSED_NOTE = ("Set-up commands cannot read the home folder: a tool outside PATH is "
+                    "opened with workspace.read.")
 
 
 def real_home() -> str:
@@ -950,9 +1034,10 @@ def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
     sockets) only under the write folders (so a command cannot rewrite
     meta.json or the other clone), no read of the work root or the
     temporary root but the write folders (confine_roots; nothing found
-    there is listed or resolved), and the hidden paths of
-    factory_exec.hidden and stages.verify.hide, then `hide` (absolute paths;
-    the verify stage adds the main repository).
+    there is listed or resolved), no read of the account's home folder but
+    the tool folders on the commands' PATH and workspace.read (home_rules),
+    and the hidden paths of factory_exec.hidden and stages.verify.hide, then
+    `hide` (absolute paths; the verify stage adds the main repository).
     A write folder that is not a real folder of this user's (a link) is a
     ValueError, never followed. With the sandbox `off` there is no profile
     at all.
@@ -991,7 +1076,8 @@ def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
         text = fexec.profile([where, home, tmp],
                              fexec.hidden(real_home(),
                                           [*cfg["stages"]["verify"]["hide"], *hide]),
-                             network=True, confine=confine_roots())
+                             network=True, confine=confine_roots(),
+                             **home_rules(backlog_path, cfg, env))
         profile.write_text(text, encoding="utf-8")
     for n, command in enumerate(commands):
         problem = pass_problem(mine)
@@ -1060,7 +1146,7 @@ def _gone_items(backlog_path, item_id=None) -> list:
     return [project / name for name in names]
 
 
-def remove(backlog_path, item_id, problems=None) -> bool:
+def remove(backlog_path, item_id, problems=None, stage=None) -> bool:
     """Remove the item's work folder (its verification passes' folders
     with it) and its temporary folders, the build's and its passes',
     read-only and flagged files included, and what earlier removals of the
@@ -1079,9 +1165,14 @@ def remove(backlog_path, item_id, problems=None) -> bool:
     that is not a real folder where it should be (a link to elsewhere, say).
     A tmp root that is not this user's with mode 0700, or a temporary folder
     that cannot be set aside, does not keep the work folder: that goes first,
-    and the problem is raised afterwards (RuntimeError or OSError)."""
+    and the problem is raised afterwards (RuntimeError or OSError).
+
+    Before anything is renamed, what the commands of the item's attempts
+    and passes left running is ended (end_left_behind, its event naming
+    `stage`)."""
     problems = [] if problems is None else problems
     present = _check_item_dir(backlog_path, item_id)
+    end_left_behind(backlog_path, item_id, stage)
     try:
         removed, problem = _remove_tmp(backlog_path, item_id, problems), None
     except (RuntimeError, OSError) as e:     # reported once the work folder is gone

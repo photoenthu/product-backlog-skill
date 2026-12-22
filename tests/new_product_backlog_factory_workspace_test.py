@@ -26,7 +26,8 @@ import factory_exec as fexec  # noqa: E402
 import factory_git as fgit  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_workspace as ws  # noqa: E402
-from support import fixture_git, git_project, requires_sandbox, temporary_work_dir  # noqa: E402
+from support import (fixture_git, git_project, requires_ps, requires_sandbox,  # noqa: E402
+                     temporary_work_dir)
 
 LEFT_BEHIND = Path(__file__).resolve().parent / "left_behind.py"
 
@@ -1530,6 +1531,81 @@ class SetupTest(Project):
         self.assertEqual(got["name"], "one")
         self.assertIsNone(got["exit"])
         self.assertIn("no shell", got["tail"])
+
+
+SLEEPER = "import sys, time; open(sys.argv[2], 'w').close(); time.sleep(float(sys.argv[1]))"
+
+
+class LeftBehindTest(Project):
+    """What an earlier attempt or pass left running is ended before the
+    next one is made. Every process is the test's own child, carries the
+    HOME of an attempt or pass under the test's own temporary work root,
+    and ends itself after a short time; the cleanup kills it as well."""
+
+    def leave(self, home, seconds=20):
+        ready = self.scratch / f"ready-{len(list(self.scratch.glob('ready-*')))}"
+        proc = subprocess.Popen([sys.executable, "-c", SLEEPER, str(seconds), str(ready)],
+                                env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+                                cwd=self.scratch, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        until = time.time() + 10
+        while time.time() < until and not ready.exists():
+            time.sleep(0.02)
+        self.assertTrue(ready.exists())
+        return proc
+
+    def ended(self):
+        return [(e["item"], e["stage"], e["count"]) for e in events.recent(self.backlog, 50)
+                if e["type"] == ws.LEFT_EVENT]
+
+    @requires_ps
+    def test_make_ends_what_the_earlier_attempt_left(self):
+        first = ws.make(self.backlog, item(), self.base, self.cfg, ws.new_token())
+        proc = self.leave(first["home"])
+        other = self.leave(self.scratch / "elsewhere")
+        ws.make(self.backlog, item(), self.base, self.cfg, ws.new_token())
+        self.assertEqual(proc.wait(timeout=10), -15)
+        self.assertIsNone(other.poll())
+        self.assertEqual(self.ended(), [("BL-001", "build", 1)])
+
+    @requires_ps
+    def test_a_new_pass_ends_what_the_earlier_pass_left(self):
+        made = CheckoutTest.built(self)
+        head = self.commit(made["repo"], {"tests/test_a.py": "a, weakened\n"})
+        ws.collect(self.backlog, item(), made["branch"], made["repo"])
+        first = ws.new_pass(self.backlog, item(), head)
+        proc = self.leave(first["home"])
+        ws.new_pass(self.backlog, item(), head)
+        self.assertEqual(proc.wait(timeout=10), -15)
+        self.assertEqual(self.ended(), [("BL-001", "verify", 1)])
+
+    def test_nothing_found_writes_no_event(self):
+        ws.make(self.backlog, item(), self.base, self.cfg, ws.new_token())
+        ws.make(self.backlog, item(), self.base, self.cfg, ws.new_token())
+        self.assertEqual(self.ended(), [])
+
+    def test_a_process_table_that_cannot_be_read_is_an_event_never_a_failure(self):
+        ws.make(self.backlog, item(), self.base, self.cfg, ws.new_token())
+        with mock.patch.object(fexec._Procs, "pids", side_effect=OSError("no")):
+            self.assertEqual(ws.end_left_behind(self.backlog, "BL-001", "build"), 0)
+        [found] = [e for e in events.recent(self.backlog, 50) if e["type"] == ws.LEFT_EVENT]
+        self.assertEqual(found["count"], 0)
+        self.assertTrue(found["problem"].startswith("the process list could not be read"))
+
+
+class HomeRulesTest(Project):
+    def test_the_repository_and_the_roots_are_kept_out(self):
+        home = os.path.dirname(self.root)        # a stand-in: the folder holding the repository
+        path = os.pathsep.join([f"{home}/{os.path.basename(self.root)}/bin",
+                                f"{home}/.local/bin", "/usr/bin"])
+        cfg = dict(self.cfg, workspace={"setup": [], "read": ["~/tools/sdk"]})
+        with mock.patch.object(ws, "real_home", return_value=home):
+            got = ws.home_rules(self.backlog, cfg, {"PATH": path})
+        self.assertEqual(got, {"home": home,
+                               "home_open": sorted([f"{home}/.local", f"{home}/tools/sdk"])})
 
 
 if __name__ == "__main__":

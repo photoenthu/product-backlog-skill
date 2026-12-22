@@ -416,7 +416,11 @@ class RunnerTest(unittest.TestCase):
     def test_env_problem(self):
         ok = {"GIT_AUTHOR_NAME": "A", "GIT_COMMITTER_EMAIL": "a@example.com"}
         self.assertEqual(runner.EXTRA_ENV, ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
-                                            "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"))
+                                            "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+                                            "BACKLOG_FACTORY_RUN"))
+        self.assertEqual(runner.RUN_ENV, "BACKLOG_FACTORY_RUN")
+        self.assertIsNone(runner.env_problem({"extraEnv": {
+            runner.RUN_ENV: "20261222T101010Z-build-BL-001"}}))
         self.assertIsNone(runner.env_problem({}))
         self.assertIsNone(runner.env_problem({"extraEnv": {}}))
         self.assertIsNone(runner.env_problem({"extraEnv": ok}))

@@ -29,8 +29,12 @@ and /home) and the temporary folder (<tmp root>/<12 hex>.<token>/t), and does
 all its git there (the checkout, and on the second pass the restore) before
 any command runs in them. No profile of an earlier command, pass, attempt
 or stage names them. A process a command leaves behind (one that started
-its own session) is not ended by the launcher: it lives on, inside its
-sandbox, with write access only to its own pass's folders, until it exits.
+its own session) is ended at the end of the pass, also one ended by a
+time-out, a stop or an interruption (factory_workspace.end_left_behind: by
+the pass's HOME and TMPDIR in its start-up environment; a left-behind-ended
+event says how many). One that replaced its own environment when it started
+a new program is not found that way: it lives on, inside its sandbox, with
+write access only to its own pass's folders, until it exits.
 What earlier passes left is renamed aside and removed at the start of a
 pass; what cannot be removed is reported once in that run's next (a
 verify-leftover event), never reused, and tried again by the next pass.
@@ -49,9 +53,12 @@ folders (factory_exec.profile's confine: each root closed, the pass's
 folders opened, file-read-metadata on the folders between), so it reads
 no other pass's, item's or project's folders, and nothing a process left
 behind makes there later, and nothing found there is listed or resolved to
-build the profile. It cannot read factory_exec.hidden under the account's
-home, stages.verify.hide or the main repository (the operator's working
-files and git objects; the checkout needs none of it). sandbox-exec reads
+build the profile. It cannot read the account's home folder, but for the
+tool folders on its PATH and workspace.read (factory_workspace.home_rules),
+nor factory_exec.hidden inside those, stages.verify.hide or the main
+repository (the operator's working files and git objects; the checkout
+needs none of it). A set-up failure's evidence then says that a tool
+outside PATH is opened with workspace.read. sandbox-exec reads
 the profile before the sandbox applies, and the log is a descriptor the
 launcher opened, so hiding the main repository hides neither (measured on
 2026-12-21). With the
@@ -273,6 +280,19 @@ def _pass(item, cfg, ctx, label, restore=None, found=None) -> _Pass:
                               deadline=ctx["deadline"], check=ctx["on_heartbeat"], found=found)
     except fgit.GitError as e:
         raise core.BacklogError(f"the checkout could not be made: {e.text or e.kind}") from None
+    try:
+        return _commands(item, cfg, ctx, label, folders, log)
+    finally:
+        # After the last command and the work-folder check, and also when
+        # the pass ends by a time-out, a stop or an interruption: nothing
+        # is swallowed here.
+        ws.end_left_behind(backlog, item_id, "verify", folders)
+
+
+def _commands(item, cfg, ctx, label, folders, log) -> _Pass:
+    """The set-up and verification commands of one pass in its `folders`."""
+    backlog, item_id = ctx["backlog_path"], item["id"]
+    run_dir = Path(ctx["runDir"])
     leftovers = folders["leftovers"]
     where = folders["checkout"]
     # Everything below that names a write folder is taken now, before the
@@ -286,7 +306,8 @@ def _pass(item, cfg, ctx, label, restore=None, found=None) -> _Pass:
             raise ValueError("the verify profile must not be written where a command can write")
         profile.write_text(fexec.profile([where, folders["home"], folders["tmp"]],
                                          hidden_paths(cfg, ctx["root"]), network=False,
-                                         confine=ws.confine_roots()), encoding="utf-8")
+                                         confine=ws.confine_roots(),
+                                         **ws.home_rules(backlog, cfg, env)), encoding="utf-8")
     _note(log, f"== {label}\n")
     ran = False                         # whether a command has run in this pass's folders
     if cfg["workspace"]["setup"]:
@@ -543,6 +564,8 @@ def verify_next(item, result, ctx) -> dict:
         return {"stage": "review", "factory": {"verify": record}, "events": found}
     failed = result["failed"]
     evidence = f"{failed['name']} failed ({_how(result)}):\n{failed['output']}"
+    if failed["name"].startswith(SETUP_PREFIX) and result["sandbox"] == "on":
+        evidence += "\n" + ws.HOME_CLOSED_NOTE
     answer = build.back(item, cfg, "verify", evidence, now)
     answer["factory"] = dict(answer.get("factory") or {}, verify=record)
     answer["events"] = found + list(answer.get("events") or [])

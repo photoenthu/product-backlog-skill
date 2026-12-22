@@ -40,7 +40,7 @@ import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_verify as verify  # noqa: E402
 import factory_workspace as ws  # noqa: E402
-from support import (fixture_git, git_project, requires_sandbox,  # noqa: E402
+from support import (fixture_git, git_project, requires_ps, requires_sandbox,  # noqa: E402
                      temporary_work_dir)
 
 NOW = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
@@ -72,6 +72,47 @@ def leave_behind(script, seconds=8):
             "POSIX::setsid(); $| = 1; print \"CHILD=$$\\n\"; my $end = time() + "
             f"{seconds}; {script}")
     return "/usr/bin/perl -e " + shlex.quote(body)
+
+
+def not_found(test):
+    """For the rest of `test`, the launcher finds no process left behind
+    (factory_exec.end_left_behind ends nothing), as with one that replaced
+    its own environment: the folders alone must hold against it."""
+    patcher = mock.patch.object(fexec, "end_left_behind",
+                                return_value={"ended": 0, "problem": None})
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
+def leave_running(ready, seconds=20) -> str:
+    """A shell line that leaves a Python process running in a session of
+    its own, with the line's environment, which makes `ready` (a path under
+    the test's own folder) and ends itself after `seconds`; the line waits
+    for `ready` and prints CHILD=<pid> (to the verify log)."""
+    script = ("import os, subprocess, sys, time; "
+              "p = subprocess.Popen([sys.executable, '-c', 'import sys, time; "
+              "open(sys.argv[1], \"w\").close(); time.sleep(float(sys.argv[2]))', sys.argv[1], "
+              "sys.argv[2]], start_new_session=True, stdin=subprocess.DEVNULL, "
+              "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+              "until = time.time() + 10; "
+              "[time.sleep(0.02) for _ in iter(lambda: os.path.exists(sys.argv[1]) "
+              "or time.time() >= until, True)]; "
+              "print('CHILD=%d' % p.pid, flush=True)")
+    return " ".join(shlex.quote(x) for x in (sys.executable, "-c", script, str(ready),
+                                              str(seconds)))
+
+
+def running(pid, seconds=5) -> bool:
+    """Whether `pid` is still a running process after up to `seconds` (one
+    that has ended is not, reaped or not)."""
+    until = time.time() + seconds
+    while True:
+        known = fexec._Procs().info(pid)
+        if known is None or known[3]:
+            return False
+        if time.time() >= until:
+            return True
+        time.sleep(0.05)
 
 
 class Project(unittest.TestCase):
@@ -230,13 +271,24 @@ class Project(unittest.TestCase):
 
     def end_children(self):
         """End every process a command left behind on purpose (CHILD=<pid>
-        in a verify log)."""
+        in a verify log) and still running in this test's work root: the
+        launcher may have ended it already, and its pid may be another
+        process's by now."""
+        procs, work = fexec._Procs(), os.fspath(self.work) + "/"
         for run in self.run_dirs():
             log = run / verify.LOG_NAME
             if not log.exists():
                 continue
             for pid in re.findall(r"^CHILD=(\d+)$", log.read_text(errors="replace"), re.M):
                 try:
+                    known = procs.info(int(pid))
+                    if known is None or known[3] or known[0] != os.getuid():
+                        continue
+                    cwd = procs.cwd(int(pid)) or ""
+                    env = procs.environment(int(pid)) or []
+                    if not (cwd + "/").startswith(work) and not any(
+                            e.startswith(f"HOME={work}".encode()) for e in env):
+                        continue
                     os.kill(int(pid), signal.SIGKILL)
                 except OSError:
                     pass
@@ -841,6 +893,7 @@ class LeftBehindTest(Project):
         super().setUp()
         self.configure(sandbox="on")
         self.addCleanup(self.end_children)
+        not_found(self)
 
     def test_a_swapped_home_gives_the_second_pass_nothing(self):
         outside = self.scratch / "outside"
@@ -938,6 +991,7 @@ class ConfinedTest(Project):
         super().setUp()
         self.configure(sandbox="on")
         self.addCleanup(self.end_children)
+        not_found(self)
         self.linked = self.scratch / "linked"
         self.linked.mkdir()
         (self.linked / "secret").write_text("linked-secret\n")
@@ -1084,6 +1138,115 @@ class ConfinedTest(Project):
         self.assertFalse(self.paths()["dir"].exists())
         self.wait_for_children()
         self.assertIn("WRITE-REFUSED", (self.run_dir() / verify.LOG_NAME).read_text())
+
+
+class LeftRunningTest(Project):
+    """What a pass's commands leave running is ended at the end of the
+    pass. Every such process is the test's own (a command it configured),
+    carries the pass's HOME or works in the pass's folders, and ends itself
+    after a short time; the cleanup ends it too (end_children)."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(self.end_children)
+
+    def pids(self):
+        log = (self.run_dir() / verify.LOG_NAME).read_text()
+        return [int(p) for p in re.findall(r"^CHILD=(\d+)$", log, re.M)]
+
+    @requires_ps
+    def test_a_pass_ends_what_its_command_left_running(self):
+        ready = self.scratch / "ready"
+        self.configure(commands=[command("daemon", leave_running(ready))])
+        self.make_branch({"src/thing.py": "THING = 1\n"})
+        self.tick()
+        self.assertTrue(ready.exists())
+        self.assertEqual(self.factory_obj()["stage"], "review")
+        [pid] = self.pids()
+        self.assertFalse(running(pid))
+        found = self.of_type("left-behind-ended")
+        self.assertEqual([(e["item"], e["stage"], e["count"]) for e in found],
+                         [("BL-001", "verify", 1)])
+        self.assertEqual(set(found[0]) - {"ts", "type"}, {"item", "stage", "count"})
+
+    @requires_ps
+    def test_a_pass_cut_short_by_the_stages_time_still_ends_it(self):
+        ready = self.scratch / "ready"
+        self.configure(commands=[command("daemon", leave_running(ready) + "; sleep 30")])
+        self.make_branch({"src/thing.py": "THING = 1\n"})
+
+        def short(ctx):
+            return dict(ctx, deadline=time.monotonic() + 4)
+
+        self.tick(self.wrapped(short))
+        self.assertEqual(self.factory_obj()["attempts"], {"verify": 1})   # the stage's timeout
+        [pid] = self.pids()
+        self.assertFalse(running(pid))
+        self.assertEqual(len(self.of_type("left-behind-ended")), 1)
+
+    @requires_ps
+    @requires_sandbox
+    def test_a_sandboxed_program_of_macoss_own_left_behind_is_ended(self):
+        # perl's environment is not shown by the kernel: it is found by its
+        # sandbox and its working folder, the pass's checkout.
+        self.configure(sandbox="on", commands=[command("left", leave_behind(
+            "while (time() < $end) { select(undef, undef, undef, 0.05) }", seconds=20))])
+        self.make_branch({"src/thing.py": "THING = 1\n"})
+        self.tick()
+        [pid] = self.pids()
+        self.assertFalse(running(pid))
+        self.assertEqual([e["count"] for e in self.of_type("left-behind-ended")], [1])
+
+
+@requires_sandbox
+class HomeClosedTest(Project):
+    """With the sandbox on, set-up and verification commands read nothing
+    in the home folder but the tool folders on PATH and workspace.read: a
+    stand-in home made by the test (real_home patched)."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.scratch / "home"
+        for folder in ("Documents/other", "tools/sdk"):
+            (self.home / folder).mkdir(parents=True)
+        (self.home / "Documents" / "other" / ".env").write_text("SECRET=1\n")
+        (self.home / "tools" / "sdk" / "VERSION").write_text("sdk 1\n")
+        patcher = mock.patch.object(ws, "real_home", return_value=str(self.home))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_set_up_and_verification_commands_cannot_read_it(self):
+        secret = shlex.quote(str(self.home / "Documents" / "other" / ".env"))
+        sdk = shlex.quote(str(self.home / "tools" / "sdk" / "VERSION"))
+        # head, not cat: cat stats its standard output, the log, which is in
+        # the hidden main repository, and is refused (as at 5bff86c).
+        read = f"! head -n 1 {secret} && head -n 1 {sdk}"
+        cfg = self.configure(sandbox="on", setup=[command("deps", read)],
+                             commands=[command("tests", read)])
+        cfg["workspace"]["read"] = ["~/tools/sdk"]
+        store.save_config(self.backlog, cfg)
+        self.make_branch({"src/thing.py": "THING = 1\n"})
+        self.tick()
+        obj = self.factory_obj()
+        self.assertEqual(obj["stage"], "review", obj.get("rework"))
+        log = (self.run_dir() / verify.LOG_NAME).read_text()
+        self.assertEqual(log.count("sdk 1"), 2)
+        self.assertEqual(log.count("Operation not permitted"), 2)
+        self.assertNotIn("SECRET", log)
+        for profile in self.run_dir().glob("*.sb"):
+            text = profile.read_text()
+            self.assertIn(f'(deny file-read* (subpath "{self.home}"))', text)
+            self.assertIn(f'(subpath "{self.home}/tools/sdk")', text)
+
+    def test_a_set_up_failure_says_how_a_tool_is_opened(self):
+        self.configure(sandbox="on", setup=[command("deps", "echo broke; exit 3")])
+        self.make_branch({"src/thing.py": "THING = 1\n"})
+        self.tick()
+        obj = self.factory_obj()
+        self.assertEqual(obj["stage"], "build")
+        self.assertTrue(obj["rework"]["evidence"].endswith("\n" + ws.HOME_CLOSED_NOTE))
+        self.assertTrue(obj["rework"]["evidence"].startswith("setup:deps failed (exit 3):"))
+        self.assertNotIn(str(self.home), obj["rework"]["evidence"])
 
 
 class InterruptTest(Project):

@@ -84,8 +84,14 @@ import factory_store as store
 
 ENV_KEEP = ("HOME", "PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE",
             "TMPDIR", "TERM", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR")
-# The only variables a spec may add (its extraEnv): who a build's commits are by.
-EXTRA_ENV = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")
+# Names a build run in its process's environment, which its Bash commands
+# inherit: the engine ends this user's processes that started with it once
+# the run is over (factory._end_run_left_behind, factory_exec.end_left_behind).
+RUN_ENV = "BACKLOG_FACTORY_RUN"
+# The only variables a spec may add (its extraEnv): who a build's commits are
+# by, and RUN_ENV.
+EXTRA_ENV = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+             RUN_ENV)
 EXTRA_ENV_MAX = 200                    # characters in one extraEnv value
 PERMISSION_MODES = ("manual", "dontAsk")   # the modes a spec may name; "manual" by default
 DENIALS_MAX = 200                      # denied calls kept from one run
@@ -388,9 +394,9 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
     `assistantError` is the last assistant line's error name, and `denials`
     the result line's denied tool calls ([] without a result line).
 
-    `extraEnv` adds the commit author's variables (EXTRA_ENV) to the scrubbed
-    environment; a spec whose extraEnv env_problem refuses raises ValueError
-    before anything starts."""
+    `extraEnv` adds the commit author's variables and RUN_ENV (EXTRA_ENV) to
+    the scrubbed environment; a spec whose extraEnv env_problem refuses
+    raises ValueError before anything starts."""
     if os.environ.get(NO_REAL_RUNS_ENV) and not spec.get("binary"):
         raise RuntimeError(f"refusing to start a real run: {NO_REAL_RUNS_ENV} is set")
     problem = env_problem(spec)

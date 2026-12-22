@@ -161,8 +161,11 @@ DEFAULT_CONFIG = {
     # The execution stages: the remote and branch a build starts from and a
     # pull request targets, set-up commands for a fresh checkout, paths a
     # build may not change, and the rules for merging without the operator.
+    # workspace.read: folders a set-up or verification command may read
+    # (tools that are not on PATH), ~/... or absolute, in the home folder,
+    # which is otherwise closed to every command (factory_exec.read_problem).
     "git": {"remote": "origin", "branch": "main", "sync": "merge"},
-    "workspace": {"setup": []},
+    "workspace": {"setup": [], "read": []},
     "protected": [],
     "merge": {"method": "squash", "auto": ["docs", "tests"],
               "classes": {"docs": ["docs/**", "README.md", "CHANGELOG.md"]},
@@ -445,14 +448,43 @@ def validate_config(cfg: object) -> list[str]:
     problems.extend(_validate_git(cfg["git"]))
     workspace = cfg["workspace"]
     if not isinstance(workspace, dict) or set(workspace) != set(DEFAULT_CONFIG["workspace"]):
-        problems.append("config.workspace: must have exactly setup")
+        problems.append("config.workspace: must have exactly setup and read")
     else:
         problems.extend(_validate_commands(workspace["setup"], "config.workspace.setup",
                                            SETUP_MAX))
+        verify = cfg["stages"].get("verify") if isinstance(cfg["stages"], dict) else None
+        problems.extend(_validate_read(workspace["read"],
+                                       verify.get("hide") if isinstance(verify, dict) else []))
     if not _strings(cfg["protected"], PATTERNS_MAX, PATTERN_MAX):
         problems.append(f"config.protected: must be a list of at most {PATTERNS_MAX} "
                         f"patterns of at most {PATTERN_MAX} characters")
     problems.extend(_validate_merge(cfg["merge"]))
+    return problems
+
+
+def _validate_read(read, hide) -> list[str]:
+    """workspace.read: at most HIDE_MAX strings of at most HIDE_TEXT_MAX
+    characters, each one factory_exec.read_problem accepts against the
+    account's home folder and stages.verify.hide (the same rules as hide,
+    and in the home folder, neither the home folder itself nor in or above
+    a hidden path). A problem never names the entry: it can name the
+    account."""
+    p = "config.workspace.read"
+    if not _strings(read, HIDE_MAX, HIDE_TEXT_MAX):
+        return [f"{p}: must be a list of at most {HIDE_MAX} strings of at most "
+                f"{HIDE_TEXT_MAX} characters"]
+    import factory_exec                 # at call time: it imports this module
+    import pwd
+    try:
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        home = str(Path.home())
+    hide = [h for h in hide if isinstance(h, str)] if isinstance(hide, list) else []
+    problems = []
+    for n, entry in enumerate(read):
+        why = factory_exec.read_problem(entry, home, hide)
+        if why is not None:
+            problems.append(f"{p}[{n}]: {why}")
     return problems
 
 

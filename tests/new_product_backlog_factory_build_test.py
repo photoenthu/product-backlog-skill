@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -37,7 +38,8 @@ import factory_git as fgit  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_workspace as ws  # noqa: E402
-from support import fixture_git, git_project, temporary_work_dir  # noqa: E402
+from support import (fixture_git, git_project, requires_ps, requires_sandbox,  # noqa: E402
+                     temporary_work_dir)
 
 LEFT_BEHIND = Path(__file__).resolve().parent / "left_behind.py"
 
@@ -119,6 +121,44 @@ def raw_git(root, *args, env=None):
 
 
 # ------------------------------------------------------------- the level ----
+
+def leave_running(ready, seconds=20) -> str:
+    """A shell line that leaves a Python process running in a session of
+    its own, with the line's environment, which makes `ready` (a path under
+    the test's own folder) and ends itself after `seconds`; the line waits
+    for `ready` and prints CHILD=<pid>."""
+    script = ("import os, subprocess, sys, time; "
+              "p = subprocess.Popen([sys.executable, '-c', 'import sys, time; "
+              "open(sys.argv[1], \"w\").close(); time.sleep(float(sys.argv[2]))', sys.argv[1], "
+              "sys.argv[2]], start_new_session=True, stdin=subprocess.DEVNULL, "
+              "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+              "until = time.time() + 10; "
+              "[time.sleep(0.02) for _ in iter(lambda: os.path.exists(sys.argv[1]) "
+              "or time.time() >= until, True)]; "
+              "print('CHILD=%d' % p.pid, flush=True)")
+    return " ".join(shlex.quote(x) for x in (sys.executable, "-c", script, str(ready),
+                                              str(seconds)))
+
+
+def child_pid(log) -> int:
+    for line in Path(log).read_text().splitlines():
+        if line.startswith("CHILD="):
+            return int(line[len("CHILD="):])
+    raise AssertionError("no process was left running")
+
+
+def running(pid, seconds=5) -> bool:
+    """Whether `pid` is still a running process after up to `seconds` (a
+    process that has ended is not, reaped or not)."""
+    until = time.time() + seconds
+    while True:
+        known = fexec._Procs().info(pid)
+        if known is None or known[3]:
+            return False
+        if time.time() >= until:
+            return True
+        time.sleep(0.05)
+
 
 class LevelTest(unittest.TestCase):
     def test_each_complexity_none_and_a_door(self):
@@ -706,7 +746,8 @@ class SpecTest(Project):
         spec = build.build_spec(row(), self.cfg, self.result_path(), self.ctx())
         self.assertEqual(spec["extraEnv"], {
             "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
-            "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid"})
+            "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
+            "BACKLOG_FACTORY_RUN": "run-1"})
 
     def test_without_an_identity_the_factory_is_the_author(self):
         fixture_git(self.root, "config", "--unset", "user.name")
@@ -714,7 +755,8 @@ class SpecTest(Project):
         spec = build.build_spec(row(), self.cfg, self.result_path(), self.ctx())
         self.assertEqual(spec["extraEnv"], {
             "GIT_AUTHOR_NAME": "backlog-factory", "GIT_AUTHOR_EMAIL": "factory@localhost",
-            "GIT_COMMITTER_NAME": "backlog-factory", "GIT_COMMITTER_EMAIL": "factory@localhost"})
+            "GIT_COMMITTER_NAME": "backlog-factory", "GIT_COMMITTER_EMAIL": "factory@localhost",
+            "BACKLOG_FACTORY_RUN": "run-1"})
 
     def test_a_value_the_runner_would_refuse_falls_back_alone(self):
         fixture_git(self.root, "config", "user.name", "N" * 300)
@@ -931,6 +973,38 @@ class PrepareTest(Project):
             with self.assertRaises(Made):
                 self.prepare(now=later)
         make.assert_called_once()
+        self.cfg["stages"]["verify"]["hide"] = []
+        self.assertEqual(self.refusal(now=later), ("setup", "deps failed: the install broke"))
+        self.cfg["workspace"]["read"] = ["~/tools/sdk"]   # a folder opened to the set-up
+        with mock.patch.object(build.ws, "make", side_effect=Made) as make:
+            with self.assertRaises(Made):
+                self.prepare(now=later)
+        make.assert_called_once()
+
+    @requires_sandbox
+    def test_a_setup_failure_under_the_profile_says_how_a_tool_is_opened(self):
+        self.failing_setup()
+        self.cfg["stages"]["verify"]["sandbox"] = "on"
+        check, detail = self.refusal()
+        self.assertEqual(check, "setup")
+        self.assertEqual(detail, "deps failed: the install broke " + ws.HOME_CLOSED_NOTE)
+        self.assertNotIn(ws.real_home(), detail)
+
+    @requires_ps
+    def test_what_the_setup_left_running_is_ended(self):
+        ready = self.scratch / "ready"
+        self.cfg["workspace"]["setup"] = [{"name": "daemon", "timeoutSeconds": 30,
+                                           "run": leave_running(ready)}]
+        self.assertIsNone(self.prepare())
+        home = ws.attempt_paths(self.backlog, "BL-001", self.copy().parent.name)["home"]
+        self.addCleanup(fexec.end_left_behind, [f"HOME={home}"])
+        pid = child_pid(self.run_dir / "setup.log")
+        self.assertTrue(ready.exists())
+        self.assertFalse(running(pid))
+        found = [e for e in events.recent(self.backlog, 50) if e["type"] == "left-behind-ended"]
+        self.assertEqual([(e["item"], e["stage"], e["count"]) for e in found],
+                         [("BL-001", "build", 1)])
+        self.assertNotIn("problem", found[0])
 
     def test_a_copy_that_moved_or_came_empty_refuses_as_a_fetch(self):
         for error in (ws.CopyMoved("other", "refs/remotes/origin/main moved"),
@@ -2206,6 +2280,57 @@ class TickTest(Project):
                           if "docs/backlog/" not in line], [])
         built_events = [e for e in events.recent(self.backlog, 100) if e["type"] == "built"]
         self.assertEqual(built_events[0]["item"], self.a)
+
+
+    def leaving_runner(self, answer):
+        """A runner whose run leaves a process running with the run's own
+        environment (its extraEnv, the run id among it), as a Bash command
+        of the model's would."""
+        def run(spec, on_start=None, on_heartbeat=None):
+            ready = self.scratch / f"ready-{len(self.specs)}"
+            self.addCleanup(fexec.end_left_behind,
+                            [f"BACKLOG_FACTORY_RUN={spec['extraEnv']['BACKLOG_FACTORY_RUN']}"])
+            done = subprocess.run(leave_running(ready), shell=True, capture_output=True,
+                                  text=True, timeout=30,
+                                  env=dict(os.environ, **spec["extraEnv"]))
+            self.left.append(int(done.stdout.split("CHILD=")[1]))
+            if answer is None:
+                self.specs.append(spec)
+                return {"exitCode": 1, "timedOut": False, "durationMs": 10, "result": None,
+                        "error": "claude exited 1: boom", "stderr": "boom", "meter": None,
+                        "firstMeter": None, "violation": None, "tooLarge": False,
+                        "startError": None, "structured": None, "apiRetries": 0,
+                        "apiRetryStatus": None, "assistantError": None, "denials": []}
+            return self.runner(spec, on_start, on_heartbeat)
+        return run
+
+    @requires_ps
+    def test_what_a_build_run_left_running_is_ended_before_hold(self):
+        self.left, seen = [], []
+        real = ws.hold
+
+        def hold(*args, **kwargs):
+            seen.append(running(self.left[0], seconds=0))
+            return real(*args, **kwargs)
+
+        with mock.patch.object(build.ws, "hold", hold):
+            result = factory.tick(self.backlog, runner=self.leaving_runner(built()), now=NOW)
+        self.assertEqual(result["result"], "ok")
+        self.assertEqual(seen, [False])
+        self.assertFalse(running(self.left[0]))
+        found = [e for e in events.recent(self.backlog, 100) if e["type"] == "left-behind-ended"]
+        self.assertEqual([(e["item"], e["stage"], e["count"]) for e in found],
+                         [(self.a, "build", 1)])
+        self.assertEqual(self.specs[0]["extraEnv"]["BACKLOG_FACTORY_RUN"],
+                         Path(self.specs[0]["resultPath"]).parent.name)
+
+    @requires_ps
+    def test_what_a_failed_build_run_left_running_is_ended_too(self):
+        self.left = []
+        factory.tick(self.backlog, runner=self.leaving_runner(None), now=NOW)
+        self.assertFalse(running(self.left[0]))
+        found = [e for e in events.recent(self.backlog, 100) if e["type"] == "left-behind-ended"]
+        self.assertEqual([(e["stage"], e["count"]) for e in found], [("build", 1)])
 
     def test_a_blocked_build_goes_to_the_operator_with_its_card(self):
         self.answer = blocked()
