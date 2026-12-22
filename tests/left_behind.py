@@ -12,8 +12,6 @@ working folder it was started in.
           folder in repo/.git whose config defines a smudge filter that
           writes the account's name to `marker`, and whose info/attributes
           applies it to every file; then writes `marker`.planted.
-  toggle  renames repo/.git/commondir.off to commondir and back, as fast as
-          it can.
 
 The test that starts it ends it (terminate, then wait)."""
 import os
@@ -47,22 +45,8 @@ def plant(repo, marker, deadline):
         time.sleep(0.0005)
 
 
-def toggle(repo, deadline):
-    on = os.path.join(repo, ".git", "commondir")
-    off = on + ".off"
-    while time.time() < deadline:
-        for a, b in ((off, on), (on, off)):
-            try:
-                os.rename(a, b)
-            except OSError:
-                pass
-            time.sleep(0.0003)
-
-
 if __name__ == "__main__":
     mode, repo, marker, seconds = sys.argv[1:5]
     until = time.time() + float(seconds)
     if mode == "plant":
         plant(repo, marker, until)
-    elif mode == "toggle":
-        toggle(repo, until)

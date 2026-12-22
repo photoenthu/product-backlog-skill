@@ -1493,6 +1493,17 @@ class PrepareTest(Project):
                 self.assertNotIn(str(self.root), caught.exception.detail)
         self.assertIsNone(self.prepare())
 
+    def test_a_relative_temporary_root_is_refused_before_anything_is_made(self):
+        # m35: ready_tmp_root would make it relative to the launcher's folder.
+        self.make_branch({"src/thing.py": "THING = 1\n"})
+        relative = f"relative-tmp-root-{os.getpid()}/tmp"
+        with mock.patch.dict(os.environ, {store.TMP_ENV: relative}):
+            with self.assertRaises(factory.NotNow) as caught:
+                self.prepare()
+        self.assertEqual(caught.exception.check, "workspace")
+        self.assertIn("temporary root is not an absolute path", caught.exception.detail)
+        self.assertFalse(os.path.lexists(relative.split("/")[0]))
+
     def test_no_verification_command_refuses(self):
         self.make_branch({"src/thing.py": "THING = 1\n"})
         cfg = self.configure(commands=[])

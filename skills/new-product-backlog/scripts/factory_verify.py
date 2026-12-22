@@ -202,7 +202,8 @@ def verify_prepare(item, cfg, ctx) -> None:
                                 f"{head[:12]}")
     try:
         problem = ws.root_problem(ctx["backlog_path"], root, "verify")
-        ws.ready_tmp_root(ctx["backlog_path"])
+        if problem is None:             # checked first: a relative root is never made
+            ws.ready_tmp_root(ctx["backlog_path"])
     except (RuntimeError, OSError) as e:
         raise NotNow("workspace", fgit.clean(e, build.DETAIL_MAX)) from None
     if problem is not None:

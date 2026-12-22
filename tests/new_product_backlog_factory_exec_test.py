@@ -258,6 +258,53 @@ class ProfileTest(Folder):
                     fexec.profile([self.dir], [self.dir / name])
 
 
+class DenyWriteProfileTest(Folder):
+    def test_denied_writes_follow_the_allow_with_every_folder_on_the_way(self):
+        work = self.dir / "work"
+        (work / ".git").mkdir(parents=True)
+        text = fexec.profile([work], [], deny_write=[
+            (work / ".claude", "subpath"), (work / ".git" / "config", "literal"),
+            (str(work / ".git" / "commondir"), "literal")])
+        self.assertIn(
+            f'(allow file-write* (subpath "{work}") {DEVICES})\n'
+            f'(deny file-write* (literal "{work}") (subpath "{work}/.claude") '
+            f'(literal "{work}/.git") (literal "{work}/.git/config") '
+            f'(literal "{work}/.git/commondir"))\n', text)
+
+    def test_nothing_below_the_write_folder_is_resolved(self):
+        work, elsewhere = self.dir / "work", self.dir / "elsewhere"
+        work.mkdir()
+        elsewhere.mkdir()
+        (work / ".git").symlink_to(elsewhere)          # made by a command: not followed
+        text = fexec.profile([work], [], deny_write=[(work / ".git" / "config", "literal")])
+        self.assertIn(f'(literal "{work}/.git/config")', text)
+        self.assertNotIn(str(elsewhere), text)
+
+    def test_the_kind_is_the_callers_not_looked_up(self):
+        work = self.dir / "work"
+        work.mkdir()
+        (work / "afile").write_text("x")
+        text = fexec.profile([work], [], deny_write=[(work / "afile", "subpath"),
+                                                     (work / "missing", "literal")])
+        self.assertIn(f'(subpath "{work}/afile")', text)
+        self.assertIn(f'(literal "{work}/missing")', text)
+
+    def test_a_denied_write_outside_a_write_folder_or_of_no_kind_is_refused(self):
+        work = self.dir / "work"
+        work.mkdir()
+        for bad in ([(self.dir / "other", "literal")], [(work, "subpath")],
+                    [(work / "x", "regex")], [str(work / "x")], [(work / 'q"x', "literal")]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError) as caught:
+                    fexec.profile([work], [], deny_write=bad)
+                self.assertNotIn(str(self.dir), str(caught.exception))
+
+    def test_without_denied_writes_the_profile_is_as_before(self):
+        work = self.dir / "work"
+        work.mkdir()
+        self.assertEqual(fexec.profile([work], []), fexec.profile([work], [], deny_write=()))
+
+
 class HiddenTest(unittest.TestCase):
     def test_the_secrets_under_home_then_the_extras(self):
         home = "/h/me"
@@ -910,6 +957,48 @@ class SandboxTest(Folder):
                 done = fexec.run(f"{sys.executable} mp.py", cwd=work, env=env, timeout=30,
                                  log=work / "log.txt", mark="m-sandbox", profile=sb)
                 self.assertEqual((done["exit"], done["tail"]), (0, "tmpdir True hi\n"), done)
+
+
+class DenyWriteSandboxTest(Folder):
+    """Under a real profile with denied writes (measured: renaming a folder
+    above a denied path would otherwise carry it out of its rule)."""
+
+    def setUp(self):
+        super().setUp()
+        self.work = self.dir / "work"
+        (self.work / ".git" / "hooks").mkdir(parents=True)
+        (self.work / ".git" / "config").write_text("[core]\n")
+        self.other = self.dir / "other"
+        self.other.mkdir()
+        self.sb = self.dir / "profile.sb"
+        self.sb.write_text(fexec.profile([self.work, self.other], [], deny_write=[
+            (self.work / ".git" / "config", "literal"),
+            (self.work / ".git" / "commondir", "literal"),
+            (self.work / ".git" / "hooks", "subpath"), (self.work / ".claude", "subpath")]))
+
+    def run_line(self, line):
+        env = fexec.command_env(self.work, tmp=made(self.other / "tmp"),
+                                home=made(self.other / "home"))
+        return fexec.run(line, cwd=self.work, env=env, timeout=30,
+                         log=self.dir / "log.txt", mark="m-deny", profile=self.sb)
+
+    @requires_sandbox
+    def test_a_denied_path_its_ancestors_and_a_new_name_are_refused(self):
+        for line in ("echo x >> .git/config", "ln -s ../c .git/commondir",
+                     "touch .git/hooks/pre-commit", "mkdir .claude",
+                     "mv .git .g", f"mv {self.work} {self.other}/moved",
+                     f"ln .git/config {self.other}/hard", "rm .git/config"):
+            with self.subTest(line=line):
+                done = self.run_line(line)
+                self.assertNotEqual(done["exit"], 0, line)
+                self.assertIn("Operation not permitted", done["tail"])
+        self.assertEqual((self.work / ".git" / "config").read_text(), "[core]\n")
+        self.assertFalse(os.path.lexists(self.work / ".git" / "commondir"))
+        self.assertEqual(os.listdir(self.work / ".git" / "hooks"), [])
+        self.assertFalse(os.path.lexists(self.work / ".claude"))
+        done = self.run_line("echo x > src.py && echo i > .git/index && mkdir -p .git/objects/ab "
+                             "&& echo o > .git/objects/ab/cd && echo ok")
+        self.assertEqual((done["exit"], done["tail"]), (0, "ok\n"))
 
 
 class LaunchctlTest(Folder):

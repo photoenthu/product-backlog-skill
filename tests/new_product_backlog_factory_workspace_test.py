@@ -788,15 +788,76 @@ class CheckoutTest(Project):
         with self.assertRaises(ValueError):
             ws.hold(self.backlog, "BL-001", None)
 
+    STAND_IN = """
+import os, sys, time
+go, out = sys.argv[1], sys.argv[2]
+git = os.open(".git", os.O_RDONLY)
+open(go + ".ready", "w").close()
+deadline = time.time() + 20
+while not os.path.exists(go) and time.time() < deadline:
+    time.sleep(0.01)
+found = []
+for name, act in (
+        ("relative", lambda: open(".git/commondir", "w")),
+        ("dirfd", lambda: os.open("commondir", os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=git)),
+        ("mkdir", lambda: os.mkdir(".git/made")),
+        ("symlink", lambda: os.symlink("../x", ".git/linked")),
+        ("existing", lambda: open(".git/HEAD", "a"))):
+    try:
+        act()
+        found.append(name + ":ok")
+    except OSError as e:
+        found.append(name + ":" + str(e.errno))
+with open(out, "w") as f:
+    f.write(" ".join(found))
+"""
+
+    @requires_sandbox
+    def test_a_process_left_behind_by_relative_path_writes_nothing_after_the_hold(self):
+        # m33: the stand-in runs under the set-up's profile with its working
+        # folder in the copy and a descriptor on .git, as a process a build
+        # left behind would; once the attempt is held, every create, and an
+        # open for writing by a relative path, is refused.
+        made = self.built()
+        profile = self.scratch / "stand-in.sb"
+        profile.write_text(fexec.profile([made["repo"], made["home"], made["tmp"]], [],
+                                         confine=ws.confine_roots()))
+        go, out = made["tmp"] / "go", made["tmp"] / "out"
+        proc = subprocess.Popen([fexec.SANDBOX_EXEC, "-f", str(profile), sys.executable, "-c",
+                                 self.STAND_IN, str(go), str(out)], cwd=made["repo"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def end():
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=30)
+
+        self.addCleanup(end)
+        deadline = time.monotonic() + 20
+        while not (made["tmp"] / "go.ready").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue((made["tmp"] / "go.ready").exists())
+        held = ws.hold(self.backlog, "BL-001", made["token"])
+        go.write_text("go")
+        proc.wait(timeout=30)
+        self.assertEqual(out.read_text().split(), [
+            "relative:1", "dirfd:1", "mkdir:1", "symlink:1", "existing:1"])
+        for name in ("commondir", "made", "linked"):
+            self.assertFalse(os.path.lexists(held / "repo" / ".git" / name), name)
+        self.assertEqual(ws.release(self.backlog, "BL-001", held, made["token"]), [])
+
     def test_hold_refuses_a_link_in_place_of_the_attempt_or_its_copy(self):
         made = self.built()
         outside = self.scratch / "outside"
         (outside / "repo").mkdir(parents=True)
         ws._rmtree(made["repo"])
         made["repo"].symlink_to(outside / "repo")
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(ws.HeldReplaced):          # the build's doing, found once moved
             ws.hold(self.backlog, "BL-001", made["token"])
         p = ws.paths(self.backlog, "BL-001")
+        self.assertEqual(list(p["collect"].iterdir()), [])      # what was moved is released
+        self.assertFalse(os.path.lexists(made["tmp"].parent))
+        self.assertTrue((outside / "repo").is_dir())            # never followed
         token = ws.new_token()
         (p["build"] / token).symlink_to(outside)
         with self.assertRaises(RuntimeError):
@@ -1333,6 +1394,19 @@ class SetupTest(Project):
 
     def test_no_commands(self):
         self.assertIsNone(self.call(self.with_setup([])))
+
+    def test_denied_writes_reach_the_profile_and_there_are_none_by_default(self):
+        cfg = self.with_setup([{"name": "one", "run": "true", "timeoutSeconds": 30}])
+        done = {"exit": 0, "seconds": 0, "tail": "", "cut": False, "timedOut": False}
+        profile = self.run_dir / f"setup.{self.made['token']}.sb"
+        repo = os.path.realpath(self.where)
+        with mock.patch.object(ws.fexec, "run", return_value=done):
+            self.assertIsNone(self.call(cfg))
+            self.assertNotIn("(deny file-write* (", profile.read_text())
+            self.assertIsNone(self.call(cfg, deny_write=[
+                (self.where / ".git" / "config", "literal")]))
+        self.assertIn(f'(deny file-write* (literal "{repo}") (literal "{repo}/.git") '
+                      f'(literal "{repo}/.git/config"))', profile.read_text())
 
     @requires_sandbox
     def test_passing_commands_run_in_order_in_the_folder(self):

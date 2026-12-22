@@ -253,61 +253,82 @@ def _protected(path, patterns) -> bool:
     return any(doors.path_matches(pattern, path) for pattern in patterns)
 
 
-def _link_target(link, target):
-    """`target` read relative to `link`'s folder, normalised, or None when it
-    is absolute, empty or leaves the repository."""
+def _fold(path) -> str:
+    """`path` as a disk that ignores case and Unicode form compares it
+    (macOS's default): NFC, then casefold. On a disk that does not, this
+    protects a little too much, which is accepted."""
+    return unicodedata.normalize("NFC", path).casefold()
+
+
+def _parts(target) -> list:
+    """A link target's components, in order (empty ones dropped)."""
+    return [part for part in target.split("/") if part]
+
+
+def _walk(link, targets, folded) -> tuple:
+    """(visited, end) of the symbolic link `link`, resolved as the kernel
+    does: one component at a time from the link's folder, a component that
+    is a link replaced by its target where it is met (read from the folder
+    reached so far), and ".." applied to the folder reached, never to the
+    text. `visited` is every path looked up on the way (each folder, link
+    and file named, links included), folded (_fold), in order and once
+    each; `end` the path reached as written, "." for the repository's root,
+    or None when the walk leaves the repository (an absolute target, or ".."
+    above the root) or passes LINK_STEPS_MAX links (the kernel refuses
+    that). `targets` maps each link to its target as text; `folded` each
+    folded link path to the link (a component is found in any case)."""
+    visited, seen = [], set()
+    folder = [part for part in posixpath.dirname(link).split("/") if part]
+    target = targets[link]
     if not target or target.startswith("/"):
-        return None
-    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(link), target))
-    return None if resolved == ".." or resolved.startswith("../") else resolved
-
-
-def _through(path, targets):
-    """(`path` with its longest leading part that is a link replaced by that
-    link's target, that link) ; (`path`, None) when no part of it is a link;
-    (None, the link) when the link leaves the repository."""
-    parts = path.split("/")
-    for n in range(len(parts), 0, -1):
-        head = "/".join(parts[:n])
-        if head in targets:
-            target = targets[head]
-            if target is None:
-                return None, head
-            rest = "/".join(parts[n:])
-            return (posixpath.normpath(posixpath.join(target, rest)) if rest else target), head
-    return path, None
+        return visited, None
+    todo = list(reversed(_parts(target)))
+    steps = 1
+    while todo:
+        part = todo.pop()
+        if part == ".":
+            continue
+        if part == "..":
+            if not folder:
+                return visited, None
+            folder.pop()
+            continue
+        path = "/".join(folder + [part])
+        key = _fold(path)
+        if key not in seen:
+            seen.add(key)
+            visited.append(key)
+        found = folded.get(key)
+        if found is None:
+            folder.append(part)
+            continue
+        if steps >= LINK_STEPS_MAX:
+            return visited, None
+        steps += 1
+        target = targets[found]
+        if not target or target.startswith("/"):
+            return visited, None
+        todo.extend(reversed(_parts(target)))
+    return visited, ("/".join(folder) or ".")
 
 
 def base_links(root, base) -> list:
-    """[(link, stages, links)] for every symbolic link at `base`: `stages`
-    the paths its target goes through, in order, each one step further
-    resolved through the other links than the one before (the link's own
-    target first, a link to a link, a path through a linked folder), and
-    `links` every link met on the way (each one a stage is, or that stands
-    as a leading part of one). Changing any of them changes what the link
-    reads.
-
-    The walk ends at a path no link changes, at a target outside the
-    repository (left out: no commit can change it), at a path met before (a
-    loop reads nothing, so it is no refusal) or after LINK_STEPS_MAX steps,
-    with everything visited kept. factory_git.GitError when the links
-    cannot be read (more than factory_git.LINKS_MAX of them included)."""
-    targets = {link: _link_target(link, target) for link, target in fgit.links(root, base).items()}
+    """[(link, visited, end)] for every symbolic link at `base` (_walk):
+    `visited` every path looked up while resolving it, folded, and `end`
+    where it leads as written ("." the root; None outside the repository,
+    or past LINK_STEPS_MAX links). Changing, replacing or pointing elsewhere
+    any visited path changes what the link reads. A loop is no refusal: it
+    reads nothing, and its walk stops at the bound with everything visited
+    kept. factory_git.GitError when the links cannot be read (more than
+    factory_git.LINKS_MAX of them included)."""
+    targets = fgit.links(root, base)
+    folded = {}
+    for link in targets:
+        folded.setdefault(_fold(link), link)
     out = []
-    for link, path in targets.items():
-        stages, met, seen = [], [], {link}
-        for _ in range(LINK_STEPS_MAX):
-            if path is None or path in seen:
-                break
-            seen.add(path)
-            stages.append(path)
-            following, through = _through(path, targets)
-            if through is not None and through not in met:
-                met.append(through)
-            if following == path:
-                break
-            path = following
-        out.append((link, stages, met))
+    for link in targets:
+        visited, end = _walk(link, targets, folded)
+        out.append((link, visited, end))
     return out
 
 
@@ -346,52 +367,62 @@ def _under_protected(path, patterns) -> bool:
 
 def linked_protected(root, base, changed, patterns, links=None) -> list:
     """The changed paths (a rename's old name too) that a symbolic link at
-    `base` makes protected. For a link L whose walk (base_links) visits the
-    stages T1..Tn and meets the links K:
-      - a path strictly under a stage T is read as L with its rest, and is
-        protected when that is (a .github linked to ci/github protects
-        ci/github/**);
-      - a stage itself, and each K, changed, replaced or pointed elsewhere,
-        changes what L reads: it is protected when L is, or when L's walk
-        ends at a folder at the base and a pattern can match something
-        under L (a CLAUDE.md linked to a.md linked to docs/g.md protects
-        a.md and docs/g.md; one linked to shared/g.md, with shared linked to
-        vendor/common, protects shared, shared/g.md and vendor/common/g.md).
-    A target outside the repository is left out (no commit can change it).
-    Raises factory_git.GitError when the links or a mode cannot be read."""
+    `base` makes protected. For a link L whose walk (base_links) visited the
+    paths V and ends at E:
+      - a path in V (compared folded, so Docs/g.md is docs/g.md), changed,
+        replaced or pointed elsewhere, changes what L reads: it is protected
+        when L is, or when E is a folder at the base and a pattern can match
+        something under L (a CLAUDE.md linked to a.md linked to docs/g.md
+        protects a.md, docs and docs/g.md; a submodule on the way is a
+        visited path, so a change of the commit it names is protected too);
+      - a path strictly under E is read as L with its rest, and is protected
+        when that is (a .github linked to ci/github protects ci/github/**; a
+        link to the root, E ".", reads every path through L).
+    Near-linear in the number of changed paths and links: each changed path
+    is looked up in a table of visited paths and in a table of ends, once
+    per folder above it. Raises factory_git.GitError when the links or a
+    mode cannot be read."""
     links = base_links(root, base) if links is None else links
-    folder_ends = {}
+    by_visited, by_end = {}, {}
+    for n, (_link, visited, end) in enumerate(links):
+        for key in visited:
+            by_visited.setdefault(key, []).append(n)
+        if end is not None:
+            by_end.setdefault("." if end == "." else _fold(end), []).append(n)
+    folder_ends, qualified = {}, {}
 
-    def ends_in_folder(stages):
-        end = stages[-1]
-        if end not in folder_ends:
-            folder_ends[end] = fgit.mode_of(root, base, end) == "040000"
-        return folder_ends[end]
+    def qualifies(n):
+        if n not in qualified:
+            link, _visited, end = links[n]
+            ok = _protected(link, patterns)
+            if not ok and end is not None and end != ".":
+                if end not in folder_ends:
+                    folder_ends[end] = fgit.mode_of(root, base, end) == "040000"
+                ok = folder_ends[end] and _under_protected(link, patterns)
+            elif not ok and end == ".":
+                ok = _under_protected(link, patterns)
+            qualified[n] = ok
+        return qualified[n]
 
-    found = []
+    found, done = [], set()
     for entry in changed:
         for path in (entry["path"], entry.get("old")):
-            if not path or path in found:
+            if not path or path in done:
                 continue
-            for link, stages, met in links:
-                hit = False
-                if path in stages or path in met:
-                    hit = _protected(link, patterns) or (
-                        ends_in_folder(stages) and _under_protected(link, patterns))
-                else:
-                    for stage in stages:
-                        if stage == ".":
-                            seen = f"{link}/{path}"
-                        elif path.startswith(stage + "/"):
-                            seen = link + path[len(stage):]
-                        else:
-                            continue
-                        if _protected(seen, patterns):
-                            hit = True
-                            break
-                if hit:
-                    found.append(path)
-                    break
+            done.add(path)
+            key = _fold(path)
+            hit = any(qualifies(n) for n in by_visited.get(key, ()))
+            if not hit and by_end:
+                written, folded_parts = path.split("/"), key.split("/")
+                for depth in range(len(folded_parts) - 1, -1, -1):
+                    above = "/".join(folded_parts[:depth]) if depth else "."
+                    rest = "/".join(written[depth:])
+                    if any(_protected(f"{links[n][0]}/{rest}", patterns)
+                           for n in by_end.get(above, ())):
+                        hit = True
+                        break
+            if hit:
+                found.append(path)
     return found
 
 
@@ -557,7 +588,16 @@ def settings(repo, cfg, hook_command) -> dict:
     are the entries there when the block is built: a folder that appears
     later (an item that starts while this build runs) is not covered.
     denyWrite is the measured three (.claude, .git/hooks and .git/config
-    of the clone), then the temporary root.
+    of the clone), then .git/config.worktree and .git/commondir (git reads
+    configuration from both, and from the folder commondir names), then the
+    temporary root. The measured format took a folder and a file that
+    existed; whether a path that does not exist yet (commondir,
+    config.worktree) is refused when it is made, and whether renaming an
+    ancestor (`mv .git g`) is, are hand trials: the format has no way to say
+    "this name only" for a folder, so .git itself cannot be denied without
+    denying every write under it. The file tools are denied the whole of
+    .git (Edit(/R/.git/**), the measured form of the .claude rule): a build
+    never edits .git with them.
 
     Not one rule for the whole work root: the format, as measured, has
     denyRead and denyWrite and no rule that opens a folder again inside a
@@ -595,7 +635,7 @@ def settings(repo, cfg, hook_command) -> dict:
             "blockWritesOutsideWorkingDirectories": True,
             "allow": [f"Edit(/{real}/**)", f"Read(/{real}/**)"],
             "deny": ["Bash(git push *)", "Bash(gh *)", "WebFetch", "WebSearch",
-                     f"Edit(/{real}/.claude/**)"],
+                     f"Edit(/{real}/.claude/**)", f"Edit(/{real}/.git/**)"],
         },
         "sandbox": {
             "enabled": True,
@@ -605,7 +645,7 @@ def settings(repo, cfg, hook_command) -> dict:
             "excludedCommands": [],
             "filesystem": {
                 "denyWrite": [f"{real}/.claude", f"{real}/.git/hooks", f"{real}/.git/config",
-                              tmp],
+                              f"{real}/.git/config.worktree", f"{real}/.git/commondir", tmp],
                 "denyRead": deny_read,
             },
             "network": {"allowedDomains": list(cfg["stages"]["build"]["network"])},
@@ -734,7 +774,10 @@ def build_spec(item, cfg, result_path, ctx) -> dict:
     engine asks the spec once per run, so every run gets its own copy. The
     run's environment carries the commit author and its own run id
     (factory_runner.RUN_ENV), by which the engine ends what the run's
-    commands left running once it is over (factory._end_run_left_behind)."""
+    commands left running once it is over (factory._end_run_left_behind),
+    and the git pins (factory_runner.git_pins_env): the claude process is
+    not sandboxed and may run git in the copy, whose own configuration then
+    cannot name an fsmonitor command or have a bare repository found."""
     backlog = ctx["backlog_path"]
     repo = os.path.realpath(ws.attempt_paths(backlog, item["id"], ws.new_token())["repo"])
     limits = cfg["stages"]["build"]["byComplexity"][level(item, cfg)]
@@ -744,7 +787,8 @@ def build_spec(item, cfg, result_path, ctx) -> dict:
     spec.update(tools=TOOLS, noSkills=True, permissionMode="dontAsk", cwd=repo,
                 settingsJson=settings(repo, cfg, hook_command()),
                 extraEnv=dict(author(stages.project_root(backlog)),
-                              **{factory_runner.RUN_ENV: ctx["run"]}),
+                              **{factory_runner.RUN_ENV: ctx["run"]},
+                              **factory_runner.git_pins_env()),
                 jsonSchema=BUILD_SCHEMA,
                 inputCopy=copy_path)
     return spec
@@ -1074,13 +1118,27 @@ def settings_after_setup(repo, before):
             f"the set-up so it leaves {changed} as committed, {SETTINGS_EXIT}")
 
 
-HOLD_FAILED = ("the build's copy could not be moved aside to be read, so nothing was "
-               "collected: {why}")
+HOLD_FAILED = ("the factory could not move the build's copy aside to read it, so nothing was "
+               "collected (the factory's problem, not the build's): {why}")
+HOLD_REPLACED = ("the build's copy was gone, or not a real folder, when the factory moved it "
+                 "aside to read it, so nothing was collected")
 LINKS_UNREAD = ("the base's symbolic links could not be read ({why}): remove some of them, "
                 + SETTINGS_EXIT)
+# What a build attempt's set-up may not write in the copy (factory_exec
+# profile's deny_write): what the build's own claude process loads (.claude)
+# or what git run there reads (hooks, and configuration: commondir names a
+# folder whose config git reads, which is how a planted filter once ran).
+SETUP_DENIED = ((".claude", "subpath"), (".git/hooks", "subpath"), (".git/config", "literal"),
+                (".git/config.worktree", "literal"), (".git/commondir", "literal"))
+SETUP_DENIED_NOTE = "Set-up commands may not write the copy's git configuration or .claude."
 SETUP_UNUSABLE = ("a set-up write folder or its sandbox profile could not be used (a work root "
                   "path holding a quote or a backslash, or a folder replaced by a link): "
                   "move the work root, or switch the build stage off")
+
+
+def setup_denied(repo) -> list:
+    """SETUP_DENIED under the copy `repo`, as (path, kind) pairs."""
+    return [(os.path.join(os.fspath(repo), *rel.split("/")), kind) for rel, kind in SETUP_DENIED]
 
 
 def _attempt_token(backlog, item_id, spec) -> str:
@@ -1133,9 +1191,16 @@ def build_prepare(item, cfg, ctx) -> None:
     remembered in meta.json ("setupFailed": {"base", "at", "ran", "check",
     "detail"}; make rewrites the file) and refused again at once, without a
     clone, while the base and what the set-up runs (setup_digest) are the
-    same and the refusal is less than an hour old. With the sandbox on, a
-    set-up failure's detail ends with factory_workspace.HOME_CLOSED_NOTE
-    (the set-up could not read the home folder).
+    same and the refusal is less than an hour old. With the sandbox on, the
+    set-up runs with the main repository hidden and may not write the
+    copy's .claude, .git/hooks or git configuration (setup_denied): the
+    build's own claude process is not sandboxed and loads the one and may
+    run git over the other after the last check. So a set-up that installs
+    hooks or writes the copy's config (git submodule init, git lfs install
+    --local, a hook installer setting core.hooksPath) fails, and a set-up
+    failure's detail ends with SETUP_DENIED_NOTE and
+    factory_workspace.HOME_CLOSED_NOTE. The snapshot comparison stays: it is
+    the guard when the sandbox is off.
 
     However the set-up ends, what its commands left running is ended
     (factory_workspace.end_left_behind), and make ends what earlier
@@ -1202,7 +1267,8 @@ def build_prepare(item, cfg, ctx) -> None:
                                   uuid.uuid4().hex,
                                   time.monotonic() + sum(c["timeoutSeconds"] for c in commands),
                                   on_heartbeat=ctx["check"], heartbeat_seconds=HEARTBEAT_SECONDS,
-                                  folders=folders)
+                                  hide=[os.fspath(root)], folders=folders,
+                                  deny_write=setup_denied(made["repo"]))
             except RuntimeError as e:
                 raise NotNow("workspace", _one_line(e)) from None
             except ValueError:
@@ -1212,7 +1278,7 @@ def build_prepare(item, cfg, ctx) -> None:
             if failed is not None:
                 detail = f"{failed['name']} failed: {_failure_line(failed)}"
                 if cfg["stages"]["verify"]["sandbox"] == "on":
-                    detail += " " + ws.HOME_CLOSED_NOTE
+                    detail += " " + SETUP_DENIED_NOTE + " " + ws.HOME_CLOSED_NOTE
                 _remember(backlog, item["id"], base, ran, now, "setup", detail)
                 raise NotNow("setup", detail)
             detail = settings_after_setup(made["repo"], before)
@@ -1339,7 +1405,11 @@ def build_validate(result, item, ctx) -> list:
     process the build left behind cannot reach it by a path (a write through
     a descriptor it opened before the move can change a file's content, but
     cannot create a file, a link or a folder: a stated limit); a move that
-    fails is a problem and nothing is collected. Then the held clone's .git
+    fails is a problem and nothing is collected, worded as the factory's
+    when it is (HOLD_FAILED: the move, a full disk, a work folder that is
+    not right) and as the build's when the copy it worked in is gone or
+    replaced (HOLD_REPLACED). Either way it is a failed attempt: validate
+    cannot put the item back without one, and it fails closed. Then the held clone's .git
     holds nothing a fetch would follow elsewhere and has not grown by more
     than HISTORY_GROWTH_MAX since prepare made it (clone_history_problem, no
     git); the branch is collected from the held clone (the one git contact
@@ -1369,12 +1439,14 @@ def build_validate(result, item, ctx) -> list:
     token = (ws.read_meta(backlog, item["id"]) or {}).get("token")
     try:
         held = ws.hold(backlog, item["id"], token)
-    except OSError as e:
-        return [HOLD_FAILED.format(why=_one_line(e.strerror or e))]
+    except OSError as e:                # never str(e): it names the path
+        return [HOLD_FAILED.format(why=_one_line(e.strerror or type(e).__name__))]
     except ValueError:
         return [HOLD_FAILED.format(why="meta.json names no attempt")]
+    except ws.HeldReplaced:
+        return [HOLD_REPLACED]
     except RuntimeError:
-        return [HOLD_FAILED.format(why="its folder is not a real folder of this user's")]
+        return [HOLD_FAILED.format(why="its work folder is not a real folder of this user's")]
     try:
         return _validate_held(result, item, ctx, branch, base, held / "repo")
     finally:

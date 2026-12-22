@@ -191,7 +191,14 @@ root; a test that ticks sets it, as it sets `BACKLOG_FACTORY_MACHINE_DIR`.
 3. In the clone: the branch `factory/<BL-NNN>-<slug>` at the fetched commit, checked out;
    the remote removed.
 4. The `workspace.setup` commands, if any (`npm ci`, say), run in the verification sandbox
-   with the network allowed. They run on the base commit, which is the operator's code.
+   with the network allowed. They run on the base commit, which is the operator's code
+   (and, after hands-off merges, code earlier builds wrote). The main repository is
+   hidden from them, and they may not write the copy's `.claude`, `.git/hooks`,
+   `.git/config`, `.git/config.worktree` or `.git/commondir` (nor rename the copy or its
+   `.git`, which would carry those out of their rule): the build's own `claude` process
+   is not sandboxed, loads `.claude` and may run git in the copy after the launcher's
+   last check. A set-up that installs hooks or writes the copy's git configuration
+   (`git submodule init`, `git lfs install --local`, a hook installer) fails, and says so.
 
 The base commit is recorded on the row. A workspace is removed when its item is merged,
 parked, taken out of the factory or sent back to `groom`, and by the daily upkeep when no
@@ -214,12 +221,17 @@ ref, with no checkout. Why: the clone's hooks and configuration belong to the bu
   measured above (the two `block…OutsideWorkingDirectories` settings, the Edit allow rule
   for `repo/`, deny rules for `git push`, `gh`, WebFetch and WebSearch and for editing
   `repo/.claude`, the sandbox with `failIfUnavailable`, `allowUnsandboxedCommands: false`,
-  no excluded commands, `denyWrite` for `repo/.claude`, `repo/.git/hooks` and
-  `repo/.git/config`, and `network.allowedDomains` from `stages.build.network`, empty by
-  default), and one `PreToolUse` hook that refuses a shell command naming `git push`,
-  `gh ` or a remote change;
+  no excluded commands, `denyWrite` for `repo/.claude`, `repo/.git/hooks`,
+  `repo/.git/config`, `repo/.git/config.worktree` and `repo/.git/commondir`, an Edit
+  deny for `repo/.git/**`, and `network.allowedDomains` from `stages.build.network`,
+  empty by default), and one `PreToolUse` hook that refuses a shell command naming
+  `git push`, `gh ` or a remote change;
 - the commit author in the environment (`GIT_AUTHOR_*`, `GIT_COMMITTER_*`), taken from
-  the main repository's `user.name` and `user.email`.
+  the main repository's `user.name` and `user.email`;
+- git configuration pinned in the environment (`GIT_CONFIG_COUNT` and its keys, which a
+  repository's own configuration cannot override): `core.fsmonitor=false` and
+  `safe.bareRepository=explicit`, for the `claude` process itself, which is not
+  sandboxed and may run git in the copy. Hooks are left alone.
 
 A test pins the settings block to the measured one. Before a build is admitted the
 launcher runs `sandbox-exec` once on a trivial command; if that fails, the tick refuses

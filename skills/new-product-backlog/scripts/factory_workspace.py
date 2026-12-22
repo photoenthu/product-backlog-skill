@@ -769,10 +769,14 @@ def hold(backlog_path, item_id, token) -> Path:
     and cannot create a file (commondir, an alternates file), a link or a
     folder.
 
-    Raises OSError when the folder cannot be moved, RuntimeError when it, or
-    the held folder, or its repo/, is not a real folder of this user's (a
-    link put in its place), and ValueError for a token that is not one. The
-    caller fails closed on any of them."""
+    Raises ValueError for a token that is not one; OSError when the folder
+    cannot be moved (or collect/ made: a full disk), and RuntimeError when
+    build/, collect/ or the attempt's folder is not a real folder of this
+    user's, both before anything moved and none of the build's doing (no
+    profile writes them); HeldReplaced (a RuntimeError) when, once moved,
+    the held folder's repo/ is gone or not a real folder of this user's (the
+    build may replace or remove its own working folder), after releasing
+    what was moved (release). The caller fails closed on any of them."""
     p = paths(backlog_path, item_id)
     folder = p["build"] / check_token(token)
     _owned_folder(p["build"])
@@ -780,9 +784,20 @@ def hold(backlog_path, item_id, token) -> Path:
     _ready_dir(p["collect"])
     held = p["collect"] / secrets.token_hex(GONE_BYTES)
     os.rename(folder, held)
-    _owned_folder(held)
-    _owned_folder(held / "repo")
+    try:
+        _owned_folder(held)
+        _owned_folder(held / "repo")
+    except RuntimeError as e:
+        release(backlog_path, item_id, held, token)
+        raise HeldReplaced(str(e)) from None
+    except BaseException:
+        release(backlog_path, item_id, held, token)
+        raise
     return held
+
+
+class HeldReplaced(RuntimeError):
+    """hold: the moved attempt's copy is gone or not a real folder."""
 
 
 def release(backlog_path, item_id, held, token) -> list:
@@ -1016,7 +1031,7 @@ def under_roots(path) -> bool:
 
 def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
           on_heartbeat=None, heartbeat_seconds=SETUP_HEARTBEAT_SECONDS,
-          hide=(), *, folders) -> dict | None:
+          hide=(), *, folders, deny_write=()) -> dict | None:
     """Run each workspace.setup command in `where`, in order, and return the
     first that failed as {"name", "exit", "seconds", "tail", "cut",
     "timedOut", "replaced"}, else None (`cut`: the tail is only the end of a
@@ -1037,10 +1052,19 @@ def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
     there is listed or resolved), no read of the account's home folder but
     the tool folders on the commands' PATH and workspace.read (home_rules),
     and the hidden paths of factory_exec.hidden and stages.verify.hide, then
-    `hide` (absolute paths; the verify stage adds the main repository).
-    A write folder that is not a real folder of this user's (a link) is a
-    ValueError, never followed. With the sandbox `off` there is no profile
-    at all.
+    `hide` (absolute paths; both stages add the main repository), and no
+    write to `deny_write` ((path, kind) pairs under the checkout,
+    factory_exec.profile's). The build stage passes the copy's .claude, its
+    .git/hooks, and its .git/config, .git/config.worktree and .git/commondir
+    (factory_build.setup_denied): the build's own claude process, which is
+    not sandboxed (only its Bash tool is), loads the copy's project settings
+    and may run git there after the last check. Verify passes none: the
+    launcher runs no git in a pass's checkout after a command has run there,
+    and no model run loads it. The review stage must keep it so: its
+    checkout is made by new_pass, and no command may run in it before the
+    model reads it. A write folder that is not a real folder of this user's
+    (a link) is a ValueError, never followed. With the sandbox `off` there
+    is no profile at all.
 
     Before each command the write folders are checked again by os.lstat. One
     that is not a real folder before the first command is a RuntimeError;
@@ -1077,7 +1101,7 @@ def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
                              fexec.hidden(real_home(),
                                           [*cfg["stages"]["verify"]["hide"], *hide]),
                              network=True, confine=confine_roots(),
-                             **home_rules(backlog_path, cfg, env))
+                             deny_write=deny_write, **home_rules(backlog_path, cfg, env))
         profile.write_text(text, encoding="utf-8")
     for n, command in enumerate(commands):
         problem = pass_problem(mine)

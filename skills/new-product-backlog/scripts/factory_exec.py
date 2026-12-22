@@ -347,8 +347,11 @@ def open_list(home, path, extra=(), keep_out=()) -> list:
     return sorted(x for x in set(found) if kept(x))
 
 
+DENY_WRITE_KINDS = ("literal", "subpath")
+
+
 def profile(write_dirs, hide, network=False, closed_ports=None, confine=(), home=None,
-            home_open=()) -> str:
+            home_open=(), deny_write=()) -> str:
     """The sandbox-exec profile for a command: writes only under
     `write_dirs` (and a few devices), no reads of `hide`, the keychain
     services and the other ways out above out of reach, no signal to a
@@ -386,6 +389,21 @@ def profile(write_dirs, hide, network=False, closed_ports=None, confine=(), home
     hidden path inside an opened folder stays hidden and a command's own
     folders stay readable when a root is in the home folder.
 
+    `deny_write` names paths under a write folder a command may not write:
+    (path, kind) pairs, kind "literal" (a file name: that name only) or
+    "subpath" (a folder: it and everything under it), said by the caller
+    and never decided by looking, so a path that does not exist yet is
+    refused all the same. Each is made real from its write folder's real
+    path and its own parts (nothing below the write folder is resolved, so a
+    link made there changes nothing), and written as `(deny file-write*
+    ...)` right after the write folders' allow. The write folder itself and
+    every folder between it and a denied path are denied as literals too:
+    measured, renaming an ancestor (`mv .git g`, or the whole checkout into
+    another write folder) moves a denied path out from under its rule, and
+    renaming it back brings the change in. Writing inside those folders
+    stays allowed. A path that is not strictly under a write folder, or a
+    kind that is not one of DENY_WRITE_KINDS, raises ValueError.
+
     A path a profile string cannot hold raises ValueError without the path."""
     lines = ["(version 1)", "(allow default)"]
     if not network:
@@ -404,6 +422,7 @@ def profile(write_dirs, hide, network=False, closed_ports=None, confine=(), home
         real, above = _confined_folder(d, *root)
         real_dirs.append(real)
         between.extend(a for a in above if a not in between)
+    denied = _denied_writes(list(zip(write_dirs, real_dirs)), deny_write)
     lines.extend(UNIX_RULES)
     if real_dirs:
         lines.append("(allow network-outbound " + " ".join(
@@ -413,6 +432,8 @@ def profile(write_dirs, hide, network=False, closed_ports=None, confine=(), home
     writes = [f'(subpath "{d}")' for d in real_dirs]
     lines.append("(deny file-write*)")
     lines.append("(allow file-write* " + " ".join(writes + [DEVICES]) + ")")
+    if denied:
+        lines.append("(deny file-write* " + " ".join(denied) + ")")
     if home is not None:
         real_home = _real(home, "the home folder")
         opened = []
@@ -463,6 +484,40 @@ def profile(write_dirs, hide, network=False, closed_ports=None, confine=(), home
     if closed:
         lines.append("(deny network-outbound " + " ".join(closed) + ")")
     return "\n".join(lines) + "\n"
+
+
+def _denied_writes(folders, deny_write) -> list:
+    """profile's `deny_write` as filters, from [(write folder as given, its
+    real path)]: for each entry, the write folder and each folder between
+    it and the path as literals, then the path as its kind. In order, each
+    once."""
+    out = []
+
+    def add(item):
+        if item not in out:
+            out.append(item)
+
+    for entry in deny_write:
+        if not (isinstance(entry, (tuple, list)) and len(entry) == 2):
+            raise ValueError("a denied write is a (path, kind) pair")
+        path, kind = entry
+        if kind not in DENY_WRITE_KINDS:
+            raise ValueError(f"a denied write's kind is one of {', '.join(DENY_WRITE_KINDS)}")
+        for given, real in folders:
+            parts = _inside_lexically(path, given)
+            if parts:
+                break
+        else:
+            raise ValueError("a denied write must be strictly under a write folder")
+        if any(part in (".", "..") for part in parts):
+            raise ValueError("a denied write must be a plain path under its write folder")
+        walk = real
+        add(f'(literal "{real}")')
+        for part in parts[:-1]:
+            walk = os.path.join(walk, part)
+            add(f'(literal "{_safe(walk, "a denied write")}")')
+        add(f'({kind} "{_safe(os.path.join(walk, parts[-1]), "a denied write")}")')
+    return out
 
 
 def hidden(home, extra=()) -> list:

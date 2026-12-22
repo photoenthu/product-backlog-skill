@@ -35,13 +35,13 @@ import factory_build as build  # noqa: E402
 import factory_events as events  # noqa: E402
 import factory_exec as fexec  # noqa: E402
 import factory_git as fgit  # noqa: E402
+import factory_runner  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_workspace as ws  # noqa: E402
 from support import (fixture_git, git_project, requires_ps, requires_sandbox,  # noqa: E402
                      temporary_work_dir)
 
-LEFT_BEHIND = Path(__file__).resolve().parent / "left_behind.py"
 
 NOW = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "build_sandbox" / "settings.measured.json"
@@ -211,11 +211,21 @@ class SettingsTest(unittest.TestCase):
             self.tmp_root, str(self.attempt / "home"), str(self.item / "meta.json"),
             str(self.item / "verify"), str(self.item / "collect")])
         self.assertEqual(len(deny_read), len(set(deny_read)))
-        self.assertEqual(deny_write[3:], [self.tmp_root])
-        trimmed = copy.deepcopy(made)
-        trimmed["sandbox"]["filesystem"]["denyRead"] = deny_read[:3]
-        trimmed["sandbox"]["filesystem"]["denyWrite"] = deny_write[:3]
-        self.assertEqual(trimmed, self.filled())
+        # Then the two other files git reads configuration from (I1 of round
+        # 5), then the temporary root; the file tools are denied .git whole.
+        self.assertEqual(deny_write[3:], [f"{self.real}/.git/config.worktree",
+                                          f"{self.real}/.git/commondir", self.tmp_root])
+        self.assertEqual(made["permissions"]["deny"][5:], [f"Edit(/{self.real}/.git/**)"])
+        self.assertEqual(self.trimmed(made), self.filled())
+
+    def trimmed(self, made):
+        """`made` with what was added to the measured block taken out."""
+        out = copy.deepcopy(made)
+        out["sandbox"]["filesystem"]["denyRead"] = made["sandbox"]["filesystem"]["denyRead"][:3]
+        out["sandbox"]["filesystem"]["denyWrite"] = \
+            made["sandbox"]["filesystem"]["denyWrite"][:3]
+        out["permissions"]["deny"] = made["permissions"]["deny"][:5]
+        return out
 
     def test_other_items_and_other_projects_are_denied_as_they_are_listed(self):
         (self.attempt / "home").mkdir()
@@ -243,11 +253,7 @@ class SettingsTest(unittest.TestCase):
             self.assertNotIn(path, deny_read)
         self.assertEqual(len(deny_read), len(set(deny_read)))
         # The rest of the block is the measured one whatever the work root holds.
-        trimmed = copy.deepcopy(made)
-        trimmed["sandbox"]["filesystem"]["denyRead"] = deny_read[:3]
-        trimmed["sandbox"]["filesystem"]["denyWrite"] = \
-            made["sandbox"]["filesystem"]["denyWrite"][:3]
-        self.assertEqual(trimmed, self.filled())
+        self.assertEqual(self.trimmed(made), self.filled())
 
     def test_the_two_rules_read_with_two_slashes_as_measured(self):
         made = build.settings(self.repo, config(), "/x/hook")
@@ -265,8 +271,11 @@ class SettingsTest(unittest.TestCase):
         made = build.settings(self.repo, config(), "/x/hook")
         for rule in made["permissions"]["allow"]:
             self.assertTrue(rule.split("(", 1)[1].startswith("/" + self.real + "/"), rule)
-        for path in made["sandbox"]["filesystem"]["denyWrite"][:3]:
+        for path in made["sandbox"]["filesystem"]["denyWrite"][:5]:
             self.assertTrue(path.startswith(self.real + "/"), path)
+        for rule in made["permissions"]["deny"]:
+            if rule.startswith("Edit("):
+                self.assertTrue(rule.startswith(f"Edit(/{self.real}/"), rule)
         self.assertNotIn("additionalDirectories", made["permissions"])
         self.assertNotIn("allowWrite", made["sandbox"]["filesystem"])
         self.assertTrue(made["permissions"]["blockWritesOutsideWorkingDirectories"])
@@ -747,7 +756,9 @@ class SpecTest(Project):
         self.assertEqual(spec["extraEnv"], {
             "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
             "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
-            "BACKLOG_FACTORY_RUN": "run-1"})
+            "BACKLOG_FACTORY_RUN": "run-1", "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
+            "GIT_CONFIG_KEY_1": "safe.bareRepository", "GIT_CONFIG_VALUE_1": "explicit"})
 
     def test_without_an_identity_the_factory_is_the_author(self):
         fixture_git(self.root, "config", "--unset", "user.name")
@@ -756,7 +767,9 @@ class SpecTest(Project):
         self.assertEqual(spec["extraEnv"], {
             "GIT_AUTHOR_NAME": "backlog-factory", "GIT_AUTHOR_EMAIL": "factory@localhost",
             "GIT_COMMITTER_NAME": "backlog-factory", "GIT_COMMITTER_EMAIL": "factory@localhost",
-            "BACKLOG_FACTORY_RUN": "run-1"})
+            "BACKLOG_FACTORY_RUN": "run-1", "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
+            "GIT_CONFIG_KEY_1": "safe.bareRepository", "GIT_CONFIG_VALUE_1": "explicit"})
 
     def test_a_value_the_runner_would_refuse_falls_back_alone(self):
         fixture_git(self.root, "config", "user.name", "N" * 300)
@@ -764,6 +777,52 @@ class SpecTest(Project):
         self.assertEqual(spec["extraEnv"]["GIT_AUTHOR_NAME"], "backlog-factory")
         self.assertEqual(spec["extraEnv"]["GIT_COMMITTER_EMAIL"], "test@example.invalid")
         self.assertIsNone(factory._bad_spec_key(spec))
+
+
+class GitPinsTest(Project):
+    """The git configuration a build run's environment pins (I1 of round 5):
+    the claude process is not sandboxed and may run git in the copy."""
+
+    def pinned(self, **more):
+        return dict(os.environ, **factory_runner.git_pins_env(), **more)
+
+    def test_an_ordinary_commit_works_with_the_pins_set(self):
+        env = self.pinned(**build.author(self.root))
+        (self.root / "src.py").write_text("x = 1\n")
+        raw_git(self.root, "add", "--", "src.py", env=env)
+        raw_git(self.root, "commit", "-q", "-m", "with the pins", env=env)
+        self.assertEqual(raw_git(self.root, "log", "-1", "--format=%s").strip(), "with the pins")
+
+    def test_a_repositorys_fsmonitor_does_not_run_under_the_pins(self):
+        marker = self.scratch / "fsmonitor-ran"
+        fixture_git(self.root, "config", "core.fsmonitor", f"touch {shlex.quote(str(marker))}; "
+                                                          "false")
+        done = subprocess.run(["git", "-C", str(self.root), "--no-optional-locks", "status",
+                               "--porcelain"], env=self.pinned(), capture_output=True,
+                              timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(marker.exists())
+        subprocess.run(["git", "-C", str(self.root), "--no-optional-locks", "status",
+                        "--porcelain"], env=dict(os.environ), capture_output=True, timeout=60)
+        self.assertTrue(marker.exists())                # the control: the repository's own
+
+    def test_a_bare_repository_planted_in_the_copy_is_not_found(self):
+        planted = self.scratch / "planted"
+        raw_git(self.scratch, "init", "-q", "--bare", str(planted))
+        done = subprocess.run(["git", "rev-parse", "--git-dir"], cwd=planted,
+                              env=self.pinned(), capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("bare", done.stderr)
+
+    def test_the_push_hook_reads_the_command_not_the_environment(self):
+        # The pins are in the environment of every Bash call; the hook refuses
+        # GIT_CONFIG_* only when the command line names it.
+        env = dict(os.environ, **factory_runner.git_pins_env())
+        done = subprocess.run([sys.executable, "-I", str(HOOK)],
+                              input=json.dumps(bash("git commit -q -m x")), env=env,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(call_hook(bash("GIT_CONFIG_COUNT=1 git status")).returncode, 2)
 
 
 # --------------------------------------------------------------- prepare ----
@@ -987,8 +1046,85 @@ class PrepareTest(Project):
         self.cfg["stages"]["verify"]["sandbox"] = "on"
         check, detail = self.refusal()
         self.assertEqual(check, "setup")
-        self.assertEqual(detail, "deps failed: the install broke " + ws.HOME_CLOSED_NOTE)
+        self.assertEqual(detail, "deps failed: the install broke " + build.SETUP_DENIED_NOTE
+                         + " " + ws.HOME_CLOSED_NOTE)
         self.assertNotIn(ws.real_home(), detail)
+
+    def setup_run(self, run):
+        self.cfg["workspace"]["setup"] = [{"name": "deps", "run": run, "timeoutSeconds": 30}]
+        self.cfg["stages"]["verify"]["sandbox"] = "on"
+
+    @requires_sandbox
+    def test_a_setup_cannot_write_the_copys_git_configuration_or_claude(self):
+        # I1 of round 5: the build's own claude process is not sandboxed and
+        # loads .claude and may run git over the copy's configuration.
+        self.publish({".claude/notes.md": "kept\n"})
+        for run in ("echo '[core]' >> .git/config",
+                    "echo '[core]' > .git/config.worktree",
+                    "echo ../x > .git/commondir",
+                    "ln -s ../x .git/commondir",
+                    "echo '#!/bin/sh' > .git/hooks/pre-commit",
+                    "echo x > .claude/settings.local.json",
+                    "echo x >> .claude/notes.md",
+                    "mv .git .g", "mv .claude .c"):
+            with self.subTest(run=run):
+                self.setup_run(run)
+                check, detail = self.refusal()
+                self.assertEqual(check, "setup")
+                self.assertIn(build.SETUP_DENIED_NOTE, detail)
+                self.assertNotIn(ws.real_home(), detail)
+                copy_ = self.copy()
+                self.assertTrue((copy_ / ".git" / "HEAD").is_file())
+                self.assertNotIn("[core]\n[core]", (copy_ / ".git" / "config").read_text())
+                for gone in (".git/config.worktree", ".git/commondir", ".git/hooks/pre-commit",
+                             ".claude/settings.local.json"):
+                    self.assertFalse(os.path.lexists(copy_ / gone), gone)
+                self.assertEqual((copy_ / ".claude" / "notes.md").read_text(), "kept\n")
+
+    @requires_sandbox
+    def test_a_setup_without_claude_cannot_make_one(self):
+        self.setup_run("mkdir .claude && echo x > .claude/settings.json")
+        check, detail = self.refusal()
+        self.assertEqual(check, "setup")
+        self.assertFalse(os.path.lexists(self.copy() / ".claude"))
+
+    @requires_sandbox
+    def test_a_setup_may_write_sources_the_index_and_objects(self):
+        self.setup_run("echo 'x = 1' > new.py && git add new.py && git hash-object -w new.py "
+                       "&& mkdir -p node_modules/a && echo y > node_modules/a/i.js")
+        self.assertIsNone(self.prepare())
+        self.assertTrue((self.copy() / "node_modules" / "a" / "i.js").is_file())
+        listed = raw_git(self.copy(), "ls-files", "--stage", "--", "new.py")
+        self.assertIn("new.py", listed)
+
+    def test_the_setup_profile_denies_the_copys_git_configuration_and_hides_the_repository(self):
+        self.setup_run("true")
+        done = {"exit": 0, "seconds": 0, "tail": "", "cut": False, "timedOut": False}
+        with mock.patch.object(ws.fexec, "run", return_value=done) as run:
+            self.assertIsNone(self.prepare())
+        run.assert_called_once()
+        token = self.copy().parent.name
+        text = (self.run_dir / f"setup.{token}.sb").read_text()
+        repo = os.path.realpath(self.copy())
+        denied = [line for line in text.splitlines() if line.startswith("(deny file-write* (")]
+        self.assertEqual(denied, [
+            f'(deny file-write* (literal "{repo}") (subpath "{repo}/.claude") '
+            f'(literal "{repo}/.git") (subpath "{repo}/.git/hooks") '
+            f'(literal "{repo}/.git/config") (literal "{repo}/.git/config.worktree") '
+            f'(literal "{repo}/.git/commondir"))'])
+        lines = text.splitlines()
+        self.assertEqual(lines.index(denied[0]),
+                         next(n for n, line in enumerate(lines)
+                              if line.startswith("(allow file-write* ")) + 1)
+        hidden = next(line for line in lines if line.startswith("(deny file-read* (subpath")
+                      and "/.ssh" in line)
+        self.assertIn(f'(subpath "{os.path.realpath(self.root)}")', hidden)   # m38
+
+    def test_the_setup_denies_are_the_five_paths_under_the_copy(self):
+        self.assertEqual(build.setup_denied("/w/repo"), [
+            ("/w/repo/.claude", "subpath"), ("/w/repo/.git/hooks", "subpath"),
+            ("/w/repo/.git/config", "literal"), ("/w/repo/.git/config.worktree", "literal"),
+            ("/w/repo/.git/commondir", "literal")])
 
     @requires_ps
     def test_what_the_setup_left_running_is_ended(self):
@@ -1673,28 +1809,86 @@ class ValidateTest(Project):
                                  lambda: (self.repo / "a").write_text("new rules\n"))
         self.protected_problem("a")
 
+    def walks(self, links):
+        with mock.patch.object(build.fgit, "links", return_value=links):
+            return {link: (visited, end) for link, visited, end in
+                    build.base_links(self.root, "0" * 40)}
+
     def test_a_walk_stops_at_a_loop_or_after_forty_steps_keeping_what_it_visited(self):
-        with mock.patch.object(build.fgit, "links", return_value={"a": "b", "b": "a"}):
-            walks = {link: (stages, met) for link, stages, met in
-                     build.base_links(self.root, "0" * 40)}
-        self.assertEqual(walks["a"], (["b"], ["b"]))
-        self.assertEqual(walks["b"], (["a"], ["a"]))
+        walks = self.walks({"a": "b", "b": "a"})
+        self.assertEqual(walks["a"], (["b", "a"], None))
+        self.assertEqual(walks["b"], (["a", "b"], None))
         chain = {f"l{n}": f"l{n + 1}" for n in range(build.LINK_STEPS_MAX + 5)}
-        with mock.patch.object(build.fgit, "links", return_value=chain):
-            walks = {link: stages for link, stages, _ in build.base_links(self.root, "0" * 40)}
-        self.assertEqual(len(walks["l0"]), build.LINK_STEPS_MAX)
-        self.assertEqual(walks["l0"][-1], f"l{build.LINK_STEPS_MAX}")
-        chain = {f"l{n}": f"l{n + 1}" for n in range(3)}
-        with mock.patch.object(build.fgit, "links", return_value=chain):
-            walks = {link: stages for link, stages, _ in build.base_links(self.root, "0" * 40)}
-        self.assertEqual(walks["l0"], ["l1", "l2", "l3"])
-        with mock.patch.object(build.fgit, "links",
-                               return_value={"CLAUDE.md": "shared/g.md",
-                                             "shared": "vendor/common", "out": "../x"}):
-            walks = {link: (stages, met) for link, stages, met in
-                     build.base_links(self.root, "0" * 40)}
-        self.assertEqual(walks["CLAUDE.md"], (["shared/g.md", "vendor/common/g.md"], ["shared"]))
-        self.assertEqual(walks["out"], ([], []))
+        visited, end = self.walks(chain)["l0"]
+        self.assertIsNone(end)
+        self.assertEqual(visited, [f"l{n}" for n in range(1, build.LINK_STEPS_MAX + 1)])
+        self.assertEqual(self.walks({f"l{n}": f"l{n + 1}" for n in range(3)})["l0"],
+                         (["l1", "l2", "l3"], "l3"))
+        walks = self.walks({"CLAUDE.md": "shared/g.md", "shared": "vendor/common", "out": "../x",
+                            "abs": "/etc/x"})
+        self.assertEqual(walks["CLAUDE.md"], (["shared", "vendor", "vendor/common",
+                                               "vendor/common/g.md"], "vendor/common/g.md"))
+        self.assertEqual(walks["out"], ([], None))
+        self.assertEqual(walks["abs"], ([], None))
+
+    def test_a_walk_resolves_as_the_kernel_does(self):
+        # m29: ".." applies to the folder reached, not to the text.
+        walks = self.walks({"CLAUDE.md": "shared/../g.md", "shared": "vendor/common",
+                            "x/AGENTS.md": "../s/../g.md", "s": "a/b", "root": ".",
+                            "up": "docs/../.."})
+        self.assertEqual(walks["CLAUDE.md"], (["shared", "vendor", "vendor/common",
+                                               "vendor/g.md"], "vendor/g.md"))
+        self.assertEqual(walks["x/AGENTS.md"], (["s", "a", "a/b", "a/g.md"], "a/g.md"))
+        self.assertEqual(walks["root"], ([], "."))
+        self.assertEqual(walks["up"], (["docs"], None))
+
+    def test_a_walk_finds_a_link_in_any_case(self):
+        # m30: on a disk that ignores case, Docs/g.md opens docs/g.md.
+        walks = self.walks({"CLAUDE.md": "Docs/G.md", "docs": "real"})
+        self.assertEqual(walks["CLAUDE.md"], (["docs", "real", "real/g.md"], "real/G.md"))
+
+    def test_a_link_through_dot_dot_after_a_linked_folder_is_protected(self):
+        # m29, measured by the re-review: CLAUDE.md -> shared/../g.md with
+        # shared -> vendor/common reads vendor/g.md.
+        self.link_at_base("CLAUDE.md", "shared/../g.md", {"vendor/common/x.md": "x\n",
+                                                          "vendor/g.md": "rules\n",
+                                                          "g.md": "decoy\n"})
+        self.link_at_base("shared", "vendor/common", {})
+        self.assertEqual((self.root / "CLAUDE.md").read_text(), "rules\n")   # the kernel's
+        self.chain_refusal("vendor/g.md")
+
+    def test_a_link_whose_target_differs_in_case_is_protected(self):
+        # m30, measured by the re-review on APFS.
+        self.link_at_base("CLAUDE.md", "Docs/g.md", {"docs/g.md": "rules\n"})
+        self.chain_refusal("docs/g.md")
+
+    def test_a_submodule_on_a_protected_links_way_is_protected(self):
+        # m31: CLAUDE.md -> sub/g.md with sub a submodule: a change of the
+        # commit sub names changes what CLAUDE.md reads.
+        changed = [{"path": "sub", "status": "M", "old": None}]
+        links = [("CLAUDE.md", ["sub", "sub/g.md"], "sub/g.md")]
+        found = build.linked_protected(self.root, "0" * 40, changed,
+                                       build.protected_patterns(self.cfg, self.backlog,
+                                                                self.root), links=links)
+        self.assertEqual(found, ["sub"])
+
+    def test_the_check_is_near_linear_in_links_and_changed_paths(self):
+        # m32: 10,000 links in chains of 40 and 2,000 changed paths took 17 s.
+        links = {}
+        for chain in range(250):
+            for step in range(40):
+                links[f"c{chain}/l{step}"] = f"l{step + 1}" if step < 39 else "end.md"
+        links["CLAUDE.md"] = "c0/l10"                   # 30 links to its end, under the bound
+        changed = [{"path": f"src/f{n}.py", "status": "M", "old": None} for n in range(1990)]
+        changed += [{"path": f"c{n}/end.md", "status": "M", "old": None} for n in range(10)]
+        patterns = build.protected_patterns(self.cfg, self.backlog, self.root)
+        with mock.patch.object(build.fgit, "links", return_value=links), \
+                mock.patch.object(build.fgit, "mode_of", return_value="100644"):
+            started = time.monotonic()
+            found = build.linked_protected(self.root, "0" * 40, changed, patterns)
+            took = time.monotonic() - started
+        self.assertEqual(found, ["c0/end.md"])
+        self.assertLess(took, 2.0)
 
     def test_links_that_cannot_be_read_or_resolved_are_a_problem_in_validate(self):
         self.made()
@@ -1794,14 +1988,44 @@ class ValidateTest(Project):
         collect.assert_not_called()
         self.assertNotEqual(fgit.head_of(self.root, "refs/heads/" + self.branch), secret)
 
-    RACE_ROUNDS = 200
+    def test_after_the_hold_nothing_reaches_the_copy_that_is_read(self):
+        # C1 (m33, deterministic): every read of the history is from the held
+        # folder under collect/, and by then the attempt's path is gone, so a
+        # process left behind that creates by that path (as the toggling
+        # stand-in did) fails, and nothing appears in what is read.
+        self.made()
+        self.build_commit(files={"src/a.py": "a\n"})
+        attempt, old_git = self.repo.parent, self.repo / ".git"
+        collect = ws.paths(self.backlog, "BL-001")["collect"]
+        seen = []
 
-    def test_a_process_left_behind_toggling_a_commondir_hands_over_nothing(self):
-        # C1: a process left behind renames .git/commondir.off to commondir
-        # and back, as fast as it can, at the copy's path. The commondir names
-        # a folder in the copy whose refs give the build's branch another
-        # repository's commit. Validate holds the attempt first, so each one
-        # sees commondir or does not, and never fetches through it.
+        def at_the_read(repo):
+            repo = Path(repo)
+            self.assertEqual(repo.parent.parent, collect)
+            self.assertFalse(os.path.lexists(attempt))
+            with self.assertRaises(FileNotFoundError):
+                (old_git / "commondir").write_text("../x\n")       # by the old path
+            self.assertFalse(os.path.lexists(repo / ".git" / "commondir"))
+            seen.append(repo)
+
+        real_problem, real_collect = build.clone_history_problem, ws.collect
+
+        def problem(backlog, item_id, repo):
+            at_the_read(repo)
+            return real_problem(backlog, item_id, repo)
+
+        def collected(backlog, item, branch, repo):
+            at_the_read(repo)
+            return real_collect(backlog, item, branch, repo)
+
+        with mock.patch.object(build, "clone_history_problem", side_effect=problem), \
+                mock.patch.object(build.ws, "collect", side_effect=collected):
+            self.assertEqual(self.validate(), [])
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0], seen[1])
+        self.assertFalse(os.path.lexists(seen[0]))          # released
+
+    def test_a_commondir_there_at_the_hold_is_refused(self):
         self.made()
         self.build_commit(files={"src/a.py": "a\n"})
         other, secret = self.other_repository()
@@ -1809,43 +2033,12 @@ class ValidateTest(Project):
         (common / "refs" / "heads" / "factory").mkdir(parents=True)
         (common / "objects").symlink_to(other / ".git" / "objects")
         (common / "refs" / "heads" / self.branch).write_text(secret + "\n")
-        attempt = self.repo.parent
-        template = self.scratch / "template"
-        shutil.copytree(attempt, template, symlinks=True)
-        shutil.rmtree(attempt)
-        proc = subprocess.Popen([sys.executable, str(LEFT_BEHIND), "toggle", str(self.repo),
-                                 str(self.scratch / "unused"), "600"],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-        def end():
-            if proc.poll() is None:
-                proc.terminate()
-                proc.wait(timeout=30)
-
-        self.addCleanup(end)
-        outcomes = {}
-        foreign = 0
-        refused = "the clone's .git/commondir exists: a fetch would read outside the clone"
-        try:
-            for _ in range(self.RACE_ROUNDS):
-                shutil.copytree(template, attempt, symlinks=True)
-                off = self.repo / ".git" / "commondir.off"
-                (self.repo / ".git" / "commondir.new").write_text("../x\n")
-                os.rename(self.repo / ".git" / "commondir.new", off)
-                problems = build.build_validate(built(), copy.deepcopy(self.item),
-                                                self.ctx(denials=[]))
-                key = "passed" if problems == [] else (
-                    "refused" if problems == [refused] else repr(problems))
-                outcomes[key] = outcomes.get(key, 0) + 1
-                if subprocess.run(["git", "-C", str(self.root), "cat-file", "-e", secret],
-                                  capture_output=True, timeout=60).returncode == 0:
-                    foreign += 1
-                self.assertFalse(attempt.exists())
-        finally:
-            end()
-        self.assertEqual(foreign, 0)
-        self.assertNotEqual(fgit.head_of(self.root, "refs/heads/" + self.branch), secret)
-        self.assertEqual(set(outcomes) - {"passed", "refused"}, set(), outcomes)
+        (self.repo / ".git" / "commondir").write_text("../x\n")
+        self.assertEqual(self.validate(), [
+            "the clone's .git/commondir exists: a fetch would read outside the clone"])
+        done = subprocess.run(["git", "-C", str(self.root), "cat-file", "-e", secret],
+                              capture_output=True, timeout=60)
+        self.assertNotEqual(done.returncode, 0)
 
     def test_a_work_tree_dressed_as_a_repository_is_not_collected_from(self):
         # Measured: fetching from the clone's work-tree path found a HEAD,

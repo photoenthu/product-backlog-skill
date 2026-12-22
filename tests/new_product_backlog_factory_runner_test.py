@@ -417,7 +417,9 @@ class RunnerTest(unittest.TestCase):
         ok = {"GIT_AUTHOR_NAME": "A", "GIT_COMMITTER_EMAIL": "a@example.com"}
         self.assertEqual(runner.EXTRA_ENV, ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
                                             "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
-                                            "BACKLOG_FACTORY_RUN"))
+                                            "BACKLOG_FACTORY_RUN", "GIT_CONFIG_COUNT",
+                                            "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0",
+                                            "GIT_CONFIG_KEY_1", "GIT_CONFIG_VALUE_1"))
         self.assertEqual(runner.RUN_ENV, "BACKLOG_FACTORY_RUN")
         self.assertIsNone(runner.env_problem({"extraEnv": {
             runner.RUN_ENV: "20261222T101010Z-build-BL-001"}}))
@@ -436,6 +438,30 @@ class RunnerTest(unittest.TestCase):
         for bad in (None, [], "GIT_AUTHOR_NAME=x"):
             with self.subTest(bad=bad):
                 self.assertIsInstance(runner.env_problem({"extraEnv": bad}), str)
+
+    def test_the_git_pins_come_whole_and_exact_or_not_at_all(self):
+        pins = runner.git_pins_env()
+        self.assertEqual(pins, {"GIT_CONFIG_COUNT": "2",
+                                "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
+                                "GIT_CONFIG_KEY_1": "safe.bareRepository",
+                                "GIT_CONFIG_VALUE_1": "explicit"})
+        self.assertIsNone(runner.env_problem({"extraEnv": dict(pins, GIT_AUTHOR_NAME="A")}))
+        for bad in ({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.fsmonitor",
+                     "GIT_CONFIG_VALUE_0": "false"},
+                    dict(pins, GIT_CONFIG_VALUE_0="touch /tmp/x"),
+                    dict(pins, GIT_CONFIG_KEY_1="core.hooksPath"),
+                    {key: value for key, value in pins.items() if key != "GIT_CONFIG_COUNT"},
+                    {"GIT_CONFIG_KEY_2": "alias.x"}, {"GIT_CONFIG_PARAMETERS": "'a.b=c'"}):
+            with self.subTest(bad=sorted(bad)):
+                self.assertIsInstance(runner.env_problem({"extraEnv": bad}), str)
+
+    def test_the_git_pins_reach_the_run(self):
+        spec = self.spec()
+        spec["extraEnv"] = runner.git_pins_env()
+        done = runner.run(spec)
+        self.assertIsNone(done["error"])
+        for key, value in runner.git_pins_env().items():
+            self.assertEqual(done["result"]["gitEnv"][key], value)
 
     def test_denied_calls_are_reported(self):
         done = runner.run(self.spec("denials"))

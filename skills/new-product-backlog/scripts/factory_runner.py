@@ -88,10 +88,31 @@ ENV_KEEP = ("HOME", "PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CT
 # inherit: the engine ends this user's processes that started with it once
 # the run is over (factory._end_run_left_behind, factory_exec.end_left_behind).
 RUN_ENV = "BACKLOG_FACTORY_RUN"
+# Git configuration a build run's environment pins (git_pins_env). It is in
+# git's command scope, which a repository's own configuration cannot
+# override, and it reaches the claude process itself, which is not sandboxed
+# and may run git in its working folder: no fsmonitor command (git status
+# runs core.fsmonitor), and no bare repository found by discovery (one
+# planted at the copy's root is never picked up when .git is damaged).
+# Hooks are left alone: a build's own commits may run the project's hooks
+# inside the Bash sandbox.
+GIT_PINS = (("core.fsmonitor", "false"), ("safe.bareRepository", "explicit"))
+
+
+def git_pins_env() -> dict:
+    """GIT_PINS as GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n and GIT_CONFIG_VALUE_n."""
+    env = {"GIT_CONFIG_COUNT": str(len(GIT_PINS))}
+    for n, (key, value) in enumerate(GIT_PINS):
+        env[f"GIT_CONFIG_KEY_{n}"] = key
+        env[f"GIT_CONFIG_VALUE_{n}"] = value
+    return env
+
+
 # The only variables a spec may add (its extraEnv): who a build's commits are
-# by, and RUN_ENV.
+# by, RUN_ENV, and the git pins, which may only be given whole and exactly
+# (env_problem).
 EXTRA_ENV = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
-             RUN_ENV)
+             RUN_ENV, *git_pins_env())
 EXTRA_ENV_MAX = 200                    # characters in one extraEnv value
 PERMISSION_MODES = ("manual", "dontAsk")   # the modes a spec may name; "manual" by default
 DENIALS_MAX = 200                      # denied calls kept from one run
@@ -124,12 +145,18 @@ def scrubbed_env(environ=None) -> dict:
 def env_problem(spec: dict):
     """Why the spec's extraEnv cannot be used, or None (also when it has
     none). It must be an object whose keys are in EXTRA_ENV and whose values
-    are one line of 1 to EXTRA_ENV_MAX characters, with no control character."""
+    are one line of 1 to EXTRA_ENV_MAX characters, with no control character.
+    The git pins (git_pins_env) come all together with exactly their values,
+    or not at all: a spec cannot set other git configuration through them."""
     if "extraEnv" not in spec:
         return None
     extra = spec["extraEnv"]
     if not isinstance(extra, dict):
         return "extraEnv must be an object"
+    pins = git_pins_env()
+    given = {key: extra[key] for key in pins if key in extra}
+    if given and given != pins:
+        return "extraEnv may carry the git pins only whole and as they are (GIT_PINS)"
     for key, value in extra.items():
         if key not in EXTRA_ENV:
             return f"extraEnv may not set {key!r}"
@@ -394,8 +421,8 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
     `assistantError` is the last assistant line's error name, and `denials`
     the result line's denied tool calls ([] without a result line).
 
-    `extraEnv` adds the commit author's variables and RUN_ENV (EXTRA_ENV) to
-    the scrubbed environment; a spec whose extraEnv env_problem refuses
+    `extraEnv` adds the commit author's variables, RUN_ENV and the git pins
+    (EXTRA_ENV) to the scrubbed environment; a spec whose extraEnv env_problem refuses
     raises ValueError before anything starts."""
     if os.environ.get(NO_REAL_RUNS_ENV) and not spec.get("binary"):
         raise RuntimeError(f"refusing to start a real run: {NO_REAL_RUNS_ENV} is set")
