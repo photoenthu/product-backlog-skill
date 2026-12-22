@@ -333,41 +333,59 @@ profile the launcher writes:
   the keychain files, the credential files of common toolchains (git's, cargo's, gem's,
   composer's, pulumi's and fly's token files, orbstack's folder, terraform's and vault's
   token files, 1Password's CLI, uv's credentials folder `~/.local/share/uv/credentials`,
-  where `uv auth login` writes its tokens, measured), shell
+  where `uv auth login` writes its tokens, measured, and poetry's `auth.toml` in each of
+  its config folders, `~/Library/Application Support/pypoetry`,
+  `~/Library/Preferences/pypoetry` and `~/.config/pypoetry`), shell
   and REPL histories (`factory_exec.HIDDEN` is the list), or what `stages.verify.hide`
   adds; the keychain services are unreachable;
 - no read of the home folder at all, except the folders that hold tools: each folder of
   `PATH` that is inside it (the home's child that holds it, such as `~/.pyenv` or
   `~/.cargo`, which brings `~/.rustup`; inside a standard folder such as `~/Documents`,
   or a folder that holds other programs' data (`factory_exec.TOO_WIDE`: `~/.local`,
-  `~/.local/share`, `~/.config`, `~/.cache`, `~/Library` and its `Application Support`,
+  `~/.local/share`, `~/.local/state`, `~/.config`, `~/.cache`, `~/Library` and its
+  `Application Support`,
   `Caches`, `Containers`, `Group Containers` and `Preferences`), only the entry's
   parent, or the entry itself when its parent is one of those, so `~/.local/bin` opens
   `~/.local/bin`; an entry that is the home folder, a standard folder or one of those
   itself opens nothing; names compared as
   the disk compares them, case and Unicode form folded; a folder that would hold the
-  main repository or a work root narrows to the entry) and each entry of
+  main repository or a work root narrows to the entry; a `PATH` folder that is a link is
+  opened as written, which opens the link and never its target, since the profile
+  does not resolve a path) and each entry of
   `workspace.read` (written `~/...`, never absolute, so the committed config names no
   account; never the home folder itself, never one of `TOO_WIDE` (the refusal says to
   name the tool's own folder inside it, such as `~/Library/Application Support/<vendor>`),
   never in or above a hidden path, which the refusal names as `~/...`; the config
   refuses anything else). The paths leading to them
-  can be looked up, not listed. A program on `PATH` that is a link into a folder this
-  closes (`uv tool`'s and pipx's links in `~/.local/bin` point into `~/.local/share` and
-  `~/.local/pipx`) cannot run: before any run the launcher looks up each command's
-  program on that `PATH`, outside the sandbox, as the sandboxed shell does (measured
-  under the profile): `/bin/sh` walks `PATH` in order and skips a match it cannot see
-  (the file, a link on the way or its target closed), so a tool installed twice runs from
-  the next copy; it stops at the first match it can see, which must run with its
-  interpreter (`#!`; a closed interpreter fails it, 126, or the shell reads the file as
-  its own script); `#!/usr/bin/env NAME` stops at NAME's first match, closed or not. The
-  build's prepare (set-up commands) and verify's prepare (set-up and verification
-  commands) refuse the tick, never an attempt, only when the match the shell would run
-  cannot run or no match can be seen, naming the program, that match and the narrowest
-  folders to add to `workspace.read`: never a folder of `TOO_WIDE`, a standard folder or
-  the home folder, but the next level down (for a uv tool `~/.local/share/uv/tools`, and
-  `~/.local/share/uv/python` when its interpreter is there; for a vendor's tool
-  `~/Library/Application Support/<vendor>`). It reads no file beyond an interpreter line
+  can be looked up, not listed. A program on `PATH` reached through a link into a folder
+  this closes (`uv tool`'s and pipx's links in `~/.local/bin` point into `~/.local/share`
+  and `~/.local/pipx`; Nix's XDG profile `~/.local/state/nix/profile` is a chain of links
+  through `~/.local/state/nix/profiles`) cannot run there: before any run the launcher
+  looks up each command's program on that `PATH`, outside the sandbox, as the sandboxed
+  shell does (measured under the profile): `/bin/sh` walks `PATH` in order and skips a
+  match it cannot see, so a tool installed twice runs from the next copy; it stops at the
+  first match it can see, which must run with its interpreter (`#!`; a closed interpreter
+  fails it, 126, or the shell reads the file as its own script); `#!/usr/bin/env NAME`
+  stops at NAME's first match, closed or not (an `env` option that changes the search,
+  `-i` or `-P`, or one not known, cannot be told, and is not refused). A match is seen when
+  every link on the way to it, in a folder on the way as well as the file's own, can be
+  read where it sits (reading a link needs only `file-read-metadata` on the link itself,
+  measured; a folder passed through needs nothing) and the file it ends at is open; the
+  way is resolved as the kernel resolves it, a relative link joined to its folder as
+  resolved so far. The build's prepare (set-up commands) and verify's prepare (set-up and
+  verification commands) refuse the tick, never an attempt, only when the match the shell
+  would run cannot run or no match can be seen, naming the program, that match and the
+  folders to add to `workspace.read`, computed from the resolved path: never a folder of
+  `TOO_WIDE`, a standard folder, the home folder or a folder in or above a hidden path
+  (as written or made real), but the next level down (for a uv tool
+  `~/.local/share/uv/tools`, and `~/.local/share/uv/python` when its interpreter is there;
+  for Nix's XDG profile `~/.local/state/nix`). Under `~/Library/Application Support`,
+  `~/Library/Preferences` and `~/.config` a vendor's folder is its config folder too, so
+  the folder one level below it on the way is named (`~/Library/Application
+  Support/pypoetry/venv` for poetry's installer, PDM's alike); when the program sits right
+  in the vendor's folder that folder is named, and the refusal says it is opened whole and
+  to check it holds no credentials first. A link with no folder above it to name (one
+  right in the home folder) is named itself. It reads no file beyond an interpreter line
   and starts no process (`factory_exec.closed_programs`, which `doctor` is to use as
   well). A line it cannot
   read (a shell keyword first, a variable set first, a path) is left as it is, and so is
@@ -536,9 +554,8 @@ button only while build is `off`. Every action names `since`, as now.
 - `factory clear-door <path> <id>`: removes a recorded door, and is refused while
   today's door check still finds one (the exit the decisions spec left for here);
 - `factory status` gains `prs:` and `main:` lines; `factory doctor` gains the lines
-  under "Install and doctor". Neither `factory status` nor `--json` shows the running
-  run's working folder (`state.json` keeps it for the tick's recovery) or any other path
-  under the work or temporary root.
+  under "Install and doctor". Neither `factory status` nor `--json` prints the run
+  record's working folder (`state.json` keeps it for the tick's recovery).
 
 **Telegram.** An alert when a pull request becomes yours ("nibmate: BL-012 Fix the
 audit is ready to merge", with the address; `minimal` sends only the id). The digest

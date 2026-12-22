@@ -501,7 +501,9 @@ class ExecutionConfigTest(_Project):
             (("workspace", "setup"), [dict(command, name=f"s{n}") for n in range(10)]),
             (("workspace", "read"), ["~/tools/sdk", "~/.local/bin", "~/.cargo/bin",
                                      "~/Library/Application Support/Vendor",
-                                     "~/.local/share/uv/tools", "~/.local/share/uv/python"]),
+                                     "~/.local/share/uv/tools", "~/.local/share/uv/python",
+                                     "~/.local/state/nix",
+                                     "~/Library/Application Support/pypoetry/venv"]),
             (("protected",), ["p" * 200] * 100),
             (("merge",), {"method": "rebase", "auto": ["tests"], "classes": {},
                           "maxLines": 100000, "maxFiles": 1000, "checksWaitMinutes": 0}),
@@ -580,7 +582,11 @@ class ExecutionConfigTest(_Project):
               for wide in ("~/Library", "~/Library/Application Support", "~/Library/Caches",
                            "~/Library/Containers", "~/Library/Group Containers",
                            "~/Library/Preferences", "~/.local/share", "~/.config",
-                           "~/.cache", "~/.local/share/uv")],
+                           "~/.cache", "~/.local/share/uv", "~/.local/state")],
+            # m-3: a hidden path in another spelling is still refused.
+            *[("config.workspace.read[0]", ("workspace", "read"), [spelt])
+              for spelt in ("~/.SSH", "~/library/keychains", "~/.local/share/UV",
+                            "~/.local/share/uv/Credentials")],
             ("config.workspace.read[1]", ("workspace", "read"), ["~/a", "~/a/../b"]),
             ("config.workspace.read[0]", ("workspace", "read"), ['~/a"b']),
             ("config.workspace.read[0]", ("workspace", "read"), ["~/a\nb"]),

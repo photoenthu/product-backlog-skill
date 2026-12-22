@@ -321,6 +321,8 @@ class HiddenTest(unittest.TestCase):
             "/h/me/.bash_history", "/h/me/.zsh_history", "/h/me/.zsh_sessions",
             "/h/me/.python_history", "/h/me/.node_repl_history",
             "/h/me/.local/share/uv/credentials",
+            "/h/me/Library/Application Support/pypoetry/auth.toml",
+            "/h/me/Library/Preferences/pypoetry/auth.toml", "/h/me/.config/pypoetry/auth.toml",
             "/h/me/.vault", "/opt/keys", "/h/me"])
 
     def test_each_once_and_nothing_inside_another(self):
@@ -332,7 +334,7 @@ class HiddenTest(unittest.TestCase):
 
     def test_no_extras_and_the_git_config_stays_readable(self):
         found = fexec.hidden(Path("/h/me"))
-        self.assertEqual(len(found), 32)
+        self.assertEqual(len(found), 35)
         self.assertNotIn("/h/me/.gitconfig", found)
         self.assertNotIn("/h/me/.config/git", found)
 
@@ -1273,7 +1275,8 @@ class ReadProblemTest(unittest.TestCase):
         for entry in ("~/Library", "~/Library/Application Support", "~/Library/Caches",
                       "~/Library/Containers", "~/Library/Group Containers",
                       "~/Library/Preferences", "~/.local", "~/.local/share", "~/.config",
-                      "~/.cache", "~/library/application support/", "~/.LOCAL/share"):
+                      "~/.cache", "~/library/application support/", "~/.LOCAL/share",
+                      "~/.local/state"):
             with self.subTest(entry=entry):
                 found = fexec.read_problem(entry, self.HOME)
                 self.assertIsNotNone(found)
@@ -1288,6 +1291,28 @@ class ReadProblemTest(unittest.TestCase):
         # uv's credentials are hidden, so uv's folder whole is refused too.
         self.assertEqual(fexec.read_problem("~/.local/share/uv", self.HOME),
                          above("~/.local/share/uv/credentials"))
+        # So is poetry's config folder, where its auth.toml is.
+        self.assertEqual(fexec.read_problem("~/Library/Application Support/pypoetry", self.HOME),
+                         above("~/Library/Application Support/pypoetry/auth.toml"))
+        self.assertIsNone(fexec.read_problem("~/Library/Application Support/pypoetry/venv",
+                                             self.HOME))
+
+    def test_a_hidden_path_in_another_spelling_is_refused(self):
+        # m-3: the volume does not care about case or Unicode form, nor does
+        # the check.
+        for entry, why in (("~/.SSH", "cannot be in the hidden path ~/.ssh"),
+                           ("~/.Ssh/keys", "cannot be in the hidden path ~/.ssh"),
+                           ("~/library/keychains", "cannot be in the hidden path "
+                                                   "~/Library/Keychains"),
+                           ("~/.local/share/UV", above("~/.local/share/uv/credentials")),
+                           ("~/.local/share/uv/Credentials",
+                            "cannot be in the hidden path ~/.local/share/uv/credentials"),
+                           ("~/.vault/x", "cannot be in the hidden path ~/.vault"),
+                           ("~/.VAULT", "cannot be in the hidden path ~/.vault"),
+                           ("~/.cafe\u0301/x", "cannot be in the hidden path ~/.caf\u00e9")):
+            with self.subTest(entry=entry):
+                self.assertEqual(fexec.read_problem(entry, self.HOME,
+                                                    ["~/.vault", "~/.caf\u00e9"]), why)
 
     def test_a_folder_inside_one_above_a_hidden_path_is_accepted(self):
         # m10: the message says so; here is the proof.
@@ -1603,7 +1628,18 @@ class ClosedProgramsTest(Folder):
     stops at NAME's first match. Cases: a link into ~/.local/share/<tool>,
     a uv tool (its link, its venv's python, uv's own pythons), uv's python
     alone, a vendor folder under ~/Library/Application Support, a tool
-    installed twice, and a first match whose interpreter is closed."""
+    installed twice, and a first match whose interpreter is closed.
+
+    Fix round 4: a link in a folder on the way is followed as the kernel
+    follows it (each folder resolved before a relative target is joined),
+    and a link met on the way must be readable where it sits (measured:
+    reading a link needs file-read-metadata on the link itself). Layouts:
+    poetry's installer (its venv in its config folder, with the /bin/sh
+    trampoline venv writes for a path with a space), Nix's XDG profile,
+    a dotfiles ~/dbin linking into a closed ~/.dots/bin, a PATH folder
+    outside the home folder linking into it, a PATH folder linking out
+    whose program links up a level (the false refusal of round 3), and a
+    link in the home folder on the way to a target outside it."""
 
     def setUp(self):
         super().setUp()
@@ -1643,6 +1679,27 @@ class ClosedProgramsTest(Folder):
         self.tool(self.out / "pyx")
         self.write(self.bin / "envscr", "#!/usr/bin/env pyx\n")
         self.write(self.out / "envok", "#!/usr/bin/env own\n")
+        # m-1: env's options. -u takes a name and -S splits; -P and -i change
+        # the search and an unknown option cannot be read: none is refused.
+        self.write(self.bin / "envu", "#!/usr/bin/env -u FOO pyx\n")
+        self.write(self.bin / "envs", "#!/usr/bin/env -S pyx -u\n")
+        self.write(self.bin / "envi", "#!/usr/bin/env -i A=1 pyx\n")
+        self.write(self.bin / "envp", "#!/usr/bin/env -P /usr/bin pyx\n")
+        self.write(self.bin / "envx", "#!/usr/bin/env --frobnicate pyx\n")
+        # poetry's installer: ~/.local/bin/poetry -> the venv in its config
+        # folder, whose script is distlib's /bin/sh trampoline (a path with
+        # a space), and auth.toml beside the venv.
+        self.poetry = self.home / "Library" / "Application Support" / "pypoetry"
+        venv = self.poetry / "venv" / "bin"
+        self.write(self.out / "python", "#!/bin/sh\necho poetry-ran\n")
+        venv.mkdir(parents=True)
+        (venv / "python").symlink_to(self.out / "python")
+        self.write(venv / "poetry", f"#!/bin/sh\n'''exec' \"{venv}/python\" \"$0\" \"$@\"\n"
+                                    "' '''\nprint('poetry-ran')\n")
+        (self.bin / "poetry").symlink_to(os.path.relpath(venv / "poetry", self.bin))
+        (self.poetry / "auth.toml").write_text('password = "POETRY-SECRET"\n')
+        # A program right in its vendor's config folder: no narrower folder.
+        self.tool(self.home / ".config" / "kitx" / "kitx", self.bin / "kitx")
         self.repo = self.home / "code" / "app"
         self.tool(self.repo / "bin" / "inrepo", self.bin / "inrepo")
         self.tool(self.repo / "bin" / "repotool")
@@ -1669,11 +1726,46 @@ class ClosedProgramsTest(Folder):
     def keep(self):
         return [str(self.repo), str(self.dir / "work"), str(self.dir / "tmp")]
 
-    def found(self, lines, read=(), hide=None):
+    def found(self, lines, read=(), hide=None, path=None):
         hide = fexec.hidden(self.home, [str(self.repo)]) if hide is None else hide
+        path = self.path if path is None else path
         return fexec.closed_programs(
-            lines, home=self.home, path=self.path, hide=hide, keep_out=self.keep(),
-            home_open=fexec.open_list(self.home, self.path, read, keep_out=self.keep()))
+            lines, home=self.home, path=path, hide=hide, keep_out=self.keep(),
+            home_open=fexec.open_list(self.home, path, read, keep_out=self.keep()))
+
+    def nix(self):
+        """Nix with use-xdg-base-directories: PATH holds
+        ~/.local/state/nix/profile/bin, and profile -> profiles/profile ->
+        profile-5-link -> a store outside the home folder. Its PATH."""
+        store = self.dir / "nixstore" / "abc-user-environment"
+        self.tool(store / "bin" / "nixtool")
+        state = self.home / ".local" / "state" / "nix"
+        (state / "profiles").mkdir(parents=True)
+        (state / "profiles" / "profile-5-link").symlink_to(store)
+        (state / "profiles" / "profile").symlink_to("profile-5-link")
+        (state / "profile").symlink_to("profiles/profile")
+        return f"{state}/profile/bin:{self.path}"
+
+    def dots(self):
+        """~/dbin -> .dots/bin (closed), holding a link out and a script,
+        and a PATH folder outside the home folder linking to the same."""
+        kit = self.home / ".dots" / "bin"
+        self.tool(self.out / "realol")
+        kit.mkdir(parents=True)
+        (kit / "ol").symlink_to(self.out / "realol")
+        self.tool(kit / "olscript")
+        (self.home / "dbin").symlink_to(".dots/bin")
+        (self.dir / "obin").symlink_to(kit)
+
+    def lbin(self):
+        """~/lbin -> <d>/opt/bin, whose lexq -> ../lib/lexq: the kernel
+        resolves the folder first, so .. is <d>/opt, never the home."""
+        opt = self.dir / "opt"
+        self.tool(opt / "lib" / "lexq")
+        (opt / "bin").mkdir(parents=True)
+        (opt / "bin" / "lexq").symlink_to("../lib/lexq")
+        (self.home / "lbin").symlink_to(opt / "bin")
+        return f"{self.home}/lbin:{self.path}"
 
     def one(self, program, match, *folders):
         return {"program": program, "match": match, "folders": list(folders)}
@@ -1702,9 +1794,112 @@ class ClosedProgramsTest(Folder):
                                    "~/.local/share/uv/python")])
 
     def test_a_vendor_folder_in_application_support_never_the_whole_folder(self):
+        # I-A: the vendor's folder there is its config folder too; the folder
+        # one level below it, on the way to the target, is named.
         self.assertEqual(self.found(["vendtool"]),
                          [self.one("vendtool", "~/.local/bin/vendtool",
-                                   "~/Library/Application Support/Vendor")])
+                                   "~/Library/Application Support/Vendor/bin")])
+
+    def test_poetrys_venv_is_named_never_its_config_folder(self):
+        # I-A, the reviewer's p5b: ~/Library/Application Support/pypoetry
+        # holds auth.toml; its venv is what runs poetry.
+        for where in ("Library/Application Support/pypoetry/auth.toml",
+                      "Library/Preferences/pypoetry/auth.toml", ".config/pypoetry/auth.toml"):
+            self.assertIn(where, fexec.HIDDEN)
+        self.assertEqual(self.found(["poetry install"]),
+                         [self.one("poetry", "~/.local/bin/poetry",
+                                   "~/Library/Application Support/pypoetry/venv")])
+        self.assertEqual(self.found(["poetry"],
+                                    read=["~/Library/Application Support/pypoetry/venv"]), [])
+
+    def test_a_program_right_in_its_vendors_folder_names_it_whole_and_says_so(self):
+        found = self.found(["kitx"])
+        self.assertEqual(found, [self.one("kitx", "~/.local/bin/kitx", "~/.config/kitx")])
+        self.assertEqual(fexec.closed_program_text(found),
+                         'kitx on PATH (~/.local/bin/kitx) is in a folder the sandbox closes: '
+                         'add "~/.config/kitx" to workspace.read; that opens "~/.config/kitx" '
+                         'whole, with the tool\'s settings: check it holds no credentials '
+                         'before adding it')
+        # A folder below the vendor's carries no such warning.
+        self.assertNotIn("whole", fexec.closed_program_text(self.found(["vendtool"])))
+
+    def test_nixs_xdg_profile_names_its_state_folder(self):
+        # I-B, the reviewer's p6: a PATH folder that is a link chain through
+        # a closed folder. Opened as written, the shell cannot run it (127).
+        path = self.nix()
+        self.assertEqual(self.found(["nixtool"], path=path),
+                         [self.one("nixtool", "~/.local/state/nix/profile/bin/nixtool",
+                                   "~/.local/state/nix")])
+        self.assertEqual(self.found(["nixtool"], path=path, read=["~/.local/state/nix"]), [])
+
+    def test_a_dotfiles_folder_link_is_followed(self):
+        # I-B, the reviewer's p3: ~/dbin is opened as written; its target is
+        # closed, so neither the link out nor the script in it runs.
+        self.dots()
+        path = f"{self.home}/dbin:{self.path}"
+        self.assertEqual(self.found(["ol", "olscript"], path=path),
+                         [self.one("ol", "~/dbin/ol", "~/.dots"),
+                          self.one("olscript", "~/dbin/olscript", "~/.dots")])
+        self.assertEqual(self.found(["ol", "olscript"], path=path, read=["~/.dots"]), [])
+
+    def test_a_path_folder_outside_the_home_linking_into_a_closed_one(self):
+        # I-B, the reviewer's ol2.
+        self.dots()
+        path = f"{self.dir}/obin:{self.path}"
+        self.assertEqual(self.found(["ol"], path=path),
+                         [self.one("ol", f"{self.dir}/obin/ol", "~/.dots")])
+        self.assertEqual(self.found(["ol"], path=path, read=["~/.dots"]), [])
+
+    def test_a_relative_link_is_joined_to_its_resolved_folder(self):
+        # I-B, the reviewer's p4: round 3 refused this, naming ~/lib (a folder
+        # that does not exist); the shell runs it.
+        self.assertEqual(self.found(["lexq"], path=self.lbin()), [])
+
+    def test_a_link_in_the_home_folder_on_the_way_is_named(self):
+        # ~/.local/bin/pt -> ~/kitlink/pt, ~/kitlink -> a folder outside: the
+        # link ~/kitlink sits in the closed home folder (measured: 127, and
+        # 0 once it is readable). It is named itself: no folder above it can be.
+        self.tool(self.out / "kit" / "pt")
+        (self.home / "kitlink").symlink_to(self.out / "kit")
+        (self.bin / "pt").symlink_to(self.home / "kitlink" / "pt")
+        self.assertEqual(self.found(["pt"]), [self.one("pt", "~/.local/bin/pt", "~/kitlink")])
+        self.assertEqual(self.found(["pt"], read=["~/kitlink"]), [])
+
+    def test_a_path_folder_linking_into_a_data_root_opens_nothing_through_it(self):
+        # I-B (b): open_list takes a PATH folder as written (the link), and
+        # Seatbelt does not resolve it; the folder named comes from the
+        # resolved path, by the too-wide and config-root rules.
+        (self.home / "las").symlink_to("Library/Application Support")
+        path = f"{self.home}/las/Vendor/bin:{self.path}"
+        self.assertEqual(fexec.open_list(self.home, path),
+                         sorted(fexec.open_list(self.home, self.path) + [str(self.home / "las")]))
+        self.assertEqual(self.found(["vendtool"], path=path),
+                         [self.one("vendtool", "~/las/Vendor/bin/vendtool",
+                                   "~/Library/Application Support/Vendor/bin")])
+
+    def test_a_folder_above_a_hidden_paths_real_path_is_never_named(self):
+        # ~/.ssh -> .dots/ssh: the profile hides the real path, so ~/.dots
+        # is above a hidden path, and the folder below it is named.
+        (self.home / ".dots" / "ssh").mkdir(parents=True)
+        shutil.rmtree(self.home / ".ssh")
+        (self.home / ".ssh").symlink_to(".dots/ssh")
+        self.tool(self.home / ".dots" / "bin" / "dtool", self.bin / "dtool")
+        self.assertEqual(self.found(["dtool"]),
+                         [self.one("dtool", "~/.local/bin/dtool", "~/.dots/bin")])
+
+    def test_every_folder_named_exists(self):
+        # I-B (c): computed from the resolved path.
+        nix = self.nix()
+        self.lbin()
+        self.dots()
+        path = f"{self.dir}/obin:{self.home}/dbin:{self.home}/lbin:{nix}"
+        lines = ["tool", "ruff", "python3.12", "vendtool", "doc", "crab", "scr", "envscr",
+                 "poetry", "kitx", "ol", "olscript", "lexq", "nixtool"]
+        found = self.found(lines, path=path)
+        self.assertTrue(found)
+        for entry in found:
+            for folder in entry["folders"]:
+                self.assertTrue(os.path.exists(os.path.join(self.home, folder[2:])), entry)
 
     def test_a_standard_folder_and_a_child_above_a_hidden_path_are_never_named(self):
         self.assertEqual(self.found(["doc", "crab"]),
@@ -1731,6 +1926,17 @@ class ClosedProgramsTest(Folder):
         self.assertEqual(self.found(["envscr"]),
                          [self.one("envscr", "~/.local/bin/envscr", "~/.local/share/z")])
         self.assertEqual(self.found(["envok"]), [])
+
+    def test_envs_options_are_read_or_left_alone(self):
+        # m-1: -u's argument is not the program, and -S is read through; -P
+        # and -i change where env looks, and an option not known cannot be
+        # read: those cannot be told, and are never refused (a false pass
+        # costs an attempt; a false refusal stops a project that works).
+        for name in ("envu", "envs"):
+            with self.subTest(name=name):
+                self.assertEqual(self.found([name]),
+                                 [self.one(name, f"~/.local/bin/{name}", "~/.local/share/z")])
+        self.assertEqual(self.found(["envp", "envi", "envx"]), [])
 
     def test_no_suggestion_is_ever_too_wide(self):
         # A property over targets in every standard folder and data root,
@@ -1781,34 +1987,75 @@ class ClosedProgramsTest(Folder):
                                '"~/.local/share/uv/python" to workspace.read')
 
     def test_the_preflight_reads_only_an_interpreter_line(self):
-        # Metadata, and the first line of a file that starts with #!: never
-        # more, never a hidden file, never a process.
-        seen = []
+        # Metadata, and at most 256 bytes of each file on an interpreter
+        # chain: the exact files, never a hidden one, never a listing or a
+        # process (m-2). The hook cannot be removed: it does nothing once
+        # `active` is emptied.
+        seen, active, reads = [], [True], []
 
         def audit(event, args):
-            if event == "open":
-                seen.append((args[0], args[1]))
-            elif event in ("subprocess.Popen", "os.posix_spawn", "os.exec", "os.listdir",
-                           "os.scandir"):
+            if not active:
+                return
+            if event in ("subprocess.Popen", "os.posix_spawn", "os.exec", "os.listdir",
+                         "os.scandir", "os.system", "os.fork"):
                 seen.append((event, args))
 
+        class Head:
+            def __init__(self, path, mode):
+                reads.append((os.fspath(path), mode))
+                self.f = open(path, mode)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.f.close()
+
+            def read(self, n=-1):
+                if not 0 < n <= 256:
+                    raise AssertionError(f"a read of {n} bytes")
+                return self.f.read(n)
+
         sys.addaudithook(audit)
-        self.found(["ruff", "secret", "scr", "envscr", "dup", "tool", "vendtool"])
-        mine = [x for x in seen if not str(x[0]).endswith(".pyc")]
-        seen.clear()
-        for path, mode in mine:
-            self.assertIn(mode, ("r", "rb", None, 0), (path, mode))
-            self.assertNotIn(".ssh", str(path))
-            self.assertNotIn("credentials", str(path))
+        try:
+            with mock.patch.object(fexec, "open", Head, create=True):
+                self.found(["ruff", "secret", "scr", "envscr", "dup", "tool", "vendtool",
+                            "poetry", "envu", "envp"])
+        finally:
+            active.clear()
+        self.assertEqual(seen, [])
+        self.assertTrue(all(mode == "rb" for _p, mode in reads), reads)
+        home, uv = self.home, self.home / ".local" / "share" / "uv"
+        self.assertEqual(sorted({p for p, _m in reads}), sorted({
+            str(uv / "tools" / "ruff" / "bin" / "ruff"),
+            str(uv / "python" / "cpython-3.12" / "bin" / "python3.12"),
+            str(self.bin / "scr"), str(home / ".local" / "share" / "y" / "interp"),
+            str(self.bin / "envscr"), str(home / ".local" / "share" / "z" / "pyx"),
+            str(self.out / "dup"), str(home / ".local" / "share" / "tool" / "bin" / "tool"),
+            str(home / "Library" / "Application Support" / "Vendor" / "bin" / "vendtool"),
+            str(self.poetry / "venv" / "bin" / "poetry"),
+            str(self.bin / "envu"), str(self.bin / "envp"), "/bin/sh"}))
 
     @requires_sandbox
     def test_the_folders_named_are_the_ones_that_let_it_run(self):
         work, tmp, home = made(self.dir / "w"), made(self.dir / "t"), made(self.dir / "h")
         env = dict(fexec.command_env(work, tmp=tmp, home=home), PATH=self.path)
-        for line, read, code in (("tool", (), 127), ("tool", ("~/.local/share/tool",), 0),
-                                 ("vendtool", ("~/Library/Application Support/Vendor",), 0)):
+        venv = "~/Library/Application Support/pypoetry/venv"
+        auth = f'cat "{self.poetry}/auth.toml"'
+        for line, read, code, says in (
+                ("tool", (), 127, "command not found"),
+                ("tool", ("~/.local/share/tool",), 0, "ran\n"),
+                ("vendtool", ("~/Library/Application Support/Vendor/bin",), 0, "ran\n"),
+                # I-A: the folder named runs poetry, and its auth.toml stays
+                # closed; even poetry's whole folder (which workspace.read
+                # refuses) would not open the file, which is hidden.
+                ("poetry", (), 127, "command not found"),
+                ("poetry", (venv,), 0, "poetry-ran\n"),
+                (auth, (venv,), 1, "Operation not permitted"),
+                (auth, ("~/Library/Application Support/pypoetry",), 1,
+                 "Operation not permitted")):
             with self.subTest(line=line, read=read):
-                sb = self.dir / f"tool-{line}-{len(read)}.sb"
+                sb = self.dir / "tool.sb"
                 sb.write_text(fexec.profile(
                     [work, tmp, home], fexec.hidden(self.home), closed_ports=[],
                     home=self.home, home_open=fexec.open_list(self.home, self.path, read)))
@@ -1816,9 +2063,10 @@ class ClosedProgramsTest(Folder):
                                  log=self.dir / "log.txt", mark="m-tool", profile=sb)
                 self.assertEqual(done["exit"], code, done)
                 if code == 0:
-                    self.assertEqual(done["tail"], "ran\n")
+                    self.assertEqual(done["tail"], says)
                 else:
-                    self.assertIn("command not found", done["tail"])
+                    self.assertIn(says, done["tail"])
+                self.assertNotIn("POETRY-SECRET", done["tail"])
 
 
 @requires_sandbox
@@ -1827,7 +2075,11 @@ class ShellWalkTest(Folder):
     match (measured on 2026-12-22), which the preflight follows: a first
     match the profile closes is skipped and the next one runs; a first
     match it can see but whose interpreter is closed is the one it runs
-    (and fails); env's own search stops at a closed first match (126)."""
+    (and fails); env's own search stops at a closed first match (126).
+    And a link on the way (fix round 4): one sitting in a closed folder
+    cannot be read, so the match cannot be found (127); a relative target
+    is joined to the link's resolved folder. The layouts check the
+    preflight agrees."""
 
     def run_in_profile(self, line):
         c = ClosedProgramsTest
@@ -1863,6 +2115,53 @@ class ShellWalkTest(Folder):
         done = self.run_in_profile("envscr")
         self.assertEqual(done["exit"], 126, done)
         self.assertNotIn("other-pyx", done["tail"])
+
+    def walk(self, path, home, line, read=()):
+        """(exit, tail) of `line` under the profile open_list builds for
+        `path` and `read`, and what the preflight says of it there."""
+        home_open = fexec.open_list(home, path, read)
+        work, tmp, own = made(self.dir / "w"), made(self.dir / "t"), made(self.dir / "h")
+        sb = self.dir / "layout.sb"
+        sb.write_text(fexec.profile([work, tmp, own], fexec.hidden(home), closed_ports=[],
+                                    home=home, home_open=home_open))
+        env = dict(fexec.command_env(work, tmp=tmp, home=own), PATH=path)
+        done = fexec.run(line, cwd=work, env=env, timeout=30, log=self.dir / "log.txt",
+                         mark="m-walk", profile=sb)
+        found = fexec.closed_programs([line], home=home, path=path, home_open=home_open,
+                                      hide=fexec.hidden(home))
+        return (done["exit"], done["tail"]), found
+
+    def test_nixs_xdg_profile_runs_only_with_its_state_folder(self):
+        # I-B, the reviewer's p6: profile -> profiles/profile ->
+        # profile-5-link -> a store outside the home folder. The links in
+        # profiles/ sit in a closed folder: 127, and the preflight says so.
+        c = ClosedProgramsTest
+        home, store = self.dir / "home", self.dir / "nixstore" / "abc-user-environment"
+        c.write(store / "bin" / "nixtool", "#!/bin/sh\necho nix-ran\n")
+        state = home / ".local" / "state" / "nix"
+        (state / "profiles").mkdir(parents=True)
+        (state / "profiles" / "profile-5-link").symlink_to(store)
+        (state / "profiles" / "profile").symlink_to("profile-5-link")
+        (state / "profile").symlink_to("profiles/profile")
+        path = f"{state}/profile/bin:/usr/bin:/bin"
+        (code, tail), found = self.walk(path, home, "nixtool")
+        self.assertEqual(code, 127, tail)
+        self.assertEqual([x["folders"] for x in found], [["~/.local/state/nix"]])
+        (code, tail), found = self.walk(path, home, "nixtool", ["~/.local/state/nix"])
+        self.assertEqual(((code, tail), found), ((0, "nix-ran\n"), []))
+
+    def test_a_relative_link_through_a_linked_folder_runs(self):
+        # I-B, the reviewer's p4: ~/lbin -> <d>/opt/bin, lexq -> ../lib/lexq.
+        # The kernel joins .. to the resolved folder: it runs, and the
+        # preflight passes it.
+        c = ClosedProgramsTest
+        home, opt = made(self.dir / "home"), self.dir / "opt"
+        c.write(opt / "lib" / "lexq", "#!/bin/sh\necho lexq-ran\n")
+        (opt / "bin").mkdir(parents=True)
+        (opt / "bin" / "lexq").symlink_to("../lib/lexq")
+        (home / "lbin").symlink_to(opt / "bin")
+        (code, tail), found = self.walk(f"{home}/lbin:/usr/bin:/bin", home, "lexq")
+        self.assertEqual(((code, tail), found), ((0, "lexq-ran\n"), []))
 
 
 class FakeProcs:
