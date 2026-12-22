@@ -1,5 +1,8 @@
 """`backlog.py factory ...` as a subprocess. No test here switches the factory
-on and then ticks, because that would start a real probe run."""
+on and then ticks, because that would start a real probe run. No test runs
+the real gh or reaches GitHub or any network: gh is a fake (support.planned_gh,
+named by BACKLOG_FACTORY_GH_BINARY), a remote is a local bare repository, and
+its GitHub name comes from patching factory_git.remote_slug."""
 import contextlib
 import io
 import json
@@ -1722,20 +1725,36 @@ class FactoryPrsCliTest(_Rows):
             self.assertNotIn(";", words)        # the line joins them with "; "
         self.assertEqual(len(set(factory_merge.REASON_WORDS.values())), len(core.PR_REASONS))
 
-    def test_it_writes_nothing_and_computes_the_status_with_no_lock_held(self):
+    def test_it_writes_nothing_takes_no_lock_and_computes_no_whole_status(self):
         self.put("Add the guide", merge_object(pr=open_record()))
         before = self.path.read_bytes()
-        seen, real = [], factory.status
+        seen, real = [], factory._main_status
 
-        def status(*args, **kw):
+        def main_status(*args, **kw):
             seen.append(_flock_held(self.path.parent))
             return real(*args, **kw)
 
-        with mock.patch.object(factory, "status", status):
+        with mock.patch.object(factory, "status", side_effect=AssertionError("status")), \
+                mock.patch.object(factory, "_main_status", main_status):
             code, out, err = self.in_process("factory", "prs", str(self.path))
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(seen, [False])
+        self.assertEqual(out.splitlines(), [
+            "BL-001  Add the guide  #5  the factory merges it  verification passed, review pass"])
         self.assertEqual(self.path.read_bytes(), before)
+
+    def test_a_review_that_could_not_see_everything_says_so(self):
+        self.put("Add the guide", merge_object(
+            reviewed={"at": "2026-12-22T09:30:00Z", "run": "r-review", "head": C2,
+                      "model": "opus", "verdict": "pass", "reason": "It does what it asks.",
+                      "withheld": ["docs/secret.md"]},
+            pr=open_record(who="operator", why=["escalated"])))
+        self.assertEqual(self.ok("prs").splitlines(), [
+            "BL-001  Add the guide  #5  you merge it: the review asked for a person, or could "
+            "not see all of the change  verification passed, the review could not see "
+            "everything (a person merges it)"])
+        shown = json.loads(self.ok("prs", "--json"))["prs"][0]
+        self.assertEqual((shown["review"], shown["withheld"]), ("pass", True))
 
 
 HOSTILE_HOME = "/Users/somebody/secret/plans"
@@ -1980,7 +1999,8 @@ class FactoryClearDoorCliTest(_Rows):
     def test_a_build_that_moved_since_its_change_was_read_is_refused(self):
         a = self.built_door_item()
         before = self.path.read_bytes()
-        stale = {"build": {"base": C1, "head": C2}, "paths": []}    # not the row's build
+        stale = {"item": a, "built": True, "base": C1, "head": C2,   # not the row's build
+                 "paths": []}
         with mock.patch.object(factory_intake, "door_facts", return_value=stale), \
                 mock.patch.object(factory_git, "changed") as changed, \
                 mock.patch.object(factory, "_commit") as commit:
@@ -2005,6 +2025,16 @@ class FactoryClearDoorCliTest(_Rows):
         b = self.put("Not in the factory", None)
         code, out, err = self.in_process("factory", "clear-door", str(self.path), b)
         self.assertIn(f"{b} is not in the factory", err)
+
+    def test_a_stale_since_is_refused_before_any_git_whatever_the_change(self):
+        a = self.built_door_item()
+        with mock.patch.object(factory_git, "changed",
+                               side_effect=factory_git.GitError("other", "bad object")) as changed:
+            code, out, err = self.in_process("factory", "clear-door", str(self.path), a,
+                                             "--since", "2026-12-01T00:00:00Z")
+        self.assertEqual(code, 1)
+        self.assertIn(f"error: {a} changed since you looked", err)
+        changed.assert_not_called()
 
 
 class FactoryPrOpenCliTest(unittest.TestCase):
@@ -2093,26 +2123,94 @@ class FactoryPrOpenCliTest(unittest.TestCase):
         self.assertEqual(gh_calls(log), [])
         self.assertIsNone(self.remote_head())
 
-    def test_an_item_that_moves_during_the_push_is_not_recorded_and_says_so(self):
-        planned_gh(self, self.opening, self.path.parent)
+    def moving(self, change, facts=None):
+        """open_pr as it is, then `change` applied to the row (what the tick
+        or the operator did during the push); with `facts`, those are what
+        it returns instead."""
         real = factory_merge.open_pr
 
         def open_then_move(*args, **kw):
-            facts = real(*args, **kw)
-            data = core.load(self.path)       # the tick sent it back meanwhile
-            core.set_factory(data, "BL-001", dict(self.row()["factory"],
-                                                  stageSince="2026-12-22T09:59:00Z"))
+            found = real(*args, **kw)
+            data = core.load(self.path)
+            change(data)
             core.save(self.path, data)
-            return facts
+            return facts or found
+        return mock.patch.object(factory_merge, "open_pr", open_then_move)
 
-        with mock.patch.object(factory_merge, "open_pr", open_then_move), \
-                mock.patch.object(factory, "_commit") as commit:
+    def test_an_item_sent_back_during_the_push_still_records_its_pull_request(self):
+        planned_gh(self, self.opening, self.path.parent)
+
+        def send_back(data):
+            obj = core.get_item(data, "BL-001")["factory"]
+            core.set_factory(data, "BL-001", dict(obj, stage="build",
+                                                  stageSince="2026-12-22T09:59:00Z"))
+
+        with self.moving(send_back), mock.patch.object(factory, "_commit") as commit:
             code, out, err = self.run_cli("--open")        # no --since: the one seen first
         self.assertEqual(code, 1)
         self.assertEqual(err.strip(),
-                         f"error: BL-001: pull request #5 is open on GitHub ({PR_URL}), but "
-                         "BL-001 has moved since: nothing was written")
-        self.assertEqual(self.row()["factory"]["pr"]["state"], "local")
+                         f"error: BL-001: pull request #5 ({PR_URL}) is open on GitHub, but "
+                         "BL-001 has moved since (it is now at build since "
+                         "2026-12-22T09:59:00Z): the pull request is recorded on it there and "
+                         "the item was not moved; look at it again")
+        obj = self.row()["factory"]
+        self.assertEqual((obj["stage"], obj["stageSince"]), ("build", "2026-12-22T09:59:00Z"))
+        pr = obj["pr"]
+        self.assertEqual((pr["state"], pr["number"], pr["url"], pr["head"], pr["base"]),
+                         ("open", 5, PR_URL, self.head, "main"))
+        self.assertEqual(commit.call_args[0][1], ["factory: BL-001 pull request #5 recorded "
+                                                  "at build"])
+        event = factory_events.recent(self.path, 1)[0]
+        self.assertEqual((event["type"], event["number"], event["stage"], event["by"]),
+                         ("pr-opened", 5, "build", "cli"))
+
+    def test_an_item_that_left_the_factory_during_the_push_names_the_pull_request(self):
+        planned_gh(self, self.opening, self.path.parent)
+
+        def leave(data):
+            core.set_factory(data, "BL-001", None)
+
+        with self.moving(leave), mock.patch.object(factory, "_commit") as commit:
+            code, out, err = self.run_cli("--open")
+        self.assertEqual(code, 1)
+        self.assertEqual(err.strip(),
+                         f"error: BL-001: pull request #5 ({PR_URL}) is open on GitHub, but "
+                         "BL-001 is no longer in the factory, so nothing was written: close the "
+                         "pull request on GitHub if it is not wanted")
+        self.assertNotIn("factory", self.row())
+        commit.assert_not_called()
+
+    def test_a_hostile_address_from_gh_is_never_stored_or_printed(self):
+        hostile = PR_URL + "\u202e\x7fgnp.exe"            # the reviewer's measured case
+        planned_gh(self, {"pr list": [{"out": "[]"}, {"out": json.dumps(
+            [{"number": 5, "url": hostile, "isCrossRepository": False}])}],
+            "pr create": {"out": PR_URL + "\n"}}, self.path.parent)
+        before = self.path.read_bytes()
+        with mock.patch.object(factory, "_commit") as commit:
+            code, out, err = self.run_cli("--open")
+        self.assertEqual(code, 1)
+        self.assertEqual(err.strip(), "error: BL-001: gh pr list gave an answer that is not a "
+                                      "list of pull requests")
+        self.assertEqual(self.path.read_bytes(), before)
+        commit.assert_not_called()
+
+    def test_facts_that_are_not_a_pull_request_are_not_stored_even_when_the_row_moved(self):
+        planned_gh(self, self.opening, self.path.parent)
+        hostile = {"number": 5, "url": PR_URL + "\u202e\x7fgnp.exe", "head": self.head,
+                   "base": "main"}
+
+        def move(data):
+            obj = core.get_item(data, "BL-001")["factory"]
+            core.set_factory(data, "BL-001", dict(obj, stageSince="2026-12-22T09:59:00Z"))
+
+        before_pr = self.row()["factory"]["pr"]
+        with self.moving(move, facts=hostile), mock.patch.object(factory, "_commit") as commit:
+            code, out, err = self.run_cli("--open")
+        self.assertEqual(code, 1)
+        self.assertNotIn("\u202e", err)
+        self.assertNotIn("\x7f", err)
+        self.assertIn("the pull request gh named is not one the factory understands", err)
+        self.assertEqual(self.row()["factory"]["pr"], before_pr)
         commit.assert_not_called()
 
 

@@ -731,12 +731,14 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
 
         def _events(self, result: dict) -> None:
             """Write an action's events (by the editor), after the lock. The
-            log is not worth failing a saved row for."""
+            log is not worth failing a saved row for: a failure to write it
+            is one line on stderr, as on the command line."""
             try:
                 for kind, fields in result.get("events") or []:
                     factory_events.append(path, kind, by="editor", **fields)
-            except OSError:
-                pass
+            except OSError as e:
+                print(f"factory: the event log could not be written "
+                      f"({e.strerror or type(e).__name__})", file=sys.stderr)
 
         def _answer_settled(self, result: dict, action: str) -> None:
             # After the lock: the status may spend seconds on git.
@@ -754,13 +756,13 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                     # The push and gh: the network, before writing().
                     facts = factory_merge.open_pr(path, item_id, cfg, since=since)
                     with writing():
-                        try:
-                            result = factory_merge.record_open(path, item_id, facts, now, since)
-                        except factory_intake.Changed as e:
-                            raise factory_intake.Changed(
-                                f"{item_id}: pull request #{facts['number']} is open on "
-                                f"GitHub ({facts['url']}), but {e}") from None
+                        result = factory_merge.record_pushed(path, item_id, facts, now, since)
                         self._note(result["line"])
+                    if result["moved"] is not None:
+                        # Recorded where the item is now; the operator is
+                        # told it moved (one clean line, built so).
+                        self._events(result)
+                        raise factory_intake.Changed(result["moved"])
                 else:
                     with writing():
                         result = factory_merge.send_back(path, item_id, args["note"], now,
@@ -779,8 +781,9 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
             try:
                 item_id, since = _id_and_since(self._read_body(), ("id", "since"))
                 cfg = factory_store.load_config(path)
-                # What the build changed, from git: before writing(), which runs none.
-                facts = factory_intake.door_facts(path, item_id, cfg)
+                # What the build changed, from git: before writing(), which runs
+                # none, and only after the cheap refusals (a stale since is 409).
+                facts = factory_intake.door_facts(path, item_id, cfg, since=since)
                 with writing():
                     result = factory_intake.clear_door(path, item_id, cfg,
                                                        factory_store.now_utc(), since=since,

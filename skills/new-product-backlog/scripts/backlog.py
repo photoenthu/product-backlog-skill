@@ -332,7 +332,10 @@ def _pull_line(pull: dict, cfg: dict) -> str:
     checked = f"verification {pull.get('verify')}"
     if pull.get("baseTests") == "fail":
         checked += " (the tests fail on the base too)"
-    checked += f", review {pull.get('review') or 'none'}"
+    if pull.get("withheld") is True:
+        checked += ", the review could not see everything (a person merges it)"
+    else:
+        checked += f", review {pull.get('review') or 'none'}"
     return "  ".join(_shown(text) for text in (pull.get("id"), pull.get("name") or "", where,
                                                who, checked))
 
@@ -740,13 +743,23 @@ def _factory(args, path: Path) -> int:
             print("\n".join(map(_precedent_line, listed)) if listed else "no precedents yet")
         return 0
 
-    if action == "prs":                      # reads, writes nothing; status() takes no lock
-        status = factory.status(path)
+    if action == "prs":                      # reads, writes nothing, takes no lock
+        import factory_merge
+        cfg = factory_store.load_config(path)
+        try:
+            data = core.load(path)
+        except core.BacklogError:
+            data = {"items": []}            # as status() reads it
+        # Only the two parts of status() it prints, cut of paths the same way.
+        prs = factory._no_paths(factory_merge.pulls(data, cfg))
+        main = factory._no_paths(factory._main_status(path.resolve(), cfg,
+                                                      factory_store.load_state(path)))
         if args.json:
-            print(json.dumps({"prs": status["prs"], "main": status["main"]}, indent=2))
+            print(json.dumps({"prs": prs, "main": main}, indent=2))
             return 0
-        lines = [_pull_line(pull, status["config"]) for pull in status["prs"]]
-        print("\n".join((lines or ["no pull requests"]) + _main_line(status)))
+        lines = [_pull_line(pull, cfg) for pull in prs]
+        print("\n".join((lines or ["no pull requests"]) + _main_line({"main": main,
+                                                                      "config": cfg})))
         return 0
 
     if action == "pr":
@@ -767,20 +780,19 @@ def _factory(args, path: Path) -> int:
         # the push is then not written over.
         since = args.since if args.since is not None else _stage_since(path, args.id)
         facts = factory_merge.open_pr(path, args.id, cfg, since=since)  # the network: no lock
-        try:
-            with core.write_lock(path):         # taken once, for the record only
-                result = factory_merge.record_open(path, args.id, facts, now, since)
-        except factory_intake.Changed as e:
-            raise factory_intake.Changed(f"{args.id}: pull request #{facts['number']} is open "
-                                         f"on GitHub ({facts['url']}), but {e}") from None
+        with core.write_lock(path):             # taken once, for the record only
+            result = factory_merge.record_pushed(path, args.id, facts, now, since)
         _settled(path, result, now)
+        if result["moved"] is not None:         # recorded where the item is now
+            raise factory_intake.Changed(_shown(result["moved"]))
         print(_shown(f"{args.id}: pull request #{facts['number']} opened: {facts['url']}"))
         return 0
 
     if action == "clear-door":
         import factory_intake
         cfg = factory_store.load_config(path)
-        facts = factory_intake.door_facts(path, args.id, cfg)     # its git: before the lock
+        # Its git, before the lock, and only after the cheap refusals.
+        facts = factory_intake.door_facts(path, args.id, cfg, since=args.since)
         now = factory_store.now_utc()
         with core.write_lock(path):             # taken once: clear_door runs no git
             result = factory_intake.clear_door(path, args.id, cfg, now, since=args.since,

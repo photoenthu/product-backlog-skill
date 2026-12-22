@@ -558,12 +558,29 @@ def _json(out, what):
         raise fgit.GhError("other", f"{what} gave an answer that is not JSON") from None
 
 
+PR_NUMBER_MAX = 10 ** 9
+# A pull request's address as GitHub gives it: plain https on github.com
+# (repo_slug knows no other host), the owner and the name in the letters,
+# digits, ".", "-" and "_" GitHub allows, then /pull/<number>. Nothing else:
+# no query, no fragment, no port, no user, no space, no control or format
+# character (a bidi override such as U+202E would reorder what is printed).
+_PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/pull/([1-9][0-9]*)",
+                     re.ASCII)
+
+
 def _pr_fact(entry) -> bool:
+    """Whether gh's {"number", "url"} of a pull request may be stored and
+    shown: a whole number from 1 to PR_NUMBER_MAX (not a bool) and an
+    address _PR_URL matches in full, at most core.URL_MAX characters, whose
+    number is that number. Anything else is an answer not understood."""
     url = entry.get("url") if isinstance(entry, dict) else None
     number = entry.get("number") if isinstance(entry, dict) else None
-    return (isinstance(number, int) and not isinstance(number, bool) and number >= 1
-            and isinstance(url, str) and url.startswith("https://") and len(url) <= core.URL_MAX
-            and not any(c.isspace() or ord(c) < 32 for c in url))
+    if not (isinstance(number, int) and not isinstance(number, bool)
+            and 1 <= number <= PR_NUMBER_MAX):
+        return False
+    found = _PR_URL.fullmatch(url) if isinstance(url, str) and len(url) <= core.URL_MAX else None
+    return (found is not None and found.group(3) == str(number)
+            and not any(set(part) == {"."} for part in found.group(1, 2)))
 
 
 def _open_one(repo, branch):
@@ -667,6 +684,62 @@ def record_open(backlog_path, item_id, facts, now, since=None) -> dict:
             "events": [["pr-opened", {"item": item_id, "number": facts["number"]}]]}
 
 
+def record_pushed(backlog_path, item_id, facts, now, since=None) -> dict:
+    """The operator's push, written: record_open, and when the item moved
+    during the push (intake.Changed) but is still in the factory and open,
+    the pull request is recorded on it where it is now: pr.state open with
+    its number, address, head and base, nothing else of the row changed
+    and its stage kept (a watch of another pull request is dropped). The
+    pull request is on GitHub whatever the row did; this keeps it on the
+    row, and the merge step, the tab and status see it. Returns
+    {"item", "line", "events", "moved"}: moved is None after record_open,
+    else the message to give the operator (the caller still answers that
+    the item moved). intake.Changed, writing nothing, when the item is gone,
+    left the factory or is closed; it names the pull request to close.
+    Facts that are not a pull request (_pr_fact) are a BacklogError and
+    nothing is written. The caller holds core.write_lock, once, around it.
+    Every message is one clean line (store.one_line)."""
+    if not (isinstance(facts, dict) and _pr_fact(facts)):
+        raise core.BacklogError(f"{item_id}: the pull request gh named is not one the factory "
+                                "understands: nothing was written")
+    named = f"{item_id}: pull request #{facts['number']} ({facts['url']}) is open on GitHub"
+    try:
+        result = record_open(backlog_path, item_id, facts, now, since)
+    except intake.Changed:
+        pass
+    else:
+        return dict(result, moved=None)
+    path = Path(backlog_path).resolve()
+    data = core.load(path)
+    try:
+        row = core.get_item(data, item_id)
+    except core.BacklogError:
+        row = None
+    obj = _obj(row) if row is not None else {}
+    if not obj or row.get("status") in ("shipped", "discarded"):
+        where = ("is gone" if row is None else
+                 f"is already {row['status']}" if obj else "is no longer in the factory")
+        raise intake.Changed(store.one_line(
+            f"{named}, but {item_id} {where}, so nothing was written: close the pull request on "
+            "GitHub if it is not wanted", 1000))
+    old = _rec(obj, "pr")
+    pr = {k: v for k, v in old.items()
+          if old.get("number") == facts["number"] or k not in WATCH_KEYS}
+    pr.update(state="open", since=store.iso(now), branch=old.get("branch") or ws.branch_name(row),
+              base=facts["base"], number=facts["number"], url=facts["url"], head=facts["head"])
+    core.set_factory(data, item_id, dict(obj, pr=pr))
+    core.save(path, data)
+    stage = obj.get("stage")
+    return {"item": item_id,
+            "line": f"factory: {item_id} pull request #{facts['number']} recorded at {stage}",
+            "events": [["pr-opened", {"item": item_id, "number": facts["number"],
+                                      "stage": stage}]],
+            "moved": store.one_line(
+                f"{named}, but {item_id} has moved since (it is now at {stage} since "
+                f"{obj.get('stageSince')}): the pull request is recorded on it there and the "
+                "item was not moved; look at it again", 1000)}
+
+
 # ------------------------------------------------- the operator's actions ----
 
 def _operators_row(data, item_id, since, what):
@@ -764,7 +837,9 @@ def pulls(data, cfg) -> list:
     the same order: reason_words, so the tab keeps no table of its own),
     "takenOver" (true or false, from the record), "verify" (passed when the
     verification of the built commit passed, else failed), "baseTests",
-    "review" (the verdict or None), "wouldMerge", "canPush"}.
+    "review" (the verdict or None), "withheld" (true when the review was not
+    shown all of the change: a person merges it, whatever the verdict),
+    "wouldMerge", "canPush"}.
     wouldMerge is true only when every gate passes today and nothing on the
     row says a person merges: who is factory, no reason, not taken over.
     canPush is true only for a local record whose rows agree (_rows_agree:
@@ -791,6 +866,7 @@ def pulls(data, cfg) -> list:
             "takenOver": pr.get("takenOver") is True,
             "verify": "passed" if passed else "failed",
             "baseTests": verified.get("baseTests"), "review": reviewed.get("verdict"),
+            "withheld": bool(reviewed.get("withheld")),
             "wouldMerge": (not gates(row, cfg) and pr.get("who") == "factory" and not why
                            and pr.get("takenOver") is not True),
             "canPush": state == "local" and _rows_agree(row)})
@@ -807,7 +883,7 @@ REASON_WORDS = {
     "class": "it changes files the factory may not merge alone",
     "door": "it has a one-way door",
     "tests-changed": "it changes or removes existing tests",
-    "escalated": "the review says a person merges it",
+    "escalated": "the review asked for a person, or could not see all of the change",
     "tried-to-push": "the build tried to push",
     "size": "it is larger than the merge limits",
     "verify": "the verification of the built commit did not pass",

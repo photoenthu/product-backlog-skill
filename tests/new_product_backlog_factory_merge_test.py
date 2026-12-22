@@ -568,8 +568,8 @@ def view_answer(state="OPEN", mergeable="MERGEABLE", head=C2, checks=None, base=
 
 def listed(*numbers, cross=False):
     """gh pr list's answer: an open pull request for each number."""
-    return {"out": json.dumps([{"number": n, "url": URL, "isCrossRepository": cross}
-                               for n in numbers])}
+    return {"out": json.dumps([{"number": n, "url": f"https://github.com/o/r/pull/{n}",
+                                "isCrossRepository": cross} for n in numbers])}
 
 
 class ViewTest(Gh):
@@ -2517,7 +2517,7 @@ class PullsTest(unittest.TestCase):
             "state": "local", "number": None, "url": None, "branch": BRANCH,
             "who": "operator", "why": ["mode"], "whyWords": ["merge mode is not on"],
             "takenOver": False, "verify": "passed", "baseTests": None,
-            "review": "pass", "wouldMerge": False, "canPush": True})
+            "review": "pass", "withheld": False, "wouldMerge": False, "canPush": True})
 
     def test_every_reason_comes_with_its_words_in_order(self):
         why = ["route", "door", "refused", "a-reason-from-a-later-release"]
@@ -2611,6 +2611,62 @@ class PullsTest(unittest.TestCase):
                                       {"id": "BL-005", "name": "x", "status": "new"}),
                             config())
         self.assertEqual([entry["id"] for entry in found], ["BL-002", "BL-001"])
+
+
+class PrFactTest(unittest.TestCase):
+    """What gh says a pull request is (its number and address) is checked
+    before it is stored on the row or shown: a whole number in range and a
+    plain https address of a pull request on GitHub, made of the characters
+    such an address holds."""
+
+    def test_a_pull_request_address_on_github_is_accepted(self):
+        for number, url in ((5, URL), (1, "https://github.com/o/r/pull/1"),
+                            (123456, "https://github.com/My-Org.x/repo_name.js/pull/123456")):
+            with self.subTest(url=url):
+                self.assertTrue(merge._pr_fact({"number": number, "url": url}))
+
+    def test_anything_else_is_refused(self):
+        hostile = [
+            URL + "\u202e\x7fgnp.exe",              # the reviewer's measured case
+            URL + "\u202e", URL + "\x7f", URL + "\x00", URL + "\x1b[2J", URL + "\u200b",
+            URL + "\u2028", "https://github.com/o/r/pull/5 ", "https://github.com/o/r/pull/ 5",
+            "https://github.com/o/r/pull/5\n", "https://github.com/o/r/pull/5\t",
+            URL + "?x=1", URL + "#frag", URL + "/", URL + "/files",
+            "http://github.com/o/r/pull/5", "https://github.com.evil.example/o/r/pull/5",
+            "https://evil.example/o/r/pull/5", "https://user@github.com/o/r/pull/5",
+            "https://github.com:443/o/r/pull/5", "https://GITHUB.COM/o/r/pull/5",
+            "https://github.com/o/r/issues/5", "https://github.com/o/pull/5",
+            "https://github.com/o/r/pull/6", "https://github.com/o/../pull/5",
+            "https://github.com/o/r%2e/pull/5", "https://github.com/ö/r/pull/5",
+            "https://github.com/" + "o" * 300 + "/r/pull/5", "", None, 5,
+        ]
+        for url in hostile:
+            with self.subTest(url=url):
+                self.assertFalse(merge._pr_fact({"number": 5, "url": url}))
+        for number in (0, -1, True, 5.0, "5", None, 10 ** 10):
+            with self.subTest(number=number):
+                self.assertFalse(merge._pr_fact({"number": number,
+                                                 "url": f"https://github.com/o/r/pull/{number}"}))
+        for entry in (None, [], "x", {}):
+            self.assertFalse(merge._pr_fact(entry))
+
+
+class HostilePrListTest(Project):
+    """gh pr list answers with a pull request address carrying a bidi
+    override and a DEL: it is the answer not understood, and nothing is
+    stored."""
+
+    def test_a_refused_answer_is_never_stored(self):
+        self.set_row()
+        self.fake({"pr list": [{"out": "[]"}, {"out": json.dumps(
+            [{"number": 5, "url": URL + "\u202e\x7fgnp.exe", "isCrossRepository": False}])}],
+            "pr create": {"out": URL + "\n"}})
+        before = self.backlog.read_bytes()
+        with self.assertRaises(core.BacklogError) as caught:
+            merge.open_pr(self.backlog, "BL-001", self.cfg)
+        self.assertEqual(str(caught.exception), "BL-001: gh pr list gave an answer that is not "
+                                                "a list of pull requests")
+        self.assertEqual(self.backlog.read_bytes(), before)
 
 
 if __name__ == "__main__":

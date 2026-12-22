@@ -1,4 +1,5 @@
 import http.client
+import io
 import json
 import os
 import socket
@@ -1848,6 +1849,18 @@ class FactoryPrRouteTest(_PullRequestRoutes):
         self.assertEqual(status, 200, body)
         self.assertEqual(len(taken), 1)
 
+    def test_an_event_log_that_cannot_be_written_is_one_line_on_stderr(self):
+        err = io.StringIO()
+        with mock.patch.object(factory_events, "append", side_effect=OSError(28, "No space")), \
+                mock.patch.object(sys, "stderr", err):
+            status, body = self.raw("/api/factory/pr", {"id": self.a, "since": AT_MERGE,
+                                                        "action": "send-back", "note": "x"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(err.getvalue(), "factory: the event log could not be written "
+                                         "(No space)\n")
+        self.assertEqual(self.row(self.a)["factory"]["stage"], "build")
+        self.assertEqual(self.committer.lines, [f"factory: {self.a} sent back to build"])
+
     def test_any_other_failure_is_answered(self):
         with mock.patch.object(server.factory_merge, "send_back", side_effect=KeyError("pr")):
             status, body = self.raw("/api/factory/pr", {"id": self.a, "since": AT_MERGE,
@@ -1941,6 +1954,19 @@ class FactoryClearDoorRouteTest(_PullRequestRoutes):
         self.assertEqual(status, 200, body)
         self.assertEqual(seen, [(False, False)])
         self.assertIsNone(self.row(a)["factory"]["build"]["door"])
+
+    def test_a_stale_since_is_a_409_before_any_git_whatever_the_change(self):
+        a = self.put("Export the weekly report", _door_object(
+            stage="merge", build=_build_record(C1, C3, door={"name": "schema",
+                                                            "matched": "path db/1.sql"}),
+            pr={"state": "local", "since": DOOR_SINCE, "branch": PR_BRANCH}))
+        with mock.patch.object(factory_git, "changed",
+                               side_effect=factory_git.GitError("other", "bad object")) as changed:
+            status, body = self.raw("/api/factory/clear-door",
+                                    {"id": a, "since": "2026-12-01T00:00:00Z"})
+        self.assertEqual(status, 409, body)
+        self.assertIn(f"{a} changed since you looked", body["error"])
+        changed.assert_not_called()
 
     def test_a_build_that_moved_between_the_read_and_the_lock_is_a_409(self):
         a = self.put("Export the weekly report", _door_object(
@@ -2051,25 +2077,66 @@ class FactoryPrOpenRouteTest(_PullRequestRoutes):
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(self.committer.lines, [])
 
-    def test_an_item_that_moves_during_the_push_is_a_409(self):
-        planned_gh(self, self.opening, self.path.parent)
+    def moving(self, change):
         real = factory_merge.open_pr
 
         def open_then_move(*args, **kw):
             facts = real(*args, **kw)
             data = core.load(self.path)
-            core.set_factory(data, self.a, dict(self.row(self.a)["factory"],
-                                                stageSince="2026-12-22T09:59:00Z"))
+            change(data)
             core.save(self.path, data)
             return facts
+        return mock.patch.object(factory_merge, "open_pr", open_then_move)
 
-        with mock.patch.object(factory_merge, "open_pr", open_then_move):
+    def test_an_item_that_moves_during_the_push_is_a_409_with_its_pull_request_recorded(self):
+        planned_gh(self, self.opening, self.path.parent)
+
+        def move(data):
+            obj = core.get_item(data, self.a)["factory"]
+            core.set_factory(data, self.a, dict(obj, stageSince="2026-12-22T09:59:00Z"))
+
+        with self.moving(move):
             status, body = self.raw("/api/factory/pr", {"id": self.a, "since": AT_MERGE,
                                                         "action": "open"})
         self.assertEqual(status, 409, body)
-        self.assertEqual(body["error"], f"{self.a}: pull request #5 is open on GitHub "
-                                        f"({PR_URL}), but {self.a} has moved since: nothing "
-                                        "was written")
+        self.assertEqual(body["error"], f"{self.a}: pull request #5 ({PR_URL}) is open on "
+                                        f"GitHub, but {self.a} has moved since (it is now at "
+                                        "merge since 2026-12-22T09:59:00Z): the pull request is "
+                                        "recorded on it there and the item was not moved; look "
+                                        "at it again")
+        obj = self.row(self.a)["factory"]
+        self.assertEqual((obj["stage"], obj["stageSince"]), ("merge", "2026-12-22T09:59:00Z"))
+        self.assertEqual((obj["pr"]["state"], obj["pr"]["number"], obj["pr"]["head"]),
+                         ("open", 5, self.head))
+        self.assertEqual(self.committer.lines,
+                         [f"factory: {self.a} pull request #5 recorded at merge"])
+        event = factory_events.recent(self.path, 1)[0]
+        self.assertEqual((event["type"], event["stage"], event["by"]),
+                         ("pr-opened", "merge", "editor"))
+
+    def test_an_item_that_left_during_the_push_is_a_409_that_writes_nothing(self):
+        planned_gh(self, self.opening, self.path.parent)
+        with self.moving(lambda data: core.set_factory(data, self.a, None)):
+            status, body = self.raw("/api/factory/pr", {"id": self.a, "since": AT_MERGE,
+                                                        "action": "open"})
+        self.assertEqual(status, 409, body)
+        self.assertEqual(body["error"], f"{self.a}: pull request #5 ({PR_URL}) is open on "
+                                        f"GitHub, but {self.a} is no longer in the factory, so "
+                                        "nothing was written: close the pull request on GitHub "
+                                        "if it is not wanted")
+        self.assertNotIn("factory", self.row(self.a))
+        self.assertEqual(self.committer.lines, [])
+
+    def test_a_hostile_address_from_gh_is_a_400_that_stores_nothing(self):
+        planned_gh(self, {"pr list": [{"out": "[]"}, {"out": json.dumps(
+            [{"number": 5, "url": PR_URL + "\u202e\x7fgnp.exe", "isCrossRepository": False}])}],
+            "pr create": {"out": PR_URL + "\n"}}, self.path.parent)
+        before = self.path.read_bytes()
+        status, body = self.raw("/api/factory/pr", {"id": self.a, "since": AT_MERGE,
+                                                    "action": "open"})
+        self.assertEqual((status, body), (400, {"error": "BL-001: gh pr list gave an answer "
+                                                         "that is not a list of pull requests"}))
+        self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(self.committer.lines, [])
 
 

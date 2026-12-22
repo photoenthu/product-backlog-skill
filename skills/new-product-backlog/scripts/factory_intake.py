@@ -911,33 +911,57 @@ def doors_found(item, cfg, changed=()) -> list:
     return names
 
 
-def _build_of(built):
-    """What a door_facts reading was taken for: the finished build's base
-    and head, or None for no finished build."""
-    return None if built is None else {"base": built.get("base"), "head": built.get("head")}
+def _door_row(data, item_id: str, since):
+    """The refusals of clear_door that need no git, in its order: (item,
+    factory object, triage record or None, finished build or None, the
+    records that carry a door). door_facts asks them before any git, and
+    clear_door again under the lock."""
+    if since is not None and not isinstance(since, str):
+        raise core.BacklogError("since must be a string")
+    item = core.get_item(data, item_id)
+    obj = item.get("factory")
+    if not obj:
+        raise core.BacklogError(f"{item_id} is not in the factory")
+    if since is not None and since != obj.get("stageSince"):
+        raise Changed(f"{item_id} changed since you looked (it is now at {obj.get('stage')} "
+                      f"since {obj.get('stageSince')}); look at it again before you clear "
+                      "its door")
+    if item.get("status") in CLOSED_STATUSES:
+        raise core.BacklogError(f"{item_id} is already {item['status']}")
+    triage = obj.get("triage") if isinstance(obj.get("triage"), dict) else None
+    built = obj.get("build") if _built(obj.get("build")) else None
+    recorded = [r for r in (triage, built) if _has_door(r)]
+    if not recorded:
+        raise core.BacklogError(f"{item_id} has no recorded door to clear")
+    return item, obj, triage, built, recorded
 
 
-def door_facts(backlog_path, item_id: str, cfg: dict) -> dict:
+def _read_for(item_id: str, built) -> dict:
+    """What a door_facts reading names, the paths aside: the item, and the
+    finished build (its base and head) it was read for, if any."""
+    return {"item": item_id, "built": built is not None,
+            "base": built.get("base") if built is not None else None,
+            "head": built.get("head") if built is not None else None}
+
+
+def door_facts(backlog_path, item_id: str, cfg: dict, since=None) -> dict:
     """What clear_door needs from git, read with NO lock held, before the
-    caller takes core.write_lock: {"build": {"base", "head"} of the finished
-    build the paths were read for, or None when the item has none (then no
-    git is run), "paths": every path that build changed (a rename's old name
-    too)}. An item that is gone, not in the factory or closed runs no git
-    either: clear_door refuses it. A change that cannot be read is
+    caller takes core.write_lock: {"item", "built" (whether the item has a
+    finished build), "base" and "head" (that build's, else None), "paths"
+    (every path that build changed, a rename's old name too; [] without a
+    build, and then no git is run)}. clear_door's refusals that need no git
+    (since, gone, not in the factory, closed, no recorded door) are raised
+    here first, before any git: so a stale `since` is intake.Changed
+    whatever the state of the diff. A change that cannot be read is
     clear_door's own refusal ("what the build changed could not be read"),
     raised here. `cfg` is the config clear_door will be given; the reading
     does not depend on it today."""
     path = Path(backlog_path).resolve()
-    try:
-        item = core.get_item(core.load(path), item_id)
-    except core.BacklogError:
-        return {"build": None, "paths": []}
-    obj = item.get("factory") if isinstance(item.get("factory"), dict) else {}
-    built = obj.get("build") if _built(obj.get("build")) else None
-    if built is None or item.get("status") in CLOSED_STATUSES:
-        return {"build": None, "paths": []}
-    return {"build": _build_of(built),
-            "paths": _changed_paths(stages.project_root(path), item_id, built)}
+    item, obj, triage, built, recorded = _door_row(core.load(path), item_id, since)
+    facts = _read_for(item_id, built)
+    facts["paths"] = ([] if built is None else
+                      _changed_paths(stages.project_root(path), item_id, built))
+    return facts
 
 
 def clear_door(backlog_path, item_id: str, cfg: dict, now, since=None, facts=None) -> dict:
@@ -964,38 +988,28 @@ def clear_door(backlog_path, item_id: str, cfg: dict, now, since=None, facts=Non
     git. What the build changed comes in `facts`, which the caller read
     with door_facts before it took the lock. An item with a finished build
     and no `facts` is refused (a caller's mistake fails closed, never falls
-    back to git under the lock); facts read for another build than the
-    row's (it was built again between the read and the lock) are
-    intake.Changed. One save. Returns {"item", "line", "events"} for the
-    caller to write and commit; a refusal writes nothing."""
+    back to git under the lock), and so are facts read for another item
+    (a BacklogError); facts read for another build than the row's (it was
+    built again between the read and the lock) are intake.Changed. One
+    save. Returns {"item", "line", "events"} for the caller to write and
+    commit; a refusal writes nothing."""
     path = Path(backlog_path).resolve()
-    if since is not None and not isinstance(since, str):
-        raise core.BacklogError("since must be a string")
     data = core.load(path)
-    item = core.get_item(data, item_id)
-    obj = item.get("factory")
-    if not obj:
-        raise core.BacklogError(f"{item_id} is not in the factory")
-    if since is not None and since != obj.get("stageSince"):
-        raise Changed(f"{item_id} changed since you looked (it is now at {obj.get('stage')} "
-                      f"since {obj.get('stageSince')}); look at it again before you clear "
-                      "its door")
-    if item.get("status") in CLOSED_STATUSES:
-        raise core.BacklogError(f"{item_id} is already {item['status']}")
-    triage = obj.get("triage") if isinstance(obj.get("triage"), dict) else None
-    built = obj.get("build") if _built(obj.get("build")) else None
-    recorded = [r for r in (triage, built) if _has_door(r)]
-    if not recorded:
-        raise core.BacklogError(f"{item_id} has no recorded door to clear")
+    item, obj, triage, built, recorded = _door_row(data, item_id, since)
     if facts is None:
         if built is not None:
             raise core.BacklogError(f"{item_id}: what the build changed was not read before the "
                                     "write lock: nothing was written")
         changed = []
-    elif not (isinstance(facts, dict) and isinstance(facts.get("paths"), list)):
+    elif not (isinstance(facts, dict) and isinstance(facts.get("paths"), list)
+              and isinstance(facts.get("built"), bool)):
         raise core.BacklogError(f"{item_id}: the door facts are not readable: nothing was "
                                 "written")
-    elif facts.get("build") != _build_of(built):
+    elif facts.get("item") != item_id:
+        raise core.BacklogError(f"{item_id}: the door facts were read for another item: "
+                                "nothing was written")
+    elif {k: facts.get(k) for k in ("item", "built", "base", "head")} != _read_for(item_id,
+                                                                                    built):
         raise Changed(f"{item_id} was built again since its change was read; look at it again "
                       "before you clear its door")
     else:

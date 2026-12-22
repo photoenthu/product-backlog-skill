@@ -794,7 +794,7 @@ class ExecutionStatusTest(Project):
             "number": 4, "url": "https://github.com/o/r/pull/4", "branch": "factory/BL-001-a",
             "who": "operator", "why": ["mode"], "whyWords": ["merge mode is not on"],
             "takenOver": False, "verify": "passed", "baseTests": None,
-            "review": "pass", "wouldMerge": False, "canPush": False}])
+            "review": "pass", "withheld": False, "wouldMerge": False, "canPush": False}])
         # The groom item is in flight; the pull request a person merges and
         # the item at decide wait on the operator.
         # While build is off the in-flight limit does not apply (Settled 9).
