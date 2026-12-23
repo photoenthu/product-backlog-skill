@@ -699,6 +699,8 @@ def _factory(args, path: Path) -> int:
             raise
         factory._commit(path.resolve(), [result["line"]])
         print(_shown(f"{args.id}: {result['summary']}"))
+        if act == "accept" and result.get("left"):     # a remove says it in its summary
+            print(_shown(result["left"]))
         return 0
 
     if action == "decisions":                # reads, writes nothing

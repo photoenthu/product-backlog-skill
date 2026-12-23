@@ -32,6 +32,8 @@ const fxDraftAfterToggle = extract("fxDraftAfterToggle");
 const fxBudgetRows = extract("fxBudgetRows");
 const fxHoldResumable = extract("fxHoldResumable");
 const fxReviewCard = extract("fxReviewCard");
+const fxMergeTarget = extract("fxMergeTarget");
+const fxSettledText = extract("fxSettledText");
 const fxReadyRows = extract("fxReadyRows");
 const fxStaleRows = extract("fxStaleRows");
 const fxShareText = extract("fxShareText");
@@ -98,7 +100,7 @@ for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBack
                     "dxCards", "dxDeadlineText", "dxCount", "dxShareText", "dxPrecedentRows",
                     "dxDecideBody", "fxResumeNotice", "fxTelegramLines", "fxPullRows", "fxMainText",
                     "fxBlockedCard", "fxCountsText", "fxNotNowLines", "fxMergeErrorText",
-                    "fxEditorText", "fxAwayPullText", "deleteNotice"]) {
+                    "fxEditorText", "fxAwayPullText", "deleteNotice", "fxMergeTarget", "fxSettledText"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
   assert.ok(
     occurrences >= 2,
@@ -984,8 +986,9 @@ assert.equal(split.verdict, "split");
 assert.deepEqual(split.actions, { accept: true, route: false, withoutGroom: false, sendBack: true, remove: true,
   groomAgain: false });
 assert.equal(split.acceptText, "Accept: split into 2 items");
-assert.equal(split.acceptNote, "Accept creates 2 new items from the parts below, with BL-008's priority " +
+assert.equal(split.acceptNote, "Accept creates 2 new items from the parts above, with BL-008's priority " +
   "and dependencies, and discards BL-008.");
+assert.equal(split.door, null);                  // no door: no door line
 assert.deepEqual(split.changes, [
   { label: "Part 1", text: "Thing one\nThe first." },
   { label: "Part 2", text: "Thing two\nThe second." },
@@ -1026,6 +1029,63 @@ for (const dup of [undefined, "", 7, { a: 1 }]) {
   assert.equal(c.actions.accept, false, String(dup));
   assert.equal(c.acceptNote, "The groom names no item it duplicates. Send it back or remove it.");
 }
+// A split or merge card shows the door it would carry (the server's oneClickDoor), with the
+// line every other card uses for a door; a triage record's door comes first.
+const doorSplit = fxReviewCard(reviewEntry({ triage: undefined,
+  oneClickDoor: { name: "schema", matched: "word \"database\" in the description" },
+  groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: five.slice(0, 2) } } }));
+assert.equal(doorSplit.door, "Matched the one-way door schema (word \"database\" in the description), " +
+  "so it is never routed hands-off.");
+assert.equal(doorSplit.actions.accept, true);
+const doorMerge = fxReviewCard(reviewEntry({ triage: undefined, oneClickDoor: { name: "money" },
+  groom: { verdict: "merge", summary: "s", evidence: [], pending: { duplicateOf: "BL-002" } } }));
+assert.equal(doorMerge.door, "Matched the one-way door money, so it is never routed hands-off.");
+for (const bad of [null, "schema", { matched: "x" }, { name: "" }]) {
+  assert.equal(fxReviewCard(reviewEntry({ triage: undefined, oneClickDoor: bad,
+    groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: five.slice(0, 2) } } })).door, null);
+}
+// Only a split or merge card reads oneClickDoor.
+assert.equal(fxReviewCard(reviewEntry({ triage: Object.assign({}, reviewEntry({}).triage, { door: null }),
+  oneClickDoor: { name: "schema", matched: "m" } })).door, null);
+// A split card marked "the item changed": Accept is withheld, as the server would refuse it.
+const changedSplit = fxReviewCard(reviewEntry({ id: "BL-008", triage: undefined, stale: "the item changed",
+  groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: five.slice(0, 2) } } }));
+assert.equal(changedSplit.actions.accept, false);
+assert.equal(changedSplit.actions.groomAgain, true);
+assert.equal(changedSplit.acceptNote, "BL-008 changed since it was groomed. Send it back to be groomed " +
+  "again (Groom again), or remove it.");
+// Another stale signal leaves the split's Accept: the server refuses only a changed item.
+assert.equal(fxReviewCard(reviewEntry({ triage: undefined, stale: "an adjacent item changed",
+  groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: five.slice(0, 2) } } })).actions.accept, true);
+// The merge card names its target for the DOM code, which looks it up in the page's items.
+assert.equal(merge.mergeTarget, "BL-002");
+assert.equal(split.mergeTarget, null);
+
+/* ---------- fxMergeTarget: the merge card's target, from the page's items ---------- */
+const items = [{ id: "BL-002", name: "Export every report", status: "pending" },
+               { id: "BL-003", name: "Old export", status: "discarded" },
+               { id: "BL-004", name: "Shipped export", status: "shipped" }];
+assert.deepEqual(fxMergeTarget("BL-002", items), { open: true, text: "Merges into BL-002 Export every report (pending)." });
+assert.deepEqual(fxMergeTarget("BL-003", items), { open: false,
+  text: "BL-003 Old export is discarded: it is no longer open. Send this item back to be groomed again, or remove it." });
+assert.deepEqual(fxMergeTarget("BL-004", items).open, false);
+assert.deepEqual(fxMergeTarget("BL-009", items), { open: false,
+  text: "BL-009 is not in the backlog: send this item back to be groomed again, or remove it." });
+assert.deepEqual(fxMergeTarget("BL-009", null).open, false);
+assert.equal(fxMergeTarget("BL-002", [{ id: "BL-002", name: IMG, status: "new" }]).text,
+  "Merges into BL-002 " + IMG + " (new).");                // text only: the DOM puts it in textContent
+
+/* ---------- fxSettledText: what the card says after its action ---------- */
+assert.equal(fxSettledText({ item: "BL-015", action: "accept", split: ["BL-033", "BL-034"] }, "BL-015"),
+  "BL-015: split into BL-033, BL-034.");
+assert.equal(fxSettledText({ item: "BL-015", action: "accept", mergedInto: "BL-012",
+  left: "Its pull request #5 stays open on GitHub: merge or close it there" }, "BL-015"),
+  "BL-015: merged into BL-012. Its pull request #5 stays open on GitHub: merge or close it there.");
+assert.equal(fxSettledText({ item: "BL-015", action: "remove", left: "Its branch b stays on GitHub" }, "BL-015"),
+  "BL-015: removed from the factory. It is not selected again. Its branch b stays on GitHub.");
+assert.equal(fxSettledText({ item: "BL-015", action: "accept", stage: null, route: null }, "BL-015"),
+  "BL-015: accepted, left the factory.");
+
 // Every other card's Accept is plain "Accept".
 assert.equal(full.acceptText, "Accept");
 // A done: Accept with no route and no box; the commit is shown.

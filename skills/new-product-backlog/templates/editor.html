@@ -1876,7 +1876,10 @@ function fxBudgetRows(budget, nowMs, probe) {
    too-many-questions), whose card offers no Accept. A split or merge card's
    Accept carries the verdict out (acceptText says what it does, acceptNote
    what it writes); its parts or its duplicate, when the server would refuse
-   them, leave no Accept. */
+   them, and a split of an item that changed since its groom, leave no
+   Accept. Such a card has no triage record: the door it would carry comes
+   from the server (oneClickDoor). mergeTarget is the id a merge names, which
+   the DOM code looks up in the page's items (fxMergeTarget). */
 function fxReviewCard(entry) {
   if (!entry || typeof entry !== "object") return null;
   const review = entry.review;
@@ -1985,6 +1988,15 @@ function fxReviewCard(entry) {
         ", so it is never routed hands-off.";
     }
   }
+  // The door a split carries to its parts, or a merge to its target.
+  const carried = oneClick && isObj(entry.oneClickDoor) && isText(entry.oneClickDoor.name)
+    ? entry.oneClickDoor : null;
+  if (!door && carried) {
+    doorFound = true;
+    door = "Matched the one-way door " + carried.name +
+      (isText(carried.matched) ? " (" + carried.matched + ")" : "") +
+      ", so it is never routed hands-off.";
+  }
 
   // The parts the server accepts: 2 to 5, each a one-line name of 1 to 200 characters
   // and a description of 1 to 2000 (factory_stages._parts_problems).
@@ -2011,6 +2023,9 @@ function fxReviewCard(entry) {
       "Send it back with a note that answers it, or remove it.";
   } else if (verdict === "split" && !parts) {
     acceptNote = "The groom's parts cannot be used. Send it back or remove it.";
+  } else if (verdict === "split" && entry.stale === "the item changed") {
+    acceptNote = id + " changed since it was groomed. Send it back to be groomed again " +
+      "(Groom again), or remove it.";
   } else if (verdict === "merge" && !target) {
     acceptNote = "The groom names no item it duplicates. Send it back or remove it.";
   } else if (!groom) {
@@ -2022,7 +2037,7 @@ function fxReviewCard(entry) {
   let acceptText = "Accept";
   if (accept && verdict === "split") {
     acceptText = "Accept: split into " + parts.length + " items";
-    acceptNote = "Accept creates " + parts.length + " new items from the parts below, with " + id +
+    acceptNote = "Accept creates " + parts.length + " new items from the parts above, with " + id +
       "'s priority and dependencies, and discards " + id + ".";
   } else if (accept && verdict === "merge") {
     acceptText = "Accept: merge into " + target;
@@ -2064,12 +2079,34 @@ function fxReviewCard(entry) {
     groomAgainNote: stale ? ("Groom again: " + stale).slice(0, 500) : null,
     acceptNote: acceptNote,
     acceptText: acceptText,
+    mergeTarget: verdict === "merge" ? target : null,
     tooMany: tooVague ? texts(questions.tooMany) : [],
     actions: { accept: accept, route: routed, withoutGroom: routed && hasPending,
                sendBack: true, remove: true, groomAgain: !!stale },
   };
 }
 // </fxReviewCard>
+
+// <fxMergeTarget>
+/* The merge card's target as the page's items show it: its name and status,
+   and whether it is still open (only then is Accept offered). Text only: the
+   DOM code puts it in textContent. */
+function fxMergeTarget(target, items) {
+  const id = String(target);
+  const found = (Array.isArray(items) ? items : []).filter(function (it) {
+    return it && it.id === id;
+  })[0];
+  const way = "send this item back to be groomed again, or remove it.";
+  if (!found) return { open: false, text: id + " is not in the backlog: " + way };
+  const name = typeof found.name === "string" && found.name ? " " + found.name : "";
+  const status = typeof found.status === "string" ? found.status : "unknown";
+  if (status !== "new" && status !== "pending") {
+    return { open: false, text: id + name + " is " + status + ": it is no longer open. " +
+      way.charAt(0).toUpperCase() + way.slice(1) };
+  }
+  return { open: true, text: "Merges into " + id + name + " (" + status + ")." };
+}
+// </fxMergeTarget>
 
 // <fxReadyRows>
 /* The "Ready" list: items waiting at build, then at questions, with the
@@ -4156,26 +4193,31 @@ function fxBuildMode(fx) {
   return stages && stages.build && typeof stages.build.mode === "string" ? stages.build.mode : "off";
 }
 
+// <fxSettledText>
+/* What a card says once its action is done, from the server's settled (and
+   left: what stays on GitHub, as its own sentence). */
 function fxSettledText(settled, id) {
   if (!settled || typeof settled !== "object") return id + ": done.";
+  const left = typeof settled.left === "string" && settled.left ? " " + settled.left + "." : "";
   // The pull-request and door routes say what they did in one line of their own.
   if (typeof settled.line === "string" && settled.line) {
     return settled.line.replace(/^factory: /, "") + ".";
   }
   const who = settled.item || id;
   if (Array.isArray(settled.split) && settled.split.length) {
-    return who + ": split into " + settled.split.join(", ") + ".";
+    return who + ": split into " + settled.split.join(", ") + "." + left;
   }
   if (typeof settled.mergedInto === "string" && settled.mergedInto) {
-    return who + ": merged into " + settled.mergedInto + ".";
+    return who + ": merged into " + settled.mergedInto + "." + left;
   }
   if (settled.action === "accept") {
     return who + ": accepted" + (settled.route ? ", route " + settled.route : "") +
-      (settled.stage ? ", now at " + settled.stage : ", left the factory") + ".";
+      (settled.stage ? ", now at " + settled.stage : ", left the factory") + "." + left;
   }
   if (settled.action === "send-back") return who + ": sent back to groom.";
-  return who + ": removed from the factory. It is not selected again.";
+  return who + ": removed from the factory. It is not selected again." + left;
 }
+// </fxSettledText>
 
 /* One review action, one at a time per item. ui is the card's or row's handle
    (fxActionUI): its controls are disabled while the request is out. On success
@@ -4362,9 +4404,15 @@ function fxReviewCardEl(card, blocked) {
       card.tooMany.map(function (q) { return h("li", null, q); })));
   }
 
+  // A merge's target as the page knows it: the operator's eye is the check that it is
+  // still the same work. One that is gone or closed withholds Accept.
+  const target = card.mergeTarget ? fxMergeTarget(card.mergeTarget, state.items) : null;
+  if (target) kids.push(h("div", { class: "fx-detail fx-pre fx-merge-target" }, target.text));
+  const offered = card.actions.accept && !(target && !target.open);
+
   // Accept, with the route and the "without the groom changes" box.
   const accept = [];
-  if (card.actions.accept) {
+  if (offered) {
     let sel = null;
     let box = null;
     if (card.actions.route) {
@@ -4397,7 +4445,9 @@ function fxReviewCardEl(card, blocked) {
     accept.push(acceptBtn);
   }
   // Why there is no Accept, or what a split's or merge's Accept writes.
-  if (card.acceptNote) accept.push(h("div", { class: "fx-detail fx-accept-note" }, card.acceptNote));
+  if (card.acceptNote && (offered || !card.actions.accept)) {
+    accept.push(h("div", { class: "fx-detail fx-accept-note" }, card.acceptNote));
+  }
 
   const note = fxNoteField(card.id, "Note for sending " + card.id + " back");
   const sendBack = h("button", { class: "btn small", type: "button", "data-action": "send-back",

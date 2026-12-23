@@ -23,6 +23,7 @@ import factory_events as events  # noqa: E402
 import factory_intake as intake  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
+import factory_triage as triage  # noqa: E402
 import factory_merge as merge  # noqa: E402
 from support import fixture_git, git_project, plumbed_commit  # noqa: E402
 
@@ -825,12 +826,12 @@ class Review(Backlog):
     def waiting(self, verdict="stands", pending=None, applied=False, triage="default",
                 reasons=("groom-report", "triage-report"), stage="decide", deps=None,
                 groom_at="2026-12-10T10:00:00Z", paths=("src/app.py",), head=None,
-                name="Export the report", priority="medium", dnbb=None):
+                name="Export the report", priority="medium", dnbb=None,
+                description="Export the weekly report."):
         """An item at `stage` with a groom record whose basis is the row as
         it stands, a triage record and a review record."""
         data = self.data()
-        item = core.add_item(data, name=name,
-                             description="Export the weekly report.",
+        item = core.add_item(data, name=name, description=description,
                              notes="Asked for by sales.", dependencies=deps or [],
                              priority=priority, do_not_build_before=dnbb)
         mine, near = stages.basis_hashes(item, data)
@@ -1290,12 +1291,13 @@ class OneClickTest(Review):
 
     def split_card(self, parts=None, **kw):
         pending = {"notes": NOTE_LINE, "parts": copy.deepcopy(PARTS if parts is None else parts)}
-        return self.waiting(verdict="split", triage=None, paths=(), reasons=("groom-split",),
-                            pending=pending, **kw)
+        return self.waiting(**dict({"verdict": "split", "triage": None, "paths": (),
+                                    "reasons": ("groom-split",), "pending": pending}, **kw))
 
     def merge_card(self, target, **kw):
-        return self.waiting(verdict="merge", triage=None, paths=(), reasons=("groom-merge",),
-                            pending={"notes": NOTE_LINE, "duplicateOf": target}, **kw)
+        return self.waiting(**dict({"verdict": "merge", "triage": None, "paths": (),
+                                    "reasons": ("groom-merge",),
+                                    "pending": {"notes": NOTE_LINE, "duplicateOf": target}}, **kw))
 
     def depend(self, item_id, deps):
         data = self.data()
@@ -1551,6 +1553,197 @@ class OneClickTest(Review):
         lock.assert_not_called()
         self.assertEqual(saves, [True])
 
+
+    # ------------------------------------------- the fix wave: doors (I-1) ----
+
+    def with_pr(self, item_id):
+        data = self.data()
+        obj = dict(core.get_item(data, item_id)["factory"], pr=dict(PR, branch="factory/BL-003-x"))
+        core.set_factory(data, item_id, obj)
+        core.save(self.path, data)
+
+    def door_of(self, item_id):
+        return triage.item_door(self.item(item_id), self.cfg)
+
+    def test_a_split_carries_a_word_door_to_every_part(self):
+        a = self.split_card(description="Needs a database change for the exports.")
+        self.assertEqual(self.door_of(a)["name"], "schema")
+        result = self.review(a, "accept")
+        for part_id in result["split"]:
+            self.assertEqual(self.door_of(part_id)["name"], "schema")
+            self.assertEqual(self.item(part_id)["notes"],
+                             f"Split from {a} by the factory's groom on {ACCEPT_DAY}. It carries "
+                             f"{a}'s one-way door \"schema\" (database).")
+        self.assertEqual(self.event_fields()["door"], "schema")
+
+    def test_a_split_carries_a_path_door_by_a_word_of_that_door(self):
+        a = self.split_card(paths=("db/migrations/001_exports.sql",))
+        self.assertEqual(self.door_of(a), {"name": "schema",
+                                           "matched": "path db/migrations/001_exports.sql"})
+        result = self.review(a, "accept")
+        for part_id in result["split"]:
+            self.assertEqual(self.door_of(part_id)["name"], "schema")
+            self.assertTrue(self.item(part_id)["notes"].endswith(
+                f"It carries {a}'s one-way door \"schema\" (schema)."))
+
+    def test_a_split_carries_a_recorded_door(self):
+        door = {"name": "money", "matched": "word \"invoice\" in the description"}
+        a = self.split_card(triage=triage_record(door=door))
+        self.assertIsNone(self.door_of(a))              # only the triage record holds it
+        result = self.review(a, "accept")
+        for part_id in result["split"]:
+            self.assertEqual(self.door_of(part_id)["name"], "money")
+            self.assertIn(f"It carries {a}'s one-way door \"money\" (invoice).",
+                          self.item(part_id)["notes"])
+        self.assertEqual(self.event_fields()["door"], "money")
+
+    def test_a_path_only_door_is_named_with_its_path_a_stated_limit(self):
+        self.cfg["oneWayDoors"] = [{"name": "generated", "words": [], "paths": ["gen/**"]}]
+        store.save_config(self.path, self.cfg)
+        a = self.split_card(paths=("gen/exports.py",))
+        self.assertEqual(self.door_of(a)["name"], "generated")
+        result = self.review(a, "accept")
+        for part_id in result["split"]:
+            self.assertTrue(self.item(part_id)["notes"].endswith(
+                f"It carries {a}'s one-way door \"generated\", found by path (gen/exports.py): "
+                "the door check looks for it again in this item's own brief and finished diff."))
+            self.assertIsNone(self.door_of(part_id))   # found again from its own files only
+        self.assertEqual(self.event_fields()["door"], "generated")
+
+    def test_a_split_with_no_door_writes_no_door_sentence(self):
+        result = self.review(self.split_card(), "accept")
+        self.assertNotIn("one-way door", self.item(result["split"][0])["notes"])
+        self.assertNotIn("door", self.event_fields())
+
+    def test_a_merge_gives_its_target_the_merged_items_door(self):
+        cases = (
+            ({"description": "Needs a database change for the exports."}, "schema",
+             "(database)."),
+            ({"paths": ("db/migrations/001_exports.sql",)}, "schema", "(schema)."),
+            ({"triage": triage_record(door={"name": "money",
+                                            "matched": "word \"invoice\" in the notes"})},
+             "money", "(invoice)."))
+        for extra, name, tail in cases:
+            with self.subTest(door=name, extra=extra):
+                target = self.add("Export every report")
+                self.assertIsNone(self.door_of(target))
+                a = self.merge_card(target, **extra)
+                self.review(a, "accept")
+                self.assertEqual(self.door_of(target)["name"], name)
+                self.assertEqual(self.item(target)["notes"],
+                                 f"Also covers {a} (Export the report), merged into it on "
+                                 f"{ACCEPT_DAY}. It carries {a}'s one-way door \"{name}\" {tail}")
+                self.assertEqual(self.settled()[0]["door"], name)
+        self.cfg["oneWayDoors"] = [{"name": "generated", "words": [], "paths": ["gen/**"]}]
+        store.save_config(self.path, self.cfg)
+        target = self.add("Export every report")
+        a = self.merge_card(target, paths=("gen/exports.py",))
+        self.review(a, "accept")
+        self.assertIn("found by path (gen/exports.py)", self.item(target)["notes"])
+
+    def test_the_status_shows_the_door_a_split_or_merge_card_carries(self):
+        a = self.split_card(description="Needs a database change for the exports.")
+        m = self.merge_card(self.b, paths=("db/migrations/001_exports.sql",))
+        plain = self.split_card()
+        entries = {e["id"]: e for e in factory.status(self.path, NOW)["board"]["decide"]}
+        self.assertEqual(entries[a]["oneClickDoor"]["name"], "schema")
+        self.assertEqual(entries[m]["oneClickDoor"]["name"], "schema")
+        self.assertNotIn("oneClickDoor", entries[plain])
+
+    # -------------------------------- what stays on GitHub (I-2) ----
+
+    def test_an_accept_that_leaves_names_what_stays_on_github(self):
+        retire = self.waiting(verdict="retire", triage=None, reasons=("groom-retire",), paths=(),
+                              pending={"notes": NOTE_LINE, "status": "discarded"})
+        split = self.split_card()
+        merged = self.merge_card(self.b)
+        words = ("Its pull request #3 (https://github.com/o/r/pull/3) from factory/BL-003-x "
+                 "stays open on GitHub: merge or close it there")
+        for item_id, line in ((retire, f"factory: {retire} accepted, discarded, left the factory"),
+                              (split, None), (merged, f"factory: {merged} merged into {self.b}")):
+            with self.subTest(item=item_id):
+                self.with_pr(item_id)
+                result = self.review(item_id, "accept")
+                self.assertEqual(result["left"], words)
+                if line:
+                    self.assertEqual(result["line"], line)      # the first line is unchanged
+                left = [e for e in events.recent(self.path, 50)
+                        if e["type"] == "pr-left" and e["item"] == item_id]
+                self.assertEqual([(e["number"], e["closed"]) for e in left], [(3, False)])
+        self.assertNotIn("left", self.review(self.split_card(), "accept"))
+
+    # ----------------------------------------------------- minor findings ----
+
+    def test_old_send_backs_and_removes_are_skipped_new_ones_are_marked(self):
+        a, b = self.split_card(), self.merge_card(self.b)
+        self.review(a, "send-back", note="Keep it whole.")
+        self.review(b, "remove")
+        for event in self.settled():
+            self.assertIs(event["oneClick"], True)
+        self.assertEqual(intake.shares(self.settled())["groom"], {"agreed": 0, "total": 2})
+        old = [dict(e) for e in self.settled()]
+        for event in old:
+            del event["oneClick"]               # as written before one-click: skipped
+        self.assertEqual(intake.shares(old)["groom"], {"agreed": 0, "total": 0})
+        c = self.split_card()
+        self.review(c, "accept")
+        self.assertNotIn("oneClick", self.settled()[0])
+
+    def test_a_pending_original_gives_new_parts(self):
+        a = self.split_card()
+        data = self.data()
+        core.edit_item(data, a, status="pending")
+        core.save(self.path, data)
+        result = self.review(a, "accept")
+        self.assertEqual([self.item(p)["status"] for p in result["split"]], ["new", "new"])
+
+    def test_closed_dependents_are_re_pointed_too(self):
+        a = self.split_card()
+        shipped = self.add("Report on the exports", deps=[a], status="shipped")
+        gone = self.add("Archive the exports", deps=[a], status="discarded")
+        result = self.review(a, "accept")
+        for item_id in (shipped, gone):
+            self.assertEqual(self.item(item_id)["dependencies"], result["split"])
+        m = self.merge_card(self.b)
+        late = self.add("Mail the exports", deps=[m], status="shipped")
+        self.review(m, "accept")
+        self.assertEqual(self.item(late)["dependencies"], [self.b])
+
+    def test_a_merges_notes_are_one_line(self):
+        target = self.add("Export every report")
+        a = self.merge_card(target, name="Export the\nreport")
+        data = self.data()
+        obj = core.get_item(data, a)["factory"]
+        obj["groom"]["summary"] = "Same work\nas the other."
+        core.set_factory(data, a, obj)
+        core.save(self.path, data)
+        self.review(a, "accept")
+        self.assertEqual(self.item(target)["notes"],
+                         f"Also covers {a} (Export the report), merged into it on {ACCEPT_DAY}.")
+        self.assertEqual(self.item(a)["notes"].splitlines()[-1],
+                         f"Merged into {target} by the factory's groom on {ACCEPT_DAY}: "
+                         "Same work as the other.")
+
+    def test_a_part_left_empty_by_without_brief_is_refused_and_names_are_stripped(self):
+        a = self.split_card(parts=[{"name": "One", "description": PLANTED},
+                                   {"name": "Two", "description": "Second."}])
+        self.refused(a, "accept", f"{a}: the groom's parts cannot be used (parts[0]: its "
+                                  "description is empty without the factory brief); send it "
+                                  "back or remove it")
+        b = self.split_card(parts=[{"name": "  Spaced name  ", "description": "First."},
+                                   {"name": "Two", "description": "Second."}])
+        result = self.review(b, "accept")
+        self.assertEqual(self.item(result["split"][0])["name"], "Spaced name")
+
+    def test_a_groom_record_with_no_basis_is_refused_with_its_own_sentence(self):
+        a = self.split_card()
+        data = self.data()
+        obj = core.get_item(data, a)["factory"]
+        del obj["groom"]["basis"]
+        core.set_factory(data, a, obj)
+        core.save(self.path, data)
+        self.refused(a, "accept", f"{a}: the groom record has no basis: send the item back to "
+                                  "be groomed again")
 
 BLOCKED = {"at": "2026-12-12T10:00:00Z", "run": "r-build", "outcome": "blocked",
            "model": "opus", "blocked": {"question": "Which export library?",
@@ -2386,13 +2579,17 @@ class SharesTest(Review):
             {"type": "review-settled", "action": "send-back", "groomVerdict": "stands",
              "groomApplied": False, "routeProposed": "needs-decisions"},
             {"type": "review-settled", "action": "remove", "groomVerdict": "split",
-             "groomApplied": False},
+             "groomApplied": False, "oneClick": True},
+            {"type": "review-settled", "action": "remove", "groomVerdict": "merge",
+             "groomApplied": False},                         # before one-click: skipped
             {"type": "review-settled", "action": "send-back"},           # not a review
             {"type": "groomed", "verdict": "stands"},
             "not an event", {"type": "review-settled", "groomVerdict": 3},
         ]
         # The remove of a split card counts against, as for any other card:
-        # one Accept carries a split out, so removing the card is a "no".
+        # one Accept carries a split out, so removing the card is a "no". The
+        # unmarked one was written before one-click, when the operator split
+        # by hand and then removed the card: it is not counted.
         self.assertEqual(intake.shares(found), {"groom": {"agreed": 2, "total": 5},
                                                 "route": {"agreed": 1, "total": 3}})
         self.assertEqual(intake.shares([]), {"groom": {"agreed": 0, "total": 0},
@@ -2409,9 +2606,11 @@ class SharesTest(Review):
                                                         "route": {"agreed": 0, "total": 0}})
                 for action in ("send-back", "remove"):
                     found = [{"type": "review-settled", "action": action,
-                              "groomVerdict": verdict, "groomApplied": False}]
+                              "groomVerdict": verdict, "groomApplied": False, "oneClick": True}]
                     self.assertEqual(intake.shares(found), {"groom": {"agreed": 0, "total": 1},
                                                             "route": {"agreed": 0, "total": 0}})
+                    del found[0]["oneClick"]        # written before one-click: skipped
+                    self.assertEqual(intake.shares(found)["groom"], {"agreed": 0, "total": 0})
 
     def test_the_shares_of_split_and_merge_cards_settled_for_real(self):
         split = self.waiting(verdict="split", triage=None, paths=(), reasons=("groom-split",),

@@ -530,9 +530,25 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   item leave the factory as a retire does, in the same one save. A split is refused when the
   item's hash differs from the groom record's `basis.item`: the parts were written from the
   text the groom read. No record key and no schema version: the facts are in the notes lines
-  and the `review-settled` event (`split`, `mergedInto`). Notes are outside both hashes, so a
-  merge target's notes line does not mark it stale; a dependent whose dependencies were
-  re-pointed does show "the item changed", on purpose.
+  and the `review-settled` event (`split`, `mergedInto`, `door`; `oneClick` on a send-back or
+  remove of such a card, and `shares` skips one without it: it predates one-click). Notes are
+  outside both hashes, so a merge target's notes line does not mark it stale; a dependent
+  whose dependencies were re-pointed does show "the item changed", on purpose. So does a
+  target that depended on the merged item: it loses that dependency, and its own split or
+  rewrite Accept is refused until it is groomed again; a target that gains re-pointed
+  dependents shows "an adjacent item changed" after the age gate.
+- **A split or merge never takes a door away** (`one_click_door`, `door_sentence`). The door
+  recorded on the item's triage record, else what the door check finds on it, goes into each
+  part's notes line, or the target's, as a sentence holding a word of that door, checked with
+  the real matcher; the card shows it first (`oneClickDoor`, computed in `factory.status`).
+  Why: the notes are the one text the door check reads on a row with no `factory` object. A
+  merge can so give its target a door (the merged item's name in the notes can too), and
+  `_close_doors` may then make its open reversible decisions one-way at the next deadline:
+  intended. Stated limit: a door with only paths is named with its path, and found again only
+  from the row's own likely files and finished diff.
+- **Every Accept that takes an item out says what stays on GitHub** (retire, split, merge, as
+  Remove): `left_on_github`, the `pr-left` event after the save, and `left` in the result (a
+  second CLI line, `settled.left` in the tab). The first line stays as it was.
 - **A `done` item that is open again goes back to `groom`** (`close_finished`, with
   `REOPENED_CONCERN` as its concern and its records kept). That is how the operator undoes an
   unattended `done`.

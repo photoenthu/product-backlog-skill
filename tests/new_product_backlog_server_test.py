@@ -1117,6 +1117,31 @@ class FactoryReviewRouteTest(_Served):
         self.assertIn(f"Also covers {a} (Export and email the report), merged into it on ",
                       self.row(target)["notes"])
 
+    def test_an_accept_that_leaves_passes_what_stays_on_github(self):
+        a = self.one_click_card("split", {"parts": [{"name": "A", "description": "a"},
+                                                    {"name": "B", "description": "b"}]})
+        data = core.load(self.path)
+        obj = dict(core.get_item(data, a)["factory"], pr={"state": "open", "since": "2026-12-13T00:00:00Z", "number": 5,
+                   "url": "https://github.com/o/r/pull/5", "branch": "factory/BL-001-x"})
+        core.set_factory(data, a, obj)
+        core.save(self.path, data)
+        status, body = self.raw({"id": a, "action": "accept", "since": SEEN})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["settled"]["left"], "Its pull request #5 (https://github.com/o/r/pull/5) from factory/BL-001-x stays open on GitHub: merge or close it there")
+        self.assertEqual(self.committer.lines[0].split(" and ")[0],
+                         f"factory: {a} split into BL-{int(a[3:]) + 1:03d}")
+
+    def test_a_split_card_shows_the_door_it_would_carry(self):
+        a = self.one_click_card("split", {"parts": [{"name": "A", "description": "a"},
+                                                    {"name": "B", "description": "b"}]})
+        data = core.load(self.path)
+        core.edit_item(data, a, notes="Needs a database change.")
+        core.save(self.path, data)
+        status, body = self.req("GET", "/api/factory")
+        self.assertEqual(status, 200, body)
+        [entry] = body["board"]["decide"]
+        self.assertEqual(entry["oneClickDoor"]["name"], "schema")
+
     def test_a_split_or_merge_with_a_stale_since_is_a_409_that_writes_nothing(self):
         target = self.add(name="Export every report")
         for verdict, pending in (("split", {"parts": [{"name": "A", "description": "a"},

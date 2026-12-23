@@ -2936,6 +2936,14 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         entry = _shown_entry(board_entry(item))
         if state["stage"] in intake.WAITING_STAGES:
             entry["stale"] = intake.stale(item, cfg, data, root, now, git=git)
+        if state["stage"] == "decide":
+            # The door a split or merge would carry, for its card (no triage record there).
+            try:
+                door = intake.one_click_door(item, cfg)
+            except (TypeError, ValueError, AttributeError, KeyError):
+                door = None             # the status is for looking: never fails on a row
+            if door:
+                entry["oneClickDoor"] = door
         board.setdefault(state["stage"], []).append(entry)
     try:
         found = events.span(path, STATUS_LOG_START, STATUS_LOG_END)

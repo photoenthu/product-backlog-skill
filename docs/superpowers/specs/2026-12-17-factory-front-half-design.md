@@ -604,3 +604,12 @@ authority; each line names where.
   the `review-settled` event (`split`, `mergedInto`). An accepted split or merge counts as agreed
   in the groom share, and a send-back or remove of one counts against.
   (`factory_intake._split`, `_merge`, `shares`.)
+- **Split and merge keep the door and say what stays on GitHub (2026-12-23, 0.17.1, after
+  review).** A door the item carries (its triage record's, else the door check's) goes into each
+  part's notes line, or the merge target's, as a sentence holding a word of that door, so no
+  accept takes a door away; a door with only paths is named by its path and found again only
+  from the row's own files (a stated limit). The card shows the door first. An item with a pull
+  request or a pushed branch that leaves on an Accept (retire, split, merge) writes `pr-left` and
+  returns the sentence Remove gives. A send-back or remove of a split or merge card is marked
+  `oneClick`, and the groom share skips such an event written before 0.17.1.
+  (`factory_intake.one_click_door`, `door_sentence`, `review`, `shares`.)

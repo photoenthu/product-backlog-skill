@@ -728,6 +728,18 @@ class FactoryReviewCliTest(_Cli):
         event = self.status()["recent"][0]
         self.assertEqual((event["type"], event["mergedInto"]), ("review-settled", target))
 
+    def test_an_accept_that_leaves_prints_what_stays_on_github_on_a_second_line(self):
+        target = self.add("Export every report")
+        a = self.one_click_card("merge", {"duplicateOf": target})
+        data = core.load(self.path)
+        obj = dict(core.get_item(data, a)["factory"], pr={"state": "open", "since": "2026-12-13T00:00:00Z", "number": 5,
+                   "url": "https://github.com/o/r/pull/5", "branch": "factory/BL-001-x"})
+        core.set_factory(data, a, obj)
+        core.save(self.path, data)
+        self.assertEqual(self.ok("review", a, "--accept").splitlines(),
+                         [f"{a}: merged into {target}",
+                          "Its pull request #5 (https://github.com/o/r/pull/5) from factory/BL-001-x stays open on GitHub: merge or close it there"])
+
     def test_a_merge_into_an_item_no_longer_open_is_one_error_line(self):
         target = self.add("Export every report")
         a = self.one_click_card("merge", {"duplicateOf": target})

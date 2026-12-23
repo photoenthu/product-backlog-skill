@@ -30,6 +30,7 @@ it.
 from __future__ import annotations
 
 import copy
+import re
 import sys
 import threading
 import time
@@ -547,7 +548,13 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     the config (remove), then one review-settled event. Returns {item,
     action, stage (None once it left), route, status, summary, line}: the
     caller commits or notes `line`; a split adds `split` (the new ids) and a
-    merge `mergedInto`, which the review-settled event carries too. A wrong
+    merge `mergedInto`, which the review-settled event carries too, with
+    `door` when the item had one (carried to the parts or the target). An
+    item that leaves the factory (a remove, or an accept of a retire, split
+    or merge) with a pull request or a branch on GitHub writes the pr-left
+    event after the save and returns `left` (left_words); `line` and
+    `summary` of an accept stay as they are. A send-back or remove of a
+    split or merge card is marked oneClick in its event (shares). A wrong
     state or argument raises
     BacklogError, and nothing is written. A config that cannot be saved
     after the row was raises PartlyDone. Starts no run, and works whatever
@@ -601,12 +608,16 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
             if done["lowered"]:
                 summary += " (hands-off was lowered: the groom changes were not applied)"
         stage, chosen = done["stage"], done["route"]
+        if stage is None:               # retire, split, merge: it left the factory
+            gone = left_on_github(obj)
     elif action == "send-back":
         from factory import _staged     # here: factory.py imports this module
         core.set_factory(trial, item_id, dict(_staged(obj, "groom", now), concern=note))
         stage, chosen, summary = "groom", None, "sent back to groom"
         if stale:
             fields["outOfDate"] = True
+        if fields.get("groomVerdict") in ONE_CLICK:
+            fields["oneClick"] = True   # one Accept would have carried it out: a "no"
     else:
         if not closed:
             remember(path, item, now)
@@ -617,8 +628,10 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
         gone = left_on_github(obj)
         if gone is not None:
             summary += ". " + left_words(gone)
+        if fields.get("groomVerdict") in ONE_CLICK:
+            fields["oneClick"] = True   # one Accept would have carried it out: a "no"
     core.save(path, trial)
-    if action == "remove" and gone is not None:
+    if gone is not None:
         _left_event(path, now, item_id, gone)
     failed = None
     if action == "remove" and not closed:
@@ -643,6 +656,8 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
         out["line"] = f"factory: {item_id} split into {_and(fields['split'])}"
     elif fields.get("mergedInto"):
         out["mergedInto"] = fields["mergedInto"]
+    if gone is not None:
+        out["left"] = left_words(gone)  # what stays on GitHub, its own line
     return out
 
 
@@ -762,8 +777,10 @@ def _accept(data, item, cfg, now, by, route, groom, root) -> dict:
             reasons = ", ".join(obj["review"].get("reasons") or [])
             raise core.BacklogError(f"{item_id} has no route to accept ({reasons}): choose one")
     if verdict in ONE_CLICK:
-        carried = (_split if verdict == "split" else _merge)(data, item, record, now)
-        return dict({"stage": None, "route": None, "proposed": None, "door": None,
+        door = one_click_door(item, cfg)
+        carried = (_split if verdict == "split" else _merge)(data, item, record, now, cfg, door)
+        return dict({"stage": None, "route": None, "proposed": None,
+                     "door": door["name"] if door else None,
                      "verdict": verdict, "lowered": False}, **carried)
     before = stages.basis_hashes(item, data)
     if groom and _rewrites(record, item) and (record.get("basis") or {}).get("item") != before[0]:
@@ -855,6 +872,49 @@ def _repoint(data, gone: str, into: list) -> None:
         core.edit_item(data, other["id"], dependencies=moved)
 
 
+def one_click_door(item, cfg):
+    """The one-way door an item waiting with a split or merge card carries:
+    the door recorded on its triage record, else what the door check finds
+    on it today (the two sources _accept reads). None for any other card,
+    or with no door. factory.status shows it on the card (oneClickDoor)."""
+    obj = item.get("factory") if isinstance(item.get("factory"), dict) else {}
+    groom = obj.get("groom") if isinstance(obj.get("groom"), dict) else {}
+    if groom.get("verdict") not in ONE_CLICK:
+        return None
+    return triage_stage._recorded_door(obj) or triage_stage.item_door(item, cfg)
+
+
+_MATCHED_WORD = re.compile(r'word "(.+?)"(?: in the .*)?')
+
+
+def door_sentence(item_id: str, door: dict, cfg: dict) -> str:
+    """The sentence that carries `door` from item_id to a row the split or
+    merge writes (a part's notes, the target's), so the door check finds it
+    there: no accept takes a door away. It names a word of the door, the
+    word that matched or else the door's first word as the config has it
+    today, checked with the real matcher. A door no word can carry (it has
+    only paths) is named with its path; the door check finds it again only
+    from that row's own brief and finished diff (a stated limit)."""
+    name = store.one_line(door.get("name"), store.DOOR_TEXT_MAX)
+    current = next((d for d in doors.active(cfg) if d.get("name") == door.get("name")), None)
+    words = [w.strip() for w in (current or {}).get("words") or []
+             if isinstance(w, str) and w.strip()]
+    matched = door.get("matched") if isinstance(door.get("matched"), str) else ""
+    found = _MATCHED_WORD.fullmatch(matched)
+    for word in ([found.group(1)] if found else []) + words[:1]:
+        sentence = f'It carries {item_id}\'s one-way door "{name}" ({store.one_line(word, 200)}).'
+        if current is not None and doors.word_match(sentence, [current]):
+            return sentence
+    if matched.startswith("path "):
+        where = matched[len("path "):]
+    else:
+        paths = [p for p in (current or {}).get("paths") or [] if isinstance(p, str)]
+        where = paths[0] if paths else matched
+    return (f'It carries {item_id}\'s one-way door "{name}", found by path '
+            f'({store.one_line(where, core.PATH_MAX)}): the door check looks for it again in '
+            "this item's own brief and finished diff.")
+
+
 def _carried(item_id: str, verdict: str, write) -> None:
     """Run `write` (the edits that carry the verdict out, into the caller's
     copy); a refusal by core becomes one sentence naming the way past it."""
@@ -865,27 +925,38 @@ def _carried(item_id: str, verdict: str, write) -> None:
                                 + " ".join(str(e).split()) + "); send it back or remove it")
 
 
-def _split(data, item, record, now) -> dict:
+def _split(data, item, record, now, cfg, door) -> dict:
     """Carry out a split in `data`: one new item per part, through core's own
     add (ids from its counter), with the original's priority, dependencies
     and do-not-build-before date and a notes line; the original's dependents
     depend on every part; the original is discarded with its notes line and
-    leaves the factory, as a retire does. Refused when the parts cannot be
-    used, or when the item's text changed since the groom read it (the
-    record's basis): the parts were written from that text. Returns
-    {"split": the new ids}."""
+    leaves the factory, as a retire does. A one-way door the item carries
+    (`door`, one_click_door) is carried to every part by a second sentence
+    of its notes line (door_sentence). Refused when the parts cannot be
+    used (one whose description is empty once a planted brief is dropped
+    too), when the record has no basis, or when the item's text changed
+    since the groom read it (the record's basis): the parts were written
+    from that text. Returns {"split": the new ids}."""
     item_id = item["id"]
     parts = _pending_of(record).get("parts")
     problems = stages._parts_problems(parts)
+    if not problems:
+        problems = [f"parts[{n}]: its description is empty without the factory brief"
+                    for n, part in enumerate(parts)
+                    if not stages.without_brief(part["description"]).strip()]
     if problems:
         raise core.BacklogError(f"{item_id}: the groom's parts cannot be used ({problems[0]}); "
                                 "send it back or remove it")
-    basis = record.get("basis") if isinstance(record.get("basis"), dict) else {}
+    basis = record.get("basis")
+    if not isinstance(basis, dict):
+        raise core.BacklogError(f"{item_id}: the groom record has no basis: send the item back "
+                                "to be groomed again")
     if basis.get("item") != stages.basis_hashes(item, data)[0]:
         raise core.BacklogError(f"{item_id}: it changed since it was groomed; send it back "
                                 "to be groomed again")
     day = store.iso(now)[:10]
     summary = store.one_line(record.get("summary"), core.GROOM_SUMMARY_MAX)
+    carries = " " + door_sentence(item_id, door, cfg) if door else ""
     ids = []
 
     def write():
@@ -893,10 +964,11 @@ def _split(data, item, record, now) -> dict:
             # A model's description: marker lines planted in it are dropped,
             # as for a revise, so no part starts with a factory brief.
             ids.append(core.add_item(
-                data, name=part["name"], description=stages.without_brief(part["description"]),
+                data, name=part["name"].strip(),
+                description=stages.without_brief(part["description"]),
                 priority=item["priority"], dependencies=list(item.get("dependencies") or []),
                 do_not_build_before=item.get("doNotBuildBefore"),
-                notes=f"Split from {item_id} by the factory's groom on {day}.")["id"])
+                notes=f"Split from {item_id} by the factory's groom on {day}.{carries}")["id"])
         _repoint(data, item_id, ids)
         core.edit_item(data, item_id, status="discarded", notes=_noted(
             item, f"Split into {_and(ids)} by the factory's groom on {day}: {summary}"))
@@ -906,12 +978,14 @@ def _split(data, item, record, now) -> dict:
     return {"split": ids}
 
 
-def _merge(data, item, record, now) -> dict:
+def _merge(data, item, record, now, cfg, door) -> dict:
     """Carry out a merge in `data`: the item is discarded with its notes
     line and leaves the factory, as a retire does; the item it duplicates
     (the target) gets one notes line and nothing else; every other item that
     depended on the item depends on the target (the target's own dependency
-    on it is dropped). The item's own dependencies are not copied. Refused
+    on it is dropped). The item's own dependencies are not copied. A
+    one-way door the item carries goes into the target's notes line
+    (door_sentence), so the target may gain a door. Refused
     when the target is the item itself, or no longer exists or is open.
     Returns {"mergedInto": the target}."""
     item_id = item["id"]
@@ -929,12 +1003,13 @@ def _merge(data, item, record, now) -> dict:
     day = store.iso(now)[:10]
     summary = store.one_line(record.get("summary"), core.GROOM_SUMMARY_MAX)
     name = store.one_line(item.get("name"), stages.NAME_MAX)
+    carries = " " + door_sentence(item_id, door, cfg) if door else ""
 
     def write():
         _repoint(data, item_id, [target])
         core.edit_item(data, target, notes=_noted(
             core.get_item(data, target),
-            f"Also covers {item_id} ({name}), merged into it on {day}."))
+            f"Also covers {item_id} ({name}), merged into it on {day}.{carries}"))
         core.edit_item(data, item_id, status="discarded", notes=_noted(
             item, f"Merged into {target} by the factory's groom on {day}: {summary}"))
         core.set_factory(data, item_id, None)   # discarded: nothing to remember
@@ -1320,8 +1395,10 @@ def shares(found) -> dict:
     except a send-back of a card that was out of date (outOfDate, the card's
     "Groom again"), which is no disagreement. A split or merge card counts
     like any other: its Accept carries the verdict out as the groom gave it
-    (agreed), and a send-back or remove of it is a disagreement. Anything
-    else in `found` is skipped."""
+    (agreed), and a send-back or remove of it marked oneClick is a
+    disagreement. One not marked predates one-click (0.17.1), when the
+    operator split by hand and then disposed of the card: it is skipped.
+    Anything else in `found` is skipped."""
     out = {"groom": {"agreed": 0, "total": 0}, "route": {"agreed": 0, "total": 0}}
     for event in found:
         if not (isinstance(event, dict) and event.get("type") == "review-settled"):
@@ -1329,6 +1406,9 @@ def shares(found) -> dict:
         if event.get("outOfDate") is True:
             continue
         accepted = event.get("action") == "accept"
+        if (not accepted and event.get("groomVerdict") in ONE_CLICK
+                and event.get("oneClick") is not True):
+            continue                    # before one-click: carried out by hand
         if isinstance(event.get("groomVerdict"), str):
             out["groom"]["total"] += 1
             if accepted and event.get("groomApplied") is True:
