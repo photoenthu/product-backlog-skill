@@ -523,6 +523,16 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   `basis.item`; additive edits still go through. `intake.stale` marks a changed item at once;
   `_regroom` keeps the age gate for every signal. Different on purpose: one guards a write,
   the other decides whether to spend a run.
+- **A split or merge is carried out by one Accept, never without it, in every groom mode**
+  (`intake.ONE_CLICK`, `_split`, `_merge`). Why: a new backlog row is the operator's call, so
+  no mode makes it unattended. A split's parts are ordinary items added through
+  `core.add_item` (no `factory` object; they enter by selection); the original and a merged
+  item leave the factory as a retire does, in the same one save. A split is refused when the
+  item's hash differs from the groom record's `basis.item`: the parts were written from the
+  text the groom read. No record key and no schema version: the facts are in the notes lines
+  and the `review-settled` event (`split`, `mergedInto`). Notes are outside both hashes, so a
+  merge target's notes line does not mark it stale; a dependent whose dependencies were
+  re-pointed does show "the item changed", on purpose.
 - **A `done` item that is open again goes back to `groom`** (`close_finished`, with
   `REOPENED_CONCERN` as its concern and its records kept). That is how the operator undoes an
   unattended `done`.

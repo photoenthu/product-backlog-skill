@@ -590,3 +590,17 @@ authority; each line names where.
   is not off and the goals are empty, and a `git` line only when a stage is not off and `git` is
   not on the launchd job's `PATH`. A failing line makes it exit 1, as every failing check does.
   (`factory_install._stage_checks`.)
+- **Split and merge by one click (2026-12-23, 0.17.1).** The maintainer decided that one
+  Accept carries out a groom's `split` or `merge`, in every groom mode; decision 9's "carried
+  out by hand" no longer holds, and nothing is split or merged without that click, because a
+  new backlog row is the operator's call. A split adds one new item per part through core's own
+  add (the original's priority, dependencies and do-not-build-before date, a notes line, no
+  `factory` object: a part enters the factory by selection like any other item), points every
+  other item that depended on the original at every part, and discards the original, which
+  leaves the factory as a retired item does. It is refused when the item's hash differs from the
+  groom record's `basis.item`. A merge discards the item, adds one notes line to the item it
+  duplicates and points the item's dependents there; it is refused when that item is no longer
+  open. No record key and no schema version were added: the facts are in the notes lines and in
+  the `review-settled` event (`split`, `mergedInto`). An accepted split or merge counts as agreed
+  in the groom share, and a send-back or remove of one counts against.
+  (`factory_intake._split`, `_merge`, `shares`.)
