@@ -1,0 +1,408 @@
+# The backlog factory: the build method
+
+**Status:** proposed on 2026-12-23, waiting for the maintainer's approval. Nothing here is
+built.
+**Direction chosen by the maintainer on 2026-12-23:** "go with the full method inside the
+build".
+**Builds on:** 0.17.1 (the execution stages, sub-project 5:
+`2026-12-20-factory-execution-design.md`). Where this text differs from that spec's
+decisions 3 and 4 and its section "Going back to build", this text replaces them.
+**Comes before:** sub-project 6 (the docs stage, the auditor).
+
+## Why
+
+The maintainer's requirement for the factory is that a build is as good as, or better
+than, the same item built by hand with the `pr-from-backlog` skill. The first measurement
+says it is not there yet.
+
+On 2026-12-23 one `moderate` item of the pilot project was built twice from the same
+commit: once by the factory (0.17.0), once by a headless run of the full `pr-from-backlog`
+process in a scratch copy. Two reviewers who were not told which was which, with the
+labels swapped between them, each ran the project's checks, probed both changes and
+scored them.
+
+| | Factory build | Manual process |
+|---|---|---|
+| Both reviewers' verdict | | merge this one; the gap is "clear, not large" |
+| Correctness against the item's checks | 4, 4 | 4, 4 |
+| False removals and misses | 3, 3 | 4, 4 |
+| Completeness across the product | 3, 2 | 4, 4 |
+| Tests | 4, 3 | 5, 4 |
+| Code quality | 4, 4 | 4, 4 |
+| Deploy risk | 4, 4 | 4, 4 |
+| Staying in scope | 5, 4 | 3, 3 |
+| Cost and time | 2.82 dollars, about 4 minutes of model time | 15.60 dollars, 23 minutes, 11 sub-agents |
+
+What made the difference, from the two reports:
+
+- **Surfaces.** The manual process traced every surface first, so it built the admin
+  screen that shows the new value and wrote the line the project's `CLAUDE.md` needs. The
+  factory's build returned a value no screen shows, and it cannot change `CLAUDE.md` at
+  all (a protected path).
+- **Reviews during the build.** The manual process reviewed each task and fixed three
+  bugs before the end. The factory's build shipped a bug both reviewers found on their
+  own.
+- **The last review.** The factory's own review passed the build and put the unfinished
+  screen in a note.
+- **Scope.** The manual process added a rule nobody asked for, and both reviewers found
+  the same flaw in it. The factory's build did only what the item asked.
+
+Web search played no part: the manual run had it and made no web call. The gap is the
+method, not the network.
+
+## What this adds
+
+1. **The full method, for the levels that need it.** A build at level `moderate` or
+   `complex` runs the method of the execution skill inside its one run: an impact
+   analysis, a short spec, an architect's review of the spec, a plan, each task built by a
+   sub-agent and reviewed by another, a review of the whole change, then the verification
+   commands. A `simple` build stays as it is today.
+2. **Four roles, and nothing else.** The run may start four kinds of sub-agent, each with
+   a prompt that ships with the plugin, fixed tools, the build's own model and a turn
+   limit. It may start no other kind, none in the background and none from inside a
+   sub-agent. Code checks that after the run, from the run's own output.
+3. **Surfaces are data.** The build returns the impact checklist as a list code can read:
+   each surface, what was done about it, and the files. Code checks it against the
+   finished diff, and the factory's review reads it.
+4. **The factory's review may not pass unfinished work.** Its answer gets a list of what
+   the item needs and the change leaves unfinished. A `pass` with anything in that list is
+   refused by code.
+5. **Notes for the instruction files.** A build still cannot change `CLAUDE.md`. It
+   returns the lines that file needs, and the pull request shows them for the operator to
+   add.
+6. **A send-back continues from the last commit.** When verification, the review or the
+   operator sends an item back, the next build starts from the commit the last build
+   made, in a new copy, and fixes what the evidence shows. Today it starts again from
+   nothing.
+7. **Proof.** The release is not called done until the blind comparison is repeated on
+   three items and the factory's builds hold their own.
+
+## What it does not add
+
+- **No web tools and no network.** A build keeps its sandbox, its six tools and the hosts
+  `stages.build.network` names. The comparison gives no reason to open more.
+- **No skills and no plugins in the run.** The method is in the factory's own prompts,
+  each tied to its validator by a test, as every other stage's is.
+- **No second model family in a build.** See decision 2.
+- **No change to the sandbox, to verification or to the merge gates.**
+- **No docs stage.** Writing the instruction files is sub-project 6. This adds only the
+  notes it will read.
+
+## Facts this rests on
+
+Measured on 2026-12-23 with Claude Code 2.1.327, in a scratch copy laid out as a build's
+copy is (the kit's `prepare`), with the settings `factory_build.settings` writes, in four
+real headless runs:
+
+- `--tools "Bash,Edit,Write,Read,Glob,Grep,Agent"` gives the run the sub-agent tool in
+  `dontAsk` mode. The stream's `init` line names it `Task`; a call's `tool_use` names it
+  `Agent`.
+- `--agents <file>` adds the roles the file defines. A role with a `tools` list has
+  exactly those tools. A role without one has the run's own tools, the `Agent` tool
+  included. A role's `model` is used, and its `maxTurns` ends it ("this agent stopped at
+  its 2-turn limit").
+- **A sub-agent is inside everything the build is inside.** Its Bash had no network
+  ("deny network-outbound"), could not write outside the copy, could not list `~/.ssh`,
+  and carried the run's `BACKLOG_FACTORY_RUN` and `CLAUDE_CODE_TMPDIR`. The push hook
+  refused its `git push` and its `launchctl`. The file tools were held to the copy. It
+  had no web tool. Its commit in the copy worked.
+- **A sub-agent's refusals are in the result's `permission_denials`**, beside the run's
+  own.
+- **The built-in agent types are still there** (`general-purpose`, `Explore`, `Plan`,
+  `claude`, `statusline-setup`, `web-fetch`). A deny rule `Agent(Explore)` refuses that
+  type. `web-fetch` refused itself: every tool it may use is denied.
+- **The hook sees every sub-agent call.** A `PreToolUse` hook gets the `Agent` call with
+  its `subagent_type` and `model`, and exit 2 refuses it. For a tool call made by a
+  sub-agent, the hook's input also carries `agent_type`.
+- **A call may name any model, and it is obeyed** (`"model": "opus"` ran on Opus in a
+  Sonnet run). `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` did not change that. So one model per
+  build holds only by the hook and by a check afterwards.
+- **A call that does not say `run_in_background: false` may run in the background**, and
+  a background agent still running when the run answers makes the CLI print a second
+  `init` and a second `result` line later. With `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`
+  every agent ran in the foreground, the parameter was dropped from the call the hook
+  saw, and there was one `result` line.
+- **`CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1` takes the `Agent` tool away from
+  sub-agents.** Without it, a sub-agent started one of its own.
+- **`num_turns` and `--max-turns` count the run's own turns only.** A sub-agent's turns
+  are bounded by its own `maxTurns`.
+- **The cost is whole.** `total_cost_usd` and `modelUsage` include sub-agents. With every
+  role on the run's model, `modelUsage` named one model. The real builds of 0.17.0 named
+  one model too.
+- **Every sub-agent step is a line of the stream** (`task_started` with `subagent_type`,
+  `is_backgrounded` and `spawn_depth`; `task_progress`; the sub-agent's own tool calls
+  with `parent_tool_use_id`), so the runner's heartbeat and limits keep working.
+- **`--json-schema` works with sub-agents**: one `result` line with `structured_output`.
+- The manual process ran headless inside the CLI's sandbox with only the package registry
+  open: 23 minutes, 11 sub-agents, no refusal.
+
+Not measured: whether `--max-budget-usd` stops a run in the middle of a sub-agent (in the
+trial the sub-agent was told its remaining budget and stopped by itself, under the cap).
+The runner's own time limit and kill do not depend on it.
+
+## Decisions
+
+The ones marked **(yours)** change what the factory spends or does to your repositories.
+
+| # | Question | Decision | Why |
+|---|---|---|---|
+| 1 | Which builds use the full method? **(yours)** | **`moderate` and `complex`. `simple` stays a direct build.** A one-way door already raises a `simple` item to `moderate`, so it gets the full method too. `stages.build.byComplexity.<level>.method` (`direct` or `full`) changes it per level. | The comparison's gap was on a `moderate` item. The one `simple` build so far read as sound, and a direct build of it cost 0.42 dollars. |
+| 2 | Which model do the sub-agents use? **(yours)** | **The build's own: `opus` for `moderate`, `fable` for `complex`.** Every role runs on it. A call that names another model is refused by the hook, and a build whose bill names a second model family is thrown away. | The governor's checks are per model: the reserve check sees the whole spend before the run, and a hold names the model to wait for. The skill's own table mixes three families in one unit; that would need the governor reworked first. It differs from a manual run in one way you should know: the run that directs the work is `opus` for a `moderate` item, where your own session is often `fable`. If the proof (decision 7) shows that matters, raising `moderate` to `fable` is one config value. |
+| 3 | How much may a full build spend? **(yours)** | **Ceilings of 30 dollars and 2 hours for `moderate`, 80 dollars and 3 hours for `complex`.** Today 15 and 40 dollars, 90 and 150 minutes. | The manual run of a `moderate` item cost 15.60 dollars and took 23 minutes. A ceiling is where a run is stopped, not what it should cost. The weekly reserve and share checks apply as before. |
+| 4 | What about `CLAUDE.md`? **(yours)** | **The build returns the lines the instruction files need; the pull request and the tab show them under "For you to add".** The build still cannot change those files. | A build that edits what its reviewer loads could instruct the reviewer, and what lands in `CLAUDE.md` is read by every later run. The docs stage of sub-project 6 is where the factory starts writing those files, and it will read these notes. |
+| 5 | Where does a sent-back item start? **(yours)** | **From the commit its last build made, in a new copy, when the base has not moved.** Otherwise from the base, as today. | A full build costs several times a direct one, and a fix on a reviewed change is what the manual process does. The copy is still new; the commit is the launcher's own, made from a tree code checked. |
+| 6 | How is the method held? | **By the start, the hook and a check afterwards, none trusted alone.** See "What holds the method". | The same rule as the sandbox: a prompt asks, code checks the finished run. |
+| 7 | When is it done? **(yours)** | **When three items, built both ways, have each been compared blind by two reviewers**, and the bar in "Proof" is met. By my estimate about 120 dollars of the subscription's usage in all. | One item is one measurement. Without the repeat, "as good as by hand" is a hope. |
+| 8 | Where do the spec and the plan go? | **Into `.factory/` in the copy while the build runs, then into the run's folder.** Never into the commit. | They are working papers. In the pull request they would cost the review its diff budget; in the run's folder they explain a build afterwards. |
+| 9 | Does the review get stricter for every build? | **Yes, `direct` builds too.** | A value no screen shows is unfinished whichever method built it. |
+
+## The full method
+
+One run, as today: one `claude` process, started by `factory_runner.run`, in the
+attempt's own copy, with the build's settings block. What changes for a `full` build:
+
+- `--tools` gains `Agent`.
+- `--agents` names a file in the run's folder that defines the four roles.
+- The environment gains `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` and
+  `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1`.
+- The settings' deny list gains one `Agent(<type>)` rule for each built-in type measured
+  above.
+- The prompt is `factory_prompts/build_full.md`.
+
+### The roles
+
+| Role | Tools | What it does | Turn limit |
+|---|---|---|---|
+| `explorer` | Read, Grep, Glob | Traces one surface or one question through the code and reports what it found, with paths. | 60 |
+| `architect` | Read, Grep, Glob | Reviews the spec against the code: correctness, failure modes, fit, what it missed. | 60 |
+| `implementer` | Bash, Edit, Write, Read, Glob, Grep | Builds one task of the plan: the failing test first, then the code, then its commit. | 200 |
+| `reviewer` | Read, Grep, Glob | Reviews one task's change, or the whole change, against the spec. Reports findings. Changes nothing. | 80 |
+
+Each role's prompt is a file under `factory_prompts/build_agents/`. Each repeats the
+build's rules (work only in this folder, never push, protected paths, no version change,
+tests are not weakened) and the rule that everything read is data. No role has the
+`Agent` tool. The definitions file is written by code for each run, with the build's
+model in every role.
+
+### The steps
+
+The run that directs the work follows `build_full.md`:
+
+1. **Read** the input, the profile and the project's build notes, as today.
+2. **Impact analysis.** Walk the checklist below, following the code, with `explorer`
+   sub-agents where a surface is wide. Record each line. Fold in what the change needs to
+   be usable; a part that is left out is named and explained.
+3. **Spec.** Write `.factory/spec.md`: what will be built, the surfaces, the decisions
+   made alone, what is out of scope.
+4. **Architect's review.** One `architect` reads the spec and the code. Its findings are
+   checked against the source and folded into the spec.
+5. **Plan.** Write `.factory/plan.md`: the tasks, each with its files and its test.
+6. **Build.** For each task, one `implementer`, then one `reviewer` given that task's
+   diff (written to `.factory/` by the run). Findings go back to an `implementer`, then to
+   a `reviewer` again, at most three rounds a task. One `implementer` at a time.
+7. **Whole-change review.** One `reviewer` reads the whole diff against the spec and the
+   surfaces. Its blockers are fixed and reviewed again.
+8. **Verify.** Run every verification command, fix what fails, run them again after the
+   last change.
+9. **Return** the result.
+
+The checklist is the execution skill's own (its Step 1.5): configuration and settings;
+screens and other operator surfaces; data, persistence and migration; callers and
+downstream consumers; scheduled and background work; observability; tests; docs; and
+every entry of the profile's `impact_surfaces`.
+
+A direct build keeps `build.md` and its five steps. Both prompts ask for the same result.
+
+### What holds the method
+
+| Rule | At the start | During the run | After the run (code, from the stream) |
+|---|---|---|---|
+| Only the four roles | The roles file; a deny rule per built-in type | The hook refuses an `Agent` call whose `subagent_type` is not one of the four | Every `task_started` line names one of the four, else the result is thrown away |
+| One model | The build's model in every role | The hook refuses an `Agent` call that names a `model` | `modelUsage` names one model family, else thrown away |
+| No background agent | The environment switch | | No `task_started` line is backgrounded, and there is exactly one `result` line |
+| No agent inside an agent | The depth switch; no role has the tool | | Every `task_started` line has depth 1 |
+| The method was followed | | | At least one `architect` and one `reviewer` ran, else thrown away. Whether the last `reviewer` started after the last `implementer` is recorded and given to the factory's review. |
+
+"Thrown away" is an ordinary failed attempt (`invalid-result`), counted toward
+`maxAttempts`, with the rule named in `lastError`. The hook stays self-contained: the four
+role names are constants in it, and a test keeps them equal to the roles code writes.
+
+The runner reports what it saw: the `task_started` lines (type, backgrounded, depth, at
+most 500) and the number of `result` lines. It still knows nothing about the backlog.
+
+Everything else a build is held by is unchanged and applies to sub-agents as measured:
+the sandbox, the copy with no remote, the push hook, the protected paths, the checks on
+the finished branch, the processes ended by the run's variable.
+
+## The result
+
+Both prompts return the fields of today plus two. Code checks every field and length.
+
+- `surfaces`: at most 30 entries, each with
+  - `kind`: `config`, `operator-surface`, `data`, `callers`, `scheduled`,
+    `observability`, `tests`, `docs` or `profile`;
+  - `name`: what it is here, 80 characters at most (for `profile`, the entry's name);
+  - `status`: `changed`, `not-impacted`, `already-covered` or `left-out`;
+  - `paths`: at most 5 paths from the repository's root, required for `changed`;
+  - `why`: 300 characters at most, required for `left-out`.
+- `docNotes`: at most 3 entries, each with the `file` (an instruction file that exists at
+  the base: `CLAUDE.md`, `AGENTS.md`, at any depth) and the `text` it needs, 400
+  characters at most, plain.
+
+Code's checks on `surfaces`:
+
+- A `full` build must carry one entry for each of the eight fixed kinds. A direct build
+  may leave the field out.
+- Every path of a `changed` entry must be a path the finished diff changed, compared with
+  `fold_name`. A `changed` surface with no changed file is a claim with nothing behind it:
+  the result is thrown away.
+- A path is checked as text and against git's list of changed paths. It is never opened.
+
+On the row, the `build` record gains `method`, `agents` (the count per role, from the
+stream), `reviewedLast`, `surfaces` (kind, name and status of each, and `why` for a
+`left-out` one, cut to 200 characters) and `docNotes`. The full entries stay in the run's
+folder (`build.json`), where the review's input is built from. A row that carries any of
+these moves the file to schema version 6, so an older plugin reports an unsupported
+version, not a damaged file.
+
+## The factory's review
+
+Unchanged: a fresh context, read-only, in a new checkout in which nothing runs, on the
+model the config names. What changes:
+
+- **Its input gains** the build's `surfaces` in full, its `docNotes`, its `method`,
+  `agents` and `reviewedLast`.
+- **Its prompt gains a step, "Is it finished?".** Go through the surfaces. For each
+  `changed` one, find it in the change and follow it end to end: a value that is computed
+  is shown or used somewhere, a setting can be set, a stored field has a reader, a rule
+  stated in several places is changed in all of them. Look for a surface the build did not
+  list. A `left-out` surface is unfinished unless the brief's "not in scope" names it.
+- **Its answer gains `unfinished`**: at most 10 texts, 300 characters each, each naming
+  one thing the item needs that the change does not deliver.
+- **Code refuses a `pass` whose `unfinished` is not empty.** With anything in it the
+  verdict must be `changes` (the builder can finish it) or `escalate` (a person must
+  decide). A `changes` verdict may now rest on `unfinished` alone, without a `blocker`
+  finding.
+- **Doc notes.** When the change adds something the project's instruction file lists by
+  rule and `docNotes` is empty, that is a `should` finding.
+
+The review still does not see the build's spec or plan. It judges the change, not the
+build's account of it.
+
+## Notes for the instruction files
+
+- The pull request's body gains a section "For you to add" with each note: the file's
+  path and the text, through `factory_merge.safe`.
+- The tab's pull-request row and `factory pr` show the same.
+- A pull request with a note is not held back by it: the note is the operator's to apply,
+  before or after the merge.
+- Nothing writes the instruction files. Sub-project 6's docs stage will read `docNotes`
+  from the row.
+
+## Going back to build
+
+Today every attempt starts from the remote's base. With this change:
+
+- **A return with evidence continues.** When an item comes back to `build` from `verify`,
+  from `review` or from the operator's send-back, and the last build's commit
+  (`build.head`) is still in the main repository, and the remote base's tip is still
+  `build.base`, prepare makes a new copy that holds the base and that one commit, on the
+  item's branch. The input says so (`continues: true`) and carries the evidence as today.
+- **The prompt's fix path.** A direct build fixes what the evidence shows. A `full` build
+  does the same through its roles: an `implementer` for each fix, a `reviewer` after it, a
+  whole-change `reviewer` at the end, then the verification commands. It does not write a
+  new spec unless the evidence says the approach is wrong.
+- **Otherwise it starts from the base**, as today: when the base moved, when the evidence
+  is a conflict, when the commit is gone, and on every retry after a failed attempt (a
+  time-out, a thrown-away result). A used copy is never used again.
+- **Validate is unchanged.** It squashes everything since the base into the launcher's one
+  commit and records the facts from the finished diff, so the pull request still holds one
+  commit and the gates still read the whole change.
+
+Why this is safe: the copy is new, made by code, with no remote. What it holds beyond the
+base is a commit the launcher itself made from a tree that passed every check on a
+finished branch (no protected path, no link out, no settings file, no instruction file).
+A commit carries no hook and no git configuration.
+
+## Config
+
+```
+stages.build.byComplexity.simple    {method "direct", model "sonnet", maxTurns 150, maxBudgetUsd 6,  timeoutSeconds 2700}
+stages.build.byComplexity.moderate  {method "full",   model "opus",   maxTurns 250, maxBudgetUsd 30, timeoutSeconds 7200}
+stages.build.byComplexity.complex   {method "full",   model "fable",  maxTurns 400, maxBudgetUsd 80, timeoutSeconds 10800}
+```
+
+- `method` is optional in a config written before this release; a level without it takes
+  the default above. Every other key keeps its meaning. `maxTurns` bounds the run's own
+  turns; the roles' turn limits are constants in code.
+- A config that already holds its own limits keeps them. The pilot's config holds 15
+  dollars for `moderate`: raising it is a change to that project's config, made with the
+  operator, not by the upgrade.
+- `factory doctor` gains nothing. The roles need no program a build does not already
+  need.
+
+## Engine and runner changes
+
+- `factory_runner`: `build_argv` passes `--agents` when the spec names `agentsFile`; the
+  reader keeps the `task_started` facts and counts `result` lines; `EXTRA_ENV` allows the
+  two switches. Still one `Popen`, two callers.
+- `factory_build`: the method by level; the roles file; the two schema fields and their
+  checks; the checks from the stream; the continued copy in `build_prepare`; `build.json`
+  and the row's new keys; `settings` gains the `Agent(<type>)` deny rules for a `full`
+  build.
+- `factory_hooks/no_push.py`: the `Agent` rule.
+- `factory_review`: the input's new fields, the `unfinished` field and its rule.
+- `factory_merge`: the "For you to add" section; `pulls` sends the notes.
+- `core`: the new keys of the `build` record, schema version 6.
+- `editor.html`: the notes and the left-out surfaces on the pull-request row and the
+  build's card, through pure helpers with sentinels.
+- `tests/fixtures/build_sandbox/`: the kit gains the sub-agent steps measured above, and
+  `settings.measured.json` moves with the settings only after a real kit run on the final
+  code.
+
+## Proof
+
+Before the release notes say a factory build matches a manual one:
+
+1. Three items of the pilot project, chosen with the maintainer: the item already
+   compared, and two more at `moderate` or `complex`.
+2. Each is built by the factory (`full` method, build mode `report`, nothing pushed) and
+   by a headless run of the `pr-from-backlog` process in a scratch copy, from the same
+   commit.
+3. Two reviewers per item, not told which is which, labels swapped between them, with the
+   same brief as on 2026-12-23: run the checks, probe both, score seven dimensions, name
+   the one to merge.
+4. **The bar:** on at least two of the three items both reviewers choose the factory's
+   build or call the two equal, and on none does a reviewer find a blocking defect in the
+   factory's build that the manual one lacks.
+5. Missing the bar is a finding, not a failure to hide: what the reviewers name goes into
+   the prompts or the checks, and the comparison for that item is run again.
+
+The cost, the time and the count of sub-agents of every build are recorded beside the
+scores.
+
+## Testing
+
+- Every prompt is tied to its schema and its roles by a test, as the other stages' are:
+  `build_full.md` names every field, every role and every checklist kind; each role's
+  prompt holds the build's rules.
+- The stream checks get fixtures cut from the four measured streams: a build with a fifth
+  agent type, a backgrounded agent, a depth of 2, two `result` lines, two model families,
+  no `architect`, no `reviewer`.
+- The hook: the `Agent` rule, with the role names pinned equal to the code's.
+- The continued copy: made from the base and one commit, no remote, refused when the base
+  moved or the commit is gone, never from a used copy.
+- The review: a `pass` with `unfinished` refused; `changes` on `unfinished` alone
+  accepted.
+- The isolation test walks one `full` item through build (a fake runner that plays the
+  roles), verify, review, a push and a merge, with another session's files present.
+- No test starts a real run. The real runs are the kit and the proof.
+
+## Not yet measured
+
+- The cost, the length and the blocked rate of a `full` build on `opus` and on `fable`.
+- Whether `--max-budget-usd` stops a run inside a sub-agent.
+- Several `explorer` agents in one turn under the background switch.
+- A `full` build under the launchd job.
+- The roles on a later Claude Code: the switches and the stream's `task_started` line are
+  re-measured with the kit when `MEASURED_CLI` moves.
