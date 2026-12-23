@@ -966,13 +966,14 @@ for (const notStale of [null, "", 7, { a: 1 }]) {
   assert.equal(c.groomAgainNote, null);
   assert.equal(c.stale, null);
 }
-// A split that is out of date gets it too (no Accept there).
+// A split that is out of date gets it too (its parts cannot be used: no Accept there).
 const staleSplit = fxReviewCard(reviewEntry({ triage: undefined, stale: "the item changed",
   groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: [] } } }));
 assert.equal(staleSplit.actions.accept, false);
 assert.equal(staleSplit.actions.groomAgain, true);
 
-// A split: no Accept, the parts are shown, the operator splits by hand.
+// A split: one Accept carries it out. No route and no box; the parts are shown, and the
+// groom's own notes line is not (Accept writes its own lines).
 const split = fxReviewCard(reviewEntry({ id: "BL-008", name: "Do two things", triage: undefined,
   groom: { at: "2026-12-17T08:00:00Z", run: "r3", verdict: "split", applied: false,
     summary: "Two behaviours.", evidence: [],
@@ -980,26 +981,53 @@ const split = fxReviewCard(reviewEntry({ id: "BL-008", name: "Do two things", tr
       parts: [{ name: "Thing one", description: "The first." }, { name: "Thing two", description: "The second." }] } },
   review: { since: "x", reasons: ["groom-split"] } }));
 assert.equal(split.verdict, "split");
-assert.deepEqual(split.actions, { accept: false, route: false, withoutGroom: false, sendBack: true, remove: true,
+assert.deepEqual(split.actions, { accept: true, route: false, withoutGroom: false, sendBack: true, remove: true,
   groomAgain: false });
-assert.equal(split.acceptNote, "The groom proposes a split. Split BL-008 by hand in the Backlog tab, " +
-  "then Send back or Remove it here.");
+assert.equal(split.acceptText, "Accept: split into 2 items");
+assert.equal(split.acceptNote, "Accept creates 2 new items from the parts below, with BL-008's priority " +
+  "and dependencies, and discards BL-008.");
 assert.deepEqual(split.changes, [
   { label: "Part 1", text: "Thing one\nThe first." },
   { label: "Part 2", text: "Thing two\nThe second." },
-  { label: "Notes line", text: "Groomed: two behaviours." },
 ]);
 assert.deepEqual(split.scores, []);
 assert.equal(split.route, null);
 assert.deepEqual(split.reasons, ["The groom proposes to split it."]);
-// A merge: the duplicate is named, no Accept.
+// Five parts: the count follows.
+const five = [1, 2, 3, 4, 5].map(function (n) { return { name: "Part " + n, description: "d" }; });
+const split5 = fxReviewCard(reviewEntry({ triage: undefined,
+  groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: five } } }));
+assert.equal(split5.acceptText, "Accept: split into 5 items");
+assert.equal(split5.actions.accept, true);
+// Parts the server would refuse: no Accept, and the note says why and what is left.
+for (const parts of [[], [five[0]], five.concat([five[0]]), [five[0], { name: "x" }],
+                     [five[0], { name: "", description: "d" }], [five[0], null], "two", undefined]) {
+  const c = fxReviewCard(reviewEntry({ triage: undefined,
+    groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: parts } } }));
+  assert.equal(c.actions.accept, false, JSON.stringify(parts));
+  assert.equal(c.acceptText, "Accept");
+  assert.equal(c.acceptNote, "The groom's parts cannot be used. Send it back or remove it.");
+}
+// A merge: one Accept carries it out; the duplicate is named.
 const merge = fxReviewCard(reviewEntry({ triage: undefined,
   groom: { verdict: "merge", summary: "Same as BL-002.", evidence: [], applied: false,
     pending: { notes: "n", duplicateOf: "BL-002" } }, review: { since: "x", reasons: ["groom-merge"] } }));
-assert.equal(merge.actions.accept, false);
-assert.equal(merge.acceptNote, "The groom proposes a merge. Merge BL-007 into BL-002 by hand in the " +
-  "Backlog tab, then Send back or Remove it here.");
-assert.deepEqual(merge.changes[0], { label: "Duplicate of", text: "BL-002" });
+assert.deepEqual(merge.actions, { accept: true, route: false, withoutGroom: false, sendBack: true, remove: true,
+  groomAgain: false });
+assert.equal(merge.acceptText, "Accept: merge into BL-002");
+assert.equal(merge.acceptNote, "Accept discards BL-007 and notes it on BL-002. Items that depend on BL-007 " +
+  "will depend on BL-002.");
+assert.deepEqual(merge.changes, [{ label: "Duplicate of", text: "BL-002" }]);
+assert.equal(merge.route, null);
+// A merge that names no duplicate: no Accept.
+for (const dup of [undefined, "", 7, { a: 1 }]) {
+  const c = fxReviewCard(reviewEntry({ triage: undefined,
+    groom: { verdict: "merge", summary: "s", evidence: [], pending: { duplicateOf: dup } } }));
+  assert.equal(c.actions.accept, false, String(dup));
+  assert.equal(c.acceptNote, "The groom names no item it duplicates. Send it back or remove it.");
+}
+// Every other card's Accept is plain "Accept".
+assert.equal(full.acceptText, "Accept");
 // A done: Accept with no route and no box; the commit is shown.
 const done = fxReviewCard(reviewEntry({ triage: undefined,
   groom: { verdict: "done", summary: "Shipped already.", evidence: [], applied: false,

@@ -49,7 +49,8 @@ Routes:
                                    when the item has moved since; stale true says
                                    the card was sent back as out of date); the
                                    status, plus settled: {item, action, stage,
-                                   route, status}
+                                   route, status, and split (the new ids) or
+                                   mergedInto when an accept carried one out}
   POST   /api/factory/decide    -> the operator answers a decision, disputes an
                                    assumption or says Continue (body: {id, since,
                                    and one of: decision with option or text;
@@ -678,6 +679,9 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 status = self._factory_status()
                 status["settled"] = {k: result[k]
                                      for k in ("item", "action", "stage", "route", "status")}
+                # A split's new ids, a merge's target: the tab says what was done.
+                status["settled"].update({k: result[k] for k in ("split", "mergedInto")
+                                          if k in result})
                 self._send_json(200, status)
             except factory_intake.Changed as e:
                 self._send_json(409, {"error": str(e)})

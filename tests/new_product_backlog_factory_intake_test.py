@@ -825,13 +825,14 @@ class Review(Backlog):
     def waiting(self, verdict="stands", pending=None, applied=False, triage="default",
                 reasons=("groom-report", "triage-report"), stage="decide", deps=None,
                 groom_at="2026-12-10T10:00:00Z", paths=("src/app.py",), head=None,
-                name="Export the report"):
+                name="Export the report", priority="medium", dnbb=None):
         """An item at `stage` with a groom record whose basis is the row as
         it stands, a triage record and a review record."""
         data = self.data()
         item = core.add_item(data, name=name,
                              description="Export the weekly report.",
-                             notes="Asked for by sales.", dependencies=deps or [])
+                             notes="Asked for by sales.", dependencies=deps or [],
+                             priority=priority, do_not_build_before=dnbb)
         mine, near = stages.basis_hashes(item, data)
         groom = {"at": groom_at, "run": "r-groom", "verdict": verdict,
                  "summary": "Still needed.", "evidence": [], "applied": applied,
@@ -1173,17 +1174,6 @@ class AcceptTest(Review):
         self.assertEqual(result["stage"], None)
         self.assertEqual(result["line"], f"factory: {a} accepted, discarded, left the factory")
 
-    def test_split_and_merge_are_carried_out_by_hand(self):
-        for verdict, extra in (("split", {"parts": [{"name": "A", "description": "a"},
-                                                    {"name": "B", "description": "b"}]}),
-                               ("merge", {"duplicateOf": "BL-002"})):
-            with self.subTest(verdict=verdict):
-                a = self.waiting(verdict=verdict, triage=None, paths=(),
-                                 reasons=(f"groom-{verdict}",),
-                                 pending=dict({"notes": NOTE_LINE}, **extra))
-                self.refused(a, "accept", f"{a}: a {verdict} proposal is carried out by hand; "
-                                          "send it back or remove it")
-
     def test_a_done_or_retire_takes_no_route_and_needs_its_changes(self):
         a = self.waiting(verdict="retire", triage=None, reasons=("groom-retire",), paths=(),
                          pending={"notes": NOTE_LINE, "status": "discarded"})
@@ -1276,6 +1266,290 @@ class AcceptTest(Review):
         factory.stop(self.path, "cli", NOW)
         self.review(a, "accept")
         self.assertEqual(self.item(a)["factory"]["stage"], "build")
+
+
+PARTS = [{"name": "Export the report as CSV", "description": "The CSV half."},
+         {"name": "Email the report", "description": "The email half."}]
+ACCEPT_DAY = "2026-12-14"           # NOW's day: the day the Accept carries the verdict out
+
+
+class OneClickTest(Review):
+    """Accept on a split or merge card carries the verdict out, in one save."""
+
+    def setUp(self):
+        super().setUp()
+        self._machine = os.environ.get("BACKLOG_FACTORY_MACHINE_DIR")
+        os.environ["BACKLOG_FACTORY_MACHINE_DIR"] = str(self.root / "machine")
+
+    def tearDown(self):
+        if self._machine is None:
+            os.environ.pop("BACKLOG_FACTORY_MACHINE_DIR", None)
+        else:
+            os.environ["BACKLOG_FACTORY_MACHINE_DIR"] = self._machine
+        super().tearDown()
+
+    def split_card(self, parts=None, **kw):
+        pending = {"notes": NOTE_LINE, "parts": copy.deepcopy(PARTS if parts is None else parts)}
+        return self.waiting(verdict="split", triage=None, paths=(), reasons=("groom-split",),
+                            pending=pending, **kw)
+
+    def merge_card(self, target, **kw):
+        return self.waiting(verdict="merge", triage=None, paths=(), reasons=("groom-merge",),
+                            pending={"notes": NOTE_LINE, "duplicateOf": target}, **kw)
+
+    def depend(self, item_id, deps):
+        data = self.data()
+        core.edit_item(data, item_id, dependencies=list(deps))
+        core.save(self.path, data)
+
+    def event_fields(self):
+        [event] = self.settled()
+        return {k: v for k, v in event.items() if k != "ts"}
+
+    # ------------------------------------------------------------- split ----
+
+    def test_a_split_creates_the_parts_and_discards_the_item(self):
+        a = self.split_card(deps=[self.b], priority="high", dnbb="2027-01-15")
+        d = self.add("Report on the exports", deps=[a])
+        e = self.add("Archive the exports", deps=[self.c, a])
+        before = intake.in_factory(self.data())
+        result = self.review(a, "accept")
+        p1, p2 = f"BL-{int(d[3:]) + 2:03d}", f"BL-{int(d[3:]) + 3:03d}"
+        self.assertEqual(result, {"item": a, "action": "accept", "stage": None, "route": None,
+                                  "status": "discarded", "summary": f"split into {p1}, {p2}",
+                                  "line": f"factory: {a} split into {p1} and {p2}",
+                                  "split": [p1, p2]})
+        data = self.data()
+        for part_id, part in zip((p1, p2), PARTS):
+            row = core.get_item(data, part_id)
+            self.assertEqual(
+                {k: row[k] for k in ("name", "description", "status", "priority",
+                                     "dependencies", "doNotBuildBefore", "artifacts", "notes")},
+                {"name": part["name"], "description": part["description"], "status": "new",
+                 "priority": "high", "dependencies": [self.b], "doNotBuildBefore": "2027-01-15",
+                 "artifacts": [],
+                 "notes": f"Split from {a} by the factory's groom on {ACCEPT_DAY}."})
+            self.assertNotIn("factory", row)
+        # Every other item that depended on the original depends on every part, in place.
+        self.assertEqual(core.get_item(data, d)["dependencies"], [p1, p2])
+        self.assertEqual(core.get_item(data, e)["dependencies"], [self.c, p1, p2])
+        original = core.get_item(data, a)
+        self.assertEqual(original["status"], "discarded")
+        self.assertEqual(original["notes"],
+                         f"Asked for by sales.\nSplit into {p1} and {p2} by the factory's groom "
+                         f"on {ACCEPT_DAY}: Still needed.")
+        self.assertEqual(original["dependencies"], [self.b])
+        self.assertNotIn("factory", original)
+        self.assertEqual(intake.in_factory(data), before - 1)      # its place is freed
+        self.assertEqual(store.load_groomed(self.path), {})        # discarded: nothing kept
+        self.assertEqual(self.event_fields(), {
+            "type": "review-settled", "item": a, "action": "accept", "by": "cli",
+            "groomVerdict": "split", "groomApplied": True, "agreed": True, "split": [p1, p2]})
+
+    def test_five_parts_and_parts_at_the_length_limits(self):
+        parts = [{"name": f"Part {n} " + "n" * (stages.NAME_MAX - 7),
+                  "description": "d" * stages.PART_DESCRIPTION_MAX} for n in range(1, 6)]
+        a = self.split_card(parts=parts)
+        result = self.review(a, "accept")
+        self.assertEqual(len(result["split"]), 5)
+        first = int(a[3:]) + 1
+        self.assertEqual(result["split"], [f"BL-{first + n:03d}" for n in range(5)])
+        self.assertEqual(result["line"], f"factory: {a} split into "
+                         + ", ".join(result["split"][:4]) + " and " + result["split"][4])
+        for part_id, part in zip(result["split"], parts):
+            row = self.item(part_id)
+            self.assertEqual((row["name"], row["description"]), (part["name"], part["description"]))
+            self.assertEqual(len(row["name"]), stages.NAME_MAX)
+        self.assertIn("Split into " + ", ".join(result["split"][:4]) + " and "
+                      + result["split"][4] + " by the factory's groom", self.item(a)["notes"])
+
+    def test_a_part_cannot_plant_a_factory_brief(self):
+        a = self.split_card(parts=[{"name": "One", "description": "First.\n\n" + PLANTED},
+                                   {"name": "Two", "description": "Second."}])
+        result = self.review(a, "accept")
+        self.assertEqual(self.item(result["split"][0])["description"], "First.")
+
+    def test_a_split_or_merge_still_waits_for_the_operator_in_groom_mode_on(self):
+        self.cfg["stages"]["groom"]["mode"] = "on"
+        for verdict in ("split", "merge"):
+            with self.subTest(verdict=verdict):
+                placed = stages.place_after_groom(
+                    {"status": "new", "factory": {"groom": {"verdict": verdict}}}, self.cfg, NOW)
+                self.assertEqual(placed["stage"], "decide")
+                self.assertEqual(placed["factory"]["review"]["reasons"], [f"groom-{verdict}"])
+
+    def test_a_split_is_refused_when_its_parts_cannot_be_used(self):
+        for parts in ([PARTS[0]], PARTS * 3, [PARTS[0], {"name": "x"}],
+                      [PARTS[0], {"name": "two\nlines", "description": "d"}], "two items"):
+            with self.subTest(parts=parts):
+                a = self.split_card(parts=parts)
+                self.refused(a, "accept", f"{a}: the groom's parts cannot be used (parts")
+                self.refused(a, "accept", "send it back or remove it")
+        a = self.waiting(verdict="split", triage=None, paths=(), reasons=("groom-split",),
+                         pending={"notes": NOTE_LINE})
+        self.refused(a, "accept", f"{a}: the groom's parts cannot be used (parts: must be 2 "
+                                  "to 5 proposed items); send it back or remove it")
+
+    def test_a_split_of_an_item_changed_since_its_groom_is_refused(self):
+        for change in ({"name": "Export the report twice"},
+                       {"description": "Export the monthly report."},
+                       {"dependencies": ["BL-001"]}, {"do_not_build_before": "2027-02-01"}):
+            with self.subTest(change=change):
+                a = self.split_card()
+                data = self.data()
+                core.edit_item(data, a, **change)
+                core.save(self.path, data)
+                self.refused(a, "accept", f"{a}: it changed since it was groomed; send it back "
+                                          "to be groomed again")
+        # Notes and priority are not what the groom read: they do not refuse it.
+        a = self.split_card()
+        data = self.data()
+        core.edit_item(data, a, notes="A later note.", priority="low")
+        core.save(self.path, data)
+        result = self.review(a, "accept")
+        self.assertEqual([self.item(p)["priority"] for p in result["split"]], ["low", "low"])
+
+    def test_a_split_takes_no_route_and_needs_its_groom(self):
+        a = self.split_card()
+        self.refused(a, "accept", f"{a}: a route does not apply to a split verdict",
+                     route="operator-merges")
+        self.refused(a, "accept", f"{a}: without its groom changes a split verdict leaves "
+                                  "nothing to accept; send it back or remove it", groom=False)
+
+    def test_a_split_or_merge_of_an_item_no_longer_open_is_refused(self):
+        a = self.split_card()
+        m = self.merge_card(self.b)
+        for item_id in (a, m):
+            for status in ("shipped", "discarded"):
+                with self.subTest(item=item_id, status=status):
+                    self.close(item_id, status)
+                    self.refused(item_id, "accept", f"{item_id} is already {status}")
+        self.assertEqual(len(self.data()["items"]), 4)                 # no part was made
+
+    def test_send_back_and_remove_of_a_split_card_work_as_before(self):
+        a, b = self.split_card(), self.split_card()
+        self.review(a, "send-back", note="Keep it whole.")
+        self.assertEqual(self.item(a)["factory"]["stage"], "groom")
+        self.review(b, "remove")
+        self.assertNotIn("factory", self.item(b))
+        self.assertEqual(self.item(b)["status"], "new")
+        self.assertEqual(len(self.data()["items"]), 4)
+
+    # ------------------------------------------------------------- merge ----
+
+    def test_a_merge_discards_the_item_and_notes_it_on_the_target(self):
+        target = self.add("Export every report", priority="high", deps=[self.c], stage="build",
+                          groom=dict(GROOM))
+        before_target = self.item(target)
+        a = self.merge_card(target, deps=[self.b])
+        d = self.add("Report on the exports", deps=[a])
+        e = self.add("Archive the exports", deps=[a, target, self.c])
+        result = self.review(a, "accept")
+        self.assertEqual(result, {"item": a, "action": "accept", "stage": None, "route": None,
+                                  "status": "discarded", "summary": f"merged into {target}",
+                                  "line": f"factory: {a} merged into {target}",
+                                  "mergedInto": target})
+        merged = self.item(a)
+        self.assertEqual(merged["status"], "discarded")
+        self.assertEqual(merged["notes"], f"Asked for by sales.\nMerged into {target} by the "
+                                          f"factory's groom on {ACCEPT_DAY}: Still needed.")
+        self.assertNotIn("factory", merged)
+        self.assertEqual(merged["dependencies"], [self.b])
+        after_target = self.item(target)
+        self.assertEqual(after_target["notes"], f"Also covers {a} (Export the report), merged "
+                                                f"into it on {ACCEPT_DAY}.")
+        for key in ("name", "description", "priority", "dependencies", "status",
+                    "doNotBuildBefore", "artifacts", "factory"):
+            self.assertEqual(after_target[key], before_target[key], key)   # the item's own deps
+        self.assertEqual(self.item(d)["dependencies"], [target])
+        self.assertEqual(self.item(e)["dependencies"], [target, self.c])   # no duplicate
+        self.assertEqual(self.event_fields(), {
+            "type": "review-settled", "item": a, "action": "accept", "by": "cli",
+            "groomVerdict": "merge", "groomApplied": True, "agreed": True, "mergedInto": target})
+
+    def test_a_target_that_depended_on_the_merged_item_does_not_depend_on_itself(self):
+        target = self.add("Export every report")
+        a = self.merge_card(target)
+        self.depend(target, [self.b, a])
+        self.review(a, "accept")
+        self.assertEqual(self.item(target)["dependencies"], [self.b])
+
+    def test_a_target_no_longer_open_is_refused(self):
+        for status in ("discarded", "shipped"):
+            with self.subTest(status=status):
+                target = self.add("Export every report")
+                a = self.merge_card(target)
+                self.close(target, status)              # after the groom
+                self.refused(a, "accept", f"{a}: {target} is no longer open: send this item "
+                                          "back to be groomed again, or remove it")
+        target = self.add("Export every report")
+        a = self.merge_card(target)
+        data = self.data()
+        core.remove_item(data, target)
+        core.save(self.path, data)
+        self.refused(a, "accept", f"{target} is no longer open: send this item back to be "
+                                  "groomed again, or remove it")
+
+    def test_a_merge_into_itself_or_into_nothing_is_refused(self):
+        a = self.merge_card(self.b)
+        data = self.data()
+        obj = core.get_item(data, a)["factory"]
+        obj["groom"]["pending"]["duplicateOf"] = a
+        core.set_factory(data, a, obj)
+        core.save(self.path, data)
+        self.refused(a, "accept", f"{a}: the groom named the item itself as its duplicate; "
+                                  "send it back or remove it")
+        for damaged in (None, 7, "twelve"):
+            with self.subTest(duplicateOf=damaged):
+                b = self.merge_card(self.b)
+                data = self.data()
+                obj = core.get_item(data, b)["factory"]
+                obj["groom"]["pending"]["duplicateOf"] = damaged
+                core.set_factory(data, b, obj)
+                core.save(self.path, data)
+                self.refused(b, "accept", f"{b}: the groom record is damaged (duplicateOf is "
+                                          "not an item id); send it back or remove it")
+
+    def test_a_merge_takes_no_route_and_needs_its_groom(self):
+        a = self.merge_card(self.b)
+        self.refused(a, "accept", f"{a}: a route does not apply to a merge verdict",
+                     route="hands-off")
+        self.refused(a, "accept", f"{a}: without its groom changes a merge verdict leaves "
+                                  "nothing to accept", groom=False)
+
+    def test_a_merge_core_refuses_writes_nothing_and_says_why(self):
+        # The target depends on an item that depends on the merged one: the
+        # dependency moved to the target would make a cycle, which core refuses.
+        x = self.add("Prepare the export")
+        target = self.add("Export every report", deps=[x])
+        a = self.merge_card(target)
+        self.depend(x, [a])
+        self.refused(a, "accept", f"{a}: the merge cannot be carried out (cannot edit item:")
+        self.refused(a, "accept", "dependency cycle involving")
+        self.refused(a, "accept", "send it back or remove it")
+
+    def test_the_target_in_the_factory_is_not_marked_changed_by_its_notes_line(self):
+        # Notes are not in the groom's hashes: the target's card stays as it was.
+        target = self.waiting(name="Export every report")
+        a = self.merge_card(target)
+        self.assertIsNone(intake.stale(self.item(target), self.cfg, self.data(), self.root, NOW))
+        self.review(a, "accept")
+        self.assertIsNone(intake.stale(self.item(target), self.cfg, self.data(), self.root, NOW))
+
+    def test_a_merge_saves_once_under_the_callers_lock(self):
+        a = self.merge_card(self.b)
+        saves, real = [], core.save
+
+        def save(path, data):
+            saves.append(fcntl_held(Path(path).parent))
+            real(path, data)
+
+        with core.write_lock(self.path), \
+                mock.patch.object(intake.core, "write_lock") as lock, \
+                mock.patch.object(intake.core, "save", save):
+            intake.review(self.path, a, "accept", NOW, "cli")
+        lock.assert_not_called()
+        self.assertEqual(saves, [True])
 
 
 BLOCKED = {"at": "2026-12-12T10:00:00Z", "run": "r-build", "outcome": "blocked",
@@ -2117,26 +2391,43 @@ class SharesTest(Review):
             {"type": "groomed", "verdict": "stands"},
             "not an event", {"type": "review-settled", "groomVerdict": 3},
         ]
-        # The remove of a split card is not counted: the operator carries a
-        # split out by hand, so removing the card is no disagreement.
-        self.assertEqual(intake.shares(found), {"groom": {"agreed": 2, "total": 4},
+        # The remove of a split card counts against, as for any other card:
+        # one Accept carries a split out, so removing the card is a "no".
+        self.assertEqual(intake.shares(found), {"groom": {"agreed": 2, "total": 5},
                                                 "route": {"agreed": 1, "total": 3}})
         self.assertEqual(intake.shares([]), {"groom": {"agreed": 0, "total": 0},
                                              "route": {"agreed": 0, "total": 0}})
 
-    def test_a_split_or_merge_card_sent_back_or_removed_is_not_counted(self):
+    def test_a_split_or_merge_card_counts_like_any_other(self):
+        # Accepted: the operator took the groom's verdict as given. Sent back
+        # or removed: a disagreement, as for any other card.
         for verdict in ("split", "merge"):
-            for action in ("send-back", "remove"):
-                with self.subTest(verdict=verdict, action=action):
+            with self.subTest(verdict=verdict):
+                found = [{"type": "review-settled", "action": "accept", "groomVerdict": verdict,
+                          "groomApplied": True, "agreed": True}]
+                self.assertEqual(intake.shares(found), {"groom": {"agreed": 1, "total": 1},
+                                                        "route": {"agreed": 0, "total": 0}})
+                for action in ("send-back", "remove"):
                     found = [{"type": "review-settled", "action": action,
                               "groomVerdict": verdict, "groomApplied": False}]
-                    self.assertEqual(intake.shares(found)["groom"], {"agreed": 0, "total": 0})
-        kept = [{"type": "review-settled", "action": "send-back", "groomVerdict": "stands",
-                 "groomApplied": False, "routeProposed": "hands-off"},
-                {"type": "review-settled", "action": "remove", "groomVerdict": "revise",
-                 "groomApplied": False}]
-        self.assertEqual(intake.shares(kept), {"groom": {"agreed": 0, "total": 2},
-                                               "route": {"agreed": 0, "total": 1}})
+                    self.assertEqual(intake.shares(found), {"groom": {"agreed": 0, "total": 1},
+                                                            "route": {"agreed": 0, "total": 0}})
+
+    def test_the_shares_of_split_and_merge_cards_settled_for_real(self):
+        split = self.waiting(verdict="split", triage=None, paths=(), reasons=("groom-split",),
+                             pending={"notes": NOTE_LINE, "parts": copy.deepcopy(PARTS)})
+        merged = self.waiting(verdict="merge", triage=None, paths=(), reasons=("groom-merge",),
+                              pending={"notes": NOTE_LINE, "duplicateOf": self.b})
+        sent = self.waiting(verdict="split", triage=None, paths=(), reasons=("groom-split",),
+                            pending={"notes": NOTE_LINE, "parts": copy.deepcopy(PARTS)})
+        gone = self.waiting(verdict="merge", triage=None, paths=(), reasons=("groom-merge",),
+                            pending={"notes": NOTE_LINE, "duplicateOf": self.b})
+        self.review(split, "accept")
+        self.review(merged, "accept")
+        self.review(sent, "send-back", note="Keep it whole.")
+        self.review(gone, "remove")
+        self.assertEqual(intake.shares(self.settled()), {"groom": {"agreed": 2, "total": 4},
+                                                         "route": {"agreed": 0, "total": 0}})
 
     def test_groom_again_on_an_out_of_date_card_is_not_a_disagreement(self):
         a = self.waiting()

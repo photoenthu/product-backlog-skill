@@ -1873,7 +1873,10 @@ function fxBudgetRows(budget, nowMs, probe) {
    entry carries no review (an older server sends none). Every string a model
    wrote is returned as it is: the DOM code puts it in textContent only.
    tooMany lists the questions of an item too vague to build (review reason
-   too-many-questions), whose card offers no Accept. */
+   too-many-questions), whose card offers no Accept. A split or merge card's
+   Accept carries the verdict out (acceptText says what it does, acceptNote
+   what it writes); its parts or its duplicate, when the server would refuse
+   them, leave no Accept. */
 function fxReviewCard(entry) {
   if (!entry || typeof entry !== "object") return null;
   const review = entry.review;
@@ -1947,7 +1950,9 @@ function fxReviewCard(entry) {
     out.push({ label: "Brief: how to check", text: isText(b.check) ? b.check : "not given" });
     out.push({ label: "Brief: size", text: isText(b.size) ? b.size : "not given" });
   }
-  if (isText(pending.notes)) out.push({ label: "Notes line", text: pending.notes });
+  // A split or merge writes its own lines on Accept, not the groom's notes line.
+  const oneClick = verdict === "split" || verdict === "merge";
+  if (isText(pending.notes) && !oneClick) out.push({ label: "Notes line", text: pending.notes });
 
   // "kind ref: note", a missing part left out.
   const evidence = groom && Array.isArray(groom.evidence) ? groom.evidence.filter(isObj).map(function (e) {
@@ -1981,8 +1986,17 @@ function fxReviewCard(entry) {
     }
   }
 
-  const byHand = verdict === "split" || verdict === "merge";
-  const noRoute = verdict === "done" || verdict === "retire";
+  // The parts the server accepts: 2 to 5, each a one-line name of 1 to 200 characters
+  // and a description of 1 to 2000 (factory_stages._parts_problems).
+  const parts = Array.isArray(pending.parts) && pending.parts.length >= 2 && pending.parts.length <= 5 &&
+    pending.parts.every(function (p) {
+      return isObj(p) && Object.keys(p).length === 2 && isText(p.name) && p.name.trim() !== "" &&
+        p.name.length <= 200 &&
+        p.name.indexOf("\n") < 0 && isText(p.description) && p.description.trim() !== "" &&
+        p.description.length <= 2000;
+    }) ? pending.parts : null;
+  const target = isText(pending.duplicateOf) ? pending.duplicateOf : null;
+  const noRoute = verdict === "done" || verdict === "retire" || oneClick;
   // Too vague a second time: the exits are Send back and Remove (the server refuses Accept).
   const tooVague = texts(review.reasons).indexOf("too-many-questions") >= 0;
   // A build that stopped on a question: the exits are the same two (the server refuses Accept).
@@ -1995,19 +2009,26 @@ function fxReviewCard(entry) {
   } else if (blocked) {
     acceptNote = "The build of " + id + " stopped on a question. " +
       "Send it back with a note that answers it, or remove it.";
-  } else if (verdict === "split") {
-    acceptNote = "The groom proposes a split. Split " + id + " by hand in the Backlog tab, " +
-      "then Send back or Remove it here.";
-  } else if (verdict === "merge") {
-    acceptNote = "The groom proposes a merge. Merge " + id +
-      (isText(pending.duplicateOf) ? " into " + pending.duplicateOf : "") +
-      " by hand in the Backlog tab, then Send back or Remove it here.";
+  } else if (verdict === "split" && !parts) {
+    acceptNote = "The groom's parts cannot be used. Send it back or remove it.";
+  } else if (verdict === "merge" && !target) {
+    acceptNote = "The groom names no item it duplicates. Send it back or remove it.";
   } else if (!groom) {
     acceptNote = id + " has no groom record to accept. Send it back or remove it.";
   } else if (!noRoute && !triage) {
     acceptNote = id + " has no triage record to accept. Send it back or remove it.";
   }
   const accept = acceptNote === null;
+  let acceptText = "Accept";
+  if (accept && verdict === "split") {
+    acceptText = "Accept: split into " + parts.length + " items";
+    acceptNote = "Accept creates " + parts.length + " new items from the parts below, with " + id +
+      "'s priority and dependencies, and discards " + id + ".";
+  } else if (accept && verdict === "merge") {
+    acceptText = "Accept: merge into " + target;
+    acceptNote = "Accept discards " + id + " and notes it on " + target + ". Items that depend on " +
+      id + " will depend on " + target + ".";
+  }
   const routed = accept && !noRoute;
   let route = null;
   if (routed) {
@@ -2042,8 +2063,9 @@ function fxReviewCard(entry) {
     // What "Groom again" sends: the note a stale row sends for the same signal.
     groomAgainNote: stale ? ("Groom again: " + stale).slice(0, 500) : null,
     acceptNote: acceptNote,
+    acceptText: acceptText,
     tooMany: tooVague ? texts(questions.tooMany) : [],
-    actions: { accept: accept, route: routed, withoutGroom: routed && hasPending && !byHand,
+    actions: { accept: accept, route: routed, withoutGroom: routed && hasPending,
                sendBack: true, remove: true, groomAgain: !!stale },
   };
 }
@@ -4141,6 +4163,12 @@ function fxSettledText(settled, id) {
     return settled.line.replace(/^factory: /, "") + ".";
   }
   const who = settled.item || id;
+  if (Array.isArray(settled.split) && settled.split.length) {
+    return who + ": split into " + settled.split.join(", ") + ".";
+  }
+  if (typeof settled.mergedInto === "string" && settled.mergedInto) {
+    return who + ": merged into " + settled.mergedInto + ".";
+  }
   if (settled.action === "accept") {
     return who + ": accepted" + (settled.route ? ", route " + settled.route : "") +
       (settled.stage ? ", now at " + settled.stage : ", left the factory") + ".";
@@ -4364,12 +4392,12 @@ function fxReviewCardEl(card, blocked) {
         }
         if (box && box.checked) body.groom = false;
         fxReview(body, ui);
-      } }, "Accept");
+      } }, card.acceptText || "Accept");
     ui.controls.push(acceptBtn);
     accept.push(acceptBtn);
-  } else if (card.acceptNote) {
-    accept.push(h("div", { class: "fx-detail fx-accept-note" }, card.acceptNote));
   }
+  // Why there is no Accept, or what a split's or merge's Accept writes.
+  if (card.acceptNote) accept.push(h("div", { class: "fx-detail fx-accept-note" }, card.acceptNote));
 
   const note = fxNoteField(card.id, "Note for sending " + card.id + " back");
   const sendBack = h("button", { class: "btn small", type: "button", "data-action": "send-back",

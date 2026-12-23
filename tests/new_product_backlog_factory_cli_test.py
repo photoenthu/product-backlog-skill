@@ -681,6 +681,65 @@ class FactoryReviewCliTest(_Cli):
         self.assertEqual((event["type"], event["by"], event["agreed"]),
                          ("review-settled", "cli", False))
 
+    def one_click_card(self, verdict, pending):
+        """An item at decide with a split or merge groom record, as the groom
+        leaves it: no triage record."""
+        item_id = self.add("Export and email the report")
+        data = core.load(self.path)
+        mine, near = factory_stages.basis_hashes(core.get_item(data, item_id), data)
+        core.set_factory(data, item_id, {
+            "stage": "decide", "stageSince": "2026-12-10T11:00:00Z", "attempts": {},
+            "groom": {"at": "2026-12-10T10:00:00Z", "run": "r-g", "verdict": verdict,
+                      "summary": "Two things\nin one.", "applied": False,
+                      "pending": dict({"notes": "Groomed by the factory."}, **pending),
+                      "basis": {"item": mine, "neighbours": near, "head": None, "paths": []}},
+            "review": {"since": "2026-12-10T11:00:00Z", "reasons": [f"groom-{verdict}"]}})
+        core.save(self.path, data)
+        return item_id
+
+    def test_accept_carries_out_a_split(self):
+        a = self.one_click_card("split", {"parts": [
+            {"name": "Export the report", "description": "The export."},
+            {"name": "Email the report", "description": "The email."}]})
+        n = int(a[3:])
+        p1, p2 = f"BL-{n + 1:03d}", f"BL-{n + 2:03d}"
+        with mock.patch.object(factory, "_commit") as commit:
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                code = backlog.main(["factory", "review", str(self.path), a, "--accept"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), f"{a}: split into {p1}, {p2}\n")
+        self.assertEqual(commit.call_args[0][1], [f"factory: {a} split into {p1} and {p2}"])
+        self.assertEqual(self.row(a)["status"], "discarded")
+        self.assertIn(f"Split into {p1} and {p2} by the factory's groom on ",
+                      self.row(a)["notes"])
+        self.assertTrue(self.row(a)["notes"].endswith(": Two things in one."))
+        self.assertEqual([self.row(p)["name"] for p in (p1, p2)],
+                         ["Export the report", "Email the report"])
+
+    def test_accept_carries_out_a_merge(self):
+        target = self.add("Export every report")
+        a = self.one_click_card("merge", {"duplicateOf": target})
+        self.assertEqual(self.ok("review", a, "--accept").strip(),
+                         f"{a}: merged into {target}")
+        self.assertEqual(self.row(a)["status"], "discarded")
+        self.assertIn(f"Also covers {a} (Export and email the report), merged into it on ",
+                      self.row(target)["notes"])
+        event = self.status()["recent"][0]
+        self.assertEqual((event["type"], event["mergedInto"]), ("review-settled", target))
+
+    def test_a_merge_into_an_item_no_longer_open_is_one_error_line(self):
+        target = self.add("Export every report")
+        a = self.one_click_card("merge", {"duplicateOf": target})
+        r = _run("edit", str(self.path), target, "--status", "shipped", env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        before = self.path.read_bytes()
+        r = self.factory("review", a, "--accept")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.strip(), f"error: {a}: {target} is no longer open: send this "
+                                           "item back to be groomed again, or remove it")
+        self.assertEqual(self.path.read_bytes(), before)
+
     def test_send_back(self):
         a = self.waiting()
         self.assertEqual(self.ok("review", a, "--send-back", "Check the columns.").strip(),

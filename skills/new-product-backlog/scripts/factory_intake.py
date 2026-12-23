@@ -11,8 +11,10 @@
   forget_closed). The file is git-ignored. A failure to read or write it is
   never an error for the caller: the item is simply groomed afresh.
 - The operator's review of an item waiting at decide: accept, send back,
-  remove (review), the "may be out of date" signal on a waiting item
-  (stale), and the two shares of settled reviews (shares).
+  remove (review); an Accept of a split or merge card carries it out (new
+  rows for the parts, or the item noted on the one it duplicates); the "may
+  be out of date" signal on a waiting item (stale), and the two shares of
+  settled reviews (shares).
 - The two counts the selection's limits apply to: what waits on the
   operator and what is in flight (waiting, in_flight, capacity).
 - The operator's removal of a door the door check no longer finds
@@ -424,7 +426,7 @@ def forget_closed(backlog_path, data: dict) -> list:
 
 REVIEW_ACTIONS = ("accept", "send-back", "remove")
 BUILD_BLOCKED = "build-blocked"     # the review reason of a build that stopped on a question
-BY_HAND = ("split", "merge")        # groom verdicts the operator carries out by hand
+ONE_CLICK = ("split", "merge")      # groom verdicts one Accept carries out (_split, _merge)
 NO_ROUTE = ("done", "retire")       # groom verdicts that end the item's way, with no route
 
 
@@ -486,7 +488,7 @@ def _proposed(obj: dict) -> dict:
     triage = obj.get("triage") if isinstance(obj.get("triage"), dict) else {}
     verdict = groom.get("verdict")
     route = triage.get("route")
-    if verdict in NO_ROUTE + BY_HAND or route not in core.ROUTES:
+    if verdict in NO_ROUTE + ONE_CLICK or route not in core.ROUTES:
         route = None
     return {"groomVerdict": verdict, "routeProposed": route}
 
@@ -502,7 +504,15 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     applied set. The route is `route`, else the triage record's; it is
     written to the triage record with confirmedBy `by`, and the item goes
     where it leads (questions or build). A done goes to done; a retire
-    leaves the factory. Split and merge are refused: they are done by hand.
+    leaves the factory. A split adds one new item per part (the original's
+    priority, dependencies and do-not-build-before date, a notes line, no
+    factory object), points every item that depended on the original at
+    every part, and discards the original; a merge discards the item, notes
+    it on the item it duplicates and points its dependents there. Both leave
+    the factory as a retire does, take no route and need the groom changes,
+    and a split is refused when the item's text changed since the groom (its
+    hash differs from the record's basis), a merge when the item it
+    duplicates is no longer open.
     An item that matched a one-way door (in the triage record, the row
     before the accept or the row after it) is never routed hands-off, and
     the door is written into the triage record. An accept that does not
@@ -536,7 +546,9 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     inside writing(): this function takes no lock. One save of the row, then
     the config (remove), then one review-settled event. Returns {item,
     action, stage (None once it left), route, status, summary, line}: the
-    caller commits or notes `line`. A wrong state or argument raises
+    caller commits or notes `line`; a split adds `split` (the new ids) and a
+    merge `mergedInto`, which the review-settled event carries too. A wrong
+    state or argument raises
     BacklogError, and nothing is written. A config that cannot be saved
     after the row was raises PartlyDone. Starts no run, and works whatever
     the factory's switch, stop file, hold or blackout window."""
@@ -574,7 +586,13 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
         fields.update(groomVerdict=done["verdict"], groomApplied=groom,
                       routeProposed=done["proposed"], routeChosen=done["route"],
                       door=done["door"], agreed=groom and done["route"] == done["proposed"])
-        if done["stage"] is None:
+        if done.get("split"):
+            summary = "split into " + ", ".join(done["split"])
+            fields["split"] = done["split"]
+        elif done.get("mergedInto"):
+            summary = f"merged into {done['mergedInto']}"
+            fields["mergedInto"] = done["mergedInto"]
+        elif done["stage"] is None:
             summary = "accepted, discarded, left the factory"
         elif done["route"] is None:
             summary = f"accepted, shipped, now at {done['stage']}"
@@ -617,9 +635,21 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
                          f"stages.select.exclude ({failed}); it may be selected again: add "
                          "it to the exclude list in the factory settings",
                          f"factory: {item_id} removed")
-    return {"item": item_id, "action": action, "stage": stage, "route": chosen,
-            "status": core.get_item(trial, item_id)["status"], "summary": summary,
-            "line": f"factory: {item_id} {summary}"}
+    out = {"item": item_id, "action": action, "stage": stage, "route": chosen,
+           "status": core.get_item(trial, item_id)["status"], "summary": summary,
+           "line": f"factory: {item_id} {summary}"}
+    if fields.get("split"):
+        out["split"] = fields["split"]
+        out["line"] = f"factory: {item_id} split into {_and(fields['split'])}"
+    elif fields.get("mergedInto"):
+        out["mergedInto"] = fields["mergedInto"]
+    return out
+
+
+def _and(ids) -> str:
+    """"BL-033 and BL-034", "BL-033, BL-034 and BL-035"."""
+    ids = list(ids)
+    return ids[0] if len(ids) == 1 else ", ".join(ids[:-1]) + " and " + ids[-1]
 
 
 def left_on_github(obj):
@@ -716,12 +746,9 @@ def _accept(data, item, cfg, now, by, route, groom, root) -> dict:
         raise core.BacklogError(f"{item_id} has no groom record to accept; send it back or "
                                 "remove it")
     verdict = record.get("verdict")
-    if verdict in BY_HAND:
-        raise core.BacklogError(f"{item_id}: a {verdict} proposal is carried out by hand; "
-                                "send it back or remove it")
     triage = obj.get("triage")
     proposed = None
-    if verdict in NO_ROUTE:
+    if verdict in NO_ROUTE + ONE_CLICK:
         if route is not None:
             raise core.BacklogError(f"{item_id}: a route does not apply to a {verdict} verdict")
         if not groom:
@@ -734,6 +761,10 @@ def _accept(data, item, cfg, now, by, route, groom, root) -> dict:
         if route is None and proposed is None:
             reasons = ", ".join(obj["review"].get("reasons") or [])
             raise core.BacklogError(f"{item_id} has no route to accept ({reasons}): choose one")
+    if verdict in ONE_CLICK:
+        carried = (_split if verdict == "split" else _merge)(data, item, record, now)
+        return dict({"stage": None, "route": None, "proposed": None, "door": None,
+                     "verdict": verdict, "lowered": False}, **carried)
     before = stages.basis_hashes(item, data)
     if groom and _rewrites(record, item) and (record.get("basis") or {}).get("item") != before[0]:
         raise core.BacklogError(
@@ -794,6 +825,122 @@ def _accept(data, item, cfg, now, by, route, groom, root) -> dict:
     core.set_factory(data, item_id, _entered(fresh, placed["stage"], placed["factory"], now))
     result["stage"] = placed["stage"]
     return result
+
+
+# ------------------------------------------------- split and merge, one click ----
+
+def _pending_of(record) -> dict:
+    pending = record.get("pending")
+    return pending if isinstance(pending, dict) else {}
+
+
+def _noted(row, line: str) -> str:
+    """The row's notes with `line` appended, as a groom's notes line is."""
+    notes = str(row.get("notes") or "").rstrip()
+    return notes + "\n" + line if notes else line
+
+
+def _repoint(data, gone: str, into: list) -> None:
+    """Every other item that depends on `gone` depends on `into` instead,
+    in place, with no duplicate and never on itself."""
+    for other in data["items"]:
+        deps = other.get("dependencies") or []
+        if other["id"] == gone or gone not in deps:
+            continue
+        moved = []
+        for dep in deps:
+            for new in (into if dep == gone else [dep]):
+                if new not in moved and new != other["id"]:
+                    moved.append(new)
+        core.edit_item(data, other["id"], dependencies=moved)
+
+
+def _carried(item_id: str, verdict: str, write) -> None:
+    """Run `write` (the edits that carry the verdict out, into the caller's
+    copy); a refusal by core becomes one sentence naming the way past it."""
+    try:
+        write()
+    except core.BacklogError as e:
+        raise core.BacklogError(f"{item_id}: the {verdict} cannot be carried out ("
+                                + " ".join(str(e).split()) + "); send it back or remove it")
+
+
+def _split(data, item, record, now) -> dict:
+    """Carry out a split in `data`: one new item per part, through core's own
+    add (ids from its counter), with the original's priority, dependencies
+    and do-not-build-before date and a notes line; the original's dependents
+    depend on every part; the original is discarded with its notes line and
+    leaves the factory, as a retire does. Refused when the parts cannot be
+    used, or when the item's text changed since the groom read it (the
+    record's basis): the parts were written from that text. Returns
+    {"split": the new ids}."""
+    item_id = item["id"]
+    parts = _pending_of(record).get("parts")
+    problems = stages._parts_problems(parts)
+    if problems:
+        raise core.BacklogError(f"{item_id}: the groom's parts cannot be used ({problems[0]}); "
+                                "send it back or remove it")
+    basis = record.get("basis") if isinstance(record.get("basis"), dict) else {}
+    if basis.get("item") != stages.basis_hashes(item, data)[0]:
+        raise core.BacklogError(f"{item_id}: it changed since it was groomed; send it back "
+                                "to be groomed again")
+    day = store.iso(now)[:10]
+    summary = store.one_line(record.get("summary"), core.GROOM_SUMMARY_MAX)
+    ids = []
+
+    def write():
+        for part in parts:
+            # A model's description: marker lines planted in it are dropped,
+            # as for a revise, so no part starts with a factory brief.
+            ids.append(core.add_item(
+                data, name=part["name"], description=stages.without_brief(part["description"]),
+                priority=item["priority"], dependencies=list(item.get("dependencies") or []),
+                do_not_build_before=item.get("doNotBuildBefore"),
+                notes=f"Split from {item_id} by the factory's groom on {day}.")["id"])
+        _repoint(data, item_id, ids)
+        core.edit_item(data, item_id, status="discarded", notes=_noted(
+            item, f"Split into {_and(ids)} by the factory's groom on {day}: {summary}"))
+        core.set_factory(data, item_id, None)   # discarded: nothing to remember
+
+    _carried(item_id, "split", write)
+    return {"split": ids}
+
+
+def _merge(data, item, record, now) -> dict:
+    """Carry out a merge in `data`: the item is discarded with its notes
+    line and leaves the factory, as a retire does; the item it duplicates
+    (the target) gets one notes line and nothing else; every other item that
+    depended on the item depends on the target (the target's own dependency
+    on it is dropped). The item's own dependencies are not copied. Refused
+    when the target is the item itself, or no longer exists or is open.
+    Returns {"mergedInto": the target}."""
+    item_id = item["id"]
+    target = _pending_of(record).get("duplicateOf")
+    if not (isinstance(target, str) and core.ID_RE.match(target)):
+        raise core.BacklogError(f"{item_id}: the groom record is damaged (duplicateOf is not "
+                                "an item id); send it back or remove it")
+    if target == item_id:
+        raise core.BacklogError(f"{item_id}: the groom named the item itself as its "
+                                "duplicate; send it back or remove it")
+    rows = {other["id"]: other for other in data["items"]}
+    if target not in rows or rows[target].get("status") not in OPEN_STATUSES:
+        raise core.BacklogError(f"{item_id}: {target} is no longer open: send this item back "
+                                "to be groomed again, or remove it")
+    day = store.iso(now)[:10]
+    summary = store.one_line(record.get("summary"), core.GROOM_SUMMARY_MAX)
+    name = store.one_line(item.get("name"), stages.NAME_MAX)
+
+    def write():
+        _repoint(data, item_id, [target])
+        core.edit_item(data, target, notes=_noted(
+            core.get_item(data, target),
+            f"Also covers {item_id} ({name}), merged into it on {day}."))
+        core.edit_item(data, item_id, status="discarded", notes=_noted(
+            item, f"Merged into {target} by the factory's groom on {day}: {summary}"))
+        core.set_factory(data, item_id, None)   # discarded: nothing to remember
+
+    _carried(item_id, "merge", write)
+    return {"mergedInto": target}
 
 
 def _rewrites(record, item) -> bool:
@@ -1170,10 +1317,11 @@ def shares(found) -> dict:
     """The two shares of settled reviews, from review-settled events: groom
     verdicts whose changes were accepted as proposed, and routes accepted as
     proposed. A send-back or a remove counts in the totals as not agreed,
-    except two that are no disagreement: a send-back of a card that was out
-    of date (outOfDate, the card's "Groom again"), and a send-back or remove
-    of a split or merge card, which the operator carries out by hand.
-    Anything else in `found` is skipped."""
+    except a send-back of a card that was out of date (outOfDate, the card's
+    "Groom again"), which is no disagreement. A split or merge card counts
+    like any other: its Accept carries the verdict out as the groom gave it
+    (agreed), and a send-back or remove of it is a disagreement. Anything
+    else in `found` is skipped."""
     out = {"groom": {"agreed": 0, "total": 0}, "route": {"agreed": 0, "total": 0}}
     for event in found:
         if not (isinstance(event, dict) and event.get("type") == "review-settled"):
@@ -1181,8 +1329,6 @@ def shares(found) -> dict:
         if event.get("outOfDate") is True:
             continue
         accepted = event.get("action") == "accept"
-        if not accepted and event.get("groomVerdict") in BY_HAND:
-            continue
         if isinstance(event.get("groomVerdict"), str):
             out["groom"]["total"] += 1
             if accepted and event.get("groomApplied") is True:

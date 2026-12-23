@@ -316,6 +316,7 @@ import subprocess  # noqa: E402
 
 import factory  # noqa: E402
 import factory_events  # noqa: E402
+import factory_stages  # noqa: E402
 import factory_store  # noqa: E402
 import gitsync  # noqa: E402
 import prioritize  # noqa: E402
@@ -1069,6 +1070,80 @@ class FactoryReviewRouteTest(_Served):
         self.assertEqual((obj["stage"], obj["triage"]["confirmedBy"]), ("build", "editor"))
         self.assertEqual(self.committer.lines,
                          [f"factory: {a} accepted, route operator-merges, now at build"])
+
+    def one_click_card(self, verdict, pending):
+        """An item at decide with a split or merge groom record."""
+        item_id = self.add(name="Export and email the report")
+        data = core.load(self.path)
+        mine, near = factory_stages.basis_hashes(core.get_item(data, item_id), data)
+        core.set_factory(data, item_id, {
+            "stage": "decide", "stageSince": SEEN, "attempts": {},
+            "groom": {"at": "2026-12-10T10:00:00Z", "run": "r-g", "verdict": verdict,
+                      "summary": "Two things in one.", "applied": False,
+                      "pending": dict({"notes": "Groomed by the factory."}, **pending),
+                      "basis": {"item": mine, "neighbours": near, "head": None, "paths": []}},
+            "review": {"since": SEEN, "reasons": [f"groom-{verdict}"]}})
+        core.save(self.path, data)
+        self.committer.lines.clear()
+        return item_id
+
+    def test_accept_carries_out_a_split_and_returns_the_new_ids(self):
+        a = self.one_click_card("split", {"parts": [
+            {"name": "Export the report", "description": "The export."},
+            {"name": "Email the report", "description": "The email."}]})
+        n = int(a[3:])
+        p1, p2 = f"BL-{n + 1:03d}", f"BL-{n + 2:03d}"
+        status, body = self.raw({"id": a, "action": "accept", "since": SEEN})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["settled"], {"item": a, "action": "accept", "stage": None,
+                                           "route": None, "status": "discarded",
+                                           "split": [p1, p2]})
+        self.assertEqual(self.committer.lines, [f"factory: {a} split into {p1} and {p2}"])
+        self.assertEqual(self.row(a)["status"], "discarded")
+        self.assertNotIn("factory", self.row(a))
+        self.assertEqual([self.row(p)["name"] for p in (p1, p2)],
+                         ["Export the report", "Email the report"])
+        self.assertEqual(body["review"]["groom"], {"agreed": 1, "total": 1})
+
+    def test_accept_carries_out_a_merge_and_returns_the_target(self):
+        target = self.add(name="Export every report")
+        a = self.one_click_card("merge", {"duplicateOf": target})
+        status, body = self.raw({"id": a, "action": "accept", "since": SEEN})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["settled"], {"item": a, "action": "accept", "stage": None,
+                                           "route": None, "status": "discarded",
+                                           "mergedInto": target})
+        self.assertEqual(self.committer.lines, [f"factory: {a} merged into {target}"])
+        self.assertIn(f"Also covers {a} (Export and email the report), merged into it on ",
+                      self.row(target)["notes"])
+
+    def test_a_split_or_merge_with_a_stale_since_is_a_409_that_writes_nothing(self):
+        target = self.add(name="Export every report")
+        for verdict, pending in (("split", {"parts": [{"name": "A", "description": "a"},
+                                                      {"name": "B", "description": "b"}]}),
+                                 ("merge", {"duplicateOf": target})):
+            with self.subTest(verdict=verdict):
+                a = self.one_click_card(verdict, pending)
+                before = self.path.read_bytes()
+                status, body = self.raw({"id": a, "action": "accept",
+                                         "since": "2026-12-09T08:00:00Z"})
+                self.assertEqual(status, 409, body)
+                self.assertEqual(self.path.read_bytes(), before)
+                self.assertEqual(self.committer.lines, [])
+
+    def test_a_refused_split_is_a_400_with_the_message(self):
+        a = self.one_click_card("split", {"parts": [{"name": "A", "description": "a"},
+                                                    {"name": "B", "description": "b"}]})
+        data = core.load(self.path)
+        core.edit_item(data, a, name="Export the report only")
+        core.save(self.path, data)
+        before = self.path.read_bytes()
+        status, body = self.raw({"id": a, "action": "accept", "since": SEEN})
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"], f"{a}: it changed since it was groomed; send it back "
+                                        "to be groomed again")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.committer.lines, [])
 
     def test_every_action_and_option(self):
         a, b, c = self.waiting(), self.waiting(), self.waiting()

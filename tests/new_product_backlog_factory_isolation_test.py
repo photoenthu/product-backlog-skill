@@ -301,6 +301,79 @@ class FullDayIsolationTest(unittest.TestCase):
     def test_a_whole_day_leaves_another_sessions_files_alone(self):
         self.walk_to_build()
 
+    def accept_by_server(self, item_id):
+        """The Factory tab's Accept: the server's review route, with a real
+        committer, flushed as the editor flushes it. Returns settled."""
+        committer = gitsync.Committer(self.path.parent, prioritize.owned_paths(self.path),
+                                      delay=3600)
+        handler = server.make_handler(self.path, root=self.root, committer=committer)
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            body = json.dumps({"id": item_id, "action": "accept",
+                               "since": self.row(item_id)["stageSince"]}).encode()
+            url = f"http://127.0.0.1:{httpd.server_address[1]}/api/factory/review"
+            request = urllib.request.Request(url, data=body, method="POST",
+                                             headers={"Content-Type": "application/json"})
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(request, timeout=30) as reply:
+                self.assertEqual(reply.status, 200)
+                settled = json.loads(reply.read().decode())["settled"]
+            committer.flush()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
+            committer.close()
+        return settled
+
+    def test_a_split_and_a_merge_accepted_commit_only_owned_paths(self):
+        """A groom that proposes a split, accepted by the CLI, and a merge card
+        accepted in the tab: the new rows and the discarded ones are committed
+        by explicit path, and another session's files stay as they were."""
+        base = self.git("rev-parse", "HEAD").strip()
+        split = dict(GROOM, verdict="split", summary="Two things in one.", parts=[
+            {"name": "Fix the chart's colours", "description": "The colours."},
+            {"name": "Fix the chart's legend", "description": "The legend."}])
+        del split["brief"]
+        now = DAY
+        with mock.patch.dict(RESULTS, {id(stages.GROOM_SCHEMA): split}):
+            for _ in range(8):
+                self.tick(now)
+                now += timedelta(minutes=10)
+                if self.stage_of("BL-002") == "decide":
+                    break
+        self.assertEqual(self.row("BL-002")["review"]["reasons"], ["groom-split"])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = backlog.main(["factory", "review", str(self.path), "BL-002", "--accept"])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertEqual(out.getvalue(), "BL-002: split into BL-003, BL-004\n")
+        self.assertEqual(self.git("log", "-1", "--format=%s"),
+                         "chore(backlog): factory: BL-002 split into BL-003 and BL-004\n")
+        self.assert_owned(base, "after the split")
+        owned = [str(p) for p in prioritize.owned_paths(self.path)]
+        self.assertEqual(self.git("status", "--porcelain", "--", *owned), "")
+
+        # A merge card, as the groom would leave one: BL-004 duplicates BL-001.
+        mark = self.git("rev-parse", "HEAD").strip()
+        data = core.load(self.path)
+        item = core.get_item(data, "BL-004")
+        mine, near = stages.basis_hashes(item, data)
+        core.set_factory(data, "BL-004", {
+            "stage": "decide", "stageSince": "2026-12-18T09:00:00Z", "attempts": {},
+            "groom": {"at": "2026-12-18T08:00:00Z", "run": "r-g", "verdict": "merge",
+                      "summary": "Same work as BL-001.", "applied": False,
+                      "pending": {"notes": "Groomed.", "duplicateOf": "BL-001"},
+                      "basis": {"item": mine, "neighbours": near, "head": None, "paths": []}},
+            "review": {"since": "2026-12-18T09:00:00Z", "reasons": ["groom-merge"]}})
+        core.save(self.path, data)
+        self.assertEqual(self.accept_by_server("BL-004")["mergedInto"], "BL-001")
+        self.assertEqual(core.get_item(core.load(self.path), "BL-004")["status"], "discarded")
+        self.assert_owned(mark, "after the merge")
+        self.assertEqual(self.git("status", "--porcelain", "--", *owned), "")
+
     def walk_to_build(self):
         """The front half, from selection to an item at build with its three
         decisions answered. Returns the time of its last tick."""

@@ -698,7 +698,7 @@ def _factory(args, path: Path) -> int:
             factory._commit(path.resolve(), [e.line])   # the row was saved: commit it
             raise
         factory._commit(path.resolve(), [result["line"]])
-        print(f"{args.id}: {result['summary']}")
+        print(_shown(f"{args.id}: {result['summary']}"))
         return 0
 
     if action == "decisions":                # reads, writes nothing
@@ -945,7 +945,8 @@ def build_parser() -> argparse.ArgumentParser:
     fp = fsub.add_parser("review"); fp.add_argument("path"); fp.add_argument("id")
     act = fp.add_mutually_exclusive_group(required=True)
     act.add_argument("--accept", action="store_true",
-                     help="apply the waiting groom changes and let the route take effect")
+                     help="apply the waiting groom changes and let the route take effect "
+                          "(a split or merge proposal is carried out)")
     act.add_argument("--send-back", dest="send_back", metavar="NOTE",
                      help="groom the item again, with this note (at most 500 characters)")
     act.add_argument("--remove", action="store_true",
