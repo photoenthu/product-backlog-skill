@@ -241,10 +241,11 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   `ROW_FULL_PARK` and without its `verify` record; then with only `_ROW_FULL_KEPT` and its
   `triage` record (the recorded door, `ROW_FULL_TRIAGE`); last, with only `_ROW_FULL_KEPT`
   (`ROW_FULL_LEAST`). Each rung's reason says what it dropped, and an `item-parked` event
-  written on a rung carries the original text as `error` (one line, `EVENT_ERROR_MAX`).
+  written on a rung carries the text as `error`, as the row would have held it (`_cap`,
+  500 characters), on one line.
   The attempt is counted every time and the row settled before the run record is cleared.
-  `_cap` and `events.append` replace a lone surrogate with U+FFFD, so a text UTF-8 cannot
-  encode fails neither the save nor the event. Why: the refused write left the run
+  `_cap`, `events.append` and `store.write_json` replace a lone surrogate with U+FFFD
+  (`store.plain_text`), so a text UTF-8 cannot encode fails no save and no event. Why: the refused write left the run
   record, and every later tick failed in recovery, the queue behind the item, the merge
   step and Telegram included (re-review C-1).
 - **Stop and resume do not take the write lock** (server routes and CLI). `factory.stop`
@@ -893,12 +894,15 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   fails and names itself. A check passes by allow-list; `unknown` never merges. Every merge
   waits `SETTLE_MINUTES` (10); no checks needs two readings in two ticks. A base that moved
   since the build is a person's (`base-moved`): its merged tree was never verified. The
-  base's tip comes from the remote (`fgit.remote_tip`, `git ls-remote`, outside every
-  lock): `_Step.base_tip` reads it once a step, when the first open pull request is
-  viewed, into `seen["baseTip"]`, and again right before `gh pr merge`; a tip that moved
-  there stops the merge, and the next step records `base-moved`. `baseOid` must match as
-  well. A remote that cannot be read ends the step (`mergeError`), changes no row and
-  merges nothing. Why: GitHub's `baseRefOid` is the base's tip when the head was last
+  base's tip comes from the remote (`fgit.remote_tip`, `git ls-remote`, exact name,
+  outside every lock), for the pull request's base, which must be `git.branch` (`pr.base`,
+  else `base-moved`): `_Step.base_tip` reads it once a step, after the view, when GitHub
+  answers `OPEN` for a record not taken over, into `seen["baseTip"]`, and again right
+  before `gh pr merge`, before the stop is checked; a tip that moved there stops the
+  merge, withdraws the intent from the row (under the write lock), and the next step
+  records `base-moved`. `baseOid` must match as well. A remote that cannot be read ends
+  the step (`mergeError`), changes no row and merges nothing; a merge or a close of the
+  pull request it was reading for is still seen. Why: GitHub's `baseRefOid` is the base's tip when the head was last
   pushed, not now (hand trial, 2026-12-22), so the gate never fired on it alone. A base
   that moves between the last reading and GitHub's merge is not caught (stated limit).
 - **The intent is saved before the act.** Before `gh pr merge` the row gets `pr.mergeAsked`

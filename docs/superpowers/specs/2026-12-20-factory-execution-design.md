@@ -1543,18 +1543,30 @@ item holds.
     GitHub: `gh pr view --json baseRefOid` is the base's tip when the pull request's head
     was last pushed (one pull request kept the first commit after `main` moved twice), so
     item 29's gate, which compared it, never fired. `fgit.remote_tip` asks `git ls-remote`
-    for `git.branch` on `git.remote`, outside every lock; `_Step.base_tip` reads it once a
-    step, when the first open pull request is viewed, into `seen["baseTip"]`, and
+    for `git.branch` on `git.remote`, outside every lock (the exact name: `ls-remote` also
+    lists a branch that ends in it). The pull request's base, which must be `git.branch`
+    (`pr.base`; otherwise `base-moved`, review of wave 4, finding 1), is the branch whose
+    tip is read. `_Step.base_tip` reads it once a step, after the view, when GitHub first
+    answers `OPEN` for a record that is not taken over, into `seen["baseTip"]` (a held
+    local record, an item away from merge and a taken-over record make no reading, so a
+    merge or a close is seen while the remote cannot be read: finding 3), and
     `base-moved` holds when that tip or `baseOid` is not `build.base` (the old comparison
-    still catches a pull request pushed on another base). Merge mode `report`'s "would
-    merge" uses the same reading. A remote that cannot be read is the step's fault as a
-    failed fetch is (`mergeError`; a transport kind ends the step): nothing is merged, no
-    row and no `who` changes, and it is never an attempt. Right before `gh pr merge`,
-    after the intent (`mergeAsked`) is saved and the stop checked, the tip is read again;
-    if it moved, nothing is asked ("merge of pull request #N not asked: <branch> moved on
-    <remote>") and the next step records `base-moved`. A base that moves between this
-    reading and GitHub's merge is not caught: `--match-head-commit` guards the head only
-    (a stated limit).
+    still catches a pull request pushed on another base) or `pr.base` is not `git.branch`.
+    Merge mode `report`'s "would merge" uses the same reading. A remote that cannot be
+    read is the step's fault as a failed fetch is (`mergeError`; a transport kind ends the
+    step, so a pull request after that one waits for the remote): nothing is merged, no
+    row and no `who` changes, it is said once, and it is never an attempt. Right before
+    `gh pr merge`, after the intent (`mergeAsked`) is saved, the tip is read again, then
+    the stop is checked (finding 2); if the tip moved, nothing is asked, the intent is
+    withdrawn from the row under the write lock (so a merge the operator then makes is
+    recorded as theirs: finding 4), the two lines "merge of pull request #N asked" and
+    "... not asked: <branch> moved on <remote>" are both printed (finding 5: kept, the
+    smaller change), and the next step records `base-moved`. A base that moves between
+    this reading and GitHub's merge is not caught: `--match-head-commit` guards the head
+    only (a stated limit). Measured after the fix on the real GitHub (2026-12-23): two
+    pull requests that were the factory's to merge became the operator's (`base-moved`)
+    on the first tick after `main` moved, and nothing was merged, while `baseRefOid` still
+    named the old base.
 129. **A verification command that failed with no output says so** (the hand trial):
     "env-check failed (exit 1), with no output", not a bare colon in the parked reason and
     the evidence.
@@ -1563,12 +1575,16 @@ item holds.
     with only `_ROW_FULL_KEPT` and the `triage` record (`ROW_FULL_TRIAGE`); the last rung
     has its own reason (`ROW_FULL_LEAST`, "parked with only its stage and its pull
     request"). When a rung replaced the failure's text, the `item-parked` event carries it
-    as `error`, cut to `EVENT_ERROR_MAX` (1000) on one line: a failure found before any
-    run has no `run-finished` event to keep it.
+    as `error`: the text as the row would have held it (`_cap`, 500 characters, paths cut),
+    on one line: a failure found before any run has no `run-finished` event to keep it.
 131. **A failure text UTF-8 cannot encode is made plain** (review of wave 3, Minor 11).
-    `factory._cap` (what a row stores) and `factory_events.append` (every event line)
-    replace a lone surrogate with U+FFFD. Why: a validate error holding one made the save
-    and the event raise, and the tick failed once before recovery counted the attempt.
+    `factory._cap` (what a row stores), `factory_events.append` (every event line) and
+    `store.write_json` (every JSON file the factory writes, `state.json` included: a job's
+    error, a suspect, a stage set aside) replace a lone surrogate with U+FFFD
+    (`store.plain_text`; `write_json` since review of wave 4, finding 6). Why: a validate
+    error holding one made the save and the event raise, and the tick failed once before
+    recovery counted the attempt; a job's made the state's save raise, so not even
+    `lastOutcome: "error"` was recorded.
 132. **What stays on GitHub names only a checked address** (review of wave 3, Minor 9).
     `intake.left_on_github` keeps `url` only when `merge.own_address` accepts it, so the
     sentence `rm`, `factory leave`, a discard and the tab's Delete show names the number
