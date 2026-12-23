@@ -365,11 +365,25 @@ def parse_iso(text: str) -> datetime:
 
 # ------------------------------------------------------------------- io ----
 
+# A lone surrogate (from an exception's text, say) cannot be written as
+# UTF-8. Every JSON file the factory writes (write_json) and every event line
+# replace it with U+FFFD, so that no text fails a save or the tick (review of
+# wave 4, finding 6).
+SURROGATES = re.compile("[\ud800-\udfff]")
+
+
+def plain_text(text: str) -> str:
+    """`text` with each lone surrogate replaced by U+FFFD."""
+    return SURROGATES.sub("\ufffd", text)
+
+
 def write_json(path: Path, obj) -> None:
-    """Atomic write: temp file in the same directory, then os.replace."""
+    """Atomic write: temp file in the same directory, then os.replace. A
+    lone surrogate in any text is written as U+FFFD (plain_text)."""
     path = Path(path)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.write_text(plain_text(json.dumps(obj, indent=2, ensure_ascii=False)) + "\n",
+                   encoding="utf-8")
     os.replace(tmp, path)
 
 

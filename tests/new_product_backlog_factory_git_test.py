@@ -372,6 +372,14 @@ class FetchTest(Project):
         self.assertEqual(fgit.head_of(self.root, "refs/remotes/origin/main"), head)
         self.assertEqual(fgit.head_of(self.root, "main"), self.first)   # local main as it was
 
+    def test_remote_tip_takes_the_exact_branch_name(self):
+        # Review of wave 4, finding 8 (probe P5): ls-remote lists
+        # refs/heads/a/refs/heads/main for the pattern refs/heads/main, first.
+        other = plumbed_commit(self.root, self.first, {"z.md": "z\n"}, message="z")
+        fixture_git(self.root, "push", "-q", "origin", f"{other}:refs/heads/a/refs/heads/main")
+        self.assertEqual(fgit.remote_tip(self.root, "origin", "main"), self.first)
+        self.assertIsNone(fgit.remote_tip(self.root, "origin", "nothere"))
+
     def test_a_failed_fetch_is_a_network_error(self):
         fixture_git(self.root, "remote", "add", "gone", str(self.scratch / "missing.git"))
         with self.assertRaises(fgit.GitError) as caught:

@@ -4707,6 +4707,15 @@ class JobTest(Engine):
         self.assertEqual(result["result"], "invalid-result")
         self.assertEqual(self.daily()["error"], "BL-009: no such item")
 
+    def test_a_job_failure_text_core_cannot_encode_is_saved(self):
+        # Review of wave 4, finding 6 (probe S1): the state's save raised on a
+        # lone surrogate, so even lastOutcome "error" could not be recorded.
+        result = self.tick(self.writes(), jobs=self.jobs(problems=["BL-\ud800: no such item"]))
+        self.assertEqual(result["result"], "invalid-result")
+        self.assertEqual(self.daily()["error"], "BL-\ufffd: no such item")
+        self.assertIsNone(self.state().get("run"))
+        self.assertNotEqual(self.state().get("lastOutcome"), "error")
+
     def test_validate_receives_the_backlog(self):
         seen = []
         jobs = self.jobs()

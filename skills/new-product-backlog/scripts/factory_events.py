@@ -24,7 +24,6 @@ import factory_store as store
 _LIVE = re.compile(r"^events-(\d{4})-(\d{2})\.jsonl$")
 _DAY = re.compile(r"^\d{4}-\d{2}-\d{2}")
 _PACKED = re.compile(r"^events-(\d{4})-(\d{2})\.jsonl\.gz$")
-_SURROGATES = re.compile("[\ud800-\udfff]")
 
 
 def log_path(backlog_path, when: datetime) -> Path:
@@ -54,7 +53,7 @@ def append(backlog_path, type_: str, now: datetime | None = None, **fields) -> d
         pass
     # A lone surrogate (from a handler's exception text, say) cannot be
     # written as UTF-8: it is replaced, so that no event fails the tick.
-    line = _SURROGATES.sub("\ufffd", json.dumps(event, ensure_ascii=False))
+    line = store.plain_text(json.dumps(event, ensure_ascii=False))
     with open(path, "a", encoding="utf-8") as f:
         f.write(lead + line + "\n")
     return event

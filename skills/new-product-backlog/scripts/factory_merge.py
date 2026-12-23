@@ -1213,7 +1213,8 @@ def _watched(item, cfg, seen, now, pr) -> dict:
     and why (the gates, the reasons once said that stay, `review` when the
     pushed head is not the built one, `base-moved` when the base's tip on
     the remote (seen["baseTip"]) or the base GitHub recorded at the last
-    push (seen["baseOid"]) is not the commit the build started from, and past
+    push (seen["baseOid"]) is not the commit the build started from, or the
+    pull request's base is not git.branch, and past
     merge.checksWaitMinutes `checks-missing`, `checks-unknown` or
     `checks-timeout`), and in merge mode report whether the launcher would
     merge it now."""
@@ -1226,10 +1227,12 @@ def _watched(item, cfg, seen, now, pr) -> dict:
         why.append("review")            # what is on GitHub is not what was reviewed
     # The base's tip on the remote (baseTip, read by the step) and the base
     # GitHub recorded at the last push (baseOid, which does not follow the
-    # base: hand trial, 2026-12-22) must both be the build's base. A tip
-    # nobody read is not it.
+    # base: hand trial, 2026-12-22) must both be the build's base, and the
+    # pull request's base must be git.branch, the branch whose tip was read
+    # (review of wave 4, finding 1). A tip nobody read is not it.
     base = built.get("base")
-    if not (_commit(base) and seen.get("baseTip") == base and seen.get("baseOid") == base):
+    if not (_commit(base) and seen.get("baseTip") == base and seen.get("baseOid") == base
+            and pr.get("base") == cfg["git"]["branch"]):
         why.append("base-moved")        # the tree GitHub would merge was never verified
     waiting = {"pending": "checks-timeout", "unknown": "checks-unknown"}.get(seen["checks"])
     if seen["checks"] == "none" and not _no_checks(seen):
@@ -1430,9 +1433,9 @@ class _Step:
 
     def base_tip(self, again=False) -> str | None:
         """The tip of git.branch on git.remote, asked with git ls-remote
-        (fgit.remote_tip) outside every lock: once a step, when the first
-        open pull request is looked at, and `again` right before a merge
-        call. GitHub's baseRefOid does not follow the base (hand trial,
+        (fgit.remote_tip) outside every lock: once a step, when GitHub first
+        answers OPEN for a record not taken over, and `again` right before a
+        merge call. GitHub's baseRefOid does not follow the base (hand trial,
         2026-12-22), so this is what tells base-moved. A remote that cannot
         be read raises its GitError (a transport kind: the step ends, as a
         failed fetch does), so nothing is merged on a tip nobody read."""
@@ -1489,10 +1492,14 @@ class _Step:
         if not (_whole(number) and number >= 1):
             raise fgit.GitError("other", "the open pull request's record has no number")
         repo = self.repo()
-        tip = self.base_tip()
         self.called = True
-        seen = dict(view(repo, number), baseTip=tip)
+        seen = view(repo, number)
         self.reached = True
+        if seen["state"] == "OPEN" and pr.get("takenOver") is not True:
+            # Only what could be merged needs the base's tip: a merge or a
+            # close on GitHub is seen while the remote cannot be read (review
+            # of wave 4, finding 3). A missing baseTip counts as moved.
+            seen["baseTip"] = self.base_tip()
         if seen["checks"] == "none":
             seen["workflow"] = _workflows(self.root, seen["head"])
         decision = decide(item, self.cfg, seen, self.now)
@@ -1626,16 +1633,24 @@ class _Step:
         if done is None:
             return                      # the row or the config is not as it was: no call
         self._done(item, done)
+        tip = self.base_tip(again=True)  # read first, then the stop (finding 2)
         if store.stopped(self.path) is not None:
             return                      # the intent stays; the next tick clears it
-        if self.base_tip(again=True) != seen["baseTip"]:
+        if tip != seen["baseTip"]:
             # The base moved while the step looked at other items: not merged,
-            # and the next step, reading the tip again, records base-moved.
-            # A base that moves between this reading and GitHub's merge is not
-            # caught (a stated limit): --match-head-commit guards the head only.
-            self.out["lines"].append(store.one_line(
+            # the intent is withdrawn from the row (so a merge the operator then
+            # makes is theirs: finding 4), and the next step, reading the tip
+            # again, records base-moved. A base that moves between this reading
+            # and GitHub's merge is not caught (a stated limit):
+            # --match-head-commit guards the head only.
+            line = store.one_line(
                 f"factory: {item_id} merge of pull request #{number} not asked: "
-                f"{self.cfg['git']['branch']} moved on {self.cfg['git']['remote']}", 1000))
+                f"{self.cfg['git']['branch']} moved on {self.cfg['git']['remote']}", 1000)
+            done = self._apply(item, since, {"do": "withdrawn", "head": seen["head"],
+                                             "line": line}, seen)
+            if done is None:
+                self.out["lines"].append(line)      # the row moved: the line all the same
+            self._done(item, done)
             return
         try:
             fgit.gh(["pr", "merge", str(number), "--repo", repo,
@@ -1757,6 +1772,11 @@ class _Step:
                     why = [reason for reason in pr["why"] if reason != "repo-changed"]
                     record = dict(pr, why=why, who="operator" if why or pr.get("takenOver") is True
                                   else "factory")
+                elif do == "withdrawn":     # the base moved before the call: no intent
+                    asked, _ = _reading(pr.get("mergeAsked"))
+                    if asked is None or asked["head"] != decision["head"]:
+                        return None
+                    record = {k: v for k, v in pr.items() if k != "mergeAsked"}
                 elif do == "refused":       # GitHub said no: the pull request is the operator's
                     record = {k: v for k, v in pr.items() if k != "mergeAsked"}
                     record.update(who="operator", why=_ordered((pr.get("why") or []) + ["refused"]))
@@ -1778,6 +1798,8 @@ class _Step:
                     lines = [f"factory: {item_id} is the operator's to push: {decision['reason']}"]
                 elif do == "record":
                     found, lines = [], []   # only where it was opened: nothing to say
+                elif do == "withdrawn":
+                    lines = [decision["line"]]
                 elif do == "elsewhere":
                     lines = [store.one_line(
                         f"factory: {item_id} pull request #{pr.get('number')} is in "

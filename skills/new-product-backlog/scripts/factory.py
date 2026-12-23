@@ -2034,9 +2034,6 @@ def _structured_result(done):
 MAX_ROW_TEXT = 500      # lastError and parkedReason are committed with the row
 
 
-_SURROGATES = re.compile("[\ud800-\udfff]")
-
-
 def _cap(text: str) -> str:
     """`text` as it is stored on the row (lastError, parkedReason): every
     real absolute path cut to its last segment (a run's working folder, the
@@ -2044,7 +2041,7 @@ def _cap(text: str) -> str:
     file), anything UTF-8 cannot encode (a lone surrogate) replaced by
     U+FFFD, so that the save cannot fail on it (re-review 3, Minor 11), then
     cut to MAX_ROW_TEXT."""
-    text = _SURROGATES.sub("\ufffd", factory_git.cut_paths(str(text)))
+    text = store.plain_text(factory_git.cut_paths(str(text)))
     return text if len(text) <= MAX_ROW_TEXT else text[:MAX_ROW_TEXT] + "..."
 
 

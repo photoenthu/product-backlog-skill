@@ -2185,11 +2185,100 @@ class BaseTipTest(Project):
         self.fake({"pr view": self.answer()})
         before = self.row()["factory"]["pr"]
         self.git("remote", "set-url", "origin", str(self.scratch / "gone.git"))
-        self.step(cfg=cfg)
+        outs = [self.step(NOW + timedelta(minutes=10 * i), cfg=cfg) for i in range(2)]
         self.assertEqual(self.merges(), [])
         self.assertEqual(self.row()["factory"]["pr"], before)     # no row changed, no attempt
         self.assertEqual(self.row()["factory"]["attempts"], {})
         self.assertIsNotNone(self.state["mergeError"])
+        self.assertEqual([len([e for e in o["events"] if e[0] == "merge-failed"])
+                          for o in outs], [1, 0])                  # told once
+
+    def test_an_unreadable_remote_does_not_hide_a_merge_made_on_github(self):
+        # Review of wave 4, finding 3 (probe P4): the tip was read before the
+        # view, so a merge on GitHub was never seen while the remote was unreadable.
+        self.fake({"pr view": self.answer(state="MERGED")})
+        self.git("remote", "set-url", "origin", str(self.scratch / "gone.git"))
+        self.step(cfg=config(merge_mode="off"))
+        row = self.row()
+        self.assertEqual((row["factory"]["stage"], row["status"]), ("done", "shipped"))
+
+    def counting(self):
+        real, asked = fgit.remote_tip, []
+
+        def counted(*args, **kwargs):
+            asked.append(args)
+            return real(*args, **kwargs)
+
+        return asked, mock.patch.object(fgit, "remote_tip", counted)
+
+    def test_no_reading_where_nothing_can_be_merged(self):
+        # Review of wave 4, finding 8 (probe P7): a held local record, an item
+        # away at build and a taken-over record make no reading.
+        self.fake({"pr view": self.answer()})
+        cases = {
+            "held local": dict(pr={"state": "local", "since": at(NOW), "branch": BRANCH,
+                                   "number": 5, "url": URL, "head": self.head, "repo": SLUG,
+                                   "who": "operator", "why": ["tip-moved"]}),
+            "away at build": dict(pr=open_pr(head=self.head), stage="build"),
+            "taken over": dict(pr=open_pr(head=self.head, takenOver=True, who="operator",
+                                          why=["taken-over"])),
+        }
+        for name, row in cases.items():
+            with self.subTest(case=name):
+                self.set_row(**row)
+                asked, patch = self.counting()
+                with patch:
+                    self.step(cfg=config(merge_mode="on"))
+                self.assertEqual(asked, [])
+
+    def test_the_pull_requests_base_must_be_the_configured_branch(self):
+        # Review of wave 4, finding 1 (probe P1): git.branch named another
+        # branch, cut at the build's base, so main moved unseen.
+        cfg = config(merge_mode="on")
+        cfg["git"]["branch"] = "release"
+        self.git("push", "-q", "origin", f"{self.base}:refs/heads/release")
+        self.move_remote_main()
+        self.fake({"pr view": self.answer()})       # baseRefName main, baseRefOid the base
+        self.step(cfg=cfg)
+        self.assertEqual(self.merges(), [])
+        pr = self.row()["factory"]["pr"]
+        self.assertEqual((pr["who"], pr["why"]), ("operator", ["base-moved"]))
+
+    def test_a_stop_set_during_the_second_reading_stops_the_merge(self):
+        # Review of wave 4, finding 2 (probe P2).
+        cfg = config(merge_mode="on")
+        self.fake({"pr view": self.answer()})
+        real, calls = fgit.remote_tip, []
+
+        def stopping(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 2:
+                store.set_stop(self.backlog, "test")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(fgit, "remote_tip", stopping):
+            self.step(cfg=cfg)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.merges(), [])
+
+    def test_a_merge_not_asked_and_then_made_by_the_operator_is_theirs(self):
+        # Review of wave 4, finding 4 (probe P3): the intent stayed on the row.
+        cfg = config(merge_mode="on")
+        self.fake({"pr view": [self.answer(), self.answer(state="MERGED")]})
+        real, calls = fgit.remote_tip, []
+
+        def moving(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 2:
+                self.move_remote_main()
+            return real(*args, **kwargs)
+
+        with mock.patch.object(fgit, "remote_tip", moving):
+            self.step(cfg=cfg)
+        self.assertNotIn("mergeAsked", self.row()["factory"]["pr"])
+        out = self.step(NOW + timedelta(minutes=10), cfg=cfg)
+        self.assertIn(["pr-merged", {"item": "BL-001", "number": 5, "by": "operator"}],
+                      out["events"])
 
     def test_the_tip_is_read_once_a_step_and_again_before_the_merge(self):
         cfg = config(merge_mode="on")
@@ -2231,8 +2320,10 @@ class BaseTipTest(Project):
         with mock.patch.object(fgit, "remote_tip", moving):
             out = self.step(cfg=cfg)
         self.assertEqual(self.merges(), [])
-        self.assertIn("factory: BL-001 merge of pull request #5 not asked: main moved on "
-                      "origin", out["lines"])
+        self.assertEqual(out["lines"], ["factory: BL-001 merge of pull request #5 asked",
+                                        "factory: BL-001 merge of pull request #5 not asked: "
+                                        "main moved on origin"])
+        self.assertNotIn("mergeAsked", self.row()["factory"]["pr"])
         self.step(NOW + timedelta(minutes=10), cfg=cfg)
         self.assertEqual(self.merges(), [])
         pr = self.row()["factory"]["pr"]
