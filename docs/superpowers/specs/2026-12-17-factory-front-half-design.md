@@ -612,4 +612,16 @@ authority; each line names where.
   request or a pushed branch that leaves on an Accept (retire, split, merge) writes `pr-left` and
   returns the sentence Remove gives. A send-back or remove of a split or merge card is marked
   `oneClick`, and the groom share skips such an event written before 0.17.1.
-  (`factory_intake.one_click_door`, `door_sentence`, `review`, `shares`.)
+  (`factory_intake.one_click_plan`, `door_sentence`, `review`, `shares`.)
+- **A door that cannot be carried refuses (2026-12-23, 0.17.1, second review).** Both the
+  recorded door and the door found today (when their names differ) are carried, one sentence
+  each, by any word of the door as the config has it today that the matcher finds (the matched
+  word first). A door the config no longer has, or gives neither a word nor a path, refuses the
+  split or merge before anything is written, naming the ways out (put the door back, or give it
+  a word or a path; `factory clear-door` when today's check finds no door; send it back; remove
+  it), even when the other door is carried. The card withholds Accept on the same plan
+  (`oneClickDoorCarried`, `oneClickDoorNote`). A merge also writes the door onto a target's
+  triage record that holds none, so a target at build, verify, review or merge meets the merge
+  gate's `door` reason (`factory_merge.gates` reads the triage and build records on every view).
+  The one stated limit left: a door found only by path is named by its path and found again
+  only from the row's own likely files and finished diff. (`one_click_plan`, `_door_onto`.)

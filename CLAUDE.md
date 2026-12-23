@@ -537,15 +537,24 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   target that depended on the merged item: it loses that dependency, and its own split or
   rewrite Accept is refused until it is groomed again; a target that gains re-pointed
   dependents shows "an adjacent item changed" after the age gate.
-- **A split or merge never takes a door away** (`one_click_door`, `door_sentence`). The door
-  recorded on the item's triage record, else what the door check finds on it, goes into each
-  part's notes line, or the target's, as a sentence holding a word of that door, checked with
-  the real matcher; the card shows it first (`oneClickDoor`, computed in `factory.status`).
-  Why: the notes are the one text the door check reads on a row with no `factory` object. A
-  merge can so give its target a door (the merged item's name in the notes can too), and
-  `_close_doors` may then make its open reversible decisions one-way at the next deadline:
-  intended. Stated limit: a door with only paths is named with its path, and found again only
-  from the row's own likely files and finished diff.
+- **A split or merge never takes a door away** (`one_click_plan`, `door_sentence`). Both the
+  door recorded on the item's triage record and the door the door check finds on it today (when
+  its name differs) go into each part's notes line, or the target's, one sentence each, naming
+  a word of the door as the config has it today (the matched word first, then every word, each
+  checked with the real matcher, the word alone and the sentence). A door that cannot be
+  carried (no longer in the config, or given neither a word nor a path) refuses the Accept
+  before anything is written, even when the other door is carried; the refusal offers
+  `factory clear-door` only when today's check finds no door (it refuses otherwise). The card,
+  the event and the result name one door, the recorded one first; `factory.status` sends it
+  with `oneClickDoorCarried` and the refusal as `oneClickDoorNote`, from the accept's own plan,
+  and the tab withholds Accept on it. A merge also writes the door onto a target's triage
+  record that holds none (`_door_onto`, `matched` saying where it came from), because the
+  merge gate reads the records, not the notes: a target at merge gets the `door` reason at the
+  next view. Why: the notes are the one text the door check reads on a row with no `factory`
+  object; a recorded door can be stale (renamed in the config). A merge can so give its target
+  a door, and `_close_doors` may then make its open reversible decisions one-way at the next
+  deadline: intended. Stated limit: a door found only by path is named with its path, and found
+  again only from the row's own likely files and finished diff.
 - **Every Accept that takes an item out says what stays on GitHub** (retire, split, merge, as
   Remove): `left_on_github`, the `pr-left` event after the save, and `left` in the result (a
   second CLI line, `settled.left` in the tab). The first line stays as it was.

@@ -1877,8 +1877,11 @@ function fxBudgetRows(budget, nowMs, probe) {
    Accept carries the verdict out (acceptText says what it does, acceptNote
    what it writes); its parts or its duplicate, when the server would refuse
    them, and a split of an item that changed since its groom, leave no
-   Accept. Such a card has no triage record: the door it would carry comes
-   from the server (oneClickDoor). mergeTarget is the id a merge names, which
+   Accept. Such a card has no route: the door it would carry comes from the
+   server (oneClickDoor, else the triage record's), and its line says where
+   Accept carries it; a door the server says Accept cannot carry
+   (oneClickDoorCarried false) leaves no Accept and shows the server's
+   sentence (oneClickDoorNote). mergeTarget is the id a merge names, which
    the DOM code looks up in the page's items (fxMergeTarget). */
 function fxReviewCard(entry) {
   if (!entry || typeof entry !== "object") return null;
@@ -1981,21 +1984,26 @@ function fxReviewCard(entry) {
     if (kind[0] || kind[1]) facts.push(kind.filter(Boolean).join(" "));
     texts(triage.questions).forEach(function (q) { facts.push("Open question: " + q); });
     texts(triage.couldNotCheck).forEach(function (c) { facts.push("Could not check: " + c); });
-    if (isObj(triage.door) && isText(triage.door.name)) {
+    if (!oneClick && isObj(triage.door) && isText(triage.door.name)) {
       doorFound = true;
       door = "Matched the one-way door " + triage.door.name +
         (isText(triage.door.matched) ? " (" + triage.door.matched + ")" : "") +
         ", so it is never routed hands-off.";
     }
   }
-  // The door a split carries to its parts, or a merge to its target.
-  const carried = oneClick && isObj(entry.oneClickDoor) && isText(entry.oneClickDoor.name)
-    ? entry.oneClickDoor : null;
-  if (!door && carried) {
+  // The door a split carries to its parts, or a merge to its target: such a card has no
+  // route. The server says whether Accept can carry it (oneClickDoorCarried).
+  const target = isText(pending.duplicateOf) ? pending.duplicateOf : null;
+  const oneDoor = !oneClick ? null
+    : isObj(entry.oneClickDoor) && isText(entry.oneClickDoor.name) ? entry.oneClickDoor
+    : triage && isObj(triage.door) && isText(triage.door.name) ? triage.door : null;
+  const uncarried = oneClick && entry.oneClickDoorCarried === false;
+  if (oneDoor) {
     doorFound = true;
-    door = "Matched the one-way door " + carried.name +
-      (isText(carried.matched) ? " (" + carried.matched + ")" : "") +
-      ", so it is never routed hands-off.";
+    door = "Matched the one-way door " + oneDoor.name +
+      (isText(oneDoor.matched) ? " (" + oneDoor.matched + ")" : "") +
+      (uncarried ? "." : verdict === "split" ? ": Accept carries it to every part."
+        : ": Accept carries it to " + (target || "the item it merges into") + ".");
   }
 
   // The parts the server accepts: 2 to 5, each a one-line name of 1 to 200 characters
@@ -2007,7 +2015,6 @@ function fxReviewCard(entry) {
         p.name.indexOf("\n") < 0 && isText(p.description) && p.description.trim() !== "" &&
         p.description.length <= 2000;
     }) ? pending.parts : null;
-  const target = isText(pending.duplicateOf) ? pending.duplicateOf : null;
   const noRoute = verdict === "done" || verdict === "retire" || oneClick;
   // Too vague a second time: the exits are Send back and Remove (the server refuses Accept).
   const tooVague = texts(review.reasons).indexOf("too-many-questions") >= 0;
@@ -2028,6 +2035,11 @@ function fxReviewCard(entry) {
       "(Groom again), or remove it.";
   } else if (verdict === "merge" && !target) {
     acceptNote = "The groom names no item it duplicates. Send it back or remove it.";
+  } else if (uncarried) {
+    // The server's own refusal, as the accept would raise it.
+    const why = isText(entry.oneClickDoorNote) ? entry.oneClickDoorNote
+      : id + " carries a one-way door Accept cannot carry. Send it back or remove it";
+    acceptNote = /[.!?]$/.test(why) ? why : why + ".";
   } else if (!groom) {
     acceptNote = id + " has no groom record to accept. Send it back or remove it.";
   } else if (!noRoute && !triage) {

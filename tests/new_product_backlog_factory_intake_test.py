@@ -25,6 +25,8 @@ import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_triage as triage  # noqa: E402
 import factory_merge as merge  # noqa: E402
+import factory_doors as doors  # noqa: E402
+import new_product_backlog_factory_merge_test as merge_fixtures  # noqa: E402  (records only)
 from support import fixture_git, git_project, plumbed_commit  # noqa: E402
 
 NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
@@ -1649,6 +1651,180 @@ class OneClickTest(Review):
         self.assertEqual(entries[a]["oneClickDoor"]["name"], "schema")
         self.assertEqual(entries[m]["oneClickDoor"]["name"], "schema")
         self.assertNotIn("oneClickDoor", entries[plain])
+        self.assertIs(entries[a]["oneClickDoorCarried"], True)
+        self.assertNotIn("oneClickDoorNote", entries[a])
+
+    # ------------------------- the second fix wave: a door that cannot be carried ----
+
+    def set_doors(self, door_list):
+        self.cfg["oneWayDoors"] = door_list
+        store.save_config(self.path, self.cfg)
+
+    def gone_door(self, item_id, name, merge=False, clear=True, why=None):
+        """The refusal for a recorded door the config no longer has."""
+        why = why or "which is no longer in the factory's config"
+        cannot = "the item it merges into cannot carry it" if merge else "its parts cannot carry it"
+        fix = ("give the door a word or a path in the config" if "no word or path" in why
+               else "put the door back in the config")
+        clearing = ", or clear it (factory clear-door)" if clear else ""
+        return (f'{item_id} carries the one-way door "{name}", {why}, so {cannot}: {fix}'
+                f"{clearing}, then accept again; or send it back or remove it")
+
+    def refused_untouched(self, item_id, message):
+        """A refusal that leaves the backlog and the whole event log as they were."""
+        log = events.recent(self.path, 200)
+        self.refused(item_id, "accept", message)
+        self.assertEqual(events.recent(self.path, 200), log)
+
+    def test_a_recorded_door_no_longer_in_the_config_refuses_the_split_and_the_merge(self):
+        door = {"name": "ledger", "matched": 'word "journal" in the description'}
+        a = self.split_card(triage=triage_record(door=door))
+        self.refused_untouched(a, self.gone_door(a, "ledger"))
+        target = self.add("Export every report")
+        m = self.merge_card(target, triage=triage_record(door=door))
+        self.refused_untouched(m, self.gone_door(m, "ledger", merge=True))
+        self.assertEqual(self.item(target)["notes"], "")
+
+    def test_a_door_the_config_gives_no_word_or_path_refuses(self):
+        self.set_doors([{"name": "money", "words": [], "paths": []}])
+        door = {"name": "money", "matched": 'word "invoice" in the description'}
+        a = self.split_card(triage=triage_record(door=door))
+        self.refused_untouched(a, self.gone_door(
+            a, "money", why="which the factory's config gives no word or path"))
+
+    def test_a_stale_recorded_door_refuses_even_when_todays_door_would_be_carried(self):
+        self.set_doors([{"name": "accounting", "words": ["ledger entry"], "paths": []}])
+        door = {"name": "ledger", "matched": 'word "journal" in the description'}
+        a = self.split_card(description="Post a ledger entry for each export.",
+                            triage=triage_record(door=door))
+        self.assertEqual(self.door_of(a)["name"], "accounting")
+        # clear-door refuses while the door check finds a door: the sentence does not offer it.
+        self.refused_untouched(a, self.gone_door(a, "ledger", clear=False))
+
+    def test_every_word_of_the_door_is_tried_not_only_the_first(self):
+        self.set_doors([{"name": "ledger", "words": ["--", "journal"], "paths": ["led/**"]}])
+        a = self.split_card(triage=triage_record(door={"name": "ledger",
+                                                       "matched": "path led/x.py"}))
+        result = self.review(a, "accept")
+        for part_id in result["split"]:
+            self.assertEqual(self.door_of(part_id)["name"], "ledger")
+            self.assertTrue(self.item(part_id)["notes"].endswith(
+                f"It carries {a}'s one-way door \"ledger\" (journal)."))
+
+    def test_a_recorded_door_and_todays_door_are_both_carried(self):
+        recorded = {"name": "money", "matched": 'word "invoice" in the notes'}
+        a = self.split_card(description="Needs a database change for the exports.",
+                            triage=triage_record(door=recorded))
+        self.assertEqual(self.door_of(a)["name"], "schema")
+        result = self.review(a, "accept")
+        both = (f"It carries {a}'s one-way door \"money\" (invoice). "
+                f"It carries {a}'s one-way door \"schema\" (database).")
+        active = {d["name"]: d for d in doors.active(self.cfg)}
+        for part_id in result["split"]:
+            row = self.item(part_id)
+            self.assertTrue(row["notes"].endswith(both))
+            for name in ("money", "schema"):
+                self.assertEqual(doors.match(row, [], [active[name]])["name"], name)
+        self.assertEqual(self.event_fields()["door"], "money")    # the recorded one first
+        target = self.add("Export every report")
+        m = self.merge_card(target, description="Needs a database change for the exports.",
+                            triage=triage_record(door=recorded))
+        self.review(m, "accept")
+        self.assertTrue(self.item(target)["notes"].endswith(both.replace(a, m)))
+
+    def test_a_door_matched_by_a_word_the_config_no_longer_has_is_carried_by_a_word_it_has(self):
+        self.set_doors([{"name": "money", "words": ["billing"], "paths": []}])
+        a = self.split_card(triage=triage_record(door={"name": "money",
+                                                       "matched": 'word "invoice" in the name'}))
+        result = self.review(a, "accept")
+        self.assertTrue(self.item(result["split"][0])["notes"].endswith(
+            f"It carries {a}'s one-way door \"money\" (billing)."))
+
+    def test_the_word_named_is_a_word_of_the_door_not_junk_the_name_carries(self):
+        a = self.split_card(triage=triage_record(door={
+            "name": "agent-settings", "matched": 'word "' + "Z" * 400 + '" in the notes'}))
+        result = self.review(a, "accept")
+        self.assertTrue(self.item(result["split"][0])["notes"].endswith(
+            f"It carries {a}'s one-way door \"agent-settings\" (claude.md)."))   # its first word
+
+    def test_found_by_path_only_for_a_door_with_paths_and_no_usable_word(self):
+        self.set_doors([{"name": "generated", "words": ["--"], "paths": ["gen/**"]}])
+        a = self.split_card(triage=triage_record(door={"name": "generated",
+                                                       "matched": 'word "gen" in the notes'}))
+        result = self.review(a, "accept")
+        self.assertTrue(self.item(result["split"][0])["notes"].endswith(
+            f"It carries {a}'s one-way door \"generated\", found by path (gen/**): the door check "
+            "looks for it again in this item's own brief and finished diff."))
+
+    def test_the_status_says_when_a_cards_door_cannot_be_carried(self):
+        door = {"name": "ledger", "matched": 'word "journal" in the description'}
+        a = self.split_card(triage=triage_record(door=door))
+        m = self.merge_card(self.b, triage=triage_record(door=door))
+        entries = {e["id"]: e for e in factory.status(self.path, NOW)["board"]["decide"]}
+        self.assertEqual(entries[a]["oneClickDoor"], door)
+        self.assertIs(entries[a]["oneClickDoorCarried"], False)
+        self.assertEqual(entries[a]["oneClickDoorNote"], self.gone_door(a, "ledger"))
+        self.assertEqual(entries[m]["oneClickDoorNote"], self.gone_door(m, "ledger", merge=True))
+
+    def test_the_event_names_the_door_on_one_bounded_line(self):
+        self.set_doors([{"name": "money\nsecond", "words": ["invoice"], "paths": []}])
+        name = "money\nsecond"
+        a = self.split_card(triage=triage_record(door={"name": name,
+                                                       "matched": 'word "invoice" in the name'}))
+        self.review(a, "accept")
+        self.assertEqual(self.event_fields()["door"], "money second")
+
+    def test_a_crafted_matched_text_is_read_in_bounded_time(self):
+        matched = 'word "' + '"' * 200000
+        self.assertIsNone(intake._matched_word(matched))
+        self.assertEqual(intake._matched_word('word "say "hi"" in the description'), 'say "hi"')
+        self.assertEqual(intake._matched_word('word "invoice"'), "invoice")
+        self.assertIsNone(intake._matched_word("path a/b.py"))
+
+    # --------------------- a merge's door reaches its target's gate (Minor 1) ----
+
+    def merge_target_at_merge(self, triage_rec=None):
+        f = merge_fixtures
+        rec = f.triage_record() if triage_rec is None else triage_rec
+        target = self.add("Export every report", stage="merge", triage=rec,
+                          build=f.build_record(f.C1, f.C2), verify=f.verify_record(f.C2),
+                          reviewed=f.reviewed_record(f.C2), pr=f.open_pr())
+        return target
+
+    def test_a_door_carried_into_a_target_at_merge_makes_its_pull_request_the_operators(self):
+        cfg = merge_fixtures.config()
+        target = self.merge_target_at_merge()
+        self.assertEqual(merge.gates(self.item(target), cfg), [])
+        before = self.item(target)["factory"]
+        a = self.merge_card(target, description="Needs a database change for the exports.")
+        self.review(a, "accept")
+        after = self.item(target)["factory"]
+        self.assertEqual(after["triage"]["door"], {
+            "name": "schema",
+            "matched": f'carried from {a} by a merge: word "database" in the description'})
+        self.assertEqual({k: v for k, v in after.items() if k != "triage"},
+                         {k: v for k, v in before.items() if k != "triage"})
+        self.assertEqual({k: v for k, v in after["triage"].items() if k != "door"},
+                         {k: v for k, v in before["triage"].items() if k != "door"})
+        self.assertEqual(merge.gates(self.item(target), cfg), ["door"])
+        # What the merge step decides on its next view of the pull request.
+        seen = merge_fixtures.seen()
+        decided = merge.decide(self.item(target), cfg, seen, merge_fixtures.NOW)
+        self.assertEqual(decided["do"], "note")
+        self.assertEqual((decided["pr"]["who"], decided["pr"]["why"]), ("operator", ["door"]))
+
+    def test_a_target_keeps_its_own_door_and_one_with_no_triage_record_gets_the_notes_only(self):
+        own = {"name": "money", "matched": 'word "invoice" in the name'}
+        target = self.merge_target_at_merge(merge_fixtures.triage_record(door=own))
+        a = self.merge_card(target, description="Needs a database change for the exports.")
+        self.review(a, "accept")
+        self.assertEqual(self.item(target)["factory"]["triage"]["door"], own)
+        bare = self.add("Export the other report", stage="groom")
+        before = self.item(bare)["factory"]
+        b = self.merge_card(bare, description="Needs a database change for the exports.")
+        self.review(b, "accept")
+        self.assertEqual(self.item(bare)["factory"], before)
+        self.assertIn("one-way door \"schema\"", self.item(bare)["notes"])
 
     # -------------------------------- what stays on GitHub (I-2) ----
 

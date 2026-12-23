@@ -30,7 +30,6 @@ it.
 from __future__ import annotations
 
 import copy
-import re
 import sys
 import threading
 import time
@@ -777,10 +776,11 @@ def _accept(data, item, cfg, now, by, route, groom, root) -> dict:
             reasons = ", ".join(obj["review"].get("reasons") or [])
             raise core.BacklogError(f"{item_id} has no route to accept ({reasons}): choose one")
     if verdict in ONE_CLICK:
-        door = one_click_door(item, cfg)
-        carried = (_split if verdict == "split" else _merge)(data, item, record, now, cfg, door)
+        plan = one_click_plan(item, cfg)
+        carried = (_split if verdict == "split" else _merge)(data, item, record, now, plan)
+        door = plan["door"] if plan else None
         return dict({"stage": None, "route": None, "proposed": None,
-                     "door": door["name"] if door else None,
+                     "door": store.one_line(door["name"], store.DOOR_TEXT_MAX) if door else None,
                      "verdict": verdict, "lowered": False}, **carried)
     before = stages.basis_hashes(item, data)
     if groom and _rewrites(record, item) and (record.get("basis") or {}).get("item") != before[0]:
@@ -872,47 +872,136 @@ def _repoint(data, gone: str, into: list) -> None:
         core.edit_item(data, other["id"], dependencies=moved)
 
 
-def one_click_door(item, cfg):
-    """The one-way door an item waiting with a split or merge card carries:
-    the door recorded on its triage record, else what the door check finds
-    on it today (the two sources _accept reads). None for any other card,
-    or with no door. factory.status shows it on the card (oneClickDoor)."""
+def one_click_doors(item, cfg) -> list:
+    """The one-way doors an item waiting with a split or merge card carries:
+    the door recorded on its triage record, and the door the door check
+    finds on it today when that one has another name. Both are carried,
+    each by its own sentence: a recorded door may be stale (renamed in the
+    config) and still hide the door the item has today. [] for any other
+    card, or with no door."""
     obj = item.get("factory") if isinstance(item.get("factory"), dict) else {}
     groom = obj.get("groom") if isinstance(obj.get("groom"), dict) else {}
     if groom.get("verdict") not in ONE_CLICK:
+        return []
+    found = [triage_stage._recorded_door(obj), triage_stage.item_door(item, cfg)]
+    found = [door for door in found if door]
+    if len(found) == 2 and found[0].get("name") == found[1].get("name"):
+        found = found[:1]
+    return found
+
+
+def one_click_plan(item, cfg):
+    """What a split or merge Accept does with the item's doors, the same
+    for the accept and for its card (factory.status): {"door": the door the
+    card, the event and the result name (the recorded one first, else
+    today's), "sentences": one per door carried (door_sentence),
+    "refusal": None, or the sentence that refuses the accept when a door
+    cannot be carried}. None for any other card, or with no door. No
+    accept takes a door away: a door that cannot be carried refuses the
+    split or merge, even when another door is carried."""
+    found = one_click_doors(item, cfg)
+    if not found:
         return None
-    return triage_stage._recorded_door(obj) or triage_stage.item_door(item, cfg)
+    verdict = item["factory"]["groom"]["verdict"]
+    sentences, refusal = [], None
+    for door in found:
+        sentence = door_sentence(item["id"], door, cfg)
+        if sentence is None:
+            refusal = refusal or _uncarried(item, door, cfg, verdict)
+        else:
+            sentences.append(sentence)
+    return {"door": found[0], "sentences": sentences, "refusal": refusal}
 
 
-_MATCHED_WORD = re.compile(r'word "(.+?)"(?: in the .*)?')
+def _uncarried(item, door, cfg, verdict) -> str:
+    """The refusal for a door door_sentence cannot carry, naming the ways
+    past it. clear-door is offered only when it would work: it refuses
+    while the door check finds a door on the item."""
+    name = store.one_line(door.get("name"), store.DOOR_TEXT_MAX)
+    current = _current_door(door, cfg)
+    if current is None:
+        why, fix = "which is no longer in the factory's config", "put the door back in the config"
+    else:
+        why = "which the factory's config gives no word or path"
+        fix = "give the door a word or a path in the config"
+    cannot = "the item it merges into cannot carry it" if verdict == "merge" \
+        else "its parts cannot carry it"
+    clearing = "" if triage_stage.item_door(item, cfg) else ", or clear it (factory clear-door)"
+    return (f'{item["id"]} carries the one-way door "{name}", {why}, so {cannot}: {fix}'
+            f"{clearing}, then accept again; or send it back or remove it")
 
 
-def door_sentence(item_id: str, door: dict, cfg: dict) -> str:
+def _current_door(door, cfg):
+    """The door of that name in force under `cfg` today, or None."""
+    return next((d for d in doors.active(cfg) if d.get("name") == door.get("name")), None)
+
+
+_MATCHED_MAX = 1000         # a pulled row's `matched` is read this far, no further
+
+
+def _matched_word(matched):
+    """The word a door's `matched` names ('word "<word>"', with or without
+    ' in the <where>'), or None. Plain string handling, and a text longer
+    than _MATCHED_MAX names no word (a pulled row's crafted text costs
+    nothing): the word ends at the first quote followed by the end or by
+    ' in the '."""
+    if (not isinstance(matched, str) or len(matched) > _MATCHED_MAX
+            or not matched.startswith('word "')):
+        return None
+    rest = matched[len('word "'):]
+    end = rest.find('"', 1)
+    while end != -1:
+        if end == len(rest) - 1 or rest.startswith(" in the ", end + 1):
+            return rest[:end]
+        end = rest.find('"', end + 1)
+    return None
+
+
+def door_sentence(item_id: str, door: dict, cfg: dict):
     """The sentence that carries `door` from item_id to a row the split or
     merge writes (a part's notes, the target's), so the door check finds it
-    there: no accept takes a door away. It names a word of the door, the
-    word that matched or else the door's first word as the config has it
-    today, checked with the real matcher. A door no word can carry (it has
-    only paths) is named with its path; the door check finds it again only
-    from that row's own brief and finished diff (a stated limit)."""
+    there, or None when it cannot be carried. It names a word of the door:
+    the word that matched first, then every word of the door as the config
+    has it today, each kept only if the real matcher finds the door in the
+    word by itself and in the sentence. A door with paths and no word that
+    carries it is named with its path (the matched one, else its first
+    pattern); the door check
+    finds it again only from that row's own brief and finished diff (a
+    stated limit). None when the door is no longer in the config, or the
+    config gives it neither a word that carries it nor a path."""
+    current = _current_door(door, cfg)
+    if current is None:
+        return None
     name = store.one_line(door.get("name"), store.DOOR_TEXT_MAX)
-    current = next((d for d in doors.active(cfg) if d.get("name") == door.get("name")), None)
-    words = [w.strip() for w in (current or {}).get("words") or []
-             if isinstance(w, str) and w.strip()]
-    matched = door.get("matched") if isinstance(door.get("matched"), str) else ""
-    found = _MATCHED_WORD.fullmatch(matched)
-    for word in ([found.group(1)] if found else []) + words[:1]:
-        sentence = f'It carries {item_id}\'s one-way door "{name}" ({store.one_line(word, 200)}).'
-        if current is not None and doors.word_match(sentence, [current]):
+    words = [w.strip() for w in current.get("words") or [] if isinstance(w, str) and w.strip()]
+    first = _matched_word(door.get("matched"))
+    for word in list(dict.fromkeys(([first] if first else []) + words)):
+        word = store.one_line(word, 200)
+        sentence = f'It carries {item_id}\'s one-way door "{name}" ({word}).'
+        # The word by itself, not only the door's name in the sentence, must be the door's.
+        if doors.word_match(word, [current]) and doors.word_match(sentence, [current]):
             return sentence
-    if matched.startswith("path "):
-        where = matched[len("path "):]
-    else:
-        paths = [p for p in (current or {}).get("paths") or [] if isinstance(p, str)]
-        where = paths[0] if paths else matched
+    patterns = [p.strip() for p in current.get("paths") or []
+                if isinstance(p, str) and doors._pattern_segments(p) is not None]
+    if not patterns:
+        return None
+    matched = door.get("matched") if isinstance(door.get("matched"), str) else ""
+    where = matched[len("path "):] if matched.startswith("path ") else patterns[0]
     return (f'It carries {item_id}\'s one-way door "{name}", found by path '
             f'({store.one_line(where, core.PATH_MAX)}): the door check looks for it again in '
             "this item's own brief and finished diff.")
+
+
+def _doors_carried(plan) -> str:
+    """The sentences a split's parts or a merge's target get, after a
+    space; a door that cannot be carried refuses (no accept takes a door
+    away). Called after the verdict's own checks, before anything is
+    written."""
+    if plan is None:
+        return ""
+    if plan["refusal"]:
+        raise core.BacklogError(plan["refusal"])
+    return " " + " ".join(plan["sentences"])
 
 
 def _carried(item_id: str, verdict: str, write) -> None:
@@ -925,18 +1014,19 @@ def _carried(item_id: str, verdict: str, write) -> None:
                                 + " ".join(str(e).split()) + "); send it back or remove it")
 
 
-def _split(data, item, record, now, cfg, door) -> dict:
+def _split(data, item, record, now, plan) -> dict:
     """Carry out a split in `data`: one new item per part, through core's own
     add (ids from its counter), with the original's priority, dependencies
     and do-not-build-before date and a notes line; the original's dependents
     depend on every part; the original is discarded with its notes line and
-    leaves the factory, as a retire does. A one-way door the item carries
-    (`door`, one_click_door) is carried to every part by a second sentence
+    leaves the factory, as a retire does. Every one-way door the item
+    carries (`plan`, one_click_plan) is carried to every part by a sentence
     of its notes line (door_sentence). Refused when the parts cannot be
     used (one whose description is empty once a planted brief is dropped
     too), when the record has no basis, or when the item's text changed
     since the groom read it (the record's basis): the parts were written
-    from that text. Returns {"split": the new ids}."""
+    from that text; and, after those, when a door cannot be carried.
+    Returns {"split": the new ids}."""
     item_id = item["id"]
     parts = _pending_of(record).get("parts")
     problems = stages._parts_problems(parts)
@@ -956,7 +1046,7 @@ def _split(data, item, record, now, cfg, door) -> dict:
                                 "to be groomed again")
     day = store.iso(now)[:10]
     summary = store.one_line(record.get("summary"), core.GROOM_SUMMARY_MAX)
-    carries = " " + door_sentence(item_id, door, cfg) if door else ""
+    carries = _doors_carried(plan)
     ids = []
 
     def write():
@@ -978,16 +1068,18 @@ def _split(data, item, record, now, cfg, door) -> dict:
     return {"split": ids}
 
 
-def _merge(data, item, record, now, cfg, door) -> dict:
+def _merge(data, item, record, now, plan) -> dict:
     """Carry out a merge in `data`: the item is discarded with its notes
     line and leaves the factory, as a retire does; the item it duplicates
     (the target) gets one notes line and nothing else; every other item that
     depended on the item depends on the target (the target's own dependency
-    on it is dropped). The item's own dependencies are not copied. A
+    on it is dropped). The item's own dependencies are not copied. Every
     one-way door the item carries goes into the target's notes line
-    (door_sentence), so the target may gain a door. Refused
-    when the target is the item itself, or no longer exists or is open.
-    Returns {"mergedInto": the target}."""
+    (door_sentence), so the target may gain a door; and a target with a
+    triage record that holds no door gets the card's door there too (the
+    merge gate reads the records, not the notes). Refused when the target
+    is the item itself, or no longer exists or is open, and then when a
+    door cannot be carried. Returns {"mergedInto": the target}."""
     item_id = item["id"]
     target = _pending_of(record).get("duplicateOf")
     if not (isinstance(target, str) and core.ID_RE.match(target)):
@@ -1003,19 +1095,38 @@ def _merge(data, item, record, now, cfg, door) -> dict:
     day = store.iso(now)[:10]
     summary = store.one_line(record.get("summary"), core.GROOM_SUMMARY_MAX)
     name = store.one_line(item.get("name"), stages.NAME_MAX)
-    carries = " " + door_sentence(item_id, door, cfg) if door else ""
+    carries = _doors_carried(plan)
 
     def write():
         _repoint(data, item_id, [target])
         core.edit_item(data, target, notes=_noted(
             core.get_item(data, target),
             f"Also covers {item_id} ({name}), merged into it on {day}.{carries}"))
+        if plan is not None:
+            _door_onto(data, target, item_id, plan["door"])
         core.edit_item(data, item_id, status="discarded", notes=_noted(
             item, f"Merged into {target} by the factory's groom on {day}: {summary}"))
         core.set_factory(data, item_id, None)   # discarded: nothing to remember
 
     _carried(item_id, "merge", write)
     return {"mergedInto": target}
+
+
+def _door_onto(data, target: str, item_id: str, door: dict) -> None:
+    """Write `door`, carried from item_id by a merge, onto the target's
+    triage record when it has one that holds no door, keeping every other
+    key of its factory object: the merge gate (factory_merge.gates) and
+    every later placement read the record. A target whose record has a
+    door keeps its own; one with no triage record has only the notes
+    sentence, which its triage will find."""
+    obj = core.get_item(data, target).get("factory")
+    record = obj.get("triage") if isinstance(obj, dict) else None
+    if not isinstance(record, dict) or record.get("door"):
+        return
+    matched = store.one_line(f"carried from {item_id} by a merge: {door.get('matched')}",
+                             store.DOOR_TEXT_MAX)
+    carried = {"name": store.one_line(door.get("name"), store.DOOR_TEXT_MAX), "matched": matched}
+    core.set_factory(data, target, dict(obj, triage=dict(record, door=carried)))
 
 
 def _rewrites(record, item) -> bool:

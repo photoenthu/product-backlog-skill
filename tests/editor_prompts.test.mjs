@@ -1029,17 +1029,41 @@ for (const dup of [undefined, "", 7, { a: 1 }]) {
   assert.equal(c.actions.accept, false, String(dup));
   assert.equal(c.acceptNote, "The groom names no item it duplicates. Send it back or remove it.");
 }
-// A split or merge card shows the door it would carry (the server's oneClickDoor), with the
-// line every other card uses for a door; a triage record's door comes first.
+// A split or merge card shows the door it would carry (the server's oneClickDoor) and where
+// Accept carries it: such a card has no route.
 const doorSplit = fxReviewCard(reviewEntry({ triage: undefined,
   oneClickDoor: { name: "schema", matched: "word \"database\" in the description" },
+  oneClickDoorCarried: true,
   groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: five.slice(0, 2) } } }));
-assert.equal(doorSplit.door, "Matched the one-way door schema (word \"database\" in the description), " +
-  "so it is never routed hands-off.");
+assert.equal(doorSplit.door, "Matched the one-way door schema (word \"database\" in the description): " +
+  "Accept carries it to every part.");
 assert.equal(doorSplit.actions.accept, true);
 const doorMerge = fxReviewCard(reviewEntry({ triage: undefined, oneClickDoor: { name: "money" },
   groom: { verdict: "merge", summary: "s", evidence: [], pending: { duplicateOf: "BL-002" } } }));
-assert.equal(doorMerge.door, "Matched the one-way door money, so it is never routed hands-off.");
+assert.equal(doorMerge.door, "Matched the one-way door money: Accept carries it to BL-002.");
+// A triage record's door on a split card (no oneClickDoor from an older server) is said the same way.
+const triagedSplit = fxReviewCard(reviewEntry({
+  triage: Object.assign({}, reviewEntry({}).triage, { door: { name: "schema", matched: "m" } }),
+  groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: five.slice(0, 2) } } }));
+assert.equal(triagedSplit.door, "Matched the one-way door schema (m): Accept carries it to every part.");
+assert.equal(triagedSplit.route, null);
+// A door the server says Accept cannot carry: no Accept, and the server's own sentence.
+const gone = "BL-007 carries the one-way door \"ledger\", which is no longer in the factory's config, " +
+  "so its parts cannot carry it: put the door back in the config, or clear it (factory clear-door), " +
+  "then accept again; or send it back or remove it";
+const goneSplit = fxReviewCard(reviewEntry({ id: "BL-007", triage: undefined,
+  oneClickDoor: { name: "ledger", matched: "word \"journal\" in the description" },
+  oneClickDoorCarried: false, oneClickDoorNote: gone,
+  groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: five.slice(0, 2) } } }));
+assert.equal(goneSplit.actions.accept, false);
+assert.equal(goneSplit.acceptNote, gone + ".");
+assert.equal(goneSplit.door, "Matched the one-way door ledger (word \"journal\" in the description).");
+const goneMerge = fxReviewCard(reviewEntry({ id: "BL-007", triage: undefined, oneClickDoor: { name: "ledger" },
+  oneClickDoorCarried: false,
+  groom: { verdict: "merge", summary: "s", evidence: [], pending: { duplicateOf: "BL-002" } } }));
+assert.equal(goneMerge.actions.accept, false);
+assert.equal(goneMerge.acceptNote, "BL-007 carries a one-way door Accept cannot carry. Send it back or " +
+  "remove it.");
 for (const bad of [null, "schema", { matched: "x" }, { name: "" }]) {
   assert.equal(fxReviewCard(reviewEntry({ triage: undefined, oneClickDoor: bad,
     groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: five.slice(0, 2) } } })).door, null);
