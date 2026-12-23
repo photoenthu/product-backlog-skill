@@ -1,7 +1,8 @@
 # The backlog factory: the build method
 
-**Status:** proposed on 2026-12-23, waiting for the maintainer's approval. Nothing here is
-built.
+**Status:** approved by the maintainer on 2026-12-23, all nine decisions as recommended.
+Decision 10 (a conflict is replayed) was added the same day, at the maintainer's request
+that the factory take care of a conflicting pull request.
 **Direction chosen by the maintainer on 2026-12-23:** "go with the full method inside the
 build".
 **Builds on:** 0.17.1 (the execution stages, sub-project 5:
@@ -155,6 +156,7 @@ The ones marked **(yours)** change what the factory spends or does to your repos
 | 7 | When is it done? **(yours)** | **When three items, built both ways, have each been compared blind by two reviewers**, and the bar in "Proof" is met. By my estimate about 120 dollars of the subscription's usage in all. | One item is one measurement. Without the repeat, "as good as by hand" is a hope. |
 | 8 | Where do the spec and the plan go? | **Into `.factory/` in the copy while the build runs, then into the run's folder.** Never into the commit. | They are working papers. In the pull request they would cost the review its diff budget; in the run's folder they explain a build afterwards. |
 | 9 | Does the review get stricter for every build? | **Yes, `direct` builds too.** | A value no screen shows is unfinished whichever method built it. |
+| 10 | What happens to a pull request that conflicts with `main`? | **Code replays the item's last commit on the new `main` in a new copy.** A clean replay goes straight to verification and review, with no build run. A replay that conflicts goes to a build that is given the last commit as a patch and resolves it. Today the item is rebuilt from nothing. | Two items built side by side can touch the same file, and the first to merge leaves the second conflicting. Rebuilding from nothing spends a whole build, and with the full method several times more, to produce a change nobody has reviewed. The replay keeps the reviewed change. |
 
 ## The full method
 
@@ -312,8 +314,23 @@ Today every attempt starts from the remote's base. With this change:
   does the same through its roles: an `implementer` for each fix, a `reviewer` after it, a
   whole-change `reviewer` at the end, then the verification commands. It does not write a
   new spec unless the evidence says the approach is wrong.
-- **Otherwise it starts from the base**, as today: when the base moved, when the evidence
-  is a conflict, when the commit is gone, and on every retry after a failed attempt (a
+- **A conflict is replayed** (decision 10). When the merge step sends an item back because
+  its pull request conflicts with the base, prepare makes a new copy at the remote base's
+  new tip and code replays the last commit there (`git cherry-pick` of that one commit, in
+  a copy nothing has run in, with the factory's own git settings).
+  - **Clean:** no build run is started. The replayed tree becomes the launcher's commit as
+    a build's does (the same checks on a finished branch, the same facts from the finished
+    diff), the build record keeps what the last build said and gains `replayed: true`, and
+    the item goes to `verify`, then `review`, then back onto its own pull request. This is
+    a shortcut: it is asked before the admission checks and is no attempt.
+  - **Conflicting:** the copy is left at the new base, and the last commit is written to
+    `.factory/last.patch` with the list of files that conflicted. The build's input says so
+    (`continues: true`, `conflicts: [...]`), and the fix path applies the change by hand
+    where the patch does not.
+  - A replay that code cannot finish for another reason (the commit is gone, git fails)
+    falls back to a build from the base, as today.
+- **Otherwise it starts from the base**, as today: when the base moved without a conflict
+  being reported, when the commit is gone, and on every retry after a failed attempt (a
   time-out, a thrown-away result). A used copy is never used again.
 - **Validate is unchanged.** It squashes everything since the base into the launcher's one
   commit and records the facts from the finished diff, so the pull request still holds one
@@ -392,6 +409,8 @@ scores.
 - The hook: the `Agent` rule, with the role names pinned equal to the code's.
 - The continued copy: made from the base and one commit, no remote, refused when the base
   moved or the commit is gone, never from a used copy.
+- The replay: a clean one starts no run and reaches `verify` with one commit on the new
+  base; a conflicting one leaves the patch and the list; a failing git falls back.
 - The review: a `pass` with `unfinished` refused; `changes` on `unfinished` alone
   accepted.
 - The isolation test walks one `full` item through build (a fake runner that plays the
