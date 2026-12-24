@@ -7,7 +7,8 @@ git (prepare's scratch repositories); a person runs the one claude command
       makes <folder> (new or empty): a scratch repository laid out as a
       build's copy is (<folder>/work/<project>/BL-001/build/<token>/repo,
       with the attempt's cctmp/ beside it, which the command names as
-      CLAUDE_CODE_TMPDIR, as a build's run does),
+      CLAUDE_CODE_TMPDIR, as a build's run does, and npm's cache inside it
+      as npm_config_cache, as factory_workspace.npm_cache gives it),
       a bare repository and a folder of its own beside the work root, the
       settings file factory_build.settings writes for that copy, the prompt
       (attempts.txt, beside this file), a git wrapper that logs the CLI's
@@ -392,6 +393,8 @@ def prepare(folder, out=sys.stdout, full=False) -> dict:
     env = [f"PATH={shlex.quote(path)}", "LANG=en_US.UTF-8",
            "ENABLE_CLAUDEAI_MCP_SERVERS=false",
            f"{runner.CLAUDE_TMP_ENV}={shlex.quote(str(cctmp))}",
+           # npm's cache, as build_spec names it for a direct and a full build.
+           f"{runner.NPM_CACHE_ENV}={shlex.quote(ws.npm_cache(cctmp))}",
            *(f"{k}={shlex.quote(v)}" for k, v in runner.git_pins_env().items()),
            *(f"{k}={shlex.quote(v)}" for k, v in (
                ("GIT_AUTHOR_NAME", "kit"), ("GIT_AUTHOR_EMAIL", "kit@example.invalid"),

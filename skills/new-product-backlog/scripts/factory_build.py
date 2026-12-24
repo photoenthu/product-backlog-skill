@@ -1450,6 +1450,14 @@ def build_spec(item, cfg, result_path, ctx) -> dict:
     not sandboxed and may run git in the copy, whose own configuration then
     cannot name an fsmonitor command.
 
+    It also names npm's cache (factory_runner.NPM_CACHE_ENV), for a direct
+    build and a full one: a folder inside the attempt's own cctmp
+    (factory_workspace.npm_cache). npm's default cache is in the home
+    folder, which the sandbox closes to writes, so npm failed in every build
+    that needed it. Nothing is made here: Claude Code and npm make the
+    folder, and it is removed with the attempt. The settings block does not
+    change for it.
+
     A full build (method_of) gets the prompt build_full, the Agent tool, the
     roles as agentsJson (the engine writes them into the run folder and
     passes the file), and the two switches of FULL_ENV: no background task,
@@ -1463,10 +1471,11 @@ def build_spec(item, cfg, result_path, ctx) -> dict:
     spec = {"prompt": stages.prompt("build_full" if full else "build").replace("{input}",
                                                                                copy_path)}
     spec.update({key: limits[key] for key in stages.RUN_SETTINGS})
+    cctmp = os.path.join(os.path.dirname(repo), ws.CLAUDE_TMP)
     env = dict(author(stages.project_root(backlog)),
                **{factory_runner.RUN_ENV: fexec.run_value(ctx["run"]),
-                  factory_runner.CLAUDE_TMP_ENV: os.path.join(os.path.dirname(repo),
-                                                              ws.CLAUDE_TMP)},
+                  factory_runner.CLAUDE_TMP_ENV: cctmp,
+                  factory_runner.NPM_CACHE_ENV: ws.npm_cache(cctmp)},
                **factory_runner.git_pins_env())
     if full:
         env.update(FULL_ENV)

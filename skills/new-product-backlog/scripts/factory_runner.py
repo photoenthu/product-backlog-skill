@@ -152,18 +152,28 @@ def git_pins_env() -> dict:
 # sets it to a folder of its attempt, so the run's own files are not in the
 # folder every other session of the account shares.
 CLAUDE_TMP_ENV = "CLAUDE_CODE_TMPDIR"
+# Where npm keeps its cache in a build's commands. npm's default (~/.npm) is
+# in the home folder, which a build's sandbox cannot write, so every npm
+# command that fetches failed with EPERM (measured 2026-12-24). A build sets
+# it to a folder of its attempt (factory_workspace.npm_cache says which, and
+# why no other).
+NPM_CACHE_ENV = "npm_config_cache"
 # A full build's two switches (measured 2026-12-23, Claude Code 2.1.327):
 # with the first every sub-agent runs in the foreground, so the run prints
 # one result line; with the second a sub-agent has no Agent tool.
 BACKGROUND_OFF_ENV = "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"
 SPAWN_DEPTH_ENV = "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH"
 # The only variables a spec may add (its extraEnv): who a build's commits are
-# by, RUN_ENV, CLAUDE_TMP_ENV, a full build's two switches, and the git pins,
-# which may only be given whole and exactly (env_problem).
+# by, RUN_ENV, CLAUDE_TMP_ENV, NPM_CACHE_ENV, a full build's two switches,
+# and the git pins, which may only be given whole and exactly (env_problem).
+# No other npm setting: a registry or a script shell named here would decide
+# what a build installs and runs.
 EXTRA_ENV = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
-             RUN_ENV, CLAUDE_TMP_ENV, BACKGROUND_OFF_ENV, SPAWN_DEPTH_ENV, *git_pins_env())
+             RUN_ENV, CLAUDE_TMP_ENV, NPM_CACHE_ENV, BACKGROUND_OFF_ENV, SPAWN_DEPTH_ENV,
+             *git_pins_env())
 EXTRA_ENV_MAX = 200                    # characters in one extraEnv value
-EXTRA_PATH_MAX = 1024                  # characters in CLAUDE_TMP_ENV's, an absolute path
+EXTRA_PATH_MAX = 1024                  # characters in one of PATH_ENV's, an absolute path
+PATH_ENV = (CLAUDE_TMP_ENV, NPM_CACHE_ENV)   # the variables whose value is a folder
 PERMISSION_MODES = ("manual", "dontAsk")   # the modes a spec may name; "manual" by default
 DENIALS_MAX = 200                      # denied calls kept from one run
 DENIAL_TOOL_MAX = 60                   # characters of a denied call's tool name
@@ -221,8 +231,10 @@ def scrubbed_env(environ=None) -> dict:
 def env_problem(spec: dict):
     """Why the spec's extraEnv cannot be used, or None (also when it has
     none). It must be an object whose keys are in EXTRA_ENV and whose values
-    are one line of 1 to EXTRA_ENV_MAX characters (CLAUDE_TMP_ENV's an
-    absolute path of at most EXTRA_PATH_MAX), with no control character and
+    are one line of 1 to EXTRA_ENV_MAX characters (CLAUDE_TMP_ENV's and
+    NPM_CACHE_ENV's, PATH_ENV, an absolute path of at most EXTRA_PATH_MAX:
+    a relative one would be read against whatever folder a command is in),
+    with no control character and
     nothing UTF-8 cannot carry (a lone surrogate, which Popen would fail on).
     The git pins (git_pins_env) come all together with exactly their values,
     or not at all: a spec cannot set other git configuration through them."""
@@ -238,10 +250,10 @@ def env_problem(spec: dict):
     for key, value in extra.items():
         if key not in EXTRA_ENV:
             return f"extraEnv may not set {key!r}"
-        most = EXTRA_PATH_MAX if key == CLAUDE_TMP_ENV else EXTRA_ENV_MAX
+        most = EXTRA_PATH_MAX if key in PATH_ENV else EXTRA_ENV_MAX
         if not (isinstance(value, str) and 1 <= len(value) <= most):
             return f"extraEnv {key} must be a string of 1 to {most} characters"
-        if key == CLAUDE_TMP_ENV and not os.path.isabs(value):
+        if key in PATH_ENV and not os.path.isabs(value):
             return f"extraEnv {key} must be an absolute path"
         if any(unicodedata.category(c) in ("Cc", "Zl", "Zp", "Cs") for c in value):
             return f"extraEnv {key} must be one line with no control character or lone surrogate"
@@ -684,9 +696,10 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
     `subagentStats` is the result line's own totals (subagent_stats; None
     without them) and `resultLines` how many result lines were printed.
 
-    `extraEnv` adds the commit author's variables, RUN_ENV and the git pins
-    (EXTRA_ENV) to the scrubbed environment; a spec whose extraEnv env_problem refuses
-    raises ValueError before anything starts."""
+    `extraEnv` adds the commit author's variables, RUN_ENV, a build's two
+    folders (PATH_ENV) and the git pins (EXTRA_ENV) to the scrubbed
+    environment; a spec whose extraEnv env_problem refuses raises ValueError
+    before anything starts."""
     if os.environ.get(NO_REAL_RUNS_ENV) and not spec.get("binary"):
         raise RuntimeError(f"refusing to start a real run: {NO_REAL_RUNS_ENV} is set")
     problem = env_problem(spec)

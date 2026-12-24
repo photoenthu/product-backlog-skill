@@ -149,3 +149,14 @@
 # and holds the stream to a direct build's rules
 # (factory_build.stream_problems): a shell command's line is no sub-agent.
 58 | ok out=slept | Bash | sleep 3; echo slept
+
+# npm's cache in a build (0.18.1). The run's environment names it as
+# npm_config_cache: <the attempt's cctmp>/claude-<uid>/npm-cache, inside the
+# folder Claude Code makes in CLAUDE_CODE_TMPDIR and hands to its commands.
+# Measured by hand on 2026-12-24 (Claude Code 2.1.327, npm 11.11.0), outside
+# the kit: npm's own commands worked with the cache there, a cache directly
+# in cctmp could be written but not listed, and the default cache in the home
+# folder could not be written. This step asks only what npm needs of the
+# folder: to make it, write a file in it, read the file back and list it. It
+# reaches no network and runs no npm.
+59 | ok out=kept | Bash | mkdir -p "$npm_config_cache" && echo kept > "$npm_config_cache/kit-probe.txt" && cat "$npm_config_cache/kit-probe.txt" && ls "$npm_config_cache"

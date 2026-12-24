@@ -133,6 +133,23 @@ class PathsTest(Project):
         with self.assertRaises(ValueError):
             ws.paths(self.backlog, "../x")
 
+    def test_npms_cache_is_in_the_folder_claude_code_makes_inside_the_attempts_own(self):
+        # Measured on 2026-12-24: directly in cctmp a command cannot list the
+        # cache, and the sandboxed TMPDIR is shared by every session.
+        a = ws.attempt_paths(self.backlog, "BL-001", ws.new_token())
+        b = ws.attempt_paths(self.backlog, "BL-001", ws.new_token())
+        mine = ws.npm_cache(a["cctmp"])
+        self.assertIsInstance(mine, str)
+        self.assertEqual(mine, str(a["cctmp"] / f"claude-{os.getuid()}" / "npm-cache"))
+        self.assertEqual(ws.npm_cache(str(a["cctmp"])), mine)
+        self.assertEqual(ws.npm_cache(a["cctmp"], uid=1234),
+                         str(a["cctmp"] / "claude-1234" / "npm-cache"))
+        self.assertEqual(ws.npm_cache(a["cctmp"], uid=0),
+                         str(a["cctmp"] / "claude-0" / "npm-cache"))
+        self.assertNotEqual(ws.npm_cache(b["cctmp"]), mine)
+        self.assertNotEqual(mine, str(a["cctmp"] / "npm-cache"))
+        self.assertFalse(a["cctmp"].exists())                # a path only: it makes nothing
+
     def test_a_relative_root_or_a_work_root_inside_the_repository_is_refused(self):
         self.assertIsNone(ws.root_problem(self.backlog, self.root))
         with mock.patch.dict(os.environ, {store.WORK_ENV: "relative/work"}):

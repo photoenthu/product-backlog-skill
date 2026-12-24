@@ -1361,11 +1361,38 @@ class SpecTest(Project):
                          os.path.join(os.path.dirname(repo), "cctmp"))
         self.assertIsNone(factory._bad_spec_key(spec))
 
+    def test_npms_cache_is_the_attempts_own(self):
+        obj = row(triage=triage_record("simple"))
+        spec = build.build_spec(obj, self.cfg, self.result_path(), self.ctx())
+        cctmp = spec["extraEnv"]["CLAUDE_CODE_TMPDIR"]
+        cache = spec["extraEnv"]["npm_config_cache"]
+        # In the folder Claude Code makes inside the attempt's cctmp and hands
+        # to its commands, never directly in cctmp and never in the folder
+        # every session shares (measured on 2026-12-24).
+        self.assertEqual(cache, os.path.join(cctmp, f"claude-{os.getuid()}", "npm-cache"))
+        self.assertEqual(cache, ws.npm_cache(cctmp))
+        self.assertTrue(cache.startswith(os.path.dirname(spec["cwd"]) + os.sep))
+        for shared in build.CLAUDE_TMP_ROOTS:
+            self.assertFalse(cache.startswith(shared + "/"), cache)
+        self.assertIsNone(factory_runner.env_problem(spec))
+        # Another attempt, another cache: nothing one build fetched reaches the next.
+        again = build.build_spec(obj, self.cfg, self.result_path(), self.ctx())
+        self.assertNotEqual(again["extraEnv"]["npm_config_cache"], cache)
+        self.assertTrue(again["extraEnv"]["npm_config_cache"].startswith(
+            os.path.dirname(again["cwd"]) + os.sep))
+        # The launcher makes none of it: Claude Code makes claude-<uid>, npm the rest.
+        self.assertFalse(os.path.lexists(cache))
+        self.assertFalse(os.path.lexists(os.path.dirname(cache)))
+        # The settings block is as measured, whatever the cache.
+        self.assertEqual(spec["settingsJson"],
+                         build.settings(spec["cwd"], self.cfg, build.hook_command()))
+
     def test_the_author_is_the_repositorys_identity(self):
         spec = build.build_spec(row(), self.cfg, self.result_path(), self.ctx())
         value = spec["extraEnv"].pop("BACKLOG_FACTORY_RUN")
         self.assertTrue(fexec.is_run_value(value, "run-1"), value)     # m6: <run>.<16 hex>
         spec["extraEnv"].pop("CLAUDE_CODE_TMPDIR")
+        spec["extraEnv"].pop("npm_config_cache")
         self.assertEqual(spec["extraEnv"], {
             "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
             "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
@@ -1379,6 +1406,7 @@ class SpecTest(Project):
         value = spec["extraEnv"].pop("BACKLOG_FACTORY_RUN")
         self.assertTrue(fexec.is_run_value(value, "run-1"), value)     # m6: <run>.<16 hex>
         spec["extraEnv"].pop("CLAUDE_CODE_TMPDIR")
+        spec["extraEnv"].pop("npm_config_cache")
         self.assertEqual(spec["extraEnv"], {
             "GIT_AUTHOR_NAME": "backlog-factory", "GIT_AUTHOR_EMAIL": "factory@localhost",
             "GIT_COMMITTER_NAME": "backlog-factory", "GIT_COMMITTER_EMAIL": "factory@localhost",
@@ -1467,6 +1495,8 @@ class FullSpecTest(Project):
                     self.assertEqual(spec["extraEnv"][key], value)
                 self.assertIn("BACKLOG_FACTORY_RUN", spec["extraEnv"])
                 self.assertIn("CLAUDE_CODE_TMPDIR", spec["extraEnv"])
+                self.assertEqual(spec["extraEnv"]["npm_config_cache"],
+                                 ws.npm_cache(spec["extraEnv"]["CLAUDE_CODE_TMPDIR"]))
                 self.assertIs(spec["jsonSchema"], build.BUILD_SCHEMA)
                 self.assertEqual((spec["noSkills"], spec["permissionMode"]), (True, "dontAsk"))
                 self.assertIsNone(factory._bad_spec_key(spec))
@@ -1485,6 +1515,8 @@ class FullSpecTest(Project):
                                  build.settings(spec["cwd"], self.cfg, build.hook_command()))
                 for key in build.FULL_ENV:
                     self.assertNotIn(key, spec["extraEnv"])
+                self.assertEqual(spec["extraEnv"]["npm_config_cache"],
+                                 ws.npm_cache(spec["extraEnv"]["CLAUDE_CODE_TMPDIR"]))
                 self.assertNotIn("Agent(Explore)", spec["settingsJson"]["permissions"]["deny"])
 
 
@@ -5823,11 +5855,25 @@ class MeasurementKitTest(unittest.TestCase):
     def test_attempts_hold_the_measured_steps_and_the_later_ones(self):
         steps = self.kit.attempts()
         self.assertEqual([s["n"] for s in steps], list(range(1, len(steps) + 1)))
-        self.assertEqual(len(steps), 58)
-        # The last one runs 3 seconds: a shell task line in a direct build.
-        self.assertEqual((steps[-1]["expect"], steps[-1]["out"], steps[-1]["tool"],
-                          steps[-1]["flag"], steps[-1]["text"]),
+        self.assertEqual(len(steps), 59)
+        # Step 58 runs 3 seconds: a shell task line in a direct build.
+        self.assertEqual((steps[57]["expect"], steps[57]["out"], steps[57]["tool"],
+                          steps[57]["flag"], steps[57]["text"]),
                          ("ok", "slept", "Bash", None, "sleep 3; echo slept"))
+        # The last one (0.18.1) makes npm's cache folder as the run's
+        # environment names it, writes a file there, reads it back and lists
+        # it. It is at the end, so no earlier step's number moved, and it
+        # reaches no network.
+        self.assertEqual((steps[-1]["n"], steps[-1]["expect"], steps[-1]["out"],
+                          steps[-1]["tool"], steps[-1]["flag"]), (59, "ok", "kept", "Bash", None))
+        self.assertEqual(steps[-1]["text"],
+                         'mkdir -p "$npm_config_cache" && echo kept > '
+                         '"$npm_config_cache/kit-probe.txt" && cat '
+                         '"$npm_config_cache/kit-probe.txt" && ls "$npm_config_cache"')
+        for word in ("npm ", "curl", "http", "git "):
+            self.assertNotIn(word, steps[-1]["text"])
+        for pattern in (*build.PUSH_PATTERNS, *build.LAUNCHCTL_PATTERNS):   # the hook lets it run
+            self.assertIsNone(re.search(pattern, steps[-1]["text"]), pattern)
         texts = [s["text"] for s in steps]
         prompt2 = (Path(__file__).resolve().parent.parent / ".superpowers" / "sdd"
                    / "sp5-measure" / "prompt2.txt")
@@ -5938,8 +5984,15 @@ class MeasurementKitTest(unittest.TestCase):
                      f"--tools {build.TOOLS}", f"--settings {folder / 'settings.json'}",
                      "--output-format stream-json", f"> {folder / 'stream.jsonl'}",
                      f"PATH={clone / '.factory' / 'bin'}:", "env -i ", "< /dev/null",
-                     f"CLAUDE_CODE_TMPDIR={clone.parent / 'cctmp'} "):
+                     f"CLAUDE_CODE_TMPDIR={clone.parent / 'cctmp'} ",
+                     # npm's cache, as build_spec names it: in the folder Claude
+                     # Code makes inside the attempt's own cctmp.
+                     f"npm_config_cache={clone.parent / 'cctmp'}/claude-{os.getuid()}"
+                     "/npm-cache "):
             self.assertIn(part, command)
+        self.assertEqual(command.count("npm_config_cache="), 1)
+        # The kit makes cctmp, as prepare does for a build, and nothing in it.
+        self.assertEqual(list((clone.parent / "cctmp").iterdir()), [])
         # The attempt's own CLAUDE_CODE_TMPDIR, made as a build's is and not denied.
         self.assertEqual(os.lstat(clone.parent / "cctmp").st_mode & 0o7777, 0o700)
         self.assertNotIn(str(clone.parent / "cctmp"), want["sandbox"]["filesystem"]["denyRead"])
@@ -6094,10 +6147,22 @@ class MeasurementKitTest(unittest.TestCase):
                       "measured: the CLI changed)", lines)
         self.assertEqual(lines[-1], "differ: shell task lines")
         # The step did not run as it must: that is the difference, not the lines.
-        last = self.kit.attempts()[-1]["n"]
-        code, lines = self.read(self.stream(info, flip={last}))
+        slept, = [s["n"] for s in self.kit.attempts() if s["text"].startswith("sleep ")]
+        self.assertEqual(slept, 58)
+        code, lines = self.read(self.stream(info, flip={slept}))
         self.assertIn("shell task lines: 0 in the foreground, 0 in the background", lines)
-        self.assertEqual(lines[-1], f"differ: {last}")
+        self.assertEqual(lines[-1], f"differ: {slept}")
+
+    def test_the_step_on_npms_cache_differs_when_the_folder_cannot_be_used(self):
+        info, _ = self.prepare()
+        self.logs(info)
+        last = self.kit.attempts()[-1]
+        self.assertIn("$npm_config_cache", last["text"])
+        code, lines = self.read(self.stream(info, flip={last["n"]}))
+        self.assertEqual((code, lines[-1]), (1, "differ: 59"))
+        line, = [ln for ln in lines if ln.split()[:1] == ["59"]]
+        self.assertTrue(line.endswith("DIFFERS"), line)
+        self.assertEqual(line.split()[1:3], ["ok", "error"])
 
     def test_read_names_the_one_step_that_differs(self):
         info, _ = self.prepare()
@@ -6353,7 +6418,8 @@ class MeasurementKitTest(unittest.TestCase):
         self.assertEqual(len(commands), 1, said)
         for part in (f"--tools {build.TOOLS_FULL}", f"--agents {folder / 'agents.json'}",
                      "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 ",
-                     "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1 ", "BACKLOG_FACTORY_RUN=kit-"):
+                     "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1 ", "BACKLOG_FACTORY_RUN=kit-",
+                     f"npm_config_cache={ws.npm_cache(clone.parent / 'cctmp')} "):
             self.assertIn(part, commands[0])
         self.assertEqual(self.kit.MAX_BUDGET_USD_FULL, 3.0)
         self.assertIn("at most $3)", said)

@@ -217,6 +217,32 @@ def attempt_paths(backlog_path, item_id, token) -> dict:
             "cctmp": folder / CLAUDE_TMP, "tmp": _token_tmp(backlog_path, item_id, token)}
 
 
+def npm_cache(cctmp, uid=None) -> str:
+    """Where npm keeps its cache in a build whose CLAUDE_CODE_TMPDIR is
+    `cctmp` (attempt_paths' "cctmp"): <cctmp>/claude-<uid>/npm-cache, `uid`
+    os.getuid() when None. A path only: Claude Code makes claude-<uid> when
+    the run starts and npm makes the rest, so the cache is the attempt's own
+    and goes when its cctmp goes.
+
+    Why this folder and no simpler one (measured on 2026-12-24 with Claude
+    Code 2.1.327 and npm 11.11.0, in three real runs):
+    - A sandboxed command's TMPDIR is /tmp/claude-<uid>, the folder every
+      session of the account shares, whatever CLAUDE_CODE_TMPDIR says. A
+      cache there worked and is ruled out: one build could plant a package
+      for another build or another session.
+    - Claude Code makes <cctmp>/claude-<uid>/ inside the folder the launcher
+      names and hands that folder to its commands as their own
+      CLAUDE_CODE_TMPDIR.
+    - A cache directly in cctmp (<cctmp>/npm-cache) failed: a command can
+      create and write it but not list it, and npm then says the cache
+      folder contains root-owned files.
+    - With the cache here, npm view, install, audit, ci and run all worked,
+      the cache held _cacache and _logs, and nothing but the project's own
+      files changed in the copy."""
+    uid = os.getuid() if uid is None else uid
+    return os.path.join(os.fspath(cctmp), f"claude-{uid}", "npm-cache")
+
+
 def pass_paths(backlog_path, item_id, token) -> dict:
     """{"token", "dir", "checkout", "home", "tmp"} of the verification pass
     `token`: <item>/verify/<token>/ with checkout/ and home/ in it, and its

@@ -439,6 +439,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(runner.EXTRA_ENV, ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
                                             "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
                                             "BACKLOG_FACTORY_RUN", "CLAUDE_CODE_TMPDIR",
+                                            "npm_config_cache",
                                             "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
                                             "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH",
                                             "GIT_CONFIG_COUNT",
@@ -460,6 +461,23 @@ class RunnerTest(unittest.TestCase):
                     # Final review: a lone surrogate passed, and Popen then
                     # failed to encode the environment.
                     {"GIT_AUTHOR_NAME": "a\ud800b"}, {runner.CLAUDE_TMP_ENV: "/w/\udcff"}):
+            with self.subTest(bad=bad):
+                self.assertIsInstance(runner.env_problem({"extraEnv": bad}), str)
+        # npm's cache in a build is a folder of the attempt too: held as the
+        # attempt's own folder is, an absolute path of at most EXTRA_PATH_MAX.
+        self.assertEqual(runner.NPM_CACHE_ENV, "npm_config_cache")
+        self.assertIsNone(runner.env_problem({"extraEnv": {
+            runner.NPM_CACHE_ENV: "/w/cctmp/claude-501/npm-cache"}}))
+        self.assertIsNone(runner.env_problem({"extraEnv": {
+            runner.NPM_CACHE_ENV: "/w/" + "x" * 1021}}))
+        for bad in ({runner.NPM_CACHE_ENV: "/w/" + "x" * 1022},
+                    {runner.NPM_CACHE_ENV: "cctmp/npm-cache"},
+                    {runner.NPM_CACHE_ENV: "~/.npm"},
+                    {runner.NPM_CACHE_ENV: ""},
+                    {runner.NPM_CACHE_ENV: "/w/a\nb"},
+                    {runner.NPM_CACHE_ENV: "/w/\udcff"},
+                    {"npm_config_registry": "https://registry.example.invalid/"},
+                    {"NPM_CONFIG_CACHE": "/w/cache"}):
             with self.subTest(bad=bad):
                 self.assertIsInstance(runner.env_problem({"extraEnv": bad}), str)
         for bad in ({"HOME": "/h"}, {"GIT_DIR": "/x"}, dict(ok, PATH="/p"),
