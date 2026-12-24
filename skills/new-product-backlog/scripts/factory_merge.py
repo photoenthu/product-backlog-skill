@@ -104,6 +104,9 @@ MERGE_RETRIES = 5               # merge calls GitHub could not answer, then refu
 WORKFLOWS = ".github/workflows"
 TITLE_MAX = 120
 BODY_MAX = 60_000
+# The last line of a body that was cut: the notes may be what was lost.
+BODY_CUT = ("- The rest of this description was cut. Run factory prs to see the notes "
+            "for you to add.")
 NAME_MAX = 100                  # a check's or a command's name, a door's name, in the text
 ZWSP = "\u200b"                 # breaks a mention, a reference and a link
 GH_TIMEOUT = 60
@@ -135,7 +138,8 @@ FAILED_STATES = ("FAILURE", "ERROR")
 PENDING_STATES = ("PENDING", "EXPECTED")
 # What a body line may start with: everything else would be free text.
 LINE_STARTS = ("## ", "- ", "Summary: ", "Verdict: ", "Reason: ", "Verification ",
-               "Not shown to the reviewer", "Unfinished, by the review", "None.", "Built by the backlog factory")
+               "Not shown to the reviewer", "Unfinished, by the review", "None.",
+               "Built by the backlog factory")
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 # git's words for a push the remote branch's position refused.
 _NOT_FAST_FORWARD = re.compile(r"\((fetch first|non-fast-forward|stale info)\)")
@@ -515,8 +519,9 @@ def body(item) -> str:
     last = f"Built by the backlog factory from {safe(item.get('id'), 20)}."
     text = "\n".join(out + [last])      # out ends with an empty line: a paragraph of its own
     if len(text) > BODY_MAX:
-        kept = text[:BODY_MAX - len(last) - 2]
-        text = kept[:max(0, kept.rfind("\n"))] + "\n\n" + last    # whole lines only
+        kept = text[:BODY_MAX - len(last) - len(BODY_CUT) - 4]
+        text = (kept[:max(0, kept.rfind("\n"))] + "\n\n" + last    # whole lines only
+                + "\n\n" + BODY_CUT)
     return text
 
 

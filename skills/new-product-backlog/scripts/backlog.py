@@ -1015,12 +1015,14 @@ def build_parser() -> argparse.ArgumentParser:
     fp = fsub.add_parser("precedents"); fp.add_argument("path")
     fp.add_argument("--retire", metavar="D-NNN", help="retire this precedent")
     fp.add_argument("--json", action="store_true", help="print the precedents as JSON")
-    fp = fsub.add_parser("prs"); fp.add_argument("path")
+    fp = fsub.add_parser(
+        "prs", help="list the pull requests",
+        description="List the pull requests. Under each one: the notes for the project's "
+                    "instruction files, what the build left out and what the review "
+                    "found unfinished.")
+    fp.add_argument("path")
     fp.add_argument("--json", action="store_true",
-                    help="print the pull requests and main's state as JSON. "
-                         "Under each pull request: the notes for the project's "
-                         "instruction files, what the build left out and what the "
-                         "review found unfinished.")
+                    help="print the pull requests and main's state as JSON")
     fp = fsub.add_parser("pr"); fp.add_argument("path"); fp.add_argument("id")
     fp.add_argument("--open", action="store_true",
                     help="push the reviewed commit and open its pull request. "

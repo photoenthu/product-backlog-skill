@@ -576,6 +576,41 @@ class SafeTest(unittest.TestCase):
             "method": "direct", "docNotes": [NOTES[0]],
             "leftOut": [{"kind": "docs", "name": "n", "why": ""}], "unfinished": ["ok"]})
         self.assertEqual(merge.notes({"id": "BL-009"})["docNotes"], [])
+        wrong = item()
+        wrong["factory"]["build"].update(docNotes="CLAUDE.md: x", surfaces=7)
+        wrong["factory"]["reviewed"].update(unfinished=None)
+        self.assertEqual(merge.notes(wrong), {"method": "direct", "docNotes": [],
+                                              "leftOut": [], "unfinished": []})
+
+    def test_a_flag_needs_a_real_false_or_true(self):
+        it = noted_item()
+        it["factory"]["build"].update(reviewedLast="no", replayed=1)
+        flags = merge.body(it).split("## Flags\n\n")[1].split("\n\n")[0]
+        self.assertEqual(flags, "None.")
+
+    def test_a_body_cut_at_the_limit_says_so(self):
+        it = hostile_item()
+        full = "x" * 40
+        obj = it["factory"]
+        obj["build"].update(
+            summary=full * 50, choices=[{"question": full * 4, "choice": full * 7,
+                                         "why": full * 7}] * 30,
+            followUps=[full * 7] * 30, docNotes=[{"file": "a/b.md", "text": full * 10}] * 3,
+            surfaces=[{"kind": "docs", "name": full[:30], "status": "left-out",
+                       "why": full * 5}] * 30)
+        obj["decisions"] = [dict(obj["decisions"][1], question=full * 4,
+                                 answer={"by": "operator", "at": at(NOW), "via": "cli",
+                                         "text": full * 25})] * 40
+        obj["assumptions"] = [{"question": full * 4, "answer": full * 10, "source": None}] * 40
+        obj["reviewed"].update(unfinished=[full * 7] * 10,
+                               findings=[{"severity": "should", "file": "a.md", "line": 3,
+                                          "text": full * 12}] * 40)
+        text = merge.body(it)
+        self.assertLessEqual(len(text), merge.BODY_MAX)
+        self.assertEqual(text.split("\n")[-1], merge.BODY_CUT)
+        self.assertIn("Built by the backlog factory from BL-001.", text)
+        self.assertNotIn(merge.BODY_CUT, merge.body(noted_item()))
+        self.assertNotIn(merge.BODY_CUT, merge.body(item()))
 
     def test_a_plain_body(self):
         text = merge.body(item())
