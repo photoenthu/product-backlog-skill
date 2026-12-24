@@ -8,7 +8,10 @@ sandbox), review, the push to a local bare remote, the pull request (a fake
 gh), a merge the fake reports, the item shipped, and local main brought up
 to date by a merge: the other session's files stay as they were, every path
 the launcher's commits touch is one the factory owns, and the only ref the
-launcher pushes is the item's factory/ branch.
+launcher pushes is the item's factory/ branch. A second walk takes the same
+item through a full build (the fake runner plays the four roles), verify,
+review, the pull request with its note for the instruction file, and the
+merge.
 
 A fake runner answers every run; no real run is ever started, gh is a fake
 (BACKLOG_FACTORY_GH_BINARY), the remote is a local bare repository whose
@@ -106,6 +109,25 @@ RESULTS = {id(stages.GROOM_SCHEMA): GROOM, id(questions.QUESTIONS_SCHEMA): QUEST
 BUILT = {"outcome": "built", "summary": "Added the chart's colours.",
          "choices": [{"question": "Where?", "choice": "src/chart.py", "why": "The convention."}],
          "checks": [{"command": "test -f src/chart.py", "passed": True}], "followUps": []}
+# A full build, as its run's own record shows it: the roles in the order they ran.
+PLAY = ("explorer", "architect", "implementer", "reviewer", "implementer", "reviewer")
+NOTE = {"file": "CLAUDE.md", "text": "The chart colours have one owner: the charts module."}
+
+
+def full_surfaces():
+    """One answer for each fixed kind: one changed, one left out, the rest not impacted."""
+    out = []
+    for kind in core.SURFACE_FIXED_KINDS:
+        entry = {"kind": kind, "name": f"the {kind} here", "status": "not-impacted"}
+        if kind == "callers":
+            entry.update(status="changed", paths=["src/chart.py"])
+        if kind == "docs":
+            entry.update(name="the README", status="left-out",
+                         why="No page describes the chart yet.")
+        out.append(entry)
+    return out
+
+
 SLUG = "o/r"
 OTHER_COMMIT = "the other session's own commit"
 URL = "https://github.com/o/r/pull/5"
@@ -191,6 +213,8 @@ class FullDayIsolationTest(unittest.TestCase):
         self.runs.append(Path(spec["resultPath"]).parent.name)
         if spec.get("tools") == build.TOOLS:
             return self.build_run(spec)
+        if spec.get("tools") == build.TOOLS_FULL:
+            return self.full_build_run(spec)
         return good(copy.deepcopy(RESULTS.get(id(spec["jsonSchema"]), TRIAGE)))
 
     def build_run(self, spec):
@@ -205,6 +229,20 @@ class FullDayIsolationTest(unittest.TestCase):
                                   text=True, env=env, timeout=30)
             self.assertEqual(done.returncode, 0, done.stderr)
         return good(copy.deepcopy(BUILT))
+
+    def full_build_run(self, spec):
+        """A full build as its run leaves it: the same commit, the roles the
+        run's own record shows, one result line, one model on the bill, and
+        the two result fields. What the run was given is kept for the test."""
+        self.full_spec = copy.deepcopy(spec)
+        self.roles_given = json.loads(Path(spec["agentsFile"]).read_text())
+        self.settings_given = json.loads(Path(spec["settings"]).read_text())
+        done = self.build_run(spec)
+        done["structured"].update(surfaces=full_surfaces(), docNotes=[dict(NOTE)])
+        done.update(tasks=[{"type": role, "backgrounded": False, "depth": 1} for role in PLAY],
+                    tasksCut=False, resultLines=1)
+        done["result"]["modelUsage"] = {"claude-sonnet-5-5": {"costUSD": 0.01}}
+        return done
 
     def tick(self, now):
         result = factory.tick(self.path, runner=self.runner, now=now)
@@ -602,6 +640,100 @@ class FullDayIsolationTest(unittest.TestCase):
 
         # Over the whole day: the launcher's commits touched only owned
         # paths, and the one ref it ever pushed is the item's branch.
+        self.assert_owned(day_start, "over the whole day")
+        self.assertEqual(self.pushed_refs(), ["refs/heads/" + branch])
+        self.assertEqual(sorted(self.remote_refs()), ["refs/heads/" + branch, "refs/heads/main"])
+
+    @requires_sandbox
+    def test_a_full_item_goes_through_build_verify_review_and_merge(self):
+        # The project has an instruction file, so a doc note has a file to name.
+        # Committed by path: the other session's staged file stays staged.
+        (self.root / "CLAUDE.md").write_text("# Notes for agents\n")
+        self.git("add", "--", "CLAUDE.md")
+        self.git("commit", "-q", "-m", "the project's instruction file", "--", "CLAUDE.md")
+        self.git("push", "-q", "origin", "main")
+        self.git("fetch", "-q", "origin")
+        self.assertEqual(self.other_session(), self.other)
+        day_start = self.git("rev-parse", "HEAD").strip()
+        now = self.walk_to_build()
+        base = self.git("rev-parse", "origin/main").strip()
+        hook = self.remote / "hooks" / "pre-receive"
+        hook.write_text(PRE_RECEIVE)
+        hook.chmod(0o755)
+        slug = mock.patch.object(fgit, "remote_slug", return_value=SLUG)
+        slug.start()
+        self.addCleanup(slug.stop)
+        log = planned_gh(self, {"pr list": [{"out": "[]"}, {"out": json.dumps(
+            [{"number": 5, "url": URL, "isCrossRepository": False}])}],
+            "pr create": {"out": URL + "\n"}}, self.path.parent)
+        cfg = store.load_config(self.path)
+        cfg["stages"]["build"]["mode"] = "on"
+        cfg["stages"]["build"]["byComplexity"]["simple"]["method"] = "full"
+        cfg["stages"]["verify"]["commands"] = [{
+            "name": "chart", "run": "test -f src/chart.py && grep -q COLOURS src/chart.py",
+            "timeoutSeconds": 60}]
+        store.save_config(self.path, cfg)
+
+        # Build, by the full method: the fake run plays the roles.
+        now += timedelta(minutes=10)
+        self.assertEqual(self.exec_tick(now, "after the full build")["result"], "ok")
+        spec = self.full_spec
+        run_dir = Path(spec["resultPath"]).parent
+        self.assertEqual(spec["tools"], build.TOOLS_FULL)
+        self.assertEqual(Path(spec["agentsFile"]), run_dir / "agents.json")
+        self.assertEqual(self.roles_given, build.roles("sonnet"))
+        self.assertEqual(sorted(self.roles_given), sorted(core.BUILD_ROLES))
+        for key, value in build.FULL_ENV.items():
+            self.assertEqual(spec["extraEnv"][key], value)
+        for kind in build.BUILTIN_AGENT_TYPES:
+            self.assertIn(f"Agent({kind})", self.settings_given["permissions"]["deny"])
+        self.assertFalse(str(run_dir).startswith(str(Path(spec["cwd"]))))    # outside the copy
+        record = self.row("BL-002")["build"]
+        self.assertEqual(self.stage_of("BL-002"), "verify")
+        self.assertEqual((record["method"], record["agents"], record["reviewedLast"]),
+                         ("full", {"explorer": 1, "architect": 1, "implementer": 2,
+                                   "reviewer": 2}, True))
+        self.assertEqual(record["docNotes"], [NOTE])
+        self.assertEqual([(s["kind"], s["status"]) for s in record["surfaces"]],
+                         [(s["kind"], s["status"]) for s in full_surfaces()])
+        self.assertEqual(json.loads(self.path.read_text())["schemaVersion"], 6)
+        branch = record["branch"]
+        self.assertEqual(self.git("diff", "--name-only", base, record["head"]).split(),
+                         ["src/chart.py"])
+        self.assertFalse((self.root / "src" / "chart.py").exists())
+
+        # Verify and review, as for any build.
+        now += timedelta(minutes=10)
+        self.assertEqual(self.exec_tick(now, "after verify")["result"], "ok")
+        self.assertEqual(self.stage_of("BL-002"), "review")
+        now += timedelta(minutes=10)
+        self.assertEqual(self.exec_tick(now, "after the review")["result"], "ok")
+        self.assertEqual(self.stage_of("BL-002"), "merge")
+        self.assertEqual(self.pushed_refs(), [])
+
+        # The pull request carries the note for the instruction file and what was left out.
+        now += timedelta(minutes=10)
+        self.exec_tick(now, "after the pull request was opened")
+        pr = self.row("BL-002")["pr"]
+        self.assertEqual((pr["state"], pr["number"], pr["head"]), ("open", 5, record["head"]))
+        created = [c for c in gh_calls(log) if c["key"] == "pr create"]
+        self.assertEqual(len(created), 1)
+        body = created[0]["stdin"]
+        self.assertIn("## For you to add\n\n- CLAUDE.md: The chart colours have one owner: the "
+                      "charts module.\n", body)
+        self.assertIn("- docs, the README: No page describes the chart yet.\n", body)
+        self.assertEqual(self.pushed_refs(), ["refs/heads/" + branch])
+        self.assertEqual(self.remote_refs()["refs/heads/main"], base)
+
+        # The operator merges it on GitHub: the item is shipped.
+        self.merge_on_github(record["head"], base)
+        self.replan(log, {"pr view": self.view("MERGED", record["head"], base)})
+        now += timedelta(minutes=10)
+        self.exec_tick(now, "after the merge on GitHub")
+        item = core.get_item(core.load(self.path), "BL-002")
+        self.assertEqual((item["status"], item["factory"]["stage"]), ("shipped", "done"))
+
+        # Over the whole day: only owned paths, and one pushed ref.
         self.assert_owned(day_start, "over the whole day")
         self.assertEqual(self.pushed_refs(), ["refs/heads/" + branch])
         self.assertEqual(sorted(self.remote_refs()), ["refs/heads/" + branch, "refs/heads/main"])
