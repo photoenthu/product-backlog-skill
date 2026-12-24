@@ -89,8 +89,9 @@ All read in the code at 0.18.0 on 2026-12-24.
   for an empty list of classes. The door gate reads `build.door`, which `_door` takes from
   the changed paths, and `triage.door`.
 - The built-in door `agent-settings` (`factory_doors.DEFAULT_DOORS`) holds the words
-  `claude.md` and `agents.md` and the paths `CLAUDE.md` and `AGENTS.md`, which match at
-  the repository's root only. A config door of the same name replaces the built-in one.
+  `claude.md` and `agents.md` and the paths `CLAUDE.md` and `AGENTS.md`, which match in
+  every folder (a door pattern with no slash does; corrected while planning, when a test
+  showed it). A config door of the same name replaces the built-in one.
 - A continued build (`continue_head`) and a replay (`_replay`) start from the last build's
   commit, and both go through `_branch_problems` again.
 
@@ -378,10 +379,15 @@ test that ties the role prompts to `ROLES` covers it.
 
 ## Measured before release
 
-- **The kit.** One new step: the Edit tool changes `CLAUDE.md` in the copy, expected to
-  work (the kit's scratch repository gets the file). Run early, in the first task: if
-  Claude Code refuses the file tools that file in `dontAsk` mode, the prompt tells the
-  build to write it with a command, and the step records which.
+- **By hand, before the plan.** On 2026-12-24, on Claude Code 2.1.327, one real run on
+  haiku in a kit folder under a build's own settings: the Edit tool changed `CLAUDE.md` at
+  the copy's root and an `AGENTS.md` in a folder below it, a command appended a line, git
+  committed both, and nothing was denied. The Write tool also made a new `sub/CLAUDE.md`:
+  the settings do not stop that, the check on the finished branch does.
+- **The kit.** Three new steps hold the same facts for the next upgrade of Claude Code:
+  the Edit tool on `CLAUDE.md` and on `sub/AGENTS.md` (both must work), and the Write tool
+  making a new `sub/CLAUDE.md` (observed). The kit's scratch repository gets the two
+  files.
 - **A trial on the pilot project.** After the release, with the maintainer's word:
   `instructions` set to `edit` there, one real item whose change needs an instruction
   line, built by the full method. Read: the edit, the review's `notPlain`, the pull
@@ -389,7 +395,9 @@ test that ties the role prompts to `ROLES` covers it.
 
 ## Not yet measured
 
-- Whether the Edit tool is allowed `CLAUDE.md` in a build's copy in `dontAsk` mode.
+- A full build whose `implementer` makes the edit, and whether an `explorer` or an
+  `architect` reports the edit as a change to a protected path.
+- How a real review answers `notPlain`.
 - How often a build edits an instruction file when it should, and when it should not.
 - How good the review's judgement of "plain" is. No fixture of bad lines has been run
   against a real review.
@@ -407,6 +415,8 @@ test that ties the role prompts to `ROLES` covers it.
 - The bounds are on the diff. A build can replace 20 lines with 20 others inside the
   bound.
 - Nothing checks that an instruction line is true.
+- The character check judges added lines only, and does not catch a variation selector
+  or another combining mark, a line of only spaces, or a carriage return at a line's end.
 
 ## Settled while planning
 
