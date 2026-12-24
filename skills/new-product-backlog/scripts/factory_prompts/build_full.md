@@ -197,6 +197,7 @@ every step for the whole item.
   `built` and passes code's checks, code keeps a copy of the spec and the plan beside the
   run's record.
 - These rules bind every sub-agent too. Each role's own instructions repeat them.
+{instructions}
 
 ## What to return
 
@@ -230,9 +231,7 @@ Return one JSON object, and nothing else, with these fields:
     them with git's own list, and a `changed` surface with no changed file throws the
     result away.
   - `why`: 300 characters at most. It is required for `left-out`.
-- `docNotes`: at most 3 things the project's instruction files should say after this
-  change. You cannot change those files (they are in `protected`), so the operator adds
-  each note. Each has:
+{instructions}
   - `file`: the path, from the repository's root, of a `CLAUDE.md` or `AGENTS.md` that
     exists at `base`.
   - `text`: the text it needs, 400 characters at most, on one line.

@@ -69,6 +69,79 @@ def prompt(name: str) -> str:
     return (PROMPTS_DIR / f"{name}.md").read_text(encoding="utf-8")
 
 
+INSTRUCTIONS_MARK = "{instructions}"
+"""The line of a prompt that stands for what the prompt says about the
+project's instruction files. A prompt holds it once for each part of its
+section in instructions_<mode>.md, as a whole line."""
+SECTION_START = "## "       # a section of instructions_<mode>.md: "## <prompt name>"
+
+
+def instruction_parts(mode: str) -> dict:
+    """Prompt name -> the parts of its section in instructions_<mode>.md,
+    each part a list of lines.
+
+    A section starts at a line "## <prompt name>" and ends at the next line
+    that starts with "## ". Inside it a line that is INSTRUCTIONS_MARK and
+    nothing else separates one part from the next, so a section always has
+    one part more than it has such lines. Every other line belongs to a part,
+    a blank one too: the notes file must give back release 0.18.1's prompts
+    byte for byte, and a reader that dropped or added a blank line could not.
+    What stands before the first section is for the maintainer and reaches no
+    prompt. A name that heads two sections is refused: the second would
+    replace the first without a word."""
+    if mode not in store.INSTRUCTION_MODES:
+        raise ValueError(f"{mode!r} is not a mode of the instruction files: "
+                         + ", ".join(store.INSTRUCTION_MODES))
+    lines = prompt(f"instructions_{mode}").split("\n")
+    if lines[-1] == "":
+        lines.pop()                 # the file's last line end starts no line
+    sections: dict = {}
+    parts = None
+    for line in lines:
+        if line.startswith(SECTION_START):
+            name = line[len(SECTION_START):].strip()
+            if name in sections:
+                raise ValueError(f"instructions_{mode}.md has two sections named {name!r}")
+            parts = sections[name] = [[]]
+        elif parts is None:
+            continue
+        elif line == INSTRUCTIONS_MARK:
+            parts.append([])
+        else:
+            parts[-1].append(line)
+    return sections
+
+
+def filled(name: str, mode: str) -> str:
+    """The text of prompt `name` for `mode` ("notes" or "edit"): each line of
+    it that is INSTRUCTIONS_MARK and nothing else is replaced by the lines of
+    one part of the prompt's section in instructions_<mode>.md, the first such
+    line by the first part, the second by the second. A part with no line
+    removes the line.
+
+    Raises ValueError when the prompt's mark lines and the section's parts are
+    not the same number, a missing section included: a prompt sent with a mark
+    left in it, or with a part left out, would tell a build the wrong thing
+    about what it may write, and no later check reads a prompt. A prompt with
+    no mark line and no section is returned as it is."""
+    text = prompt(name)
+    parts = instruction_parts(mode).get(name, [])
+    lines = text.split("\n")
+    marks = sum(1 for line in lines if line == INSTRUCTIONS_MARK)
+    if marks != len(parts):
+        raise ValueError(f"the prompt {name} holds {marks} {INSTRUCTIONS_MARK} line(s) and "
+                         f"instructions_{mode}.md has {len(parts)} part(s) for it")
+    if not marks:
+        return text
+    out, rest = [], iter(parts)
+    for line in lines:
+        if line == INSTRUCTIONS_MARK:
+            out.extend(next(rest))
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
 def project_root(path) -> Path:
     """<root> when the backlog is at <root>/docs/backlog/, else its folder."""
     folder = Path(path).parent

@@ -101,6 +101,10 @@ ROLES = {
         "reports findings. Changes nothing.")},
 }
 AGENTS_FOLDER = "build_agents"
+LINES_MARK = "{maxInstructionLines}"
+"""Where the build's text for the mode `edit` holds the config's bound on an
+instruction edit (stages.build.maxInstructionLines). build_spec fills it. A
+role's text holds no number: the directing run writes it into the task."""
 FULL_ENV = {factory_runner.BACKGROUND_OFF_ENV: "1", factory_runner.SPAWN_DEPTH_ENV: "1"}
 PROTECTED = (".factory/**", ".claude/**", "**/.claude/**", "CLAUDE.md", "**/CLAUDE.md",
              "CLAUDE.local.md", "**/CLAUDE.local.md", "AGENTS.md", "**/AGENTS.md", ".mcp.json",
@@ -279,16 +283,21 @@ def method_of(item, cfg) -> str:
     return cfg["stages"]["build"]["byComplexity"][level(item, cfg)]["method"]
 
 
-def role_prompt(name) -> str:
-    """The text of factory_prompts/build_agents/<name>.md."""
-    return stages.prompt(f"{AGENTS_FOLDER}/{name}")
+def role_prompt(name, mode="notes") -> str:
+    """The text of factory_prompts/build_agents/<name>.md, filled for the
+    instruction files' `mode` (stages.filled). Only the implementer's and the
+    reviewer's texts hold a mark: the explorer and the architect change
+    nothing and judge no finished change, so neither is told of the mode."""
+    return stages.filled(f"{AGENTS_FOLDER}/{name}", mode)
 
 
-def roles(model) -> dict:
-    """The roles file of one full build: each of ROLES with its prompt, its
-    tools, its turn limit and the build's own `model`. A new object every
-    time: the engine writes it into the run folder."""
-    return {name: {"description": role["description"], "prompt": role_prompt(name),
+def roles(model, mode="notes") -> dict:
+    """The roles file of one full build: each of ROLES with its prompt for
+    the instruction files' `mode`, its tools, its turn limit and the build's
+    own `model`. A new object every time: the engine writes it into the run
+    folder. The default mode gives release 0.18.1's file, which is what the
+    measuring kit asks for."""
+    return {name: {"description": role["description"], "prompt": role_prompt(name, mode),
                    "tools": list(role["tools"]), "model": model, "maxTurns": role["maxTurns"]}
             for name, role in ROLES.items()}
 
@@ -1473,15 +1482,24 @@ def build_spec(item, cfg, result_path, ctx) -> dict:
     A full build (method_of) gets the prompt build_full, the Agent tool, the
     roles as agentsJson (the engine writes them into the run folder and
     passes the file), and the two switches of FULL_ENV: no background task,
-    no agent inside an agent."""
+    no agent inside an agent.
+
+    The prompt and the roles' texts are filled for the instruction files'
+    mode (stages.filled, store.instruction_mode). In `edit` the bound on an
+    instruction edit is written into the prompt as a number (LINES_MARK), so
+    the build reads the same number its finished branch is checked against.
+    The path of input.json is put in last, so nothing in a path is filled."""
     backlog = ctx["backlog_path"]
     repo = os.path.realpath(ws.attempt_paths(backlog, item["id"], ws.new_token())["repo"])
     limits = cfg["stages"]["build"]["byComplexity"][level(item, cfg)]
     method = limits["method"]
     full = method == "full"
     copy_path = os.path.join(repo, *INPUT_COPY)
-    spec = {"prompt": stages.prompt("build_full" if full else "build").replace("{input}",
-                                                                               copy_path)}
+    mode = store.instruction_mode(cfg)
+    text = stages.filled("build_full" if full else "build", mode)
+    if mode == "edit":
+        text = text.replace(LINES_MARK, str(cfg["stages"]["build"]["maxInstructionLines"]))
+    spec = {"prompt": text.replace("{input}", copy_path)}     # last: a path is not text
     spec.update({key: limits[key] for key in stages.RUN_SETTINGS})
     cctmp = os.path.join(os.path.dirname(repo), ws.CLAUDE_TMP)
     env = dict(author(stages.project_root(backlog)),
@@ -1491,7 +1509,7 @@ def build_spec(item, cfg, result_path, ctx) -> dict:
                **factory_runner.git_pins_env())
     if full:
         env.update(FULL_ENV)
-        spec["agentsJson"] = roles(limits["model"])
+        spec["agentsJson"] = roles(limits["model"], mode)
     spec.update(tools=TOOLS_FULL if full else TOOLS, noSkills=True, permissionMode="dontAsk",
                 cwd=repo, settingsJson=settings(repo, cfg, hook_command(), method),
                 extraEnv=env, jsonSchema=BUILD_SCHEMA, inputCopy=copy_path)

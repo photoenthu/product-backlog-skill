@@ -232,11 +232,18 @@ def review_spec(item, cfg, result_path, ctx) -> dict:
     names <item>/verify/<token>/checkout, which prepare makes. The engine asks
     the spec once per run, so every run gets its own checkout. Read-only and
     structured (stage_spec, which refuses a change of tools or noSkills).
-    The prompt names input.json's copy and the diff file by their paths."""
+    The prompt names input.json's copy and the diff file by their paths.
+
+    The prompt is filled for the instruction files' mode (stages.filled,
+    store.instruction_mode): in `edit` the text asks for `notPlain` and says
+    what the working folder holds; in `notes` it is release 0.18.1's text.
+    The schema is one for both modes: review_validate refuses a `notPlain`
+    with entries where no instruction file was edited."""
     checkout = os.path.realpath(
         ws.pass_paths(ctx["backlog_path"], item["id"], ws.new_token())["checkout"])
     copy_path = os.path.join(checkout, *INPUT_COPY)
-    text = (stages.prompt("review").replace("{input}", copy_path)
+    mode = store.instruction_mode(cfg)
+    text = (stages.filled("review", mode).replace("{input}", copy_path)
             .replace("{diff}", os.path.join(checkout, DIFF_FILE)))
     return stages.stage_spec(cfg, "review", text, jsonSchema=REVIEW_SCHEMA,
                              model=review_model(item, cfg), cwd=checkout, inputCopy=copy_path)

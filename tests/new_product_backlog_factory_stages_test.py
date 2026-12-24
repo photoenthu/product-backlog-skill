@@ -2910,5 +2910,163 @@ class BacklogOnlyCommitInASubfolderTest(unittest.TestCase):
                 stages._backlog_only_problem(project, built, "docs/backlog", "commit"))
 
 
+# ------------------------------------------- the instruction files' texts ----
+
+PROMPTS_0_18_1 = Path(__file__).resolve().parent / "fixtures" / "prompts_0_18_1"
+FILLED = ("build", "build_full", "review", "build_agents/implementer",
+          "build_agents/reviewer")
+MARK = stages.INSTRUCTIONS_MARK
+
+
+class FilledTest(unittest.TestCase):
+    """stages.filled, on prompts of the test's own in a temporary folder."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir = Path(folder.name)
+        patcher = mock.patch.object(stages, "PROMPTS_DIR", self.dir)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write(self, name, text):
+        path = self.dir / f"{name}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def test_the_mark_is_the_one_the_prompts_hold(self):
+        self.assertEqual(stages.INSTRUCTIONS_MARK, "{instructions}")
+
+    def test_each_mark_line_gets_its_part_in_order(self):
+        self.write("p", f"one\n{MARK}\ntwo\n{MARK}\nthree\n")
+        self.write("instructions_notes", f"For the maintainer.\n## p\nA\nB\n{MARK}\nC\n")
+        self.write("instructions_edit", f"## p\nX\n{MARK}\nY\nZ\n")
+        self.assertEqual(stages.filled("p", "notes"), "one\nA\nB\ntwo\nC\nthree\n")
+        self.assertEqual(stages.filled("p", "edit"), "one\nX\ntwo\nY\nZ\nthree\n")
+
+    def test_a_part_with_no_line_removes_the_mark_line(self):
+        self.write("p", f"one\n{MARK}\ntwo\n{MARK}\n")
+        self.write("instructions_notes", f"## p\n{MARK}\n## q\nnot ours\n")
+        self.assertEqual(stages.filled("p", "notes"), "one\ntwo\n")
+
+    def test_every_line_of_a_part_is_kept_a_blank_one_too(self):
+        self.write("p", f"one\n{MARK}\ntwo\n")
+        self.write("instructions_notes", "## p\n\n### A heading of the part\n\n  indented  \n\n")
+        self.assertEqual(stages.filled("p", "notes"),
+                         "one\n\n### A heading of the part\n\n  indented  \n\ntwo\n")
+
+    def test_a_section_ends_at_the_next_and_what_stands_before_the_first_reaches_no_prompt(self):
+        self.write("p", f"{MARK}\n")
+        self.write("q/r", f"{MARK}\n")
+        self.write("instructions_notes", "# Title\nfor nobody\n## p\nP\n## q/r\nR\n")
+        self.assertEqual(stages.filled("p", "notes"), "P\n")
+        self.assertEqual(stages.filled("q/r", "notes"), "R\n")
+        self.assertEqual(stages.instruction_parts("notes"), {"p": [["P"]], "q/r": [["R"]]})
+
+    def test_only_a_whole_line_is_a_mark(self):
+        self.write("p", f"see {MARK} here\n {MARK}\n{MARK} \n{MARK}\n")
+        self.write("instructions_notes", "## p\nA\n")
+        self.assertEqual(stages.filled("p", "notes"),
+                         f"see {MARK} here\n {MARK}\n{MARK} \nA\n")
+
+    def test_a_prompt_with_no_mark_and_no_section_is_returned_as_it_is(self):
+        self.write("p", "one\ntwo")
+        self.write("instructions_notes", "## q\nQ\n")
+        self.assertEqual(stages.filled("p", "notes"), "one\ntwo")
+
+    def test_a_file_or_a_prompt_without_a_last_line_end_loses_nothing(self):
+        self.write("p", f"one\n{MARK}")
+        self.write("instructions_notes", "## p\nA")
+        self.assertEqual(stages.filled("p", "notes"), "one\nA")
+
+    def test_marks_and_parts_that_differ_in_number_are_refused(self):
+        self.write("instructions_notes", f"## two\nA\n{MARK}\nB\n## one\nA\n")
+        for name, text, marks, parts in (("two", f"{MARK}\n", 1, 2),
+                                         ("two", f"{MARK}\n{MARK}\n{MARK}\n", 3, 2),
+                                         ("one", "no mark\n", 0, 1),
+                                         ("none", f"{MARK}\n", 1, 0)):
+            with self.subTest(name=name, marks=marks):
+                self.write(name, text)
+                with self.assertRaises(ValueError) as caught:
+                    stages.filled(name, "notes")
+                self.assertEqual(str(caught.exception),
+                                 f"the prompt {name} holds {marks} {MARK} line(s) and "
+                                 f"instructions_notes.md has {parts} part(s) for it")
+
+    def test_an_unknown_mode_is_refused(self):
+        self.write("p", "one\n")
+        for mode in ("", "off", "Edit", None):
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                stages.filled("p", mode)
+
+    def test_a_name_that_heads_two_sections_is_refused(self):
+        self.write("p", f"{MARK}\n")
+        self.write("instructions_edit", "## p\nA\n## q\nB\n## p\nC\n")
+        with self.assertRaises(ValueError) as caught:
+            stages.filled("p", "edit")
+        self.assertIn("two sections named 'p'", str(caught.exception))
+
+
+class InstructionTextsTest(unittest.TestCase):
+    """The two real files, and the five prompts they fill."""
+    PARTS = {"build": 2, "build_full": 2, "review": 3, "build_agents/implementer": 1,
+             "build_agents/reviewer": 1}
+
+    def test_in_notes_every_prompt_is_release_0_18_1_byte_for_byte(self):
+        for name in FILLED:
+            with self.subTest(prompt=name):
+                wanted = (PROMPTS_0_18_1 / f"{name}.md").read_bytes()
+                self.assertEqual(stages.filled(name, "notes").encode("utf-8"), wanted)
+
+    def test_the_kept_prompts_are_the_five_and_no_other(self):
+        found = sorted(p.relative_to(PROMPTS_0_18_1).as_posix()[:-len(".md")]
+                       for p in PROMPTS_0_18_1.rglob("*") if p.is_file())
+        self.assertEqual(found, sorted(FILLED))
+
+    def test_both_files_hold_the_same_sections_with_the_same_number_of_parts(self):
+        for mode in store.INSTRUCTION_MODES:
+            with self.subTest(mode=mode):
+                parts = stages.instruction_parts(mode)
+                self.assertEqual(list(parts), list(FILLED))
+                self.assertEqual({name: len(found) for name, found in parts.items()},
+                                 self.PARTS)
+
+    def test_no_filled_prompt_keeps_a_mark_and_edit_says_something_else(self):
+        for name in FILLED:
+            with self.subTest(prompt=name):
+                notes, edit = stages.filled(name, "notes"), stages.filled(name, "edit")
+                self.assertEqual(stages.prompt(name).split("\n").count(MARK), self.PARTS[name])
+                self.assertNotIn(MARK, notes)
+                self.assertNotIn(MARK, edit)
+                self.assertNotEqual(notes, edit)
+
+    def test_every_other_prompt_holds_no_mark_and_is_left_as_it_is(self):
+        others = [name for name in sorted(
+            p.relative_to(stages.PROMPTS_DIR).as_posix()[:-len(".md")]
+            for p in stages.PROMPTS_DIR.rglob("*.md"))
+            if name not in FILLED and not name.startswith("instructions_")]
+        for name in ("groom", "triage", "build_agents/explorer", "build_agents/architect"):
+            self.assertIn(name, others)
+        for name in others:
+            for mode in store.INSTRUCTION_MODES:
+                with self.subTest(prompt=name, mode=mode):
+                    self.assertNotIn(MARK, stages.prompt(name))
+                    self.assertEqual(stages.filled(name, mode), stages.prompt(name))
+
+    def test_a_direct_and_a_full_build_are_told_the_same_about_an_edit(self):
+        edit, notes = stages.instruction_parts("edit"), stages.instruction_parts("notes")
+        direct, full = edit["build"], edit["build_full"]
+        self.assertEqual(full[0][:len(direct[0])], direct[0])
+        self.assertGreater(len(full[0]), len(direct[0]))     # and the method's own paragraph
+        self.assertEqual(full[1], direct[1])
+        self.assertEqual(notes["build_full"], notes["build"])
+
+    def test_neither_file_holds_a_long_dash(self):
+        for mode in store.INSTRUCTION_MODES:
+            raw = stages.prompt(f"instructions_{mode}")
+            self.assertNotIn("\u2014", raw)
+            self.assertNotIn("\u2013", raw)
+
+
 if __name__ == "__main__":
     unittest.main()

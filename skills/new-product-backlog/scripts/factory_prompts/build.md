@@ -101,6 +101,7 @@ that and this run does not.
   conventions point to and record it in `choices`. When a wrong guess would waste the
   build, stop and answer `blocked` with the question instead.
 - Only committed work counts. Anything you leave uncommitted is lost.
+{instructions}
 
 ## What to return
 
@@ -134,9 +135,7 @@ Return one JSON object, and nothing else, with these fields:
     them with git's own list, and a `changed` surface with no changed file throws the
     result away.
   - `why`: 300 characters at most. It is required for `left-out`.
-- `docNotes`: at most 3 things the project's instruction files should say after this
-  change. You cannot change those files (they are in `protected`), so the operator adds
-  each note. Each has:
+{instructions}
   - `file`: the path, from the repository's root, of a `CLAUDE.md` or `AGENTS.md` that
     exists at `base`.
   - `text`: the text it needs, 400 characters at most, on one line.

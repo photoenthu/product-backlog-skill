@@ -39,9 +39,7 @@ findings. With `escalate`, a person merges: the factory never merges it by itsel
        `not-impacted`, `already-covered` or `left-out`), its `paths` when it gave any,
        and `why` for one it left out. Empty when the build gave none. It is the build's
        claim, not a fact.
-     - `docNotes`: what the build says the project's instruction files (`CLAUDE.md`,
-       `AGENTS.md`) should say after this change, each with the `file` and the `text`.
-       A build cannot change those files: the operator adds each note.
+{instructions}
    - `verify`: the verification `commands` code ran on the commit, each with its `name`
      and its `exit` code (0 passed), and `baseTests`: null, or, when existing tests were
      changed, `pass` or `fail` for the changed tests as they were at the base, run on the
@@ -123,11 +121,7 @@ it; name the file instead. That holds for every text you return.
    surface is unfinished unless the brief's "not in scope" names it. With no surfaces
    given, ask the same of the change itself. Each thing the item needs that the change
    does not deliver goes into `unfinished`, in one line.
-5. A changed or deleted existing test, a version change, or a change outside the brief's
-   scope is a finding. So is a change that does not follow a decision. When the change
-   adds something the project's instruction file lists by rule (a new command in a list
-   of commands, a new file in a list of files) and `docNotes` is empty, that is a
-   `should` finding.
+{instructions}
 6. Rate each finding:
    - `blocker`: the change must not merge as it is.
    - `should`: it ought to be fixed, but the change can merge without it.
@@ -158,6 +152,7 @@ Return one JSON object, and nothing else, with these fields:
   - `text`: what is wrong and what would fix it, 500 characters at most.
 - `unfinished`: up to ten things the item needs that the change does not deliver, each
   one plain line of 300 characters at most. Leave it out when there are none.
+{instructions}
 - `reason`: one paragraph on why you gave this verdict, 1,000 characters at most.
 
 `verdict` and `reason` are required; the other fields are optional. Every text is one

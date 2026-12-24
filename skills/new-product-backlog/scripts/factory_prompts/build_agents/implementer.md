@@ -39,5 +39,6 @@ The build's rules:
   build, stop and report the question.
 - Only committed work counts. Anything you leave uncommitted is lost.
 - A sub-agent cannot start a sub-agent.
+{instructions}
 
 Never copy the contents of a file into your report: name the file.
