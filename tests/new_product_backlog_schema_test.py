@@ -94,6 +94,10 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         entry = surfaces["items"]
         self.assertIs(entry["additionalProperties"], False)
         self.assertEqual(entry["required"], ["kind", "name", "status"])
+        # `why` is only for a left-out surface, and optional there, as in core.
+        self.assertEqual(entry["if"], {"properties": {"status": {"const": "left-out"}}})
+        self.assertEqual(entry["else"], {"not": {"required": ["why"]}})
+        self.assertNotIn("then", entry)
         self.assertEqual(set(entry["properties"]), {"kind", "name", "status", "why"})
         self.assertEqual(entry["properties"]["kind"]["enum"], list(core.SURFACE_KINDS))
         self.assertEqual(entry["properties"]["status"]["enum"], list(core.SURFACE_STATUSES))

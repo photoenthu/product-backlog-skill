@@ -285,6 +285,8 @@
                     "type": "object",
                     "additionalProperties": false,
                     "required": ["kind", "name", "status"],
+                    "if": { "properties": { "status": { "const": "left-out" } } },
+                    "else": { "not": { "required": ["why"] } },
                     "properties": {
                       "kind": { "type": "string", "enum": ["config", "operator-surface", "data", "callers", "scheduled", "observability", "tests", "docs", "profile"] },
                       "name": { "type": "string", "maxLength": 80 },

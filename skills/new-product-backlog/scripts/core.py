@@ -27,8 +27,8 @@ FACTORY_SCHEMA_VERSION = 2    # required once any item carries a factory object
 FRONT_HALF_SCHEMA_VERSION = 3  # required once a factory object carries a record key
 DECISIONS_SCHEMA_VERSION = 4   # required once one carries a decision record or is at screen
 EXECUTION_SCHEMA_VERSION = 5   # required once one carries an execution record
-METHOD_SCHEMA_VERSION = 6      # required once a build record carries a method key, or a
-                               # reviewed record `unfinished`
+METHOD_SCHEMA_VERSION = 6      # required once a build record carries a method key, a
+                               # reviewed record `unfinished` or a rework record `conflicts`
 SCHEMA_VERSIONS = (SCHEMA_VERSION, FACTORY_SCHEMA_VERSION, FRONT_HALF_SCHEMA_VERSION,
                    DECISIONS_SCHEMA_VERSION, EXECUTION_SCHEMA_VERSION, METHOD_SCHEMA_VERSION)
 STATUSES = ("new", "pending", "shipped", "discarded")
@@ -1021,6 +1021,13 @@ def _validate_rework(rework, p: str) -> list[str]:
     return problems
 
 
+def _needs_version_4(factory) -> bool:
+    """A factory object that only schema version 4 can hold: one that carries
+    a decision record, or is at the stage screen."""
+    return isinstance(factory, dict) and (
+        factory.get("stage") == "screen" or any(k in factory for k in DECISION_RECORD_KEYS))
+
+
 def _needs_version_5(factory) -> bool:
     """A factory object that only schema version 5 can hold: one that carries
     an execution record."""
@@ -1037,13 +1044,6 @@ def _needs_version_6(factory) -> bool:
     return ((isinstance(build, dict) and any(k in build for k in METHOD_BUILD_KEYS))
             or (isinstance(reviewed, dict) and "unfinished" in reviewed)
             or (isinstance(rework, dict) and "conflicts" in rework))
-
-
-def _needs_version_4(factory) -> bool:
-    """A factory object that only schema version 4 can hold: one that carries
-    a decision record, or is at the stage screen."""
-    return isinstance(factory, dict) and (
-        factory.get("stage") == "screen" or any(k in factory for k in DECISION_RECORD_KEYS))
 
 
 def validate(data: object) -> list[str]:
