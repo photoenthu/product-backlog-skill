@@ -300,12 +300,18 @@ class AlertsTest(unittest.TestCase):
         # The runner's own sentences (a full build's task line in a shape
         # nobody measured), whole: each fits what an alert keeps of a detail.
         import factory_runner
-        exit_ = "set the build levels' method to direct or upgrade the plugin, then resume"
+        exit_ = "set the build levels' method to direct or upgrade the plugin"
         self.assertEqual(factory_runner.UNMEASURED_EXIT, exit_)
-        shapes = (factory_runner.OTHER_SHAPE.format(shown="'remote_agent'"),
-                  factory_runner.AGENT_SHAPE.format(shown="'local_agent'"))
-        details = ["Claude Code 2.1.327 printed %s; %s" % (shape, exit_) for shape in shapes]
-        details.append("Claude Code 2.1.327: %s; %s" % (factory_runner.NO_AGENT_LINES, exit_))
+        # The longest of each: a version of VERSION_MAX and a type of SHOWN_MAX.
+        version, shown = "9" * factory_runner.VERSION_MAX, "'" + "t" * 29 + "\u2026'"
+        self.assertEqual(len(shown), factory_runner.SHOWN_MAX)
+        whats = (factory_runner.OTHER_SHAPE.format(shown=shown), factory_runner.AGENT_SHAPE,
+                 factory_runner.NO_AGENT_LINES, factory_runner.UNSEEN_TYPE.format(shown=shown),
+                 factory_runner.UNSEEN_BACKGROUND, factory_runner.UNSEEN_DEPTH)
+        details = [factory_runner.UNMEASURED_DETAIL.format(version=version, what=what,
+                                                           remedy=exit_) for what in whats]
+        details.append("Claude Code 2.1.327 printed a task line this plugin did not measure "
+                       "('remote_agent'): " + exit_)
         for detail in details:
             with self.subTest(detail=detail):
                 self.assertLessEqual(len(detail), notify.REASON_MAX)

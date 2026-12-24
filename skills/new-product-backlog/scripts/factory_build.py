@@ -2612,13 +2612,15 @@ def stream_problems(stream, model, method, outcome, continues=False) -> list:
     one plain line (_shown).
 
     A direct build has no sub-agent tool, and no facts at all is no
-    problem. It is thrown away only for what is positively a sub-agent: an
-    entry with a sub-agent type or a sub-agent's task type, or totals that
-    count one. A shell command's task line, in the background too (a 0.17.x
-    build could start one, and what it leaves is ended by the run's mark),
-    a line of a kind nobody measured and a cut list are not sub-agents.
-    Why: charging a direct build for a new kind of CLI line threw away
-    every build whose commands ran 2 seconds (final review A, C-1).
+    problem. It is thrown away only for a line that is positively a
+    sub-agent's: an entry with a sub-agent type or a sub-agent's task type.
+    It is judged by its lines only: the result's totals are never read for
+    it. A shell command's task line, in the background too (a 0.17.x build
+    could start one, and what it leaves is ended by the run's mark), a line
+    of a kind nobody measured and a cut list are not sub-agents. Why:
+    charging a direct build for a new kind of CLI line threw away every
+    build whose commands ran 2 seconds (final review A, C-1), and nobody
+    has seen the totals of a long run that compacted.
 
     A full build fails closed: without the facts, or with a list that is
     not whole (a missing value is not "whole"), nothing can be shown, so
@@ -2635,17 +2637,22 @@ def stream_problems(stream, model, method, outcome, continues=False) -> list:
     earlier one (`continues`) fixes what the evidence shows without a new
     spec: it needs a reviewer and no architect.
 
-    The result line's totals (`subagentStats`) are a second net under the
-    lines, in the same sentences: an agent started in the background, a
-    depth above 1, a type outside the four roles. A total that is None is
-    ignored, and `spawned` is never compared with the number of lines (one
-    measured stream had 12 lines and `spawned` 11)."""
+    For a full build the result line's totals (`subagentStats`) are a
+    second net under the lines, in the same sentences: an agent started in
+    the background, a depth above 1, a type outside the four roles with a
+    count above 0. They are the closed fallback, as the rule on a task of an
+    unknown kind is: in a real tick, totals that count what no line shows
+    are the runner's `unverified` hold (factory_runner._unseen) and never
+    reach validate, so the totals charge no item by themselves; these rules
+    hold a result that reaches validate another way. A total that is None
+    is ignored, and `spawned` is never compared with the number of lines
+    (one measured stream had 12 lines and `spawned` 11)."""
     raw = stream.get("tasks") if isinstance(stream, dict) else None
     stats = stream.get("subagentStats") if isinstance(stream, dict) else None
     if method != "full":
         named = any(isinstance(task.get("type"), str) or _is_agent(task)
                     for task in _tasks(stream))
-        return [DIRECT_AGENT] if named or _above(stats, "spawned", 0) else []
+        return [DIRECT_AGENT] if named else []
     if not (isinstance(raw, list) and _whole(stream.get("resultLines"))
             and isinstance(stream.get("models"), list)
             and (stats is None or isinstance(stats, dict))):
@@ -2672,8 +2679,9 @@ def stream_problems(stream, model, method, outcome, continues=False) -> list:
                         + (f" and {more} more" if more > 0 else ""))
     by_type = stats.get("by_type")
     others = []
-    for kind in [task.get("type") for task in agents] + (
-            list(by_type) if isinstance(by_type, dict) else []):
+    counted = ([name for name, number in by_type.items() if _whole(number) and number > 0]
+               if isinstance(by_type, dict) else [])    # a pair that counts nothing names none
+    for kind in [task.get("type") for task in agents] + counted:
         if not (isinstance(kind, str) and kind in core.BUILD_ROLES):
             shown = _shown(kind)
             if shown not in others:

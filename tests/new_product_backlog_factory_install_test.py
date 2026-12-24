@@ -2436,10 +2436,16 @@ class BuildDoctorTest(unittest.TestCase):
         levels["moderate"]["method"] = levels["complex"]["method"] = "direct"
         store.save_config(self.path, cfg)
         self.assertNotIn("method", {c["name"] for c in self.doctor()})
+        # While build is off too: the operator who follows the upgrade
+        # sequence reads it before switching build back on.
         levels["moderate"]["method"] = "full"
         store.save_config(self.path, cfg)
         self.configure(build="off")
-        self.assertNotIn("method", {c["name"] for c in self.doctor()})
+        check = self.line("method")
+        self.assertNote(check)
+        self.assertEqual(check["detail"],
+                         "moderate builds by the full method under a cap of 15 dollars and 90 "
+                         "minutes (the defaults are 30 and 120)")
 
     def test_a_stage_set_aside_is_a_note(self):
         # Review D I3: build set aside every tick (its set-up fails) was all ok.

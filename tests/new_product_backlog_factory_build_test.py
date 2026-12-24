@@ -4855,15 +4855,25 @@ class StreamProblemsTest(unittest.TestCase):
                        played(tasks=[task(None, None, None)]),           # a local_agent line
                        played(tasks=[task("explorer", task_type=None)]),  # a named type
                        played(tasks=[task("explorer", task_type="remote_agent")]),
-                       played(tasks=[shell(), task("worker")]),
-                       played(subagentStats=totals(spawned=1)),
-                       played(tasks=[shell()], subagentStats=totals(spawned=3, worker=3))):
+                       played(tasks=[shell(), task("worker")])):
             with self.subTest(stream=stream):
                 self.assertEqual(self.direct(stream), thrown)
-        for stats in (totals(), dict(totals(), spawned=None), dict(totals(), spawned=True),
-                      "x", None):
+
+    def test_a_direct_build_is_judged_by_its_lines_only(self):
+        # The result's totals never charge an item by themselves: nobody has
+        # seen subagent_stats for a long run that compacted, and a direct
+        # build has no Agent tool (0.17.x had no check at all).
+        for stats in (totals(spawned=3), totals(spawned=3, worker=3),
+                      totals(spawned=1, background=1, depth=2, **{"general-purpose": 1}),
+                      totals(), dict(totals(), spawned=None), dict(totals(), spawned=True),
+                      "x", [1], None):
             with self.subTest(stats=stats):
                 self.assertEqual(self.direct(played(subagentStats=stats)), [])
+                self.assertEqual(self.direct(played(tasks=[shell()], subagentStats=stats)), [])
+        # A line that is one still throws it away, whatever the totals say.
+        self.assertEqual(self.direct(played(tasks=[task("worker")],
+                                            subagentStats=totals())),
+                         ["method: a direct build started a sub-agent"])
 
     def test_a_full_build_without_facts_fails_closed(self):
         for stream in (None, "x", {}, played(*GOOD_PLAY, tasks=None),
@@ -4946,6 +4956,9 @@ class StreamProblemsTest(unittest.TestCase):
         for stats, sentence in cases:
             with self.subTest(sentence=sentence):
                 self.assertEqual(self.full(played(*GOOD_PLAY, subagentStats=stats)), [sentence])
+        # A pair that counts nothing names no sub-agent.
+        self.assertEqual(self.full(played(*GOOD_PLAY, subagentStats=dict(
+            good_totals, by_type={"architect": 1, "general-purpose": 0, "Plan": 0}))), [])
         # A value the runner could not read is ignored: the lines are the first net.
         for key in ("spawned", "started_in_background", "max_depth", "by_type"):
             with self.subTest(key=key):
@@ -5299,18 +5312,27 @@ class TickTest(Project):
         obj = self.item_factory()
         self.assertEqual((obj["stage"], obj["build"]["method"]), ("verify", "direct"))
 
-    def test_a_direct_build_whose_result_counts_a_sub_agent_is_a_failed_attempt(self):
+    def test_a_direct_build_whose_result_counts_a_sub_agent_no_line_showed_ticks_through(self):
+        # The totals alone never throw a paid build away.
         result = factory.tick(self.backlog, now=NOW, runner=self.reported(
-            subagentStats=totals(spawned=1, worker=1)))
+            subagentStats=totals(spawned=3, worker=3)))
+        self.assertEqual(result["result"], "ok")
+        obj = self.item_factory()
+        self.assertEqual((obj["stage"], obj["build"]["method"]), ("verify", "direct"))
+
+    def test_a_direct_build_whose_stream_shows_a_sub_agent_is_a_failed_attempt(self):
+        result = factory.tick(self.backlog, now=NOW, runner=self.reported(
+            tasks=[task("worker")]))
         self.assertEqual(result["result"], "invalid-result")
         obj = self.item_factory()
         self.assertEqual((obj["stage"], obj["attempts"]["build"]), ("build", 1))
         self.assertIn("method: a direct build started a sub-agent", obj["lastError"])
 
-    def odd_claude(self):
+    def odd_claude(self, *then):
         """A stand-in for claude whose stream holds a task line of a kind
-        nobody measured, and which then goes on for a minute. Never the real
-        binary; the runner ends it."""
+        nobody measured, and which then goes on for a minute; or, given
+        `then`, the lines of Python that follow its init line instead. Never
+        the real binary; the runner ends it."""
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
         fake = folder / "claude"
@@ -5319,11 +5341,45 @@ class TickTest(Project):
             "def emit(obj):", "    print(json.dumps(obj), flush=True)",
             'emit({"type": "system", "subtype": "init", "apiKeySource": "none",',
             '      "mcp_servers": [], "claude_code_version": "2.1.999"})',
-            'emit({"type": "system", "subtype": "task_started", "task_type": "remote_agent",',
-            '      "subagent_type": "architect", "is_backgrounded": False, "spawn_depth": 1})',
-            "time.sleep(60)", ""]))
+            *(then or (
+                'emit({"type": "system", "subtype": "task_started", "task_type": '
+                '"remote_agent",',
+                '      "subagent_type": "architect", "is_backgrounded": False, "spawn_depth": 1})',
+                "time.sleep(60)")), ""]))
         fake.chmod(0o755)
         return fake
+
+    def test_a_full_build_whose_totals_name_a_type_no_line_showed_is_a_hold(self):
+        # Wave 2, B1: totals the lines do not bear out are the CLI's doing.
+        # The run ended by itself with a result; no attempt is counted.
+        self.full_item()
+        fake = self.odd_claude(
+            'for role in ("architect", "reviewer"):',
+            '    emit({"type": "system", "subtype": "task_started", "task_type": "local_agent",',
+            '          "subagent_type": role, "is_backgrounded": False, "spawn_depth": 1})',
+            'emit({"type": "result", "subtype": "success", "is_error": False, "result": "OK",',
+            '      "subagent_stats": {"spawned": 3, "started_in_background": 0, "max_depth": 1,',
+            '                         "by_type": {"architect": 1, "reviewer": 1,',
+            '                                     "general-purpose": 1}}})')
+
+        def run(spec, on_start=None, on_heartbeat=None):
+            self.assertTrue(spec["agentsFile"])
+            return factory_runner.run(dict(spec, binary=str(fake)), on_start=on_start,
+                                      on_heartbeat=on_heartbeat, heartbeat_seconds=0.1)
+
+        with mock.patch.object(factory_runner, "POLL_SECONDS", 0.05):
+            result = factory.tick(self.backlog, runner=run, now=NOW)
+        self.assertEqual((result["outcome"], result["stage"], result["result"]),
+                         ("ran", "build", "held"))
+        obj = self.item_factory()
+        self.assertEqual((obj["stage"], obj["attempts"]), ("build", {}))
+        self.assertNotIn("lastError", obj)
+        hold = store.load_state(self.backlog)["hold"]
+        self.assertEqual((hold["kind"], hold["detail"]), ("unverified", (
+            "Claude Code 2.1.999 counted a sub-agent of a type no line showed "
+            "('general-purpose'): set the build levels' method to direct or upgrade the "
+            "plugin")))
+        self.assertNotIn("stage-failed", [e["type"] for e in events.recent(self.backlog, 100)])
 
     def test_a_full_build_whose_run_prints_a_task_line_nobody_measured_is_a_hold(self):
         # Final review A, I-2: a change in the CLI's stream is the factory's,
@@ -5349,9 +5405,9 @@ class TickTest(Project):
         self.assertNotIn("build", obj)
         state = store.load_state(self.backlog)
         hold = state["hold"]
-        detail = ("Claude Code 2.1.999 printed a task line of a kind nobody measured "
-                  "(task_type 'remote_agent'); set the build levels' method to direct or "
-                  "upgrade the plugin, then resume")
+        detail = ("Claude Code 2.1.999 printed a task line this plugin did not measure "
+                  "('remote_agent'): set the build levels' method to direct or upgrade the "
+                  "plugin")
         self.assertEqual((hold["kind"], hold["detail"], hold["nextProbeAt"], hold["item"],
                           hold["stage"]), ("unverified", detail, None, self.a, "build"))
         self.assertIsNone(state["run"])
@@ -6011,13 +6067,19 @@ class MeasurementKitTest(unittest.TestCase):
                    "subagent_type": "general-purpose", "is_backgrounded": False,
                    "spawn_depth": 1, "task_type": "local_agent"}
         said = "the method's rules, from the stream: method: a direct build started a sub-agent"
-        for changes in ({"extra": [started]}, {"stats": {"spawned": 1}}):
-            with self.subTest(changes=sorted(changes)):
-                code, lines = self.read(self.stream(info, **changes))
-                self.assertEqual(code, 1)
-                self.assertIn(said, lines)
-                self.assertNotIn(self.DIRECT_HOLDS, lines)
-                self.assertEqual(lines[-1], "differ: the method's rules")
+        code, lines = self.read(self.stream(info, extra=[started]))
+        self.assertEqual(code, 1)
+        self.assertIn(said, lines)
+        self.assertNotIn(self.DIRECT_HOLDS, lines)
+        self.assertEqual(lines[-1], "differ: the method's rules")
+        # Totals that count a sub-agent no line shows break no rule of a build
+        # (they never charge an item), but the kit says so: the CLI changed.
+        code, lines = self.read(self.stream(info, stats={"spawned": 2}))
+        self.assertEqual(code, 1)
+        self.assertIn(self.DIRECT_HOLDS, lines)
+        self.assertIn("the result's totals: 2 spawned, and no line shows a sub-agent (none "
+                      "was measured in a direct kit's run: the CLI changed)", lines)
+        self.assertEqual(lines[-1], "differ: the result's totals")
         # A line of a kind nobody measured is not a direct build's problem.
         odd = dict(started, task_type="remote_agent", subagent_type=None)
         code, lines = self.read(self.stream(info, extra=[odd], stats={"spawned": 0}))

@@ -526,8 +526,8 @@ class RunnerTest(unittest.TestCase):
             done = runner.run(self.spec("odd-task", agentsFile=str(self.dir / "agents.json")))
         self.assertLess(time.monotonic() - began, 15)
         self.assertEqual(done["violation"], {"kind": "unverified", "detail": (
-            "Claude Code 2.1.999 printed a task line of a kind nobody measured (task_type "
-            "'remote_agent'); " + runner.UNMEASURED_EXIT)})
+            "Claude Code 2.1.999 printed a task line this plugin did not measure "
+            "('remote_agent'): " + runner.UNMEASURED_EXIT)})
         self.assertEqual(done["error"], done["violation"]["detail"])
         self.assertIsNone(done["result"])
         self.assertEqual(done["tasks"], [{"type": "architect", "backgrounded": False,
@@ -543,8 +543,8 @@ class RunnerTest(unittest.TestCase):
     def test_a_full_build_whose_result_counts_agents_the_stream_never_showed(self):
         done = runner.run(self.spec("lost-agents", agentsFile=str(self.dir / "agents.json")))
         self.assertEqual(done["violation"], {"kind": "unverified", "detail": (
-            "Claude Code 2.1.999: the result counts sub-agents, but the stream no longer "
-            "shows sub-agents starting; " + runner.UNMEASURED_EXIT)})
+            "Claude Code 2.1.999 counted sub-agents in its result and showed none starting: "
+            + runner.UNMEASURED_EXIT)})
         self.assertEqual(done["error"], done["violation"]["detail"])
         self.assertEqual(done["subagentStats"], {"spawned": 2, "started_in_background": None,
                                                  "max_depth": None, "by_type": None})
@@ -1048,8 +1048,8 @@ class ViolationTest(unittest.TestCase):
         odd = dict(TASK_LINE, task_type="remote_agent")
         r = self.shaped(odd)
         want = {"kind": "unverified", "detail": (
-            "Claude Code 2.1.327 printed a task line of a kind nobody measured (task_type "
-            "'remote_agent'); " + runner.UNMEASURED_EXIT)}
+            "Claude Code 2.1.327 printed a task line this plugin did not measure "
+            "('remote_agent'): " + runner.UNMEASURED_EXIT)}
         self.assertEqual(runner.violation(r, full), want)               # mid-run
         self.assertEqual(runner.violation(r, full, ended=True), want)
         # A direct build (no roles file) is never held for it: 0.17.x had no stream check.
@@ -1057,9 +1057,9 @@ class ViolationTest(unittest.TestCase):
         self.assertIsNone(runner.violation(r, {"agentsFile": None}))
         r.result = {"type": "result"}
         self.assertIsNone(runner.violation(r, {}, ended=True))
+        # The detail ends at the remedy: status adds "run factory resume" itself.
         self.assertEqual(runner.UNMEASURED_EXIT,
-                         "set the build levels' method to direct or upgrade the plugin, "
-                         "then resume")
+                         "set the build levels' method to direct or upgrade the plugin")
 
     def test_a_sub_agent_line_without_a_measured_field_holds_too(self):
         full = {"agentsFile": "/run/agents.json"}
@@ -1070,8 +1070,8 @@ class ViolationTest(unittest.TestCase):
                 found = runner.violation(r, full)
                 self.assertEqual(found["kind"], "unverified")
                 self.assertEqual(found["detail"], (
-                    "Claude Code 2.1.327 printed a sub-agent line without its measured fields "
-                    "(task_type 'local_agent'); " + runner.UNMEASURED_EXIT))
+                    "Claude Code 2.1.327 printed a sub-agent line without its measured fields: "
+                    + runner.UNMEASURED_EXIT))
         gone = {k: v for k, v in TASK_LINE.items() if k != "spawn_depth"}
         self.assertEqual(runner.violation(self.shaped(gone), full)["kind"], "unverified")
         # The measured lines hold nothing: a sub-agent, a shell task in the
@@ -1085,17 +1085,42 @@ class ViolationTest(unittest.TestCase):
         r = self.shaped(dict(TASK_LINE, task_type="a\nb\x1b[2J" + "x" * 200),
                         dict(TASK_LINE, task_type="later"))
         shown = r.task_shape
-        self.assertTrue(shown.startswith(
-            "a task line of a kind nobody measured (task_type 'a\\nb\\x1b[2J"), shown)
-        self.assertLessEqual(len(shown), 60 + runner.TASK_TYPE_MAX)
+        # Cut inside the quotes, then closed: the closing quote survives.
+        self.assertEqual(shown, "printed a task line this plugin did not measure "
+                                "('a\\nb\\x1b[2J" + "x" * 18 + "\u2026')")
         self.assertTrue(shown.isprintable())
         self.assertNotIn("later", shown)
-        for value, word in ((None, "None"), (7, "7"), (["x"], "<list>"), ({"a": 1}, "<dict>")):
+        for value, word in ((None, "None"), (7, "7"), (["x"], "<list>"), ({"a": 1}, "<dict>"),
+                            ("it's", '"it\'s"'), ("x" * 30, "'" + "x" * 30 + "'"),
+                            ("x" * 31, "'" + "x" * 29 + "\u2026'"),
+                            ("x" * 28 + "\n\n", "'" + "x" * 28 + "\u2026'")):
             with self.subTest(value=value):
                 r = self.shaped(dict(TASK_LINE, task_type=value))
-                self.assertEqual(r.task_shape, "a task line of a kind nobody measured "
-                                               f"(task_type {word})")
+                self.assertEqual(r.task_shape,
+                                 f"printed a task line this plugin did not measure ({word})")
                 self.assertEqual(runner.violation(r, full)["kind"], "unverified")
+
+    def test_every_such_detail_fits_what_telegram_keeps_of_a_hold(self):
+        # factory_notify.REASON_MAX is 200: the remedy must not be cut off.
+        full = {"agentsFile": "/run/agents.json"}
+        long_version, long_type = "9" * runner.VERSION_MAX, "t" * 500
+        result = {"type": "result", "subtype": "success"}
+        cases = [self.shaped(dict(TASK_LINE, task_type=long_type), version=long_version),
+                 self.shaped(dict(TASK_LINE, spawn_depth=None), version=long_version)]
+        for stats in ({"spawned": 2}, {"by_type": {long_type: 1}},
+                      {"started_in_background": 1}, {"max_depth": 2}):
+            lines = () if "spawned" in stats else (TASK_LINE,)
+            cases.append(self.shaped(*lines, dict(result, subagent_stats=stats),
+                                     version=long_version))
+        seen = set()
+        for r in cases:
+            detail = runner.violation(r, full, ended=True)["detail"]
+            seen.add(detail)
+            self.assertLessEqual(len(detail), 200, detail)
+            self.assertTrue(detail.startswith(f"Claude Code {long_version} "), detail)
+            self.assertTrue(detail.endswith(": " + runner.UNMEASURED_EXIT), detail)
+            self.assertTrue(detail.isprintable())
+        self.assertEqual(len(seen), 6)
 
     def test_the_version_is_the_init_lines_or_unknown(self):
         full = {"agentsFile": "/run/agents.json"}
@@ -1116,8 +1141,8 @@ class ViolationTest(unittest.TestCase):
         self.assertIsNone(runner.violation(r, full))                    # only once it ended
         self.assertEqual(runner.violation(r, full, ended=True), {
             "kind": "unverified", "detail": (
-                "Claude Code 2.1.327: the result counts sub-agents, but the stream no longer "
-                "shows sub-agents starting; " + runner.UNMEASURED_EXIT)})
+                "Claude Code 2.1.327 counted sub-agents in its result and showed none "
+                "starting: " + runner.UNMEASURED_EXIT)})
         self.assertIsNone(runner.violation(r, {}, ended=True))          # a direct build
         # One sub-agent line seen is enough: the two counts are never compared.
         self.assertIsNone(runner.violation(self.shaped(TASK_LINE, result), full, ended=True))
@@ -1131,6 +1156,63 @@ class ViolationTest(unittest.TestCase):
         r = self.shaped(result)
         r.tasks_cut = True
         self.assertIsNone(runner.violation(r, full, ended=True))
+
+    def held_for(self, stats, *lines, cut=False, spec=None, ended=True):
+        r = self.shaped(*lines, {"type": "result", "subtype": "success", "subagent_stats": stats})
+        r.tasks_cut = cut
+        found = runner.violation(r, {"agentsFile": "/run/agents.json"} if spec is None else spec,
+                                 ended=ended)
+        if found is None:
+            return None
+        self.assertEqual(found["kind"], "unverified")
+        return found["detail"]
+
+    def test_totals_that_name_a_type_no_line_showed_hold_a_full_build(self):
+        # Nobody has seen subagent_stats for a long run that compacted: totals
+        # the lines do not bear out are the CLI's doing, never the item's.
+        roles = (TASK_LINE, dict(TASK_LINE, subagent_type="reviewer"))
+        stats = {"spawned": 3, "by_type": {"explorer": 1, "reviewer": 1, "general-purpose": 1}}
+        self.assertEqual(self.held_for(stats, *roles), (
+            "Claude Code 2.1.327 counted a sub-agent of a type no line showed "
+            "('general-purpose'): " + runner.UNMEASURED_EXIT))
+        self.assertIsNone(self.held_for(stats, *roles, ended=False))        # nothing mid-run
+        self.assertIsNone(self.held_for(stats, *roles, spec={}))            # a direct build
+        self.assertIsNone(self.held_for(stats, *roles, cut=True))           # lines are missing
+        # A line shows it: the line rules throw the build away, as before.
+        shown = roles + (dict(TASK_LINE, subagent_type="general-purpose"),)
+        self.assertIsNone(self.held_for(stats, *shown))
+        # A pair that counts nothing is nothing, and so is a role every line has.
+        for by_type in ({"general-purpose": 0}, {"explorer": 4, "reviewer": 1}, {}, None):
+            with self.subTest(by_type=by_type):
+                self.assertIsNone(self.held_for({"spawned": 2, "by_type": by_type}, *roles))
+
+    def test_totals_of_a_background_or_a_nested_agent_no_line_showed_hold_too(self):
+        back = {"spawned": 1, "started_in_background": 1, "by_type": {"explorer": 1}}
+        self.assertEqual(self.held_for(back, TASK_LINE), (
+            "Claude Code 2.1.327 counted a background sub-agent no line showed: "
+            + runner.UNMEASURED_EXIT))
+        self.assertIsNone(self.held_for(back, dict(TASK_LINE, is_backgrounded=True)))
+        deep = {"spawned": 1, "max_depth": 2, "by_type": {"explorer": 1}}
+        self.assertEqual(self.held_for(deep, TASK_LINE), (
+            "Claude Code 2.1.327 counted a sub-agent inside another that no line showed: "
+            + runner.UNMEASURED_EXIT))
+        self.assertIsNone(self.held_for(deep, TASK_LINE, dict(TASK_LINE, spawn_depth=2)))
+        for stats in (back, deep):
+            with self.subTest(stats=stats):
+                self.assertIsNone(self.held_for(stats, TASK_LINE, ended=False))
+                self.assertIsNone(self.held_for(stats, TASK_LINE, spec={}))
+                self.assertIsNone(self.held_for(stats, TASK_LINE, cut=True))
+        # The measured totals beside their lines hold nothing.
+        fine = {"spawned": 1, "started_in_background": 0, "max_depth": 1,
+                "by_type": {"explorer": 1}}
+        self.assertIsNone(self.held_for(fine, TASK_LINE))
+
+    def test_the_measured_fixtures_raise_no_hold(self):
+        full = {"agentsFile": "/run/agents.json"}
+        for name in ("run1.jsonl", "run2.jsonl", "run3.jsonl", "run4.jsonl", "roles1.jsonl",
+                     "shell1.jsonl"):
+            with self.subTest(name=name):
+                self.assertIsNone(runner.violation(read_fixture(name), full, ended=True))
 
     def test_the_older_checks_come_first(self):
         full = {"agentsFile": "/run/agents.json"}
@@ -1229,7 +1311,7 @@ class SubAgentFactsTest(unittest.TestCase):
                                    agent("x" * runner.TASK_TYPE_MAX)])
         # The first of them is a line of no measured kind, and it is the one named.
         self.assertEqual(r.task_shape,
-                         "a task line of a kind nobody measured (task_type None)")
+                         "printed a task line this plugin did not measure (None)")
 
     def test_a_shell_task_in_the_foreground_is_counted_and_not_listed(self):
         # Every command of 2 seconds prints one where the background switch is
@@ -1256,11 +1338,11 @@ class SubAgentFactsTest(unittest.TestCase):
         self.assertEqual(r.tasks, [agent("explorer", task_type="remote_agent"),
                                    agent("explorer", False, None, "local_bash")])
         self.assertEqual(r.task_shape,
-                         "a task line of a kind nobody measured (task_type 'remote_agent')")
+                         "printed a task line this plugin did not measure ('remote_agent')")
         self.assertEqual(r.agent_lines, 0)
         named = self.fed(line(dict(SHELL_LINE, subagent_type="explorer")))
         self.assertEqual(named.task_shape,
-                         "a task line of a kind nobody measured (task_type 'local_bash')")
+                         "printed a task line this plugin did not measure ('local_bash')")
         long_type = self.fed(line(dict(TASK_LINE, task_type="t" * 100)))
         self.assertEqual(long_type.tasks, [agent("explorer", task_type="t" * 60)])
 
@@ -1268,8 +1350,7 @@ class SubAgentFactsTest(unittest.TestCase):
         gone = {k: v for k, v in TASK_LINE.items() if k != "spawn_depth"}
         r = self.fed(line(TASK_LINE) + line(gone))
         self.assertEqual(r.tasks, [agent("explorer"), agent("explorer", depth=None)])
-        self.assertEqual(r.task_shape, "a sub-agent line without its measured fields "
-                                       "(task_type 'local_agent')")
+        self.assertEqual(r.task_shape, "printed a sub-agent line without its measured fields")
         self.assertEqual(r.agent_lines, 2)
 
     def test_a_task_line_too_long_to_read_cuts_the_list(self):
@@ -1327,9 +1408,13 @@ class SubAgentFactsTest(unittest.TestCase):
         many = {"by_type": dict({"t%02d" % n: n for n in range(30)}, **{"x" * 100: 1})}
         many["by_type"].update(bad="2", worse=True, none=None)
         kept = runner.subagent_stats({"subagent_stats": many})["by_type"]
-        self.assertEqual(kept, {"t%02d" % n: n for n in range(20)})
+        self.assertEqual(kept, {"t%02d" % n: n for n in range(1, 21)})     # t00 counts 0
         long_name = runner.subagent_stats({"subagent_stats": {"by_type": {"x" * 100: 1}}})
         self.assertEqual(long_name["by_type"], {"x" * runner.TASK_TYPE_MAX: 1})
+        # A pair that counts nothing is dropped, and uses up none of the 20.
+        zeros = dict({"z%02d" % n: 0 for n in range(30)}, explorer=2, worker=0)
+        self.assertEqual(runner.subagent_stats({"subagent_stats": {"by_type": zeros}})["by_type"],
+                         {"explorer": 2})
         # The reader keeps the last result line's.
         r = self.fed(line(dict(RESULT, subagent_stats={"spawned": 1}))
                      + line(dict(RESULT, subagent_stats={"spawned": 2})))

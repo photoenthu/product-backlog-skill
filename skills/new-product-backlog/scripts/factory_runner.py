@@ -75,7 +75,9 @@ Checked later on 2026-12-23, same version:
     "subagent_stats": {"spawned": 5, "started_in_background": 0, "max_depth": 1,
                        "by_type": {"explorer": 2, "architect": 1, ...}, ...}
   `spawned` is not always the number of sub-agent lines (one stream had 12
-  lines and `spawned` 11): the two are never compared for equality.
+  lines and `spawned` 11): the two are never compared for equality. Nobody
+  has seen these totals for a long run that compacted, so they never charge
+  an item by themselves (_unseen).
   The init line carries "claude_code_version" ("2.1.327").
   The runner reports `shellTasks` and `subagentStats` too.
 
@@ -93,8 +95,8 @@ The guards read the stream in the shape above, and fail closed when it changes:
 a run that ends with a result but without an init line carrying a string
 apiKeySource and a list mcp_servers is `unverified` (an operator hold). So is
 a run with a roles file (a full build) that prints a task line in a shape
-nobody measured, at once, or whose result counts sub-agents the stream never
-showed. The output cap, the time limit and the heartbeat hold however far the
+nobody measured, at once, or whose result's totals count a sub-agent no line
+of the stream showed. The output cap, the time limit and the heartbeat hold however far the
 reader is behind the writer: it reads at most FEED_BUDGET_BYTES between two
 checks.
 """
@@ -186,13 +188,20 @@ KILL_GRACE = 10.0     # seconds between SIGTERM and SIGKILL
 UNVERIFIED_DETAIL = ("the run did not say how it is billed or which MCP servers it loaded; "
                      "check the Claude Code version against factory_runner.py")
 # The second cause of `unverified`: a full build's stream in a shape nobody
-# measured. What the operator can do about it ends each detail.
-UNMEASURED_EXIT = ("set the build levels' method to direct or upgrade the plugin, "
-                   "then resume")
-OTHER_SHAPE = "a task line of a kind nobody measured (task_type {shown})"
-AGENT_SHAPE = "a sub-agent line without its measured fields (task_type {shown})"
-NO_AGENT_LINES = ("the result counts sub-agents, but the stream no longer shows sub-agents "
-                  "starting")
+# measured. Each detail is "Claude Code <version> <what>: <the remedy>" and
+# ends there: factory.hold_summary adds the "run factory resume" itself. With
+# the longest version (VERSION_MAX) and the longest shown type (SHOWN_MAX)
+# every one fits the 200 characters Telegram keeps of a hold's detail
+# (factory_notify.REASON_MAX); a test holds that.
+UNMEASURED_DETAIL = "Claude Code {version} {what}: {remedy}"
+UNMEASURED_EXIT = "set the build levels' method to direct or upgrade the plugin"
+SHOWN_MAX = 32                         # characters of a type shown in a detail, quotes included
+OTHER_SHAPE = "printed a task line this plugin did not measure ({shown})"
+AGENT_SHAPE = "printed a sub-agent line without its measured fields"
+NO_AGENT_LINES = "counted sub-agents in its result and showed none starting"
+UNSEEN_TYPE = "counted a sub-agent of a type no line showed ({shown})"
+UNSEEN_BACKGROUND = "counted a background sub-agent no line showed"
+UNSEEN_DEPTH = "counted a sub-agent inside another that no line showed"
 # A task_started line's own subtype, as the bytes of a line that was too long
 # to parse show it. Inside a JSON string (a prompt, a model's text) the quotes
 # are escaped, so only a key of the line itself matches.
@@ -287,13 +296,18 @@ def _task(obj) -> dict:
 
 
 def _shown_type(value) -> str:
-    """A line's task_type for a hold's detail: a string through repr (so one
-    printable line, whatever it holds), cut to TASK_TYPE_MAX; None and a
-    number as they are; anything else by its kind only."""
+    """A type from the stream for a hold's detail, at most SHOWN_MAX
+    characters: a string through repr (so one printable line, whatever it
+    holds), cut inside its quotes and then closed, so the closing quote
+    survives; None and a number as they are; anything else by its kind
+    only."""
     if isinstance(value, str):
-        return repr(value[:TASK_TYPE_MAX])[:TASK_TYPE_MAX]
+        text = repr(value[:SHOWN_MAX])
+        if len(text) > SHOWN_MAX:       # never ends inside an escape's backslash
+            text = text[0] + text[1:SHOWN_MAX - 2].rstrip("\\") + "\u2026" + text[0]
+        return text
     if value is None or isinstance(value, (bool, int, float)):
-        return repr(value)[:TASK_TYPE_MAX]
+        return repr(value)[:SHOWN_MAX]
     return "<%s>" % type(value).__name__
 
 
@@ -302,9 +316,10 @@ def subagent_stats(result):
     None when it has no such object: `spawned`, `started_in_background` and
     `max_depth` (a whole number from 0, at most STAT_MAX, else None) and
     `by_type` ({type: count} for at most BY_TYPE_MAX pairs of a string, cut
-    to TASK_TYPE_MAX, and a whole number; None when it is not an object).
-    A second net under the task_started lines: a reader holds them to the
-    method's rules, and never compares `spawned` with the number of lines."""
+    to TASK_TYPE_MAX, and a whole number above 0: a pair that counts nothing
+    is dropped; None when it is not an object). A second net under the
+    task_started lines (see _unseen), and `spawned` is never compared with
+    the number of lines."""
     raw = result.get("subagent_stats") if isinstance(result, dict) else None
     if not isinstance(raw, dict):
         return None
@@ -318,7 +333,7 @@ def subagent_stats(result):
         for name, number in raw["by_type"].items():
             if len(by_type) >= BY_TYPE_MAX:
                 break
-            if isinstance(name, str) and count(number) is not None:
+            if isinstance(name, str) and (count(number) or 0) > 0:
                 by_type[name[:TASK_TYPE_MAX]] = count(number)
     return {"spawned": count(raw.get("spawned")),
             "started_in_background": count(raw.get("started_in_background")),
@@ -519,6 +534,43 @@ class StreamReader:
             self.structured = structured if isinstance(structured, dict) else None
 
 
+def _unseen(reader):
+    """What the result's own totals count that no listed line shows, in
+    words, or None: sub-agents and no sub-agent line at all; a type with a
+    count above 0 that no sub-agent line has; an agent in the background
+    while no line is backgrounded; an agent inside another while no line
+    has a depth above 1. None too when the list is not whole (tasks_cut):
+    lines are then missing by the reader's own doing, and the cut list fails
+    the build closed instead. When a line does show the thing, the method's
+    rules throw the build away (factory_build.stream_problems), and this
+    says nothing. `spawned` is never compared with the number of lines.
+
+    Why these are the CLI's doing and not the item's: nobody has seen
+    subagent_stats for a long run that compacted. If Claude Code counts
+    something of its own there, every build would be thrown away after it
+    was paid for."""
+    stats = reader.subagent_stats
+    if not isinstance(stats, dict) or reader.tasks_cut:
+        return None
+
+    def above(key, least):
+        return _whole(stats.get(key)) and stats[key] > least
+
+    if above("spawned", 0) and reader.agent_lines == 0:
+        return NO_AGENT_LINES
+    seen = {task.get("type") for task in reader.tasks if task.get("taskType") == AGENT_TASK}
+    for name, number in (stats.get("by_type") or {}).items():
+        if _whole(number) and number > 0 and name not in seen:
+            return UNSEEN_TYPE.format(shown=_shown_type(name))
+    if above("started_in_background", 0) and not any(
+            task.get("backgrounded") is True for task in reader.tasks):
+        return UNSEEN_BACKGROUND
+    if above("max_depth", 1) and not any(
+            _whole(task.get("depth")) and task["depth"] > 1 for task in reader.tasks):
+        return UNSEEN_DEPTH
+    return None
+
+
 def violation(reader, spec, ended: bool = False):
     """A reason this run must not go on, or None. With `ended` (the process has
     finished on its own), a run that brought a result without a readable init
@@ -528,14 +580,15 @@ def violation(reader, spec, ended: bool = False):
 
     A spec that names `agentsFile` (a full build, the only run with the Agent
     tool) is `unverified` too, at any time, once the stream shows a task line
-    in a shape nobody measured (the reader's task_shape), so the heartbeat
-    ends the run before it spends more; and, with `ended`, when the result's
-    own totals count sub-agents and the stream showed no sub-agent line (and
-    lost none: a cut list is the build's own failure). The detail names the
-    Claude Code version and what the operator can do. Why a hold: a change
-    in the CLI is not the item's doing, and as a failed attempt it would be
-    charged to every item at a full build's price. A spec without
-    `agentsFile` never gets this: a direct build has no Agent tool."""
+    in a shape nobody measured (the reader's task_shape): the wait loop asks
+    this on every pass, so the run is ended before it spends more. And, with
+    `ended`, when the result's own totals count what no listed line shows
+    (_unseen: the totals never charge an item by themselves). The detail
+    names the Claude Code version and ends at what the operator can do. Why
+    a hold: a change in the CLI is not the item's doing, and as a failed
+    attempt it would be charged to every item at a full build's price. A
+    spec without `agentsFile` never gets this: a direct build has no Agent
+    tool."""
     source = reader.api_key_source
     if isinstance(source, str) and source != "none":
         return {"kind": "api-billing",
@@ -549,14 +602,10 @@ def violation(reader, spec, ended: bool = False):
         return {"kind": "connectors",
                 "detail": "the run loaded MCP server(s) it was not given: " + ", ".join(extra)}
     if spec.get("agentsFile"):
-        if reader.task_shape is not None:
-            return {"kind": "unverified", "detail": "Claude Code %s printed %s; %s" % (
-                reader.claude_version, reader.task_shape, UNMEASURED_EXIT)}
-        spawned = (reader.subagent_stats or {}).get("spawned")
-        if (ended and _whole(spawned) and spawned > 0 and reader.agent_lines == 0
-                and not reader.tasks_cut):
-            return {"kind": "unverified", "detail": "Claude Code %s: %s; %s" % (
-                reader.claude_version, NO_AGENT_LINES, UNMEASURED_EXIT)}
+        what = reader.task_shape or (_unseen(reader) if ended else None)
+        if what is not None:
+            return {"kind": "unverified", "detail": UNMEASURED_DETAIL.format(
+                version=reader.claude_version, what=what, remedy=UNMEASURED_EXIT)}
     if ended and reader.result is not None and not reader.init_verified:
         return {"kind": "unverified", "detail": UNVERIFIED_DETAIL}
     return None

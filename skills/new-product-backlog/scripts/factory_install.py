@@ -914,12 +914,13 @@ def _guarded(add, name, check, *args) -> None:
 def _build_checks(add, path, cfg, state, run, home, binary, version) -> None:
     """The lines a build needs, after every other, while stages.build.mode
     is not off: sandbox, editors, gh, remote, verify, main, job and workspace, then
-    `not now` (a note) for a stage set aside, and `method` (a note, after job)
-    for a full build under a cap below the default. While build is off only three
+    `not now` (a note) for a stage set aside. While build is off only four
     can appear, and none fails: `not now`, `verify` when a
     set-up or verification command is set (a note, so that set-up can read
-    the preflight before build is switched on), and `workspace` when a work
-    folder is left over. Every program goes through `run` with the launchd
+    the preflight before build is switched on), `workspace` when a work
+    folder is left over, and `method` (a note, before workspace, whatever
+    build's mode) for a level that builds by the full method under a cap
+    below the default. Every program goes through `run` with the launchd
     job's environment (job_env); git runs itself only in the project, for
     main's count. None starts a model, and none writes or removes anything."""
     build_on = store.stage_mode(cfg, "build") != "off"
@@ -935,7 +936,7 @@ def _build_checks(add, path, cfg, state, run, home, binary, version) -> None:
     if build_on:
         _guarded(add, "main", _main_check, path, root, cfg, state)
         _guarded(add, "job", _job_check, run, path, root, home)
-        _guarded(add, "method", _method_check, cfg)
+    _guarded(add, "method", _method_check, cfg)
     _guarded(add, "workspace", _workspace_check, path, build_on, root)
     _guarded(add, "not now", _not_now_check, state)
 
@@ -945,7 +946,8 @@ def _method_check(add, cfg) -> None:
     builds by the full method under a budget or a time below this release's
     default for it. A config saved by 0.17.x keeps its own figures, and a
     full build under a direct build's cap ends at the cap. The operator may
-    want it so."""
+    want it so. Shown whatever build's mode: the operator who upgrades
+    reads it while build is off, before switching it back on."""
     usual = store.DEFAULT_CONFIG["stages"]["build"]["byComplexity"]
     notes = []
     for name, level in cfg["stages"]["build"]["byComplexity"].items():

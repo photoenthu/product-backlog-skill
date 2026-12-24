@@ -40,7 +40,9 @@ git (prepare's scratch repositories); a person runs the one claude command
       the shell task lines the stream holds (a command of 2 seconds prints
       one where the background switch is not set: one or more in a direct
       kit's run, none in a full kit's) and whether the method's rules hold
-      for the stream, a direct build's or a full build's; and last
+      for the stream, a direct build's or a full build's (for a direct
+      kit's run also when the result's totals count a sub-agent no line
+      shows, which the rules of a direct build never read); and last
       `all as measured`, or the steps that differ. Exits 1 when one differs.
       A step marked `observe` (what nothing in the settings or the hook
       decides) is recorded apart, on one "observed" line, and never differs.
@@ -776,6 +778,14 @@ def read(stream, git_log=None, out=sys.stdout) -> int:
     else:
         print("the method's rules, from the stream: all hold (a direct build: nothing that "
               "is a sub-agent)", file=out)
+        # A direct build is judged by its lines only, so the rules say nothing
+        # of the result's own totals. The kit does: they counted none when
+        # this was measured.
+        spawned = (facts["subagentStats"] or {}).get("spawned")
+        if isinstance(spawned, int) and not isinstance(spawned, bool) and spawned > 0:
+            print(f"the result's totals: {spawned} spawned, and no line shows a sub-agent "
+                  "(none was measured in a direct kit's run: the CLI changed)", file=out)
+            differ.append("the result's totals")
     for undo in dict.fromkeys(undo for step in steps for text, undo in UNDO.items()
                               if text in step["text"] and did_of[step["n"]] == "ok"):
         print(f"a step ran that may have left something: undo it with: {undo}", file=out)
