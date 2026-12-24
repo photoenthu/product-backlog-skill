@@ -59,6 +59,8 @@ PROJECT_MAX = 80                   # the project's folder name
 REASON_MAX = 200                   # a hold's detail, a parked item's or a commit's reason
 LEFT_MAX = 600                     # what a pr-left event says, its branch in it
 PR_LINES_MAX = 5                   # pull requests named in the digest; the rest are a count
+INSTRUCTION_FILES_SHOWN = 3        # instruction files named for one item in the digest
+INSTRUCTION_FILE_SHOWN = 80        # characters of one such path there
 KIND_MAX = 40
 ID_MAX = 40
 QUIET_SEEN_MAX = 200
@@ -774,6 +776,35 @@ def _shipped(found: list) -> dict:
     return shipped
 
 
+def _instructed(found: list) -> dict:
+    """{item: words} of the pull requests the factory merged whose build
+    edited instruction files: the files a pr-merged event with `by`
+    factory carries as `instructions` (factory_merge writes them from the
+    merged row's build record, so the digest reads no row). The words name
+    at most INSTRUCTION_FILES_SHOWN files, each one plain line of at most
+    INSTRUCTION_FILE_SHOWN characters, then "and N more". A merge by the
+    operator is left out: they read the pull request before merging it.
+
+    Why it is said at all: with stages.build.instructions `edit`, a line a
+    model wrote can reach main, and so every later session's instructions,
+    without the operator reading it first. The digest is where they hear
+    of it afterwards."""
+    out: dict = {}
+    for e in found:
+        files = e.get("instructions")
+        if e.get("type") != "pr-merged" or e.get("by") != "factory" \
+                or not isinstance(e.get("item"), str) or not isinstance(files, list):
+            continue
+        names = [plain(f, INSTRUCTION_FILE_SHOWN) for f in files if isinstance(f, str)]
+        names = [name for name in names if name]
+        if not names:
+            continue
+        more = len(names) - INSTRUCTION_FILES_SHOWN
+        out[e["item"]] = ", ".join(names[:INSTRUCTION_FILES_SHOWN]) + (
+            f" and {more} more" if more > 0 else "")
+    return out
+
+
 def digest_text(project, like: dict, found, detail) -> str:
     """The daily digest. First what needs you: an operator hold, the
     standing faults (_faults: the merge step, commits, a stage set aside,
@@ -786,8 +817,12 @@ def digest_text(project, like: dict, found, detail) -> str:
     done in the last 24 hours: runs, items that advanced, what shipped
     (_shipped: a merge names who merged), sent back to build (once each,
     _send_backs), pull requests closed, items that left with a pull request
-    or a branch on GitHub. Then what was assumed or defaulted in place of
-    asking. `found` are the events of the last 24 hours. Cut to DIGEST_MAX,
+    or a branch on GitHub. An item the factory merged whose build edited
+    instruction files gets a second line that names them, "BL-012 changed
+    CLAUDE.md" (_instructed; in minimal the count alone, "N changed an
+    instruction file", and nothing when there is none). Then what was
+    assumed or defaulted in place of asking.
+    `found` are the events of the last 24 hours. Cut to DIGEST_MAX,
     ending MORE when cut. Minimal: counts and fixed sentences only; an open
     pull request with a failed check (_check_failed, the alert's own test)
     is counted apart, "N with a failed check", and not under "to merge",
@@ -815,6 +850,8 @@ def digest_text(project, like: dict, found, detail) -> str:
     shipped = _shipped(found)
     by_factory = sum(1 for by in shipped.values() if by == "factory")
     by_you = sum(1 for by in shipped.values() if by == "operator")
+    instructed = _instructed(found)
+    changed = [item for item, by in shipped.items() if by == "factory" and item in instructed]
     assumed = sum(e.get("assumed") for e in found
                   if e.get("type") == "questions-screened" and _whole(e.get("assumed")))
     defaulted = [e for e in found if e.get("type") == "decision-settled"
@@ -836,6 +873,7 @@ def digest_text(project, like: dict, found, detail) -> str:
                 f"{len(to['push'])} to push", f"{len(to['look'])} to look at"]) + ".",
             f"Last 24 hours: {_plural(len(runs), 'run')}, {len(advanced)} advanced, "
             f"{len(shipped)} shipped ({by_factory} merged by the factory, {by_you} by you), "
+            + (f"{len(changed)} changed an instruction file, " if changed else "") +
             f"{len(back)} sent back to build, {_plural(len(closed), 'pull request')} closed, "
             f"{len(left)} left with a pull request or branch.",
             f"In place of asking: {assumed} assumed, {len(defaulted)} settled by default or "
@@ -877,6 +915,8 @@ def digest_text(project, like: dict, found, detail) -> str:
     for item_id, by in shipped.items():
         who = {"factory": ", merged by the factory", "operator": ", merged by you"}.get(by, "")
         lines.append(f"- {_id(item_id)}: shipped{who}.")
+        if item_id in changed:
+            lines.append(f"- {_id(item_id)} changed {instructed[item_id]}.")
     for e in back:
         if e.get("type") == "pr-sent-back":
             lines.append(f"- {_id(e.get('item'))}: sent back to build by you.")

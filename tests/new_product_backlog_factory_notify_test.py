@@ -2203,6 +2203,97 @@ class PullRequestDigestTest(unittest.TestCase):
         self.assertIn("- BL-5: left the factory.", lines)
 
 
+class InstructionDigestTest(unittest.TestCase):
+    """The digest names what the factory merged whose build edited an
+    instruction file: with stages.build.instructions `edit`, a line a model
+    wrote can reach main unread, and this is where the operator hears."""
+
+    EDITED = [
+        an_event("pr-merged", item="BL-040", number=9, by="factory",
+                 instructions=["CLAUDE.md"]),
+        an_event("pr-merged", item="BL-041", number=10, by="operator",
+                 instructions=["AGENTS.md"]),
+        an_event("pr-merged", item="BL-042", number=11, by="factory"),
+        an_event("pr-merged", item="BL-043", number=12, by="factory", instructions=[])]
+
+    def full(self, found):
+        return notify.digest_text("proj", board_like([]), found, "full").split("\n")
+
+    def test_full_names_the_files_under_the_items_shipped_line(self):
+        lines = self.full(self.EDITED)
+        at = lines.index("- BL-040: shipped, merged by the factory.")
+        self.assertEqual(lines[at + 1], "- BL-040 changed CLAUDE.md.")
+        self.assertEqual(lines[at + 2], "- BL-041: shipped, merged by you.")
+        self.assertEqual([line for line in lines if " changed " in line],
+                         ["- BL-040 changed CLAUDE.md."])
+
+    def test_a_merge_by_the_operator_is_not_named(self):
+        lines = self.full([self.EDITED[1]])
+        self.assertIn("- BL-041: shipped, merged by you.", lines)
+        self.assertFalse([line for line in lines if "changed" in line])
+
+    def test_several_files_are_joined_and_the_rest_counted(self):
+        def merged(n):
+            return [an_event("pr-merged", item="BL-040", number=9, by="factory",
+                             instructions=[f"d{i}/CLAUDE.md" for i in range(n)])]
+
+        shown = notify.INSTRUCTION_FILES_SHOWN
+        self.assertEqual(shown, 3)
+        self.assertIn("- BL-040 changed d0/CLAUDE.md, d1/CLAUDE.md, d2/CLAUDE.md.",
+                      self.full(merged(shown)))                 # at the bound
+        self.assertIn("- BL-040 changed d0/CLAUDE.md, d1/CLAUDE.md, d2/CLAUDE.md and 1 more.",
+                      self.full(merged(shown + 1)))             # one past it
+        self.assertIn("- BL-040 changed d0/CLAUDE.md, d1/CLAUDE.md, d2/CLAUDE.md and 7 more.",
+                      self.full(merged(10)))
+
+    def test_minimal_is_the_count_in_a_fixed_sentence(self):
+        text = notify.digest_text("proj", board_like([]), self.EDITED, "minimal")
+        self.assertIn("Last 24 hours: 0 runs, 0 advanced, 4 shipped (3 merged by the factory, "
+                      "1 by you), 1 changed an instruction file, 0 sent back to build, "
+                      "0 pull requests closed, 0 left with a pull request or branch.", text)
+        for word in ("CLAUDE", "AGENTS", "BL-0"):
+            self.assertNotIn(word, text)
+        two = self.EDITED + [an_event("pr-merged", item="BL-044", number=13, by="factory",
+                                      instructions=["docs/AGENTS.md"])]
+        self.assertIn("2 changed an instruction file, ",
+                      notify.digest_text("proj", board_like([]), two, "minimal"))
+
+    def test_with_none_the_digest_has_no_new_word(self):
+        # The mode notes: no event carries the files, and both details read
+        # as in 0.18.1 (PullRequestDigestTest compares each whole text).
+        plain = [self.EDITED[1], self.EDITED[2], self.EDITED[3]]
+        for detail in ("full", "minimal"):
+            with self.subTest(detail=detail):
+                self.assertNotIn("changed", notify.digest_text("proj", board_like([]), plain,
+                                                               detail))
+
+    def test_hostile_files_stay_on_the_items_one_plain_line(self):
+        hostile = [an_event("pr-merged", item="BL-040", number=9, by="factory",
+                            instructions=["CLAUDE.md\n- forged line", 7, None, "",
+                                          "/srv/checkout/AGENTS.md", "x\u202e" * 100]),
+                   an_event("pr-merged", item="BL-041", number=10, by="factory",
+                            instructions="CLAUDE.md"),
+                   an_event("pr-merged", item="BL-042", number=11, by="factory",
+                            instructions=[7, None, ""])]
+        lines = self.full(hostile)
+        self.assertFalse([line for line in lines if line.startswith("- forged")])
+        [line] = [line for line in lines if " changed " in line]
+        self.assertTrue(line.startswith("- BL-040 changed CLAUDE.md - forged line, "
+                                        "\u2026/AGENTS.md, "), line)
+        self.assertNotIn("\u202e", line)
+        self.assertNotIn("/srv", line)
+        self.assertLessEqual(len(line), len("- BL-040 changed .") + 3 * (
+            notify.INSTRUCTION_FILE_SHOWN + 2) + len(" and 9 more"))
+
+    def test_the_lines_are_inside_the_digests_cut(self):
+        many = [an_event("pr-merged", item=f"BL-{n:03d}", number=n, by="factory",
+                         instructions=["d/" + "x" * 70 + "/CLAUDE.md"] * 3)
+                for n in range(1, 60)]
+        text = notify.digest_text("proj", board_like([]), many, "full")
+        self.assertLessEqual(units(text), notify.DIGEST_MAX)
+        self.assertTrue(text.endswith(notify.MORE))
+
+
 class PullRequestSendTest(Sending):
     def put_at_merge(self, pr):
         data = core.load(self.path)
