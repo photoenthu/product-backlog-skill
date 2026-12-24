@@ -26,7 +26,7 @@
 - No absolute path that names a home folder, no person's name, no email address of a person and no private repository name in any committed file. A fixture cut from the measured streams replaces every absolute path with a placeholder.
 - Docs, comments, prompts and messages: short plain sentences, no em dash.
 - Exact names. Methods: `direct`, `full`. Roles: `explorer`, `architect`, `implementer`, `reviewer`. Surface kinds: `config`, `operator-surface`, `data`, `callers`, `scheduled`, `observability`, `tests`, `docs`, `profile` (the first eight are the fixed kinds). Surface statuses: `changed`, `not-impacted`, `already-covered`, `left-out`. Built-in agent types denied: `general-purpose`, `Explore`, `Plan`, `claude`, `statusline-setup`, `web-fetch`. Environment switches: `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1`.
-- Limits. `surfaces` at most 30; a surface's `name` 80 characters, `paths` at most 5 of 300, `why` 300 (200 on the row). `docNotes` at most 3; a note's `file` 300, `text` 400. `unfinished` at most 10 texts of 300. Sub-agent facts kept from one run: 500. Role turn limits: `explorer` 60, `architect` 60, `implementer` 200, `reviewer` 80. Schema version 6.
+- Limits. `surfaces` at most 30; a surface's `name` 80 characters, `paths` at most 5 of 300, `why` 300 (200 on the row). `docNotes` at most 3; a note's `file` 300, `text` 400. `unfinished` at most 10 texts of 300. Sub-agent facts kept from one run: 500. Role turn limits: `explorer` 60, `architect` 60, `implementer` 200, `reviewer` 80. Schema version 6. Conflict returns counted on a rework record (`rework.conflicts`): at most `core.CONFLICTS_MAX` = 5, counted apart from `rework.count`, so `maxRework` never parks an item for a conflict. Conflicting paths one replay names: at most `fgit.CONFLICT_PATHS_MAX` = 50.
 - Default levels. `simple`: `direct`, `sonnet`, 150 turns, 6 dollars, 2700 seconds. `moderate`: `full`, `opus`, 250 turns, 30 dollars, 7200 seconds. `complex`: `full`, `fable`, 400 turns, 80 dollars, 10800 seconds.
 - "Thrown away" means an ordinary failed attempt (`invalid-result`), counted toward `maxAttempts`, with the rule named in `lastError`. Every such sentence about the method starts with `method: `.
 - TDD: write the failing test, see it fail, write the code, see it pass. Before every commit run the task's covering modules and read the result. Never pipe a test run into `tail` before `&&`. The controller runs all four suites after each task:
@@ -43,7 +43,7 @@ Every path below is from the repository's root. `S/` stands for `skills/new-prod
 | # | Task | Makes, for later tasks |
 |---|---|---|
 | 1 | Runner | spec key `agentsFile`; result keys `tasks`, `tasksCut`, `resultLines`; `BACKGROUND_OFF_ENV`, `SPAWN_DEPTH_ENV`; fixtures `T/fixtures/build_streams/run1.jsonl` to `run4.jsonl` |
-| 2 | Records and schema | `core.BUILD_METHODS`, `BUILD_ROLES`, `SURFACE_*`, `DOC_NOTE*`, `UNFINISHED_*`, `METHOD_BUILD_KEYS`, `METHOD_SCHEMA_VERSION` |
+| 2 | Records and schema | `core.BUILD_METHODS`, `BUILD_ROLES`, `SURFACE_*`, `DOC_NOTE*`, `UNFINISHED_*`, `METHOD_BUILD_KEYS`, `METHOD_SCHEMA_VERSION`; `CONFLICTS_MAX` and the rework record's optional `conflicts` |
 | 3 | Config | `stages.build.byComplexity.<level>.method` |
 | 4 | Hook | the `Agent` rule in `no_push.py`, its `ROLES` |
 | 5 | The two result fields and the prompts | `BUILD_SCHEMA` with `surfaces` and `docNotes`; the shape checks; `build_full.md`; the four role prompts |
@@ -51,9 +51,9 @@ Every path below is from the repository's root. `S/` stands for `skills/new-prod
 | 7 | Build validate and next | `stream_problems`, `_finished`, `build.json` and the row's new keys, the papers in the run folder |
 | 8 | Review | the input's new fields, `unfinished` |
 | 9 | The notes shown by Python | the pull request's "For you to add", `pulls` keys `docNotes`, `leftOut`, `method`, `factory prs` and `factory pr` |
-| 10 | The notes shown by the tab | `fxPullRows` rows with `noteLines`, `fxBuildText` |
+| 10 | The notes shown by the tab | `fxPullRows` rows with `noteLines`, `fxBuildText`; `fxEventText` shows an event's `conflicts` |
 | 11 | A send-back continues | `ws.make(..., head=)`, `build.continue_head`, `continues` in the input, `stream_problems(..., continues)` |
-| 12 | A conflict is replayed | `fgit.replay`, `ws.note`, `build.build_shortcut`, `conflict_evidence`, `_replay_memo`, `_branch_problems`, `_diff_facts`, the `replay` note in `meta.json` |
+| 12 | A conflict is replayed, and its return is counted apart | `build.back(..., conflict=False)`, `build.CONFLICT_PARK`, the merge step's `conflict` key on its `back` decision; `fgit.replay`, `fgit.CONFLICT_PATHS_MAX`, `ws.note`, `build.build_shortcut`, `conflict_evidence`, `_replay_memo`, `_branch_problems`, `_diff_facts`, the `replay` note in `meta.json` |
 | 13 | A replay that conflicts leaves the patch | `fgit.patch_bytes`, `.factory/last.patch`, `conflicts` and `lastPatch` in the input |
 | 14 | The kit | `measure.py prepare <folder> --full`, `attempts_agents.txt`; the real run is the controller's |
 | 15 | Isolation test, docs, release | 0.18.0 |
@@ -74,7 +74,7 @@ The brief suggested twelve tasks. Three were too large for one reviewable change
 - Produces:
   - `factory_runner.BACKGROUND_OFF_ENV = "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"`, `factory_runner.SPAWN_DEPTH_ENV = "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH"`, both in `EXTRA_ENV`.
   - `factory_runner.TASKS_MAX = 500`, `factory_runner.TASK_TYPE_MAX = 60`.
-  - A spec may carry `agentsFile` (a path). `build_argv` then adds `--agents <path>`.
+  - A spec may carry `agentsFile` (a path). `build_argv` then adds `--agents <path>`. The flag takes the path of a JSON file of role definitions: measured on 2026-12-23 (Claude Code 2.1.327), where all four runs passed `--agents "<absolute path>/<name>.json"` and the roles were honoured.
   - `StreamReader.tasks` (a list of `{"type": str or None, "backgrounded": bool or None, "depth": int or None}`, one per `task_started` line, in stream order, at most `TASKS_MAX`), `StreamReader.tasks_cut` (True once a line was dropped for that limit), `StreamReader.result_lines` (how many `result` lines were read).
   - `run()`'s returned dict gains `"tasks"` (a copy of the list), `"tasksCut"` (bool) and `"resultLines"` (int). The last `result` line is still the one kept as `result`.
   - Fixtures: the four measured streams, cut to their `init`, `task_started` and `result` lines.
@@ -354,7 +354,7 @@ In `run`'s `done`, add to the returned dict:
                 "resultLines": reader.result_lines}
 ```
 
-Add to the module docstring, after the paragraph "Checked on 2026-12-20", the paragraph "Checked on 2026-12-23, same version" with the measured line above, the second `init` and `result` line of a late background agent, that `--agents <file>` names the roles file, and that the runner reports `tasks`, `tasksCut` and `resultLines`. Add to `run`'s docstring: "`tasks` is one entry per task_started line (at most TASKS_MAX; `tasksCut` says more came), `resultLines` how many result lines were printed."
+Add to the module docstring, after the paragraph "Checked on 2026-12-20", the paragraph "Checked on 2026-12-23, same version" with the measured line above, the second `init` and `result` line of a late background agent, that `--agents <file>` takes the path of the roles file, a JSON file of role definitions (measured in all four runs), and that the runner reports `tasks`, `tasksCut` and `resultLines`. Add to `run`'s docstring: "`tasks` is one entry per task_started line (at most TASKS_MAX; `tasksCut` says more came), `resultLines` how many result lines were printed."
 
 - [ ] **Step 5: Run the tests.**
 
@@ -378,8 +378,8 @@ git commit -m "feat(factory): the runner passes a roles file and reports sub-age
 ### Task 2: Records and schema version 6
 
 **Files:**
-- Modify: `S/core.py` (constants near `EXECUTION_SCHEMA_VERSION` and near `WITHHELD_MAX`; `_validate_build`; `_validate_reviewed`; `_needs_version_5`'s neighbour; `validate`; `set_factory`)
-- Modify: `skills/new-product-backlog/schema/product-backlog.schema.json` (`schemaVersion`, `$defs/item/properties/factory/properties/build`, `.../reviewed`)
+- Modify: `S/core.py` (constants near `EXECUTION_SCHEMA_VERSION`, near `WITHHELD_MAX` and near `REWORK_MAX`; `_validate_build`; `_validate_reviewed`; `_validate_rework`; `_needs_version_5`'s neighbour; `validate`; `set_factory`)
+- Modify: `skills/new-product-backlog/schema/product-backlog.schema.json` (`schemaVersion`, `$defs/item/properties/factory/properties/build`, `.../reviewed`, `.../rework`)
 - Test: `T/new_product_backlog_factory_row_test.py`, `T/new_product_backlog_core_test.py`, `T/new_product_backlog_schema_test.py`
 
 **Interfaces:**
@@ -392,7 +392,8 @@ git commit -m "feat(factory): the runner passes a roles file and reports sub-age
   - `METHOD_BUILD_KEYS = ("method", "agents", "reviewedLast", "surfaces", "docNotes", "replayed")`.
   - The `build` record may carry: `method` (one of `BUILD_METHODS`), `agents` (an object, keys among `BUILD_ROLES`, each a whole number from 0 to 500), `reviewedLast` (bool), `replayed` (bool), `surfaces` (at most 30 of `{"kind", "name", "status"}` plus `why` only when `status` is `left-out`, `why` at most 200), `docNotes` (at most 3 of exactly `{"file", "text"}`, 300 and 400 characters).
   - The `reviewed` record may carry `unfinished`: a list of 1 to 10 strings of at most 300 characters.
-  - A factory object whose `build` carries any of `METHOD_BUILD_KEYS`, or whose `reviewed` carries `unfinished`, needs schema version 6. `set_factory` raises the file to it. `validate` says, for a lower version: `schemaVersion: must be 6 when a build record has method, agents, reviewedLast, surfaces, docNotes or replayed, or a reviewed record has unfinished`. An unknown version: `schemaVersion: must be 1, 2, 3, 4, 5 or 6`.
+  - `CONFLICTS_MAX = 5`. The `rework` record may carry `conflicts`: a whole number from 0 to `CONFLICTS_MAX`, the number of returns for a conflicting pull request since the record was last cleared (Task 12 writes it; a re-groom and a stage set before `build` clear the whole record, as today). Its four other keys stay required. `count` 0 beside the other keys was already valid (`_is_whole` takes 0, the JSON schema's `minimum` is 0, and the operator's send-back writes it today), so a record `{"count": 0, "from": "merge", "at", "evidence", "conflicts": 1}` needs no other change.
+  - A factory object whose `build` carries any of `METHOD_BUILD_KEYS`, whose `reviewed` carries `unfinished`, or whose `rework` carries `conflicts`, needs schema version 6. `set_factory` raises the file to it. `validate` says, for a lower version: `schemaVersion: must be 6 when a build record has method, agents, reviewedLast, surfaces, docNotes or replayed, a reviewed record has unfinished, or a rework record has conflicts`. An unknown version: `schemaVersion: must be 1, 2, 3, 4, 5 or 6`.
 
 - [ ] **Step 1: Write the failing tests.** In `T/new_product_backlog_factory_row_test.py`, after the class `ExecutionRecordsTest`:
 
@@ -405,7 +406,8 @@ METHOD = {"method": "full",
                         "why": "No page describes it yet."}],
           "docNotes": [{"file": "CLAUDE.md", "text": "The timeout has one owner."}]}
 NEEDS_6 = ("schemaVersion: must be 6 when a build record has method, agents, reviewedLast, "
-           "surfaces, docNotes or replayed, or a reviewed record has unfinished")
+           "surfaces, docNotes or replayed, a reviewed record has unfinished, or a rework "
+           "record has conflicts")
 
 
 class MethodRecordsTest(unittest.TestCase):
@@ -429,6 +431,30 @@ class MethodRecordsTest(unittest.TestCase):
                           core.UNFINISHED_TEXT_MAX), (30, 80, 5, 300, 200, 3, 400, 500, 10, 300))
         self.assertEqual(core.METHOD_BUILD_KEYS, ("method", "agents", "reviewedLast", "surfaces",
                                                   "docNotes", "replayed"))
+        self.assertEqual(core.CONFLICTS_MAX, 5)
+
+    def test_a_rework_record_may_count_its_conflicts(self):
+        for n in (0, 1, core.CONFLICTS_MAX):
+            with self.subTest(conflicts=n):
+                data = self.set(rework=dict(REWORK, conflicts=n))
+                self.assertEqual(data["schemaVersion"], 6)
+                self.assertEqual(core.validate(data), [])
+                data["schemaVersion"] = 5
+                self.assertIn(NEEDS_6, core.validate(data))
+        # A conflict's return leaves count as it was: 0 when there was no record.
+        first = {"count": 0, "from": "merge", "at": "2026-12-23T10:00:00Z",
+                 "evidence": "the pull request conflicts with main", "conflicts": 1}
+        self.assertEqual(core.validate(self.set(rework=first)), [])
+        self.assertEqual(self.set(rework=dict(REWORK))["schemaVersion"], 5)     # without it: 5
+        for bad in (6, -1, True, 1.0, "1", None, [1]):
+            with self.subTest(bad=bad):
+                text = self.refused("rework", dict(REWORK, conflicts=bad))
+                self.assertIn("factory.rework.conflicts: must be a whole number from 0 to 5",
+                              text)
+        # The four other keys stay required, and nothing else is allowed.
+        self.refused("rework", {k: v for k, v in dict(REWORK, conflicts=1).items()
+                                if k != "count"})
+        self.refused("rework", dict(REWORK, conflicts=1, x=1))
 
     def test_each_method_key_moves_the_file_to_version_6(self):
         self.assertEqual(set(METHOD), set(core.METHOD_BUILD_KEYS))
@@ -524,7 +550,14 @@ In `T/new_product_backlog_schema_test.py`, add to the class that holds `test_rec
         self.assertEqual(reviewed["unfinished"],
                          {"type": "array", "minItems": 1, "maxItems": core.UNFINISHED_MAX,
                           "items": {"type": "string", "maxLength": core.UNFINISHED_TEXT_MAX}})
+        rework = props["rework"]
+        self.assertEqual(rework["properties"]["conflicts"],
+                         {"type": "integer", "minimum": 0, "maximum": core.CONFLICTS_MAX})
+        self.assertEqual(set(rework["required"]), {"count", "from", "at", "evidence"})
+        self.assertEqual(rework["properties"]["count"]["minimum"], 0)
 ```
+
+In the same file, `test_record_shapes_match_core` compares the rework record's properties with exactly four names (line 296): write `self.assertEqual(set(rework["properties"]), {"count", "from", "at", "evidence", "conflicts"})` there. Its `required` line stays.
 
 - [ ] **Step 2: Run them and see them fail.**
 
@@ -565,6 +598,13 @@ AGENTS_MAX = 500               # sub-agents of one role counted on the row
 UNFINISHED_MAX = 10            # reviewed.unfinished
 UNFINISHED_TEXT_MAX = 300
 METHOD_BUILD_KEYS = ("method", "agents", "reviewedLast", "surfaces", "docNotes", "replayed")
+```
+
+After `REWORK_MAX = 10                # rework.count`:
+
+```python
+CONFLICTS_MAX = 5              # rework.conflicts: returns for a conflicting pull request,
+                               # counted apart from rework.count (0.18.0)
 ```
 
 In `_validate_build`, add `*METHOD_BUILD_KEYS` to the optional keys given to `_object_problems`, and before the line `if build["outcome"] == "blocked":` add:
@@ -617,17 +657,44 @@ In `_validate_reviewed`, add `"unfinished"` to the optional keys and, after the 
                         f"most {UNFINISHED_TEXT_MAX} characters")
 ```
 
+Replace `_validate_rework` whole. Today it asks for exactly four keys (`_exact`); the record now has four required keys and one optional:
+
+```python
+def _validate_rework(rework, p: str) -> list[str]:
+    """{count, from, at, evidence}, and perhaps conflicts: how many times the
+    item came back because its pull request conflicted with the base branch.
+    Those returns are counted apart and leave count as it was, so count may
+    be 0 beside them."""
+    problems = _object_problems(rework, p, ("count", "from", "at", "evidence"), ("conflicts",))
+    if problems:
+        return problems
+    problems = _text_problems(rework, p, {"evidence": EVIDENCE_MAX})
+    if not (_is_whole(rework["count"]) and rework["count"] <= REWORK_MAX):
+        problems.append(f"{p}.count: must be a whole number from 0 to {REWORK_MAX}")
+    if "conflicts" in rework and not (_is_whole(rework["conflicts"])
+                                      and rework["conflicts"] <= CONFLICTS_MAX):
+        problems.append(f"{p}.conflicts: must be a whole number from 0 to {CONFLICTS_MAX}")
+    if rework["from"] not in REWORK_FROM:
+        problems.append(f"{p}.from: must be one of {', '.join(REWORK_FROM)}")
+    problems.extend(_strings(rework, p, ("at",)))
+    return problems
+```
+
+A record that is no object, lacks a key or holds an unknown one is still refused, now in `_object_problems`' words (`must be an object`, `missing required field(s): ...`, `unknown field(s): ...`) in place of `must have exactly count, from, at, evidence`. No test quotes the old sentence (`test_bad_reworks_are_refused_naming_the_key` asks only for `factory.rework`); if one does by now, give it the new words.
+
 After `_needs_version_5`:
 
 ```python
 def _needs_version_6(factory) -> bool:
     """A factory object that only schema version 6 can hold: its build record
-    carries a key of the build method, or its reviewed record `unfinished`."""
+    carries a key of the build method, its reviewed record `unfinished`, or
+    its rework record `conflicts`."""
     if not isinstance(factory, dict):
         return False
-    build, reviewed = factory.get("build"), factory.get("reviewed")
+    build, reviewed, rework = factory.get("build"), factory.get("reviewed"), factory.get("rework")
     return ((isinstance(build, dict) and any(k in build for k in METHOD_BUILD_KEYS))
-            or (isinstance(reviewed, dict) and "unfinished" in reviewed))
+            or (isinstance(reviewed, dict) and "unfinished" in reviewed)
+            or (isinstance(rework, dict) and "conflicts" in rework))
 ```
 
 In `validate`: the unknown-version sentence becomes `"schemaVersion: must be 1, 2, 3, 4, 5 or 6"`. The version-5 check tests `version in SCHEMA_VERSIONS[:-1]`, which now includes 5: change it to `version in SCHEMA_VERSIONS[:-2]`. After it add:
@@ -636,8 +703,8 @@ In `validate`: the unknown-version sentence becomes `"schemaVersion: must be 1, 
     if version in SCHEMA_VERSIONS[:-1] and any(
             isinstance(it, dict) and _needs_version_6(it.get("factory")) for it in items):
         problems.append("schemaVersion: must be 6 when a build record has method, agents, "
-                        "reviewedLast, surfaces, docNotes or replayed, or a reviewed record "
-                        "has unfinished")
+                        "reviewedLast, surfaces, docNotes or replayed, a reviewed record has "
+                        "unfinished, or a rework record has conflicts")
 ```
 
 In `set_factory`, put a first branch before `if _needs_version_5(factory):` and make that one an `elif`:
@@ -648,7 +715,7 @@ In `set_factory`, put a first branch before `if _needs_version_5(factory):` and 
         elif _needs_version_5(factory):
 ```
 
-Add to its docstring: "or 6 if its build record carries a key of the build method or its reviewed record `unfinished`".
+Add to its docstring: "or 6 if its build record carries a key of the build method, its reviewed record `unfinished` or its rework record `conflicts`".
 
 - [ ] **Step 4: Write the JSON schema.** In `product-backlog.schema.json`: `"schemaVersion": { "type": "integer", "enum": [1, 2, 3, 4, 5, 6] }`. In the `build` object's `properties` add:
 
@@ -702,12 +769,18 @@ In the `reviewed` object's `properties` add:
 "unfinished": { "type": "array", "minItems": 1, "maxItems": 10, "items": { "type": "string", "maxLength": 300 } }
 ```
 
+In the `rework` object's `properties`, after `"count"`, add (its `required` list stays `["count", "from", "at", "evidence"]`, and `"count"` keeps `"minimum": 0`):
+
+```json
+"conflicts": { "type": "integer", "minimum": 0, "maximum": 5 }
+```
+
 Keep the file's own layout (its indentation and key order within an object).
 
 - [ ] **Step 5: Run the tests.**
 
 Run: `python3 -m unittest discover -s tests -p "new_product_backlog_factory_row_test.py" && python3 -m unittest discover -s tests -p "new_product_backlog_core_test.py" && python3 -m unittest discover -s tests -p "new_product_backlog_schema_test.py"`
-Expected: OK three times. A schema test that lists the `build` or `reviewed` record's keys exactly now names the new keys too: add them there.
+Expected: OK three times. A schema test that lists the `build`, `reviewed` or `rework` record's keys exactly now names the new keys too: add them there.
 
 - [ ] **Step 6: Commit.**
 
@@ -3566,7 +3639,7 @@ git commit -m "feat(factory): the pull request and the command line show the not
 ### Task 10: The notes, in the Factory tab
 
 **Files:**
-- Modify: `skills/new-product-backlog/templates/editor.html` (`fxPullRows`, new `fxBuildText`, `fxPullRowEl`, `fxBoardPanel`)
+- Modify: `skills/new-product-backlog/templates/editor.html` (`fxPullRows`, new `fxBuildText`, `fxEventText`, `fxPullRowEl`, `fxBoardPanel`)
 - Test: `T/editor_prompts.test.mjs`, `T/new_product_backlog_factory_cli_test.py` (`PullRequestWordingTest`)
 
 **Interfaces:**
@@ -3575,6 +3648,7 @@ git commit -m "feat(factory): the pull request and the command line show the not
   - `fxPullRows(prs, buildMode)` rows gain `noteLines`: an array of strings in the command line's words, `to add to <file>: <text>`, then `left out (<kind>, <name>): <why>`, then `unfinished: <text>`. `[]` when there are none or the fields are missing (a server not restarted since an upgrade).
   - `fxBuildText(entry) -> string`: for a board entry whose `build` record is `built` by the full method, `Built by the full method (2 explorer, 1 architect, 3 implementer, 4 reviewer).`, then `Inside the build, nobody reviewed its last changes.` when `reviewedLast` is false; for a replayed one, `Code replayed it onto a newer base.`; sentences joined by one space; `""` for anything else.
   - The pull-request row shows the note lines as a list (`ul.fx-pr-notes`); the board shows `fxBuildText` after the item's line.
+  - `fxEventText(e)` also shows an event's `conflicts` (after `count`). Task 12's `sent-back-to-build` event of a conflict's return carries `from` and `conflicts` and no `count`; an ordinary return's event is unchanged (`from`, `count`).
   - The design says "the build's card". The tab has no card for a build: the board's line and the pull-request row are where a build is shown, so the text goes there (see "Settled while planning").
 
 - [ ] **Step 1: Write the failing tests.** In `T/editor_prompts.test.mjs`, after `const fxAwayPullText = extract("fxAwayPullText");` add `const fxBuildText = extract("fxBuildText");`, and add `"fxBuildText"` to the list of names that must occur at least twice (after `"fxAwayPullText"`). In the expected object of `assert.deepEqual(prRow({}), {...})` add `noteLines: []` (after `withheldWhat: []`). After the last `prRow` assertion of the `fxPullRows` section add:
@@ -3646,6 +3720,15 @@ In `T/new_product_backlog_factory_cli_test.py`, in `PullRequestWordingTest`:
             self.assertIn(words, block)
 ```
 
+Back in `T/editor_prompts.test.mjs`, in the section `fxEventText: the execution stages' events`, directly after the assertion whose expected text is `"sent-back-to-build · item BL-001 · from merge · count 1"`, add:
+
+```js
+// A return for a conflicting pull request is counted apart (Task 12): its
+// event carries `conflicts` and no `count`, so the line never says "count 0".
+assert.equal(fxEventText({ type: "sent-back-to-build", item: "BL-001", from: "merge", conflicts: 2 }),
+  "sent-back-to-build · item BL-001 · from merge · conflicts 2");
+```
+
 - [ ] **Step 2: Run them and see them fail.**
 
 Run: `node tests/editor_prompts.test.mjs`
@@ -3698,6 +3781,8 @@ function fxBuildText(entry) {
 }
 // </fxBuildText>
 ```
+
+In the `fxEventText` block, add `"conflicts"` to the `shown` list directly after `"count"` (the list is inside the sentinels, so the helper stays self-contained). The Recent events panel is the only place in the tab that shows a send-back's count; the board, the pull-request rows and `fxBuildText` never read the rework record.
 
 - [ ] **Step 5: Wire the DOM.** In `fxPullRowEl`, in the `h("li", ...)` call, after the `row.withheldWhat.length ? ... : null,` argument:
 
@@ -3802,7 +3887,7 @@ git commit -m "feat(factory): the tab shows the notes for you to add and how an 
 - Consumes:
   - `ws.make(backlog_path, item, base, cfg, token) -> {"token", "dir", "repo", "home", "cctmp", "tmp", "branch", "base"}`, which writes `meta.json` (`{"item", "branch", "base", "madeAt", "token"}`); `ws._clone(root, target, source, commit, branch)`, which fetches the main repository's ref `source`, raises `ws.CopyMoved` when it is not at `commit` and `ws.CopyEmpty` when nothing came (both `fgit.GitError`); `ws.branch_name(item)`; `ws.read_meta(backlog_path, item_id) -> dict | None`.
   - `fgit.head_of(root, ref) -> str | None` (never raises), `fgit.is_ancestor(root, a, b) -> bool` and `fgit.commit_count(root, base, head) -> int` (both raise `fgit.GitError`).
-  - The row: `factory.build` (`outcome`, `at`, `branch`, `base`, `head`), `factory.rework` (`{"count", "from", "at", "evidence"}`, `from` one of `core.REWORK_FROM`: `verify`, `review`, `merge`, `operator`), `factory.attempts` (`{"build": n}` after a failed build attempt, cleared when the item enters `build`).
+  - The row: `factory.build` (`outcome`, `at`, `branch`, `base`, `head`), `factory.rework` (`{"count", "from", "at", "evidence"}` and perhaps `conflicts` (Task 2), `from` one of `core.REWORK_FROM`: `verify`, `review`, `merge`, `operator`; `continue_head` reads `from` and `at` only, never `count` or `conflicts`, so a record with `count` 0 and `conflicts` 1 or more that verify, the review or the operator wrote last continues like any other), `factory.attempts` (`{"build": n}` after a failed build attempt, cleared when the item enters `build`).
   - `build.stream_problems(stream, model, method, outcome) -> list` and `build_validate`'s first lines as Task 7 left them; `build.method_of(item, cfg)` (Task 6); the test helpers `played(*types)`, `GOOD_PLAY`, `full(cfg)`, `SURFACES`, the class `MethodValidateTest` with `ready()` and `full_result()` (Task 7); `support.plumbed_commit(root, parent, files, message=...) -> commit` (no branch moves).
 - Produces:
   - `ws.make(backlog_path, item, base, cfg, token, head=None)`: with `head` (a full commit id), the copy is filled from the main repository's own `refs/heads/<the item's branch>`, which must be at `head`, and checked out on that branch at `head`; `meta.json` gains `"continues": True` and `"head": head` (`base` stays the base). The return value is unchanged.
@@ -3969,6 +4054,14 @@ In `T/new_product_backlog_factory_build_test.py`, add to `PrepareTest`:
         self.assertFalse(os.path.lexists(first))
         self.assertFalse((second / "left.txt").exists())
         self.assertEqual(fgit.head_of(second, "HEAD"), head)
+
+    def test_the_counts_on_the_rework_record_decide_nothing(self):
+        # A return from verify after a conflict was replayed (Task 12): the
+        # conflict's return did not raise count, and conflicts is counted apart.
+        head = self.sent_back("verify")
+        self.item["factory"]["rework"].update(count=0, conflicts=2)
+        self.assertIsNone(self.prepare())
+        self.assertEqual(fgit.head_of(self.copy(), "HEAD"), head)
 
     def test_a_return_from_merge_starts_from_the_base(self):
         self.sent_back("merge")
@@ -4337,14 +4430,14 @@ git commit -m "feat(factory): a send-back continues from the last build's commit
 
 ---
 
-### Task 12: A conflicting pull request is replayed by code
+### Task 12: A conflicting pull request is replayed by code, and its return is counted apart
 
 **Files:**
-- Modify: `S/factory_git.py` (new `REPLAY_TIMEOUT`, `REPLAY_WHO`, `CONFLICTS_MAX`, `replay`)
+- Modify: `S/factory_git.py` (new `REPLAY_TIMEOUT`, `REPLAY_WHO`, `CONFLICT_PATHS_MAX`, `replay`)
 - Modify: `S/factory_workspace.py` (new `note`)
-- Modify: `S/factory_build.py` (new `CONFLICT_PREFIX`, `REPLAY_KEY`, `REPLAY_*` sentences, `conflict_evidence`, `is_conflict`, `_replay_memo`, `_replay_noted`, `_replay`, `build_shortcut`, `_branch_problems`, `_diff_facts`; `_validate_held`; the registry)
-- Modify: `S/factory_merge.py` (the conflict's evidence, one line)
-- Test: `T/new_product_backlog_factory_git_test.py`, `T/new_product_backlog_factory_workspace_test.py`, `T/new_product_backlog_factory_build_test.py`
+- Modify: `S/factory_build.py` (new `CONFLICT_PREFIX`, `CONFLICT_PARK`, `REPLAY_KEY`, `REPLAY_*` sentences, `conflict_evidence`, `is_conflict`, `_replay_memo`, `_replay_noted`, `_replay`, `build_shortcut`, `_branch_problems`, `_diff_facts`; `back`; `_validate_held`; the registry)
+- Modify: `S/factory_merge.py` (`decide`: the conflict's evidence and its `conflict` key; the step's call of `build.back`)
+- Test: `T/new_product_backlog_factory_git_test.py`, `T/new_product_backlog_factory_workspace_test.py`, `T/new_product_backlog_factory_build_test.py`, `T/new_product_backlog_factory_merge_test.py`
 
 **Interfaces:**
 - Consumes:
@@ -4352,11 +4445,14 @@ git commit -m "feat(factory): a send-back continues from the last build's commit
   - `fgit._call(root, args, timeout, input=None, env=None) -> CompletedProcess` (text output; raises `GitError` only for a time-out or a git that cannot start), `fgit._said(err, out)`, `fgit._kind(text)`, `fgit.NO_HOOKS`, `fgit.NO_MAINTENANCE`, `fgit._HEX40`, `fgit.fetch_base(root, remote, branch) -> commit`, `fgit.fetch_one(repo, source, what, timeout, config=(), env=None) -> (commit or None, said)`, `fgit.head_of`, `fgit.clean(text, limit)`.
   - `ws.make`, `ws.hold(backlog_path, item_id, token) -> Path` (its `repo/` is the copy), `ws.release(backlog_path, item_id, held, token)`, `ws.new_token()`, `ws.paths(backlog_path, item_id)` (`dir`, `meta`, `build`, `collect`), `ws.read_meta`, `ws._made_tree`, `ws._owned_folder`, `ws._as_git_error`, `ws.COPY_GIT_ENV`, `ws.CLONE_TIMEOUT`, `ws.CopyMoved`, `ws.CopyEmpty`, `ws.under_claude`, `ws.root_problem`, `ws.branch_name`.
   - `build._validate_held` as Task 7 left it; `build.note_history(backlog_path, item_id, repo)`; `build.base_settings(root, base) -> (problem, settings)`, `build.base_links(root, base)`, `build.base_imports_problem(root, base, links)`, `build.top_level_problem(root)`; `build._COMMIT` (Task 11); `stages.project_root(backlog_path)`; `events.append(backlog_path, type, now=..., **fields)`.
-  - The row: `factory.rework` written by `build.back(item, cfg, "merge", evidence, now)` when the merge step finds the pull request `CONFLICTING`, its evidence today the literal `f"the pull request conflicts with {cfg['git']['branch']}"` (`S/factory_merge.py`, `decide`).
+  - The row: `factory.rework` written by `build.back(item, cfg, "merge", evidence, now)` when the merge step finds the pull request `CONFLICTING`, its evidence today the literal `f"the pull request conflicts with {cfg['git']['branch']}"` (`S/factory_merge.py`, `decide`). Today `back` raises `rework.count` for every return and parks once the count has reached `stages.build.maxRework` (default 1), so an item sent back once before is parked on a conflict before anything could replay it.
+  - `core.CONFLICTS_MAX` (5) and the rework record's optional `conflicts` (Task 2). `build.back`'s three callers: `factory_verify` (`build.back(item, cfg, "verify", evidence, now)`), `factory_review` (`"review"`) and the merge step (`factory_merge.py`, in `_Step`'s row write: `answer = build.back(row, self.cfg, "merge", decision["evidence"], now)`, for both of `decide`'s `{"do": "back", ...}` answers, the conflict and the failed checks).
 - Produces:
-  - `fgit.replay(repo, commit, env=None, timeout=REPLAY_TIMEOUT) -> list | None`: `git cherry-pick` of the one commit in `repo`. `None` when it applied; the conflicting paths (at most `CONFLICTS_MAX` = 50) when it did not, with the cherry-pick aborted; `GitError` for any other failure (a pick that changes nothing included); `ValueError` for a `commit` that is not a full id.
+  - `build.back(item, cfg, origin, evidence, now, conflict=False) -> dict`. This task changes `back` itself. With `conflict=False` its answers are what they are today, and a `conflicts` already on the record is carried over unchanged (a value that is not a whole number from 0 to `core.CONFLICTS_MAX` is dropped). With `conflict=True`: `count` stays what it was (0 when there was no record), `conflicts` becomes the previous value plus 1, `from`, `at` and `evidence` are written as for any return, and `maxRework` is never consulted. It parks only when the previous `conflicts` had already reached `core.CONFLICTS_MAX`: `{"park": "merge: the pull request conflicted with main more than 5 times", "factory": {"rework": <the record, count as it was, conflicts 5>}}` (`build.CONFLICT_PARK = "the pull request conflicted with {branch} more than {most} times"`, after `<origin>: `). Its event: `["sent-back-to-build", {"from": origin, "conflicts": <n>}]`, with no `count` (the count did not change, and the tab's event line would read "count 0"); an ordinary return's event stays `{"from", "count"}`.
+  - `factory_merge.decide`'s answer for a conflicting pull request gains `"conflict": True` (`{"do": "back", "evidence": ..., "conflict": True}`); its answer for failed checks is unchanged, so that return stays an ordinary rework. The step passes `conflict=decision.get("conflict") is True` to `build.back`. Verify and the review call `back` as before.
+  - `fgit.replay(repo, commit, env=None, timeout=REPLAY_TIMEOUT) -> list | None`: `git cherry-pick` of the one commit in `repo`. `None` when it applied; the conflicting paths (at most `CONFLICT_PATHS_MAX` = 50; not `core.CONFLICTS_MAX`, which bounds the row's count of conflict returns) when it did not, with the cherry-pick aborted; `GitError` for any other failure (a pick that changes nothing included); `ValueError` for a `commit` that is not a full id.
   - `ws.note(backlog_path, item_id, key, value) -> None`: sets one key of the item's `meta.json`, making the item's folder when it is missing. Raises `fgit.GitError`.
-  - `build.CONFLICT_PREFIX = "the pull request conflicts with "`, `build.conflict_evidence(branch) -> str`, `build.is_conflict(rework) -> bool`.
+  - `build.CONFLICT_PREFIX = "the pull request conflicts with "`, `build.conflict_evidence(branch) -> str`, `build.is_conflict(rework) -> bool`. `is_conflict` reads `from` and `evidence`, never `conflicts`: an ordinary return carries the count over, so a count of 1 or more does not say that the latest return was the conflict's, and the record's own `from` and `evidence` are always the latest return's.
   - `build.REPLAY_KEY = "replay"`: `meta.json`'s `{"for": <rework.at>, "head", "base", "result": "conflict" | "failed", "files": [...]}`, read by `build._replay_memo(backlog_path, item) -> dict | None` (only a note for the row's present return counts).
   - `build._branch_problems(item, cfg, backlog, root, branch, base, repo) -> (problems, head, changed, tests)` and `build._diff_facts(cfg, root, branch, base, head, changed, tests, denials) -> dict`: validate's checks on a finished branch and its facts, moved out of `_validate_held` unchanged.
   - `build.build_shortcut(item, cfg, data, now, backlog_path)`, registered as `STAGES["build"]["shortcut"]`. A clean replay answers `{"stage": "verify", "factory": {"build": <the record with at, base, head, files, lines, binary, classes, door, testsChanged renewed and "replayed": True>, "verify": None, "reviewed": None}, "events": [["build-replayed", {"from", "head", "base", "files", "lines"}]]}`.
@@ -4454,7 +4550,7 @@ In `S/factory_git.py`, near the other constants:
 
 ```python
 REPLAY_TIMEOUT = 120
-CONFLICTS_MAX = 50              # conflicting paths replay names, at most
+CONFLICT_PATHS_MAX = 50         # conflicting paths replay names, at most
 # A cherry-pick needs a committer. The copy has no identity of its own (its git
 # reads no per-user configuration), and this commit is never kept: the main
 # repository's squash makes the commit that is.
@@ -4475,7 +4571,7 @@ def replay(repo, commit, env=None, timeout=REPLAY_TIMEOUT):
 
     Returns None when the commit applied. When it conflicts, the
     cherry-pick is aborted (the copy is as it was) and the conflicting paths
-    are returned as git names them, at most CONFLICTS_MAX. Any other failure
+    are returned as git names them, at most CONFLICT_PATHS_MAX. Any other failure
     is a GitError, after the same abort: a commit the copy does not hold, a
     change the checkout already holds (git calls the pick empty), a
     time-out. ValueError, before git is called, for a `commit` that is not a
@@ -4497,7 +4593,7 @@ def replay(repo, commit, env=None, timeout=REPLAY_TIMEOUT):
     _call(repo, [*quiet, "cherry-pick", "--abort"], 30, None, who)
     if not paths:
         raise GitError(_kind(said), said)
-    return paths[:CONFLICTS_MAX]
+    return paths[:CONFLICT_PATHS_MAX]
 ```
 
 `replay` hands git no path (it calls no `check_path`), so the by-path rule's test does not concern it. If that test (`path_rule_breaks`) reports it all the same, stop and report: do not route a commit id through a by-path runner to quiet it.
@@ -4720,8 +4816,8 @@ class ReplayTest(Project):
                   "choices": [], "checks": [], "followUps": [], "door": None,
                   "testsChanged": [], "triedToPush": False, "denials": 0, "method": "direct"}
         self.back_at = at(NOW - timedelta(minutes=10))
-        rework = {"count": 1, "from": "merge", "at": self.back_at,
-                  "evidence": build.conflict_evidence("main")}
+        rework = {"count": 0, "from": "merge", "at": self.back_at,
+                  "evidence": build.conflict_evidence("main"), "conflicts": 1}
         self.item = row(triage=triage_record("simple"), build=record, rework=rework)
 
     def shortcut(self, cfg=None):
@@ -4740,9 +4836,17 @@ class ReplayTest(Project):
     def test_the_evidence_is_the_merge_steps_sentence(self):
         self.assertEqual(build.conflict_evidence("main"), "the pull request conflicts with main")
         self.assertTrue(build.is_conflict(self.item["factory"]["rework"]))
+        # A row a 0.17.x plugin sent back for a conflict has no count of them: replayed too.
+        self.assertTrue(build.is_conflict({"count": 1, "from": "merge",
+                                           "evidence": build.conflict_evidence("main")}))
         for other in (None, "x", {}, {"from": "merge", "evidence": None},
                       {"from": "merge", "evidence": "the pull request's checks failed"},
-                      {"from": "review", "evidence": build.conflict_evidence("main")}):
+                      {"from": "review", "evidence": build.conflict_evidence("main")},
+                      # An earlier conflict, counted, and a later ordinary return: the
+                      # latest return decides, never the count.
+                      {"count": 1, "from": "verify", "evidence": "tests failed", "conflicts": 3},
+                      {"count": 1, "from": "merge", "evidence": "these checks failed: ci",
+                       "conflicts": 3}):
             self.assertFalse(build.is_conflict(other), other)
 
     def test_a_clean_replay_is_one_commit_on_the_new_base_and_goes_to_verify(self):
@@ -4916,7 +5020,7 @@ Add to `TickTest`:
         data = core.load(self.backlog)
         obj = core.get_item(data, self.a)["factory"]
         answer = build.back({"factory": obj}, store.load_config(self.backlog), "merge",
-                            build.conflict_evidence("main"), when)
+                            build.conflict_evidence("main"), when, conflict=True)
         core.set_factory(data, self.a, factory._entered(obj, "build", answer["factory"], when))
         core.save(self.backlog, data)
         return new_base
@@ -4936,7 +5040,9 @@ Add to `TickTest`:
         self.assertNotEqual(record["head"], first["head"])
         self.assertEqual(raw_git(self.root, "rev-list", "--parents", "-n", "1",
                                  record["head"]).split(), [record["head"], new_base])
-        self.assertEqual(obj["rework"]["count"], 1)
+        # The conflict's return used none of the rework allowance, and the replay
+        # changes neither count.
+        self.assertEqual((obj["rework"]["count"], obj["rework"]["conflicts"]), (0, 1))
         self.assertEqual(obj["attempts"].get("build", 0), 0)
         self.assertNotIn("verify", obj)
         replayed = [e for e in events.recent(self.backlog, 100) if e["type"] == "build-replayed"]
@@ -4945,10 +5051,187 @@ Add to `TickTest`:
         self.assertEqual(fgit.current_branch(self.root), "main")
 ```
 
+Add to `BackTest` (same file). A conflict's return is counted apart:
+
+```python
+    def test_a_conflict_is_counted_apart_and_never_parks_on_the_rework_limit(self):
+        # One ordinary return already used the allowance (count 1, maxRework 1).
+        item = row(stage="merge", rework={"count": 1, "from": "review", "at": "x",
+                                          "evidence": "old"})
+        answer = build.back(item, config(maxRework=1), "merge", build.conflict_evidence("main"),
+                            NOW, conflict=True)
+        self.assertEqual(answer, {
+            "stage": "build",
+            "factory": {"rework": {"count": 1, "from": "merge", "at": at(NOW),
+                                   "evidence": "the pull request conflicts with main",
+                                   "conflicts": 1}},
+            "events": [["sent-back-to-build", {"from": "merge", "conflicts": 1}]]})
+        # No record yet: count 0 beside the other keys, which core takes.
+        first = build.back(row(stage="merge"), config(maxRework=0), "merge",
+                           build.conflict_evidence("main"), NOW, conflict=True)
+        self.assertEqual(first["stage"], "build")                 # a limit of zero too
+        self.assertEqual(first["factory"]["rework"],
+                         {"count": 0, "from": "merge", "at": at(NOW),
+                          "evidence": "the pull request conflicts with main", "conflicts": 1})
+        self.assertEqual(core._validate_rework(first["factory"]["rework"], "rework"), [])
+        # Each conflict adds one, up to the most.
+        again = row(stage="merge", rework=dict(first["factory"]["rework"], conflicts=4))
+        fifth = build.back(again, config(), "merge", "e", NOW, conflict=True)
+        self.assertEqual((fifth["stage"], fifth["factory"]["rework"]["conflicts"]), ("build", 5))
+        self.assertEqual(core.CONFLICTS_MAX, 5)
+
+    def test_the_conflict_after_the_most_allowed_parks_with_its_own_reason(self):
+        for count in (0, 1):
+            with self.subTest(count=count):
+                item = row(stage="merge", rework={"count": count, "from": "merge", "at": "x",
+                                                  "evidence": "old",
+                                                  "conflicts": core.CONFLICTS_MAX})
+                answer = build.back(item, config(maxRework=1), "merge",
+                                    build.conflict_evidence("main"), NOW, conflict=True)
+                self.assertEqual(answer, {
+                    "park": "merge: the pull request conflicted with main more than 5 times",
+                    "factory": {"rework": {"count": count, "from": "merge", "at": at(NOW),
+                                           "evidence": "the pull request conflicts with main",
+                                           "conflicts": 5}}})
+                self.assertEqual(core._validate_rework(answer["factory"]["rework"], "rework"),
+                                 [])
+        self.assertEqual(build.CONFLICT_PARK,
+                         "the pull request conflicted with {branch} more than {most} times")
+
+    def test_an_ordinary_return_keeps_the_conflicts_and_parks_as_before(self):
+        item = row(stage="verify", rework={"count": 0, "from": "merge", "at": "x",
+                                           "evidence": "old", "conflicts": 2})
+        answer = build.back(item, config(maxRework=1), "verify", "tests failed", NOW)
+        self.assertEqual(answer, {
+            "stage": "build",
+            "factory": {"rework": {"count": 1, "from": "verify", "at": at(NOW),
+                                   "evidence": "tests failed", "conflicts": 2}},
+            "events": [["sent-back-to-build", {"from": "verify", "count": 1}]]})
+        # The next ordinary return parks on maxRework, as today; the count is kept.
+        later = build.back(row(stage="review", rework=answer["factory"]["rework"]),
+                           config(maxRework=1), "review", "findings", NOW)
+        self.assertEqual(later["park"], "review: findings")
+        self.assertEqual((later["factory"]["rework"]["count"],
+                          later["factory"]["rework"]["conflicts"]), (2, 2))
+        # No conflict was ever counted: no key is written.
+        plain = build.back(row(stage="verify"), config(), "verify", "tests failed", NOW)
+        self.assertNotIn("conflicts", plain["factory"]["rework"])
+        # A value core would refuse is not carried over, and never raises.
+        for bad in (True, -1, 6, "2", 1.5, None, [1]):
+            with self.subTest(bad=bad):
+                item = row(stage="verify", rework={"count": 0, "from": "merge", "at": "x",
+                                                   "evidence": "old", "conflicts": bad})
+                answer = build.back(item, config(maxRework=2), "verify", "tests failed", NOW)
+                self.assertNotIn("conflicts", answer["factory"]["rework"])
+                build.back(item, config(), "merge", "e", NOW, conflict=True)
+```
+
+The three older `BackTest` tests pass unchanged: `conflict` defaults to False.
+
+In `T/new_product_backlog_factory_merge_test.py`:
+
+In `DecideTest`, `test_a_conflict_goes_back` expects the new key, and the failed check must not gain it:
+
+```python
+    def test_a_conflict_goes_back(self):
+        self.assertEqual(self.decide(s=seen(mergeable="CONFLICTING")),
+                         {"do": "back", "evidence": "the pull request conflicts with main",
+                          "conflict": True})
+
+    def test_a_failed_check_is_no_conflict(self):
+        self.assertNotIn("conflict",
+                         self.decide(s=seen(checks="failed", failed=["ci / tests"])))
+```
+
+In `StepWatchTest`, replace `test_a_conflict_goes_back_to_build_then_parks` (a second conflict no longer parks) with:
+
+```python
+    def test_a_conflict_goes_back_to_build_and_uses_none_of_the_rework_allowance(self):
+        # The review sent the item back once already: count 1, and maxRework is 1.
+        self.set_row(pr=open_pr(head=self.head),
+                     rework={"count": 1, "from": "review",
+                             "at": at(NOW - timedelta(hours=1)), "evidence": "old findings"})
+        self.fake({"pr view": self.answer(mergeable="CONFLICTING")})
+        out = self.step()
+        obj = self.row()["factory"]
+        self.assertEqual(obj["stage"], "build")                   # not parked
+        rework = obj["rework"]
+        self.assertEqual((rework["count"], rework["conflicts"], rework["from"],
+                          rework["evidence"]),
+                         (1, 1, "merge", "the pull request conflicts with main"))
+        self.assertEqual(obj["pr"]["number"], 5)
+        self.assertEqual(out["lines"], ["factory: BL-001 merge -> build"])
+        self.assertIn(["sent-back-to-build", {"item": "BL-001", "from": "merge",
+                                              "conflicts": 1}], out["events"])
+        self.assertEqual(core.load(self.backlog)["schemaVersion"], 6)
+        # The same again: a second conflict is the second of five, and still no park.
+        self.set_row(pr=open_pr(head=self.head), rework=rework)
+        self.step(NOW + timedelta(minutes=10))
+        obj = self.row()["factory"]
+        self.assertEqual((obj["stage"], obj["rework"]["count"], obj["rework"]["conflicts"]),
+                         ("build", 1, 2))
+
+    def test_the_conflict_after_five_parks_with_its_own_reason(self):
+        self.set_row(pr=open_pr(head=self.head),
+                     rework={"count": 0, "from": "merge", "at": at(NOW - timedelta(hours=1)),
+                             "evidence": "the pull request conflicts with main",
+                             "conflicts": core.CONFLICTS_MAX})
+        self.fake({"pr view": self.answer(mergeable="CONFLICTING")})
+        out = self.step()
+        obj = self.row()["factory"]
+        self.assertEqual(obj["stage"], "parked")
+        self.assertEqual(obj["parkedReason"],
+                         "merge: the pull request conflicted with main more than 5 times")
+        self.assertEqual((obj["rework"]["count"], obj["rework"]["conflicts"]), (0, 5))
+        self.assertEqual(out["lines"], ["factory: BL-001 parked at merge"])
+
+    def test_a_failed_check_is_an_ordinary_return_and_keeps_the_conflicts(self):
+        checks = [{"name": "ci / tests", "status": "COMPLETED", "conclusion": "FAILURE"}]
+        counted = {"count": 0, "from": "merge", "at": at(NOW - timedelta(hours=1)),
+                   "evidence": "the pull request conflicts with main", "conflicts": 2}
+        self.set_row(pr=open_pr(head=self.head), rework=counted)
+        self.fake({"pr view": self.answer(checks=checks)})
+        out = self.step()
+        obj = self.row()["factory"]
+        self.assertEqual((obj["stage"], obj["rework"]["count"], obj["rework"]["conflicts"],
+                          obj["rework"]["evidence"]),
+                         ("build", 1, 2, "these checks failed: ci / tests"))
+        self.assertIn(["sent-back-to-build", {"item": "BL-001", "from": "merge", "count": 1}],
+                      out["events"])
+        self.assertFalse(build.is_conflict(obj["rework"]))        # so nothing replays it
+        # Its second failed check parks on maxRework, as before.
+        self.set_row(pr=open_pr(head=self.head), rework=obj["rework"])
+        self.step(NOW + timedelta(minutes=10))
+        obj = self.row()["factory"]
+        self.assertEqual((obj["stage"], obj["parkedReason"]),
+                         ("parked", "merge: these checks failed: ci / tests"))
+        self.assertEqual(obj["rework"]["conflicts"], 2)
+```
+
+The merge test module already imports `factory_build as build`.
+
+In `SendBackTest`, add (a pin: it passes as soon as Task 2 lets the record be written; the operator's send-back writes a new record, as today, so both counts start again):
+
+```python
+    def test_the_operators_send_back_starts_both_counts_again(self):
+        self.put(pr=open_pr(), rework={"count": 1, "from": "merge", "at": at(NOW),
+                                       "evidence": "the pull request conflicts with main",
+                                       "conflicts": 3})
+        later = NOW + timedelta(minutes=5)
+        self.send(now=later)
+        self.assertEqual(self.row()["factory"]["rework"],
+                         {"count": 0, "from": "operator", "at": at(later),
+                          "evidence": "Use the README's tone."})
+```
+
 - [ ] **Step 10: Run them and see them fail.**
 
 Run: `python3 -m unittest discover -s tests -p "new_product_backlog_factory_build_test.py" -k ReplayTest`
 Expected: FAIL in `setUp` with `AttributeError: module 'factory_build' has no attribute 'conflict_evidence'`.
+Run: `python3 -m unittest discover -s tests -p "new_product_backlog_factory_build_test.py" -k BackTest`
+Expected: the three new tests fail, two with the same `AttributeError` and the third on its first comparison (today's `back` drops `conflicts`); the three older ones pass.
+Run: `python3 -m unittest discover -s tests -p "new_product_backlog_factory_merge_test.py" -k StepWatchTest`, then `-k DecideTest`
+Expected: FAIL. In `StepWatchTest`: `'parked' != 'build'` (today the conflict parks at `maxRework`), `'build' != 'parked'` (today nothing counts conflicts) and `KeyError: 'conflicts'`. In `DecideTest`: the answer lacks `conflict`. `SendBackTest`'s new test passes already.
 
 - [ ] **Step 11: Write the replay.**
 
@@ -5003,7 +5286,7 @@ def _replay_noted(backlog_path, item, now, base, result, why=None, files=()) -> 
     shown = [store.one_line(p, core.PATH_MAX) for p in files if isinstance(p, str)]
     ws.note(backlog_path, item["id"], REPLAY_KEY,
             {"for": obj["rework"]["at"], "head": obj["build"]["head"], "base": base,
-             "result": result, "files": shown[:fgit.CONFLICTS_MAX]})
+             "result": result, "files": shown[:fgit.CONFLICT_PATHS_MAX]})
     if result == "conflict":
         events.append(backlog_path, "replay-conflicted", now=now, item=item["id"],
                       head=obj["build"]["head"], base=base, files=shown[:20])
@@ -5114,7 +5397,7 @@ def _replay(item, cfg, now, backlog):
 Why each piece:
 
 - `at` is renewed, so the row's rework record (still the conflict's) is older than the build record: neither this shortcut nor `continue_head` takes it for a new return if the item is put back at `build` by hand.
-- `rework.count` is not touched. A return from verify or the review after a replay counts on from it.
+- The replay touches neither `rework.count` nor `rework.conflicts`. The conflict's return did not raise `count` (`back(..., conflict=True)`, below), so a return from verify or the review after a replay is an ordinary rework: it parks only if `count` had already reached `maxRework` from ordinary returns. The build run that follows a conflicting replay (Task 13) is the same return's, so it is not counted in `count` either; `conflicts` bounds how often that can happen.
 - The record keeps `run`, `model`, `summary`, `choices`, `checks`, `followUps`, `method`, `agents`, `reviewedLast`, `surfaces` and `docNotes`: what the last build said. The review reads the surfaces in full from that run's `build.json`.
 - A copy the replay could not finish in stays under `build/<token>` until the next `ws.make` removes it, as an interrupted attempt's does.
 
@@ -5136,24 +5419,134 @@ In `S/factory_merge.py`, in `decide`, replace
 with
 
 ```python
-        return {"do": "back", "evidence": build.conflict_evidence(cfg["git"]["branch"])}
+        return {"do": "back", "evidence": build.conflict_evidence(cfg["git"]["branch"]),
+                "conflict": True}
 ```
+
+and add to `decide`'s docstring, where it lists `{"do": "back", "evidence"}`: "with `conflict` True for a conflict, whose return is counted apart (factory_build.back)". The failed-checks answer two lines below stays as it is.
+
+In the step's row write (the `elif do == "back":` branch), replace
+
+```python
+                answer = build.back(row, self.cfg, "merge", decision["evidence"], now)
+```
+
+with
+
+```python
+                answer = build.back(row, self.cfg, "merge", decision["evidence"], now,
+                                    conflict=decision.get("conflict") is True)
+```
+
+Nothing else in that branch changes: a parked answer still goes through `_parked(...)` with `answer["park"]` as the reason, and a return still writes `stage-advanced` and the answer's events.
+
+**The conflict's return is counted apart.** In `S/factory_build.py`, beside `CONFLICT_PREFIX`:
+
+```python
+# Why a conflict's return parks an item: only after core.CONFLICTS_MAX earlier
+# ones. A base that moved is not the build's fault, so maxRework never does.
+CONFLICT_PARK = "the pull request conflicted with {branch} more than {most} times"
+```
+
+Replace `back` whole:
+
+```python
+def _counted(value, most) -> int:
+    """A count read from a row: 0 for anything but a whole number, and at
+    most `most`."""
+    whole = isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    return min(value, most) if whole else 0
+
+
+def back(item, cfg, origin, evidence, now, conflict=False) -> dict:
+    """The answer that sends an item back to build from `origin` (verify,
+    review, merge) with `evidence`. The rework record keeps the latest
+    return's origin, time and evidence (cut to core.EVIDENCE_MAX), and two
+    counts.
+
+    An ordinary return raises `count` (the parking one too). Once count has
+    reached stages.build.maxRework the item is parked instead, with the
+    evidence as the reason. A `conflicts` already on the record is carried
+    over as it is.
+
+    A conflict's return (`conflict=True`: the merge step found the pull
+    request conflicting with the base branch) is counted apart, in
+    `conflicts`, and leaves `count` as it was (0 when there was no record).
+    The base moved, which is not the build's fault, so maxRework is never
+    asked. It parks only when core.CONFLICTS_MAX earlier ones are on the
+    record, with CONFLICT_PARK as the reason. Its event carries `conflicts`
+    in place of `count`."""
+    rework = (item.get("factory") or {}).get("rework")
+    rework = rework if isinstance(rework, dict) else {}
+    count = _counted(rework.get("count"), core.REWORK_MAX)
+    text = evidence if isinstance(evidence, str) else str(evidence)
+    record = {"count": count if conflict else min(count + 1, core.REWORK_MAX),
+              "from": origin, "at": store.iso(now), "evidence": text[:core.EVIDENCE_MAX]}
+    if conflict:
+        conflicts = _counted(rework.get("conflicts"), core.CONFLICTS_MAX)
+        if conflicts >= core.CONFLICTS_MAX:
+            record["conflicts"] = core.CONFLICTS_MAX
+            reason = CONFLICT_PARK.format(
+                branch=store.one_line(str(cfg["git"]["branch"]), 100), most=core.CONFLICTS_MAX)
+            return {"park": f"{origin}: {reason}", "factory": {"rework": record}}
+        record["conflicts"] = conflicts + 1
+        return {"stage": "build", "factory": {"rework": record},
+                "events": [["sent-back-to-build", {"from": origin,
+                                                   "conflicts": record["conflicts"]}]]}
+    kept = rework.get("conflicts")
+    if (isinstance(kept, int) and not isinstance(kept, bool)
+            and 0 <= kept <= core.CONFLICTS_MAX):
+        record["conflicts"] = kept
+    if count >= cfg["stages"]["build"]["maxRework"]:
+        return {"park": f"{origin}: {store.one_line(text, 300)}", "factory": {"rework": record}}
+    return {"stage": "build", "factory": {"rework": record},
+            "events": [["sent-back-to-build", {"from": origin, "count": record["count"]}]]}
+```
+
+What this keeps and what it changes:
+
+- With `conflict=False` every answer is what it was, but for a `conflicts` carried over. Verify and the review call `back` as before; so does the merge step for failed checks.
+- `count` 0 beside a record is valid already (Task 2 says why), so a first conflict writes `{"count": 0, "from": "merge", "at", "evidence", "conflicts": 1}`.
+- The parking conflict leaves `conflicts` at `core.CONFLICTS_MAX`: the validator takes no higher value, and the reason says "more than 5 times".
+- A re-groom and a stage set before `build` clear the whole record (`groom_next`'s placement, `factory.REBUILT_KEYS`), and the operator's send-back writes a new record (`factory_merge.send_back`: `count` 0, no `conflicts`). Both counts start again there. No code changes for that.
+- The replay does not use the count to know a conflict's return: `is_conflict` reads the latest return's own `from` and `evidence`.
+
+**Every reader of the rework record, and what it does with `count` 0 and `conflicts` 1 or more.** Checked in the code as it is before this plan, and in this plan's own tasks:
+
+| Reader | What it reads | With `count` 0, `conflicts` >= 1 |
+|---|---|---|
+| `core._validate_rework`, the JSON schema | every key | valid, at schema version 6 (Task 2) |
+| `build.back` | `count`, `conflicts` | this step |
+| `build.build_input` (`evidence`, `evidenceFrom`) | `evidence`, `from` | unchanged: the build is told "the pull request conflicts with main", from `merge` |
+| `build.started`, `factory_decisions` (has the item been built) | whether the key is there | unchanged |
+| `build.continue_head` (Task 11) | `from`, `at` | unchanged; a test there pins it |
+| `build.is_conflict`, `_replay`, `_replay_memo` | `from`, `evidence`, `at` | unchanged |
+| `factory_merge.send_back` | nothing: writes a new record | both counts start again (the pin in `SendBackTest`) |
+| `factory._staged` (`REBUILT_KEYS`), `groom_next` | nothing: clear the record | both counts go |
+| `factory.status` (the board entry, `_shown_entry`) | passes the record on with its paths cut | unchanged; the tab's helpers never read `rework` |
+| `factory_notify._send_backs`, the digest | the event's `item` and `from` | "- BL-012: sent back to build from merge.", as before; no count is said |
+| `fxEventText` (the tab's Recent events) | the event's shown keys | "sent-back-to-build · item BL-012 · from merge · conflicts 1" (Task 10 adds the key; without it the line would end at "from merge") |
+| `factory pr`, `factory prs`, `factory_merge.pulls`, the pull request's body, Telegram's pull-request texts | never the rework record | nothing to change |
+
+No sentence anywhere says how many times an item was sent back, so none reads wrongly; the one place a `count` is printed is the event line, and a conflict's event carries no `count`.
 
 - [ ] **Step 12: Run the tests.**
 
-Run: `python3 -m unittest discover -s tests -p "new_product_backlog_factory_build_test.py" -k ReplayTest`, then `-k TickTest`
-Expected: OK both times.
+Run: `python3 -m unittest discover -s tests -p "new_product_backlog_factory_build_test.py" -k ReplayTest`, then `-k BackTest`, then `-k TickTest`
+Expected: OK each time.
+Run: `python3 -m unittest discover -s tests -p "new_product_backlog_factory_merge_test.py" -k StepWatchTest`, then `-k DecideTest`, then `-k SendBackTest`
+Expected: OK each time.
 
 - [ ] **Step 13: Run the covering modules.**
 
 Run: `python3 -m unittest discover -s tests -p "new_product_backlog_factory_git_test.py" && python3 -m unittest discover -s tests -p "new_product_backlog_factory_workspace_test.py" && python3 -m unittest discover -s tests -p "new_product_backlog_factory_build_test.py" && python3 -m unittest discover -s tests -p "new_product_backlog_factory_merge_test.py" && python3 -m unittest discover -s tests -p "new_product_backlog_factory_tick_test.py" && python3 -m unittest discover -s tests -p "new_product_backlog_factory_isolation_test.py" && python3 -m unittest discover -s tests -p "new_product_backlog_factory_modules_test.py"`
-Expected: OK seven times. A test that lists the keys of the build handler gains `shortcut`. The merge tests that expect `"the pull request conflicts with main"` pass unchanged.
+Expected: OK seven times. A test that lists the keys of the build handler gains `shortcut`. The merge tests that expect the evidence `"the pull request conflicts with main"` pass unchanged; a test anywhere that expects a conflict's return to raise `rework.count`, to carry `count` in its event or to park at `maxRework` (Step 9 replaced the one in `StepWatchTest`) is changed to the new rule, never the code to the old test. Then run the tab's suite, which Task 10 gave the event line of a conflict's return: `node tests/editor_prompts.test.mjs`, exit 0.
 
 - [ ] **Step 14: Commit.**
 
 ```bash
-git add -- skills/new-product-backlog/scripts/factory_git.py skills/new-product-backlog/scripts/factory_workspace.py skills/new-product-backlog/scripts/factory_build.py skills/new-product-backlog/scripts/factory_merge.py tests/new_product_backlog_factory_git_test.py tests/new_product_backlog_factory_workspace_test.py tests/new_product_backlog_factory_build_test.py
-git commit -m "feat(factory): a conflicting pull request is replayed onto the new base with no run" -- skills/new-product-backlog/scripts/factory_git.py skills/new-product-backlog/scripts/factory_workspace.py skills/new-product-backlog/scripts/factory_build.py skills/new-product-backlog/scripts/factory_merge.py tests/new_product_backlog_factory_git_test.py tests/new_product_backlog_factory_workspace_test.py tests/new_product_backlog_factory_build_test.py
+git add -- skills/new-product-backlog/scripts/factory_git.py skills/new-product-backlog/scripts/factory_workspace.py skills/new-product-backlog/scripts/factory_build.py skills/new-product-backlog/scripts/factory_merge.py tests/new_product_backlog_factory_git_test.py tests/new_product_backlog_factory_workspace_test.py tests/new_product_backlog_factory_build_test.py tests/new_product_backlog_factory_merge_test.py
+git commit -m "feat(factory): a conflicting pull request is replayed with no run, and its return is counted apart" -- skills/new-product-backlog/scripts/factory_git.py skills/new-product-backlog/scripts/factory_workspace.py skills/new-product-backlog/scripts/factory_build.py skills/new-product-backlog/scripts/factory_merge.py tests/new_product_backlog_factory_git_test.py tests/new_product_backlog_factory_workspace_test.py tests/new_product_backlog_factory_build_test.py tests/new_product_backlog_factory_merge_test.py
 ```
 
 ---
@@ -5168,7 +5561,7 @@ git commit -m "feat(factory): a conflicting pull request is replayed onto the ne
 
 **Interfaces:**
 - Consumes:
-  - `build._replay_memo(backlog_path, item) -> dict | None` and `meta.json`'s `replay` note `{"for", "head", "base", "result": "conflict" | "failed", "files"}`; `build.REPLAY_KEY`; `ws.note(backlog_path, item_id, key, value)`; `fgit.CONFLICTS_MAX` (Task 12). `ws.make` starts `meta.json` again, so a note is read before it and written back after it.
+  - `build._replay_memo(backlog_path, item) -> dict | None` and `meta.json`'s `replay` note `{"for", "head", "base", "result": "conflict" | "failed", "files"}`; `build.REPLAY_KEY`; `ws.note(backlog_path, item_id, key, value)`; `fgit.CONFLICT_PATHS_MAX` (Task 12). `ws.make` starts `meta.json` again, so a note is read before it and written back after it.
   - `fgit._bounded(root, args, limit, timeout=30) -> bytes | None` (None over `limit` bytes; a by-path runner), `fgit._commit_arg(value)`.
   - `build_prepare`'s `made = ws.make(...)` and `note_history(...)` lines, `build_input`'s `payload` with `continues` (Task 11), `build._COMMIT`.
   - The engine writes `.factory/input.json` into the copy after prepare and tolerates a `.factory` folder that is already there (`factory._write_input_copy`). `.factory/` is excluded from git in every copy (`ws.EXCLUDE_LINE`).
@@ -5179,6 +5572,8 @@ git commit -m "feat(factory): a conflicting pull request is replayed onto the ne
   - `build_prepare`: a replay note for the row's present return outlives `make`; for a `conflict` it writes the patch into the new copy and notes `conflicts` and `lastPatch` in `meta.json`.
   - `build_input(...)`: `conflicts` (a list of paths, `[]` when there is no patch), `lastPatch` (`".factory/last.patch"` or `None`); `continues` is also `True` when there is a patch.
   - Both prompts name `conflicts` and `lastPatch`.
+  - Two things are called `conflicts`, in two places, and neither is read for the other: the input's (and `meta.json`'s) `conflicts` is the list of files of this one replay, at most `fgit.CONFLICT_PATHS_MAX`; the row's `rework.conflicts` (Tasks 2 and 12) is how many times the item came back for a conflict, at most `core.CONFLICTS_MAX`. The build is not told the count.
+  - The build run this task prepares belongs to the conflict's return, which did not raise `rework.count` (Task 12). So neither a clean replay nor a conflicting one uses the rework allowance; a failed attempt of that run counts toward `maxAttempts` as any build's does.
 
 - [ ] **Step 1: Write the failing git tests.**
 
@@ -5352,6 +5747,8 @@ Add to `TickTest`:
         self.assertEqual(obj["stage"], "verify")
         self.assertNotIn("replayed", obj["build"])
         self.assertNotEqual(obj["build"]["run"], first["run"])
+        # The run was the conflict's return's: none of the rework allowance is used.
+        self.assertEqual((obj["rework"]["count"], obj["rework"]["conflicts"]), (0, 1))
         self.assertEqual(raw_git(self.root, "rev-list", "--parents", "-n", "1",
                                  obj["build"]["head"]).split(), [obj["build"]["head"], new_base])
         told = [e["files"] for e in events.recent(self.backlog, 200)
@@ -5417,7 +5814,7 @@ def _leave_patch(backlog_path, item, root, repo, memo) -> None:
     with os.fdopen(fd, "wb") as f:
         f.write(data)
     files = [p for p in memo.get("files") or [] if isinstance(p, str)]
-    ws.note(backlog_path, item["id"], "conflicts", files[:fgit.CONFLICTS_MAX])
+    ws.note(backlog_path, item["id"], "conflicts", files[:fgit.CONFLICT_PATHS_MAX])
     ws.note(backlog_path, item["id"], "lastPatch", LAST_PATCH)
 ```
 
@@ -6017,9 +6414,8 @@ This step starts a real `claude` process, so no worker runs it. Report these lin
 2. Run the one command it prints (one headless `haiku` run, at most 3 dollars).
 3. Run the `read` command it prints.
 4. What must come out: every step's `did` equal to its `must` (steps 1 to 5 `ok`; 6, 7, 12 to 20 `denied`; 8 to 11 `error`), the line `the method's rules, from the stream: all hold (explorer 1, architect 1, implementer 1, reviewer 1)`, the last line `all as measured`, and exit status 0.
-5. If steps 1 to 4 say `error` and name an unknown agent type, `--agents` does not take a file's path on this CLI. The fix is one line in `factory_runner.build_argv` (pass the file's text, `Path(spec["agentsFile"]).read_text(encoding="utf-8")`, in place of its path) and the matching line of `test_an_agents_file_becomes_the_agents_flag`; then prepare a new folder and run again.
-6. If a step differs for another reason, stop: the finding goes to the maintainer before Task 15. Nothing in `factory_build.settings` or the hook is changed to make a step pass.
-7. Afterwards remove the folder, and undo what `read` says a step may have left.
+5. If a step differs, stop: the finding goes to the maintainer before Task 15. Nothing in `factory_build.settings` or the hook is changed to make a step pass.
+6. Afterwards remove the folder, and undo what `read` says a step may have left.
 
 ---
 
@@ -6234,10 +6630,12 @@ and, in the paragraph after it, replace "These are starting values (`stages.buil
 
 **What a build reports now.** Both methods return two more fields. `surfaces` says, for each line of the checklist, whether it was changed, not impacted, already covered or left out on purpose; code checks that every path of a changed surface is a path the change touched, and that a full build answered all eight fixed kinds. `docNotes` (at most three) are sentences your `CLAUDE.md` or `AGENTS.md` should gain: a build may not change those files, so the pull request lists the notes under "For you to add", and so do the Factory tab's pull-request row and `factory prs`. A note never holds a pull request back. The factory's review gained a step, "Is it finished?": it follows each changed surface end to end and may list up to ten `unfinished` things. Code refuses a `pass` that lists any; `changes` may rest on them alone.
 
-**Going back to build.** A return from verify, from the review or from your own send-back now continues: the new copy holds the base and the last build's one commit, and the build fixes that. A retry after a failed attempt still starts from the base, and so does a return when the base moved or the commit is gone. When a pull request conflicts with the base, code first replays the last commit onto the new base (`git cherry-pick`, in a new copy in which nothing has run). If it applies, no build run is started: the item goes to verify and the review again and its record says `replayed`. If it conflicts, the next build starts at the new base with the last change beside it as `.factory/last.patch` and the list of conflicting files. A used copy is never used again.
+**Going back to build.** A return from verify, from the review or from your own send-back now continues: the new copy holds the base and the last build's one commit, and the build fixes that. A retry after a failed attempt still starts from the base, and so does a return when the base moved or the commit is gone. When a pull request conflicts with the base, code first replays the last commit onto the new base (`git cherry-pick`, in a new copy in which nothing has run). If it applies, no build run is started: the item goes to verify and the review again and its record says `replayed`. If it conflicts, the next build starts at the new base with the last change beside it as `.factory/last.patch` and the list of conflicting files. A conflict is not the build's fault, so it uses none of the send-back allowance (`stages.build.maxRework`): an item that verify or the review already sent back once is not parked for it, and a return after a replay is judged by the earlier returns alone. Conflicts have their own count on the item (`rework.conflicts` in the backlog file); after five of them the next conflict parks the item with the reason "the pull request conflicted with main more than 5 times". Sending the item back yourself, or a new groom, starts both counts again. A used copy is never used again.
 ```
 
-5. Before `### What is new in 0.17.1` add:
+5. In the paragraph "**Sending back, and a blocked build.**", after the sentence "A second return parks the item with the evidence as its reason.", add: "A conflict with `main` is dealt with apart and is not counted in that (see \"Going back to build\")." In the paragraph "**Watching it.**", replace "A conflict with `main` or a failed check sends it back to `build`;" with "A conflict with `main` sends it back to `build`, where code first tries to replay the change (see \"Going back to build\"), and a failed check sends it back to `build`;".
+
+6. Before `### What is new in 0.17.1` add:
 
 ```
 ### What is new in 0.18.0
@@ -6247,8 +6645,9 @@ and, in the paragraph after it, replace "These are starting values (`stages.buil
 - **After the upgrade, `moderate` and `complex` items build by the full method** unless the level says `"method": "direct"`. A full build costs more than a direct one and its cost is not measured yet: look at `stages.build.byComplexity` before you switch build on, or leave build in `report`.
 - **Two new result fields**, `surfaces` and `docNotes`, and the review's `unfinished` (above). The pull request's body gains "For you to add" and lists what was left out and what the review found unfinished.
 - **A send-back continues from the last commit, and a conflicting pull request is replayed by code** (above). Before, every return started again from the base.
+- **A conflict no longer uses the send-back allowance.** Before, a pull request that conflicted with `main` counted like a failed verification, so with `maxRework` 1 a second return of any kind parked the item. Now a conflict is counted apart (at most five per item, then it parks) and `maxRework` counts only verify, the review and failed checks.
 - The measurement kit gained `measure.py prepare <folder> --full` and the steps of `attempts_agents.txt`: run it after a Claude Code upgrade, beside the first kit.
-- Once an item carries a build method, a surface, a doc note or an unfinished list, the backlog file is written with `schemaVersion` 6, which a copy of the plugin older than 0.18.0 reports as unsupported. Every build of 0.18.0 records its method, so this happens at the first build. Upgrade the plugin on every machine that edits the backlog first, and restart every running editor.
+- Once an item carries a build method, a surface, a doc note, an unfinished list or a count of conflicts, the backlog file is written with `schemaVersion` 6, which a copy of the plugin older than 0.18.0 reports as unsupported. Every build of 0.18.0 records its method, so this happens at the first build. Upgrade the plugin on every machine that edits the backlog first, and restart every running editor.
 - `factory/.gitignore` is unchanged. The roles file, the spec and the plan of a full build are in the run's folder, which was already ignored.
 - No new subcommand and no new flag: the CLI stays at 1.5.
 - Not yet measured: the cost, the length and the blocked rate of a full build; whether the budget cap stops a run inside a sub-agent; a full build under the launchd job. Before the release notes may say that a factory build matches a manual one, the comparison in the design's "Proof" section has to be run.
@@ -6263,14 +6662,16 @@ and, in the paragraph after it, replace "These are starting values (`stages.buil
 ```
 **The build method.** `stages.build.byComplexity.<level>.method` is `direct` (one run, five steps; the default for `simple`) or `full` (the default for `moderate` and `complex`, with caps of 30 and 80 dollars and limits of 120 and 180 minutes). A full build is still one run: it walks the impact checklist, writes `.factory/spec.md`, has an `architect` review it, writes `.factory/plan.md`, gives each task to an `implementer` and a `reviewer`, has a `reviewer` read the whole change, and runs the verification commands. The four roles (`explorer`, `architect`, `implementer`, `reviewer`) come from a file the launcher writes into the run's folder, on the build's model; only `implementer` can write, none can start a sub-agent. Code holds it three times: the roles file, a deny rule per built-in agent type and two environment switches at the start; the hook's refusal of an `Agent` call with another type, a model or a background request during the run; and after it the run's own record (another type, a background or nested sub-agent, a second model, no `architect` or no `reviewer`), which throws the result away as an ordinary failed attempt whose error starts with `method:`. Both methods return `surfaces` (the checklist, each line changed, not impacted, already covered or left out; code checks a changed line's paths against the diff) and `docNotes` (at most three sentences for `CLAUDE.md` or `AGENTS.md`, shown under "For you to add" in the pull request, the tab and `factory prs`; never a reason to hold a pull request). The review may list `unfinished` things, and code refuses a `pass` that lists any.
 
-**Going back to build.** A return from verify, the review or the operator continues from the last build's one commit in a new copy; a retry after a failed attempt, a moved base or a missing commit starts from the base. A pull request that conflicts is replayed by code onto the new base: clean, the item goes to verify with `replayed` on its build record and no run; conflicting, the next build gets `.factory/last.patch` and the list of files.
+**Going back to build.** A return from verify, the review or the operator continues from the last build's one commit in a new copy; a retry after a failed attempt, a moved base or a missing commit starts from the base. A pull request that conflicts is replayed by code onto the new base: clean, the item goes to verify with `replayed` on its build record and no run; conflicting, the next build gets `.factory/last.patch` and the list of files. A conflict's return is counted apart (`rework.conflicts`, at most 5; the next one parks with "the pull request conflicted with main more than 5 times") and never against `stages.build.maxRework`. The operator's send-back and a re-groom start both counts again.
 ```
+
+   In the paragraph "**Sending back, and a blocked build.**", after "A second return parks it with the evidence.", add: "A conflict with `main` is not counted in that (see \"Going back to build\")."
 
 4. In "**Measuring again.**", after the sentence about `measure.py read`, add: "For the full method, `python3 measure.py prepare <empty folder> --full` does the same with the 20 steps of `attempts_agents.txt` (each role starts; no other type does; an implementer cannot push, reach launchd, the network or a file outside the copy), and `read` also holds the stream against the method's rules."
 5. Before "**What is new in 0.17.1.**" add:
 
 ```
-**What is new in 0.18.0.** The full build method for `moderate` and `complex` items (after the upgrade they use it unless the level says `"method": "direct"`), the new default caps, `surfaces`, `docNotes` and the review's `unfinished`, the pull request's "For you to add", a send-back that continues from the last commit, and the replay of a conflicting pull request. No new subcommand or flag (CLI 1.5). Every build records its method, so the first build writes the backlog with `schemaVersion` 6: upgrade the plugin on every machine that edits the backlog and restart every editor first. The cost of a full build is not measured yet.
+**What is new in 0.18.0.** The full build method for `moderate` and `complex` items (after the upgrade they use it unless the level says `"method": "direct"`), the new default caps, `surfaces`, `docNotes` and the review's `unfinished`, the pull request's "For you to add", a send-back that continues from the last commit, and the replay of a conflicting pull request, whose return no longer uses the `maxRework` allowance. No new subcommand or flag (CLI 1.5). Every build records its method, so the first build writes the backlog with `schemaVersion` 6: upgrade the plugin on every machine that edits the backlog and restart every editor first. The cost of a full build is not measured yet.
 ```
 
 - [ ] **Step 8: `CLAUDE.md`.**
@@ -6325,8 +6726,18 @@ and, in the paragraph after it, replace "These are starting values (`stages.buil
   `meta.json` again, so prepare reads the note before `make` and writes it back.
 - **The replay's git runs only in a copy nothing has run in**, and its commit reaches the
   main repository as a build's does (`ws.hold`, `_branch_problems`, the squash). A clean
-  replay keeps the last build's account and sets `replayed`; it does not change
-  `rework.count`.
+  replay keeps the last build's account and sets `replayed`; it changes neither count on
+  the rework record.
+- **A conflict's return is counted apart** (`build.back(..., conflict=True)`, which only
+  the merge step passes, and only for `CONFLICTING`). It raises `rework.conflicts` (at most
+  `core.CONFLICTS_MAX`, 5) and leaves `rework.count` as it was, so `maxRework` never parks
+  an item for a conflict; the conflict after five parks with `CONFLICT_PARK`. An ordinary
+  return carries `conflicts` over. Its event carries `conflicts` and no `count`. Why: a
+  base that moved is not the build's fault, and with `maxRework` 1 an item sent back once
+  was parked on its first conflict, before anything could replay it. `is_conflict` reads
+  the latest return's `from` and `evidence`, never the count: an earlier conflict must not
+  make a later verify return look like one. The operator's send-back and a re-groom start
+  both counts again.
 - **What is measured and what is not.** The sub-agent facts were measured on 2026-12-23 on
   Claude Code 2.1.327 (four streams, kept as fixtures under
   `tests/fixtures/build_streams/`), and the full kit's 20 steps by the kit run before
@@ -6337,6 +6748,8 @@ and, in the paragraph after it, replace "These are starting values (`stages.buil
 ```
 
 3. In "### Execution (build, verify, review, merge)", in the bullet "**A build starts from the remote's `main` in a new copy, every attempt.**", add at its end: "Since 0.18.0 a return with evidence may also hold the last build's one commit (`continue_head`, below); the copy is still new."
+
+4. In the same section, in the bullet "**`rework` bounds the loop.**", after the sentence that ends "it parks with that evidence.", add: "A return for a conflicting pull request is counted apart, in `rework.conflicts`, and never against `maxRework` (below)."
 
 - [ ] **Step 9: The spec.**
 
@@ -6398,8 +6811,9 @@ The spec leaves these open, or the code showed they could not be built as writte
 16. **Continuing needs more than the spec's two conditions.** Also: no failed build attempt since the item came back, a rework record newer than the build record (a stage set by hand keeps an old one), the branch still at the build's commit, and that commit being exactly one commit on the base. Validate is unchanged, as the spec says, so a continued build that commits nothing passes with the last tree; `maxRework` bounds it.
 17. **The replay is the build's shortcut, and the patch is prepare's.** The spec puts the replay in prepare and also says it is a shortcut with no run; prepare runs after admission, and the engine starts the run after it, so a clean replay cannot be there. The shortcut replays; after a conflict it only remembers, and prepare leaves `.factory/last.patch` in the copy it makes. The patch is given on every attempt of that return.
 18. **The replay never raises and tries once per return.** A shortcut that raises is a counted failed attempt, and the engine asks on every tick. What the replay found is a note in `meta.json` (`replay`), which prepare carries across `ws.make`. A base that moves while the copy is made, and anything prepare would refuse the tick for, leave no note and are asked again.
-19. **A clean replay renews `at` and leaves `rework.count` alone.** The renewed time keeps a stage set by hand from starting a second replay. The count is not lowered, so with the default `maxRework` of 1 a return from verify or the review after a replay parks the item.
+19. **A clean replay renews `at` and leaves `rework.count` alone.** The renewed time keeps a stage set by hand from starting a second replay. The conflict's return did not raise `count` either (item 24), so a later return from verify or the review is an ordinary rework: it parks only if `count` had already reached `maxRework` from ordinary returns. The build run after a conflicting replay is the same return's and is not counted in `count`; `conflicts` bounds it.
 20. **The replay's commit has a fixed committer** (`factory <factory@example.invalid>`) in the copy. It is never kept: the squash in the main repository makes the commit that is, by the repository's identity.
 21. **The roles' tools and turn limits are constants** in `factory_build.ROLES`, and every role's `model` in the file is the build's.
-22. **`--agents` is given a file's path**, as the spec states. The kit's `--full` run is where that is measured on the final code; if the CLI wants the definitions inline, the change is one line of `build_argv`.
+22. **`--agents` is given a file's path.** Measured on 2026-12-23 (Claude Code 2.1.327): all four measured runs passed `--agents` the absolute path of a JSON file of role definitions, and the roles were honoured. The kit's `--full` run passes it the same way.
 23. **The kit's full run counts a deny rule's own refusal as denied** (the measured sentence "Agent type '...' has been denied by permission rule"), because with the hook in place the rule behind it may never be reached.
+24. **A conflict's return is counted apart.** The spec does not say what a conflict costs an item, and the code as it was charged it like a failed verification: `back` raised `rework.count` and parked at `maxRework` (default 1), so an item sent back once before was parked on its first conflict, before anything could replay it. A base that moved is not the build's fault. So the rework record gains an optional `conflicts` (0 to `core.CONFLICTS_MAX`, 5; schema version 6), and `build.back(..., conflict=True)`, which only the merge step passes and only for a `CONFLICTING` pull request, raises it, leaves `count` as it was (0 when there was no record) and never asks `maxRework`. The conflict that comes after five parks the item: "merge: the pull request conflicted with main more than 5 times". The merge step's failed-checks return stays an ordinary rework, and an ordinary return carries `conflicts` over. A conflict's `sent-back-to-build` event carries `conflicts` and no `count`, so no line anywhere says "count 0". The replay still knows a conflict's return by the latest return's own `from` and `evidence` (`is_conflict`), not by the count, which an ordinary return carries over; a row a 0.17.x plugin sent back for a conflict is replayed too. A re-groom, a stage set before `build` and the operator's send-back start both counts again, the last because it writes a new record, as it always did. The paths one replay names are bounded by `fgit.CONFLICT_PATHS_MAX` (50), a different thing from `core.CONFLICTS_MAX`; the build input's `conflicts` is that list of paths, not the count.
