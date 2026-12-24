@@ -1332,10 +1332,11 @@ def _watched(item, cfg, seen, now, pr) -> dict:
     the remote (seen["baseTip"]) or the base GitHub recorded at the last
     push (seen["baseOid"]) is not the commit the build started from, or the
     pull request's base is not git.branch, `checks-failed` while a check
-    reads failed (at once, and gone when the same head's checks pass: it is
-    not in STICKY), and past merge.checksWaitMinutes `checks-missing`,
-    `checks-unknown` or `checks-timeout`), and in merge mode report whether
-    the launcher would merge it now."""
+    reads failed (at once, and gone as soon as the reading is anything
+    else, a pending run too: it is not in STICKY), and past
+    merge.checksWaitMinutes `checks-missing`, `checks-unknown` or
+    `checks-timeout`), and in merge mode report whether the launcher would
+    merge it now."""
     now = _second(now)
     obj = _obj(item)
     built = _rec(obj, "build")

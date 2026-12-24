@@ -495,9 +495,11 @@ def _pr_key(like: dict, pull: dict, kind: str) -> str:
     since, so its key, and an alert is said once per key. With one key, a
     check that failed on a pull request already said to be "ready to
     merge" (every pull request, in merge mode report) was never said. With
-    two, the failed check is said once, and when the check passes the
-    first key is back, so "is ready to merge" is said once more. Another
-    check's name on the same record is the same key: said once."""
+    two, the failed check is said once, and when the check no longer
+    reads failed (a run started again and still pending counts) the first
+    key is back, so the record's ordinary message is said once more: "is
+    ready to merge", or "needs a look" with a reason that still stands.
+    Another check's name on the same record is the same key: said once."""
     key = f"pr:{pull.get('id')}:{_pr_since(like, pull)}"
     return f"{key}:{CHECK_FAILED}" if _check_failed(pull, kind) else key
 
@@ -776,8 +778,8 @@ def digest_text(project, like: dict, found, detail) -> str:
     """The daily digest. First what needs you: an operator hold, the
     standing faults (_faults: the merge step, commits, a stage set aside,
     main behind), open decisions per item, items waiting for
-    Continue, review cards, pull requests to merge (or, with a reason that
-    came later, such as a failed check, open and needing a look), to push
+    Continue, review cards, pull requests to merge (or, with a reason
+    outside READY_REASONS, open and needing a look), to push
     or to look at
     (yours; PR_LINES_MAX of them, the rest a count), parked items. The hold
     and the faults come first, so a cut never takes them. Then what was
@@ -786,7 +788,10 @@ def digest_text(project, like: dict, found, detail) -> str:
     _send_backs), pull requests closed, items that left with a pull request
     or a branch on GitHub. Then what was assumed or defaulted in place of
     asking. `found` are the events of the last 24 hours. Cut to DIGEST_MAX,
-    ending MORE when cut. Minimal: counts and fixed sentences only."""
+    ending MORE when cut. Minimal: counts and fixed sentences only; an open
+    pull request with a failed check (_check_failed, the alert's own test)
+    is counted apart, "N with a failed check", and not under "to merge",
+    because an alert first seen in quiet hours is told only here."""
     board = like.get("board") or {}
     mode = (like.get("decisions") or {}).get("mode")
     open_items, waiting, review = [], [], []
@@ -816,6 +821,7 @@ def digest_text(project, like: dict, found, detail) -> str:
                  and e.get("by") in ("default", "precedent")]
     pulls = yours(like)
     to = {kind: [p for p, k, _ in pulls if k == kind] for kind in ("merge", "push", "look")}
+    failed_check = [p for p in to["merge"] if _check_failed(p, "merge")]
     closed = [e for e in found if e.get("type") == "pr-closed"]
     left = [e for e in found if e.get("type") == "pr-left"]
     if detail == "minimal":
@@ -825,7 +831,8 @@ def digest_text(project, like: dict, found, detail) -> str:
                 f"{len(waiting)} waiting for Continue",
                 _plural(len(review), "review card"), f"{len(parked)} parked",
                 _plural(1 if hold else 0, "operator hold"),
-                _plural(len(to["merge"]), "pull request") + " to merge",
+                _plural(len(to["merge"]) - len(failed_check), "pull request") + " to merge",
+                f"{len(failed_check)} with a failed check",
                 f"{len(to['push'])} to push", f"{len(to['look'])} to look at"]) + ".",
             f"Last 24 hours: {_plural(len(runs), 'run')}, {len(advanced)} advanced, "
             f"{len(shipped)} shipped ({by_factory} merged by the factory, {by_you} by you), "
@@ -849,9 +856,11 @@ def digest_text(project, like: dict, found, detail) -> str:
         if kind == "merge":
             number = _number(pull.get("number"))
             what = f"pull request #{number}" if number is not None else "a pull request"
-            # A reason that came later (a failed check, a refused merge) is
-            # said as the alert says it. A check that failed in quiet hours
-            # is told only here.
+            # Any reason outside READY_REASONS (mode, route, class, door) is
+            # said as the alert says it: one that came later (a failed
+            # check, a refused merge) and one the record had from the start
+            # (tests-changed, escalated, size, tried-to-push, verify, review,
+            # base-moved). A check that failed in quiet hours is told only here.
             needs.append(f"- {named(pull)}: {what} needs a look: {_sentence(_reason(words))}"
                          if words else f"- {named(pull)}: {what} to merge.")
         elif kind == "push":

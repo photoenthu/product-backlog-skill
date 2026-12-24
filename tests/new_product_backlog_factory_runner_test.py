@@ -466,20 +466,21 @@ class RunnerTest(unittest.TestCase):
         # npm's cache in a build is a folder of the attempt too: held as the
         # attempt's own folder is, an absolute path of at most EXTRA_PATH_MAX.
         self.assertEqual(runner.NPM_CACHE_ENV, "npm_config_cache")
+        tmp = {runner.CLAUDE_TMP_ENV: "/w/cctmp"}
+        self.assertIsNone(runner.env_problem({"extraEnv": dict(
+            tmp, **{runner.NPM_CACHE_ENV: "/w/cctmp/claude-501/npm-cache"})}))
         self.assertIsNone(runner.env_problem({"extraEnv": {
-            runner.NPM_CACHE_ENV: "/w/cctmp/claude-501/npm-cache"}}))
-        self.assertIsNone(runner.env_problem({"extraEnv": {
-            runner.NPM_CACHE_ENV: "/w/" + "x" * 1021}}))
-        for bad in ({runner.NPM_CACHE_ENV: "/w/" + "x" * 1022},
+            runner.CLAUDE_TMP_ENV: "/w", runner.NPM_CACHE_ENV: "/w/" + "x" * 1021}}))
+        for bad in ({runner.NPM_CACHE_ENV: "/w/cctmp/" + "x" * 1016},
                     {runner.NPM_CACHE_ENV: "cctmp/npm-cache"},
                     {runner.NPM_CACHE_ENV: "~/.npm"},
                     {runner.NPM_CACHE_ENV: ""},
-                    {runner.NPM_CACHE_ENV: "/w/a\nb"},
-                    {runner.NPM_CACHE_ENV: "/w/\udcff"},
+                    {runner.NPM_CACHE_ENV: "/w/cctmp/a\nb"},
+                    {runner.NPM_CACHE_ENV: "/w/cctmp/\udcff"},
                     {"npm_config_registry": "https://registry.example.invalid/"},
-                    {"NPM_CONFIG_CACHE": "/w/cache"}):
+                    {"NPM_CONFIG_CACHE": "/w/cctmp/cache"}):
             with self.subTest(bad=bad):
-                self.assertIsInstance(runner.env_problem({"extraEnv": bad}), str)
+                self.assertIsInstance(runner.env_problem({"extraEnv": dict(tmp, **bad)}), str)
         for bad in ({"HOME": "/h"}, {"GIT_DIR": "/x"}, dict(ok, PATH="/p"),
                     {"GIT_AUTHOR_NAME": "a\nb"}, {"GIT_AUTHOR_NAME": "a\rb"},
                     {"GIT_AUTHOR_NAME": "a\x00b"}, {"GIT_AUTHOR_NAME": "a\x7fb"},
@@ -491,6 +492,43 @@ class RunnerTest(unittest.TestCase):
         for bad in (None, [], "GIT_AUTHOR_NAME=x"):
             with self.subTest(bad=bad):
                 self.assertIsInstance(runner.env_problem({"extraEnv": bad}), str)
+
+    def test_npms_cache_is_held_to_the_runs_own_temporary_folder(self):
+        # A spec is a handler's, and a handler is foreign code: the cache it
+        # names must be a folder inside the temporary folder it names, so it
+        # can never be the home folder's cache or one that sessions share.
+        cache, tmp = runner.NPM_CACHE_ENV, runner.CLAUDE_TMP_ENV
+
+        def problem(**extra):
+            return runner.env_problem({"extraEnv": extra})
+
+        for good in ("/w/cctmp/claude-501/npm-cache", "/w/cctmp/c", "/w/cctmp/a/../b",
+                     "/w/cctmp//c/", "/w/cctmp/./c"):
+            with self.subTest(good=good):
+                self.assertIsNone(problem(**{tmp: "/w/cctmp", cache: good}))
+        # The folder may be written with a slash at its end, or not normalised.
+        self.assertIsNone(problem(**{tmp: "/w/x/../cctmp/", cache: "/w/cctmp/c"}))
+        # Not without the temporary folder.
+        self.assertEqual(problem(**{cache: "/w/cctmp/claude-501/npm-cache"}),
+                         "extraEnv npm_config_cache may be set only together with "
+                         "CLAUDE_CODE_TMPDIR")
+        inside = "extraEnv npm_config_cache must be a folder inside CLAUDE_CODE_TMPDIR's"
+        for bad in ("/w/other/npm-cache",               # outside it
+                    "/h/.npm",                        # a home folder's cache
+                    "/tmp/claude-501/npm-cache",
+                    "/w/cctmp-other/c",                 # a name that only begins like it
+                    "/w/cctmp/../npm-cache",            # climbing out
+                    "/w/cctmp/a/../../../etc",
+                    "/w/cctmp",                         # the folder itself
+                    "/w/cctmp/",
+                    "/w/cctmp/c/.."):
+            with self.subTest(bad=bad):
+                self.assertEqual(problem(**{tmp: "/w/cctmp", cache: bad}), inside)
+        # A temporary folder that is the root holds nothing to a place.
+        self.assertEqual(problem(**{tmp: "/", cache: "/"}), inside)
+        self.assertIsNone(problem(**{tmp: "/", cache: "/c"}))
+        # The temporary folder alone is as before.
+        self.assertIsNone(problem(**{tmp: "/w/cctmp"}))
 
     def test_the_git_pins_come_whole_and_exact_or_not_at_all(self):
         pins = runner.git_pins_env()

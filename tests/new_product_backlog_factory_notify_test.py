@@ -438,7 +438,8 @@ class DigestTextTest(unittest.TestCase):
         self.assertEqual(text, "\n".join([
             "Daily digest.",
             "Needs you: 2 open decisions, 1 waiting for Continue, 1 review card, 1 parked, "
-            "1 operator hold, 0 pull requests to merge, 0 to push, 0 to look at.",
+            "1 operator hold, 0 pull requests to merge, 0 with a failed check, 0 to push, "
+            "0 to look at.",
             "Last 24 hours: 2 runs, 1 advanced, 1 shipped (0 merged by the factory, 0 by you), "
             "0 sent back to build, 0 pull requests closed, 0 left with a pull request or "
             "branch.",
@@ -2052,6 +2053,28 @@ class PullRequestQuietTest(unittest.TestCase):
         self.assertIn(f"- BL-001 Add the guide: pull request #5 needs a look: {CHECK_WORDS}.",
                       digest["text"])
 
+    def test_in_minimal_detail_the_digest_counts_the_check_that_failed_at_night(self):
+        # The alert is held back, then marked as said: the digest is the only
+        # place the failure is told, so it must not count it under "to merge".
+        key = PullRequestAlertTest.FAILED_KEY
+        cfg = exec_config(quiet=self.NIGHT, digest={"at": "08:00", "tz": "UTC"},
+                          detail="minimal")
+        row = at_merge(pr=failed_pr("mode"))
+        said = {"decisions": {}, "alerts": {self.KEY: RAISED}}
+        inside = notify.plan({"items": [row]}, cfg, a_state(said), NOW, project="proj", key=KEY)
+        self.assertEqual(by_do(inside, "send", "edit"), [])
+        self.assertEqual([a["key"] for a in by_do(inside, "hold-back")], [key])
+        seen = {"decisions": {}, "alerts": {}, "quietSeen": [key]}
+        after = notify.plan({"items": [row]}, cfg, a_state(seen), self.AFTER, project="proj",
+                            key=KEY)
+        self.assertEqual(sorted((a["do"], a["key"]) for a in after if a["do"] != "send"),
+                         sorted([("mark", key), ("unquiet", None)]))
+        [digest] = by_do(after, "send")
+        self.assertEqual(digest["kind"], "digest")
+        self.assertIn("0 pull requests to merge, 1 with a failed check, 0 to push, "
+                      "0 to look at.", digest["text"])
+        self.assertNotIn("deploy", digest["text"])
+
 
 PR_EVENTS = [
     an_event("pr-merged", item="BL-030", number=3, by="factory"),
@@ -2104,31 +2127,59 @@ class PullRequestDigestTest(unittest.TestCase):
             "- Assumed: 0. Settled by default or precedent: 0."]))
         self.assertNotIn("evil", text)
 
-    def test_an_open_one_with_a_later_reason_needs_a_look(self):
+    def test_an_open_one_with_a_reason_outside_its_policy_needs_a_look(self):
         # The alert says "is open and needs a look"; the digest said "to
         # merge" for the same pull request, and for a check that failed in
-        # quiet hours the digest is the only place it is told.
-        cases = ((failed_pr("mode"), CHECK_WORDS + "."),
-                 (opened_pr(why=["mode", "refused"]), "GitHub refused the merge."),
+        # quiet hours the digest is the only place it is told. The reason is
+        # any one outside READY_REASONS: one that came later (a failed
+        # check, a refused merge) or one the record had from the start (the
+        # review asked for a person).
+        cases = ((failed_pr("mode"), CHECK_WORDS + ".", True),
+                 (opened_pr(why=["mode", "refused"]), "GitHub refused the merge.", False),
+                 (opened_pr(why=["mode", "escalated"]),
+                  "the review asked for a person, or could not see all of the change.", False),
                  (opened_pr(takenOver=True, why=["taken-over"]),
-                  "the pull request was changed outside the factory."))
-        for pr, words in cases:
+                  "the pull request was changed outside the factory.", False))
+        for pr, words, failed in cases:
             with self.subTest(why=pr["why"]):
                 like = board_like([at_merge(pr=pr)], cfg=exec_config())
                 lines = notify.digest_text("proj", like, [], "full").split("\n")
                 self.assertIn(f"- BL-001 Add the guide: pull request #5 needs a look: {words}",
                               lines)
                 self.assertFalse([line for line in lines if "to merge." in line])
+                # Minimal: counts and fixed words only. A failed check is
+                # counted apart, and not under "to merge".
                 minimal = notify.digest_text("proj", like, [], "minimal")
-                self.assertIn("1 pull request to merge, 0 to push, 0 to look at.", minimal)
-                self.assertNotIn("deploy", minimal)
+                counts = ("0 pull requests to merge, 1 with a failed check, 0 to push, "
+                          "0 to look at." if failed else
+                          "1 pull request to merge, 0 with a failed check, 0 to push, "
+                          "0 to look at.")
+                self.assertIn(counts, minimal)
+                for word in ("deploy", "BL-0", "GitHub"):
+                    self.assertNotIn(word, minimal)
+
+    def test_minimal_counts_a_failed_check_by_the_alerts_own_test(self):
+        # Two open with a failed check, one open without, and a record not
+        # pushed that holds the reason by hand: nothing was read from GitHub
+        # for it, so it is not one (the alert's key says the same).
+        items = [at_merge("BL-001", "A", pr=failed_pr("mode")),
+                 at_merge("BL-002", "B", pr=failed_pr("mode", "escalated")),
+                 at_merge("BL-003", "C", pr=opened_pr()),
+                 at_merge("BL-004", "D", pr=local_pr(why=["mode", "checks-failed"]))]
+        like = board_like(items, cfg=exec_config(build="report"))
+        self.assertIn("1 pull request to merge, 2 with a failed check, 1 to push, "
+                      "0 to look at.", notify.digest_text("proj", like, [], "minimal"))
+        keys = sorted(k for k in notify.alerts(like) if k.endswith(":checks-failed"))
+        self.assertEqual(keys, [f"pr:BL-001:{PR_SINCE}:checks-failed",
+                                f"pr:BL-002:{PR_SINCE}:checks-failed"])
 
     def test_minimal_is_counts_only(self):
         text = notify.digest_text("proj", self.like, PR_EVENTS, "minimal")
         self.assertEqual(text, "\n".join([
             "Daily digest.",
             "Needs you: 0 open decisions, 0 waiting for Continue, 0 review cards, 0 parked, "
-            "0 operator holds, 1 pull request to merge, 1 to push, 1 to look at.",
+            "0 operator holds, 1 pull request to merge, 0 with a failed check, 1 to push, "
+            "1 to look at.",
             "Last 24 hours: 0 runs, 0 advanced, 2 shipped (1 merged by the factory, 1 by you), "
             "2 sent back to build, 1 pull request closed, 3 left with a pull request or "
             "branch.",

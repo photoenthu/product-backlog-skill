@@ -156,7 +156,10 @@ CLAUDE_TMP_ENV = "CLAUDE_CODE_TMPDIR"
 # in the home folder, which a build's sandbox cannot write, so every npm
 # command that fetches failed with EPERM (measured 2026-12-24). A build sets
 # it to a folder of its attempt (factory_workspace.npm_cache says which, and
-# why no other).
+# why no other). A spec may name it only beside CLAUDE_TMP_ENV, and only as
+# a folder inside that one (env_problem): never the home folder's cache, and
+# never a folder sessions share, where one run could plant a package for
+# another.
 NPM_CACHE_ENV = "npm_config_cache"
 # A full build's two switches (measured 2026-12-23, Claude Code 2.1.327):
 # with the first every sub-agent runs in the foreground, so the run prints
@@ -237,7 +240,14 @@ def env_problem(spec: dict):
     with no control character and
     nothing UTF-8 cannot carry (a lone surrogate, which Popen would fail on).
     The git pins (git_pins_env) come all together with exactly their values,
-    or not at all: a spec cannot set other git configuration through them."""
+    or not at all: a spec cannot set other git configuration through them.
+
+    NPM_CACHE_ENV is held to the run's own temporary folder: it may be set
+    only together with CLAUDE_TMP_ENV, and its path, normalised
+    (os.path.normpath, so no ".." is left), must lie under that folder's
+    normalised path and not be it. Why: a spec is a handler's, and npm
+    installs what its cache holds. A cache in the home folder or in a
+    folder sessions share could be filled by one run for another."""
     if "extraEnv" not in spec:
         return None
     extra = spec["extraEnv"]
@@ -257,6 +267,15 @@ def env_problem(spec: dict):
             return f"extraEnv {key} must be an absolute path"
         if any(unicodedata.category(c) in ("Cc", "Zl", "Zp", "Cs") for c in value):
             return f"extraEnv {key} must be one line with no control character or lone surrogate"
+    if NPM_CACHE_ENV in extra:
+        if CLAUDE_TMP_ENV not in extra:
+            return f"extraEnv {NPM_CACHE_ENV} may be set only together with {CLAUDE_TMP_ENV}"
+        cache = os.path.normpath(extra[NPM_CACHE_ENV])
+        folder = os.path.normpath(extra[CLAUDE_TMP_ENV])
+        # With its separator: /w/cctmp-other is not inside /w/cctmp, and the
+        # folder itself is not inside itself.
+        if not cache.startswith(folder.rstrip(os.sep) + os.sep) or cache == folder:
+            return f"extraEnv {NPM_CACHE_ENV} must be a folder inside {CLAUDE_TMP_ENV}'s"
     return None
 
 
