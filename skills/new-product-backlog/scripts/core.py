@@ -27,8 +27,10 @@ FACTORY_SCHEMA_VERSION = 2    # required once any item carries a factory object
 FRONT_HALF_SCHEMA_VERSION = 3  # required once a factory object carries a record key
 DECISIONS_SCHEMA_VERSION = 4   # required once one carries a decision record or is at screen
 EXECUTION_SCHEMA_VERSION = 5   # required once one carries an execution record
+METHOD_SCHEMA_VERSION = 6      # required once a build record carries a method key, or a
+                               # reviewed record `unfinished`
 SCHEMA_VERSIONS = (SCHEMA_VERSION, FACTORY_SCHEMA_VERSION, FRONT_HALF_SCHEMA_VERSION,
-                   DECISIONS_SCHEMA_VERSION, EXECUTION_SCHEMA_VERSION)
+                   DECISIONS_SCHEMA_VERSION, EXECUTION_SCHEMA_VERSION, METHOD_SCHEMA_VERSION)
 STATUSES = ("new", "pending", "shipped", "discarded")
 PRIORITIES = ("critical", "high", "medium", "low")
 DEFAULT_STATUS = "new"
@@ -144,11 +146,33 @@ REPO_PATTERN = re.compile(r"([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)", re.ASCII)
 FAILED_CHECKS_MAX = 10         # pr.seen.failed
 CHECK_NAME_MAX = 100
 REWORK_MAX = 10                # rework.count
+CONFLICTS_MAX = 5              # rework.conflicts: returns for a conflicting pull request,
+                               # counted apart from rework.count (0.18.0)
 EVIDENCE_MAX = 4000            # rework.evidence; may hold line breaks
 SEND_BACK_NOTE_MAX = 1000      # the operator's note when sending a pull request back
 REVIEW_DIFF_MAX = 200_000      # characters of diff given to the review run
 WITHHELD_MAX = 10              # reviewed.withheld: what the review run was not shown
 WITHHELD_TEXT_MAX = 200
+# The build method (0.18.0). A build's method, its four roles, the checklist
+# a build answers (the execution skill's Step 1.5; `profile` is one entry of
+# the project profile's impact_surfaces), and the notes for instruction files.
+BUILD_METHODS = ("direct", "full")
+BUILD_ROLES = ("explorer", "architect", "implementer", "reviewer")
+SURFACE_KINDS = ("config", "operator-surface", "data", "callers", "scheduled",
+                 "observability", "tests", "docs", "profile")
+SURFACE_FIXED_KINDS = SURFACE_KINDS[:-1]   # a full build answers each of these
+SURFACE_STATUSES = ("changed", "not-impacted", "already-covered", "left-out")
+SURFACES_MAX = 30
+SURFACE_NAME_MAX = 80
+SURFACE_PATHS_MAX = 5          # paths of one surface, in the result and in build.json
+SURFACE_WHY_MAX = 300          # in the result and in build.json
+SURFACE_WHY_ROW_MAX = 200      # on the row
+DOC_NOTES_MAX = 3
+DOC_NOTE_MAX = 400
+AGENTS_MAX = 500               # sub-agents of one role counted on the row
+UNFINISHED_MAX = 10            # reviewed.unfinished
+UNFINISHED_TEXT_MAX = 300
+METHOD_BUILD_KEYS = ("method", "agents", "reviewedLast", "surfaces", "docNotes", "replayed")
 
 
 class BacklogError(Exception):
@@ -756,12 +780,29 @@ def _wholes(record: dict, p: str, keys: tuple) -> list[str]:
             for k in keys if k in record and not _is_whole(record[k])]
 
 
+def _validate_surface(surface, p: str) -> list[str]:
+    """One surface as the row keeps it: kind, name and status, and `why`
+    only for one that was left out."""
+    problems = _object_problems(surface, p, ("kind", "name", "status"), ("why",))
+    if problems:
+        return problems
+    if surface["kind"] not in SURFACE_KINDS:
+        problems.append(f"{p}.kind: must be one of {', '.join(SURFACE_KINDS)}")
+    if surface["status"] not in SURFACE_STATUSES:
+        problems.append(f"{p}.status: must be one of {', '.join(SURFACE_STATUSES)}")
+    problems.extend(_text_problems(surface, p, {"name": SURFACE_NAME_MAX,
+                                                "why": SURFACE_WHY_ROW_MAX}))
+    if "why" in surface and surface["status"] != "left-out":
+        problems.append(f"{p}.why: is only for a surface that is left-out")
+    return problems
+
+
 def _validate_build(build, p: str) -> list[str]:
     problems = _object_problems(
         build, p, ("at", "run", "outcome", "model"),
         ("complexity", "branch", "base", "head", "files", "lines", "binary", "classes",
          "summary", "choices", "checks", "followUps", "door", "testsChanged", "triedToPush",
-         "denials", "blocked"))
+         "denials", "blocked", *METHOD_BUILD_KEYS))
     if problems:
         return problems
     problems.extend(_strings(build, p, ("at", "run", "model")))
@@ -797,6 +838,22 @@ def _validate_build(build, p: str) -> list[str]:
         if not (d is None or (isinstance(d, dict) and set(d) == {"name", "matched"}
                               and _is_str(d["name"]) and _is_str(d["matched"]))):
             problems.append(f"{p}.door: must be null or {{name, matched}} strings")
+    if "method" in build and build["method"] not in BUILD_METHODS:
+        problems.append(f"{p}.method: must be one of {', '.join(BUILD_METHODS)}")
+    if "agents" in build:
+        agents = build["agents"]
+        if not (isinstance(agents, dict) and set(agents) <= set(BUILD_ROLES)
+                and all(_is_whole(n) and n <= AGENTS_MAX for n in agents.values())):
+            problems.append(f"{p}.agents: must be an object of counts from 0 to {AGENTS_MAX} "
+                            f"by role ({', '.join(BUILD_ROLES)})")
+    problems.extend(_bools(build, p, ("reviewedLast", "replayed")))
+    if "surfaces" in build:
+        problems.extend(_each(build["surfaces"], f"{p}.surfaces", SURFACES_MAX,
+                              _validate_surface))
+    if "docNotes" in build:
+        problems.extend(_each(build["docNotes"], f"{p}.docNotes", DOC_NOTES_MAX,
+                              lambda n, q: _exact(n, q, ("file", "text"),
+                                                  {"file": PATH_MAX, "text": DOC_NOTE_MAX})))
     if build["outcome"] == "blocked":
         if "blocked" not in build:
             problems.append(f"{p}.blocked: is required when the outcome is blocked")
@@ -863,7 +920,7 @@ def _validate_finding(finding, p: str) -> list[str]:
 
 def _validate_reviewed(reviewed, p: str) -> list[str]:
     problems = _object_problems(reviewed, p, ("at", "run", "head", "verdict", "model"),
-                                ("reason", "acceptance", "findings", "withheld"))
+                                ("reason", "acceptance", "findings", "withheld", "unfinished"))
     if problems:
         return problems
     problems.extend(_strings(reviewed, p, ("at", "run", "model")))
@@ -871,6 +928,10 @@ def _validate_reviewed(reviewed, p: str) -> list[str]:
                                               WITHHELD_TEXT_MAX) and reviewed["withheld"]):
         problems.append(f"{p}.withheld: must be a list of 1 to {WITHHELD_MAX} texts of at "
                         f"most {WITHHELD_TEXT_MAX} characters")
+    if "unfinished" in reviewed and not (_texts(reviewed["unfinished"], UNFINISHED_MAX,
+                                                UNFINISHED_TEXT_MAX) and reviewed["unfinished"]):
+        problems.append(f"{p}.unfinished: must be a list of 1 to {UNFINISHED_MAX} texts of at "
+                        f"most {UNFINISHED_TEXT_MAX} characters")
     problems.extend(_commits(reviewed, p, ("head",)))
     if reviewed["verdict"] not in REVIEW_VERDICTS:
         problems.append(f"{p}.verdict: must be one of {', '.join(REVIEW_VERDICTS)}")
@@ -941,12 +1002,19 @@ def _validate_pr(pr, p: str) -> list[str]:
 
 
 def _validate_rework(rework, p: str) -> list[str]:
-    problems = _exact(rework, p, ("count", "from", "at", "evidence"),
-                      {"evidence": EVIDENCE_MAX})
-    if not isinstance(rework, dict) or set(rework) != {"count", "from", "at", "evidence"}:
+    """{count, from, at, evidence}, and perhaps conflicts: how many times the
+    item came back because its pull request conflicted with the base branch.
+    Those returns are counted apart and leave count as it was, so count may
+    be 0 beside them."""
+    problems = _object_problems(rework, p, ("count", "from", "at", "evidence"), ("conflicts",))
+    if problems:
         return problems
+    problems = _text_problems(rework, p, {"evidence": EVIDENCE_MAX})
     if not (_is_whole(rework["count"]) and rework["count"] <= REWORK_MAX):
         problems.append(f"{p}.count: must be a whole number from 0 to {REWORK_MAX}")
+    if "conflicts" in rework and not (_is_whole(rework["conflicts"])
+                                      and rework["conflicts"] <= CONFLICTS_MAX):
+        problems.append(f"{p}.conflicts: must be a whole number from 0 to {CONFLICTS_MAX}")
     if rework["from"] not in REWORK_FROM:
         problems.append(f"{p}.from: must be one of {', '.join(REWORK_FROM)}")
     problems.extend(_strings(rework, p, ("at",)))
@@ -957,6 +1025,18 @@ def _needs_version_5(factory) -> bool:
     """A factory object that only schema version 5 can hold: one that carries
     an execution record."""
     return isinstance(factory, dict) and any(k in factory for k in EXECUTION_RECORD_KEYS)
+
+
+def _needs_version_6(factory) -> bool:
+    """A factory object that only schema version 6 can hold: its build record
+    carries a key of the build method, its reviewed record `unfinished`, or
+    its rework record `conflicts`."""
+    if not isinstance(factory, dict):
+        return False
+    build, reviewed, rework = factory.get("build"), factory.get("reviewed"), factory.get("rework")
+    return ((isinstance(build, dict) and any(k in build for k in METHOD_BUILD_KEYS))
+            or (isinstance(reviewed, dict) and "unfinished" in reviewed)
+            or (isinstance(rework, dict) and "conflicts" in rework))
 
 
 def _needs_version_4(factory) -> bool:
@@ -977,7 +1057,7 @@ def validate(data: object) -> list[str]:
         return ["top level: must be an object"]
     version = data.get("schemaVersion")
     if version not in SCHEMA_VERSIONS:
-        problems.append("schemaVersion: must be 1, 2, 3, 4 or 5")
+        problems.append("schemaVersion: must be 1, 2, 3, 4, 5 or 6")
     items = data.get("items")
     if not isinstance(items, list):
         return problems + ["items: must be an array"]
@@ -995,10 +1075,15 @@ def validate(data: object) -> list[str]:
             isinstance(it, dict) and _needs_version_4(it.get("factory")) for it in items):
         problems.append("schemaVersion: must be 4 when a factory object has questions, "
                         "decisions, assumptions, confirmedAt or tooVague, or is at screen")
-    if version in SCHEMA_VERSIONS[:-1] and any(
+    if version in SCHEMA_VERSIONS[:-2] and any(
             isinstance(it, dict) and _needs_version_5(it.get("factory")) for it in items):
         problems.append("schemaVersion: must be 5 when a factory object has build, verify, "
                         "reviewed, pr or rework")
+    if version in SCHEMA_VERSIONS[:-1] and any(
+            isinstance(it, dict) and _needs_version_6(it.get("factory")) for it in items):
+        problems.append("schemaVersion: must be 6 when a build record has method, agents, "
+                        "reviewedLast, surfaces, docNotes or replayed, a reviewed record has "
+                        "unfinished, or a rework record has conflicts")
     problems.extend(_validate_integrity(items))
     return problems
 
@@ -1170,8 +1255,10 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
                 _updated_at: str | None = None) -> dict:
     """Set an item's factory object, or remove it with None. Setting one makes
     the file schema version 2, 3 if the object carries a front-half record key,
-    4 if it carries a decision record key or is at the stage screen, or 5 if
-    it carries an execution record key. A version is never lowered. Raises (leaving `data` untouched) if the result
+    4 if it carries a decision record key or is at the stage screen, 5 if
+    it carries an execution record key, or 6 if its build record carries a key
+    of the build method, its reviewed record `unfinished` or its rework record
+    `conflicts`. A version is never lowered. Raises (leaving `data` untouched) if the result
     would be invalid. Returns the item."""
     idx = _find_index(data, item_id)
     current = dict(data["items"][idx])
@@ -1180,7 +1267,9 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
         current.pop("factory", None)
     else:
         current["factory"] = factory
-        if _needs_version_5(factory):
+        if _needs_version_6(factory):
+            wanted = METHOD_SCHEMA_VERSION
+        elif _needs_version_5(factory):
             wanted = EXECUTION_SCHEMA_VERSION
         elif _needs_version_4(factory):
             wanted = DECISIONS_SCHEMA_VERSION

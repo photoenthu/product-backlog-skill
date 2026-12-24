@@ -77,6 +77,43 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         for obj in (groom, triage, props["review"]):
             self.assertIs(obj["additionalProperties"], False)
 
+    def test_method_records_match_core(self):
+        props = ITEM["properties"]["factory"]["properties"]
+        build, reviewed = props["build"]["properties"], props["reviewed"]["properties"]
+        self.assertEqual(build["method"], {"type": "string", "enum": list(core.BUILD_METHODS)})
+        self.assertEqual(build["reviewedLast"], {"type": "boolean"})
+        self.assertEqual(build["replayed"], {"type": "boolean"})
+        agents = build["agents"]
+        self.assertIs(agents["additionalProperties"], False)
+        self.assertEqual(set(agents["properties"]), set(core.BUILD_ROLES))
+        for role in core.BUILD_ROLES:
+            self.assertEqual(agents["properties"][role],
+                             {"type": "integer", "minimum": 0, "maximum": core.AGENTS_MAX})
+        surfaces = build["surfaces"]
+        self.assertEqual(surfaces["maxItems"], core.SURFACES_MAX)
+        entry = surfaces["items"]
+        self.assertIs(entry["additionalProperties"], False)
+        self.assertEqual(entry["required"], ["kind", "name", "status"])
+        self.assertEqual(set(entry["properties"]), {"kind", "name", "status", "why"})
+        self.assertEqual(entry["properties"]["kind"]["enum"], list(core.SURFACE_KINDS))
+        self.assertEqual(entry["properties"]["status"]["enum"], list(core.SURFACE_STATUSES))
+        self.assertEqual(entry["properties"]["name"]["maxLength"], core.SURFACE_NAME_MAX)
+        self.assertEqual(entry["properties"]["why"]["maxLength"], core.SURFACE_WHY_ROW_MAX)
+        notes = build["docNotes"]
+        self.assertEqual(notes["maxItems"], core.DOC_NOTES_MAX)
+        self.assertIs(notes["items"]["additionalProperties"], False)
+        self.assertEqual(notes["items"]["required"], ["file", "text"])
+        self.assertEqual(notes["items"]["properties"]["file"]["maxLength"], core.PATH_MAX)
+        self.assertEqual(notes["items"]["properties"]["text"]["maxLength"], core.DOC_NOTE_MAX)
+        self.assertEqual(reviewed["unfinished"],
+                         {"type": "array", "minItems": 1, "maxItems": core.UNFINISHED_MAX,
+                          "items": {"type": "string", "maxLength": core.UNFINISHED_TEXT_MAX}})
+        rework = props["rework"]
+        self.assertEqual(rework["properties"]["conflicts"],
+                         {"type": "integer", "minimum": 0, "maximum": core.CONFLICTS_MAX})
+        self.assertEqual(set(rework["required"]), {"count", "from", "at", "evidence"})
+        self.assertEqual(rework["properties"]["count"]["minimum"], 0)
+
     def test_decision_records_match_core(self):
         props = ITEM["properties"]["factory"]["properties"]
         self.assertEqual(props["confirmedAt"], {"type": "string", "minLength": 1})
@@ -163,7 +200,7 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
                          {"at", "run", "outcome", "model", "complexity", "branch", "base",
                           "head", "files", "lines", "binary", "classes", "summary", "choices",
                           "checks", "followUps", "door", "testsChanged", "triedToPush",
-                          "denials", "blocked"})
+                          "denials", "blocked", *core.METHOD_BUILD_KEYS})
         bp = build["properties"]
         self.assertEqual(bp["outcome"]["enum"], list(core.BUILD_OUTCOMES))
         self.assertEqual(bp["complexity"]["enum"], list(core.COMPLEXITIES))
@@ -229,7 +266,7 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         self.assertEqual(set(reviewed["required"]), {"at", "run", "head", "verdict", "model"})
         self.assertEqual(set(reviewed["properties"]),
                          {"at", "run", "head", "verdict", "model", "reason", "acceptance",
-                          "findings", "withheld"})
+                          "findings", "withheld", "unfinished"})
         rp = reviewed["properties"]
         self.assertEqual(rp["head"], commit)
         self.assertEqual(rp["verdict"]["enum"], list(core.REVIEW_VERDICTS))
@@ -293,7 +330,8 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         rework = props["rework"]
         self.assertIs(rework["additionalProperties"], False)
         self.assertEqual(set(rework["required"]), {"count", "from", "at", "evidence"})
-        self.assertEqual(set(rework["properties"]), {"count", "from", "at", "evidence"})
+        self.assertEqual(set(rework["properties"]),
+                         {"count", "from", "at", "evidence", "conflicts"})
         self.assertEqual(rework["properties"]["count"],
                          {"type": "integer", "minimum": 0, "maximum": core.REWORK_MAX})
         self.assertEqual(rework["properties"]["from"]["enum"], list(core.REWORK_FROM))

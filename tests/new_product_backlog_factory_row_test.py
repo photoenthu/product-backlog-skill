@@ -32,10 +32,10 @@ class FactoryRowTest(unittest.TestCase):
         self.assertEqual(core.validate({"schemaVersion": 2, "items": []}), [])
 
     def test_unknown_version_is_a_problem(self):
-        for version in (0, 6, "5", None):
+        for version in (0, 7, "5", None):
             problems = core.validate({"schemaVersion": version, "items": []})
-            self.assertIn("schemaVersion: must be 1, 2, 3, 4 or 5", problems)
-        for version in (3, 4, 5):
+            self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5 or 6", problems)
+        for version in (3, 4, 5, 6):
             self.assertEqual(core.validate({"schemaVersion": version, "items": []}), [])
 
     def test_a_factory_object_needs_version_2(self):
@@ -124,7 +124,7 @@ class FrontHalfRecordsTest(unittest.TestCase):
         self.assertEqual(core.TASK_TYPES, ("docs", "test", "chore", "bugfix", "feature",
                                            "refactor", "performance", "ui"))
         self.assertEqual(core.COMPLEXITIES, ("simple", "moderate", "complex"))
-        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5))
+        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6))
         self.assertEqual(core.FRONT_HALF_SCHEMA_VERSION, 3)
         for k in core.FACTORY_RECORD_KEYS:
             self.assertIn(k, core.FACTORY_OPTIONAL)
@@ -838,6 +838,122 @@ class ExecutionRecordsTest(unittest.TestCase):
         item = core.edit_item(data, "BL-001", priority="high")
         self.assertEqual(item["factory"]["pr"], PR)
         self.assertEqual(core.validate(data), [])
+
+
+METHOD = {"method": "full",
+          "agents": {"explorer": 2, "architect": 1, "implementer": 3, "reviewer": 4},
+          "reviewedLast": True, "replayed": False,
+          "surfaces": [{"kind": "config", "name": "the timeout setting", "status": "changed"},
+                       {"kind": "docs", "name": "the README", "status": "left-out",
+                        "why": "No page describes it yet."}],
+          "docNotes": [{"file": "CLAUDE.md", "text": "The timeout has one owner."}]}
+NEEDS_6 = ("schemaVersion: must be 6 when a build record has method, agents, reviewedLast, "
+           "surfaces, docNotes or replayed, a reviewed record has unfinished, or a rework "
+           "record has conflicts")
+
+
+class MethodRecordsTest(unittest.TestCase):
+    set = DecisionRecordsTest.set
+    refused = DecisionRecordsTest.refused
+
+    def test_vocabulary_and_limits(self):
+        self.assertEqual(core.METHOD_SCHEMA_VERSION, 6)
+        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6))
+        self.assertEqual(core.BUILD_METHODS, ("direct", "full"))
+        self.assertEqual(core.BUILD_ROLES, ("explorer", "architect", "implementer", "reviewer"))
+        self.assertEqual(core.SURFACE_KINDS,
+                         ("config", "operator-surface", "data", "callers", "scheduled",
+                          "observability", "tests", "docs", "profile"))
+        self.assertEqual(core.SURFACE_FIXED_KINDS, core.SURFACE_KINDS[:-1])
+        self.assertEqual(core.SURFACE_STATUSES,
+                         ("changed", "not-impacted", "already-covered", "left-out"))
+        self.assertEqual((core.SURFACES_MAX, core.SURFACE_NAME_MAX, core.SURFACE_PATHS_MAX,
+                          core.SURFACE_WHY_MAX, core.SURFACE_WHY_ROW_MAX, core.DOC_NOTES_MAX,
+                          core.DOC_NOTE_MAX, core.AGENTS_MAX, core.UNFINISHED_MAX,
+                          core.UNFINISHED_TEXT_MAX), (30, 80, 5, 300, 200, 3, 400, 500, 10, 300))
+        self.assertEqual(core.METHOD_BUILD_KEYS, ("method", "agents", "reviewedLast", "surfaces",
+                                                  "docNotes", "replayed"))
+        self.assertEqual(core.CONFLICTS_MAX, 5)
+
+    def test_a_rework_record_may_count_its_conflicts(self):
+        for n in (0, 1, core.CONFLICTS_MAX):
+            with self.subTest(conflicts=n):
+                data = self.set(rework=dict(REWORK, conflicts=n))
+                self.assertEqual(data["schemaVersion"], 6)
+                self.assertEqual(core.validate(data), [])
+                data["schemaVersion"] = 5
+                self.assertIn(NEEDS_6, core.validate(data))
+        # A conflict's return leaves count as it was: 0 when there was no record.
+        first = {"count": 0, "from": "merge", "at": "2026-12-23T10:00:00Z",
+                 "evidence": "the pull request conflicts with main", "conflicts": 1}
+        self.assertEqual(core.validate(self.set(rework=first)), [])
+        self.assertEqual(self.set(rework=dict(REWORK))["schemaVersion"], 5)     # without it: 5
+        for bad in (6, -1, True, 1.0, "1", None, [1]):
+            with self.subTest(bad=bad):
+                text = self.refused("rework", dict(REWORK, conflicts=bad))
+                self.assertIn("factory.rework.conflicts: must be a whole number from 0 to 5",
+                              text)
+        # The four other keys stay required, and nothing else is allowed.
+        self.refused("rework", {k: v for k, v in dict(REWORK, conflicts=1).items()
+                                if k != "count"})
+        self.refused("rework", dict(REWORK, conflicts=1, x=1))
+
+    def test_each_method_key_moves_the_file_to_version_6(self):
+        self.assertEqual(set(METHOD), set(core.METHOD_BUILD_KEYS))
+        for key, value in METHOD.items():
+            with self.subTest(key=key):
+                data = self.set(build=dict(BUILD, **{key: value}))
+                self.assertEqual(data["schemaVersion"], 6)
+                self.assertEqual(core.validate(data), [])
+                data["schemaVersion"] = 5
+                self.assertIn(NEEDS_6, core.validate(data))
+        self.assertEqual(self.set(build=dict(BUILD))["schemaVersion"], 5)
+        self.assertEqual(self.set(build=dict(BUILD, **METHOD))["schemaVersion"], 6)
+
+    def test_unfinished_moves_the_file_to_version_6(self):
+        data = self.set(reviewed=dict(REVIEWED, unfinished=["The value is not shown anywhere."]))
+        self.assertEqual(data["schemaVersion"], 6)
+        data["schemaVersion"] = 5
+        self.assertIn(NEEDS_6, core.validate(data))
+        self.assertEqual(self.set(reviewed=dict(REVIEWED))["schemaVersion"], 5)
+        for bad in ([], ["x"] * 11, ["x" * 301], "x", [7]):
+            with self.subTest(bad=bad):
+                text = self.refused("reviewed", dict(REVIEWED, unfinished=bad))
+                self.assertIn("factory.reviewed.unfinished: must be a list of 1 to 10 texts of "
+                              "at most 300 characters", text)
+
+    def test_bad_method_values_are_refused(self):
+        surface = METHOD["surfaces"][0]
+        cases = (("method", "fast"), ("method", None),
+                 ("agents", {"worker": 1}), ("agents", {"explorer": -1}),
+                 ("agents", {"explorer": 501}), ("agents", {"explorer": True}), ("agents", []),
+                 ("reviewedLast", "yes"), ("replayed", 1),
+                 ("surfaces", [surface] * 31), ("surfaces", "x"),
+                 ("surfaces", [dict(surface, kind="ui")]),
+                 ("surfaces", [dict(surface, status="done")]),
+                 ("surfaces", [dict(surface, name="n" * 81)]),
+                 ("surfaces", [dict(surface, why="Only for one left out.")]),
+                 ("surfaces", [dict(METHOD["surfaces"][1], why="w" * 201)]),
+                 ("surfaces", [dict(surface, paths=["a.py"])]),
+                 ("surfaces", [{"kind": "config", "name": "x"}]),
+                 ("docNotes", [METHOD["docNotes"][0]] * 4),
+                 ("docNotes", [{"file": "CLAUDE.md"}]),
+                 ("docNotes", [{"file": "f" * 301, "text": "t"}]),
+                 ("docNotes", [{"file": "CLAUDE.md", "text": "t" * 401}]))
+        for key, value in cases:
+            with self.subTest(key=key, value=str(value)[:40]):
+                text = self.refused("build", dict(BUILD, **{key: value}))
+                self.assertIn(f"factory.build.{key}", text)
+
+    def test_the_exact_sentences(self):
+        self.assertIn("factory.build.method: must be one of direct, full",
+                      self.refused("build", dict(BUILD, method="fast")))
+        self.assertIn("factory.build.agents: must be an object of counts from 0 to 500 by role "
+                      "(explorer, architect, implementer, reviewer)",
+                      self.refused("build", dict(BUILD, agents={"worker": 1})))
+        self.assertIn("factory.build.surfaces[0].why: is only for a surface that is left-out",
+                      self.refused("build", dict(BUILD, surfaces=[
+                          dict(METHOD["surfaces"][0], why="No.")])))
 
 
 if __name__ == "__main__":

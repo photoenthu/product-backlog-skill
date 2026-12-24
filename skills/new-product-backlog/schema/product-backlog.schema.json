@@ -6,7 +6,7 @@
   "additionalProperties": false,
   "required": ["schemaVersion", "items"],
   "properties": {
-    "schemaVersion": { "type": "integer", "enum": [1, 2, 3, 4, 5] },
+    "schemaVersion": { "type": "integer", "enum": [1, 2, 3, 4, 5, 6] },
     "items": {
       "type": "array",
       "items": { "$ref": "#/$defs/item" }
@@ -264,6 +264,47 @@
                     "question": { "type": "string", "maxLength": 300 },
                     "tried": { "type": "string", "maxLength": 600 }
                   }
+                },
+                "method": { "type": "string", "enum": ["direct", "full"] },
+                "agents": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "explorer": { "type": "integer", "minimum": 0, "maximum": 500 },
+                    "architect": { "type": "integer", "minimum": 0, "maximum": 500 },
+                    "implementer": { "type": "integer", "minimum": 0, "maximum": 500 },
+                    "reviewer": { "type": "integer", "minimum": 0, "maximum": 500 }
+                  }
+                },
+                "reviewedLast": { "type": "boolean" },
+                "replayed": { "type": "boolean" },
+                "surfaces": {
+                  "type": "array",
+                  "maxItems": 30,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "name", "status"],
+                    "properties": {
+                      "kind": { "type": "string", "enum": ["config", "operator-surface", "data", "callers", "scheduled", "observability", "tests", "docs", "profile"] },
+                      "name": { "type": "string", "maxLength": 80 },
+                      "status": { "type": "string", "enum": ["changed", "not-impacted", "already-covered", "left-out"] },
+                      "why": { "type": "string", "maxLength": 200 }
+                    }
+                  }
+                },
+                "docNotes": {
+                  "type": "array",
+                  "maxItems": 3,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["file", "text"],
+                    "properties": {
+                      "file": { "type": "string", "maxLength": 300 },
+                      "text": { "type": "string", "maxLength": 400 }
+                    }
+                  }
                 }
               }
             },
@@ -336,6 +377,10 @@
                 "withheld": {
                   "type": "array", "minItems": 1, "maxItems": 10,
                   "items": { "type": "string", "maxLength": 200 }
+                },
+                "unfinished": {
+                  "type": "array", "minItems": 1, "maxItems": 10,
+                  "items": { "type": "string", "maxLength": 300 }
                 }
               }
             },
@@ -406,6 +451,7 @@
               "required": ["count", "from", "at", "evidence"],
               "properties": {
                 "count": { "type": "integer", "minimum": 0, "maximum": 10 },
+                "conflicts": { "type": "integer", "minimum": 0, "maximum": 5 },
                 "from": { "type": "string", "enum": ["verify", "review", "merge", "operator"] },
                 "at": { "type": "string" },
                 "evidence": { "type": "string", "maxLength": 4000 }
