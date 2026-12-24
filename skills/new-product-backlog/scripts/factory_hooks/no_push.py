@@ -32,7 +32,14 @@ Bash(git push *).
 Self-contained on purpose: it imports nothing from the plugin and takes no
 path or setting from the process it runs in, so nothing the run controls
 can change what it runs.
-A test keeps PUSH_PATTERNS and LAUNCHCTL_PATTERNS equal to factory_build's.
+A call of the sub-agent tool (Agent, or Task) is refused unless it names one of
+the build's four roles (ROLES), names no model and does not ask for the
+background: a full build's sub-agents run on its own model, in the foreground.
+A direct build has no such tool. A sub-agent's own tool calls come here too,
+with agent_id and agent_type, and are judged as any call.
+
+A test keeps PUSH_PATTERNS and LAUNCHCTL_PATTERNS equal to factory_build's, and
+ROLES equal to core.BUILD_ROLES.
 """
 import json
 import re
@@ -67,6 +74,33 @@ REFUSED = ("The factory pushes and opens the pull request. A build never pushes,
 REFUSED_LAUNCHCTL = "A build never runs launchctl: the jobs of this account are the operator's."
 UNREADABLE = "the factory's hook could not read the call"
 
+# A full build's sub-agents (measured 2026-12-23, Claude Code 2.1.327): the
+# call's tool_use names the tool Agent, the init line names it Task. A call
+# may name any type and any model, and both are obeyed, so both are refused
+# here. A test keeps ROLES equal to core.BUILD_ROLES.
+AGENT_TOOLS = ("Agent", "Task")
+ROLES = ("explorer", "architect", "implementer", "reviewer")
+REFUSED_AGENT_TYPE = ("A build starts only its four roles: explorer, architect, implementer, "
+                      "reviewer.")
+REFUSED_AGENT_MODEL = ("A build's sub-agents run on the build's own model: start the agent "
+                       "without a model.")
+REFUSED_AGENT_BACKGROUND = ("A build's sub-agents run in the foreground: start the agent "
+                            "without run_in_background.")
+
+
+def agent_refusal(given):
+    """Why a sub-agent call with the input `given` (an object) is refused,
+    or None. The type first: a call with none would start general-purpose."""
+    kind = given.get("subagent_type")
+    if not (isinstance(kind, str) and kind in ROLES):
+        return REFUSED_AGENT_TYPE
+    if given.get("model") is not None:
+        return REFUSED_AGENT_MODEL
+    back = given.get("run_in_background")
+    if not (back is None or back is False):
+        return REFUSED_AGENT_BACKGROUND
+    return None
+
 
 def main() -> int:
     try:
@@ -76,6 +110,16 @@ def main() -> int:
     if not (isinstance(call, dict) and isinstance(call.get("tool_name"), str)):
         print(UNREADABLE, file=sys.stderr)
         return 2
+    if call["tool_name"] in AGENT_TOOLS:
+        given = call.get("tool_input")
+        if not isinstance(given, dict):
+            print(UNREADABLE, file=sys.stderr)
+            return 2
+        refusal = agent_refusal(given)
+        if refusal is not None:
+            print(refusal, file=sys.stderr)
+            return 2
+        return 0
     if call["tool_name"] != "Bash":
         return 0
     given = call.get("tool_input")

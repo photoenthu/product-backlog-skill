@@ -426,6 +426,23 @@ def bash(command):
             "tool_input": {"command": command}}
 
 
+def agent(subagent_type="implementer", tool="Agent", **more):
+    given = {"description": "one task", "prompt": "Build task 1."}
+    if subagent_type is not None:
+        given["subagent_type"] = subagent_type
+    given.update(more)
+    return {"session_id": "s", "hook_event_name": "PreToolUse", "tool_name": tool,
+            "tool_input": given}
+
+
+def load_hook():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("factory_hook_no_push_agents", HOOK)
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)               # its main runs only as a script
+    return hook
+
+
 class HookTest(unittest.TestCase):
     REFUSED = ["git push origin factory/BL-001-x", "git -C . push", "sh -c 'git push'",
                "git --no-pager push", "git -p push", "git --bare push",
@@ -548,6 +565,72 @@ class HookTest(unittest.TestCase):
         self.assertLessEqual(names, {"json", "re", "sys"})
         self.assertNotIn("environ", HOOK.read_text())
         self.assertNotIn("getenv", HOOK.read_text())
+
+
+class AgentHookTest(unittest.TestCase):
+    TYPE = "A build starts only its four roles: explorer, architect, implementer, reviewer."
+    MODEL = ("A build's sub-agents run on the build's own model: start the agent without a "
+             "model.")
+    BACKGROUND = ("A build's sub-agents run in the foreground: start the agent without "
+                  "run_in_background.")
+
+    def refused(self, payload, sentence):
+        done = call_hook(payload)
+        self.assertEqual((done.returncode, done.stderr.strip()), (2, sentence), payload)
+
+    def test_each_role_passes_under_either_name_of_the_tool(self):
+        for tool in ("Agent", "Task"):
+            for role in core.BUILD_ROLES:
+                done = call_hook(agent(role, tool))
+                self.assertEqual((done.returncode, done.stderr), (0, ""), (tool, role))
+        # As the hook saw it in the measured runs: both keys present and null.
+        done = call_hook(agent("reviewer", model=None, run_in_background=None))
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(call_hook(agent("reviewer", run_in_background=False)).returncode, 0)
+
+    def test_any_other_type_is_refused(self):
+        for kind in ("general-purpose", "Explore", "Plan", "claude", "statusline-setup",
+                     "web-fetch", "Implementer", "explorer ", "", None, 7, ["explorer"]):
+            with self.subTest(kind=kind):
+                self.refused(agent(kind), self.TYPE)
+                self.refused(agent(kind, "Task"), self.TYPE)
+
+    def test_a_call_that_names_a_model_is_refused(self):
+        for model in ("opus", "sonnet", "claude-opus-5-5", "", 7):
+            with self.subTest(model=model):
+                self.refused(agent("implementer", model=model), self.MODEL)
+
+    def test_a_call_that_asks_for_the_background_is_refused(self):
+        for value in (True, "true", 1):
+            with self.subTest(value=value):
+                self.refused(agent("explorer", run_in_background=value), self.BACKGROUND)
+
+    def test_the_type_is_judged_first(self):
+        self.refused(agent("Explore", model="opus", run_in_background=True), self.TYPE)
+        self.refused(agent("explorer", model="opus", run_in_background=True), self.MODEL)
+
+    def test_input_it_cannot_read_is_refused(self):
+        for given in ("x", None, ["explorer"]):
+            payload = {"tool_name": "Agent", "tool_input": given}
+            self.refused(payload, "the factory's hook could not read the call")
+
+    def test_a_sub_agents_own_call_is_judged_as_any_call(self):
+        mine = {"agent_id": "a1", "agent_type": "implementer"}
+        self.assertEqual(call_hook(dict(bash("git push origin x"), **mine)).returncode, 2)
+        self.assertEqual(call_hook(dict(bash("launchctl list"), **mine)).returncode, 2)
+        self.assertEqual(call_hook(dict(bash("ls src"), **mine)).returncode, 0)
+        other = {"session_id": "s", "hook_event_name": "PreToolUse", "tool_name": "Read",
+                 "tool_input": {"file_path": "a.py"}}
+        self.assertEqual(call_hook(dict(other, **mine)).returncode, 0)
+
+    def test_its_names_are_cores(self):
+        hook = load_hook()
+        self.assertEqual(tuple(hook.ROLES), core.BUILD_ROLES)
+        self.assertEqual(tuple(hook.AGENT_TOOLS), ("Agent", "Task"))
+        self.assertEqual((hook.REFUSED_AGENT_TYPE, hook.REFUSED_AGENT_MODEL,
+                          hook.REFUSED_AGENT_BACKGROUND),
+                         (self.TYPE, self.MODEL, self.BACKGROUND))
+        self.assertIn(", ".join(core.BUILD_ROLES), hook.REFUSED_AGENT_TYPE)
 
 
 class PatternTimeTest(unittest.TestCase):
