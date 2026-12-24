@@ -1576,10 +1576,13 @@ class FactoryTelegramCliTest(_Cli):
                          (True, True, "factory_test_bot", "2026-01-01T00:00:00Z"))
         self.assertEqual(shown["error"], "sending to Telegram: 403 Forbidden: [2J bot was "
                                          "blocked by the user")
-        text = json.dumps(shown)
+        # `silent` is left out: it counts minutes on the real clock since readAt,
+        # so now and then its digits hold an id's by chance (514242 did).
+        text = json.dumps({key: value for key, value in shown.items() if key != "silent"})
         self.assertNotIn(TOKEN.split(":")[1], text)
         for number in ("4242", "123456789"):
             self.assertNotIn(number, text)
+        self.assertIsInstance(shown["silent"], int)
 
     def test_factory_status_cleans_the_stop_files_words(self):
         self.ok("enable")
