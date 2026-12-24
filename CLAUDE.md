@@ -179,7 +179,11 @@ planning" and "Settled while building" (items 23 to 36) sections override its ea
 text) and sub-project 5 the execution stages, build, verify, review and merge (0.17.0;
 spec: `docs/superpowers/specs/2026-12-20-factory-execution-design.md`, whose "Settled
 while planning" and "Settled while building" sections override its earlier text).
-Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remains.
+The build method, direct and full (0.18.0; spec:
+`docs/superpowers/specs/2026-12-23-factory-build-method-design.md`, whose "Settled while
+planning" and "Settled while building" sections override its earlier text), changed how
+the build stage works. Sub-project 6, upkeep and oversight (the docs stage, the auditor),
+is what remains.
 
 - **A model is started in exactly one place:** the one `Popen` of `claude` is in
   `factory_runner.run`, and it has exactly two callers: the tick (`factory._run`) and
@@ -793,7 +797,8 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   repository that fetched one commit (no remote, no alternates, no hard links), with
   folders under a fresh token. Nothing of an earlier attempt is reachable but the evidence
   in `input.json`. Why: a used copy can hold anything a run or a left-behind process put
-  there.
+  there. Since 0.18.0 a return with evidence may also hold the last build's one commit
+  (`continue_head`, below); the copy is still new.
 - **No git runs in a copy after a build or a command ran there.** Validate renames the copy
   aside, checks it without git (links, a second name for a file, git's redirect files,
   growth), then fetches the branch into the main repository with `git-upload-pack --strict`
@@ -924,7 +929,8 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   instruct the reviewer.
 - **`rework` bounds the loop.** Verify, review and the operator's send-back return an item
   to build with evidence (at most 4,000 characters); past `stages.build.maxRework` it parks
-  with that evidence. A re-groom clears build, verify, review and rework, and keeps `pr`.
+  with that evidence. A return for a conflicting pull request is counted apart, in
+  `rework.conflicts`, and never against `maxRework` (below). A re-groom clears build, verify, review and rework, and keeps `pr`.
 - **The gates are code, in the order of `core.PR_REASONS`.** A gate that cannot be read
   fails and names itself. A check passes by allow-list; `unknown` never merges. Every merge
   waits `SETTLE_MINUTES` (10); no checks needs two readings in two ticks. A base that moved
@@ -1099,6 +1105,99 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   package install under the set-up profile; a linked `.claude`; `@` imports in a headless
   read-only run; a 200,000-character diff read by the review; whether the review's Read
   follows a link out of its checkout. The spec's "Not yet measured" keeps the list.
+
+### The build method (direct and full)
+
+- **Still one process.** A full build is one `claude` run started by `factory_runner.run`;
+  its sub-agents are that process's own. `build_argv` passes `--agents` for a spec with
+  `agentsFile`; the engine writes the file from the spec key `agentsJson` into the run
+  folder, as it writes `settingsJson`. Never start a second process for a role.
+- **The method is the config's, per level** (`build.method_of`: `direct` or `full`), and it
+  is read from the config for the row the run was started for, never from `input.json` or
+  the result. The record's `method` is written on every built record, so the first build
+  moves the file to schema version 6 (`core.METHOD_SCHEMA_VERSION`).
+- **Three layers hold the method, and the third is the one that counts.** The roles file,
+  the six `Agent(<type>)` deny rules and the two switches (`FULL_ENV`) at the start; the
+  hook's `agent_refusal` during the run; and `build.stream_problems` after it, on the
+  runner's own facts (`tasks`, `tasksCut`, `resultLines`, the bill's model ids). A full
+  build with no facts, a cut list or an entry that is not an object fails closed. Why: the
+  first two layers are settings of a CLI that changes; the stream is what happened.
+- **The hook refuses any `Agent` parameter it does not know, and cannot see a background
+  request under the switch.** `agent_refusal` allows only `AGENT_KEYS` (`description`,
+  `prompt`, `subagent_type`, `model`, `run_in_background`: what every measured call
+  carried) and refuses the last two when set, in this order: type, unknown parameter,
+  model, background. Measured on 2026-12-23 (Claude Code 2.1.327): with
+  `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` the CLI drops `run_in_background` before the
+  hook and runs the agent in the foreground; without the switch the hook refused it. So the
+  hook's background rule holds only a run whose switch is missing, and `stream_problems`
+  is what would show a backgrounded agent. Why: `isolation` and the like are obeyed by the
+  CLI, and nobody measured what they do to a build.
+- **The role names are in three places, and tests keep them equal:** `core.BUILD_ROLES`,
+  `factory_build.ROLES` and the hook's own `ROLES` (the hook imports nothing). The prompts
+  under `factory_prompts/build_agents/` are tied to them by a test too.
+- **`build.md` and `build_full.md` share two sections** ("What to read", "What to
+  return"), and a test compares them. Change both files.
+- **A continued build needs a reviewer and no architect** (`stream_problems(...,
+  continues=True)`, from the run folder's `input.json`, which the build cannot write). Why:
+  the fix path writes no new spec, and the rule "an architect ran" would throw every fix
+  away.
+- **`surfaces` are claims code can only half check.** A `changed` surface's paths must be
+  paths the diff changed (`fold_name`, a rename's old name counts), a full build must
+  answer the eight fixed kinds, and nothing is ever opened by a path a model gave. Whether
+  a surface is finished is the review's question ("Is it finished?", `unfinished`).
+- **A build never edits an instruction file; it leaves a note** (`docNotes`: a `CLAUDE.md`
+  or `AGENTS.md` that exists at the base). The note reaches the pull request ("For you to
+  add"), the tab and `factory prs`, and gates nothing.
+- **A bad doc note is dropped, never the build** (`kept_doc_notes(result, root, base)`
+  returns the kept notes and how many were dropped; the `built` event carries
+  `docNotesDropped`). `surfaces` stay strict. Why: a paid build must not be thrown away
+  over the spelling of a note's file name.
+- **The review never sees the build's spec or plan.** They are copied into the run folder
+  (`keep_papers`, no symbolic link followed, no file with a second hard link, 512 KiB
+  each) for the operator and are read by no code.
+- **A send-back continues only when every check holds** (`build.continue_head`): a rework
+  record from verify, the review or the operator, newer than the build record; no failed
+  attempt since; the same base; the branch still at the build's commit, whose parents are
+  exactly `[base]` (`fgit.parents_of`: a merge commit, or a commit on another parent,
+  starts from the base). Anything else is a copy of the base. The copy is new either way.
+- **The replay is a shortcut, so it never raises and it remembers** (`build_shortcut`,
+  `meta.json`'s `replay` note, `REPLAY_KEY`, one per return). Why: the engine asks a
+  shortcut on every tick, before admission, and counts one that raises as a failed
+  attempt. `ws.make` starts `meta.json` again, so prepare reads the note before `make`
+  and writes it back; a return is newer than the build only by a strictly later time, and
+  a conflict's note is never written over. Why: without that, a conflicting replay beside
+  a failing set-up was tried again on every tick.
+- **The replay's git runs only in a copy nothing has run in**, and its commit reaches the
+  main repository as a build's does (`ws.hold`, `_branch_problems`, the squash). A clean
+  replay keeps the last build's account and sets `replayed`; it changes neither count on
+  the rework record.
+- **The patch after a conflict has one format** (`fgit.patch_bytes`:
+  `--src-prefix=a/ --dst-prefix=b/ --no-relative --submodule=short`, whatever the
+  operator's git config says), and a base that already holds `.factory/last.patch` gets
+  none written (`_leave_patch`; the input's `lastPatch` is null and `conflicts` empty).
+- **A conflict's return is counted apart** (`build.back(..., conflict=True)`, which only
+  the merge step passes, and only for `CONFLICTING`). It raises `rework.conflicts` (at most
+  `core.CONFLICTS_MAX`, 5) and leaves `rework.count` as it was, so `maxRework` never parks
+  an item for a conflict; the conflict after five parks with `CONFLICT_PARK`. An ordinary
+  return carries `conflicts` over. Its event carries `conflicts` and no `count`. Why: a
+  base that moved is not the build's fault, and with `maxRework` 1 an item sent back once
+  was parked on its first conflict, before anything could replay it. `is_conflict` reads
+  the latest return's `from` and `evidence`, never the count: an earlier conflict must not
+  make a later verify return look like one. The operator's send-back and a re-groom start
+  both counts again.
+- **What is measured and what is not.** The sub-agent facts were measured on 2026-12-23 on
+  Claude Code 2.1.327 (four streams, kept as fixtures under
+  `tests/fixtures/build_streams/`), and the full kit (`measure.py prepare <folder> --full`,
+  21 steps) ran once the same day on the same CLI, on `haiku`: all 21 as measured, and
+  `read`'s "the method's rules, from the stream: all hold". Each role starts, no built-in
+  type does, an `implementer` cannot push, reach launchd, the network or a file outside the
+  copy, and the hook refuses a named model and an unknown parameter (step 21,
+  `isolation`); a background request ran in the foreground under the switch (step 20).
+  The kit run cost about 2 cents, which says nothing about a build. Not measured: the
+  cost, length and blocked rate of a full build; whether the budget cap stops a run inside
+  a sub-agent; several `explorer` agents in one turn; a full build under the launchd job.
+  The design's "Proof" comparison has not been run: until it has, no document says a
+  factory build matches a manual one.
 
 ## `gitsync.py`: commit by explicit path, only ever
 
