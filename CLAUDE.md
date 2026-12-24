@@ -188,7 +188,8 @@ of the build method spec's). 0.19.0 lets a build edit the project's instruction 
 while `stages.build.instructions` is `edit` (spec:
 `docs/superpowers/specs/2026-12-24-factory-instruction-files-design.md`, whose "Settled
 while planning" and "Settled while building" sections override its earlier text).
-Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remains.
+It is the first part of sub-project 6 (instruction files a build may edit, in place of a
+docs stage). The rest of sub-project 6 remains, upkeep and oversight (the auditor) among it.
 
 - **A model is started in exactly one place:** the one `Popen` of `claude` is in
   `factory_runner.run`, and it has exactly two callers: the tick (`factory._run`) and
@@ -1382,31 +1383,43 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   mode's prompt text in `factory_prompts/instructions_notes.md` and `instructions_edit.md`.
 - **One function decides what an allowed instruction edit is**
   (`factory_build.instruction_edits(root, base, head, changed, cfg)`), and every other part
-  asks it: the build's validate, the record, the classes, the door and the review's prepare.
-  A path is allowed only in the mode `edit`, when git's status for it is a modification (not
-  added, deleted, renamed or copied), its last segment is exactly `CLAUDE.md` or `AGENTS.md`
-  (no fold, as a note's file), and the base and the head both hold a regular file there with
-  the same mode, no other protected pattern matches it (`still_closed(patterns)`, by
-  position on a list that starts with `PROTECTED`, as `protected_patterns`' does: never
-  filter or reorder it), and it is at most `core.PATH_MAX` characters. It reads git in the
-  main repository after the branch is collected, never the copy, and anything git cannot
-  answer is not allowed. Why: two places that each decided would drift, and the looser one
-  would be the rule.
+  asks it: the build's validate, the record, the classes, the door and the review's
+  prepare. A path is allowed only in the mode `edit`, when git's status for it is a
+  modification (not added, deleted, renamed or copied), its last segment is exactly
+  `CLAUDE.md` or `AGENTS.md` (no fold, as a note's file), and the base and the head both
+  hold a regular file there with the same mode, no other pattern of `PROTECTED` or the
+  config's `protected` matches it (`still_closed(patterns)`, by position on a list that
+  starts with `PROTECTED`, as `protected_patterns`' does: never filter or reorder it), and
+  it is at most `core.PATH_MAX` characters. It reads git in the main repository after the
+  branch is collected, never the copy, and anything git cannot answer is not allowed. It
+  does not know the backlog's folder: `_branch_problems` refuses a path there, through
+  `still_closed(patterns)` on `protected_patterns`' list. Why: two places that each decided
+  would drift, and the looser one would be the rule.
 - **Code bounds the edit, on the finished branch** (`instruction_problems`). The added and
   deleted lines of all edits together are at most `maxInstructionLines` (1 to 200, default
   40); the added characters at most `core.INSTRUCTION_CHARS_MAX` (4,000); at most
   `core.INSTRUCTION_FILES_MAX` (10) files; no line the edit adds or rewrites holds an `@`
   (`INSTRUCTION_IMPORT` for a token the base's file did not hold, else
-  `INSTRUCTION_AT_ADDED`), so such a line is left as it is or removed whole and a correction
-  to it is a doc note; no added line holds a character nobody can see (`_unseen`, a rule of
-  its own: a code fence passes, an unassigned code point and the blank-looking
-  `INSTRUCTION_BLANK` do not). It never raises: what git or the disk cannot answer is a
-  problem. A file git counts as binary is an edit that fails by name. A bound that fails is
-  an ordinary failed attempt whose sentence names the file and the bound. Why: code can
-  count and can find what a person cannot see, and an import is how a file nobody reviewed
-  becomes an instruction. Why no `@` at all, not no new import: code reads an `@` inside a
-  code span as a token too, so an edit that only took the code marks off a mention passed
-  the first check and made it an import.
+  `INSTRUCTION_AT_ADDED`), so such a line is left as it is or removed whole and a
+  correction to it is a doc note; no added line holds an invisible character the check
+  knows (`_unseen`, a rule of its own, below: a code fence passes, an unassigned code point
+  and the blank-looking `INSTRUCTION_BLANK` do not). It never raises: what git or the disk
+  cannot answer is a problem. A file git counts as binary is an edit that fails by name. A
+  bound that fails is an ordinary failed attempt whose sentence names the file and the
+  bound. Why: code can count and can find what a person cannot see, and an import is how a
+  file nobody reviewed becomes an instruction. Why no `@` at all, not no new import: code
+  reads an `@` inside a code span as a token too, so an edit that only took the code marks
+  off a mention passed the first check and made it an import.
+- **The character check refuses what can carry a hidden text, and has stated gaps**
+  (`_unseen_kind`). Refused: every variation selector but U+FE0E and U+FE0F
+  (`INSTRUCTION_SELECTORS`), U+034F, and one of `INSTRUCTION_JOINERS` (the two joiners and
+  those two selectors) at a line's start or right after another of them. Not caught: a
+  combining mark over a visible letter, a line of only spaces, a carriage return at a
+  line's end, and a single joiner or emoji selector after another character. Why: a run of
+  selectors can hold a whole text behind one plain letter, while emoji and some scripts
+  need a joiner. An emoji made of a selector and then a joiner (the rainbow flag) is
+  refused too. Never write that an edit holds no invisible character: say "no invisible
+  character the check knows".
 - **Two checks leave an allowed edit out, and nothing else on the protected list opens.**
   The protected-path check drops it from its hits, and `imports_problem(..., allowed=...)`
   does not refuse it for being an imported path (a `CLAUDE.md` that is the one line
@@ -1428,6 +1441,13 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   as data, in the diff. Links and `.claude/rules` are not put back: they rest on the build's
   validate (below). Why in every mode: the rule then rests on the review's own prepare, not
   on the build's validate having refused the change.
+- **The review refuses when the row names an edit it does not find now** (`_edits_gone`,
+  `EDITS_GONE`, in `review_prepare` before a checkout is made). Every file of the row's
+  `build.instructions` must be among the allowed edits found now, or the prepare is a failed
+  attempt that names the files and costs no run. Why: `instruction_edits` answers `[]` when
+  git fails or the mode is `notes`. In the build that is the closed side; in the review it
+  gave facts with no edit, a run asked for no `notPlain`, and an edit the factory then
+  merged alone.
 - **The review answers for every added line** (`notPlain`). `review_prepare` gives
   `change_view` the allowed edits first, so their diffs are taken from the budget before any
   other file's, and the facts and the input carry `instructionEdits`. With edits the field
@@ -1445,15 +1465,21 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   unclassed marker; a change of nothing but instruction files has no class at all, and the
   class gate fails for it as for any empty list. `lines` and `files` count the edit, and an
   edit under a test path (`tests/CLAUDE.md`) is in `testsChanged`, so the `tests-changed`
-  gate makes that pull request a person's (read from the code; no test pins it). In the mode
-  `edit`, `factory_doors.active(cfg)` gives the built-in `agent-settings` door without the
-  words `claude.md` and `agents.md` and the paths `CLAUDE.md` and `AGENTS.md`. A config door
-  named `agent-settings` replaces the built-in one and is used exactly as written, whatever
-  the mode, and any other config door that names an instruction file is in force. A door
-  recorded on a triage record before the switch stays until a re-groom or `factory
-  clear-door`. Why the words go too: an item that says "and note it in `CLAUDE.md`" would
-  get a one-way door at triage, and its edit would never be merged alone. Why no gate: the
-  maintainer chose it, so that their hands are not needed (the spec's decision 5).
+  gate makes that pull request a person's. In the mode `edit`, `factory_doors.active(cfg)`
+  gives the built-in `agent-settings` door without the words `claude.md` and `agents.md`
+  and the paths `CLAUDE.md` and `AGENTS.md`. A config door named `agent-settings` replaces
+  the built-in one and is used exactly as written, whatever the mode, and any other config
+  door that names an instruction file is in force. A door recorded on a triage record
+  before the switch stays until a re-groom or `factory clear-door`. Why the words go too:
+  an item that says "and note it in `CLAUDE.md`" would get a one-way door at triage, and
+  its edit would never be merged alone. Why no gate: the maintainer chose it, so that their
+  hands are not needed (the spec's decision 5).
+- **A pull request with an instruction edit is a person's while the mode is `notes`**
+  (`factory_merge.gates`): a non-empty `build.instructions` with `store.instruction_mode`
+  not `edit` gives the reason `door`. No new reason and no schema version. Why: an edit
+  built and reviewed in `edit` would still merge alone after the operator set the switch
+  back, and in `notes` the built-in `agent-settings` door names these files, so the reason
+  is the true one. It goes when the switch is `edit` again.
 - **The record and the events say what was edited, and only when something was.**
   `build.json` always holds `instructions`; the row's `build.instructions` and the `built`
   event's `instructions` are written only when the list is not empty, and
@@ -1468,11 +1494,13 @@ Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remai
   written only for a row that has them, so a body in `notes` equals 0.18.1's (`BODY_0_18_1`
   in the merge test).
 - **The digest reads the event, never a row.** `pr-merged` carries `instructions` (the
-  files) whoever merged. `factory_notify._instructed` names only what the factory merged:
-  "BL-012 changed CLAUDE.md", at most `INSTRUCTION_FILES_SHOWN` files and then "and N more";
-  in minimal detail the count, "N changed an instruction file", and nothing when there is
-  none. Why: with no gate of its own, a line a model wrote can reach `main` before the
-  operator reads it, and the digest is where they hear of it.
+  files) whoever merged. `factory_notify._instructed` names only what the factory merged,
+  over every factory merge of the item in the day (a later merge, the operator's too, hides
+  none), and keeps the end of a long path (`_file_shown`), so the file's name shows:
+  "BL-012 changed CLAUDE.md", at most `INSTRUCTION_FILES_SHOWN` files and then "and N
+  more"; in minimal detail the count, "N changed an instruction file", and nothing when
+  there is none. Why: with no gate of its own, a line a model wrote can reach `main` before
+  the operator reads it, and the digest is where they hear of it.
 - **Doctor and the tab say the mode only in `edit`.** Doctor's `stages` line and the tab's
   `fxInstructionsText` (which starts `Build`) say `build <mode>, instructions edit`.
   Doctor's `instructions` note has two wordings, by whether the config holds its own
