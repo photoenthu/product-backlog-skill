@@ -560,6 +560,23 @@ def read_meta(backlog_path, item_id) -> dict | None:
     return meta if isinstance(meta, dict) else None
 
 
+def note(backlog_path, item_id, key, value) -> None:
+    """Set one key of the item's meta.json and keep the rest. The item's
+    folder is made when it is missing, as make makes it (a real folder of
+    this user's). make starts meta.json again, so a note that must outlive
+    a new attempt is read before make and written back after it. Raises
+    GitError (kind other) when the folder or the file cannot be written."""
+    p = paths(backlog_path, item_id)
+    try:
+        _made_tree(p["dir"])
+        _owned_folder(p["dir"])
+        meta = read_meta(backlog_path, item_id) or {}
+        meta[key] = value
+        store.write_json(p["meta"], meta)
+    except (OSError, RuntimeError) as e:
+        raise _as_git_error("the work folder's note could not be written", e) from None
+
+
 def _root(backlog_path) -> Path:
     import factory_stages                 # a heavy import, taken only where needed
     return factory_stages.project_root(backlog_path)

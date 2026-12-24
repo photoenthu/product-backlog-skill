@@ -578,6 +578,34 @@ class MakeTest(Project):
                 ws.make(self.backlog, item(), self.base, self.cfg, ws.new_token(), head=bad)
 
 
+class NoteTest(Project):
+    def test_a_note_is_kept_beside_what_make_wrote(self):
+        token = ws.new_token()
+        ws.make(self.backlog, item(), self.base, self.cfg, token)
+        ws.note(self.backlog, "BL-001", "replay", {"result": "conflict", "files": ["a"]})
+        meta = ws.read_meta(self.backlog, "BL-001")
+        self.assertEqual(meta["replay"], {"result": "conflict", "files": ["a"]})
+        self.assertEqual((meta["base"], meta["token"]), (self.base, token))
+        ws.note(self.backlog, "BL-001", "replay", None)
+        self.assertIsNone(ws.read_meta(self.backlog, "BL-001")["replay"])
+
+    def test_a_note_makes_the_items_folder(self):
+        self.assertFalse(ws.exists(self.backlog, "BL-002"))
+        ws.note(self.backlog, "BL-002", "replay", {"result": "failed"})
+        self.assertEqual(ws.read_meta(self.backlog, "BL-002"), {"replay": {"result": "failed"}})
+        self.assertEqual(os.lstat(ws.paths(self.backlog, "BL-002")["dir"]).st_uid, os.getuid())
+
+    def test_make_starts_the_notes_again(self):
+        ws.note(self.backlog, "BL-001", "replay", {"result": "failed"})
+        ws.make(self.backlog, item(), self.base, self.cfg, ws.new_token())
+        self.assertNotIn("replay", ws.read_meta(self.backlog, "BL-001"))
+
+    def test_a_folder_that_cannot_be_written_is_a_git_error(self):
+        with mock.patch.object(ws.store, "write_json", side_effect=OSError(28, "No space")):
+            with self.assertRaises(fgit.GitError):
+                ws.note(self.backlog, "BL-001", "replay", {})
+
+
 class OnlyTheBaseTest(Project):
     """A clone holds the base's history and nothing else of the main
     repository: not its stash, an unpushed branch or a dangling commit."""

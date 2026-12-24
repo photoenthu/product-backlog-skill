@@ -36,9 +36,10 @@ commit author comes from the main repository's identity.
 `started` says whether the build has started (decision 14).
 
 Registered as factory_stages.STAGES["build"] when this module loads, which
-factory_stages does at its end. This module must not import factory.py at
-load (factory.py imports factory_stages); prepare takes NotNow from it at
-call time.
+factory_stages does at its end. Its shortcut (build_shortcut) replays a
+conflicting pull request's commit onto the new base with no run. This
+module must not import factory.py at load (factory.py imports
+factory_stages); prepare takes NotNow from it at call time.
 """
 from __future__ import annotations
 
@@ -245,6 +246,14 @@ FACT_KEYS = ("branch", "base", "head", "files", "lines", "classes", "door", "tes
 DETAIL_MAX = 200
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 CONTINUE_FROM = ("verify", "review", "operator")   # the returns a build continues from
+CONFLICT_PREFIX = "the pull request conflicts with "    # the merge step's evidence for a conflict
+# Why a conflict's return parks an item: only after core.CONFLICTS_MAX earlier
+# ones. A base that moved is not the build's fault, so maxRework never does.
+CONFLICT_PARK = "the pull request conflicted with {branch} more than {most} times"
+REPLAY_KEY = "replay"           # meta.json: the replay tried for the row's present return
+REPLAY_SAME_BASE = "the base has not moved since the last build"
+REPLAY_BRANCH_MOVED = "the item's branch no longer names the last build's commit"
+REPLAY_NOT_FETCHED = "the last build's commit could not be fetched into the copy: {said}"
 
 
 # ------------------------------------------------------------- the level ----
@@ -1917,6 +1926,157 @@ def continue_head(item, root, base):
     return head
 
 
+def conflict_evidence(branch) -> str:
+    """The rework evidence the merge step gives when a pull request
+    conflicts with the base branch. is_conflict reads it back."""
+    return CONFLICT_PREFIX + str(branch)
+
+
+def is_conflict(rework) -> bool:
+    """Whether a rework record is the merge step's return for a conflict."""
+    return (isinstance(rework, dict) and rework.get("from") == "merge"
+            and isinstance(rework.get("evidence"), str)
+            and rework["evidence"].startswith(CONFLICT_PREFIX))
+
+
+def _replay_memo(backlog_path, item):
+    """meta.json's note of a replay already tried for the row's present
+    return ({"for": <rework.at>, "head", "base", "result", "files"}), or
+    None. A note for an earlier return does not count."""
+    obj = item.get("factory") if isinstance(item, dict) else None
+    rework = obj.get("rework") if isinstance(obj, dict) else None
+    if not (isinstance(rework, dict) and isinstance(item.get("id"), str)):
+        return None
+    memo = (ws.read_meta(backlog_path, item["id"]) or {}).get(REPLAY_KEY)
+    if (isinstance(memo, dict) and isinstance(memo.get("for"), str)
+            and memo["for"] == rework.get("at") and memo.get("result") in ("conflict", "failed")):
+        return memo
+    return None
+
+
+def _replay_noted(backlog_path, item, now, base, result, why=None, files=()) -> None:
+    """Remember that the replay for the row's present return was tried and
+    how it ended (meta.json, REPLAY_KEY), then say so once: a
+    replay-conflicted event with the files, or a replay-failed event with
+    the reason. The note comes first, so an event is never written on every
+    tick. Returns None, the shortcut's "run the stage"."""
+    obj = item["factory"]
+    shown = [store.one_line(p, core.PATH_MAX) for p in files if isinstance(p, str)]
+    ws.note(backlog_path, item["id"], REPLAY_KEY,
+            {"for": obj["rework"]["at"], "head": obj["build"]["head"], "base": base,
+             "result": result, "files": shown[:fgit.CONFLICT_PATHS_MAX]})
+    if result == "conflict":
+        events.append(backlog_path, "replay-conflicted", now=now, item=item["id"],
+                      head=obj["build"]["head"], base=base, files=shown[:20])
+    else:
+        events.append(backlog_path, "replay-failed", now=now, item=item["id"],
+                      why=fgit.clean(str(why), 300))
+    return None
+
+
+def build_shortcut(item, cfg, data, now, backlog_path):
+    """Replay the last build onto the base's new tip when the merge step
+    sent the item back because its pull request conflicts (is_conflict),
+    with no run and no attempt. None means "run the build".
+
+    The engine asks this on every tick, before admission, and counts a
+    shortcut that raises as a failed attempt. So it never raises (a failure
+    is remembered and said once: _replay_noted), and it tries at most once
+    for one return: what it found is in meta.json, and a tick that finds
+    the note declines without touching git. It runs outside the run slot
+    and outside the blackout windows: it starts no model, and each git call
+    has its own limit."""
+    try:
+        return _replay(item, cfg, now, backlog_path)
+    except Exception as e:              # Terminated is a BaseException and passes
+        try:
+            _replay_noted(backlog_path, item, now, None, "failed",
+                          why=f"{type(e).__name__}: {e}")
+        except Exception:               # a row that does not fit, a disk that is full
+            pass
+        return None
+
+
+def _replay(item, cfg, now, backlog):
+    """build_shortcut's work. The replay's git runs in a copy nothing has
+    run in: ws.make made it in this call, and no build, set-up command or
+    verification command is started there. The replayed commit reaches the
+    main repository the way a build's does (ws.hold, the history check,
+    ws.collect, factory_git.squash, the checks on the finished branch)."""
+    obj = item.get("factory") if isinstance(item, dict) else None
+    if not isinstance(obj, dict):
+        return None
+    rework, record, attempts = obj.get("rework"), obj.get("build"), obj.get("attempts")
+    if not (is_conflict(rework) and isinstance(record, dict)
+            and record.get("outcome") == "built"):
+        return None
+    if isinstance(attempts, dict) and attempts.get("build"):
+        return None                     # a retry builds from the base
+    head, old_base = record.get("head"), record.get("base")
+    built_at, back_at = record.get("at"), rework.get("at")
+    if not (all(isinstance(v, str) and _COMMIT.fullmatch(v) for v in (head, old_base))
+            and isinstance(built_at, str) and isinstance(back_at, str)
+            and back_at >= built_at):
+        return None
+    branch = ws.branch_name(item)
+    if record.get("branch") != branch or _replay_memo(backlog, item) is not None:
+        return None
+    root = stages.project_root(backlog)
+    # What prepare refuses the tick for is prepare's to say: no replay, no note.
+    if (not cfg["stages"]["verify"]["commands"]
+            or ws.under_claude(ws.paths(backlog, item["id"])["dir"])
+            or ws.root_problem(backlog, root) is not None
+            or top_level_problem(root) is not None):
+        return None
+    try:
+        base = fgit.fetch_base(root, cfg["git"]["remote"], cfg["git"]["branch"])
+        problem, _settings = base_settings(root, base)
+        if problem is None:
+            problem = base_imports_problem(root, base, base_links(root, base))
+    except fgit.GitError:
+        return None
+    if problem is not None:
+        return None
+    if base == old_base:
+        return _replay_noted(backlog, item, now, base, "failed", why=REPLAY_SAME_BASE)
+    if fgit.head_of(root, "refs/heads/" + branch) != head:
+        return _replay_noted(backlog, item, now, base, "failed", why=REPLAY_BRANCH_MOVED)
+    token = ws.new_token()
+    try:
+        made = ws.make(backlog, item, base, cfg, token)
+    except (ws.CopyMoved, ws.CopyEmpty):
+        return None                     # the base moved while the copy was made: the next tick
+    repo = made["repo"]
+    fetched, said = fgit.fetch_one(repo, root, "refs/heads/" + branch, ws.CLONE_TIMEOUT,
+                                   config=fgit.NO_HOOKS, env=ws.COPY_GIT_ENV)
+    (repo / ".git" / "FETCH_HEAD").unlink(missing_ok=True)
+    if fetched != head:
+        return _replay_noted(backlog, item, now, base, "failed",
+                             why=REPLAY_NOT_FETCHED.format(said=said))
+    note_history(backlog, item["id"], repo)
+    conflicts = fgit.replay(repo, head, env=ws.COPY_GIT_ENV)
+    if conflicts is not None:
+        return _replay_noted(backlog, item, now, base, "conflict", files=conflicts)
+    held = ws.hold(backlog, item["id"], token)
+    try:
+        problems, new, changed, tests = _branch_problems(item, cfg, backlog, root, branch, base,
+                                                         held / "repo")
+        if problems or new is None:
+            return _replay_noted(backlog, item, now, base, "failed",
+                                 why=problems[0] if problems else "nothing was kept")
+        facts = _diff_facts(cfg, root, branch, base, new, changed, tests, [])
+    finally:
+        ws.release(backlog, item["id"], held, token)
+    renewed = copy.deepcopy(record)
+    renewed.update({key: facts[key] for key in ("base", "head", "files", "lines", "binary",
+                                                "classes", "door", "testsChanged")})
+    renewed.update(at=store.iso(now), replayed=True)
+    return {"stage": "verify",
+            "factory": {"build": renewed, "verify": None, "reviewed": None},
+            "events": [["build-replayed", {"from": head, "head": new, "base": base,
+                                           "files": facts["files"], "lines": facts["lines"]}]]}
+
+
 def build_prepare(item, cfg, ctx) -> None:
     """Refuse the tick (factory.NotNow, never an attempt) when the build
     cannot start now; else make a new attempt on the fetched base and run
@@ -2617,39 +2777,44 @@ def build_validate(result, item, ctx) -> list:
                 pass
 
 
-def _validate_held(result, item, ctx, branch, base, repo) -> list:
-    """build_validate's checks from the held clone `repo` on."""
+def _branch_problems(item, cfg, backlog, root, branch, base, repo) -> tuple:
+    """(problems, head, changed, tests) for the branch in the held copy
+    `repo`: the copy's history checked without git, the branch collected into
+    the main repository, made one commit on `base` and checked there, as
+    build_validate's docstring says. `head` is the kept commit, `changed`
+    factory_git.changed's list for it and `tests` the test files it changed.
+    `head` is None (with one problem) when nothing could be kept or read; a
+    kept commit with problems is one that broke a rule. Used by validate and
+    by the replay, on a copy held by factory_workspace.hold."""
     problems = []
-    backlog, root, cfg = ctx["backlog_path"], ctx["root"], ctx["cfg"]
-    method = method_of(item, cfg)
-    if method == "full":
-        keep_papers(repo, store.runs_dir(backlog) / ctx["run"])
     problem = clone_history_problem(backlog, item["id"], repo)
     if problem is not None:
-        return [problem]
+        return [problem], None, None, None
     try:
         head = ws.collect(backlog, item, branch, repo)
     except (fgit.GitError, ValueError, RuntimeError) as e:
-        return [f"the branch {store.one_line(str(branch), 120)} could not be collected from the "
-                f"clone: {_one_line(e)}"]
+        return ([f"the branch {store.one_line(str(branch), 120)} could not be collected from the "
+                 f"clone: {_one_line(e)}"], None, None, None)
     if not fgit.is_ancestor(root, base, head):
-        return [f"the base {base[:12]} is not its ancestor: the branch does not start from it"]
+        return ([f"the base {base[:12]} is not its ancestor: the branch does not start from it"],
+                None, None, None)
     if fgit.commit_count(root, base, head) < 1:
-        return [f"the branch has no commit on top of the base {base[:12]}"]
+        return [f"the branch has no commit on top of the base {base[:12]}"], None, None, None
     try:
         head = fgit.squash(root, base, head, branch, squash_message(item), squash_author(root))
     except ValueError as e:
         if str(e) == "no change":
-            return ["the build changed nothing"]
-        return [f"the branch could not be made one commit: {_one_line(e)}"]
+            return ["the build changed nothing"], None, None, None
+        return [f"the branch could not be made one commit: {_one_line(e)}"], None, None, None
     except fgit.GitError as e:
-        return [f"the branch could not be made one commit: {e.text or e.kind}"]
+        return ([f"the branch could not be made one commit: {e.text or e.kind}"],
+                None, None, None)
     try:
         folded = fold_collisions(root, base, head)
     except fgit.GitError as e:
-        return [f"the branch's tree could not be listed: {e.text or e.kind}"]
+        return [f"the branch's tree could not be listed: {e.text or e.kind}"], None, None, None
     if folded:
-        return [FOLDED.format(names=_named(folded))]
+        return [FOLDED.format(names=_named(folded))], None, None, None
     changed = fgit.changed(root, base, head)
     patterns = protected_patterns(cfg, backlog, root)
     hit = []
@@ -2662,7 +2827,7 @@ def _validate_held(result, item, ctx, branch, base, repo) -> list:
         hit += [path for path in linked_protected(root, base, changed, patterns, links)
                 if path not in hit]
     except fgit.GitError as e:
-        return [LINKS_UNREAD.format(why=e.text or e.kind)]
+        return [LINKS_UNREAD.format(why=e.text or e.kind)], None, None, None
     if hit:
         problems.append("the change touches protected paths: " + _named(hit))
     imported = imports_problem(root, base, head, changed, links)
@@ -2683,17 +2848,36 @@ def _validate_held(result, item, ctx, branch, base, repo) -> list:
     long = [path for path in tests if len(path) > core.PATH_MAX]
     if long:
         problems.append(TEST_PATH_LONG.format(names=_named(long)))
+    return problems, head, changed, tests
+
+
+def _diff_facts(cfg, root, branch, base, head, changed, tests, denials) -> dict:
+    """What code records of a kept commit from its finished diff: the
+    sizes, the classes, the door, the tests it changed, and what the run was
+    refused (`denials`, [] when there was no run)."""
+    sizes = fgit.sizes(root, base, head)
+    return {"branch": branch, "base": base, "head": head, "files": sizes["files"],
+            "lines": sizes["lines"], "binary": len(fgit.binary_paths(root, base, head)),
+            "classes": change_classes(changed, cfg),
+            "door": _door(changed, cfg),
+            "testsChanged": tests[:core.TESTS_CHANGED_MAX],
+            "triedToPush": tried_to_push(denials), "denials": len(denials)}
+
+
+def _validate_held(result, item, ctx, branch, base, repo) -> list:
+    """build_validate's checks from the held clone `repo` on."""
+    backlog, root, cfg = ctx["backlog_path"], ctx["root"], ctx["cfg"]
+    method = method_of(item, cfg)
+    if method == "full":
+        keep_papers(repo, store.runs_dir(backlog) / ctx["run"])
+    problems, head, changed, tests = _branch_problems(item, cfg, backlog, root, branch, base,
+                                                      repo)
+    if head is None:
+        return problems
     problems += _surface_problems(result, changed, method)
     if problems:
         return problems
-    denials = ctx.get("denials") or []
-    sizes = fgit.sizes(root, base, head)
-    facts = {"branch": branch, "base": base, "head": head, "files": sizes["files"],
-             "lines": sizes["lines"], "binary": len(fgit.binary_paths(root, base, head)),
-             "classes": change_classes(changed, cfg),
-             "door": _door(changed, cfg),
-             "testsChanged": tests[:core.TESTS_CHANGED_MAX],
-             "triedToPush": tried_to_push(denials), "denials": len(denials)}
+    facts = _diff_facts(cfg, root, branch, base, head, changed, tests, ctx.get("denials") or [])
     facts["method"] = method
     if method == "full":
         facts["agents"] = agent_counts(ctx.get("stream"))
@@ -2773,19 +2957,52 @@ def build_next(item, result, ctx) -> dict:
 
 # ---------------------------------------------------------- going back ----
 
-def back(item, cfg, origin, evidence, now) -> dict:
+def _counted(value, most) -> int:
+    """A count read from a row: 0 for anything but a whole number, and at
+    most `most`."""
+    whole = isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    return min(value, most) if whole else 0
+
+
+def back(item, cfg, origin, evidence, now, conflict=False) -> dict:
     """The answer that sends an item back to build from `origin` (verify,
-    review, merge) with `evidence`. Once rework.count has reached
-    stages.build.maxRework the item is parked instead, with the evidence as
-    the reason. The rework record counts the returns (the parking one too)
-    and keeps the latest evidence, cut to core.EVIDENCE_MAX."""
+    review, merge) with `evidence`. The rework record keeps the latest
+    return's origin, time and evidence (cut to core.EVIDENCE_MAX), and two
+    counts.
+
+    An ordinary return raises `count` (the parking one too). Once count has
+    reached stages.build.maxRework the item is parked instead, with the
+    evidence as the reason. A `conflicts` already on the record is carried
+    over as it is.
+
+    A conflict's return (`conflict=True`: the merge step found the pull
+    request conflicting with the base branch) is counted apart, in
+    `conflicts`, and leaves `count` as it was (0 when there was no record).
+    The base moved, which is not the build's fault, so maxRework is never
+    asked. It parks only when core.CONFLICTS_MAX earlier ones are on the
+    record, with CONFLICT_PARK as the reason. Its event carries `conflicts`
+    in place of `count`."""
     rework = (item.get("factory") or {}).get("rework")
-    count = rework.get("count") if isinstance(rework, dict) else 0
-    if not (isinstance(count, int) and not isinstance(count, bool) and count >= 0):
-        count = 0
+    rework = rework if isinstance(rework, dict) else {}
+    count = _counted(rework.get("count"), core.REWORK_MAX)
     text = evidence if isinstance(evidence, str) else str(evidence)
-    record = {"count": min(count + 1, core.REWORK_MAX), "from": origin, "at": store.iso(now),
-              "evidence": text[:core.EVIDENCE_MAX]}
+    record = {"count": count if conflict else min(count + 1, core.REWORK_MAX),
+              "from": origin, "at": store.iso(now), "evidence": text[:core.EVIDENCE_MAX]}
+    if conflict:
+        conflicts = _counted(rework.get("conflicts"), core.CONFLICTS_MAX)
+        if conflicts >= core.CONFLICTS_MAX:
+            record["conflicts"] = core.CONFLICTS_MAX
+            reason = CONFLICT_PARK.format(
+                branch=store.one_line(str(cfg["git"]["branch"]), 100), most=core.CONFLICTS_MAX)
+            return {"park": f"{origin}: {reason}", "factory": {"rework": record}}
+        record["conflicts"] = conflicts + 1
+        return {"stage": "build", "factory": {"rework": record},
+                "events": [["sent-back-to-build", {"from": origin,
+                                                   "conflicts": record["conflicts"]}]]}
+    kept = rework.get("conflicts")
+    if (isinstance(kept, int) and not isinstance(kept, bool)
+            and 0 <= kept <= core.CONFLICTS_MAX):
+        record["conflicts"] = kept
     if count >= cfg["stages"]["build"]["maxRework"]:
         return {"park": f"{origin}: {store.one_line(text, 300)}", "factory": {"rework": record}}
     return {"stage": "build", "factory": {"rework": record},
@@ -2811,6 +3028,7 @@ def started(item, backlog_path) -> bool:
 stages.STAGES["build"] = {
     "context": True,
     "prepare": build_prepare,
+    "shortcut": build_shortcut,
     "spec": build_spec,
     "input": build_input,
     "result": "structured",

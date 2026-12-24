@@ -74,6 +74,13 @@ IN_PROGRESS = (("MERGE_HEAD", "a merge"), ("CHERRY_PICK_HEAD", "a cherry-pick"),
                ("sequencer", "a cherry-pick or a revert"), ("BISECT_START", "a bisect"))
 MESSAGE_FILES = ("SQUASH_MSG", "MERGE_MSG")
 SQUASH_MESSAGE_MAX = 200
+REPLAY_TIMEOUT = 120
+CONFLICT_PATHS_MAX = 50         # conflicting paths replay names, at most
+# A cherry-pick needs a committer. The copy has no identity of its own (its git
+# reads no per-user configuration), and this commit is never kept: the main
+# repository's squash makes the commit that is.
+REPLAY_WHO = {"GIT_AUTHOR_NAME": "factory", "GIT_AUTHOR_EMAIL": "factory@example.invalid",
+              "GIT_COMMITTER_NAME": "factory", "GIT_COMMITTER_EMAIL": "factory@example.invalid"}
 NO_MAINTENANCE = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
 # Given to every git call that makes or changes a work-folder copy
 # (factory_workspace): no hook and no fsmonitor command can run, whatever a
@@ -920,6 +927,41 @@ def squash(root, base, head, branch, message, author) -> str:
     run(root, ["update-ref", "-m", "factory: squash", "--end-of-options",
                f"refs/heads/{branch}", new, head])
     return new
+
+
+def replay(repo, commit, env=None, timeout=REPLAY_TIMEOUT):
+    """Apply the one commit `commit`, whose objects `repo` already holds, on
+    top of what is checked out in `repo` (`git cherry-pick`), as one new
+    commit. `repo` must be a copy nothing has run in: git runs its merge
+    there. No hook runs (NO_HOOKS), nothing is signed, no editor is asked,
+    and the committer is REPLAY_WHO; `env` (a dict) is added to git's
+    environment as run() adds it.
+
+    Returns None when the commit applied. When it conflicts, the
+    cherry-pick is aborted (the copy is as it was) and the conflicting paths
+    are returned as git names them, at most CONFLICT_PATHS_MAX. Any other failure
+    is a GitError, after the same abort: a commit the copy does not hold, a
+    change the checkout already holds (git calls the pick empty), a
+    time-out. ValueError, before git is called, for a `commit` that is not a
+    full commit id."""
+    if not (isinstance(commit, str) and _HEX40.fullmatch(commit)):
+        raise ValueError(f"not a commit: {commit!r}")
+    who = dict(env or {}, **REPLAY_WHO)
+    quiet = [*NO_HOOKS, *NO_MAINTENANCE, "-c", "core.editor=true", "-c", "commit.gpgSign=false"]
+    try:
+        done = _call(repo, [*quiet, "cherry-pick", "--no-gpg-sign", commit], timeout, None, who)
+    except GitError:
+        _call(repo, [*quiet, "cherry-pick", "--abort"], 30, None, who)
+        raise
+    if done.returncode == 0:
+        return None
+    said = _said(done.stderr, done.stdout)
+    listed = _call(repo, [*quiet, "diff", "--name-only", "--diff-filter=U", "-z"], 30, None, who)
+    paths = [p for p in listed.stdout.split("\x00") if p] if listed.returncode == 0 else []
+    _call(repo, [*quiet, "cherry-pick", "--abort"], 30, None, who)
+    if not paths:
+        raise GitError(_kind(said), said)
+    return paths[:CONFLICT_PATHS_MAX]
 
 
 def push(root, remote, branch, lease=None, timeout=PUSH_TIMEOUT, commit=None) -> None:

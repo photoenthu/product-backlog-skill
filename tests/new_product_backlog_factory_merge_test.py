@@ -932,7 +932,12 @@ class DecideTest(unittest.TestCase):
 
     def test_a_conflict_goes_back(self):
         self.assertEqual(self.decide(s=seen(mergeable="CONFLICTING")),
-                         {"do": "back", "evidence": "the pull request conflicts with main"})
+                         {"do": "back", "evidence": "the pull request conflicts with main",
+                          "conflict": True})
+
+    def test_a_failed_check_is_no_conflict(self):
+        self.assertNotIn("conflict",
+                         self.decide(s=seen(checks="failed", failed=["ci / tests"])))
 
     def test_a_failed_check_goes_back(self):
         self.assertEqual(self.decide(s=seen(checks="failed", failed=["ci / tests", "lint"])),
@@ -1599,23 +1604,66 @@ class StepWatchTest(Project):
         self.assertFalse(folder.exists())
         self.assertIsNone(fgit.head_of(self.root, "refs/heads/" + BRANCH))
 
-    def test_a_conflict_goes_back_to_build_then_parks(self):
+    def test_a_conflict_goes_back_to_build_and_uses_none_of_the_rework_allowance(self):
+        # The review sent the item back once already: count 1, and maxRework is 1.
+        self.set_row(pr=open_pr(head=self.head),
+                     rework={"count": 1, "from": "review",
+                             "at": at(NOW - timedelta(hours=1)), "evidence": "old findings"})
         self.fake({"pr view": self.answer(mergeable="CONFLICTING")})
         out = self.step()
         obj = self.row()["factory"]
-        self.assertEqual(obj["stage"], "build")
-        self.assertEqual((obj["rework"]["count"], obj["rework"]["from"], obj["rework"]["evidence"]),
-                         (1, "merge", "the pull request conflicts with main"))
+        self.assertEqual(obj["stage"], "build")                   # not parked
+        rework = obj["rework"]
+        self.assertEqual((rework["count"], rework["conflicts"], rework["from"],
+                          rework["evidence"]),
+                         (1, 1, "merge", "the pull request conflicts with main"))
         self.assertEqual(obj["pr"]["number"], 5)
         self.assertEqual(out["lines"], ["factory: BL-001 merge -> build"])
-        self.assertIn(["sent-back-to-build", {"item": "BL-001", "from": "merge", "count": 1}],
-                      out["events"])
-        self.set_row(pr=open_pr(head=self.head), rework=obj["rework"])
-        out = self.step(NOW + timedelta(minutes=10))
+        self.assertIn(["sent-back-to-build", {"item": "BL-001", "from": "merge",
+                                              "conflicts": 1}], out["events"])
+        self.assertEqual(core.load(self.backlog)["schemaVersion"], 6)
+        # The same again: a second conflict is the second of five, and still no park.
+        self.set_row(pr=open_pr(head=self.head), rework=rework)
+        self.step(NOW + timedelta(minutes=10))
+        obj = self.row()["factory"]
+        self.assertEqual((obj["stage"], obj["rework"]["count"], obj["rework"]["conflicts"]),
+                         ("build", 1, 2))
+
+    def test_the_conflict_after_five_parks_with_its_own_reason(self):
+        self.set_row(pr=open_pr(head=self.head),
+                     rework={"count": 0, "from": "merge", "at": at(NOW - timedelta(hours=1)),
+                             "evidence": "the pull request conflicts with main",
+                             "conflicts": core.CONFLICTS_MAX})
+        self.fake({"pr view": self.answer(mergeable="CONFLICTING")})
+        out = self.step()
         obj = self.row()["factory"]
         self.assertEqual(obj["stage"], "parked")
-        self.assertEqual(obj["parkedReason"], "merge: the pull request conflicts with main")
+        self.assertEqual(obj["parkedReason"],
+                         "merge: the pull request conflicted with main more than 5 times")
+        self.assertEqual((obj["rework"]["count"], obj["rework"]["conflicts"]), (0, 5))
         self.assertEqual(out["lines"], ["factory: BL-001 parked at merge"])
+
+    def test_a_failed_check_is_an_ordinary_return_and_keeps_the_conflicts(self):
+        checks = [{"name": "ci / tests", "status": "COMPLETED", "conclusion": "FAILURE"}]
+        counted = {"count": 0, "from": "merge", "at": at(NOW - timedelta(hours=1)),
+                   "evidence": "the pull request conflicts with main", "conflicts": 2}
+        self.set_row(pr=open_pr(head=self.head), rework=counted)
+        self.fake({"pr view": self.answer(checks=checks)})
+        out = self.step()
+        obj = self.row()["factory"]
+        self.assertEqual((obj["stage"], obj["rework"]["count"], obj["rework"]["conflicts"],
+                          obj["rework"]["evidence"]),
+                         ("build", 1, 2, "these checks failed: ci / tests"))
+        self.assertIn(["sent-back-to-build", {"item": "BL-001", "from": "merge", "count": 1}],
+                      out["events"])
+        self.assertFalse(build.is_conflict(obj["rework"]))        # so nothing replays it
+        # Its second failed check parks on maxRework, as before.
+        self.set_row(pr=open_pr(head=self.head), rework=obj["rework"])
+        self.step(NOW + timedelta(minutes=10))
+        obj = self.row()["factory"]
+        self.assertEqual((obj["stage"], obj["parkedReason"]),
+                         ("parked", "merge: these checks failed: ci / tests"))
+        self.assertEqual(obj["rework"]["conflicts"], 2)
 
     def test_a_failed_check_goes_back_with_its_name(self):
         checks = [{"name": "ci / tests", "status": "COMPLETED", "conclusion": "FAILURE"},
@@ -2814,6 +2862,16 @@ class SendBackTest(Rows):
             self.send(**kw)
         self.assertIn(message, str(caught.exception))
         self.assertEqual(self.backlog.read_bytes(), before)
+
+    def test_the_operators_send_back_starts_both_counts_again(self):
+        self.put(pr=open_pr(), rework={"count": 1, "from": "merge", "at": at(NOW),
+                                       "evidence": "the pull request conflicts with main",
+                                       "conflicts": 3})
+        later = NOW + timedelta(minutes=5)
+        self.send(now=later)
+        self.assertEqual(self.row()["factory"]["rework"],
+                         {"count": 0, "from": "operator", "at": at(later),
+                          "evidence": "Use the README's tone."})
 
     def test_from_each_pull_request_state_it_goes_to_build_with_the_note(self):
         taken = open_pr(takenOver=True, who="operator", why=["taken-over"])

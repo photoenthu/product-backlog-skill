@@ -1330,7 +1330,9 @@ def decide(item, cfg, seen, now) -> dict:
     the head GitHub merged, else by the operator; {"do": "park", "reason"}
     closed; another head, another base, another repository or a draft:
     taken over, a note, and from then on nothing but the first two rows;
-    {"do": "back", "evidence"} a conflict or a failed check; nothing while
+    {"do": "back", "evidence"} a conflict or a failed check, with
+    `conflict` True for a conflict, whose return is counted apart
+    (factory_build.back); nothing while
     a merge asked in this tick (pr.mergeAsked at `now` or later) stands,
     and an older one is cleared; {"do": "merge", "pr": <the record to save
     with the intent>} when no reason stands and _ready; else {"do": "note",
@@ -1353,8 +1355,8 @@ def decide(item, cfg, seen, now) -> dict:
             record.pop(key, None)
         return {"do": "note", "pr": record}
     if seen["mergeable"] == "CONFLICTING":
-        return {"do": "back",
-                "evidence": f"the pull request conflicts with {cfg['git']['branch']}"}
+        return {"do": "back", "evidence": build.conflict_evidence(cfg["git"]["branch"]),
+                "conflict": True}
     if seen["checks"] == "failed":
         return {"do": "back",
                 "evidence": "these checks failed: " + (", ".join(seen["failed"]) or "a check")}
@@ -1797,7 +1799,8 @@ class _Step:
                                 stage, decision["reason"], now)
                 kind, found, lines = "parked", [], []
             elif do == "back":
-                answer = build.back(row, self.cfg, "merge", decision["evidence"], now)
+                answer = build.back(row, self.cfg, "merge", decision["evidence"], now,
+                                    conflict=decision.get("conflict") is True)
                 record = dict(answer.get("factory") or {},
                               pr=dict(_sent_back(obj) or {}, seen=_seen(seen)))
                 if "park" in answer:

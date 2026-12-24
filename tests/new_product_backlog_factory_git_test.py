@@ -985,6 +985,79 @@ class SquashTest(Project):
         self.assertEqual(len("x" * fgit.SQUASH_MESSAGE_MAX), 200)
 
 
+class ReplayTest(Project):
+    """replay, in a second clone standing in for a build's new copy."""
+    REF = "refs/heads/factory/BL-001-x"
+    QUIET = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+
+    def setUp(self):
+        super().setUp()
+        self.change = plumbed_commit(self.root, self.first, {"src/a.py": "one\n"},
+                                     message="BL-001: the build")
+        fixture_git(self.root, "update-ref", self.REF, self.change)
+        self.copy = self.other_clone()
+
+    def take(self):
+        fixture_git(self.copy, "fetch", "-q", str(self.root), self.REF)
+        (self.copy / ".git" / "FETCH_HEAD").unlink()
+
+    def clean(self):
+        self.assertEqual(fixture_git(self.copy, "status", "--porcelain").strip(), "")
+        self.assertFalse((self.copy / ".git" / "CHERRY_PICK_HEAD").exists())
+
+    def test_a_change_that_fits_is_one_new_commit(self):
+        tip = self.commit(self.copy, {"other.txt": "x\n"}, message="the base moved")
+        self.take()
+        self.assertIsNone(fgit.replay(self.copy, self.change))
+        head = fixture_git(self.copy, "rev-parse", "HEAD").strip()
+        self.assertEqual(fixture_git(self.copy, "rev-list", "--parents", "-n", "1",
+                                     "HEAD").split(), [head, tip])
+        self.assertEqual((self.copy / "src" / "a.py").read_text(), "one\n")
+        self.assertTrue((self.copy / "other.txt").is_file())
+        self.clean()
+
+    def test_a_conflict_is_listed_and_nothing_is_left_half_done(self):
+        tip = self.commit(self.copy, {"src/a.py": "two\n"}, message="the base moved")
+        self.take()
+        self.assertEqual(fgit.replay(self.copy, self.change), ["src/a.py"])
+        self.assertEqual(fixture_git(self.copy, "rev-parse", "HEAD").strip(), tip)
+        self.assertEqual((self.copy / "src" / "a.py").read_text(), "two\n")
+        self.clean()
+
+    def test_a_change_the_base_already_holds_is_an_error(self):
+        tip = self.commit(self.copy, {"src/a.py": "one\n"}, message="the same change")
+        self.take()
+        with self.assertRaises(fgit.GitError):
+            fgit.replay(self.copy, self.change)
+        self.assertEqual(fixture_git(self.copy, "rev-parse", "HEAD").strip(), tip)
+        self.clean()
+
+    def test_it_needs_no_identity_and_runs_no_hook(self):
+        self.take()
+        for key in ("user.name", "user.email"):
+            fixture_git(self.copy, "config", "--unset", key)
+        marker = self.scratch / "hook-ran"
+        for name in ("pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"):
+            hook = self.copy / ".git" / "hooks" / name
+            hook.parent.mkdir(exist_ok=True)
+            hook.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+            hook.chmod(0o755)
+        self.assertIsNone(fgit.replay(self.copy, self.change, env=self.QUIET))
+        self.assertFalse(marker.exists())
+        who = fixture_git(self.copy, "log", "-1", "--format=%cn <%ce>").strip()
+        self.assertEqual(who, "factory <factory@example.invalid>")
+
+    def test_only_a_full_commit_id_is_taken(self):
+        for bad in ("HEAD", "--abort", "abc", None, self.change[:12]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                fgit.replay(self.copy, bad)
+
+    def test_a_commit_the_copy_lacks_is_an_error(self):
+        with self.assertRaises(fgit.GitError):
+            fgit.replay(self.copy, self.change)             # never fetched
+        self.clean()
+
+
 class UnpushedTest(Project):
     def test_a_backlog_only_commit_a_code_commit_and_no_tracking_ref(self):
         self.assertEqual(fgit.unpushed_outside(self.root, "origin", "main", "docs/backlog"), 0)
