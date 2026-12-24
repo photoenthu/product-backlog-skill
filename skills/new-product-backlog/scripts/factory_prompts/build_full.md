@@ -76,6 +76,8 @@ How to start one. Code holds each of these rules:
   call that names one is refused.
 - Never set `run_in_background`. A sub-agent runs in the foreground and you wait for its
   report. A call that asks for the background is refused.
+- Give the call only `subagent_type`, `description` and `prompt`. A call that carries any
+  other parameter is refused.
 - One `implementer` at a time: they share this folder and this branch. Several
   `explorer` sub-agents may be started in one turn.
 - A sub-agent cannot start a sub-agent.

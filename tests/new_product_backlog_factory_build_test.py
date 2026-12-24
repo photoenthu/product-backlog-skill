@@ -577,6 +577,8 @@ class AgentHookTest(unittest.TestCase):
              "model.")
     BACKGROUND = ("A build's sub-agents run in the foreground: start the agent without "
                   "run_in_background.")
+    UNKNOWN = ("A sub-agent call carries only subagent_type, description and prompt: remove "
+               "every other parameter.")
 
     def refused(self, payload, sentence):
         done = call_hook(payload)
@@ -594,7 +596,7 @@ class AgentHookTest(unittest.TestCase):
 
     def test_any_other_type_is_refused(self):
         for kind in ("general-purpose", "Explore", "Plan", "claude", "statusline-setup",
-                     "web-fetch", "Implementer", "explorer ", "", None, 7, ["explorer"]):
+                     "web-fetch", "Implementer", "explorer ", " explorer", "\texplorer", "", None, 7, ["explorer"]):
             with self.subTest(kind=kind):
                 self.refused(agent(kind), self.TYPE)
                 self.refused(agent(kind, "Task"), self.TYPE)
@@ -608,6 +610,22 @@ class AgentHookTest(unittest.TestCase):
         for value in (True, "true", 1):
             with self.subTest(value=value):
                 self.refused(agent("explorer", run_in_background=value), self.BACKGROUND)
+
+    def test_a_parameter_it_does_not_know_is_refused(self):
+        for more in ({"isolation": "remote"}, {"isolation": "worktree"}, {"effort": "max"},
+                     {"anything_else": 1}, {"isolation": None}):
+            with self.subTest(more=more):
+                self.refused(agent("implementer", **more), self.UNKNOWN)
+                self.refused(agent("implementer", "Task", **more), self.UNKNOWN)
+        plain = agent("implementer")
+        self.assertEqual(set(plain["tool_input"]),
+                         {"description", "prompt", "subagent_type"})
+        self.assertEqual(call_hook(plain).returncode, 0)
+
+    def test_an_unknown_parameter_is_judged_after_the_type_and_before_the_rest(self):
+        self.refused(agent("Explore", effort="max"), self.TYPE)
+        self.refused(agent("explorer", effort="max", model="opus"), self.UNKNOWN)
+        self.refused(agent("explorer", effort="max", run_in_background=True), self.UNKNOWN)
 
     def test_the_type_is_judged_first(self):
         self.refused(agent("Explore", model="opus", run_in_background=True), self.TYPE)
@@ -632,8 +650,8 @@ class AgentHookTest(unittest.TestCase):
         self.assertEqual(tuple(hook.ROLES), core.BUILD_ROLES)
         self.assertEqual(tuple(hook.AGENT_TOOLS), ("Agent", "Task"))
         self.assertEqual((hook.REFUSED_AGENT_TYPE, hook.REFUSED_AGENT_MODEL,
-                          hook.REFUSED_AGENT_BACKGROUND),
-                         (self.TYPE, self.MODEL, self.BACKGROUND))
+                          hook.REFUSED_AGENT_BACKGROUND, hook.REFUSED_AGENT_UNKNOWN),
+                         (self.TYPE, self.MODEL, self.BACKGROUND, self.UNKNOWN))
         self.assertIn(", ".join(core.BUILD_ROLES), hook.REFUSED_AGENT_TYPE)
 
 

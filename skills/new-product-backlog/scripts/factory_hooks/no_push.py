@@ -35,6 +35,8 @@ can change what it runs.
 A call of the sub-agent tool (Agent, or Task) is refused unless it names one of
 the build's four roles (ROLES), names no model and does not ask for the
 background: a full build's sub-agents run on its own model, in the foreground.
+A parameter outside AGENT_KEYS is refused too: the measured calls carried only
+those keys (2026-12-23), and a newer CLI's others (isolation, effort) must fail closed.
 A direct build has no such tool. A sub-agent's own tool calls come here too,
 with agent_id and agent_type, and are judged as any call.
 
@@ -88,12 +90,20 @@ REFUSED_AGENT_BACKGROUND = ("A build's sub-agents run in the foreground: start t
                             "without run_in_background.")
 
 
+REFUSED_AGENT_UNKNOWN = ("A sub-agent call carries only subagent_type, description and prompt: "
+                         "remove every other parameter.")
+# The keys every measured Agent call carried (2026-12-23, Claude Code 2.1.327).
+AGENT_KEYS = ("description", "prompt", "subagent_type", "model", "run_in_background")
+
+
 def agent_refusal(given):
     """Why a sub-agent call with the input `given` (an object) is refused,
     or None. The type first: a call with none would start general-purpose."""
     kind = given.get("subagent_type")
     if not (isinstance(kind, str) and kind in ROLES):
         return REFUSED_AGENT_TYPE
+    if any(key not in AGENT_KEYS for key in given):
+        return REFUSED_AGENT_UNKNOWN
     if given.get("model") is not None:
         return REFUSED_AGENT_MODEL
     back = given.get("run_in_background")
