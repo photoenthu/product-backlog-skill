@@ -1985,16 +1985,28 @@ def build_shortcut(item, cfg, data, now, backlog_path):
     for one return: what it found is in meta.json, and a tick that finds
     the note declines without touching git. It runs outside the run slot
     and outside the blackout windows: it starts no model, and each git call
-    has its own limit."""
+    has its own limit.
+
+    A failure after the note was written (the event of a conflict, say)
+    keeps that note: the conflict's files are what the build needs. An
+    OSError is said by its kind and strerror, never str(e), which names a
+    path in the work folder."""
     try:
         return _replay(item, cfg, now, backlog_path)
     except Exception as e:              # Terminated is a BaseException and passes
         try:
-            _replay_noted(backlog_path, item, now, None, "failed",
-                          why=f"{type(e).__name__}: {e}")
+            if _replay_memo(backlog_path, item) is None:
+                _replay_noted(backlog_path, item, now, None, "failed", why=_failure_why(e))
         except Exception:               # a row that does not fit, a disk that is full
             pass
         return None
+
+
+def _failure_why(e) -> str:
+    """How build_shortcut says an unexpected failure, with no path."""
+    if isinstance(e, OSError):          # never str(e): it names the path
+        return type(e).__name__ + (f": {e.strerror}" if e.strerror else "")
+    return f"{type(e).__name__}: {e}"
 
 
 def _replay(item, cfg, now, backlog):
@@ -2002,7 +2014,18 @@ def _replay(item, cfg, now, backlog):
     run in: ws.make made it in this call, and no build, set-up command or
     verification command is started there. The replayed commit reaches the
     main repository the way a build's does (ws.hold, the history check,
-    ws.collect, factory_git.squash, the checks on the finished branch)."""
+    ws.collect, factory_git.squash, the checks on the finished branch).
+
+    The return must be later than the build record (a strict comparison):
+    a clean replay renews the record's time to the tick's, which is the
+    merge step's return's when both happen in one tick, and an item put
+    back at build by hand after it is no fresh return.
+
+    collect and squash move the item's branch in the main repository before
+    the rule checks finish and before the row is written, so a replay that
+    gives up leaves the branch at a commit no row names. That is safe:
+    continue_head, REPLAY_BRANCH_MOVED and the reviewed-head check of a
+    push all decline on the mismatch, and the cost is a full rebuild."""
     obj = item.get("factory") if isinstance(item, dict) else None
     if not isinstance(obj, dict):
         return None
@@ -2016,7 +2039,7 @@ def _replay(item, cfg, now, backlog):
     built_at, back_at = record.get("at"), rework.get("at")
     if not (all(isinstance(v, str) and _COMMIT.fullmatch(v) for v in (head, old_base))
             and isinstance(built_at, str) and isinstance(back_at, str)
-            and back_at >= built_at):
+            and back_at > built_at):
         return None
     branch = ws.branch_name(item)
     if record.get("branch") != branch or _replay_memo(backlog, item) is not None:

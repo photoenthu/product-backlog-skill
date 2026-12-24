@@ -2654,6 +2654,107 @@ class ReplayTest(Project):
         p = ws.paths(self.backlog, "BL-001")
         self.assertEqual(list(p["collect"].iterdir()), [])       # the held copy is released
 
+    def test_a_replayed_change_that_breaks_a_real_rule_on_the_new_base_gives_up(self):
+        # No mock of the checks: the replayed commit is held against today's
+        # rules. Here the config protects what the last build changed, and a
+        # last build that touched a version file.
+        def protected_now():
+            cfg = copy.deepcopy(self.cfg)
+            cfg["protected"] = ["src/**"]
+            return cfg, "the change touches protected paths: src/a.py"
+
+        def touches_a_version_file():
+            last = plumbed_commit(self.root, self.old_base, {"src/a.py": "a\n", "VERSION": "2\n"},
+                                  message="BL-001: Add the thing")
+            raw_git(self.root, "update-ref", "refs/heads/" + self.BRANCH, last)
+            self.item["factory"]["build"]["head"] = last
+            return self.cfg, "the change touches a version field or file: VERSION"
+
+        self.publish({"other.txt": "x\n"})
+        for case in (protected_now, touches_a_version_file):
+            with self.subTest(case=case.__name__):
+                ws.note(self.backlog, "BL-001", "replay", None)
+                kept = copy.deepcopy(self.item)
+                cfg, why = case()
+                self.assertIsNone(self.shortcut(cfg))           # no answer: the row is untouched
+                memo = self.memo()
+                self.assertEqual((memo["result"], memo["for"]), ("failed", self.back_at))
+                self.assertEqual(self.events_of("replay-failed")[0]["why"], why)   # newest first
+                self.assertEqual(self.events_of("build-replayed"), [])
+                p = ws.paths(self.backlog, "BL-001")
+                self.assertEqual(list(p["collect"].iterdir()), [])
+                self.item = kept
+
+    def test_an_item_put_back_by_hand_after_a_replay_in_the_same_tick_is_left_alone(self):
+        # The merge step's return and a clean replay in one tick: the renewed
+        # record's time is the return's own. Put back at build by hand (the
+        # records are kept), the row is no fresh return for a conflict.
+        self.publish({"other.txt": "x\n"})
+        self.item["factory"]["rework"]["at"] = at(NOW)
+        answer = self.shortcut()
+        self.assertEqual(answer["factory"]["build"]["at"], at(NOW))
+        obj = factory._entered(dict(self.item["factory"]), "verify", answer["factory"], NOW)
+        obj = factory._staged(obj, "build", NOW + timedelta(minutes=3))
+        self.assertEqual((obj["rework"]["at"], obj["build"]["at"]), (at(NOW), at(NOW)))
+        item = dict(self.item, factory=obj)
+        with mock.patch.object(build.fgit, "fetch_base") as fetch:
+            self.assertIsNone(build.build_shortcut(item, self.cfg, {}, NOW, self.backlog))
+        fetch.assert_not_called()
+
+    def test_a_conflict_noted_before_a_failure_keeps_its_files(self):
+        self.publish({"src/a.py": "other\n"})
+        real = events.append
+
+        def append(path, kind, **fields):
+            if kind == "replay-conflicted":
+                raise OSError(28, "No space left on device")
+            return real(path, kind, **fields)
+
+        with mock.patch.object(build.events, "append", append):
+            self.assertIsNone(self.shortcut())
+        memo = self.memo()
+        self.assertEqual((memo["result"], memo["files"]), ("conflict", ["src/a.py"]))
+        self.assertEqual(self.events_of("replay-failed"), [])
+
+    def test_a_failure_is_said_without_a_path(self):
+        self.publish({"other.txt": "x\n"})
+        where = str(self.work / "BL-001" / "build")
+        with mock.patch.object(build.ws, "make",
+                               side_effect=OSError(28, "No space left on device", where)):
+            self.assertIsNone(self.shortcut())
+        [event] = self.events_of("replay-failed")
+        self.assertEqual(event["why"], "OSError: No space left on device")
+        self.assertNotIn(str(self.work), json.dumps(event))
+        ws.note(self.backlog, "BL-001", "replay", None)
+        with mock.patch.object(build.ws, "make", side_effect=PermissionError(where)):
+            self.assertIsNone(self.shortcut())                   # no strerror: the kind alone
+        self.assertEqual(self.events_of("replay-failed")[0]["why"], "PermissionError")
+
+    def test_many_conflicting_files_and_odd_names_are_bounded_and_plain(self):
+        names = [f"src/f{n:02}.py" for n in range(fgit.CONFLICT_PATHS_MAX + 5)]
+        odd = "src/0\x1b[2J\u202eodd.py"         # sorts first: inside every cut
+        last = plumbed_commit(self.root, self.old_base, dict.fromkeys(names + [odd], "a\n"),
+                              message="BL-001: Add the thing")
+        raw_git(self.root, "update-ref", "refs/heads/" + self.BRANCH, last)
+        self.item["factory"]["build"]["head"] = last
+        new_base = plumbed_commit(self.root, self.old_base, dict.fromkeys(names + [odd], "b\n"))
+        raw_git(self.root, "update-ref", "refs/heads/main", new_base)
+        raw_git(self.root, "reset", "-q", "--hard", new_base)
+        fixture_git(self.root, "push", "-q", "origin", "main")
+        self.assertIsNone(self.shortcut())
+        memo = self.memo()
+        self.assertEqual(memo["result"], "conflict")
+        self.assertEqual(len(memo["files"]), fgit.CONFLICT_PATHS_MAX)
+        [event] = self.events_of("replay-conflicted")
+        self.assertEqual(len(event["files"]), 20)
+        shown = [p for p in memo["files"] if p.startswith("src/0")]
+        self.assertEqual(len(shown), 1)
+        self.assertIn(shown[0], event["files"])
+        for path in memo["files"] + event["files"]:
+            self.assertIsNone(stages.plain_line_problem(path), repr(path))
+        self.assertNotIn("\x1b", json.dumps(memo, ensure_ascii=False))
+        self.assertNotIn("\u202e", json.dumps(memo, ensure_ascii=False))
+
     def test_it_never_raises(self):
         self.publish({"other.txt": "x\n"})
         with mock.patch.object(build.ws, "make", side_effect=RuntimeError("boom")):
