@@ -72,6 +72,7 @@ import factory_doors as doors
 import factory_events as events
 import factory_exec as fexec
 import factory_git as fgit
+import factory_governor as governor
 import factory_runner
 import factory_workspace as ws
 
@@ -1310,10 +1311,11 @@ SURFACE_KEYS = ("kind", "name", "status", "paths", "why")
 
 
 def _surfaces_problems(value) -> list:
-    """The shape of a result's `surfaces`: at most core.SURFACES_MAX entries,
-    each with kind, name and status and, optionally, paths and why; paths
-    required for a changed surface, why for one left out; every text plain.
-    Whether a path was changed is validate's question (_surface_problems)."""
+    """The shape of a result's `surfaces` (not against git, which is
+    _surface_problems): at most core.SURFACES_MAX entries, each with kind,
+    name and status and, optionally, paths and why; paths required for a
+    changed surface, why for one left out; every text plain. Whether a path
+    was changed is validate's question."""
     if not (isinstance(value, list) and len(value) <= core.SURFACES_MAX):
         return [f"surfaces: must be a list of at most {core.SURFACES_MAX}"]
     problems = []
@@ -2231,10 +2233,254 @@ def squash_author(root) -> dict:
             "email": email if fits(email) else FALLBACK_EMAIL}
 
 
+# ------------------------------------------------- the method, after the run ----
+
+NO_STREAM = "method: the run reported no sub-agent facts, so the method cannot be checked"
+STREAM_CUT = ("method: the run started more than {most} sub-agents, so the method cannot be "
+              "checked")
+OTHER_TYPES_NAMED = 5
+
+
+def _tasks(stream) -> list:
+    tasks = stream.get("tasks") if isinstance(stream, dict) else None
+    return [t for t in tasks if isinstance(t, dict)] if isinstance(tasks, list) else []
+
+
+def _whole(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _depth_one(task) -> bool:
+    depth = task.get("depth")
+    return _whole(depth) and depth == 1
+
+
+def _shown(name) -> str:
+    """A sub-agent type or a model family from the stream as one plain short
+    line (store.one_line): the runner cuts a type but does not make it
+    plain, and these reach the row, an event and Telegram. `unnamed` for
+    none."""
+    text = store.one_line(name, 60) if isinstance(name, str) else ""
+    return text or "unnamed"
+
+
+def stream_problems(stream, model, method, outcome) -> list:
+    """What the run's own record (the engine's _stream_facts: the runner's
+    task_started facts, its count of result lines, the bill's model ids)
+    shows against the method. Each sentence throws the result away, and
+    every text taken from the stream in it is one plain line (_shown).
+
+    A direct build has no sub-agent tool: any task is a problem, and no
+    facts at all is none. A full build fails closed: without the facts, or
+    with a list the runner cut, nothing can be shown, so nothing passes.
+    Then, in this order: only the four roles ran; none in the background
+    (the fact must be False); exactly one result line (a background agent
+    that ends late prints a second); every one at depth 1; the bill names
+    one model family, the build's (factory_governor.family); and, for a
+    `built` outcome, an architect and a reviewer ran. A `blocked` build may
+    have stopped before either."""
+    raw = stream.get("tasks") if isinstance(stream, dict) else None
+    if method != "full":
+        return ["method: a direct build started a sub-agent"] if isinstance(raw, list) and raw \
+            else []
+    if not (isinstance(raw, list) and _whole(stream.get("resultLines"))
+            and isinstance(stream.get("models"), list)):
+        return [NO_STREAM]
+    tasks = _tasks(stream)
+    if len(tasks) != len(raw):                      # an entry that is not an object
+        return [NO_STREAM]
+    if stream.get("tasksCut") is not False:
+        return [STREAM_CUT.format(most=factory_runner.TASKS_MAX)]
+    problems = []
+    others = []
+    for task in tasks:
+        kind = task.get("type")
+        if not (isinstance(kind, str) and kind in core.BUILD_ROLES):
+            shown = _shown(kind)
+            if shown not in others:
+                others.append(shown)
+    if others:
+        more = len(others) - OTHER_TYPES_NAMED
+        problems.append("method: a sub-agent of another type than the four roles ran: "
+                        + ", ".join(others[:OTHER_TYPES_NAMED])
+                        + (f" and {more} more" if more > 0 else ""))
+    if any(task.get("backgrounded") is not False for task in tasks):
+        problems.append("method: a sub-agent ran in the background")
+    if stream["resultLines"] != 1:
+        problems.append(f"method: the run printed {stream['resultLines']} result lines, not one")
+    off = next((task for task in tasks if not _depth_one(task)), None)
+    if off is not None:
+        depth = off.get("depth")
+        problems.append("method: a sub-agent ran at "
+                        + (f"depth {depth}" if _whole(depth) else "an unknown depth") + ", not 1")
+    families = sorted({_shown(str(governor.family(name))) for name in stream["models"]})
+    own = governor.family(model)
+    if not families:
+        problems.append("method: the run's bill names no model")
+    elif families != [own]:
+        problems.append(f"method: the run's bill names another model family than {model}: "
+                        + ", ".join(f for f in families if f != own))
+    if outcome == "built":
+        ran = {task.get("type") for task in tasks if isinstance(task.get("type"), str)}
+        problems += [f"method: no {role} ran" for role in ("architect", "reviewer")
+                     if role not in ran]
+    return problems
+
+
+def agent_counts(stream) -> dict:
+    """How many sub-agents of each role the run started, for the row (each
+    at most core.AGENTS_MAX)."""
+    tasks = _tasks(stream)
+    return {role: min(sum(1 for task in tasks if task.get("type") == role), core.AGENTS_MAX)
+            for role in core.BUILD_ROLES}
+
+
+def reviewed_last(stream) -> bool:
+    """Whether a reviewer started after the last implementer did (and at
+    all): recorded, and given to the factory's review."""
+    kinds = [task.get("type") for task in _tasks(stream)]
+    if "reviewer" not in kinds:
+        return False
+    last = len(kinds) - 1 - kinds[::-1].index("reviewer")
+    return "implementer" not in kinds[last + 1:]
+
+
+def row_surfaces(surfaces) -> list:
+    """A result's surfaces as the row keeps them: kind, name and status, and
+    why (cut to core.SURFACE_WHY_ROW_MAX) for one left out. The full
+    entries stay in the run folder's build.json."""
+    out = []
+    for surface in surfaces or []:
+        entry = {key: surface[key] for key in ("kind", "name", "status")}
+        if surface["status"] == "left-out":
+            entry["why"] = surface["why"][:core.SURFACE_WHY_ROW_MAX]
+        out.append(entry)
+    return out
+
+
+FIXED_KINDS_MISSING = ("surfaces: a full build must carry an entry for each of "
+                       + ", ".join(core.SURFACE_FIXED_KINDS) + "; missing: {kinds}")
+DOC_NOTE_FILES = ("CLAUDE.md", "AGENTS.md")
+DOC_NOTE_FILE = ("docNotes[{n}].file: must be a CLAUDE.md or AGENTS.md of the repository, by "
+                 "its path from the root")
+
+
+def _surface_problems(result, changed, method) -> list:
+    """The result's surfaces against git (not their shape, which is
+    _surfaces_problems): every path of a `changed` surface is a path the
+    finished diff `changed` (factory_git.changed) touched (a rename's old
+    name too), compared as the disk compares names (store.fold_name), as
+    text, never opened; and a full build answers each of
+    core.SURFACE_FIXED_KINDS."""
+    surfaces = result.get("surfaces") or []
+    touched = {store.fold_name(path) for entry in changed
+               for path in (entry["path"], entry.get("old")) if path}
+    problems = []
+    for n, surface in enumerate(surfaces):
+        if surface["status"] != "changed":
+            continue
+        problems += [f"surfaces[{n}].paths: {store.one_line(path, 200)} is not a path the "
+                     "change touched"
+                     for path in surface.get("paths") or []
+                     if store.fold_name(path) not in touched]
+    if method == "full":
+        have = {surface["kind"] for surface in surfaces}
+        missing = [kind for kind in core.SURFACE_FIXED_KINDS if kind not in have]
+        if missing:
+            problems.append(FIXED_KINDS_MISSING.format(kinds=", ".join(missing)))
+    return problems
+
+
+def _doc_note_problems(result, root, base) -> list:
+    """A result's docNotes against the base: each names a CLAUDE.md or an
+    AGENTS.md (the last part of the path, compared with store.fold_name)
+    that exists at `base`, by a path inside the repository."""
+    wanted = {store.fold_name(name) for name in DOC_NOTE_FILES}
+    problems = []
+    for n, note in enumerate(result.get("docNotes") or []):
+        path = note["file"]
+        try:
+            fgit.check_path(path)
+            named = store.fold_name(posixpath.basename(path)) in wanted
+        except ValueError:
+            named = False
+        if not named:
+            problems.append(DOC_NOTE_FILE.format(n=n))
+        elif not fgit.exists_in(root, base, path):
+            problems.append(f"docNotes[{n}].file: {store.one_line(path, 200)} does not exist "
+                            "at the base")
+    return problems
+
+
+PAPERS = ("spec.md", "plan.md")
+PAPER_MAX = 512 * 1024          # bytes of one of them kept
+
+
+def keep_papers(repo, folder) -> list:
+    """Copies a full build's spec and plan (.factory/spec.md and
+    .factory/plan.md of the held copy `repo`) into the run folder `folder`,
+    for a person who asks what the build decided. Nothing reads them back:
+    the factory's review never sees them. Opened by descriptors with no
+    link followed, regular files only, at most PAPER_MAX bytes of each.
+    Returns the names kept. Never a failure: what cannot be read or written
+    is left out."""
+    kept = []
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    try:
+        top = os.open(os.fspath(repo), flags | os.O_DIRECTORY)
+    except OSError:
+        return kept
+    try:
+        try:
+            inner = os.open(INPUT_COPY[0], flags | os.O_DIRECTORY, dir_fd=top)
+        except OSError:
+            return kept
+        try:
+            for name in PAPERS:
+                try:
+                    fd = os.open(name, flags | os.O_NONBLOCK, dir_fd=inner)
+                except OSError:
+                    continue
+                try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        continue
+                    data = b""
+                    while len(data) < PAPER_MAX:
+                        chunk = os.read(fd, PAPER_MAX - len(data))
+                        if not chunk:
+                            break
+                        data += chunk
+                    (Path(folder) / name).write_bytes(data)
+                    kept.append(name)
+                except OSError:
+                    continue
+                finally:
+                    os.close(fd)
+        finally:
+            os.close(inner)
+    finally:
+        os.close(top)
+    return kept
+
+
 def build_validate(result, item, ctx) -> list:
     """Problems with a build's result. The branch and the base are read
-    from the run folder's input.json, never from the work folder. For
-    `built`, in this order: the attempt's folder (named by meta.json's
+    from the run folder's input.json, never from the work folder.
+
+    First of all, for `built` and `blocked` alike, the run's own record is
+    held against the item's method (stream_problems, from ctx["stream"]): a
+    full build in which another type of sub-agent ran, one ran in the
+    background or inside another, a second model was billed, or (for
+    `built`) no architect or no reviewer ran, and a direct build that
+    started any, is thrown away before anything is collected. The method is
+    the config's for the row the run was started for (method_of), the same
+    the spec was built from. Later, on the kept commit: every path of a
+    `changed` surface is a path the change touched, a full build answers
+    each fixed kind (_surface_problems), and each doc note names a CLAUDE.md
+    or AGENTS.md that exists at the base (_doc_note_problems). A full
+    build's spec and plan are copied into the run folder (keep_papers).
+
+    For `built`, in this order: the attempt's folder (named by meta.json's
     token, which no profile can write) is moved where no profile ever named
     (factory_workspace.hold), and everything after reads it there, so a
     process the build left behind cannot reach it by a path (a write through
@@ -2270,6 +2516,11 @@ def build_validate(result, item, ctx) -> list:
     copy (verify checks out the branch from the main repository, and a
     return to build makes a new attempt)."""
     problems = _result_problems(result)
+    if problems:
+        return problems
+    limits = ctx["cfg"]["stages"]["build"]["byComplexity"][level(item, ctx["cfg"])]
+    problems = stream_problems(ctx.get("stream"), limits["model"], limits["method"],
+                               result["outcome"])
     if problems or result["outcome"] == "blocked":
         return problems
     backlog, root, cfg = ctx["backlog_path"], ctx["root"], ctx["cfg"]
@@ -2303,6 +2554,9 @@ def _validate_held(result, item, ctx, branch, base, repo) -> list:
     """build_validate's checks from the held clone `repo` on."""
     problems = []
     backlog, root, cfg = ctx["backlog_path"], ctx["root"], ctx["cfg"]
+    method = method_of(item, cfg)
+    if method == "full":
+        keep_papers(repo, store.runs_dir(backlog) / ctx["run"])
     problem = clone_history_problem(backlog, item["id"], repo)
     if problem is not None:
         return [problem]
@@ -2362,6 +2616,11 @@ def _validate_held(result, item, ctx, branch, base, repo) -> list:
     long = [path for path in tests if len(path) > core.PATH_MAX]
     if long:
         problems.append(TEST_PATH_LONG.format(names=_named(long)))
+    problems += _surface_problems(result, changed, method)
+    try:
+        problems += _doc_note_problems(result, root, base)
+    except fgit.GitError as e:
+        problems.append(f"docNotes: the base could not be read: {e.text or e.kind}")
     if problems:
         return problems
     denials = ctx.get("denials") or []
@@ -2372,6 +2631,13 @@ def _validate_held(result, item, ctx, branch, base, repo) -> list:
              "door": _door(changed, cfg),
              "testsChanged": tests[:core.TESTS_CHANGED_MAX],
              "triedToPush": tried_to_push(denials), "denials": len(denials)}
+    facts["method"] = method
+    if method == "full":
+        facts["agents"] = agent_counts(ctx.get("stream"))
+        facts["reviewedLast"] = reviewed_last(ctx.get("stream"))
+    for key in ("surfaces", "docNotes"):
+        if result.get(key):
+            facts[key] = copy.deepcopy(result[key])
     store.write_json(store.runs_dir(backlog) / ctx["run"] / FACTS_FILE, facts)
     return []
 
@@ -2382,7 +2648,12 @@ def build_next(item, result, ctx) -> dict:
     """The item's next stage from a result that passed build_validate. Runs
     inside core.write_lock: no git and no slow work. It reads only the
     run's build.json (what validate found), from the run folder ctx["run"]
-    names."""
+    names.
+
+    The record says the method, and for a full build the sub-agents the
+    run's record showed and whether a reviewer came last (from build.json);
+    the result's surfaces as the row keeps them (row_surfaces) and its doc
+    notes. Any of these moves the file to schema version 6 (core)."""
     now, cfg, run = ctx["now"], ctx["cfg"], ctx["run"]
     complexity = level(item, cfg)
     model = cfg["stages"]["build"]["byComplexity"][complexity]["model"]
@@ -2410,12 +2681,21 @@ def build_next(item, result, ctx) -> dict:
             record[key] = copy.deepcopy(result[key])
     record.update({key: copy.deepcopy(facts[key])
                    for key in ("door", "testsChanged", "triedToPush", "denials")})
+    method = facts.get("method") if facts.get("method") in core.BUILD_METHODS else "direct"
+    record["method"] = method
+    for key in ("agents", "reviewedLast"):
+        if key in facts:
+            record[key] = copy.deepcopy(facts[key])
+    if result.get("surfaces"):
+        record["surfaces"] = row_surfaces(result["surfaces"])
+    if result.get("docNotes"):
+        record["docNotes"] = copy.deepcopy(result["docNotes"])
     return {"stage": "verify",
             "factory": {"build": record, "verify": None, "reviewed": None},
             "events": [["built", {"run": run, "head": facts["head"], "files": facts["files"],
                                   "lines": facts["lines"], "door": facts["door"],
                                   "testsChanged": len(facts["testsChanged"]),
-                                  "triedToPush": facts["triedToPush"]}]]}
+                                  "triedToPush": facts["triedToPush"], "method": method}]]}
 
 
 # ---------------------------------------------------------- going back ----

@@ -228,14 +228,13 @@ A handler is a dict of three callables and some optional keys:
               sub-agents as "stream" (_stream_facts). A spec or limit that
               does not take it raises, a failed attempt like any other.
               "data" is a deep copy of the backlog as the engine holds it
-              then (as the run was
-              chosen, for spec, input and validate; as loaded for the write,
-              for next), "root" is the project root and "run" the run id (for
-              spec and input, of the run about to start). "now" is when the
-              work was chosen for spec and limit, and the run's start for
-              input (taken again after a prepare). next runs inside
-              core.write_lock: it must not take the lock, run git or do slow
-              work.
+              then (as the run was chosen, for spec, input and validate; as
+              loaded for the write, for next), "root" is the project root
+              and "run" the run id (for spec and input, of the run about to
+              start). "now" is when the work was chosen for spec and limit,
+              and the run's start for input (taken again after a prepare).
+              next runs inside core.write_lock: it must not take the lock,
+              run git or do slow work.
 """
 JOBS: dict = factory_stages.JOBS       # see factory_jobs for a job's shape
 JOB_STATE_KEYS = factory_jobs.JOB_STATE_KEYS
@@ -1645,8 +1644,8 @@ def _begin(path, cfg, state, clock, work, now):
         folder = Path(work["resultPath"]).parent
         if why is None:
             # Made only now, so a refused tick leaves no empty folder and no
-            # input behind. An input or settings file that cannot be written
-            # fails the tick.
+            # input behind. An input, settings or roles file that cannot be
+            # written fails the tick.
             folder.mkdir(parents=True, exist_ok=True)
             if payload is not None:
                 store.write_json(folder / "input.json", payload)
