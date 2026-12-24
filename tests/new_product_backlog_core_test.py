@@ -82,8 +82,8 @@ class ValidateShapeTest(unittest.TestCase):
         self.assertEqual(core.validate(self._data(_valid_item("BL-001"))), [])
 
     def test_bad_schema_version(self):
-        problems = core.validate({"schemaVersion": 7, "items": []})
-        self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5 or 6", problems)
+        problems = core.validate({"schemaVersion": 8, "items": []})
+        self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6 or 7", problems)
 
     def test_missing_required_field(self):
         item = _valid_item("BL-001")

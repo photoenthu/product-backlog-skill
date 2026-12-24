@@ -343,8 +343,10 @@ def _pull_notes(pull: dict) -> list:
 
 def _pull_line(pull: dict, cfg: dict) -> str:
     """One pull request for `factory prs`: its id, name, number (or that it
-    is not pushed), who merges it and why in words, and the results of the
-    verification and the review. Every text through _shown."""
+    is not pushed), who merges it and why in words (factory_merge.pull_words:
+    the sentences the tab is sent, so a failed check comes with its checks'
+    names), and the results of the verification and the review. Every text
+    through _shown."""
     import factory_intake
     import factory_merge
     import factory_store
@@ -358,7 +360,7 @@ def _pull_line(pull: dict, cfg: dict) -> str:
     else:
         where = " ".join(x for x in (number, str(state)) if x)
     if pull.get("who") != "factory":
-        words = [factory_merge.reason_words(reason) for reason in pull.get("why") or []]
+        words = [words for _, words in factory_merge.pull_words(pull)]
         who = "you merge it" + (": " + "; ".join(words) if words else "")
     elif factory_intake.factory_moves(pull, factory_store.stage_mode(cfg, "build")):
         who = "the factory merges it"

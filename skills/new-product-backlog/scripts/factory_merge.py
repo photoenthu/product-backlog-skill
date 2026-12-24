@@ -4,7 +4,10 @@
 For each item at `merge` the tick's own step (tick_step) pushes the
 reviewed commit to the item's factory/ branch, opens or updates its pull
 request with `gh`, watches it, and merges it only when every gate passes.
-Otherwise the pull request is the operator's, and the row says why.
+Otherwise the pull request is the operator's, and the row says why. A check
+that failed on GitHub is such a reason (checks-failed) and never a return to
+build: the failure may have nothing to do with the code (a preview deploy,
+for one), and a rebuild cannot fix that. Only a conflict goes back by itself.
 
   gates       a pure function of the row and the config, in the order of
               core.PR_REASONS. A gate that cannot be evaluated (a record
@@ -128,6 +131,8 @@ GH_STATES = ("OPEN", "CLOSED", "MERGED")
 MERGEABLE = ("MERGEABLE", "CONFLICTING", "UNKNOWN")
 # statusCheckRollup, by allow-list: anything else is `unknown`, which never merges.
 PASSED_CONCLUSIONS = ("SUCCESS", "NEUTRAL", "SKIPPED")
+# A failed check makes the pull request the operator's (checks-failed) for
+# as long as it reads failed. It sends nothing back to build.
 FAILED_CONCLUSIONS = ("FAILURE", "TIMED_OUT", "STARTUP_FAILURE")
 # A run cancelled (by a newer push, by hand) or waiting for an approval says
 # nothing of the change yet: waited for, as pending, until the watch limit.
@@ -995,7 +1000,9 @@ def pulls(data, cfg) -> list:
     "urlRefused" (true when the row holds an address that was
     not sent), "branch", "who", "why" (the
     row's reasons, as they are), "whyWords" (one sentence per reason, in
-    the same order: reason_words, so the tab keeps no table of its own),
+    the same order: reason_words, and after checks-failed the names of the
+    checks that failed, failed_words, so the tab keeps no table of its own
+    and reads no record),
     "takenOver" (true or false, from the record), "verify" (passed when the
     verification of the built commit passed, else failed), "baseTests",
     "review" (the verdict or None), "withheld" (true when the review was not
@@ -1032,7 +1039,7 @@ def pulls(data, cfg) -> list:
             "state": state, "number": pr.get("number"), "url": url if checked else None,
             "urlRefused": bool(url) and not checked,
             "branch": pr.get("branch") or ws.branch_name(row), "who": pr.get("who"),
-            "why": why, "whyWords": [reason_words(reason) for reason in why],
+            "why": why, "whyWords": _why_words(why, pr),
             "takenOver": pr.get("takenOver") is True,
             "verify": "passed" if passed else "failed",
             "baseTests": verified.get("baseTests"), "review": reviewed.get("verdict"),
@@ -1090,6 +1097,7 @@ REASON_WORDS = {
     "tip-moved": "its branch is not at the reviewed commit",
     "branch-exists": "a branch of that name is already on GitHub",
     "base-moved": "the base branch moved since the build",
+    "checks-failed": "a check failed on GitHub",
     "checks-missing": "a workflow exists but no checks reported",
     "checks-unknown": "a check reported a result the factory does not know",
     "checks-timeout": "the checks did not finish in time",
@@ -1102,6 +1110,64 @@ REASON_WORDS = {
 def reason_words(reason) -> str:
     """A reason in words; one this release does not know, as it is."""
     return REASON_WORDS.get(reason, str(reason))
+
+
+FAILED_SHOWN = 3                # failed checks named after the words, then "and N more"
+FAILED_NAME_SHOWN = 50          # characters of one check's name there
+FAILED_CUT = "..."
+
+
+def failed_words(pr) -> str:
+    """The words for checks-failed on the pull-request record `pr`: "a
+    check failed on GitHub", and after a colon the names of the checks that
+    failed as the last view recorded them (pr.seen.failed), at most
+    FAILED_SHOWN of them, each one plain line of at most FAILED_NAME_SHOWN
+    characters, then "and N more". With no usable name, the words alone.
+
+    Why the names: which check failed is what tells the operator whether
+    the code is at fault or something outside it. Why so few and so short:
+    the sentence must fit what Telegram keeps of a reason
+    (factory_notify.REASON_MAX; a test holds it). A name is GitHub's text,
+    and a row can arrive with a pull, so each goes through store.one_line
+    again here; a ";" becomes a "," because the command line joins a pull
+    request's reasons with "; "."""
+    words = REASON_WORDS["checks-failed"]
+    seen = pr.get("seen") if isinstance(pr, dict) else None
+    failed = seen.get("failed") if isinstance(seen, dict) else None
+    names = []
+    for entry in failed if isinstance(failed, list) else []:
+        name = store.one_line(entry, core.CHECK_NAME_MAX).replace(";", ",")
+        if len(name) > FAILED_NAME_SHOWN:
+            name = name[:FAILED_NAME_SHOWN - len(FAILED_CUT)].rstrip() + FAILED_CUT
+        if name:
+            names.append(name)
+    if not names:
+        return words
+    more = len(names) - FAILED_SHOWN
+    said = ", ".join(names[:FAILED_SHOWN]) + (f" and {more} more" if more > 0 else "")
+    return f"{words}: {said}"
+
+
+def _why_words(why, pr) -> list:
+    """One sentence per reason of `why`, in its order, for the record `pr`."""
+    return [failed_words(pr) if reason == "checks-failed" else reason_words(reason)
+            for reason in why]
+
+
+def pull_words(pull) -> list:
+    """[(reason, words)] for one entry of pulls, in the entry's order: the
+    words pulls sent (whyWords), which name the failed checks. An entry
+    without one text per reason (made by hand, or by another release) gets
+    each reason's own words. The command line and Telegram read this, so
+    they say what the tab says."""
+    why = pull.get("why") if isinstance(pull, dict) else None
+    if not isinstance(why, list):
+        return []
+    words = pull.get("whyWords")
+    if not (isinstance(words, list) and len(words) == len(why)
+            and all(isinstance(text, str) for text in words)):
+        words = [reason_words(reason) for reason in why]
+    return list(zip(why, words))
 
 
 # --------------------------------------------------------- watching one ----
@@ -1265,10 +1331,11 @@ def _watched(item, cfg, seen, now, pr) -> dict:
     pushed head is not the built one, `base-moved` when the base's tip on
     the remote (seen["baseTip"]) or the base GitHub recorded at the last
     push (seen["baseOid"]) is not the commit the build started from, or the
-    pull request's base is not git.branch, and past
-    merge.checksWaitMinutes `checks-missing`, `checks-unknown` or
-    `checks-timeout`), and in merge mode report whether the launcher would
-    merge it now."""
+    pull request's base is not git.branch, `checks-failed` while a check
+    reads failed (at once, and gone when the same head's checks pass: it is
+    not in STICKY), and past merge.checksWaitMinutes `checks-missing`,
+    `checks-unknown` or `checks-timeout`), and in merge mode report whether
+    the launcher would merge it now."""
     now = _second(now)
     obj = _obj(item)
     built = _rec(obj, "build")
@@ -1285,6 +1352,11 @@ def _watched(item, cfg, seen, now, pr) -> dict:
     if not (_commit(base) and seen.get("baseTip") == base and seen.get("baseOid") == base
             and pr.get("base") == cfg["git"]["branch"]):
         why.append("base-moved")        # the tree GitHub would merge was never verified
+    if seen["checks"] == "failed":
+        # The operator's, and nothing more: no return to build, no attempt.
+        # A check can fail for a reason no rebuild can fix (2026-12-24: a
+        # preview deploy failed outside the code, and a full rebuild began).
+        why.append("checks-failed")
     waiting = {"pending": "checks-timeout", "unknown": "checks-unknown"}.get(seen["checks"])
     if seen["checks"] == "none" and not _no_checks(seen):
         waiting = "checks-missing"      # a workflow that has not reported
@@ -1330,14 +1402,22 @@ def decide(item, cfg, seen, now) -> dict:
     the head GitHub merged, else by the operator; {"do": "park", "reason"}
     closed; another head, another base, another repository or a draft:
     taken over, a note, and from then on nothing but the first two rows;
-    {"do": "back", "evidence"} a conflict or a failed check, with
-    `conflict` True for a conflict, whose return is counted apart
-    (factory_build.back); nothing while
+    {"do": "back", "evidence", "conflict": True} a conflict, whose return
+    is counted apart (factory_build.back) and is the only return decide
+    gives; nothing while
     a merge asked in this tick (pr.mergeAsked at `now` or later) stands,
     and an older one is cleared; {"do": "merge", "pr": <the record to save
     with the intent>} when no reason stands and _ready; else {"do": "note",
     "pr": <the new record>}, or {"do": "nothing"} when the record would not
-    change. Times are compared to the whole second (_second)."""
+    change. Times are compared to the whole second (_second).
+
+    A failed check is never a return: it is a reason on the record
+    (_watched adds checks-failed), so the pull request is the operator's
+    while the check reads failed, and the item, its records, its counts and
+    its branch stay as they are. Why: a check can fail for a reason outside
+    the code, and a rebuild that cannot fix it costs a whole build each
+    time. The operator sends it back with a note when the code is at
+    fault (send_back)."""
     now = _second(now)
     pr = _rec(_obj(item), "pr")
     asked, asked_at = _reading(pr.get("mergeAsked"))
@@ -1357,9 +1437,6 @@ def decide(item, cfg, seen, now) -> dict:
     if seen["mergeable"] == "CONFLICTING":
         return {"do": "back", "evidence": build.conflict_evidence(cfg["git"]["branch"]),
                 "conflict": True}
-    if seen["checks"] == "failed":
-        return {"do": "back",
-                "evidence": "these checks failed: " + (", ".join(seen["failed"]) or "a check")}
     if asked is not None and asked_at >= now:
         return {"do": "nothing"}        # asked in this tick: its answer comes on the next
     current = {k: v for k, v in pr.items() if k != "mergeAsked"}   # an older intent: cleared

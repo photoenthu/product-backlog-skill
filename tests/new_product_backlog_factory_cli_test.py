@@ -1868,6 +1868,26 @@ class FactoryPrsCliTest(_Rows):
             "changed outside the factory  verification failed (the tests it changed fail as "
             "they were before), no review"])
 
+    SEEN_FAILED = {"mergeable": "MERGEABLE", "checks": "failed",
+                   "failed": ["deploy / preview"]}
+
+    def test_a_failed_check_is_named_in_its_line(self):
+        self.put("Add the guide", merge_object(
+            pr=open_record(who="operator", why=["mode", "checks-failed"],
+                           seen=self.SEEN_FAILED)))
+        # The reason needs schema version 7, and the file loads at it.
+        self.assertEqual(json.loads(self.path.read_text())["schemaVersion"], 7)
+        self.assertEqual(self.ok("prs").splitlines(), [
+            "BL-001  Add the guide  #5  you merge it: merge mode is not on; a check failed on "
+            "GitHub: deploy / preview  verification passed, review passed"])
+        shown = json.loads(self.ok("prs", "--json"))["prs"][0]
+        self.assertEqual((shown["who"], shown["why"], shown["whyWords"]),
+                         ("operator", ["mode", "checks-failed"],
+                          ["merge mode is not on",
+                           "a check failed on GitHub: deploy / preview"]))
+        self.assertIn("prs: 1 waiting on you, 0 the factory will merge",
+                      backlog._factory_lines(factory.status(self.path)))
+
     def test_a_pull_request_of_the_factorys_that_waits_for_a_push(self):
         # Local, the factory's to merge, while build is off: nothing pushes it.
         self.put("Add the guide", merge_object(pr={"state": "local", "since": AT_MERGE,
@@ -2012,6 +2032,25 @@ class PullRequestWordingTest(unittest.TestCase):
                      "takenOver": False, "verify": "passed", "baseTests": None, "review": "pass",
                      "withheld": False}, **over)
         return backlog._pull_line(pull, json.loads(json.dumps(factory_store.DEFAULT_CONFIG)))
+
+    def test_the_reasons_are_the_words_the_tab_is_sent(self):
+        # pulls sends one sentence per reason (whyWords), a failed check's
+        # with the checks' names; the tab joins them with "; " and so does
+        # the command line, so both say one thing.
+        words = ["merge mode is not on", "a check failed on GitHub: deploy / preview"]
+        said = self.line(why=["mode", "checks-failed"], whyWords=words).split("  ")[3]
+        self.assertEqual(said, "you merge it: " + "; ".join(words))
+        self.assertIn('whyText: words.join("; ")', self.block())
+        self.assertIn("p.whyWords.filter(isText)", self.block())
+        # An entry without the words: each reason's own.
+        bare = self.line(why=["mode", "checks-failed"], whyWords=None).split("  ")[3]
+        self.assertEqual(bare, "you merge it: merge mode is not on; a check failed on GitHub")
+        # The names are GitHub's text: one plain line, whatever the entry holds.
+        hostile = self.line(why=["checks-failed"],
+                            whyWords=["a check failed on GitHub: a\x1b[2J\nBL-999  forged"])
+        for bad in ("\x1b", "\n"):
+            self.assertNotIn(bad, hostile)
+        self.assertEqual(len(hostile.split("  ")), 5)
 
     def test_the_withheld_sentence_is_the_tabs(self):
         said = self.line(withheld=True).split("verification passed, ")[1]

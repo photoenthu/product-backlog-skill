@@ -32,10 +32,10 @@ class FactoryRowTest(unittest.TestCase):
         self.assertEqual(core.validate({"schemaVersion": 2, "items": []}), [])
 
     def test_unknown_version_is_a_problem(self):
-        for version in (0, 7, "5", None):
+        for version in (0, 8, "5", None):
             problems = core.validate({"schemaVersion": version, "items": []})
-            self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5 or 6", problems)
-        for version in (3, 4, 5, 6):
+            self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6 or 7", problems)
+        for version in (3, 4, 5, 6, 7):
             self.assertEqual(core.validate({"schemaVersion": version, "items": []}), [])
 
     def test_a_factory_object_needs_version_2(self):
@@ -124,7 +124,7 @@ class FrontHalfRecordsTest(unittest.TestCase):
         self.assertEqual(core.TASK_TYPES, ("docs", "test", "chore", "bugfix", "feature",
                                            "refactor", "performance", "ui"))
         self.assertEqual(core.COMPLEXITIES, ("simple", "moderate", "complex"))
-        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6))
+        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7))
         self.assertEqual(core.FRONT_HALF_SCHEMA_VERSION, 3)
         for k in core.FACTORY_RECORD_KEYS:
             self.assertIn(k, core.FACTORY_OPTIONAL)
@@ -566,8 +566,9 @@ class ExecutionRecordsTest(unittest.TestCase):
         self.assertEqual(core.PR_REASONS,
                          ("mode", "route", "class", "door", "tests-changed", "escalated",
                           "tried-to-push", "size", "verify", "review", "tip-moved",
-                          "branch-exists", "repo-changed", "base-moved", "checks-missing",
-                          "checks-unknown", "checks-timeout", "taken-over", "refused"))
+                          "branch-exists", "repo-changed", "base-moved", "checks-failed",
+                          "checks-missing", "checks-unknown", "checks-timeout", "taken-over",
+                          "refused"))
         self.assertEqual(core.REWORK_FROM, ("verify", "review", "merge", "operator"))
         self.assertEqual(core.CHECK_STATES, ("none", "pending", "passed", "failed",
                                              "unknown"))
@@ -662,7 +663,10 @@ class ExecutionRecordsTest(unittest.TestCase):
                         findings=[{"severity": "should", "file": "f" * 300, "line": 0,
                                    "text": "t" * 500}] * 20,
                         withheld=["w" * 200] * 10)
-        pr = dict(PR, url="u" * 300, why=list(core.PR_REASONS),
+        # Every reason an older plugin knows: checks-failed needs version 7
+        # (ChecksFailedVersionTest).
+        pr = dict(PR, url="u" * 300,
+                  why=[reason for reason in core.PR_REASONS if reason != "checks-failed"],
                   base="b" * 120,
                   seen={"mergeable": "UNKNOWN", "checks": "unknown",
                         "failed": ["f" * 100] * 10, "unknown": ["u" * 100] * 10})
@@ -858,7 +862,7 @@ class MethodRecordsTest(unittest.TestCase):
 
     def test_vocabulary_and_limits(self):
         self.assertEqual(core.METHOD_SCHEMA_VERSION, 6)
-        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6))
+        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7))
         self.assertEqual(core.BUILD_METHODS, ("direct", "full"))
         self.assertEqual(core.BUILD_ROLES, ("explorer", "architect", "implementer", "reviewer"))
         self.assertEqual(core.SURFACE_KINDS,
@@ -954,6 +958,82 @@ class MethodRecordsTest(unittest.TestCase):
         self.assertIn("factory.build.surfaces[0].why: is only for a surface that is left-out",
                       self.refused("build", dict(BUILD, surfaces=[
                           dict(METHOD["surfaces"][0], why="No.")])))
+
+
+NEEDS_5 = ("schemaVersion: must be 5 when a factory object has build, verify, reviewed, pr "
+           "or rework")
+NEEDS_7 = "schemaVersion: must be 7 when a pull request record's why has checks-failed"
+
+
+class ChecksFailedVersionTest(unittest.TestCase):
+    """A pull request record whose `why` holds checks-failed needs schema
+    version 7: a plugin older than 0.18.1 does not know the reason, and must
+    report an unsupported version, not a damaged file."""
+    set = DecisionRecordsTest.set
+    refused = DecisionRecordsTest.refused
+
+    def test_the_version(self):
+        self.assertEqual(core.CHECKS_FAILED_SCHEMA_VERSION, 7)
+        self.assertEqual(core.SCHEMA_VERSIONS[-1], 7)
+        at = core.PR_REASONS.index("checks-failed")
+        self.assertEqual(core.PR_REASONS[at - 1:at + 2],
+                         ("base-moved", "checks-failed", "checks-missing"))
+
+    def test_the_reason_moves_the_file_to_version_7(self):
+        for why in (["checks-failed"], ["mode", "checks-failed"],
+                    ["base-moved", "checks-failed", "refused"], list(core.PR_REASONS)):
+            with self.subTest(why=why):
+                data = self.set(pr=dict(PR, why=why))
+                self.assertEqual(data["schemaVersion"], 7)
+                self.assertEqual(core.validate(data), [])
+                for older in (1, 2, 3, 4, 5, 6):
+                    data["schemaVersion"] = older
+                    self.assertIn(NEEDS_7, core.validate(data), older)
+        # With the build method's keys beside it: still 7, the higher of the two.
+        data = self.set(build=dict(BUILD, **METHOD), pr=dict(PR, why=["checks-failed"]))
+        self.assertEqual(data["schemaVersion"], 7)
+        self.assertEqual(core.validate(data), [])
+
+    def test_without_the_reason_nothing_moves(self):
+        self.assertEqual(self.set(pr=dict(PR))["schemaVersion"], 5)
+        self.assertEqual(self.set(pr=dict(PR, why=[]))["schemaVersion"], 5)
+        # A failed check seen is not the reason: 0.18.0 wrote seen.checks "failed" too.
+        seen = {"mergeable": "MERGEABLE", "checks": "failed", "failed": ["lint"]}
+        self.assertEqual(self.set(pr=dict(PR, why=["mode"], seen=seen))["schemaVersion"], 5)
+        self.assertEqual(self.set(build=dict(BUILD, **METHOD), pr=dict(PR))["schemaVersion"], 6)
+        # A why of the wrong kind is refused for itself, and asks for no version.
+        for bad in ("checks-failed", [["checks-failed"]], None, 7):
+            with self.subTest(why=bad):
+                self.assertNotIn(NEEDS_7, self.refused("pr", dict(PR, why=bad)))
+
+    def test_a_version_is_never_lowered(self):
+        data = self.set(pr=dict(PR, why=["checks-failed"]))
+        core.set_factory(data, "BL-001", dict(F, pr=dict(PR, why=[])))    # the check passed
+        self.assertEqual(data["schemaVersion"], 7)
+        self.assertEqual(core.validate(data), [])
+        core.set_factory(data, "BL-001", None)
+        self.assertEqual(data["schemaVersion"], 7)
+        self.assertEqual(core.validate(data), [])
+
+    def test_the_older_versions_ask_for_what_they_asked_before(self):
+        # validate counts its older checks from the end of SCHEMA_VERSIONS:
+        # a seventh version must not move what versions 5 and 6 ask.
+        plain = self.set(pr=dict(PR, why=["mode"]))                 # needs 5, no more
+        for version, wanted in ((4, [NEEDS_5]), (5, []), (6, []), (7, [])):
+            with self.subTest(needs=5, version=version):
+                plain["schemaVersion"] = version
+                self.assertEqual(core.validate(plain), wanted)
+        method = self.set(build=dict(BUILD, **METHOD))             # needs 6, no more
+        for version, wanted in ((4, [NEEDS_5, NEEDS_6]), (5, [NEEDS_6]), (6, []), (7, [])):
+            with self.subTest(needs=6, version=version):
+                method["schemaVersion"] = version
+                self.assertEqual(core.validate(method), wanted)
+        failed = self.set(pr=dict(PR, why=["checks-failed"]))       # needs 7
+        for version, wanted in ((4, [NEEDS_5, NEEDS_7]), (5, [NEEDS_7]), (6, [NEEDS_7]),
+                                (7, [])):
+            with self.subTest(needs=7, version=version):
+                failed["schemaVersion"] = version
+                self.assertEqual(core.validate(failed), wanted)
 
 
 if __name__ == "__main__":

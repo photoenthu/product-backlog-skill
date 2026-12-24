@@ -1653,6 +1653,15 @@ assert.deepEqual(prRow({}), {
 assert.equal(prRow({ whyWords: undefined }).whyText, "mode; door; tests-changed");
 assert.equal(prRow({ whyWords: "x" }).whyText, "mode; door; tests-changed");
 assert.equal(prRow({ why: [], whyWords: [] }).whyText, "");
+// A check that failed on GitHub: the server's sentence names the checks, and
+// the tab adds nothing of its own. The pull request is the operator's.
+const failedCheck = prRow({ why: ["mode", "checks-failed"],
+  whyWords: ["merge mode is not on", "a check failed on GitHub: deploy / preview"] });
+assert.equal(failedCheck.whyText, "merge mode is not on; a check failed on GitHub: deploy / preview");
+assert.deepEqual([failedCheck.action, failedCheck.needsYou, failedCheck.whoText, failedCheck.canSendBack],
+  ["merge", true, "You merge it.", true]);
+// The factory's until the check failed: who is the operator now, in any build mode.
+assert.equal(prRow({ why: ["checks-failed"], whyWords: ["a check failed on GitHub: ci"] }, "on").action, "merge");
 // Not pushed and pushable: the push action, no link, in any build mode.
 const local = { state: "local", number: null, url: null, who: "factory", why: [], whyWords: [],
                 canPush: true };

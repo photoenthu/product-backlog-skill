@@ -1676,6 +1676,16 @@ def opened_pr(**over):
     return pr
 
 
+FAILED_SEEN = {"mergeable": "MERGEABLE", "checks": "failed", "failed": ["deploy / preview"]}
+CHECK_WORDS = "a check failed on GitHub: deploy / preview"
+
+
+def failed_pr(*before, **over):
+    """An open record whose check failed: `before` are the reasons it had."""
+    return opened_pr(**dict({"why": list(before) + ["checks-failed"], "seen": dict(FAILED_SEEN)},
+                            **over))
+
+
 def exec_config(build="on", merge="off", **notify_over):
     cfg = config(**notify_over)
     cfg["stages"]["build"]["mode"] = build
@@ -1722,6 +1732,54 @@ class PullRequestAlertTest(unittest.TestCase):
             "outside the factory."))
         minimal = pr_alerts([row], exec_config(detail="minimal"))
         self.assertEqual(minimal, {self.KEY: "A pull request is waiting on BL-001."})
+
+    FAILED_KEY = KEY + ":checks-failed"
+
+    def test_a_failed_check_is_named_under_a_key_of_its_own(self):
+        # Whoever merged it before: the operator's by its mode, or the factory's.
+        for before, merge_mode in ((("mode",), "off"), ((), "on")):
+            with self.subTest(before=before):
+                row = at_merge(pr=failed_pr(*before))
+                cfg = exec_config(merge=merge_mode)
+                self.assertEqual(pr_alerts([row], cfg), {
+                    self.FAILED_KEY: "proj: BL-001 Add the guide is open and needs a look: "
+                                     f"{CHECK_WORDS}.\n{PR_URL}"})
+                self.assertEqual(pr_alerts([row], exec_config(merge=merge_mode,
+                                                              detail="minimal")),
+                                 {self.FAILED_KEY: "A check failed on the pull request of "
+                                                   "BL-001."})
+        self.assertEqual(notify._alert_item(self.FAILED_KEY), "BL-001")
+        self.assertTrue(self.FAILED_KEY.startswith(notify.MARKED_AFTER_QUIET))
+
+    def test_the_failed_check_is_what_is_said_beside_an_earlier_reason(self):
+        # The key says a check failed, so the text does: not the reason the
+        # record already had, which was said before.
+        row = at_merge(pr=failed_pr("mode", "escalated", "base-moved"))
+        self.assertEqual(pr_alerts([row])[self.FAILED_KEY].split("\n")[0],
+                         f"proj: BL-001 Add the guide is open and needs a look: {CHECK_WORDS}.")
+
+    def test_a_failed_checks_name_is_githubs_text(self):
+        names = ["deploy\nhttps://evil.example/x", "b\u202e /Users/someone/secret/plan.md",
+                 "c```"]
+        row = at_merge(pr=failed_pr("mode", seen=dict(FAILED_SEEN, failed=names)))
+        text = pr_alerts([row])[self.FAILED_KEY]
+        lines = text.split("\n")
+        self.assertEqual((len(lines), lines[1]), (2, PR_URL))
+        self.assertTrue(lines[0].startswith(
+            "proj: BL-001 Add the guide is open and needs a look: a check failed on GitHub: "))
+        for word in ("\u202e", "```", "someone", "https://evil"):
+            self.assertNotIn(word, lines[0])
+        # No name on the record: the words alone, under the same key.
+        bare = at_merge(pr=failed_pr("mode", seen=dict(FAILED_SEEN, failed=[])))
+        self.assertEqual(pr_alerts([bare])[self.FAILED_KEY].split("\n")[0],
+                         "proj: BL-001 Add the guide is open and needs a look: a check failed "
+                         "on GitHub.")
+
+    def test_a_local_record_never_takes_the_failed_checks_key(self):
+        # A hand edit, or a row that arrived with a pull: nothing was read
+        # from GitHub for a record that is not pushed.
+        row = at_merge(pr=local_pr(why=["mode", "checks-failed"]))
+        self.assertEqual(list(pr_alerts([row], exec_config(build="report"))), [self.KEY])
 
     def test_one_not_pushed_waits_for_you_to_push_it(self):
         row = at_merge()
@@ -1877,6 +1935,58 @@ class PullRequestPlanTest(unittest.TestCase):
                                  [{"do": "forget", "key": self.KEY, "kind": "alert",
                                    "text": None}])
 
+    FAILED_KEY = PullRequestAlertTest.FAILED_KEY
+
+    def keys(self, actions):
+        return [(a["do"], a["key"]) for a in actions]
+
+    def test_a_failed_check_on_the_factorys_pull_request_is_said_once(self):
+        cfg = exec_config(merge="on", digest={"at": "23:00", "tz": "UTC"})
+        mine = at_merge(pr=opened_pr(who="factory", why=[]))
+        self.assertEqual(self.run_plan([mine], cfg=cfg), [])
+        failed = at_merge(pr=failed_pr())
+        [action] = self.run_plan([failed], cfg=cfg)
+        self.assertEqual((action["do"], action["kind"], action["key"], action["item"],
+                          action["buttons"]),
+                         ("send", "alert", self.FAILED_KEY, "BL-001", None))
+        self.assertEqual(action["text"].split("\n")[0],
+                         f"proj: BL-001 Add the guide is open and needs a look: {CHECK_WORDS}.")
+        said = self.notified(alerts={self.FAILED_KEY: RAISED})
+        self.assertEqual(self.run_plan([failed], said, cfg=cfg), [])
+        # Another check's name on the same record is the same state of it.
+        other = at_merge(pr=failed_pr(seen=dict(FAILED_SEEN, failed=["ci / tests", "lint"])))
+        self.assertEqual(self.run_plan([other], said, cfg=cfg), [])
+        # The check passes: the factory's again, and nothing more is said.
+        self.assertEqual(self.run_plan([mine], said, cfg=cfg),
+                         [{"do": "forget", "key": self.FAILED_KEY, "kind": "alert",
+                           "text": None}])
+
+    def test_a_failed_check_is_said_for_a_pull_request_already_said_to_be_ready(self):
+        # A why that changes keeps the record's since, so its key: without a
+        # key of its own the failed check was never said for a pull request
+        # the operator had been told was ready to merge.
+        ready = at_merge(pr=opened_pr())
+        said = self.notified(alerts={self.KEY: RAISED})
+        self.assertEqual(self.run_plan([ready], said), [])
+        failed = at_merge(pr=failed_pr("mode"))
+        actions = self.run_plan([failed], said)
+        self.assertEqual(self.keys(actions), [("forget", self.KEY), ("send", self.FAILED_KEY)])
+        self.assertIn(CHECK_WORDS, actions[1]["text"])
+        told = self.notified(alerts={self.FAILED_KEY: RAISED})
+        self.assertEqual(self.run_plan([failed], told), [])
+        # It passes later: ready to merge again, said once more.
+        actions = self.run_plan([ready], told)
+        self.assertEqual(self.keys(actions), [("forget", self.FAILED_KEY), ("send", self.KEY)])
+        self.assertEqual(actions[1]["text"].split("\n")[0],
+                         "proj: BL-001 Add the guide is ready to merge")
+
+    def test_any_other_reason_that_comes_later_keeps_the_records_key(self):
+        # As before: one alert per state of the record (not pushed, open).
+        said = self.notified(alerts={self.KEY: RAISED})
+        for why in (["mode", "refused"], ["mode", "checks-timeout"], ["mode", "base-moved"]):
+            with self.subTest(why=why):
+                self.assertEqual(self.run_plan([at_merge(pr=opened_pr(why=why))], said), [])
+
     def test_pushed_by_the_operator_it_is_said_again_with_its_address(self):
         local = at_merge()
         cfg = exec_config(build="report", digest={"at": "23:00", "tz": "UTC"})
@@ -1923,6 +2033,24 @@ class PullRequestQuietTest(unittest.TestCase):
         [digest] = by_do(after, "send")
         self.assertEqual(digest["kind"], "digest")
         self.assertIn("- BL-001 Add the guide: pull request #5 to merge.", digest["text"])
+
+    def test_a_check_that_failed_in_quiet_hours_is_named_in_the_digest(self):
+        key = PullRequestAlertTest.FAILED_KEY
+        row = at_merge(pr=failed_pr("mode"))
+        said = {"decisions": {}, "alerts": {self.KEY: RAISED}}
+        inside = notify.plan({"items": [row]}, self.cfg(), a_state(said), NOW, project="proj",
+                             key=KEY)
+        self.assertEqual(by_do(inside, "send", "edit"), [])
+        self.assertEqual([a["key"] for a in by_do(inside, "hold-back")], [key])
+        seen = {"decisions": {}, "alerts": {}, "quietSeen": [key]}
+        after = notify.plan({"items": [row]}, self.cfg(), a_state(seen), self.AFTER,
+                            project="proj", key=KEY)
+        self.assertEqual(sorted((a["do"], a["key"]) for a in after if a["do"] != "send"),
+                         sorted([("mark", key), ("unquiet", None)]))
+        [digest] = by_do(after, "send")
+        self.assertEqual(digest["kind"], "digest")
+        self.assertIn(f"- BL-001 Add the guide: pull request #5 needs a look: {CHECK_WORDS}.",
+                      digest["text"])
 
 
 PR_EVENTS = [
@@ -1975,6 +2103,25 @@ class PullRequestDigestTest(unittest.TestCase):
             "In place of asking:",
             "- Assumed: 0. Settled by default or precedent: 0."]))
         self.assertNotIn("evil", text)
+
+    def test_an_open_one_with_a_later_reason_needs_a_look(self):
+        # The alert says "is open and needs a look"; the digest said "to
+        # merge" for the same pull request, and for a check that failed in
+        # quiet hours the digest is the only place it is told.
+        cases = ((failed_pr("mode"), CHECK_WORDS + "."),
+                 (opened_pr(why=["mode", "refused"]), "GitHub refused the merge."),
+                 (opened_pr(takenOver=True, why=["taken-over"]),
+                  "the pull request was changed outside the factory."))
+        for pr, words in cases:
+            with self.subTest(why=pr["why"]):
+                like = board_like([at_merge(pr=pr)], cfg=exec_config())
+                lines = notify.digest_text("proj", like, [], "full").split("\n")
+                self.assertIn(f"- BL-001 Add the guide: pull request #5 needs a look: {words}",
+                              lines)
+                self.assertFalse([line for line in lines if "to merge." in line])
+                minimal = notify.digest_text("proj", like, [], "minimal")
+                self.assertIn("1 pull request to merge, 0 to push, 0 to look at.", minimal)
+                self.assertNotIn("deploy", minimal)
 
     def test_minimal_is_counts_only(self):
         text = notify.digest_text("proj", self.like, PR_EVENTS, "minimal")

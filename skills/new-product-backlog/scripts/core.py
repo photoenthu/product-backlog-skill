@@ -29,8 +29,11 @@ DECISIONS_SCHEMA_VERSION = 4   # required once one carries a decision record or 
 EXECUTION_SCHEMA_VERSION = 5   # required once one carries an execution record
 METHOD_SCHEMA_VERSION = 6      # required once a build record carries a method key, a
                                # reviewed record `unfinished` or a rework record `conflicts`
+CHECKS_FAILED_SCHEMA_VERSION = 7   # required once a pull request record's why holds
+                                   # checks-failed, a reason 0.18.0 and older do not know
 SCHEMA_VERSIONS = (SCHEMA_VERSION, FACTORY_SCHEMA_VERSION, FRONT_HALF_SCHEMA_VERSION,
-                   DECISIONS_SCHEMA_VERSION, EXECUTION_SCHEMA_VERSION, METHOD_SCHEMA_VERSION)
+                   DECISIONS_SCHEMA_VERSION, EXECUTION_SCHEMA_VERSION, METHOD_SCHEMA_VERSION,
+                   CHECKS_FAILED_SCHEMA_VERSION)
 STATUSES = ("new", "pending", "shipped", "discarded")
 PRIORITIES = ("critical", "high", "medium", "low")
 DEFAULT_STATUS = "new"
@@ -104,10 +107,11 @@ PR_STATES = ("local", "open", "merged", "closed")
 PR_WHO = ("operator", "factory")
 # The gates first (factory_merge.GATES: what the row alone says), then what
 # the push found, then what GitHub showed, then who took it over or said no.
+# checks-failed (0.18.1) makes the file version 7 (_needs_version_7).
 PR_REASONS = ("mode", "route", "class", "door", "tests-changed", "escalated",
               "tried-to-push", "size", "verify", "review", "tip-moved", "branch-exists",
-              "repo-changed", "base-moved", "checks-missing", "checks-unknown",
-              "checks-timeout", "taken-over", "refused")
+              "repo-changed", "base-moved", "checks-failed", "checks-missing",
+              "checks-unknown", "checks-timeout", "taken-over", "refused")
 REWORK_FROM = ("verify", "review", "merge", "operator")
 CHECK_STATES = ("none", "pending", "passed", "failed", "unknown")   # pr.seen.checks
 VERIFY_SANDBOX = ("on", "off")
@@ -1046,6 +1050,18 @@ def _needs_version_6(factory) -> bool:
             or (isinstance(rework, dict) and "conflicts" in rework))
 
 
+def _needs_version_7(factory) -> bool:
+    """A factory object that only schema version 7 can hold: its pull
+    request record's `why` holds checks-failed. A plugin older than 0.18.1
+    does not know that reason, so it must be told the version is one it
+    does not support, not that the file is damaged."""
+    if not isinstance(factory, dict):
+        return False
+    pr = factory.get("pr")
+    why = pr.get("why") if isinstance(pr, dict) else None
+    return isinstance(why, list) and "checks-failed" in why
+
+
 def validate(data: object) -> list[str]:
     """Return a list of human-readable problems. Empty list == valid.
 
@@ -1057,7 +1073,7 @@ def validate(data: object) -> list[str]:
         return ["top level: must be an object"]
     version = data.get("schemaVersion")
     if version not in SCHEMA_VERSIONS:
-        problems.append("schemaVersion: must be 1, 2, 3, 4, 5 or 6")
+        problems.append("schemaVersion: must be 1, 2, 3, 4, 5, 6 or 7")
     items = data.get("items")
     if not isinstance(items, list):
         return problems + ["items: must be an array"]
@@ -1075,15 +1091,22 @@ def validate(data: object) -> list[str]:
             isinstance(it, dict) and _needs_version_4(it.get("factory")) for it in items):
         problems.append("schemaVersion: must be 4 when a factory object has questions, "
                         "decisions, assumptions, confirmedAt or tooVague, or is at screen")
-    if version in SCHEMA_VERSIONS[:-2] and any(
+    # Each check below names the versions too old for it, by slicing
+    # SCHEMA_VERSIONS at the version it asks for: a version added at the end
+    # moves none of them.
+    if version in SCHEMA_VERSIONS[:SCHEMA_VERSIONS.index(EXECUTION_SCHEMA_VERSION)] and any(
             isinstance(it, dict) and _needs_version_5(it.get("factory")) for it in items):
         problems.append("schemaVersion: must be 5 when a factory object has build, verify, "
                         "reviewed, pr or rework")
-    if version in SCHEMA_VERSIONS[:-1] and any(
+    if version in SCHEMA_VERSIONS[:SCHEMA_VERSIONS.index(METHOD_SCHEMA_VERSION)] and any(
             isinstance(it, dict) and _needs_version_6(it.get("factory")) for it in items):
         problems.append("schemaVersion: must be 6 when a build record has method, agents, "
                         "reviewedLast, surfaces, docNotes or replayed, a reviewed record has "
                         "unfinished, or a rework record has conflicts")
+    if version in SCHEMA_VERSIONS[:SCHEMA_VERSIONS.index(CHECKS_FAILED_SCHEMA_VERSION)] and any(
+            isinstance(it, dict) and _needs_version_7(it.get("factory")) for it in items):
+        problems.append("schemaVersion: must be 7 when a pull request record's why has "
+                        "checks-failed")
     problems.extend(_validate_integrity(items))
     return problems
 
@@ -1256,9 +1279,10 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
     """Set an item's factory object, or remove it with None. Setting one makes
     the file schema version 2, 3 if the object carries a front-half record key,
     4 if it carries a decision record key or is at the stage screen, 5 if
-    it carries an execution record key, or 6 if its build record carries a key
+    it carries an execution record key, 6 if its build record carries a key
     of the build method, its reviewed record `unfinished` or its rework record
-    `conflicts`. A version is never lowered. Raises (leaving `data` untouched) if the result
+    `conflicts`, or 7 if its pull request record's `why` holds checks-failed.
+    A version is never lowered. Raises (leaving `data` untouched) if the result
     would be invalid. Returns the item."""
     idx = _find_index(data, item_id)
     current = dict(data["items"][idx])
@@ -1267,7 +1291,9 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
         current.pop("factory", None)
     else:
         current["factory"] = factory
-        if _needs_version_6(factory):
+        if _needs_version_7(factory):
+            wanted = CHECKS_FAILED_SCHEMA_VERSION
+        elif _needs_version_6(factory):
             wanted = METHOD_SCHEMA_VERSION
         elif _needs_version_5(factory):
             wanted = EXECUTION_SCHEMA_VERSION

@@ -34,7 +34,9 @@ import factory_events as events  # noqa: E402
 import factory_git as fgit  # noqa: E402
 import factory_intake as intake  # noqa: E402
 import factory_merge as merge  # noqa: E402
+import factory_notify as notify  # noqa: E402
 import factory_review as review  # noqa: E402
+import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_workspace as ws  # noqa: E402
 from support import fake_gh, fixture_git, git_project, plumbed_commit, temporary_work_dir  # noqa: E402
@@ -949,13 +951,80 @@ class DecideTest(unittest.TestCase):
                          {"do": "back", "evidence": "the pull request conflicts with main",
                           "conflict": True})
 
-    def test_a_failed_check_is_no_conflict(self):
-        self.assertNotIn("conflict",
-                         self.decide(s=seen(checks="failed", failed=["ci / tests"])))
+    def test_a_failed_check_is_the_operators_and_never_goes_back(self):
+        # 0.18.1: a failed check sent the item back to build, and a rebuild
+        # cannot fix a pipeline that is broken for a reason outside the code.
+        failing = seen(checks="failed", failed=["ci / tests", "lint"])
+        got = self.decide(s=failing)
+        self.assertEqual(sorted(got), ["do", "pr"])            # no evidence, no conflict
+        self.assertEqual(got["do"], "note")
+        pr = got["pr"]
+        self.assertEqual((pr["state"], pr["who"], pr["why"]),
+                         ("open", "operator", ["checks-failed"]))
+        self.assertEqual(pr["seen"], {"mergeable": "MERGEABLE", "checks": "failed",
+                                      "failed": ["ci / tests", "lint"]})
+        # At once: there is nothing to wait merge.checksWaitMinutes for.
+        self.assertNotIn("checksSince", pr)
+        self.assertNotIn("wouldMerge", pr)
+        self.assertEqual(core._validate_pr(pr, "pr"), [])
+        # Read again as it was: nothing to write, so nothing is said twice.
+        self.assertEqual(self.decide(item(pr=pr), s=failing), {"do": "nothing"})
+        # Whatever the gates say beside it, and whoever the record was.
+        for start in (open_pr(), open_pr(who="operator", why=["route"])):
+            for cfg in (config(), config(merge_mode="report"), config(merge_mode="off")):
+                got = self.decide(item(pr=start), cfg=cfg, s=failing)
+                self.assertEqual((got["do"], got["pr"]["who"]), ("note", "operator"))
+                self.assertIn("checks-failed", got["pr"]["why"])
 
-    def test_a_failed_check_goes_back(self):
-        self.assertEqual(self.decide(s=seen(checks="failed", failed=["ci / tests", "lint"])),
-                         {"do": "back", "evidence": "these checks failed: ci / tests, lint"})
+    def test_a_failed_check_leaves_when_the_check_passes(self):
+        failing = self.decide(s=seen(checks="failed", failed=["deploy"]))["pr"]
+        # The same head, read again once the check was run again: waited
+        # for as any pending check, and the reason is gone.
+        got = self.decide(item(pr=failing), s=seen(checks="pending"))
+        self.assertEqual((got["do"], got["pr"]["who"], got["pr"]["why"]), ("note", "factory", []))
+        self.assertEqual(got["pr"]["checksSince"], at(NOW))
+        # Passed: merged by the ordinary rules, as if it had never failed.
+        got = self.decide(item(pr=failing), s=seen())
+        self.assertEqual((got["do"], got["pr"]["who"], got["pr"]["why"], got["pr"]["seen"]),
+                         ("merge", "factory", [], SEEN_PASSED))
+        self.assertNotIn("checks-failed", merge.STICKY)
+        # Not before the pull request has been open SETTLE_MINUTES.
+        young = dict(failing, since=at(NOW - timedelta(minutes=merge.SETTLE_MINUTES - 1)))
+        got = self.decide(item(pr=young), s=seen())
+        self.assertEqual((got["do"], got["pr"]["who"], got["pr"]["why"]), ("note", "factory", []))
+        # What else holds it still does.
+        got = self.decide(item(pr=dict(failing, why=["checks-failed", "refused"])), s=seen())
+        self.assertEqual((got["do"], got["pr"]["who"], got["pr"]["why"]),
+                         ("note", "operator", ["refused"]))
+
+    def test_a_failed_check_is_said_beside_the_other_reasons_in_their_order(self):
+        it = item(triage=triage_record("operator-merges"),
+                  pr=open_pr(who="operator", why=["route", "checks-timeout"]))
+        got = self.decide(it, s=seen(checks="failed", failed=["ci"], base_tip=C3))
+        self.assertEqual(got["pr"]["why"],
+                         ["route", "base-moved", "checks-failed", "checks-timeout"])
+        self.assertEqual(got["pr"]["why"],
+                         [r for r in core.PR_REASONS if r in got["pr"]["why"]])
+
+    def test_report_mode_would_not_merge_a_failed_check(self):
+        got = self.decide(cfg=config(merge_mode="report"), s=seen(checks="failed", failed=["ci"]))
+        self.assertEqual((got["pr"]["who"], got["pr"]["why"], got["pr"]["wouldMerge"]),
+                         ("operator", ["mode", "checks-failed"], False))
+
+    def test_a_conflict_goes_back_whatever_the_checks_say(self):
+        got = self.decide(s=seen(mergeable="CONFLICTING", checks="failed", failed=["ci"]))
+        self.assertEqual(got, {"do": "back", "evidence": "the pull request conflicts with main",
+                               "conflict": True})
+
+    def test_a_failed_check_read_in_the_tick_that_asked_for_the_merge_waits(self):
+        asked = item(pr=open_pr(mergeAsked={"head": C2, "at": at(NOW)}))
+        self.assertEqual(self.decide(asked, s=seen(checks="failed", failed=["ci"])),
+                         {"do": "nothing"})
+        # A tick later the intent is cleared and the pull request is the operator's.
+        got = self.decide(asked, s=seen(checks="failed", failed=["ci"]),
+                          now=NOW + timedelta(minutes=10))
+        self.assertEqual((got["do"], got["pr"]["why"]), ("note", ["checks-failed"]))
+        self.assertNotIn("mergeAsked", got["pr"])
 
     def test_pending_checks_are_waited_for_then_given_to_the_operator(self):
         got = self.decide(s=seen(checks="pending"))
@@ -1657,36 +1726,168 @@ class StepWatchTest(Project):
         self.assertEqual((obj["rework"]["count"], obj["rework"]["conflicts"]), (0, 5))
         self.assertEqual(out["lines"], ["factory: BL-001 parked at merge"])
 
-    def test_a_failed_check_is_an_ordinary_return_and_keeps_the_conflicts(self):
-        checks = [{"name": "ci / tests", "status": "COMPLETED", "conclusion": "FAILURE"}]
-        counted = {"count": 0, "from": "merge", "at": at(NOW - timedelta(hours=1)),
-                   "evidence": "the pull request conflicts with main", "conflicts": 2}
-        self.set_row(pr=open_pr(head=self.head), rework=counted)
-        self.fake({"pr view": self.answer(checks=checks)})
+    FAILING = [{"name": "deploy / preview", "status": "COMPLETED", "conclusion": "FAILURE"},
+               {"context": "lint", "state": "SUCCESS"}]
+    SEEN_FAILED = {"mergeable": "MERGEABLE", "checks": "failed", "failed": ["deploy / preview"]}
+
+    def test_a_failed_check_makes_it_the_operators_and_sends_nothing_back(self):
+        # The review sent the item back once already (count 1, and maxRework
+        # is 1), and it met two conflicts: a return for the check would park it.
+        counted = {"count": 1, "from": "review", "at": at(NOW - timedelta(hours=3)),
+                   "evidence": "old findings", "conflicts": 2}
+        self.set_row(pr=open_pr(head=self.head), rework=counted,
+                     attempts={"build": 1, "review": 1})
+        before = self.row()["factory"]
+        self.assertEqual(core.load(self.backlog)["schemaVersion"], 6)
+        folder = self.work_folder()
+        cfg = config(merge_mode="on")
+        self.fake({"pr view": self.answer(checks=self.FAILING)})
+        out = self.step(cfg=cfg)
+        obj = self.row()["factory"]
+        self.assertEqual((obj["stage"], obj["stageSince"]), ("merge", before["stageSince"]))
+        pr = obj["pr"]
+        self.assertEqual((pr["state"], pr["who"], pr["why"], pr["seen"]),
+                         ("open", "operator", ["checks-failed"], self.SEEN_FAILED))
+        self.assertEqual((pr["number"], pr["head"], pr["branch"]), (5, self.head, BRANCH))
+        # No attempt, no count, no rework record of its own; every record kept.
+        for key in ("attempts", "rework", "build", "verify", "reviewed", "triage"):
+            self.assertEqual(obj[key], before[key], key)
+        for key in ("lastError", "parkedFrom", "parkedReason"):
+            self.assertNotIn(key, obj)
+        # The event is the one a changed record writes.
+        self.assertEqual(out["events"], [["pr-updated", {"item": "BL-001", "number": 5,
+                                                         "who": "operator",
+                                                         "why": ["checks-failed"]}]])
+        self.assertEqual(out["lines"], ["factory: BL-001 pull request #5 updated"])
+        # The branch is where it was, here and on the remote, and so is the work folder.
+        self.assertEqual(fgit.head_of(self.root, "refs/heads/" + BRANCH), self.head)
+        self.assertEqual(self.remote_head("refs/heads/" + BRANCH), self.head)
+        self.assertTrue(folder.exists())
+        self.assertEqual([c["key"] for c in self.calls()], ["pr view"])     # no merge, no edit
+        self.assertIsNone(self.state["mergeError"])
+        # The file is at version 7 afterwards, and loads.
+        data = core.load(self.backlog)
+        self.assertEqual(data["schemaVersion"], 7)
+        self.assertEqual(core.validate(data), [])
+        # The next reading says the same: nothing is written or said again.
+        kept = self.backlog.read_bytes()
+        self.assertEqual(self.step(NOW + timedelta(minutes=10), cfg=cfg),
+                         {"events": [], "lines": []})
+        self.assertEqual(self.backlog.read_bytes(), kept)
+        self.assertEqual(self.merges(), [])
+
+    def test_a_failed_check_is_the_operators_in_every_merge_mode(self):
+        for mode, why in (("on", ["checks-failed"]), ("report", ["mode", "checks-failed"]),
+                          ("off", ["mode", "checks-failed"])):
+            with self.subTest(mode=mode):
+                self.set_row(pr=open_pr(head=self.head))
+                self.fake({"pr view": self.answer(checks=self.FAILING)})
+                self.step(cfg=config(merge_mode=mode))
+                obj = self.row()["factory"]
+                self.assertEqual((obj["stage"], obj["pr"]["who"], obj["pr"]["why"]),
+                                 ("merge", "operator", why))
+                self.assertNotIn("rework", obj)
+                self.assertIsNot(obj["pr"].get("wouldMerge"), True)
+
+    def test_a_failed_check_starts_no_build_at_the_next_tick(self):
+        cfg = store.load_config(self.backlog)
+        cfg.update(enabled=True)
+        cfg["probe"]["enabled"] = False
+        cfg["stages"]["build"]["mode"] = "on"
+        cfg["stages"]["merge"]["mode"] = "on"
+        store.save_config(self.backlog, cfg)
+        self.git("add", "--", "docs/backlog")
+        self.git("commit", "-q", "-m", "the row")
+        self.fake({"pr view": self.answer(checks=self.FAILING)})
+        asked = []
+
+        def spec(item, cfg, result_path, *extra):
+            asked.append(item["id"])
+            raise AssertionError("no build may be asked for")
+
+        def runner(*args, **kwargs):
+            raise AssertionError("no run may start")
+
+        stages = {"build": {"spec": spec, "validate": lambda *a: None, "next": lambda *a: {}}}
+        for minutes in (0, 10, 20):
+            result = factory.tick(self.backlog, runner=runner,
+                                  now=NOW + timedelta(minutes=minutes), stages=stages, jobs={})
+            self.assertEqual(result["outcome"], "idle", result)
+        self.assertEqual(asked, [])
+        obj = self.row()["factory"]
+        self.assertEqual((obj["stage"], obj["attempts"], obj["pr"]["who"], obj["pr"]["why"]),
+                         ("merge", {}, "operator", ["checks-failed"]))
+        self.assertNotIn("rework", obj)
+        found = [e["type"] for e in events.recent(self.backlog, 50)]
+        self.assertEqual(found.count("pr-updated"), 1)
+        for gone in ("sent-back-to-build", "stage-advanced", "item-parked", "run-started"):
+            self.assertNotIn(gone, found)
+        self.assertEqual(core.load(self.backlog)["schemaVersion"], 7)
+        # The launcher committed the row, with the file at its new version.
+        self.assertIn("factory: BL-001 pull request #5 updated",
+                      self.git("log", "-1", "--format=%B"))
+        self.assertEqual(self.git("status", "--porcelain", "--", "docs/backlog").strip(), "")
+
+    def test_the_same_head_passing_later_is_merged_by_the_ordinary_rules(self):
+        cfg = config(merge_mode="on")
+        opened = NOW - timedelta(minutes=5)             # not open SETTLE_MINUTES yet
+        self.set_row(pr=open_pr(head=self.head, since=at(opened)))
+        self.fake({"pr view": self.answer(checks=self.FAILING)})
+        self.step(cfg=cfg)
+        pr = self.row()["factory"]["pr"]
+        self.assertEqual((pr["who"], pr["why"]), ("operator", ["checks-failed"]))
+        # The check is run again on the same head and passes: the reason
+        # leaves at that reading, and the record is the factory's again.
+        self.replan({"pr view": self.answer()})
+        out = self.step(NOW + timedelta(minutes=2), cfg=cfg)
+        pr = self.row()["factory"]["pr"]
+        self.assertEqual((pr["who"], pr["why"], pr["seen"]), ("factory", [], SEEN_PASSED))
+        self.assertIn(["pr-updated", {"item": "BL-001", "number": 5, "who": "factory",
+                                      "why": []}], out["events"])
+        self.assertEqual(self.merges(), [])             # seven minutes open: it settles first
+        # Past SETTLE_MINUTES it is merged as any other pull request is.
+        later = NOW + timedelta(minutes=6)
+        out = self.step(later, cfg=cfg)
+        self.assertEqual(self.merges(), [["pr", "merge", "5", "--repo", SLUG, "--squash",
+                                          "--delete-branch", "--match-head-commit", self.head]])
+        self.assertEqual(self.row()["factory"]["pr"]["mergeAsked"],
+                         {"head": self.head, "at": at(later)})
+        self.assertIn(["pr-merge-asked", {"item": "BL-001", "number": 5}], out["events"])
+        self.assertEqual(self.row()["factory"]["stage"], "merge")
+        self.assertNotIn("rework", self.row()["factory"])
+        # A version is never lowered: the file stays at 7.
+        self.assertEqual(core.load(self.backlog)["schemaVersion"], 7)
+
+    def test_a_conflict_still_goes_back_beside_a_failed_check(self):
+        self.fake({"pr view": self.answer(mergeable="CONFLICTING", checks=self.FAILING)})
         out = self.step()
         obj = self.row()["factory"]
-        self.assertEqual((obj["stage"], obj["rework"]["count"], obj["rework"]["conflicts"],
+        self.assertEqual((obj["stage"], obj["rework"]["from"], obj["rework"]["conflicts"],
                           obj["rework"]["evidence"]),
-                         ("build", 1, 2, "these checks failed: ci / tests"))
-        self.assertIn(["sent-back-to-build", {"item": "BL-001", "from": "merge", "count": 1}],
-                      out["events"])
-        self.assertFalse(build.is_conflict(obj["rework"]))        # so nothing replays it
-        # Its second failed check parks on maxRework, as before.
-        self.set_row(pr=open_pr(head=self.head), rework=obj["rework"])
-        self.step(NOW + timedelta(minutes=10))
-        obj = self.row()["factory"]
-        self.assertEqual((obj["stage"], obj["parkedReason"]),
-                         ("parked", "merge: these checks failed: ci / tests"))
-        self.assertEqual(obj["rework"]["conflicts"], 2)
+                         ("build", "merge", 1, "the pull request conflicts with main"))
+        self.assertTrue(build.is_conflict(obj["rework"]))
+        self.assertEqual(out["lines"], ["factory: BL-001 merge -> build"])
 
-    def test_a_failed_check_goes_back_with_its_name(self):
-        checks = [{"name": "ci / tests", "status": "COMPLETED", "conclusion": "FAILURE"},
-                  {"context": "lint", "state": "SUCCESS"}]
-        self.fake({"pr view": self.answer(checks=checks)})
-        self.step()
+    def test_the_operator_sends_an_item_with_a_failed_check_back_to_build(self):
+        self.fake({"pr view": self.answer(checks=self.FAILING)})
+        self.step(cfg=config(merge_mode="on"))
+        held = self.row()["factory"]
+        self.assertEqual(held["pr"]["why"], ["checks-failed"])
+        later = NOW + timedelta(minutes=30)
+        with core.write_lock(self.backlog):
+            done = merge.send_back(self.backlog, "BL-001", "The preview breaks on the new "
+                                   "route: fix the path.", later, since=held["stageSince"])
+        self.assertEqual(done["line"], "factory: BL-001 sent back to build")
         obj = self.row()["factory"]
-        self.assertEqual((obj["stage"], obj["rework"]["evidence"]),
-                         ("build", "these checks failed: ci / tests"))
+        self.assertEqual((obj["stage"], obj["stageSince"]), ("build", at(later)))
+        self.assertEqual(obj["rework"], {"count": 0, "from": "operator", "at": at(later),
+                                         "evidence": "The preview breaks on the new route: "
+                                                     "fix the path."})
+        self.assertEqual(obj["pr"], held["pr"])         # the rebuild goes back onto it
+        self.assertEqual(core.validate(core.load(self.backlog)), [])
+        # Away from merge its pull request is only watched for a merge or a close.
+        self.assertEqual(self.step(later + timedelta(minutes=10)), {"events": [], "lines": []})
+        self.assertEqual(self.row()["factory"], obj)
 
     def merges(self):
         return [c["args"] for c in self.calls() if c["key"] == "pr merge"]
@@ -3199,6 +3400,71 @@ class PullsTest(unittest.TestCase):
         self.assertEqual((entry["takenOver"], entry["whyWords"]),
                          (True, ["the pull request was changed outside the factory"]))
 
+    FAILED = {"mergeable": "MERGEABLE", "checks": "failed", "failed": ["deploy / preview"]}
+
+    def words(self, why, seen):
+        it = self.row(pr=open_pr(who="operator", why=why, seen=seen))
+        [entry] = merge.pulls(self.data(it), config())
+        self.assertEqual(entry["why"], why)             # the reasons, as they are
+        return entry["whyWords"]
+
+    def test_a_failed_check_is_named_after_its_words(self):
+        self.assertEqual(merge.REASON_WORDS["checks-failed"], "a check failed on GitHub")
+        self.assertEqual(self.words(["mode", "checks-failed"], self.FAILED),
+                         ["merge mode is not on", "a check failed on GitHub: deploy / preview"])
+        two = dict(self.FAILED, failed=["ci / tests", "lint"])
+        self.assertEqual(self.words(["checks-failed"], two),
+                         ["a check failed on GitHub: ci / tests, lint"])
+        # No name on the record: the words alone.
+        for seen in (dict(self.FAILED, failed=[]), None):
+            with self.subTest(seen=seen):
+                it = self.row(pr={k: v for k, v in open_pr(
+                    who="operator", why=["checks-failed"], seen=seen).items() if v is not None})
+                [entry] = merge.pulls(self.data(it), config())
+                self.assertEqual(entry["whyWords"], ["a check failed on GitHub"])
+        # The names follow only that reason.
+        self.assertEqual(self.words(["refused"], self.FAILED), ["GitHub refused the merge"])
+
+    def test_the_failed_checks_named_are_few_short_and_plain(self):
+        self.assertEqual((merge.FAILED_SHOWN, merge.FAILED_NAME_SHOWN), (3, 50))
+        many = dict(self.FAILED, failed=[f"check-{n}" for n in range(10)])
+        self.assertEqual(self.words(["checks-failed"], many),
+                         ["a check failed on GitHub: check-0, check-1, check-2 and 7 more"])
+        four = dict(self.FAILED, failed=["a", "b", "c", "d"])
+        self.assertEqual(self.words(["checks-failed"], four),
+                         ["a check failed on GitHub: a, b, c and 1 more"])
+        long = dict(self.FAILED, failed=["n" * 100])
+        [said] = self.words(["checks-failed"], long)
+        self.assertEqual(said, "a check failed on GitHub: " + "n" * 47 + "...")
+        # GitHub's text, and a row can arrive with a pull: one plain line,
+        # and no ";" (the command line joins the reasons with it).
+        hostile = dict(self.FAILED, failed=["a\nforged: line", "b\x1b[2J; c\u202e", "  "])
+        [said] = self.words(["checks-failed"], hostile)
+        self.assertEqual(said, "a check failed on GitHub: a forged: line, b [2J, c")
+        self.assertIsNone(stages.plain_line_problem(said))
+        # The longest it can be fits what Telegram keeps of a reason.
+        worst = dict(self.FAILED, failed=["w" * 100] * 10)
+        [said] = self.words(["checks-failed"], worst)
+        self.assertLessEqual(len(said), notify.REASON_MAX)
+        self.assertTrue(said.endswith(" and 7 more"))
+
+    def test_pull_words_pairs_each_reason_with_what_pulls_said(self):
+        it = self.row(pr=open_pr(who="operator", why=["mode", "checks-failed"],
+                                 seen=self.FAILED))
+        [entry] = merge.pulls(self.data(it), config())
+        self.assertEqual(merge.pull_words(entry),
+                         [("mode", "merge mode is not on"),
+                          ("checks-failed", "a check failed on GitHub: deploy / preview")])
+        # An entry without the words (made by hand, or by an older release),
+        # or with words that are not one text per reason: the reasons' own words.
+        for words in (None, "x", ["only one"], ["a", 7]):
+            with self.subTest(words=words):
+                self.assertEqual(merge.pull_words(dict(entry, whyWords=words)),
+                                 [("mode", "merge mode is not on"),
+                                  ("checks-failed", "a check failed on GitHub")])
+        self.assertEqual(merge.pull_words({}), [])
+        self.assertEqual(merge.pull_words({"why": "mode"}), [])
+
     def test_an_open_record_the_factory_merges(self):
         it = self.row(pr=open_pr(), verify=verify_record(C2, baseTests="pass"))
         [entry] = merge.pulls(self.data(it), config())
@@ -3218,7 +3484,7 @@ class PullsTest(unittest.TestCase):
         self.assertIs(merge.pulls(self.data(it), config())[0]["wouldMerge"], False)
 
     def test_every_reason_is_carried_as_it_is_and_none_would_merge(self):
-        self.assertEqual(len(core.PR_REASONS), 19)
+        self.assertEqual(len(core.PR_REASONS), 20)
         for reason in core.PR_REASONS:
             with self.subTest(reason=reason):
                 it = self.row(pr=open_pr(who="operator", why=[reason]))
