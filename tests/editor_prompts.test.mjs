@@ -57,6 +57,7 @@ const fxNotNowLines = extract("fxNotNowLines");
 const fxMergeErrorText = extract("fxMergeErrorText");
 const fxEditorText = extract("fxEditorText");
 const fxAwayPullText = extract("fxAwayPullText");
+const fxBuildText = extract("fxBuildText");
 const deleteNotice = extract("deleteNotice");
 
 /* ---------- Whole-script parse guard ----------
@@ -100,7 +101,7 @@ for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBack
                     "dxCards", "dxDeadlineText", "dxCount", "dxShareText", "dxPrecedentRows",
                     "dxDecideBody", "fxResumeNotice", "fxTelegramLines", "fxPullRows", "fxMainText",
                     "fxBlockedCard", "fxCountsText", "fxNotNowLines", "fxMergeErrorText",
-                    "fxEditorText", "fxAwayPullText", "deleteNotice", "fxMergeTarget", "fxSettledText"]) {
+                    "fxEditorText", "fxAwayPullText", "fxBuildText", "deleteNotice", "fxMergeTarget", "fxSettledText"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
   assert.ok(
     occurrences >= 2,
@@ -1638,7 +1639,7 @@ assert.deepEqual(prRow({}), {
   link: "https://github.com/o/r/pull/7", urlNote: null, action: "merge", needsYou: true,
   whoText: "You merge it.",
   whyText: "merge mode is not on; it has a one-way door; it changes or removes existing tests",
-  pushText: null, resultText: "verification passed, review passed", withheldWhat: [],
+  pushText: null, resultText: "verification passed, review passed", withheldWhat: [], noteLines: [],
   canSendBack: true });
 // Without whyWords (a server not restarted since an upgrade): the reasons themselves.
 assert.equal(prRow({ whyWords: undefined }).whyText, "mode; door; tests-changed");
@@ -1767,6 +1768,56 @@ for (const none of [undefined, null, {}, "x", 7]) assert.deepEqual(fxPullRows(no
 assert.deepEqual(fxPullRows([null, "x", 7], "report"), []);
 assert.equal(fxPullRows([pull(), pull({ id: "BL-002" })], undefined).length, 2);
 
+
+// The notes: what the build asks the operator to add, what it left out, and
+// what the review found unfinished, in the command line's words.
+const noted = prRow({
+  docNotes: [{ file: "CLAUDE.md", text: "The timeout has one owner." },
+             { file: "docs/AGENTS.md", text: "Run the export test." }],
+  leftOut: [{ kind: "docs", name: "the README", why: "No page describes it yet." }],
+  unfinished: ["The value is shown on no screen."] });
+assert.deepEqual(noted.noteLines, [
+  "to add to CLAUDE.md: The timeout has one owner.",
+  "to add to docs/AGENTS.md: Run the export test.",
+  "left out (docs, the README): No page describes it yet.",
+  "unfinished: The value is shown on no screen."]);
+// A server not restarted since the upgrade sends none of the three.
+assert.deepEqual(prRow({}).noteLines, []);
+// Anything of the wrong shape is left out, never shown as "[object Object]".
+assert.deepEqual(prRow({
+  docNotes: [null, "x", { file: "CLAUDE.md" }, { file: 7, text: "t" }, { file: "", text: "t" }],
+  leftOut: "x", unfinished: [7, "", null, "One thing."] }).noteLines, ["unfinished: One thing."]);
+assert.deepEqual(prRow({ leftOut: [{ kind: "docs", name: "n" }, { kind: "docs" }, [], null] }).noteLines,
+  ["left out (docs, n): "]);
+// Every string is as it came: the DOM code puts it in textContent only.
+assert.deepEqual(prRow({ unfinished: ["<img src=x onerror=alert(1)>"] }).noteLines,
+  ["unfinished: <img src=x onerror=alert(1)>"]);
+
+/* ---------- fxBuildText: how a board entry was built ---------- */
+const builtFull = { outcome: "built", method: "full", reviewedLast: true,
+  agents: { explorer: 2, architect: 1, implementer: 3, reviewer: 4 } };
+assert.equal(fxBuildText({ build: builtFull }),
+  "Built by the full method (2 explorer, 1 architect, 3 implementer, 4 reviewer).");
+assert.equal(fxBuildText({ build: Object.assign({}, builtFull, { reviewedLast: false }) }),
+  "Built by the full method (2 explorer, 1 architect, 3 implementer, 4 reviewer). " +
+  "Inside the build, nobody reviewed its last changes.");
+assert.equal(fxBuildText({ build: Object.assign({}, builtFull, { replayed: true }) }),
+  "Built by the full method (2 explorer, 1 architect, 3 implementer, 4 reviewer). " +
+  "Code replayed it onto a newer base.");
+// A role with no sub-agent is not listed; no counts at all, no brackets.
+assert.equal(fxBuildText({ build: { outcome: "built", method: "full",
+  agents: { explorer: 0, architect: 1, implementer: "3", reviewer: 2.5 } } }),
+  "Built by the full method (1 architect).");
+assert.equal(fxBuildText({ build: { outcome: "built", method: "full" } }), "Built by the full method.");
+assert.equal(fxBuildText({ build: { outcome: "built", method: "direct", replayed: true } }),
+  "Code replayed it onto a newer base.");
+for (const quiet of [null, undefined, "x", {}, { build: null }, { build: [] },
+                     { build: { outcome: "built", method: "direct" } },
+                     { build: { outcome: "built" } },
+                     { build: { outcome: "blocked", method: "full" } }]) {
+  assert.equal(fxBuildText(quiet), "", JSON.stringify(quiet));
+}
+
 /* ---------- fxMainText: local main in the health area ---------- */
 for (const none of [undefined, null, {}, "x", { sync: "off", behind: null, unpushed: null },
                     { sync: "merge", behind: null, unpushed: 0 }]) {
@@ -1857,6 +1908,10 @@ assert.equal(fxEventText({ type: "pr-merged", item: "BL-001", number: 5, by: "fa
   "pr-merged · item BL-001 · number 5 · by factory");
 assert.equal(fxEventText({ type: "sent-back-to-build", item: "BL-001", from: "merge", count: 1 }),
   "sent-back-to-build · item BL-001 · from merge · count 1");
+// A return for a conflicting pull request is counted apart (Task 12): its
+// event carries `conflicts` and no `count`, so the line never says "count 0".
+assert.equal(fxEventText({ type: "sent-back-to-build", item: "BL-001", from: "merge", conflicts: 2 }),
+  "sent-back-to-build · item BL-001 · from merge · conflicts 2");
 assert.equal(fxEventText({ type: "main-updated", result: "fast-forward", by: 3 }),
   "main-updated · result fast-forward · by 3");
 assert.equal(fxEventText({ type: "pr-left", item: "BL-001", number: 4, url: "https://github.com/o/r/pull/4",

@@ -2245,7 +2245,10 @@ function fxDailyText(daily, nowIso, stages) {
    https://: the server sends only one factory_merge.pr_fact accepts, and
    for any other on the row sends null and urlRefused. Neither is repeated
    (urlNote says so). withheldWhat is
-   what the review could not see, while withheld is true. Every string is
+   what the review could not see, while withheld is true. noteLines is what
+   the build and the review left for the operator, in the command line's
+   words (backlog._pull_notes): each note for an instruction file, each
+   surface the build left out, each thing the review found unfinished. Every string is
    returned as it is: the DOM code puts it in textContent only. The results'
    words are the command line's (PullRequestWordingTest). [] for anything
    but a list. */
@@ -2289,6 +2292,20 @@ function fxPullRows(prs, buildMode) {
     else if (p.review === "escalate") result += ", the review asked for a person";
     else if (isText(p.review)) result += ", review " + p.review;
     else result += ", no review";
+    const noteLines = [];
+    (Array.isArray(p.docNotes) ? p.docNotes : []).forEach(function (n) {
+      if (n && typeof n === "object" && isText(n.file) && isText(n.text)) {
+        noteLines.push("to add to " + n.file + ": " + n.text);
+      }
+    });
+    (Array.isArray(p.leftOut) ? p.leftOut : []).forEach(function (s) {
+      if (s && typeof s === "object" && isText(s.kind) && isText(s.name)) {
+        noteLines.push("left out (" + s.kind + ", " + s.name + "): " + (isText(s.why) ? s.why : ""));
+      }
+    });
+    (Array.isArray(p.unfinished) ? p.unfinished : []).forEach(function (u) {
+      if (isText(u)) noteLines.push("unfinished: " + u);
+    });
     const action = push ? "push" : moves ? "wait" : "merge";
     rows.push({ id: String(p.id), name: typeof p.name === "string" ? p.name : "", since: since,
       state: state, number: number, link: link,
@@ -2296,6 +2313,7 @@ function fxPullRows(prs, buildMode) {
       action: action, needsYou: action !== "wait", whoText: whoText,
       whyText: words.join("; "), pushText: pushText, resultText: result,
       withheldWhat: p.withheld === true && Array.isArray(p.withheldWhat) ? p.withheldWhat.filter(isText) : [],
+      noteLines: noteLines,
       canSendBack: since !== null && state !== "merged" });
   });
   return rows;
@@ -2413,6 +2431,28 @@ function fxAwayPullText(stage, entry) {
   return ". Its pull request #" + n + " is still open on GitHub.";
 }
 // </fxAwayPullText>
+
+// <fxBuildText>
+/* What a board entry adds about how it was built: for a full build, the
+   sub-agents code saw start, by role, and whether a reviewer came last
+   inside the build; for a replayed one, that code replayed it. "" for a
+   direct build, a blocked one and an entry with no build record. */
+function fxBuildText(entry) {
+  const b = entry && typeof entry === "object" ? entry.build : null;
+  if (!b || typeof b !== "object" || Array.isArray(b) || b.outcome !== "built") return "";
+  const said = [];
+  if (b.method === "full") {
+    const agents = b.agents && typeof b.agents === "object" && !Array.isArray(b.agents) ? b.agents : {};
+    const counts = ["explorer", "architect", "implementer", "reviewer"].filter(function (r) {
+      return typeof agents[r] === "number" && Math.floor(agents[r]) === agents[r] && agents[r] > 0;
+    }).map(function (r) { return agents[r] + " " + r; });
+    said.push("Built by the full method" + (counts.length ? " (" + counts.join(", ") + ")" : "") + ".");
+    if (b.reviewedLast === false) said.push("Inside the build, nobody reviewed its last changes.");
+  }
+  if (b.replayed === true) said.push("Code replayed it onto a newer base.");
+  return said.join(" ");
+}
+// </fxBuildText>
 
 // <dxDeadlineText>
 /* What happens to an open decision at its deadline, for its card in the
@@ -4608,6 +4648,10 @@ function fxPullRowEl(row) {
       ? h("ul", { class: "fx-list fx-pre fx-pr-withheld", "aria-label": "What the review could not see" },
           row.withheldWhat.map(function (w) { return h("li", null, w); }))
       : null,
+    row.noteLines.length
+      ? h("ul", { class: "fx-list fx-pre fx-pr-notes", "aria-label": "Notes from the build and the review" },
+          row.noteLines.map(function (n) { return h("li", null, n.charAt(0).toUpperCase() + n.slice(1)); }))
+      : null,
     actions.length ? h("div", { class: "fx-card-actions" }, actions) : null, err.box);
   if (fxUI.busy[row.id]) ui.busy(true);      // drawn again while its request is out
   return ui.el;
@@ -4723,10 +4767,13 @@ function fxBoardPanel(fx) {
       h("th", { scope: "row" }, s),
       h("td", null, fx.board[s].map(function (it) {
         const tries = (it.attempts && it.attempts[s]) || 0;
-        return h("div", { "data-id": it.id }, it.id + " " + it.name +
+        const line = it.id + " " + it.name +
           (tries ? " (failed " + tries + (tries === 1 ? " time)" : " times)") : "") +
           (s === "merge" && waits.indexOf(String(it.id)) >= 0 ? ". The factory merges it." : "") +
-          fxAwayPullText(s, it));
+          fxAwayPullText(s, it);
+        const built = fxBuildText(it);
+        return h("div", { "data-id": it.id },
+          line + (built ? (line.charAt(line.length - 1) === "." ? " " : ". ") + built : ""));
       })));
   });
   const body = rows.length
@@ -4768,7 +4815,7 @@ function fxRecordPanel(fx) {
    (or an object in a list) is shown as JSON. The caller puts it in textContent. */
 function fxEventText(e) {
   const shown = ["item", "items", "number", "stage", "from", "outcome", "verdict", "route", "action",
-                 "check", "to", "result", "by", "changes", "moved", "held", "count", "branch", "detail",
+                 "check", "to", "result", "by", "changes", "moved", "held", "count", "conflicts", "branch", "detail",
                  "error", "reason", "file", "left", "who", "why"];
   const one = function (v) {
     return v !== null && typeof v === "object" ? JSON.stringify(v) : String(v);

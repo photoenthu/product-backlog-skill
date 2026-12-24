@@ -1991,6 +1991,18 @@ class PullRequestWordingTest(unittest.TestCase):
         html = EDITOR.read_text(encoding="utf-8")
         return html.split("// <fxPullRows>")[1].split("// </fxPullRows>")[0]
 
+    def test_the_notes_have_the_tabs_words(self):
+        block = self.block()
+        pull = {"docNotes": [{"file": "CLAUDE.md", "text": "One owner."}],
+                "leftOut": [{"kind": "docs", "name": "the README", "why": "Later."}],
+                "unfinished": ["No screen shows it."]}
+        self.assertEqual(backlog._pull_notes(pull), [
+            "    to add to CLAUDE.md: One owner.",
+            "    left out (docs, the README): Later.",
+            "    unfinished: No screen shows it."])
+        for words in ('"to add to "', '"left out ("', '"unfinished: "'):
+            self.assertIn(words, block)
+
     def line(self, **over):
         pull = dict({"id": "BL-001", "name": "Sample", "since": AT_MERGE, "state": "open",
                      "number": 5, "url": PR_URL, "who": "operator", "why": [], "whyWords": [],
