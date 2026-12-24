@@ -428,6 +428,41 @@ def notes(item) -> dict:
             "unfinished": _texts(reviewed.get("unfinished"))[:core.UNFINISHED_MAX]}
 
 
+def instruction_words(entry) -> str:
+    """One instruction file a build edited, in words: "changes <file>
+    (+<added>, -<deleted>)", from one {"file", "added", "deleted"}. What
+    `factory prs` and the tab's pull-request row say under a pull request.
+    Not made safe: the command line prints it through _shown and the tab
+    puts it in textContent."""
+    return f"changes {entry['file']} (+{entry['added']}, -{entry['deleted']})"
+
+
+def instruction_notes(item) -> dict:
+    """The instruction files the build edited and what the review said of
+    their lines, read from the row as it is (it can arrive with a pull, so
+    every shape is checked and a wrong one is left out):
+    {"instructions": [{"file", "added", "deleted"}] (build.instructions, at
+    most core.INSTRUCTION_FILES_MAX), "instructionWords": one
+    instruction_words sentence per entry, in the same order, "notPlain":
+    [{"file", "text", "why"}] (reviewed.notPlain, at most
+    core.NOT_PLAIN_MAX)}. All three are empty for a row built in the mode
+    `notes` and for one built before the mode existed, so nothing shown
+    from them changes for such a row. Nothing here is made safe."""
+    obj = _obj(item)
+    built, reviewed = _rec(obj, "build"), _rec(obj, "reviewed")
+    edits = [{"file": e["file"], "added": e["added"], "deleted": e["deleted"]}
+             for e in _list(built.get("instructions"))
+             if isinstance(e.get("file"), str) and e["file"]
+             and _whole(e.get("added")) and _whole(e.get("deleted"))
+             ][:core.INSTRUCTION_FILES_MAX]
+    odd = [{"file": n["file"], "text": n["text"], "why": n["why"]}
+           for n in _list(reviewed.get("notPlain"))
+           if all(isinstance(n.get(key), str) for key in ("file", "text", "why"))
+           ][:core.NOT_PLAIN_MAX]
+    return {"instructions": edits, "instructionWords": [instruction_words(e) for e in edits],
+            "notPlain": odd}
+
+
 def _section(heading, lines) -> list:
     return [f"## {heading}", ""] + (lines or ["None."]) + [""]
 
@@ -443,9 +478,16 @@ def body(item) -> str:
     characters, cut at the end of a line. Also: the notes for the project's
     instruction files under "For you to add" (the operator applies them,
     before or after the merge: nothing holds the pull request for them),
-    what the review found unfinished, and the surfaces the build left out."""
+    what the review found unfinished, and the surfaces the build left out.
+    For a build that edited instruction files (instruction_notes; only in
+    the mode `edit`), a section "Instruction files changed" before "For you
+    to add", one line per file with git's two counts, and, when the review
+    found lines that are not plain facts, a section "Instruction lines to
+    read" after it. Neither section is written for any other row: its body
+    is as it was before the mode existed."""
     obj = _obj(item)
     mine = notes(item)
+    theirs = instruction_notes(item)
     built, triage = _rec(obj, "build"), _rec(obj, "triage")
     verified, reviewed = _rec(obj, "verify"), _rec(obj, "reviewed")
     out = ["Summary: " + safe(built.get("summary") or "The build gave no summary.",
@@ -514,6 +556,15 @@ def body(item) -> str:
     if withheld:
         flags.append("- The reviewer was not shown all of the change.")
     out += _section("Flags", flags)
+    if theirs["instructions"]:
+        out += _section("Instruction files changed", [
+            f"- {safe(e['file'], core.PATH_MAX)}: {e['added']} "
+            f"{'line' if e['added'] == 1 else 'lines'} added, {e['deleted']} removed"
+            for e in theirs["instructions"]])
+    if theirs["notPlain"]:
+        out += _section("Instruction lines to read", [
+            f"- {safe(n['file'], core.PATH_MAX)}: {safe(n['text'], core.NOT_PLAIN_TEXT_MAX)} "
+            f"(why: {safe(n['why'], core.NOT_PLAIN_WHY_MAX)})" for n in theirs["notPlain"]])
     out += _section("For you to add", [
         f"- {safe(note['file'], core.PATH_MAX)}: {safe(note['text'], core.DOC_NOTE_MAX)}"
         for note in mine["docNotes"]])
@@ -1011,7 +1062,12 @@ def pulls(data, cfg) -> list:
     core.WITHHELD_MAX short texts, [] when nothing), "wouldMerge",
     "canPush", and "method", "docNotes" (the build's notes for the
     instruction files), "leftOut" (the surfaces it left out), "unfinished"
-    (the review's): notes(row), as they are}.
+    (the review's): notes(row), as they are, and "instructions" (the
+    instruction files the build edited, each {"file", "added", "deleted"}),
+    "instructionWords" (one sentence per file, "changes CLAUDE.md (+3,
+    -1)", so the command line and the tab hold no format of their own) and
+    "notPlain" (the lines the review found not plain, each {"file", "text",
+    "why"}): instruction_notes(row), each [] for a row without them}.
     wouldMerge is true only when every gate passes today and nothing on the
     row says a person merges: who is factory, no reason, not taken over.
     canPush is true only for a local record the operator's push would not
@@ -1052,6 +1108,7 @@ def pulls(data, cfg) -> list:
             "canPush": (state == "local" and not _push_held(pr) and _rows_agree(row)
                         and _factory_branch(row))}
         entry.update(notes(row))
+        entry.update(instruction_notes(row))
         out.append(entry)
     return out
 
@@ -1860,8 +1917,13 @@ class _Step:
                 after = _entered(obj, "done", {"pr": dict(pr, state="merged",
                                                           since=store.iso(now))}, now)
                 kind = "shipped"
-                found = [["pr-merged", {"item": item_id, "number": pr.get("number"),
-                                        "by": decision["by"]}]]
+                merged = {"item": item_id, "number": pr.get("number"), "by": decision["by"]}
+                # The instruction files the merged build edited: the digest
+                # reads them from this event, so it reads no row.
+                files = [e["file"] for e in instruction_notes(row)["instructions"]]
+                if files:
+                    merged["instructions"] = files
+                found = [["pr-merged", merged]]
                 lines = [f"factory: {item_id} merged"]
             elif do == "park" and stage == "parked":
                 # Already parked: it stays so, and the close is said once (a

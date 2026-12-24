@@ -321,13 +321,22 @@ REVIEW_WORDS = {"pass": "review passed", "changes": "the review asked for change
 
 def _pull_notes(pull: dict) -> list:
     """The lines under one pull request of `factory prs` and `factory pr
-    --open`: each note for an instruction file, each surface the build left
-    out, each thing the review found unfinished. Every text through _shown."""
+    --open`: each instruction file the build edited (the sentence pulls
+    sends, instructionWords), each line the review found not plain, each
+    note for an instruction file, each surface the build left out, each
+    thing the review found unfinished. Every text through _shown."""
     def listed(key):
         value = pull.get(key)
         return value if isinstance(value, list) else []
 
     lines = []
+    for words in listed("instructionWords"):
+        if isinstance(words, str):
+            lines.append("    " + _shown(words))
+    for odd in listed("notPlain"):
+        if isinstance(odd, dict):
+            lines.append("    " + _shown(f"not plain ({odd.get('file')}): {odd.get('text')}: "
+                                         f"{odd.get('why')}"))
     for note in listed("docNotes"):
         if isinstance(note, dict):
             lines.append("    " + _shown(f"to add to {note.get('file')}: {note.get('text')}"))
@@ -1021,9 +1030,10 @@ def build_parser() -> argparse.ArgumentParser:
     fp.add_argument("--json", action="store_true", help="print the precedents as JSON")
     fp = fsub.add_parser(
         "prs", help="list the pull requests",
-        description="List the pull requests. Under each one: the notes for the project's "
-                    "instruction files, what the build left out and what the review "
-                    "found unfinished.")
+        description="List the pull requests. Under each one: the instruction files the "
+                    "build changed and the lines the review found not plain, the notes "
+                    "for the project's instruction files, what the build left out and "
+                    "what the review found unfinished.")
     fp.add_argument("path")
     fp.add_argument("--json", action="store_true",
                     help="print the pull requests and main's state as JSON")
