@@ -468,8 +468,11 @@ auditor), is what remains.
   (`core.DECISION_RECORD_KEYS`) or the `screen` stage to 4 (`DECISIONS_SCHEMA_VERSION`), and
   an execution record (`core.EXECUTION_RECORD_KEYS`: `build`, `verify`, `reviewed`, `pr`,
   `rework`) to 5 (`EXECUTION_SCHEMA_VERSION`), a key of the build method, the review's
-  `unfinished` or `rework.conflicts` to 6 (`METHOD_SCHEMA_VERSION`), and a pull-request
-  record whose `why` holds `checks-failed` to 7 (`CHECKS_FAILED_SCHEMA_VERSION`), so an
+  `unfinished` or `rework.conflicts` to 6 (`METHOD_SCHEMA_VERSION`), a pull-request
+  record whose `why` holds `checks-failed` to 7 (`CHECKS_FAILED_SCHEMA_VERSION`), and a
+  build record's `instructions` or a reviewed record's `notPlain` to 8
+  (`INSTRUCTIONS_SCHEMA_VERSION`; neither is a record key of its own, so neither is in
+  `FACTORY_RECORD_KEYS` or `METHOD_BUILD_KEYS`), so an
   older plugin reports an unsupported version, not a damaged file. `validate` cuts
   `SCHEMA_VERSIONS` at each version's own index, never from the end: a new version adds
   its own check and leaves the older ones as they are.

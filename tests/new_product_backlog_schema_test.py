@@ -118,6 +118,31 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         self.assertEqual(set(rework["required"]), {"count", "from", "at", "evidence"})
         self.assertEqual(rework["properties"]["count"]["minimum"], 0)
 
+    def test_instruction_records_match_core(self):
+        props = ITEM["properties"]["factory"]["properties"]
+        whole = {"type": "integer", "minimum": 0}
+        filled = lambda most: {"type": "string", "minLength": 1, "maxLength": most}  # noqa: E731
+        self.assertEqual(props["build"]["properties"]["instructions"], {
+            "type": "array", "minItems": 1, "maxItems": core.INSTRUCTION_FILES_MAX,
+            "items": {"type": "object", "additionalProperties": False,
+                      "required": ["file", "added", "deleted"],
+                      "properties": {"file": filled(core.PATH_MAX), "added": whole,
+                                     "deleted": whole}}})
+        self.assertEqual(props["reviewed"]["properties"]["notPlain"], {
+            "type": "array", "minItems": 1, "maxItems": core.NOT_PLAIN_MAX,
+            "items": {"type": "object", "additionalProperties": False,
+                      "required": ["file", "text", "why"],
+                      "properties": {"file": filled(core.PATH_MAX),
+                                     "text": filled(core.NOT_PLAIN_TEXT_MAX),
+                                     "why": filled(core.NOT_PLAIN_WHY_MAX)}}})
+        self.assertEqual(SCHEMA["properties"]["schemaVersion"]["enum"][-1],
+                         core.INSTRUCTIONS_SCHEMA_VERSION)
+        # Neither key is required, and neither is a record of its own.
+        self.assertNotIn("instructions", props["build"]["required"])
+        self.assertNotIn("notPlain", props["reviewed"]["required"])
+        self.assertNotIn("instructions", props)
+        self.assertNotIn("notPlain", props)
+
     def test_decision_records_match_core(self):
         props = ITEM["properties"]["factory"]["properties"]
         self.assertEqual(props["confirmedAt"], {"type": "string", "minLength": 1})
@@ -204,7 +229,7 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
                          {"at", "run", "outcome", "model", "complexity", "branch", "base",
                           "head", "files", "lines", "binary", "classes", "summary", "choices",
                           "checks", "followUps", "door", "testsChanged", "triedToPush",
-                          "denials", "blocked", *core.METHOD_BUILD_KEYS})
+                          "denials", "blocked", *core.METHOD_BUILD_KEYS, "instructions"})
         bp = build["properties"]
         self.assertEqual(bp["outcome"]["enum"], list(core.BUILD_OUTCOMES))
         self.assertEqual(bp["complexity"]["enum"], list(core.COMPLEXITIES))
@@ -270,7 +295,7 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         self.assertEqual(set(reviewed["required"]), {"at", "run", "head", "verdict", "model"})
         self.assertEqual(set(reviewed["properties"]),
                          {"at", "run", "head", "verdict", "model", "reason", "acceptance",
-                          "findings", "withheld", "unfinished"})
+                          "findings", "withheld", "unfinished", "notPlain"})
         rp = reviewed["properties"]
         self.assertEqual(rp["head"], commit)
         self.assertEqual(rp["verdict"]["enum"], list(core.REVIEW_VERDICTS))

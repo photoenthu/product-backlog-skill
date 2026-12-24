@@ -31,9 +31,11 @@ METHOD_SCHEMA_VERSION = 6      # required once a build record carries a method k
                                # reviewed record `unfinished` or a rework record `conflicts`
 CHECKS_FAILED_SCHEMA_VERSION = 7   # required once a pull request record's why holds
                                    # checks-failed, a reason 0.18.0 and older do not know
+INSTRUCTIONS_SCHEMA_VERSION = 8    # required once a build record carries `instructions` or
+                                   # a reviewed record `notPlain`, keys 0.18.1 does not know
 SCHEMA_VERSIONS = (SCHEMA_VERSION, FACTORY_SCHEMA_VERSION, FRONT_HALF_SCHEMA_VERSION,
                    DECISIONS_SCHEMA_VERSION, EXECUTION_SCHEMA_VERSION, METHOD_SCHEMA_VERSION,
-                   CHECKS_FAILED_SCHEMA_VERSION)
+                   CHECKS_FAILED_SCHEMA_VERSION, INSTRUCTIONS_SCHEMA_VERSION)
 STATUSES = ("new", "pending", "shipped", "discarded")
 PRIORITIES = ("critical", "high", "medium", "low")
 DEFAULT_STATUS = "new"
@@ -177,6 +179,16 @@ AGENTS_MAX = 500               # sub-agents of one role counted on the row
 UNFINISHED_MAX = 10            # reviewed.unfinished
 UNFINISHED_TEXT_MAX = 300
 METHOD_BUILD_KEYS = ("method", "agents", "reviewedLast", "surfaces", "docNotes", "replayed")
+# A build that may edit the project's instruction files (0.19.0, with
+# stages.build.instructions "edit"). build.instructions lists the files it
+# changed, with the lines added and deleted in each; reviewed.notPlain the
+# added lines the review did not find plain. Neither is in METHOD_BUILD_KEYS:
+# they need schema version 8, not 6.
+INSTRUCTION_FILES_MAX = 10     # build.instructions, and the files one build may edit
+INSTRUCTION_CHARS_MAX = 4000   # the added lines of those files a review is shown apart
+NOT_PLAIN_MAX = 10             # reviewed.notPlain
+NOT_PLAIN_TEXT_MAX = 200       # the line itself, as the review quotes it
+NOT_PLAIN_WHY_MAX = 300
 
 
 class BacklogError(Exception):
@@ -538,6 +550,15 @@ def _text_problems(record: dict, p: str, limits: dict) -> list[str]:
             for k, most in limits.items() if k in record and not _is_text(record[k], most)]
 
 
+def _filled(record: dict, p: str, limits: dict) -> list[str]:
+    """A problem for each key of `limits` present in `record` whose value is
+    not a string of 1 to its limit characters. `_text_problems` lets an empty
+    string through; a file name or a quoted line that is empty says nothing."""
+    return [f"{p}.{k}: must be a string of 1 to {most} characters"
+            for k, most in limits.items()
+            if k in record and not (_is_text(record[k], most) and record[k])]
+
+
 def _validate_source(source, p: str) -> list[str]:
     if not (isinstance(source, dict) and set(source) == {"kind", "ref"}
             and source["kind"] in SOURCE_KINDS and _is_str(source["ref"])):
@@ -801,12 +822,39 @@ def _validate_surface(surface, p: str) -> list[str]:
     return problems
 
 
+def _some(records, p: str, most: int, check) -> list[str]:
+    """A list of 1 to `most` records, each checked by `check(record, name)`.
+    An empty list is refused: the key is left out when there is nothing to
+    say, so its presence alone can decide the schema version."""
+    if not (isinstance(records, list) and 1 <= len(records) <= most):
+        return [f"{p}: must be a list of 1 to {most}"]
+    return _each(records, p, most, check)
+
+
+def _instruction_entry(entry, p: str) -> list[str]:
+    """One instruction file a build edited: its path and the lines added and
+    deleted in it."""
+    if not (isinstance(entry, dict) and set(entry) == {"file", "added", "deleted"}):
+        return [f"{p}: must have exactly file, added, deleted"]
+    return (_filled(entry, p, {"file": PATH_MAX})
+            + _wholes(entry, p, ("added", "deleted")))
+
+
+def _not_plain_entry(entry, p: str) -> list[str]:
+    """One added line of an instruction file the review did not find plain:
+    the file, the line and why."""
+    if not (isinstance(entry, dict) and set(entry) == {"file", "text", "why"}):
+        return [f"{p}: must have exactly file, text, why"]
+    return _filled(entry, p, {"file": PATH_MAX, "text": NOT_PLAIN_TEXT_MAX,
+                              "why": NOT_PLAIN_WHY_MAX})
+
+
 def _validate_build(build, p: str) -> list[str]:
     problems = _object_problems(
         build, p, ("at", "run", "outcome", "model"),
         ("complexity", "branch", "base", "head", "files", "lines", "binary", "classes",
          "summary", "choices", "checks", "followUps", "door", "testsChanged", "triedToPush",
-         "denials", "blocked", *METHOD_BUILD_KEYS))
+         "denials", "blocked", *METHOD_BUILD_KEYS, "instructions"))
     if problems:
         return problems
     problems.extend(_strings(build, p, ("at", "run", "model")))
@@ -858,6 +906,14 @@ def _validate_build(build, p: str) -> list[str]:
         problems.extend(_each(build["docNotes"], f"{p}.docNotes", DOC_NOTES_MAX,
                               lambda n, q: _exact(n, q, ("file", "text"),
                                                   {"file": PATH_MAX, "text": DOC_NOTE_MAX})))
+    if "instructions" in build:
+        q = f"{p}.instructions"
+        found = _some(build["instructions"], q, INSTRUCTION_FILES_MAX, _instruction_entry)
+        if not found:
+            files = [entry["file"] for entry in build["instructions"]]
+            if len(set(files)) != len(files):
+                found.append(f"{q}: must not name a file twice")
+        problems.extend(found)
     if build["outcome"] == "blocked":
         if "blocked" not in build:
             problems.append(f"{p}.blocked: is required when the outcome is blocked")
@@ -924,7 +980,8 @@ def _validate_finding(finding, p: str) -> list[str]:
 
 def _validate_reviewed(reviewed, p: str) -> list[str]:
     problems = _object_problems(reviewed, p, ("at", "run", "head", "verdict", "model"),
-                                ("reason", "acceptance", "findings", "withheld", "unfinished"))
+                                ("reason", "acceptance", "findings", "withheld", "unfinished",
+                                 "notPlain"))
     if problems:
         return problems
     problems.extend(_strings(reviewed, p, ("at", "run", "model")))
@@ -946,6 +1003,9 @@ def _validate_reviewed(reviewed, p: str) -> list[str]:
     if "findings" in reviewed:
         problems.extend(_each(reviewed["findings"], f"{p}.findings", FINDINGS_MAX,
                               _validate_finding))
+    if "notPlain" in reviewed:
+        problems.extend(_some(reviewed["notPlain"], f"{p}.notPlain", NOT_PLAIN_MAX,
+                              _not_plain_entry))
     return problems
 
 
@@ -1062,6 +1122,18 @@ def _needs_version_7(factory) -> bool:
     return isinstance(why, list) and "checks-failed" in why
 
 
+def _needs_version_8(factory) -> bool:
+    """A factory object that only schema version 8 can hold: its build record
+    carries `instructions` or its reviewed record `notPlain`. A plugin older
+    than 0.19.0 knows neither key, so it must be told the version is one it
+    does not support, not that the file is damaged."""
+    if not isinstance(factory, dict):
+        return False
+    build, reviewed = factory.get("build"), factory.get("reviewed")
+    return ((isinstance(build, dict) and "instructions" in build)
+            or (isinstance(reviewed, dict) and "notPlain" in reviewed))
+
+
 def validate(data: object) -> list[str]:
     """Return a list of human-readable problems. Empty list == valid.
 
@@ -1073,7 +1145,7 @@ def validate(data: object) -> list[str]:
         return ["top level: must be an object"]
     version = data.get("schemaVersion")
     if version not in SCHEMA_VERSIONS:
-        problems.append("schemaVersion: must be 1, 2, 3, 4, 5, 6 or 7")
+        problems.append("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7 or 8")
     items = data.get("items")
     if not isinstance(items, list):
         return problems + ["items: must be an array"]
@@ -1107,6 +1179,10 @@ def validate(data: object) -> list[str]:
             isinstance(it, dict) and _needs_version_7(it.get("factory")) for it in items):
         problems.append("schemaVersion: must be 7 when a pull request record's why has "
                         "checks-failed")
+    if version in SCHEMA_VERSIONS[:SCHEMA_VERSIONS.index(INSTRUCTIONS_SCHEMA_VERSION)] and any(
+            isinstance(it, dict) and _needs_version_8(it.get("factory")) for it in items):
+        problems.append("schemaVersion: must be 8 when a build record has instructions or a "
+                        "reviewed record has notPlain")
     problems.extend(_validate_integrity(items))
     return problems
 
@@ -1281,9 +1357,10 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
     4 if it carries a decision record key or is at the stage screen, 5 if
     it carries an execution record key, 6 if its build record carries a key
     of the build method, its reviewed record `unfinished` or its rework record
-    `conflicts`, or 7 if its pull request record's `why` holds checks-failed.
-    A version is never lowered. Raises (leaving `data` untouched) if the result
-    would be invalid. Returns the item."""
+    `conflicts`, 7 if its pull request record's `why` holds checks-failed, or
+    8 if its build record carries `instructions` or its reviewed record
+    `notPlain`. A version is never lowered. Raises (leaving `data` untouched)
+    if the result would be invalid. Returns the item."""
     idx = _find_index(data, item_id)
     current = dict(data["items"][idx])
     version = data.get("schemaVersion", SCHEMA_VERSION)
@@ -1291,7 +1368,9 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
         current.pop("factory", None)
     else:
         current["factory"] = factory
-        if _needs_version_7(factory):
+        if _needs_version_8(factory):
+            wanted = INSTRUCTIONS_SCHEMA_VERSION
+        elif _needs_version_7(factory):
             wanted = CHECKS_FAILED_SCHEMA_VERSION
         elif _needs_version_6(factory):
             wanted = METHOD_SCHEMA_VERSION

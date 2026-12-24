@@ -6,7 +6,7 @@
   "additionalProperties": false,
   "required": ["schemaVersion", "items"],
   "properties": {
-    "schemaVersion": { "type": "integer", "enum": [1, 2, 3, 4, 5, 6, 7] },
+    "schemaVersion": { "type": "integer", "enum": [1, 2, 3, 4, 5, 6, 7, 8] },
     "items": {
       "type": "array",
       "items": { "$ref": "#/$defs/item" }
@@ -307,6 +307,19 @@
                       "text": { "type": "string", "maxLength": 400 }
                     }
                   }
+                },
+                "instructions": {
+                  "type": "array", "minItems": 1, "maxItems": 10,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["file", "added", "deleted"],
+                    "properties": {
+                      "file": { "type": "string", "minLength": 1, "maxLength": 300 },
+                      "added": { "type": "integer", "minimum": 0 },
+                      "deleted": { "type": "integer", "minimum": 0 }
+                    }
+                  }
                 }
               }
             },
@@ -383,6 +396,19 @@
                 "unfinished": {
                   "type": "array", "minItems": 1, "maxItems": 10,
                   "items": { "type": "string", "maxLength": 300 }
+                },
+                "notPlain": {
+                  "type": "array", "minItems": 1, "maxItems": 10,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["file", "text", "why"],
+                    "properties": {
+                      "file": { "type": "string", "minLength": 1, "maxLength": 300 },
+                      "text": { "type": "string", "minLength": 1, "maxLength": 200 },
+                      "why": { "type": "string", "minLength": 1, "maxLength": 300 }
+                    }
+                  }
                 }
               }
             },
