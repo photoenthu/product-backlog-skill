@@ -3593,14 +3593,45 @@ class ResultFieldsTest(unittest.TestCase):
             with self.subTest(sentence=sentence):
                 self.assertIn(sentence, self.problems(docNotes=value))
 
+    def test_an_answer_exactly_at_every_limit_passes(self):
+        surfaces = [{"kind": "config", "name": "n" * 80, "status": "left-out",
+                     "paths": ["p" * 300] * 5, "why": "w" * 300} for _ in range(30)]
+        notes = [{"file": "f" * 300, "text": "t" * 400}] * 3
+        self.assertEqual(self.problems(surfaces=surfaces, docNotes=notes), [])
+
+    def test_wrong_types_and_empty_texts_are_refused(self):
+        entry = {"kind": "config", "name": "x", "status": "left-out", "why": "y"}
+        for key in ("name", "why"):
+            for value in (True, 5, ""):
+                with self.subTest(key=key, value=value):
+                    found = self.problems(surfaces=[dict(entry, **{key: value})])
+                    self.assertTrue(any(f.startswith(f"surfaces[0].{key}: must be a text")
+                                        for f in found), found)
+        note = {"file": "CLAUDE.md", "text": "t"}
+        for key in ("file", "text"):
+            for value in (True, 5, ""):
+                with self.subTest(key=key, value=value):
+                    found = self.problems(docNotes=[dict(note, **{key: value})])
+                    self.assertTrue(any(f.startswith(f"docNotes[0].{key}: must be a text")
+                                        for f in found), found)
+        for value in ("x", 5, {}, None):
+            self.assertIn("docNotes: must be a list of at most 3",
+                          self.problems(docNotes=value))
+        self.assertIn("docNotes[0]: must have exactly file, text",
+                      self.problems(docNotes=[dict(note, extra="x")]))
+        for value in (5, None, ["changed"]):
+            self.assertIn("surfaces[0].status: must be one of changed, not-impacted, "
+                          "already-covered, left-out",
+                          self.problems(surfaces=[dict(entry, status=value)]))
+
     def test_every_text_is_plain(self):
         entry = {"kind": "config", "name": "x", "status": "left-out", "why": "y"}
-        for key, value in (("name", "a\tb"), ("why", "a\nb"), ("paths", ["a‮b"])):
+        for key, value in (("name", "a\tb"), ("why", "a\nb"), ("paths", ["a\u202eb"])):
             with self.subTest(key=key):
                 found = self.problems(surfaces=[dict(entry, **{key: value})])
                 self.assertEqual(len(found), 1, found)
                 self.assertTrue(found[0].startswith(f"surfaces[0].{key}: "), found)
-        for key, value in (("file", "CLAUDE.md‎"), ("text", "a\nb")):
+        for key, value in (("file", "CLAUDE.md\u200e"), ("text", "a\nb")):
             with self.subTest(key=key):
                 found = self.problems(docNotes=[dict({"file": "CLAUDE.md", "text": "t"},
                                                      **{key: value})])
