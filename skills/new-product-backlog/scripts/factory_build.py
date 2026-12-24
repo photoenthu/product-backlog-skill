@@ -2361,8 +2361,7 @@ def row_surfaces(surfaces) -> list:
 FIXED_KINDS_MISSING = ("surfaces: a full build must carry an entry for each of "
                        + ", ".join(core.SURFACE_FIXED_KINDS) + "; missing: {kinds}")
 DOC_NOTE_FILES = ("CLAUDE.md", "AGENTS.md")
-DOC_NOTE_FILE = ("docNotes[{n}].file: must be a CLAUDE.md or AGENTS.md of the repository, by "
-                 "its path from the root")
+DOC_NOTE_MODES = ("100644", "100755")     # a regular file in git's tree, never a link
 
 
 def _surface_problems(result, changed, method) -> list:
@@ -2391,25 +2390,28 @@ def _surface_problems(result, changed, method) -> list:
     return problems
 
 
-def _doc_note_problems(result, root, base) -> list:
-    """A result's docNotes against the base: each names a CLAUDE.md or an
-    AGENTS.md (the last part of the path, compared with store.fold_name)
-    that exists at `base`, by a path inside the repository."""
-    wanted = {store.fold_name(name) for name in DOC_NOTE_FILES}
-    problems = []
-    for n, note in enumerate(result.get("docNotes") or []):
+def kept_doc_notes(result, root, base) -> tuple:
+    """Which of a result's docNotes are kept, as (kept, dropped): a note is
+    kept when its path, a path inside the repository (factory_git.check_path),
+    ends in exactly CLAUDE.md or AGENTS.md (no fold: another case is another
+    name to git) and `base` holds a regular file there (DOC_NOTE_MODES: not
+    a folder, not a link; factory_git.mode_of, by path). Anything git cannot
+    answer counts as not there. A note that fails is dropped, never a
+    problem: a note is advice to the operator that code never applies, so
+    its file's spelling does not throw a build away. `dropped` is how many."""
+    kept = []
+    notes = result.get("docNotes") or []
+    for note in notes:
         path = note["file"]
         try:
             fgit.check_path(path)
-            named = store.fold_name(posixpath.basename(path)) in wanted
-        except ValueError:
-            named = False
-        if not named:
-            problems.append(DOC_NOTE_FILE.format(n=n))
-        elif not fgit.exists_in(root, base, path):
-            problems.append(f"docNotes[{n}].file: {store.one_line(path, 200)} does not exist "
-                            "at the base")
-    return problems
+            there = (posixpath.basename(path) in DOC_NOTE_FILES
+                     and fgit.mode_of(root, base, path) in DOC_NOTE_MODES)
+        except (ValueError, fgit.GitError):
+            there = False
+        if there:
+            kept.append(copy.deepcopy(note))
+    return kept, len(notes) - len(kept)
 
 
 PAPERS = ("spec.md", "plan.md")
@@ -2421,7 +2423,8 @@ def keep_papers(repo, folder) -> list:
     .factory/plan.md of the held copy `repo`) into the run folder `folder`,
     for a person who asks what the build decided. Nothing reads them back:
     the factory's review never sees them. Opened by descriptors with no
-    link followed, regular files only, at most PAPER_MAX bytes of each.
+    link followed, regular files with one name only (a hard link may be a
+    file outside the copy), at most PAPER_MAX bytes of each.
     Returns the names kept. Never a failure: what cannot be read or written
     is left out."""
     kept = []
@@ -2442,8 +2445,9 @@ def keep_papers(repo, folder) -> list:
                 except OSError:
                     continue
                 try:
-                    if not stat.S_ISREG(os.fstat(fd).st_mode):
-                        continue
+                    seen = os.fstat(fd)
+                    if not stat.S_ISREG(seen.st_mode) or seen.st_nlink != 1:
+                        continue                # a second name may be a file elsewhere
                     data = b""
                     while len(data) < PAPER_MAX:
                         chunk = os.read(fd, PAPER_MAX - len(data))
@@ -2476,9 +2480,10 @@ def build_validate(result, item, ctx) -> list:
     the config's for the row the run was started for (method_of), the same
     the spec was built from. Later, on the kept commit: every path of a
     `changed` surface is a path the change touched, a full build answers
-    each fixed kind (_surface_problems), and each doc note names a CLAUDE.md
-    or AGENTS.md that exists at the base (_doc_note_problems). A full
-    build's spec and plan are copied into the run folder (keep_papers).
+    each fixed kind (_surface_problems). A doc note that does not name a
+    CLAUDE.md or AGENTS.md file at the base is dropped, never a problem
+    (kept_doc_notes), and build.json counts the drop (docNotesDropped). A
+    full build's spec and plan are copied into the run folder (keep_papers).
 
     For `built`, in this order: the attempt's folder (named by meta.json's
     token, which no profile can write) is moved where no profile ever named
@@ -2617,10 +2622,6 @@ def _validate_held(result, item, ctx, branch, base, repo) -> list:
     if long:
         problems.append(TEST_PATH_LONG.format(names=_named(long)))
     problems += _surface_problems(result, changed, method)
-    try:
-        problems += _doc_note_problems(result, root, base)
-    except fgit.GitError as e:
-        problems.append(f"docNotes: the base could not be read: {e.text or e.kind}")
     if problems:
         return problems
     denials = ctx.get("denials") or []
@@ -2635,9 +2636,13 @@ def _validate_held(result, item, ctx, branch, base, repo) -> list:
     if method == "full":
         facts["agents"] = agent_counts(ctx.get("stream"))
         facts["reviewedLast"] = reviewed_last(ctx.get("stream"))
-    for key in ("surfaces", "docNotes"):
-        if result.get(key):
-            facts[key] = copy.deepcopy(result[key])
+    if result.get("surfaces"):
+        facts["surfaces"] = copy.deepcopy(result["surfaces"])
+    notes, dropped = kept_doc_notes(result, root, base)
+    if notes:
+        facts["docNotes"] = notes
+    if dropped:
+        facts["docNotesDropped"] = dropped
     store.write_json(store.runs_dir(backlog) / ctx["run"] / FACTS_FILE, facts)
     return []
 
@@ -2652,8 +2657,10 @@ def build_next(item, result, ctx) -> dict:
 
     The record says the method, and for a full build the sub-agents the
     run's record showed and whether a reviewer came last (from build.json);
-    the result's surfaces as the row keeps them (row_surfaces) and its doc
-    notes. Any of these moves the file to schema version 6 (core)."""
+    the result's surfaces as the row keeps them (row_surfaces) and the doc
+    notes validate kept (build.json's, never the result's). Any of these
+    moves the file to schema version 6 (core). The built event says how many
+    notes were dropped (docNotesDropped, only when some were)."""
     now, cfg, run = ctx["now"], ctx["cfg"], ctx["run"]
     complexity = level(item, cfg)
     model = cfg["stages"]["build"]["byComplexity"][complexity]["model"]
@@ -2688,14 +2695,18 @@ def build_next(item, result, ctx) -> dict:
             record[key] = copy.deepcopy(facts[key])
     if result.get("surfaces"):
         record["surfaces"] = row_surfaces(result["surfaces"])
-    if result.get("docNotes"):
-        record["docNotes"] = copy.deepcopy(result["docNotes"])
+    if facts.get("docNotes"):
+        record["docNotes"] = copy.deepcopy(facts["docNotes"])
+    said = {"run": run, "head": facts["head"], "files": facts["files"],
+            "lines": facts["lines"], "door": facts["door"],
+            "testsChanged": len(facts["testsChanged"]), "triedToPush": facts["triedToPush"],
+            "method": method}
+    dropped = facts.get("docNotesDropped")
+    if isinstance(dropped, int) and not isinstance(dropped, bool) and dropped > 0:
+        said["docNotesDropped"] = dropped
     return {"stage": "verify",
             "factory": {"build": record, "verify": None, "reviewed": None},
-            "events": [["built", {"run": run, "head": facts["head"], "files": facts["files"],
-                                  "lines": facts["lines"], "door": facts["door"],
-                                  "testsChanged": len(facts["testsChanged"]),
-                                  "triedToPush": facts["triedToPush"], "method": method}]]}
+            "events": [["built", said]]}
 
 
 # ---------------------------------------------------------- going back ----

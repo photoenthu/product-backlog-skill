@@ -68,7 +68,7 @@ SURFACES = [{"kind": kind, "name": f"the {kind} here", "status": "not-impacted"}
 STREAMS = Path(__file__).resolve().parent / "fixtures" / "build_streams"
 GOOD_PLAY = ("explorer", "architect", "implementer", "reviewer", "reviewer")
 NO_FACTS = "method: the run reported no sub-agent facts, so the method cannot be checked"
-VERIFY =[{"name": "tests", "run": "true", "timeoutSeconds": 60}]
+VERIFY = [{"name": "tests", "run": "true", "timeoutSeconds": 60}]
 PUSH_MESSAGE = ("The factory pushes and opens the pull request. A build never pushes, never "
                 "runs gh and never changes a remote.")
 LAUNCHCTL_MESSAGE = "A build never runs launchctl: the jobs of this account are the operator's."
@@ -3506,26 +3506,56 @@ class MethodValidateTest(Validated):
         entry = dict(self.changed, paths=["src/old.py", "src/new.py"])
         self.assertEqual(self.validate(built(surfaces=[entry])), [])
 
-    def test_a_doc_note_names_an_instruction_file_at_the_base(self):
+    def test_a_doc_note_that_fails_against_the_base_is_dropped_and_the_build_kept(self):
         self.item = row(triage=triage_record("simple"))
         self.cfg = direct(self.cfg)
         self.publish({"CLAUDE.md": "# rules\n", "docs/AGENTS.md": "# more\n",
-                      "README.md": "# readme\n"})
-        which = ("docNotes[{n}].file: must be a CLAUDE.md or AGENTS.md of the repository, by "
-                 "its path from the root")
-        for files, wanted in (
-                (["CLAUDE.md", "docs/AGENTS.md"], []),
-                (["README.md"], [which.format(n=0)]),
-                (["CLAUDE.md", "../CLAUDE.md"], [which.format(n=1)]),
-                (["/tmp/CLAUDE.md"], [which.format(n=0)]),
-                (["src/CLAUDE.md"], ["docNotes[0].file: src/CLAUDE.md does not exist at the base"]),
-                (["docs/CLAUDE.local.md"], [which.format(n=0)])):
+                      "README.md": "# readme\n", "sub/CLAUDE.md/inside.md": "# folder\n"})
+        os.symlink("../CLAUDE.md", self.root / "docs" / "CLAUDE.md")
+        raw_git(self.root, "add", "--", "docs/CLAUDE.md")
+        raw_git(self.root, "commit", "-q", "-m", "a link")
+        fixture_git(self.root, "push", "-q", "origin", "main")
+        for files, kept in (
+                (["CLAUDE.md", "docs/AGENTS.md"], ["CLAUDE.md", "docs/AGENTS.md"]),
+                (["claude.md"], []),                    # another case: opens the file here
+                (["docs/agents.md", "CLAUDE.md"], ["CLAUDE.md"]),
+                (["sub/CLAUDE.md"], []),                # a folder at the path
+                (["docs/CLAUDE.md"], []),               # a link at the path
+                (["src/CLAUDE.md"], []),                # not there
+                (["README.md"], []),
+                (["CLAUDE.md", "../CLAUDE.md"], ["CLAUDE.md"]),
+                (["/tmp/CLAUDE.md"], []),
+                (["./CLAUDE.md"], []),
+                (["docs/CLAUDE.local.md"], [])):
             with self.subTest(files=files):
                 self.ready()
                 notes = [{"file": f, "text": "The timeout has one owner."} for f in files]
-                self.assertEqual(self.validate(built(docNotes=notes)), wanted)
-                if not wanted:
-                    self.assertEqual(self.facts()["docNotes"], notes)
+                self.assertEqual(self.validate(built(docNotes=notes)), [])
+                facts = self.facts()
+                self.assertEqual([n["file"] for n in facts.get("docNotes", [])], kept)
+                dropped = len(files) - len(kept)
+                if dropped:
+                    self.assertEqual(facts["docNotesDropped"], dropped)
+                else:
+                    self.assertNotIn("docNotesDropped", facts)
+                if not kept:
+                    self.assertNotIn("docNotes", facts)
+                self.assertTrue(self.branch_kept())
+
+    def test_a_base_git_cannot_read_drops_every_note(self):
+        self.item = row(triage=triage_record("simple"))
+        self.cfg = direct(self.cfg)
+        self.publish({"CLAUDE.md": "# rules\n"})
+        self.ready()
+        notes = [{"file": "CLAUDE.md", "text": "The timeout has one owner."}]
+
+        def broken(root, commit, path, timeout=None):
+            raise fgit.GitError("timeout", "git ls-tree took too long")
+
+        with mock.patch.object(build.fgit, "mode_of", broken):
+            self.assertEqual(self.validate(built(docNotes=notes)), [])
+        self.assertNotIn("docNotes", self.facts())
+        self.assertEqual(self.facts()["docNotesDropped"], 1)
 
     def test_the_spec_and_the_plan_are_kept_beside_the_run(self):
         folder = self.ready()
@@ -3550,6 +3580,18 @@ class MethodValidateTest(Validated):
         self.assertEqual(len((folder / "plan.md").read_bytes()), build.PAPER_MAX)
         self.assertEqual((build.PAPERS, build.PAPER_MAX), (("spec.md", "plan.md"), 512 * 1024))
         self.assertEqual(build.keep_papers(repo, self.scratch / "no-such-folder"), [])
+
+    def test_a_paper_with_a_second_name_is_not_kept(self):
+        folder = self.scratch / "papers-run"
+        folder.mkdir()
+        repo = self.scratch / "papers-repo"
+        (repo / ".factory").mkdir(parents=True)
+        elsewhere = self.scratch / "elsewhere.md"
+        elsewhere.write_text("not the build's\n")
+        os.link(elsewhere, repo / ".factory" / "spec.md")
+        (repo / ".factory" / "plan.md").write_text("# Plan\n")
+        self.assertEqual(build.keep_papers(repo, folder), ["plan.md"])
+        self.assertFalse((folder / "spec.md").exists())
 
 
 # ------------------------------------------------------------------ next ----
@@ -3627,11 +3669,11 @@ class NextTest(Project):
 
     def test_a_full_record_carries_what_the_stream_and_the_result_said(self):
         counts = {"explorer": 2, "architect": 1, "implementer": 3, "reviewer": 4}
-        self.facts(method="full", agents=counts, reviewedLast=False)
+        notes = [{"file": "CLAUDE.md", "text": "The timeout has one owner."}]
+        self.facts(method="full", agents=counts, reviewedLast=False, docNotes=notes)
         surfaces = SURFACES + [
             {"kind": "config", "name": "the timeout", "status": "changed", "paths": ["a.py"]},
             {"kind": "profile", "name": "billing", "status": "left-out", "why": "w" * 300}]
-        notes = [{"file": "CLAUDE.md", "text": "The timeout has one owner."}]
         item = row(triage=triage_record("moderate"))
         cfg = full(copy.deepcopy(self.cfg))
         answer = build.build_next(item, built(surfaces=surfaces, docNotes=notes),
@@ -3644,7 +3686,25 @@ class NextTest(Project):
         self.assertNotIn("paths", record["surfaces"][-2])
         self.assertEqual(record["docNotes"], notes)
         self.assertEqual(answer["events"][0][1]["method"], "full")
+        self.assertNotIn("docNotesDropped", answer["events"][0][1])
         self.assertEqual(self.apply(item, answer)["build"]["method"], "full")   # core takes it
+
+    def test_doc_notes_come_from_build_json_and_a_drop_is_said_once(self):
+        notes = [{"file": "CLAUDE.md", "text": "Kept."}, {"file": "claude.md", "text": "Not."}]
+        self.facts(method="direct", docNotes=notes[:1], docNotesDropped=1)
+        answer = build.build_next(row(triage=triage_record("simple")), built(docNotes=notes),
+                                  self.ctx())
+        self.assertEqual(answer["factory"]["build"]["docNotes"], notes[:1])
+        self.assertNotIn("docNotesDropped", answer["factory"]["build"])
+        self.assertEqual(answer["events"][0][1]["docNotesDropped"], 1)
+        self.facts(method="direct", docNotesDropped=2)      # every note dropped
+        answer = build.build_next(row(triage=triage_record("simple")),
+                                  built(docNotes=notes), self.ctx())
+        self.assertNotIn("docNotes", answer["factory"]["build"])
+        self.assertEqual(answer["events"][0][1]["docNotesDropped"], 2)
+        # The engine's own check of a handler's event takes the new key.
+        self.assertEqual(factory.factory_jobs.event_pair(answer["events"][0], "build")[1],
+                         answer["events"][0][1])
 
     def test_an_older_build_json_is_a_direct_build(self):
         self.facts()                                    # no method key
@@ -4263,6 +4323,17 @@ class TickTest(Project):
         self.assertTrue(named)
         for text in named:
             self.assertIsNone(stages.plain_line_problem(text), text)
+
+    def test_a_doc_note_the_base_does_not_hold_is_dropped_and_the_build_goes_on(self):
+        self.answer = built(docNotes=[{"file": "nowhere/CLAUDE.md", "text": "A note."}])
+        result = factory.tick(self.backlog, runner=self.runner, now=NOW)
+        self.assertEqual(result["result"], "ok")
+        obj = self.item_factory()
+        self.assertEqual(obj["stage"], "verify")
+        self.assertNotIn("docNotes", obj["build"])
+        found = [e for e in events.recent(self.backlog, 100) if e["type"] == "built"]
+        self.assertEqual(found[0]["docNotesDropped"], 1)
+        self.assertNotIn("nowhere", json.dumps(found[0]))
 
     def test_a_direct_build_still_ticks_through_and_says_direct(self):
         result = factory.tick(self.backlog, runner=self.runner, now=NOW)
