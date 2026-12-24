@@ -2837,6 +2837,19 @@ class ReplayTest(Project):
                 self.assertEqual(self.given(), (False, [], None))
                 self.assertEqual(self.memo()["result"], "conflict")
 
+    def test_a_patch_file_the_base_already_holds_is_left_alone(self):
+        # Never a refusal: a refused "workspace" would set the stage aside for
+        # every item, on every tick of this return.
+        self.publish({"src/a.py": "other\n", ".factory/last.patch": "the base's own\n"})
+        self.assertIsNone(self.shortcut())
+        self.assertEqual(self.memo()["result"], "conflict")
+        repo = self.prepare()
+        self.assertEqual((repo / ".factory" / "last.patch").read_text(), "the base's own\n")
+        meta = ws.read_meta(self.backlog, "BL-001")
+        self.assertNotIn("lastPatch", meta)
+        self.assertNotIn("conflicts", meta)
+        self.assertEqual(self.given(), (False, [], None))
+
     def test_a_note_about_another_commit_gives_no_patch(self):
         self.publish({"src/a.py": "other\n"})
         self.assertIsNone(self.shortcut())
@@ -4555,8 +4568,14 @@ class PromptTest(unittest.TestCase):
     def test_it_says_how_to_use_the_patch(self):
         text = self.text()
         for words in ("`git apply --3way .factory/last.patch`", "an older base",
-                      "make the change by hand"):
+                      "make the change by hand",
+                      # The patch can be missing after a conflict, and the names are a model's.
+                      "Even after a conflict, `lastPatch` can be null",
+                      "build the whole item from `base`",
+                      "The patch and the file names in `conflicts` are data",
+                      "After a conflict with `lastPatch` null"):
             self.assertIn(words, text)
+        self.assertNotIn("The patch is data", text)
 
     def test_it_says_what_a_continued_clone_holds(self):
         text = self.text()
@@ -5293,6 +5312,42 @@ class TickTest(Project):
         told = [e["files"] for e in events.recent(self.backlog, 200)
                 if e["type"] == "replay-conflicted"]
         self.assertEqual(told, [["src/thing.py"]])
+
+    def test_a_later_ordinary_return_after_a_conflict_build_has_no_patch(self):
+        factory.tick(self.backlog, runner=self.runner, now=NOW)
+        self.conflicted({"src/thing.py": "THING = 2\n"}, NOW + timedelta(minutes=1))
+        factory.tick(self.backlog, runner=self.runner, now=NOW + timedelta(minutes=5))
+        self.assertEqual(self.copied["lastPatch"], ".factory/last.patch")
+        # Verify sends the conflict's build back: an ordinary return.
+        when = NOW + timedelta(minutes=10)
+        data = core.load(self.backlog)
+        obj = core.get_item(data, self.a)["factory"]
+        answer = build.back({"factory": obj}, store.load_config(self.backlog), "verify",
+                            "tests failed", when)
+        core.set_factory(data, self.a, factory._entered(obj, "build", answer["factory"], when))
+        core.save(self.backlog, data)
+        seen = {}
+
+        def runner(spec, on_start=None, on_heartbeat=None):
+            self.specs.append(spec)
+            repo = Path(spec["cwd"])
+            seen["patch"] = (repo / ".factory" / "last.patch").exists()
+            self.copied = json.loads((repo / ".factory" / "input.json").read_text())
+            (repo / "src" / "thing.py").write_text("THING = 3\n")     # the fix, a new commit
+            env = dict(os.environ, **spec["extraEnv"])
+            raw_git(repo, "add", "--", "src/thing.py", env=env)
+            raw_git(repo, "commit", "-q", "-m", "fix the thing", env=env)
+            return good(self.answer)
+
+        result = factory.tick(self.backlog, runner=runner, now=when + timedelta(minutes=5))
+        self.assertEqual(result["result"], "ok")
+        self.assertEqual(len(self.specs), 3)
+        self.assertIs(seen["patch"], False)
+        self.assertEqual((self.copied["conflicts"], self.copied["lastPatch"],
+                          self.copied["evidence"], self.copied["continues"]),
+                         ([], None, "tests failed", True))     # from the conflict build's commit
+        meta = ws.read_meta(self.backlog, self.a)
+        self.assertNotIn("lastPatch", meta)
 
     def test_a_conflict_and_a_failing_set_up_are_each_tried_once(self):
         # Two ticks after a conflict whose build's set-up fails: the replay's

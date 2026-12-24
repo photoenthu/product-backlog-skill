@@ -2112,10 +2112,12 @@ def _leave_patch(backlog_path, item, root, repo, memo) -> None:
     Nothing is written, and the build starts from the base with its
     evidence alone, when the row no longer names the commit the replay
     tried, when git cannot make the patch, when it is longer than
-    LAST_PATCH_MAX, or when the base's own tree holds a .factory that is not
-    a real folder. The file is new (O_EXCL) and no link is followed. Raises
-    OSError or GitError when the copy or meta.json cannot be written; the
-    caller refuses the tick."""
+    LAST_PATCH_MAX, when the base's own tree holds a .factory that is not
+    a real folder, or when it already holds a .factory/last.patch (never a
+    refusal: a refused "workspace" would set the stage aside for every item
+    on every tick of this return). The file is new (O_EXCL) and no link is
+    followed. Raises OSError or GitError when the copy or meta.json cannot
+    be written; the caller refuses the tick."""
     record = (item.get("factory") or {}).get("build")
     if not isinstance(record, dict):
         return
@@ -2135,8 +2137,11 @@ def _leave_patch(backlog_path, item, root, repo, memo) -> None:
     except FileExistsError:             # the base's own tree holds one
         if folder.is_symlink() or not folder.is_dir():
             return
-    fd = os.open(folder / "last.patch", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                 0o644)
+    try:
+        fd = os.open(folder / "last.patch",
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    except FileExistsError:             # the base's own tree holds one: it is the base's
+        return
     with os.fdopen(fd, "wb") as f:
         f.write(data)
     files = [p for p in memo.get("files") or [] if isinstance(p, str)]

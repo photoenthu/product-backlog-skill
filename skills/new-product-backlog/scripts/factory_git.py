@@ -968,10 +968,14 @@ def patch_bytes(root, base, head, limit, timeout=60) -> bytes | None:
     """The change from `base` to `head` as one patch `git apply` takes:
     binary files included, full object ids (so `git apply --3way` can find
     the blobs), no rename detection, no external diff driver, no textconv
-    and no colour. None when it is longer than `limit` bytes. GitError when
-    git cannot read either commit."""
+    and no colour. The format is pinned by flags, so the operator's config
+    cannot change it (diff.noprefix, diff.mnemonicPrefix, diff.relative,
+    diff.submodule): the a/ and b/ prefixes, paths from the top level, a
+    submodule as its commit ids. None when it is longer than `limit` bytes.
+    GitError when git cannot read either commit."""
     return _bounded(root, ["diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff",
-                           "--no-textconv", "--no-color", "--end-of-options",
+                           "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/",
+                           "--no-relative", "--submodule=short", "--end-of-options",
                            _commit_arg(base), _commit_arg(head), "--"], limit, timeout)
 
 

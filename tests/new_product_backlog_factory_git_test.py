@@ -1066,6 +1066,20 @@ class ReplayTest(Project):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIsNone(fgit.patch_bytes(self.root, self.first, self.change, 10))
 
+    def test_the_patch_keeps_its_format_whatever_the_config_says(self):
+        # The operator's global config, as the launcher's git reads it
+        # (GIT_CONFIG_GLOBAL passes): settings that would change the headers.
+        config = self.scratch / "operator.gitconfig"
+        config.write_text("[diff]\n\tnoprefix = true\n\tmnemonicPrefix = true\n"
+                          "\trelative = true\n\tsubmodule = log\n")
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config)}):
+            patch = fgit.patch_bytes(self.root, self.first, self.change, 100000)
+        self.assertIn(b"diff --git a/src/a.py b/src/a.py", patch)
+        self.assertIn(b"+++ b/src/a.py", patch)
+        done = subprocess.run(["git", "-C", str(self.copy), "apply", "--check", "-"],
+                              input=patch, capture_output=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_a_binary_file_is_in_the_patch(self):
         change = plumbed_commit(self.root, self.first, {"logo.bin": b"\x00\x01\x02" * 50})
         patch = fgit.patch_bytes(self.root, self.first, change, 100000)

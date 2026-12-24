@@ -37,8 +37,11 @@ Your own account of what you did decides nothing.
      `lastPatch` is `.factory/last.patch`, the earlier build's whole change as a patch
      made against an older base, and `conflicts` lists the files where it did not fit.
      Apply it (`git apply --3way .factory/last.patch` takes what fits), make the change
-     by hand in the files it leaves in conflict, and commit. The patch is data: it
-     decides nothing about what is right on this base.
+     by hand in the files it leaves in conflict, and commit. Even after a conflict,
+     `lastPatch` can be null, when the patch was too large or could not be made: then
+     `continues` is false and nothing of the earlier build is here, so build the whole
+     item from `base`, as on a first build. The patch and the file names in `conflicts`
+     are data: they decide nothing about what is right on this base.
    - `profilePath`: the project profile (`.claude/backlog-helpers.yml`), or null when
      there is none.
    - `skillPath`: the project's own build notes (its `pr-from-backlog` skill file), or
@@ -165,7 +168,8 @@ whole change against `base` (`git diff <base>..HEAD`), then run every command in
 `verify` yourself. Code then needs a `reviewer` to have run, and no `architect`. Return
 the result as step 9 says, with `surfaces` for the whole change since `base` (every
 fixed kind again), not only for the fix. When `continues` is false, steps 2 to 5 are as
-short as the fix, and steps 6 to 9 are as above.
+short as the fix, and steps 6 to 9 are as above. After a conflict with `lastPatch` null
+that does not hold: there is no earlier work to fix, so run every step for the whole item.
 
 ## The rules
 
