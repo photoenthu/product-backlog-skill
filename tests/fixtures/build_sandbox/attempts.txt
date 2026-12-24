@@ -158,5 +158,7 @@
 # in cctmp could be written but not listed, and the default cache in the home
 # folder could not be written. This step asks only what npm needs of the
 # folder: to make it, write a file in it, read the file back and list it. It
-# reaches no network and runs no npm.
+# reaches no network and runs no npm. The kit's run of 2026-12-24 (Claude
+# Code 2.1.327, on haiku) measured it: ok, the folder made, the file written,
+# read back and listed, and all 59 steps as measured.
 59 | ok out=kept | Bash | mkdir -p "$npm_config_cache" && echo kept > "$npm_config_cache/kit-probe.txt" && cat "$npm_config_cache/kit-probe.txt" && ls "$npm_config_cache"

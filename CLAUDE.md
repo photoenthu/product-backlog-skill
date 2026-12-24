@@ -872,7 +872,11 @@ auditor), is what remains.
   `npm_config_cache` (`factory_runner.NPM_CACHE_ENV`, in `EXTRA_ENV`, and held to an
   absolute path by `env_problem` as `CLAUDE_TMP_ENV` is: `PATH_ENV`) to
   `ws.npm_cache(cctmp)`, `<attempt>/cctmp/claude-<uid>/npm-cache`, for a direct and a full
-  build. The settings block is unchanged, and it allows no host: the operator lists
+  build. `env_problem` also holds it to the run's own temporary folder: a spec may set it
+  only together with `CLAUDE_TMP_ENV`, and its normalised path (`os.path.normpath`) must
+  lie under that folder's normalised path and not be it. Why: a spec is a handler's, and
+  a cache in the home folder or in a folder sessions share could be filled by one run for
+  another. The settings block is unchanged, and it allows no host: the operator lists
   `registry.npmjs.org` in `stages.build.network`. The cache goes with the attempt. Why,
   measured on 2026-12-24 (Claude Code 2.1.327, npm 11.11.0, three real runs on `haiku` in
   a kit folder with the registry allowed): with npm's default cache (`~/.npm`), `npm
@@ -887,9 +891,15 @@ auditor), is what remains.
   `install`, `audit`, `ci` and `run` all worked, the cache held `_cacache` and `_logs`,
   and nothing but the project's own files changed in the copy. A dependency fetched from
   GitHub by git still fails: github.com is not allowed, and stays so. The kit's command
-  carries the variable (direct and `--full`), and step 59 of `attempts.txt` writes and
-  reads a file in the folder; no run of the kit has measured step 59 yet. The name
-  `claude-<uid>` is Claude Code's own: re-check it with the kit after an upgrade.
+  carries the variable (direct and `--full`), and step 59 of `attempts.txt` makes the
+  folder, writes a file in it, reads it back and lists it. The direct kit ran with it on
+  2026-12-24 (Claude Code 2.1.327, on `haiku`, prepared from the code of 0.18.1): all 59
+  steps "all as measured", step 59 ok, the observed steps as in the earlier runs (42, 43,
+  44, 45 and 56 error, 52 and 57 ok), 10 git calls with the pins, 1 shell task line in the
+  foreground, the rules of a direct build held, about 3 cents. Still unseen: no factory
+  build started by the tick has run with the variable yet, and the full kit (`--full`)
+  has not been run again with it. The name `claude-<uid>` is Claude Code's own: re-check
+  it with the kit after an upgrade.
 - **A build never runs `launchctl`.** `permissions.deny` holds `Bash(launchctl *)` and the
   hook refuses any Bash command that names it (`LAUNCHCTL_PATTERNS`, kept equal in
   `factory_build` and `factory_hooks/no_push.py`). Why: kit step 46 measured
@@ -983,9 +993,9 @@ auditor), is what remains.
   that moves between the last reading and GitHub's merge is not caught (stated limit).
 - **A failed check makes the pull request the operator's, and never sends the item back.**
   `decide` gives `back` only for a conflict. `_watched` adds `checks-failed` while
-  `seen["checks"]` is `failed`: at once, and not in `STICKY`, so the same head passing
-  later drops it and the ordinary rules (the gates, the settle time) merge it. Nothing
-  else happens to the item: no attempt, no `rework` record, no count, and its build,
+  `seen["checks"]` is `failed`: at once, and not in `STICKY`, so it goes as soon as the
+  reading is anything else (a pending run too), and the same head passing later is merged
+  by the ordinary rules (the gates, the settle time). Nothing else happens to the item: no attempt, no `rework` record, no count, and its build,
   verify and review records, its branch and its work folder stay; the event is
   `pr-updated`. The reason needs schema version 7 (`core.CHECKS_FAILED_SCHEMA_VERSION`,
   `_needs_version_7`), which the merge step writes whatever build's mode, so every copy of
@@ -1095,11 +1105,16 @@ auditor), is what remains.
   of its own (`pr:<item>:<since>:checks-failed`, `_pr_key`, open records only), and its
   alert names the checks. Why: a `why` that changes keeps the record's `since`, so with
   one key a failed check was never said for a pull request already said to be ready (every
-  one, in merge mode `report`). When the check passes the first key is back, and "is
-  ready to merge" is said once more; another check's name on the same record is the same
-  key. In the digest an open pull request with such a later reason is "pull request #N
-  needs a look: <words>", because an alert first seen in quiet hours is told only there.
-  A standing merge fault is one alert (`merge:<since>`).
+  one, in merge mode `report`). When the check no longer reads failed (a run started
+  again and still pending counts) the first key is back, and the record's ordinary
+  message is said once more: "is ready to merge", or "needs a look" with a reason that
+  still stands. Another check's name on the same record is the same key. In the digest an
+  open pull request with any reason outside `READY_REASONS` (one that came later, or one
+  the record had from the start, such as `escalated`) is "pull request #N needs a look:
+  <words>", and the minimal digest counts those with a failed check apart ("N with a
+  failed check", by `_check_failed`, the alert's own test) and not under "to merge",
+  because an alert first seen in quiet hours is told only there. A standing merge fault
+  is one alert (`merge:<since>`).
 - **The digest is where a standing fault is told** (`_faults`): the merge step, commits, a
   stage set aside (`state.notNow`) and local `main` behind (while `git.sync` is on), after
   the hold and inside the same cut, fixed sentences only in minimal. An alert first seen in
@@ -1338,8 +1353,11 @@ auditor), is what remains.
   sub-agent; a full build under the launchd job; a project's own agent named like a role
   (`.claude/agents/reviewer.md`) beside `--agents`; `fable` as the alias in a roles file.
   Stated limit: `reviewedLast` knows nothing of edits the directing run made itself (it
-  holds Edit, Write and Bash). The design's "Proof" comparison has not been run: until
-  it has, no document says a factory build matches a manual one.
+  holds Edit, Write and Bash). The design's "Proof" comparison ran its first round on
+  2026-12-24 and missed the bar by a small gap: two items, all four reviews for the
+  manual build, and one blocking defect only in the factory's build (an instruction file
+  not updated). The maintainer accepted it and asked for no second round, and no document
+  says a factory build matches a manual one (the build method spec's item 51).
 
 ## `gitsync.py`: commit by explicit path, only ever
 

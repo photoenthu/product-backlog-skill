@@ -1608,14 +1608,19 @@ item holds.
     "and N more"), the same sentence in the tab, in `factory prs` and on Telegram. Telegram
     says it once per state of the record: an open pull request with the reason has its own
     alert key (`pr:<item>:<since>:checks-failed`), because a `why` that changes keeps the
-    record's `since` and its first key was already said; when the check passes the first
-    key is back. The digest lists an open pull request with a reason that came later as
-    "needs a look" with the words. The operator's send-back works on such a record, and is
-    the way back to build when the code is at fault. Why: on 2026-12-24 a factory pull
-    request (build mode `on`) failed its one check, a preview deploy, for a reason outside
-    the code; the item went back to `build` and a full rebuild started, which no rebuild
-    could have fixed. Schema version 7 (`core.CHECKS_FAILED_SCHEMA_VERSION`): a record
-    whose `why` holds `checks-failed` needs it, as version 6 was added for the build
-    method, so a plugin of 0.18.0 or older reports an unsupported version, not a damaged
-    file. The merge step writes it whatever build's mode, so every copy of the plugin on a
-    computer is upgraded together.
+    record's `since` and its first key was already said; when the check no longer reads
+    failed (a run started again and still pending counts) the first key is back, and the
+    record's ordinary message is said once more: "is ready to merge", or "needs a look"
+    with a reason that still stands. The digest lists an open pull request with any reason
+    other than the merge mode, the route, the path classes or a door as "needs a look" with
+    the words, whether the reason came later or was there from the start, and in minimal
+    detail it counts those with a failed check apart ("N with a failed check"), not under
+    "to merge". The operator's send-back works on such a record, and is the way back to
+    build when the code is at fault. Why: on 2026-12-24 a factory pull request (build mode
+    `on`) failed its one check, a preview deploy, for a reason outside the code; the item
+    went back to `build` and a full rebuild started, which no rebuild could have fixed.
+    Schema version 7 (`core.CHECKS_FAILED_SCHEMA_VERSION`): a record whose `why` holds
+    `checks-failed` needs it, as version 6 was added for the build method, so a plugin of
+    0.18.0 or older reports an unsupported version, not a damaged file. The merge step
+    writes it whatever build's mode, so every copy of the plugin on a computer is upgraded
+    together.
