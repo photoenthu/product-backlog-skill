@@ -92,6 +92,10 @@ REFUSED_AGENT_BACKGROUND = ("A build's sub-agents run in the foreground: start t
 
 REFUSED_AGENT_UNKNOWN = ("A sub-agent call carries only subagent_type, description and prompt: "
                          "remove every other parameter.")
+# Under CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 (a full build sets it) the CLI
+# drops run_in_background before this hook sees the call and the agent runs in
+# the foreground (measured 2026-12-23, 2.1.327); the background rule below holds
+# a run without that switch, and the switch is what holds a build with it.
 # The keys every measured Agent call carried (2026-12-23, Claude Code 2.1.327).
 AGENT_KEYS = ("description", "prompt", "subagent_type", "model", "run_in_background")
 

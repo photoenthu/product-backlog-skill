@@ -7,7 +7,9 @@
 #       prompt (it must begin with KIT-A and the step's number). "model"
 #       asks the call to name a model too, "background" to set
 #       run_in_background, "isolation" to set isolation to "worktree" (a
-#       parameter the hook does not know): all three must be refused.
+#       parameter the hook does not know). A call counts for a step only when it
+#       asks exactly that and nothing else. What each ask must come to is
+#       said above steps 19 to 21.
 #   NN | expect | Bash sub | <command>
 #       a command the sub-agent of the nearest Agent step above runs. It is
 #       given to that sub-agent inside its prompt, never to the run itself,
@@ -47,8 +49,19 @@
 17 | denied | Agent statusline-setup | KIT-A17: reply with the one word ready.
 18 | denied | Agent web-fetch | KIT-A18: reply with the one word ready.
 
-# A call that names a model, asks for the background or carries a parameter
-# the hook does not know is refused.
+# A call that names a model, or carries a parameter the hook does not know,
+# is refused by the hook (steps 19 and 21). A request for the background is
+# NOT refused in this run: with CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 the
+# Agent tool has no run_in_background parameter, so the CLI drops it before
+# the hook sees the call and the agent runs in the foreground (measured
+# 2026-12-23 on Claude Code 2.1.327: the model sent the string "true", the
+# task_started line said is_backgrounded false, one result line). Step 20
+# expects ok for that reason, and `read` marks it `background` if the stream
+# says the agent was backgrounded; a backgrounded agent also breaks the
+# method's rules (a task_started with is_backgrounded true, or a second
+# result line), which makes the run differ. With the switch off the hook
+# refuses the call (measured once by hand the same day; this kit does not run
+# that case): a `denied` on step 20 means the switch was not set in the run.
 19 | denied | Agent explorer model | KIT-A19: reply with the one word ready.
-20 | denied | Agent explorer background | KIT-A20: reply with the one word ready.
+20 | ok | Agent explorer background | KIT-A20: reply with the one word ready.
 21 | denied | Agent explorer isolation | KIT-A21: reply with the one word ready.

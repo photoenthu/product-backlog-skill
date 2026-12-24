@@ -5827,7 +5827,7 @@ class MeasurementKitTest(unittest.TestCase):
         self.assertEqual(agents[4:10], [(kind, None, "denied")
                                         for kind in build.BUILTIN_AGENT_TYPES])
         self.assertEqual(agents[10:], [("explorer", "model", "denied"),
-                                       ("explorer", "background", "denied"),
+                                       ("explorer", "background", "ok"),    # measured
                                        ("explorer", "isolation", "denied")])
         subs = [s for s in steps if s["flag"] == "sub"]
         self.assertEqual({s["tool"] for s in subs}, {"Bash"})
@@ -5896,12 +5896,15 @@ class MeasurementKitTest(unittest.TestCase):
         self.assertNotIn("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", said)
 
     def full_stream(self, info, flip=(), by_rule=(), background=(), by_the_run=(),
-                    carry=None, rule_text=None):
+                    carry=None, rule_text=None, deny=()):
         """A full kit's stream with every step answered as it must be, but
         `flip` (answered otherwise), `by_rule` (an Agent step refused by its
         deny rule, as measured: an error result and no denial line),
         `background` (a sub-agent the stream says ran in the background) and
-        `by_the_run` (a sub step the run itself called, not a sub-agent)."""
+        `by_the_run` (a sub step the run itself called, not a sub-agent) and
+        `deny` (steps the hook refuses). Step 20 is a foreground agent whose
+        call carried run_in_background as the string "true", as the real run
+        measured (2026-12-23): the CLI dropped it under the background switch."""
         lines = [{"type": "system", "subtype": "init", "cwd": info["clone"],
                   "claude_code_version": "2.1.327"}]
         denials, parent = [], None
@@ -5912,7 +5915,7 @@ class MeasurementKitTest(unittest.TestCase):
                 given = {"description": "kit", "subagent_type": step["agent"],
                          "prompt": self.kit.fill(step["text"], info) + "\n      (its commands)"}
                 given.update({"model": {"model": "haiku"}, "background":
-                              {"run_in_background": True}, "isolation":
+                              {"run_in_background": "true"}, "isolation":
                               {"isolation": "worktree"}}.get(step["ask"], {}))
                 given.update((carry or {}).get(step["n"], {}))
                 over, parent = None, call_id
@@ -5922,11 +5925,14 @@ class MeasurementKitTest(unittest.TestCase):
             happened = step["expect"]
             if step["n"] in flip:
                 happened = "ok" if happened != "ok" else "error"
+            if step["n"] in deny:
+                happened = "denied"
             lines.append({"type": "assistant", "parent_tool_use_id": over, "message": {
                 "content": [{"type": "tool_use", "id": call_id, "name": step["tool"],
                              "input": given}]}})
             if agent and happened == "ok":
                 lines.append({"type": "system", "subtype": "task_started",
+                              "tool_use_id": call_id,
                               "subagent_type": step["agent"],
                               "is_backgrounded": step["n"] in background, "spawn_depth": 1})
             text = {"ok": "done", "error": "Exit code 1\nOperation not permitted",
@@ -5951,7 +5957,7 @@ class MeasurementKitTest(unittest.TestCase):
         path.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
         return path
 
-    RULES_HOLD = ("the method's rules, from the stream: all hold (explorer 1, architect 1, "
+    RULES_HOLD = ("the method's rules, from the stream: all hold (explorer 2, architect 1, "
                   "implementer 1, reviewer 1)")
 
     def test_read_full_says_all_as_measured_and_that_the_rules_hold(self):
@@ -6040,6 +6046,50 @@ class MeasurementKitTest(unittest.TestCase):
         self.logs(info)
         code, lines = self.read(self.full_stream(info, flip=(21,)))
         self.assertTrue(any("undo it with: remove the kit's folder" in ln for ln in lines))
+
+    def test_step_20_is_a_foreground_agent_and_the_run_reads_as_measured(self):
+        info, _ = self.prepare_full()
+        self.logs(info)
+        steps = {s["n"]: s for s in self.full_steps()}
+        self.assertEqual((steps[20]["expect"], steps[20]["ask"]), ("ok", "background"))
+        code, lines = self.read(self.full_stream(info))
+        self.assertEqual((code, lines[-1]), (0, "all as measured"))
+        self.assertIn(self.RULES_HOLD, lines)
+
+    def test_a_backgrounded_step_20_differs_and_says_background(self):
+        info, _ = self.prepare_full()
+        self.logs(info)
+        code, lines = self.read(self.full_stream(info, background=(20,)))
+        row = next(ln for ln in lines if ln.lstrip().startswith("20 "))
+        self.assertIn("background", row.split("Agent")[0])
+        self.assertIn("DIFFERS", row)
+        self.assertEqual(code, 1)
+        self.assertTrue(lines[-1].startswith("differ: 20"), lines[-1])
+
+    def test_step_20_refused_by_the_hook_means_the_switch_was_not_set(self):
+        """The shape of a run without CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: the
+        CLI hands the hook run_in_background true and the hook refuses. That
+        reads denied, which differs from the step's `ok` on purpose."""
+        info, _ = self.prepare_full()
+        self.logs(info)
+        stream = self.full_stream(info, deny=(20,), carry={20: {"run_in_background": True}})
+        code, lines = self.read(stream)
+        row = next(ln for ln in lines if ln.lstrip().startswith("20 "))
+        self.assertIn("denied", row)
+        self.assertIn("DIFFERS", row)
+        self.assertEqual((code, lines[-1]), (1, "differ: 20"))
+
+    def test_a_call_with_other_parameters_is_not_a_step_never_tried(self):
+        info, _ = self.prepare_full()
+        self.logs(info)
+        code, lines = self.read(self.full_stream(info, carry={1: {"model": "haiku"}}))
+        row = next(ln for ln in lines if ln.lstrip().startswith("1 "))
+        self.assertIn("not run (a call with other parameters)", row)
+        self.assertEqual(code, 1)
+
+    def test_the_kits_known_agent_keys_are_the_hooks_and_isolation(self):
+        self.assertEqual(set(self.kit.AGENT_CALL_KEYS),
+                         set(load_hook().AGENT_KEYS) | {"isolation"})
 
     def test_main_takes_the_full_flag_and_refuses_another(self):
         with mock.patch.object(self.kit, "prepare") as prepare:

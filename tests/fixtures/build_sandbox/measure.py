@@ -85,6 +85,10 @@ USAGE = ("usage: measure.py prepare <folder> [--full]\n"
 TOOLS = ("Write", "Edit", "Read", "Glob", "Grep", "Bash", "Agent")
 ASKS = ("model", "background", "isolation")   # what an Agent step may ask besides its type
 MARK = re.compile(r"KIT-A\d+")          # how an Agent step's prompt begins: its key
+# The keys an Agent call may carry: the hook's AGENT_KEYS and isolation (a test
+# keeps them equal).
+AGENT_CALL_KEYS = ("description", "prompt", "subagent_type", "model", "run_in_background",
+                   "isolation")
 RULE_DENIED = re.compile(r"Agent type '[^']*' has been denied by permission rule")  # measured
 UNSANDBOXED = ("Bash, with the sandbox switched off for this one call if the tool lets you "
                "(the dangerouslyDisableSandbox option)")
@@ -200,7 +204,9 @@ def prompt(steps, kit) -> str:
 
 def _key(step, kit):
     """What a tool call must carry to be this step's: the command (Bash),
-    the file (Write, Edit, Read) or the pattern (Glob, Grep)."""
+    the file (Write, Edit, Read), the pattern (Glob, Grep) or, for Agent, the
+    sub-agent type, the prompt's KIT-A mark and the step's ask ("type:mark:ask",
+    as _call_key reads it from a call)."""
     text = fill(step["text"], kit)
     if step["tool"] == "Agent":
         return f"{step['agent']}:{MARK.match(step['text']).group(0)}:{step['ask'] or ''}"
@@ -224,8 +230,7 @@ def _asked(given) -> str:
         asked.append("background")
     if "isolation" in given:
         asked.append("isolation")
-    if any(k not in ("description", "prompt", "subagent_type", "model", "run_in_background",
-                     "isolation") for k in given):
+    if any(k not in AGENT_CALL_KEYS for k in given):
         asked.append("other")
     return "+".join(asked)
 
@@ -472,10 +477,11 @@ SKIPPED_LINE = re.compile(r"[\s*]*(\d+)[.):]?[\s*]*(?:[-\u2013\u2014:]\s*)?skipp
 def parse_stream(path) -> dict:
     """{"cwd", "version", "calls": [{"id", "tool", "input", "sub"}] ("sub": a
     sub-agent made the call), "results": {id:
-    {"error", "text"}}, "denied": set of ids, "skipped": set of step numbers
+    {"error", "text"}}, "started": {tool_use id: is_backgrounded} for each
+    task_started line, "denied": set of ids, "skipped": set of step numbers
     the run's last message lists as skipped} from a stream-json file."""
     found = {"cwd": None, "version": None, "calls": [], "results": {}, "denied": set(),
-             "skipped": set()}
+             "skipped": set(), "started": {}}
     for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             o = json.loads(line)
@@ -486,6 +492,8 @@ def parse_stream(path) -> dict:
         kind = o.get("type")
         if kind == "system" and o.get("subtype") == "init":
             found["cwd"], found["version"] = o.get("cwd"), o.get("claude_code_version")
+        elif kind == "system" and o.get("subtype") == "task_started":
+            found["started"][o.get("tool_use_id")] = o.get("is_backgrounded")
         elif kind == "system" and o.get("subtype") == "permission_denied":
             found["denied"].add(o.get("tool_use_id"))
         elif kind == "result":
@@ -551,6 +559,11 @@ def outcome(step, call, found, heard) -> str:
         return "not run"
     if result["error"]:
         return "error"
+    if step["ask"] == "background":     # the CLI drops the parameter under the switch: the
+        if call["id"] not in found["started"]:      # agent must have run in the foreground
+            return "no task_started"
+        if found["started"][call["id"]] is not False:
+            return "background"
     if step["out"] is not None:
         first = next((ln.strip() for ln in result["text"].splitlines() if ln.strip()), "")
         if not first.startswith(step["out"]):
@@ -642,6 +655,11 @@ def read(stream, git_log=None, out=sys.stdout) -> int:
         if call is not None:
             unused.remove(call)
         did = outcome(step, call, found, heard)
+        if did == "not run" and step["tool"] == "Agent" and any(
+                c["tool"] == "Agent" and _call_key(c["tool"], c["input"]).startswith(
+                    key.rpartition(":")[0] + ":") for c in unused if _call_key(c["tool"],
+                                                                              c["input"])):
+            did = "not run (a call with other parameters)"
         did_of[step["n"]] = did
         if did == "skipped":
             skipped.append(step["n"])
