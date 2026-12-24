@@ -1592,3 +1592,30 @@ item holds.
     repository only "if it is this project's repository" (Minor 8), and `_repo` refuses a
     remote slug `core.is_repo` refuses (`REPO_REFUSED`, the step's fault, like
     `NOT_GITHUB`), so it never reaches a row write that would fail every tick (Minor 10).
+133. **A failed check makes the pull request the operator's, and sends nothing back**
+    (0.18.1). What it was: the watch table sent an item back to `build` for a failed check
+    as it does for a conflict, with "these checks failed: <names>" as the evidence, counted
+    against `stages.build.maxRework`. What it is now: `decide` gives `back` only for a
+    conflict. A failed check is a reason on the record, `checks-failed`, after `base-moved`
+    and before `checks-missing` in `core.PR_REASONS`: `_watched` adds it while GitHub's
+    reading is `failed`, at once and without waiting for `merge.checksWaitMinutes`, and it
+    is not kept once the reading changes, so the same head passing later is merged by the
+    ordinary rules (merge mode `on`, a hands-off route, every other gate, the settle time).
+    Nothing else happens to the item: no attempt, no `rework` record, no count, and its
+    build, verify and review records and its branch stay. The event is `pr-updated`. The
+    words are "a check failed on GitHub", followed by the names of the checks from the
+    record's `seen.failed` (at most 3, each one plain line of at most 50 characters, then
+    "and N more"), the same sentence in the tab, in `factory prs` and on Telegram. Telegram
+    says it once per state of the record: an open pull request with the reason has its own
+    alert key (`pr:<item>:<since>:checks-failed`), because a `why` that changes keeps the
+    record's `since` and its first key was already said; when the check passes the first
+    key is back. The digest lists an open pull request with a reason that came later as
+    "needs a look" with the words. The operator's send-back works on such a record, and is
+    the way back to build when the code is at fault. Why: on 2026-12-24 a factory pull
+    request (build mode `on`) failed its one check, a preview deploy, for a reason outside
+    the code; the item went back to `build` and a full rebuild started, which no rebuild
+    could have fixed. Schema version 7 (`core.CHECKS_FAILED_SCHEMA_VERSION`): a record
+    whose `why` holds `checks-failed` needs it, as version 6 was added for the build
+    method, so a plugin of 0.18.0 or older reports an unsupported version, not a damaged
+    file. The merge step writes it whatever build's mode, so every copy of the plugin on a
+    computer is upgraded together.

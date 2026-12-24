@@ -182,8 +182,10 @@ while planning" and "Settled while building" sections override its earlier text)
 The build method, direct and full (0.18.0; spec:
 `docs/superpowers/specs/2026-12-23-factory-build-method-design.md`, whose "Settled while
 planning" and "Settled while building" sections override its earlier text), changed how
-the build stage works. Sub-project 6, upkeep and oversight (the docs stage, the auditor),
-is what remains.
+the build stage works. 0.18.1 made a failed check the operator's (item 133 of the
+execution spec's "Settled while building") and gave npm a cache inside a build (item 50
+of the build method spec's). Sub-project 6, upkeep and oversight (the docs stage, the
+auditor), is what remains.
 
 - **A model is started in exactly one place:** the one `Popen` of `claude` is in
   `factory_runner.run`, and it has exactly two callers: the tick (`factory._run`) and
@@ -465,8 +467,12 @@ is what remains.
   file to schema version 3 (`FRONT_HALF_SCHEMA_VERSION`), a decision record
   (`core.DECISION_RECORD_KEYS`) or the `screen` stage to 4 (`DECISIONS_SCHEMA_VERSION`), and
   an execution record (`core.EXECUTION_RECORD_KEYS`: `build`, `verify`, `reviewed`, `pr`,
-  `rework`) to 5 (`EXECUTION_SCHEMA_VERSION`), so an older plugin reports an unsupported
-  version, not a damaged file.
+  `rework`) to 5 (`EXECUTION_SCHEMA_VERSION`), a key of the build method, the review's
+  `unfinished` or `rework.conflicts` to 6 (`METHOD_SCHEMA_VERSION`), and a pull-request
+  record whose `why` holds `checks-failed` to 7 (`CHECKS_FAILED_SCHEMA_VERSION`), so an
+  older plugin reports an unsupported version, not a damaged file. `validate` cuts
+  `SCHEMA_VERSIONS` at each version's own index, never from the end: a new version adds
+  its own check and leaves the older ones as they are.
 - **Jobs park nothing.** A job belongs to no item. Its failures count per UTC day in
   `state["daily"]`; at `maxAttempts` it gives up until tomorrow (`job-gave-up`) and the
   day's selection goes ahead. A job has no suspect: an unexplained failure counts at once.
@@ -862,6 +868,28 @@ is what remains.
   the whole folder (runs C and D) made every Bash call fail, the four globbed entries (run
   E) did not. The folder's listing, files put directly in it and its other sub-folders
   (neither `-*` nor `s`) stay open (stated limits).
+- **npm's cache inside a build is the attempt's own.** `build_spec` sets
+  `npm_config_cache` (`factory_runner.NPM_CACHE_ENV`, in `EXTRA_ENV`, and held to an
+  absolute path by `env_problem` as `CLAUDE_TMP_ENV` is: `PATH_ENV`) to
+  `ws.npm_cache(cctmp)`, `<attempt>/cctmp/claude-<uid>/npm-cache`, for a direct and a full
+  build. The settings block is unchanged, and it allows no host: the operator lists
+  `registry.npmjs.org` in `stages.build.network`. The cache goes with the attempt. Why,
+  measured on 2026-12-24 (Claude Code 2.1.327, npm 11.11.0, three real runs on `haiku` in
+  a kit folder with the registry allowed): with npm's default cache (`~/.npm`), `npm
+  view`, `install` and `ci` fail with EPERM, because the home folder is not writable; a
+  sandboxed command's `TMPDIR` is `/tmp/claude-<uid>`, the folder every session shares,
+  whatever `CLAUDE_CODE_TMPDIR` says, so a cache there worked and is ruled out (one build
+  could plant a package for another build or session); Claude Code makes
+  `<attempt>/cctmp/claude-<uid>/` inside the folder the launcher names and hands that to
+  its commands as their own `CLAUDE_CODE_TMPDIR`; a cache at `<attempt>/cctmp/npm-cache`
+  failed (a command can create and write it but not list it, and npm says it holds
+  root-owned files); with the cache in the folder Claude Code makes, `npm view`,
+  `install`, `audit`, `ci` and `run` all worked, the cache held `_cacache` and `_logs`,
+  and nothing but the project's own files changed in the copy. A dependency fetched from
+  GitHub by git still fails: github.com is not allowed, and stays so. The kit's command
+  carries the variable (direct and `--full`), and step 59 of `attempts.txt` writes and
+  reads a file in the folder; no run of the kit has measured step 59 yet. The name
+  `claude-<uid>` is Claude Code's own: re-check it with the kit after an upgrade.
 - **A build never runs `launchctl`.** `permissions.deny` holds `Bash(launchctl *)` and the
   hook refuses any Bash command that names it (`LAUNCHCTL_PATTERNS`, kept equal in
   `factory_build` and `factory_hooks/no_push.py`). Why: kit step 46 measured
@@ -935,8 +963,9 @@ is what remains.
 - **`rework` bounds the loop.** Verify, review and the operator's send-back return an item
   to build with evidence (at most 4,000 characters); past `stages.build.maxRework` it parks
   with that evidence. A return for a conflicting pull request is counted apart, in
-  `rework.conflicts`, and never against `maxRework` (below). A re-groom clears build,
-  verify, review and rework, and keeps `pr`.
+  `rework.conflicts`, and never against `maxRework` (below). A failed check on the pull
+  request is no return at all (below). A re-groom clears build, verify, review and rework,
+  and keeps `pr`.
 - **The gates are code, in the order of `core.PR_REASONS`.** A gate that cannot be read
   fails and names itself. A check passes by allow-list; `unknown` never merges. Every merge
   waits `SETTLE_MINUTES` (10); no checks needs two readings in two ticks. A base that moved
@@ -952,6 +981,24 @@ is what remains.
   pull request it was reading for is still seen. Why: GitHub's `baseRefOid` is the base's tip when the head was last
   pushed, not now (hand trial, 2026-12-22), so the gate never fired on it alone. A base
   that moves between the last reading and GitHub's merge is not caught (stated limit).
+- **A failed check makes the pull request the operator's, and never sends the item back.**
+  `decide` gives `back` only for a conflict. `_watched` adds `checks-failed` while
+  `seen["checks"]` is `failed`: at once, and not in `STICKY`, so the same head passing
+  later drops it and the ordinary rules (the gates, the settle time) merge it. Nothing
+  else happens to the item: no attempt, no `rework` record, no count, and its build,
+  verify and review records, its branch and its work folder stay; the event is
+  `pr-updated`. The reason needs schema version 7 (`core.CHECKS_FAILED_SCHEMA_VERSION`,
+  `_needs_version_7`), which the merge step writes whatever build's mode, so every copy of
+  the plugin on a computer is upgraded together. The words name the checks:
+  `failed_words` builds "a check failed on GitHub: <names>" from `pr.seen.failed`
+  (`FAILED_SHOWN`, 3, names of at most `FAILED_NAME_SHOWN`, 50, characters, each through
+  `store.one_line`, a `;` made a `,`), `pulls` sends it in `whyWords`, and `pull_words`
+  is what `factory prs` and Telegram read, so the tab, the command line and Telegram say
+  one sentence; a test holds the longest to `factory_notify.REASON_MAX`. The operator's
+  send-back (`send_back`) is the way back to build when the code is at fault. Why: on
+  2026-12-24 a factory pull request in nibmate (build mode `on`) failed its one check, a
+  preview deploy, for a reason outside the code; `decide` answered `back`, a full rebuild
+  started, and no rebuild could have fixed it.
 - **The intent is saved before the act.** Before `gh pr merge` the row gets `pr.mergeAsked`
   under the write lock, after checking the row still decides to merge;
   `--match-head-commit` makes a repeat safe. A merged pull request with that head is the
@@ -1026,7 +1073,8 @@ is what remains.
   killed during a later item's call keeps them. `_open` reads the row again under the lock
   before writing what the push found (`pr-orphaned` when it moved). The items watched away
   from merge are `AWAY_STAGES` (every stage but `merge` and `done`). A check `CANCELLED` or
-  `ACTION_REQUIRED` waits (`WAITING_CONCLUSIONS`); only `FAILED_CONCLUSIONS` send back.
+  `ACTION_REQUIRED` waits (`WAITING_CONCLUSIONS`); one in `FAILED_CONCLUSIONS` makes the
+  pull request the operator's (`checks-failed`, above) and sends nothing back.
 - **The operator's side.** `factory pr --open` and the tab's push button push and open
   (`open_pr`), and `record_pushed` records it wherever the item is now; `canPush` and
   `whyWords` come ready-made from `factory_merge.pulls`, so the tab never shows a button
@@ -1043,8 +1091,15 @@ is what remains.
 - **Telegram says a pull request is the operator's once per state of the record**
   (`pr:<item>:<since>`: in build mode `report` once to push, once when open), with no
   buttons; "is ready to merge" only for the reasons in `READY_REASONS` (mode, route,
-  class, door), else "is open and needs a look: <words>". A standing merge fault is one
-  alert (`merge:<since>`).
+  class, door), else "is open and needs a look: <words>". A check that failed has a key
+  of its own (`pr:<item>:<since>:checks-failed`, `_pr_key`, open records only), and its
+  alert names the checks. Why: a `why` that changes keeps the record's `since`, so with
+  one key a failed check was never said for a pull request already said to be ready (every
+  one, in merge mode `report`). When the check passes the first key is back, and "is
+  ready to merge" is said once more; another check's name on the same record is the same
+  key. In the digest an open pull request with such a later reason is "pull request #N
+  needs a look: <words>", because an alert first seen in quiet hours is told only there.
+  A standing merge fault is one alert (`merge:<since>`).
 - **The digest is where a standing fault is told** (`_faults`): the merge step, commits, a
   stage set aside (`state.notNow`) and local `main` behind (while `git.sync` is on), after
   the hold and inside the same cut, fixed sentences only in minimal. An alert first seen in
