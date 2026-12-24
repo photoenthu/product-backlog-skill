@@ -73,6 +73,13 @@ MODEL_ALIASES = ("fable", "opus", "sonnet", "haiku")
 SYNC_MODES = ("merge", "ff", "off")            # git.sync
 MERGE_METHODS = ("squash", "merge", "rebase")  # merge.method
 SANDBOX_MODES = ("on", "off")                  # stages.verify.sandbox
+# stages.build.instructions (0.19.0): a build leaves a note for the project's
+# instruction files (notes, as before) or may edit the ones that exist (edit).
+# stages.build.maxInstructionLines bounds such an edit: the lines it adds and
+# deletes, all its files together.
+INSTRUCTION_MODES = ("notes", "edit")
+INSTRUCTION_LINES_MIN = 1
+INSTRUCTION_LINES_MAX = 200
 # Where a stage's input is copied inside an item's checkout. Here, not in
 # factory_build, so factory_review can read it at load: factory_build is still
 # half-loaded when factory_stages loads factory_review on factory_build's behalf.
@@ -158,7 +165,8 @@ DEFAULT_CONFIG = {
                    "timeoutSeconds": 900},
         # The execution stages. A build's method, model and limits follow the item's
         # complexity; verify and review follow the mode of build (stage_mode).
-        "build": {"mode": "off", "maxRework": 1, "network": [], "byComplexity": {
+        "build": {"mode": "off", "maxRework": 1, "network": [], "instructions": "notes",
+                  "maxInstructionLines": 40, "byComplexity": {
             "simple": {"method": "direct", "model": "sonnet", "maxTurns": 150,
                        "maxBudgetUsd": 6.0, "timeoutSeconds": 2700},
             "moderate": {"method": "full", "model": "opus", "maxTurns": 250,
@@ -672,6 +680,19 @@ def stage_mode(cfg: dict, name: str) -> str:
     return entry.get("mode", "on") if isinstance(entry, dict) else "on"
 
 
+def instruction_mode(cfg) -> str:
+    """Whether a build may edit the project's instruction files: "edit" when
+    stages.build.instructions says so, else "notes". Also "notes" for a
+    config it cannot read (not an object, no stages, no build block, another
+    value): the doors, the build, the review and the operator's views all ask
+    this, some with a config a reader or a test put together, so it never
+    raises and anything unclear is the closed side."""
+    stages = cfg.get("stages") if isinstance(cfg, dict) else None
+    build = stages.get("build") if isinstance(stages, dict) else None
+    mode = build.get("instructions") if isinstance(build, dict) else None
+    return "edit" if isinstance(mode, str) and mode == "edit" else "notes"
+
+
 def _number(value, high: float) -> bool:
     return (isinstance(value, (int, float)) and not isinstance(value, bool)
             and math.isfinite(value) and 0 < value <= high)
@@ -724,6 +745,13 @@ def _validate_stages(stages) -> list[str]:
                     isinstance(h, str) and _HOST.fullmatch(h) for h in hosts)):
                 problems.append(f"{p}.network: must be a list of at most {NETWORK_MAX} host "
                                 "names of letters, digits, '.', '*' or '-'")
+        if "instructions" in keys and stage["instructions"] not in INSTRUCTION_MODES:
+            problems.append(f"{p}.instructions: must be one of "
+                            f"{', '.join(INSTRUCTION_MODES)}")
+        if "maxInstructionLines" in keys and not _whole(
+                stage["maxInstructionLines"], INSTRUCTION_LINES_MIN, INSTRUCTION_LINES_MAX):
+            problems.append(f"{p}.maxInstructionLines: must be a whole number from "
+                            f"{INSTRUCTION_LINES_MIN} to {INSTRUCTION_LINES_MAX}")
         if "byComplexity" in keys:
             problems.extend(_validate_levels(stage["byComplexity"], f"{p}.byComplexity",
                                              defaults[name]["byComplexity"]))

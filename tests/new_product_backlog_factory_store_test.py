@@ -143,7 +143,8 @@ class StagesConfigTest(_Project):
                       "timeoutSeconds": 1200},
         "screen": {"model": "opus", "maxTurns": 40, "maxBudgetUsd": 1.0,
                    "timeoutSeconds": 900},
-        "build": {"mode": "off", "maxRework": 1, "network": [], "byComplexity": {
+        "build": {"mode": "off", "maxRework": 1, "network": [], "instructions": "notes",
+                  "maxInstructionLines": 40, "byComplexity": {
             "simple": {"method": "direct", "model": "sonnet", "maxTurns": 150,
                        "maxBudgetUsd": 6.0, "timeoutSeconds": 2700},
             "moderate": {"method": "full", "model": "opus", "maxTurns": 250,
@@ -310,6 +311,115 @@ class BuildMethodConfigTest(_Project):
                           for k in core.COMPLEXITIES],
                          [(6.0, 2700), (30.0, 7200), (80.0, 10800)])
         self.assertEqual(store.validate_config(copy.deepcopy(store.DEFAULT_CONFIG)), [])
+
+
+class InstructionsConfigTest(_Project):
+    """stages.build.instructions and stages.build.maxInstructionLines: the
+    switch for a build that may edit the project's instruction files, and the
+    bound on such an edit."""
+    MODE = "config.stages.build.instructions: must be one of notes, edit"
+    LINES = "config.stages.build.maxInstructionLines: must be a whole number from 1 to 200"
+
+    write = StagesConfigTest.write
+
+    def build(self, **change):
+        cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+        cfg["stages"]["build"].update(change)
+        return cfg
+
+    def test_the_vocabulary_and_the_defaults(self):
+        self.assertEqual(store.INSTRUCTION_MODES, ("notes", "edit"))
+        self.assertEqual((store.INSTRUCTION_LINES_MIN, store.INSTRUCTION_LINES_MAX), (1, 200))
+        build = store.DEFAULT_CONFIG["stages"]["build"]
+        self.assertEqual((build["instructions"], build["maxInstructionLines"]), ("notes", 40))
+        self.assertEqual(list(build), ["mode", "maxRework", "network", "instructions",
+                                       "maxInstructionLines", "byComplexity"])
+        self.assertEqual(store.validate_config(copy.deepcopy(store.DEFAULT_CONFIG)), [])
+
+    def test_a_config_written_before_takes_both_defaults_and_keeps_what_it_holds(self):
+        old = copy.deepcopy(store.DEFAULT_CONFIG)
+        del old["stages"]["build"]["instructions"]
+        del old["stages"]["build"]["maxInstructionLines"]
+        old["stages"]["build"].update(mode="report", maxRework=2, network=["registry.npmjs.org"])
+        # As 0.18.1 wrote it: without the keys it is not valid to save, and loads.
+        self.assertEqual(store.validate_config(old),
+                         ["config.stages.build: must have exactly mode, maxRework, network, "
+                          "instructions, maxInstructionLines, byComplexity"])
+        self.write(old)
+        loaded = store.load_config(self.path)
+        self.assertEqual(loaded["stages"]["build"],
+                         dict(old["stages"]["build"], instructions="notes",
+                              maxInstructionLines=40))
+        self.assertEqual(store.instruction_mode(loaded), "notes")
+        store.save_config(self.path, loaded)
+        self.assertEqual(store.load_config(self.path), loaded)
+
+    def test_a_config_with_one_of_the_two_keys_takes_the_other_default(self):
+        for given, wanted in (({"instructions": "edit"}, ("edit", 40)),
+                              ({"maxInstructionLines": 12}, ("notes", 12))):
+            with self.subTest(given=given):
+                cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+                cfg["stages"]["build"] = dict({"mode": "off"}, **given)
+                self.write(cfg)
+                build = store.load_config(self.path)["stages"]["build"]
+                self.assertEqual((build["instructions"], build["maxInstructionLines"]), wanted)
+
+    def test_both_modes_are_accepted_and_saved(self):
+        for mode in store.INSTRUCTION_MODES:
+            with self.subTest(mode=mode):
+                cfg = self.build(instructions=mode)
+                self.assertEqual(store.validate_config(cfg), [])
+                store.save_config(self.path, cfg)
+                self.assertEqual(store.load_config(self.path)["stages"]["build"]["instructions"],
+                                 mode)
+
+    def test_any_other_mode_is_refused(self):
+        for bad in ("Edit", "EDIT", "edit ", "on", "off", "", None, True, False, 1, ["edit"],
+                    {"edit": True}):
+            with self.subTest(bad=bad):
+                self.assertEqual(store.validate_config(self.build(instructions=bad)), [self.MODE])
+                with self.assertRaises(core.BacklogError) as caught:
+                    store.save_config(self.path, self.build(instructions=bad))
+                self.assertIn(self.MODE, str(caught.exception))
+        self.assertFalse(store.config_path(self.path).exists())
+
+    def test_the_bound_is_a_whole_number_from_1_to_200(self):
+        for good in (1, 2, 40, 199, 200):
+            with self.subTest(good=good):
+                self.assertEqual(store.validate_config(self.build(maxInstructionLines=good)), [])
+        for bad in (0, 201, -1, 1000, True, False, 1.0, 40.5, "40", None, [40]):
+            with self.subTest(bad=bad):
+                self.assertEqual(store.validate_config(self.build(maxInstructionLines=bad)),
+                                 [self.LINES])
+
+    def test_a_bad_value_in_the_file_fails_the_load_naming_the_key(self):
+        for change, sentence in (({"instructions": "both"}, self.MODE),
+                                 ({"maxInstructionLines": 0}, self.LINES)):
+            with self.subTest(change=change):
+                self.write(self.build(**change))
+                with self.assertRaises(core.BacklogError) as caught:
+                    store.load_config(self.path)
+                self.assertIn(sentence, str(caught.exception))
+
+    def test_the_mode_is_edit_only_when_the_config_says_so(self):
+        self.assertEqual(store.instruction_mode(copy.deepcopy(store.DEFAULT_CONFIG)), "notes")
+        self.assertEqual(store.instruction_mode(self.build(instructions="edit")), "edit")
+        self.assertEqual(store.instruction_mode(self.build(instructions="notes")), "notes")
+        # The build's own mode has no say: the switch is read when build is off too.
+        self.assertEqual(store.instruction_mode(self.build(instructions="edit", mode="off")),
+                         "edit")
+
+    def test_a_config_it_cannot_read_is_notes_and_never_raises(self):
+        for cfg in (None, {}, [], "edit", 5, {"stages": None}, {"stages": []},
+                    {"stages": {}}, {"stages": {"build": None}}, {"stages": {"build": "edit"}},
+                    {"stages": {"build": ["instructions"]}}, {"stages": {"build": {}}},
+                    {"stages": {"build": {"instructions": None}}},
+                    {"stages": {"build": {"instructions": "EDIT"}}},
+                    {"stages": {"build": {"instructions": ["edit"]}}},
+                    {"stages": {"build": {"instructions": True}}},
+                    {"instructions": "edit"}, {"stages": {"instructions": "edit"}}):
+            with self.subTest(cfg=cfg):
+                self.assertEqual(store.instruction_mode(cfg), "notes")
 
 
 class DecisionsConfigTest(_Project):
