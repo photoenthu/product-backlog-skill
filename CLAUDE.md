@@ -184,8 +184,11 @@ The build method, direct and full (0.18.0; spec:
 planning" and "Settled while building" sections override its earlier text), changed how
 the build stage works. 0.18.1 made a failed check the operator's (item 133 of the
 execution spec's "Settled while building") and gave npm a cache inside a build (item 50
-of the build method spec's). Sub-project 6, upkeep and oversight (the docs stage, the
-auditor), is what remains.
+of the build method spec's). 0.19.0 lets a build edit the project's instruction files
+while `stages.build.instructions` is `edit` (spec:
+`docs/superpowers/specs/2026-12-24-factory-instruction-files-design.md`, whose "Settled
+while planning" and "Settled while building" sections override its earlier text).
+Sub-project 6, upkeep and oversight (the docs stage, the auditor), is what remains.
 
 - **A model is started in exactly one place:** the one `Popen` of `claude` is in
   `factory_runner.run`, and it has exactly two callers: the tick (`factory._run`) and
@@ -972,7 +975,9 @@ auditor), is what remains.
   `CLAUDE.local.md`, `AGENTS.md`, `.claude/**`, CI file and `.gitattributes`, and every
   file an instruction file imports with `@` (bounded, fail closed), checked in the build's
   validate and the review's prepare. Why: a build that edits what its reviewer loads could
-  instruct the reviewer.
+  instruct the reviewer. The one exception is an allowed instruction edit in the mode
+  `edit` (see "Instruction files (notes and edit)"): a modified `CLAUDE.md` or `AGENTS.md`
+  is left out of both checks, and the review's checkout gets the base's text of it back.
 - **`rework` bounds the loop.** Verify, review and the operator's send-back return an item
   to build with evidence (at most 4,000 characters); past `stages.build.maxRework` it parks
   with that evidence. A return for a conflicting pull request is counted apart, in
@@ -1277,9 +1282,11 @@ auditor), is what remains.
   paths the diff changed (`fold_name`, a rename's old name counts), a full build must
   answer the eight fixed kinds, and nothing is ever opened by a path a model gave. Whether
   a surface is finished is the review's question ("Is it finished?", `unfinished`).
-- **A build never edits an instruction file; it leaves a note** (`docNotes`: a `CLAUDE.md`
-  or `AGENTS.md` that exists at the base). The note reaches the pull request ("For you to
-  add"), the tab and `factory prs`, and gates nothing.
+- **In the mode `notes` a build never edits an instruction file; it leaves a note**
+  (`docNotes`: a `CLAUDE.md` or `AGENTS.md` that exists at the base). The note reaches the
+  pull request ("For you to add"), the tab and `factory prs`, and gates nothing. In the
+  mode `edit` a build may edit those two files itself (see "Instruction files (notes and
+  edit)"), and a note is for what it may not write.
 - **A bad doc note is dropped, never the build** (`kept_doc_notes(result, root, base)`
   returns the kept notes and how many were dropped; the `built` event carries
   `docNotesDropped`). `surfaces` stay strict. Why: a paid build must not be thrown away
@@ -1361,6 +1368,168 @@ auditor), is what remains.
   manual build, and one blocking defect only in the factory's build (an instruction file
   not updated). The maintainer accepted it and asked for no second round, and no document
   says a factory build matches a manual one (the build method spec's item 51).
+
+### Instruction files (notes and edit)
+
+- **Where things live.** The switch (`stages.build.instructions`, `maxInstructionLines`,
+  `instruction_mode`) is in `factory_store.py`; which edits are allowed and their bounds in
+  `factory_build.py` (`instruction_edits`, `instruction_problems`, `without_edits`,
+  `instruction_named`); the review's put-back and the `notPlain` field in
+  `factory_review.py` (`put_back`); the door's words and paths in `factory_doors.py`
+  (`INSTRUCTION_DOOR`, `INSTRUCTION_DOOR_WORDS`, `INSTRUCTION_DOOR_PATHS`); the operator's
+  texts in `factory_merge.py` (`instruction_notes`, `instruction_words`),
+  `factory_notify.py` (`_instructed`) and `factory_install.py` (`_instructions_check`); the
+  mode's prompt text in `factory_prompts/instructions_notes.md` and `instructions_edit.md`.
+- **One function decides what an allowed instruction edit is**
+  (`factory_build.instruction_edits(root, base, head, changed, cfg)`), and every other part
+  asks it: the build's validate, the record, the classes, the door and the review's prepare.
+  A path is allowed only in the mode `edit`, when git's status for it is a modification (not
+  added, deleted, renamed or copied), its last segment is exactly `CLAUDE.md` or `AGENTS.md`
+  (no fold, as a note's file), and the base and the head both hold a regular file there with
+  the same mode, no other protected pattern matches it (`still_closed(patterns)`, by
+  position on a list that starts with `PROTECTED`, as `protected_patterns`' does: never
+  filter or reorder it), and it is at most `core.PATH_MAX` characters. It reads git in the
+  main repository after the branch is collected, never the copy, and anything git cannot
+  answer is not allowed. Why: two places that each decided would drift, and the looser one
+  would be the rule.
+- **Code bounds the edit, on the finished branch** (`instruction_problems`). The added and
+  deleted lines of all edits together are at most `maxInstructionLines` (1 to 200, default
+  40); the added characters at most `core.INSTRUCTION_CHARS_MAX` (4,000); at most
+  `core.INSTRUCTION_FILES_MAX` (10) files; no line the edit adds or rewrites holds an `@`
+  (`INSTRUCTION_IMPORT` for a token the base's file did not hold, else
+  `INSTRUCTION_AT_ADDED`), so such a line is left as it is or removed whole and a correction
+  to it is a doc note; no added line holds a character nobody can see (`_unseen`, a rule of
+  its own: a code fence passes, an unassigned code point and the blank-looking
+  `INSTRUCTION_BLANK` do not). It never raises: what git or the disk cannot answer is a
+  problem. A file git counts as binary is an edit that fails by name. A bound that fails is
+  an ordinary failed attempt whose sentence names the file and the bound. Why: code can
+  count and can find what a person cannot see, and an import is how a file nobody reviewed
+  becomes an instruction. Why no `@` at all, not no new import: code reads an `@` inside a
+  code span as a token too, so an edit that only took the code marks off a mention passed
+  the first check and made it an import.
+- **Two checks leave an allowed edit out, and nothing else on the protected list opens.**
+  The protected-path check drops it from its hits, and `imports_problem(..., allowed=...)`
+  does not refuse it for being an imported path (a `CLAUDE.md` that is the one line
+  `@AGENTS.md` could otherwise never get an edit). A new, deleted, renamed or linked
+  instruction file, `claude.md` in another case, `CLAUDE.local.md`, `.claude/**` and every
+  other imported file are "the change touches protected paths" as before, in both modes. The
+  build's settings block is unchanged: the file tools already write these files (measured,
+  below), so the check on the finished branch is what holds.
+- **The review's checkout gets the base's instruction files back, by name, in every mode**
+  (`factory_review.put_back`, in `review_prepare` after `ws.new_pass` and before the diff
+  file and the facts are written). Every changed path whose last segment folds to
+  `CLAUDE.md`, `CLAUDE.local.md` or `AGENTS.md` gets the base's content, or is removed when
+  the base holds no regular file there. It goes by name, not by the mode and not by the row
+  (a row can arrive with a pull). The content comes from git in the main repository and is
+  written through folder descriptors with no link followed. A failed read or write drops the
+  pass and is `NotNow("workspace", …)`; a head whose shape refuses the file (`NO_FOLDER`,
+  `IS_FOLDER`) or a base file over `PUT_BACK_MAX` is a failed attempt. Why: the reviewer
+  loads the instruction files of its working directory, and the build's edit must reach it
+  as data, in the diff. Links and `.claude/rules` are not put back: they rest on the build's
+  validate (below). Why in every mode: the rule then rests on the review's own prepare, not
+  on the build's validate having refused the change.
+- **The review answers for every added line** (`notPlain`). `review_prepare` gives
+  `change_view` the allowed edits first, so their diffs are taken from the budget before any
+  other file's, and the facts and the input carry `instructionEdits`. With edits the field
+  is required (an empty list says every line is plain); without them it must be absent or
+  empty, so a review in `notes` returns what it returned in 0.18.1. Each entry's `file` is
+  one of the edits' files. `review_validate` refuses a `pass` beside a non-empty list, the
+  reviewed record keeps it, and `person_merges` is true for it: `escalate` makes the pull
+  request the operator's with the existing reason `escalated`. A `changes` may rest on an
+  entry alone and goes back to build; `evidence` puts `unfinished` first, then the blocking
+  findings, the `not plain` lines and the other findings, so the cut at `core.EVIDENCE_MAX`
+  never drops a blocker for them. Why: whether a line is a fact is a model's question, and a
+  required answer is how code holds a model to asking it.
+- **An allowed edit adds no gate of its own.** `change_classes` and `_door` are asked about
+  the changed paths without the edits (`without_edits`), so an edit adds no class and no
+  unclassed marker; a change of nothing but instruction files has no class at all, and the
+  class gate fails for it as for any empty list. `lines` and `files` count the edit, and an
+  edit under a test path (`tests/CLAUDE.md`) is in `testsChanged`, so the `tests-changed`
+  gate makes that pull request a person's (read from the code; no test pins it). In the mode
+  `edit`, `factory_doors.active(cfg)` gives the built-in `agent-settings` door without the
+  words `claude.md` and `agents.md` and the paths `CLAUDE.md` and `AGENTS.md`. A config door
+  named `agent-settings` replaces the built-in one and is used exactly as written, whatever
+  the mode, and any other config door that names an instruction file is in force. A door
+  recorded on a triage record before the switch stays until a re-groom or `factory
+  clear-door`. Why the words go too: an item that says "and note it in `CLAUDE.md`" would
+  get a one-way door at triage, and its edit would never be merged alone. Why no gate: the
+  maintainer chose it, so that their hands are not needed (the spec's decision 5).
+- **The record and the events say what was edited, and only when something was.**
+  `build.json` always holds `instructions`; the row's `build.instructions` and the `built`
+  event's `instructions` are written only when the list is not empty, and
+  `reviewed.notPlain` only when the review listed a line. Either key needs schema version 8
+  (`core.INSTRUCTIONS_SCHEMA_VERSION`). So a project in `notes`, and a build in `edit` that
+  touched no instruction file, stay at the version they had.
+- **`pulls` sends the words ready-made** (`factory_merge.instruction_notes`: `instructions`,
+  `instructionWords`, `notPlain`, each `[]` for a row without them). `factory prs`, `factory
+  pr --open` and the tab's `fxPullRows` print one string per file and hold no format of
+  their own; "not plain (" is the command line's wording, and a test ties the tab to it. The
+  pull request's sections "Instruction files changed" and "Instruction lines to read" are
+  written only for a row that has them, so a body in `notes` equals 0.18.1's (`BODY_0_18_1`
+  in the merge test).
+- **The digest reads the event, never a row.** `pr-merged` carries `instructions` (the
+  files) whoever merged. `factory_notify._instructed` names only what the factory merged:
+  "BL-012 changed CLAUDE.md", at most `INSTRUCTION_FILES_SHOWN` files and then "and N more";
+  in minimal detail the count, "N changed an instruction file", and nothing when there is
+  none. Why: with no gate of its own, a line a model wrote can reach `main` before the
+  operator reads it, and the digest is where they hear of it.
+- **Doctor and the tab say the mode only in `edit`.** Doctor's `stages` line and the tab's
+  `fxInstructionsText` (which starts `Build`) say `build <mode>, instructions edit`.
+  Doctor's `instructions` note has two wordings, by whether the config holds its own
+  `agent-settings` door (`INSTRUCTIONS_BUILT_IN`, `INSTRUCTIONS_OWN_DOOR`). In `notes`
+  neither says anything, and a test ties the tab's sentence to doctor's words. `factory
+  status` prints no stage modes, so it has no line for this; its `--json` carries the
+  config.
+- **The mode's prompt text is two files, and `notes` is pinned to 0.18.1.**
+  `factory_prompts/instructions_notes.md` and `instructions_edit.md` hold one section per
+  prompt (`build`, `build_full`, `review`, `build_agents/implementer`,
+  `build_agents/reviewer`), and a section one part for each `{instructions}` line of its
+  prompt: `build` and `build_full` two, `review` five, each role one. `stages.filled(name,
+  mode)` replaces the marks in order and refuses a count that differs, and
+  `build.roles(model, mode)` fills the two role prompts. A test compares every filled
+  `notes` prompt with the copy of 0.18.1's prompt under `tests/fixtures/prompts_0_18_1/`.
+  Change a `notes` section and that test fails: it is the promise that a project in `notes`
+  sees no change.
+- **Two points the maintainer has not ruled on.** Open, both stated limits of the spec.
+  First, an edit can still make an `@` mention live that the base's file already held, by
+  changing other lines (a code fence's line, a comment's `<!--` or `-->`, a blank line or a
+  list mark above an indented line, a backtick on the line before); a test pins today's
+  answer for the fence. The rule that would close it (no added or removed line with a fence
+  or comment mark in a file that holds an `@`) would stop a build adding a code block to
+  most instruction files. Second, the review's put-back goes by name: an instruction file
+  that is a link at the base reads the head's text of its target, and a `.claude/rules` file
+  the head adds is there too. The build's validate refuses both, so only a head that never
+  went through it (a `factory/` branch made by hand) reaches the review so; repeating those
+  checks in the review's prepare would close it. Do not write that the review loads only the
+  base's text without this limit.
+- **What is measured and what is not.** Measured on 2026-12-24 on Claude Code 2.1.327, in
+  one real run on `haiku` in a kit folder under a build's own settings (`dontAsk`): the Edit
+  tool changed `CLAUDE.md` at the root of the copy and `AGENTS.md` in a folder below it, a
+  command appended a line to `CLAUDE.md`, git committed both, and the Write tool created a
+  new `sub/CLAUDE.md`. No denial in the run. So the build prompt tells a build to edit with
+  the Edit tool, and the check on the finished branch is what refuses a new instruction
+  file. The direct kit gained three steps for the same facts and ran with them the same day,
+  on `haiku`, prepared from the code of this release: all 62 steps "all as measured", 60 and
+  61 (the Edit tool on `CLAUDE.md` at the root and on `AGENTS.md` below it) ok, 62
+  (observed, the Write tool making a new `CLAUDE.md`) ok, the other observed steps as in the
+  earlier runs (42, 43, 44, 45 and 56 error; 52 and 57 ok), 10 git calls with the pins, 1
+  shell task line in the foreground, the rules of a direct build held, about 3 cents. The
+  full kit (`--full`) was not run again; its scratch repository now holds a `CLAUDE.md` too.
+  Not measured: a build the tick started that edits an instruction file; the review of one;
+  a pull request with the two sections on GitHub; the digest's line on Telegram (and whether
+  Telegram makes the bare word `CLAUDE.md` tappable: `.md` is a top-level domain, link
+  previews are off); how often a build edits a file when it should and when it should not;
+  how good the review's judgement of "plain" is (no fixture of bad lines has been run
+  against a real review); how often two in-flight items conflict on one instruction file;
+  whether the Proof's gap closes (no document may say a factory build matches a manual one
+  until a Proof says so). Stated limits: a line a model wrote can reach `main`, and so every
+  later session's instructions, before the operator reads it; whether a line is a plain fact
+  is a model's judgement, and nothing checks that a line is true; a continued build loads
+  its own earlier, unreviewed edit; the bounds are on the diff, so a build can replace 20
+  lines with 20 others inside the bound; an unseen character already on a line refuses an
+  edit of that line; a note that holds an `@` is copied from the tab or `factory prs`, never
+  from the pull request (`factory_merge.safe` puts a zero-width space after every `@`); an
+  edit in a folder whose name is not a plain line cannot be named in `notPlain`.
 
 ## `gitsync.py`: commit by explicit path, only ever
 
