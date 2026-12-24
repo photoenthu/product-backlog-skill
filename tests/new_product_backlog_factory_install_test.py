@@ -2472,6 +2472,13 @@ class BuildDoctorTest(unittest.TestCase):
         self.instructions("notes", doors=[own])
         self.assertNotIn("instructions", {c["name"] for c in self.doctor()})
 
+    def test_the_tab_says_it_in_doctors_words(self):
+        html = (Path(install.__file__).resolve().parent.parent / "templates"
+                / "editor.html").read_text(encoding="utf-8")
+        block = html.split("// <fxInstructionsText>")[1].split("// </fxInstructionsText>")[0]
+        self.assertIn('", instructions edit: ' + install.INSTRUCTIONS_EDIT.rstrip("; ") + '."',
+                      block)
+
     def test_a_full_build_under_a_cap_below_the_default_is_a_note(self):
         # A config saved by 0.17.x keeps its own figures, and 0.18.0 builds
         # moderate and complex by the full method under them.

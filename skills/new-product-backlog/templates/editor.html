@@ -2247,7 +2247,9 @@ function fxDailyText(daily, nowIso, stages) {
    (urlNote says so). withheldWhat is
    what the review could not see, while withheld is true. noteLines is what
    the build and the review left for the operator, in the command line's
-   words (backlog._pull_notes): each note for an instruction file, each
+   words (backlog._pull_notes): each instruction file the build edited
+   (the server's own sentence, instructionWords), each line the review
+   found not plain, each note for an instruction file, each
    surface the build left out, each thing the review found unfinished. Every string is
    returned as it is: the DOM code puts it in textContent only. The results'
    words are the command line's (PullRequestWordingTest). [] for anything
@@ -2293,6 +2295,14 @@ function fxPullRows(prs, buildMode) {
     else if (isText(p.review)) result += ", review " + p.review;
     else result += ", no review";
     const noteLines = [];
+    (Array.isArray(p.instructionWords) ? p.instructionWords : []).forEach(function (w) {
+      if (isText(w)) noteLines.push(w);
+    });
+    (Array.isArray(p.notPlain) ? p.notPlain : []).forEach(function (n) {
+      if (n && typeof n === "object" && isText(n.file) && isText(n.text)) {
+        noteLines.push("not plain (" + n.file + "): " + n.text + ": " + (isText(n.why) ? n.why : ""));
+      }
+    });
     (Array.isArray(p.docNotes) ? p.docNotes : []).forEach(function (n) {
       if (n && typeof n === "object" && isText(n.file) && isText(n.text)) {
         noteLines.push("to add to " + n.file + ": " + n.text);
@@ -2418,6 +2428,21 @@ function fxEditorText(registered) {
     "restart it on 0.17.0 or later.";
 }
 // </fxEditorText>
+
+// <fxInstructionsText>
+/* The health line for a project whose builds may edit its instruction
+   files (stages.build.instructions "edit"): build's mode, then
+   "instructions edit", as doctor's stages line says it, then doctor's own
+   words for what that allows. null in the mode notes, for a config without
+   the key (a server older than 0.19.0) and for anything else, so in notes
+   the panel reads as it did before the mode existed. */
+function fxInstructionsText(stages) {
+  const build = stages && typeof stages === "object" ? stages.build : null;
+  if (!build || typeof build !== "object" || build.instructions !== "edit") return null;
+  const mode = typeof build.mode === "string" ? build.mode : "off";
+  return "Build " + mode + ", instructions edit: builds may edit CLAUDE.md and AGENTS.md.";
+}
+// </fxInstructionsText>
 
 // <fxAwayPullText>
 /* What a board entry away from merge adds while its pull request is still
@@ -4167,6 +4192,8 @@ function fxHealthPanel(fx) {
   const countsEl = counts ? h("span", { id: "fx-counts" }, "In the factory: " + counts + ".") : null;
   if (daily) lines.push(h("div", { class: "fx-detail", id: "fx-daily" }, daily, countsEl ? " " : null, countsEl));
   else if (countsEl) lines.push(h("div", { class: "fx-detail" }, countsEl));
+  const instructions = fxInstructionsText(cfg.stages);
+  if (instructions) lines.push(h("div", { class: "fx-detail", id: "fx-instructions" }, instructions));
   fxMainText(fx.main).forEach(function (t) {
     lines.push(h("div", { class: "fx-detail fx-tone-warn fx-main" }, t + "."));
   });
@@ -4816,7 +4843,7 @@ function fxRecordPanel(fx) {
 function fxEventText(e) {
   const shown = ["item", "items", "number", "stage", "from", "outcome", "verdict", "route", "action",
                  "check", "to", "result", "by", "changes", "moved", "held", "count", "conflicts", "branch", "detail",
-                 "error", "reason", "file", "left", "who", "why", "docNotesDropped"];
+                 "error", "reason", "file", "left", "who", "why", "docNotesDropped", "instructions"];
   const one = function (v) {
     return v !== null && typeof v === "object" ? JSON.stringify(v) : String(v);
   };
