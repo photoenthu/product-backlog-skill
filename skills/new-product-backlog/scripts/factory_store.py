@@ -156,15 +156,15 @@ DEFAULT_CONFIG = {
         # No mode of its own: screen follows questions (stage_mode).
         "screen": {"model": "opus", "maxTurns": 40, "maxBudgetUsd": 1.0,
                    "timeoutSeconds": 900},
-        # The execution stages. A build's model and limits follow the item's
+        # The execution stages. A build's method, model and limits follow the item's
         # complexity; verify and review follow the mode of build (stage_mode).
         "build": {"mode": "off", "maxRework": 1, "network": [], "byComplexity": {
-            "simple": {"model": "sonnet", "maxTurns": 150, "maxBudgetUsd": 6.0,
-                       "timeoutSeconds": 2700},
-            "moderate": {"model": "opus", "maxTurns": 250, "maxBudgetUsd": 15.0,
-                         "timeoutSeconds": 5400},
-            "complex": {"model": "fable", "maxTurns": 400, "maxBudgetUsd": 40.0,
-                        "timeoutSeconds": 9000}}},
+            "simple": {"method": "direct", "model": "sonnet", "maxTurns": 150,
+                       "maxBudgetUsd": 6.0, "timeoutSeconds": 2700},
+            "moderate": {"method": "full", "model": "opus", "maxTurns": 250,
+                         "maxBudgetUsd": 30.0, "timeoutSeconds": 7200},
+            "complex": {"method": "full", "model": "fable", "maxTurns": 400,
+                        "maxBudgetUsd": 80.0, "timeoutSeconds": 10800}}},
         "verify": {"commands": [], "testPaths": ["tests/**", "**/*_test.*", "**/*.test.*"],
                    "sandbox": "on", "hide": [], "timeoutSeconds": 1800},
         "review": {"model": "opus", "modelAfterOpus": "fable", "maxTurns": 60,
@@ -749,8 +749,8 @@ def _validate_stages(stages) -> list[str]:
 
 
 def _validate_levels(levels, p: str, defaults: dict) -> list[str]:
-    """A build's byComplexity: exactly one block per complexity, each exactly
-    a model and run limits, under the rules of every stage."""
+    """A build's byComplexity: exactly one block per complexity, each exactly a
+    method, a model and run limits, under the rules of every stage."""
     if not isinstance(levels, dict) or set(levels) != set(core.COMPLEXITIES):
         return [f"{p}: must have exactly " + ", ".join(core.COMPLEXITIES)]
     problems: list[str] = []
@@ -760,6 +760,8 @@ def _validate_levels(levels, p: str, defaults: dict) -> list[str]:
         if not isinstance(block, dict) or set(block) != set(keys):
             problems.append(f"{q}: must have exactly " + ", ".join(keys))
             continue
+        if block["method"] not in core.BUILD_METHODS:
+            problems.append(f"{q}.method: must be one of {', '.join(core.BUILD_METHODS)}")
         if block["model"] not in MODEL_ALIASES:
             problems.append(f"{q}.model: must be one of {', '.join(MODEL_ALIASES)} "
                             "(a bare alias, not a versioned id)")

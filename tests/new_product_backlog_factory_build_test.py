@@ -71,11 +71,25 @@ def at(when):
     return store.iso(when)
 
 
+def direct(cfg):
+    """`cfg` with every level built directly: the tests of the full method
+    choose it themselves (full)."""
+    for block in cfg["stages"]["build"]["byComplexity"].values():
+        block["method"] = "direct"
+    return cfg
+
+
+def full(cfg, *levels):
+    for level in levels or core.COMPLEXITIES:
+        cfg["stages"]["build"]["byComplexity"][level]["method"] = "full"
+    return cfg
+
+
 def config(**build_over):
     cfg = copy.deepcopy(store.DEFAULT_CONFIG)
     cfg["stages"]["verify"]["commands"] = copy.deepcopy(VERIFY)
     cfg["stages"]["build"].update(build_over)
-    return cfg
+    return direct(cfg)
 
 
 def triage_record(complexity="simple", door=None):
@@ -598,7 +612,7 @@ class Project(unittest.TestCase):
         self.work = Path(temporary_work_dir(self))
         p = git_project(self)
         self.root, self.backlog, self.remote = p["root"], p["backlog"], p["remote"]
-        self.cfg = store.load_config(self.backlog)
+        self.cfg = direct(store.load_config(self.backlog))
         self.cfg["stages"]["verify"]["commands"] = copy.deepcopy(VERIFY)
         self.cfg["stages"]["verify"]["sandbox"] = "off"   # sandboxes do not nest here
 
@@ -3334,6 +3348,7 @@ class TickTest(Project):
         cfg.update(enabled=True, probe=dict(cfg["probe"], enabled=False))
         cfg["stages"]["build"]["mode"] = "on"
         cfg["stages"]["verify"]["commands"] = copy.deepcopy(VERIFY)
+        direct(cfg)
         store.save_config(self.backlog, cfg)
         data = core.load(self.backlog)
         self.a = core.add_item(data, name="Add the thing", description="Add the thing.")["id"]

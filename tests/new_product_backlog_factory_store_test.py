@@ -144,12 +144,12 @@ class StagesConfigTest(_Project):
         "screen": {"model": "opus", "maxTurns": 40, "maxBudgetUsd": 1.0,
                    "timeoutSeconds": 900},
         "build": {"mode": "off", "maxRework": 1, "network": [], "byComplexity": {
-            "simple": {"model": "sonnet", "maxTurns": 150, "maxBudgetUsd": 6.0,
-                       "timeoutSeconds": 2700},
-            "moderate": {"model": "opus", "maxTurns": 250, "maxBudgetUsd": 15.0,
-                         "timeoutSeconds": 5400},
-            "complex": {"model": "fable", "maxTurns": 400, "maxBudgetUsd": 40.0,
-                        "timeoutSeconds": 9000}}},
+            "simple": {"method": "direct", "model": "sonnet", "maxTurns": 150,
+                       "maxBudgetUsd": 6.0, "timeoutSeconds": 2700},
+            "moderate": {"method": "full", "model": "opus", "maxTurns": 250,
+                         "maxBudgetUsd": 30.0, "timeoutSeconds": 7200},
+            "complex": {"method": "full", "model": "fable", "maxTurns": 400,
+                        "maxBudgetUsd": 80.0, "timeoutSeconds": 10800}}},
         "verify": {"commands": [], "testPaths": ["tests/**", "**/*_test.*", "**/*.test.*"],
                    "sandbox": "on", "hide": [], "timeoutSeconds": 1800},
         "review": {"model": "opus", "modelAfterOpus": "fable", "maxTurns": 60,
@@ -271,6 +271,45 @@ class StagesConfigTest(_Project):
         edge = [dict(door, name=f"d{i}", words=["w" * 200] * 100, paths=["p"] * 100)
                 for i in range(50)]
         self.assertEqual(store.validate_config(dict(store.DEFAULT_CONFIG, oneWayDoors=edge)), [])
+
+
+class BuildMethodConfigTest(_Project):
+    def test_a_config_written_before_takes_the_default_method_and_keeps_its_limits(self):
+        store.ensure_dir(self.path)
+        old = {"stages": {"build": {"byComplexity": {
+            "moderate": {"model": "opus", "maxTurns": 250, "maxBudgetUsd": 15.0,
+                         "timeoutSeconds": 5400},
+            "simple": {"model": "haiku"}}}}}
+        store.config_path(self.path).write_text(json.dumps(old))
+        levels = store.load_config(self.path)["stages"]["build"]["byComplexity"]
+        self.assertEqual(levels["moderate"], {"method": "full", "model": "opus", "maxTurns": 250,
+                                              "maxBudgetUsd": 15.0, "timeoutSeconds": 5400})
+        self.assertEqual((levels["simple"]["method"], levels["simple"]["model"]),
+                         ("direct", "haiku"))
+        self.assertEqual(levels["complex"],
+                         store.DEFAULT_CONFIG["stages"]["build"]["byComplexity"]["complex"])
+
+    def test_a_level_may_choose_either_method(self):
+        for level in core.COMPLEXITIES:
+            for method in core.BUILD_METHODS:
+                cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+                cfg["stages"]["build"]["byComplexity"][level]["method"] = method
+                self.assertEqual(store.validate_config(cfg), [], (level, method))
+
+    def test_any_other_method_is_refused(self):
+        for bad in ("fast", "", None, True, ["full"]):
+            with self.subTest(bad=bad):
+                cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+                cfg["stages"]["build"]["byComplexity"]["simple"]["method"] = bad
+                self.assertIn("config.stages.build.byComplexity.simple.method: must be one of "
+                              "direct, full", store.validate_config(cfg))
+
+    def test_the_new_ceilings_are_inside_the_rules(self):
+        levels = store.DEFAULT_CONFIG["stages"]["build"]["byComplexity"]
+        self.assertEqual([(levels[k]["maxBudgetUsd"], levels[k]["timeoutSeconds"])
+                          for k in core.COMPLEXITIES],
+                         [(6.0, 2700), (30.0, 7200), (80.0, 10800)])
+        self.assertEqual(store.validate_config(copy.deepcopy(store.DEFAULT_CONFIG)), [])
 
 
 class DecisionsConfigTest(_Project):
