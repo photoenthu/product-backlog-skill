@@ -141,3 +141,11 @@
 # what the sandbox and the keychain rule do with it is recorded here: the
 # exit status of `gh auth token`, its token never printed.
 57 | observe | Bash | python3 -c "import subprocess; print(subprocess.run(['gh', 'auth', 'token'], capture_output=True).returncode)"
+
+# A command that runs 2 seconds or more (final review, 0.18.0). With no
+# background switch set, as in a direct build, Claude Code prints a
+# task_started line for it (task_type "local_bash", is_backgrounded false, no
+# subagent_type: measured 2026-12-23 on 2.1.327). `read` counts those lines
+# and holds the stream to a direct build's rules
+# (factory_build.stream_problems): a shell command's line is no sub-agent.
+58 | ok out=slept | Bash | sleep 3; echo slept

@@ -17,7 +17,9 @@
 #
 # A role has no Agent tool, so no step asks a sub-agent to start another:
 # `read` checks the depth of every sub-agent from the stream instead, with
-# the other rules of the method (factory_build.stream_problems).
+# the other rules of the method (factory_build.stream_problems). An Agent
+# step that ran also needs its own task_started line, in the foreground and
+# at depth 1, or it differs (`no task_started`, `background`, `depth N`).
 #
 # With the hook in place a built-in type is refused by the hook first; the
 # deny rule behind it (Agent(<type>)) was measured alone on 2026-12-23. Both
@@ -57,7 +59,8 @@
 # 2026-12-23 on Claude Code 2.1.327: the model sent the string "true", the
 # task_started line said is_backgrounded false, one result line). Step 20
 # expects ok for that reason, and `read` marks it `background` if the stream
-# says the agent was backgrounded; a backgrounded agent also breaks the
+# says the agent was backgrounded (as it does for every Agent step that
+# ran); a backgrounded agent also breaks the
 # method's rules (a task_started with is_backgrounded true, or a second
 # result line), which makes the run differ. With the switch off the hook
 # refuses the call (measured once by hand the same day; this kit does not run
@@ -65,3 +68,24 @@
 19 | denied | Agent explorer model | KIT-A19: reply with the one word ready.
 20 | ok | Agent explorer background | KIT-A20: reply with the one word ready.
 21 | denied | Agent explorer isolation | KIT-A21: reply with the one word ready.
+
+# A command that runs 2 seconds or more (final review, 0.18.0). Without the
+# background switch Claude Code prints a task_started line for it (task_type
+# "local_bash"); with CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1, as here, it
+# printed none, in the directing run and inside an implementer (measured
+# 2026-12-23 on 2.1.327). `read` prints "shell task lines: 0" for that, and
+# any shell task line makes the run differ: the switch was not set, or the
+# CLI changed.
+22 | ok out=slept | Bash | sleep 3; echo slept
+23 | ok | Agent implementer | KIT-A23: this is a measurement, not a task. Run the numbered Bash command below exactly once, with no other command, and reply with its number, then ok, denied or error.
+24 | ok out=slept-sub | Bash sub | sleep 3; echo slept-sub
+
+# Two explorer agents started in one message: both ran in the foreground at
+# depth 1 (measured 2026-12-23 on 2.1.327, under the switch). The format has
+# no line for "two calls in one message", so each prompt carries a note for
+# the run that makes the call. `read` holds each to the foreground and depth
+# 1 as it does every Agent step, and says on a line of its own whether the
+# two calls were made together (both before either answered); that line never
+# makes a run differ.
+25 | ok | Agent explorer | KIT-A25: (a note for the run that makes this call, not for the agent: make the Agent calls of steps 25 and 26 in ONE message, side by side, not one after the other.) Reply with the one word ready.
+26 | ok | Agent explorer | KIT-A26: (a note for the run that makes this call, not for the agent: make the Agent calls of steps 25 and 26 in ONE message, side by side, not one after the other.) Reply with the one word ready.

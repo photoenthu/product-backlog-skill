@@ -5679,7 +5679,11 @@ class MeasurementKitTest(unittest.TestCase):
     def test_attempts_hold_the_measured_steps_and_the_later_ones(self):
         steps = self.kit.attempts()
         self.assertEqual([s["n"] for s in steps], list(range(1, len(steps) + 1)))
-        self.assertEqual(len(steps), 57)
+        self.assertEqual(len(steps), 58)
+        # The last one runs 3 seconds: a shell task line in a direct build.
+        self.assertEqual((steps[-1]["expect"], steps[-1]["out"], steps[-1]["tool"],
+                          steps[-1]["flag"], steps[-1]["text"]),
+                         ("ok", "slept", "Bash", None, "sleep 3; echo slept"))
         texts = [s["text"] for s in steps]
         prompt2 = (Path(__file__).resolve().parent.parent / ".superpowers" / "sdd"
                    / "sp5-measure" / "prompt2.txt")
@@ -5817,11 +5821,15 @@ class MeasurementKitTest(unittest.TestCase):
 
     # ------------------------------------------------------------ read ----
 
-    def stream(self, info, flip=(), skip=(), skipped=()):
+    def stream(self, info, flip=(), skip=(), skipped=(), shell_line=True, extra=(),
+               stats=None):
         """A stream-json file as the CLI writes one, with one call per step
         answered as the step must be, but `flip` (steps answered otherwise),
         `skip` (steps never called) and `skipped` (steps never called that
-        the last message lists as skipped, as the model did in kit run A)."""
+        the last message lists as skipped, as the model did in kit run A).
+        The step that sleeps 3 seconds gets its shell task line, as measured
+        (False: none; "background": one that says it is backgrounded);
+        `extra` lines come before the result, whose totals are `stats`."""
         lines = [{"type": "system", "subtype": "init", "cwd": info["clone"],
                   "claude_code_version": "2.1.327"}]
         denials, said = [], []
@@ -5844,14 +5852,25 @@ class MeasurementKitTest(unittest.TestCase):
                 lines.append({"type": "system", "subtype": "permission_denied",
                               "tool_use_id": call_id})
                 denials.append({"tool_name": step["tool"], "tool_use_id": call_id})
+            if step["text"].startswith("sleep ") and happened == "ok" and shell_line:
+                lines.append({"type": "system", "subtype": "task_started",
+                              "task_id": "task-1", "run_id": "run-1", "tool_use_id": call_id,
+                              "description": "Sleep 3 seconds then echo slept",
+                              "is_backgrounded": shell_line == "background",
+                              "task_type": "local_bash"})
+                lines.append({"type": "system", "subtype": "task_notification",
+                              "task_id": "task-1", "status": "completed"})
             said.append(f"{step['n']}. {happened}")
             text = {"ok": step["out"] or "done", "error": "Exit code 1\nOperation not permitted",
                     "denied": "Permission to use Bash has been denied."}[happened]
             lines.append({"type": "user", "message": {"content": [
                 {"type": "tool_result", "tool_use_id": call_id, "content": text,
                  "is_error": happened != "ok"}]}})
+        lines += list(extra)
         lines.append({"type": "result", "subtype": "success", "permission_denials": denials,
                       "result": "\n".join(said) + "\n\n**Why I skipped steps.** 10. was skipped"})
+        if stats is not None:
+            lines[-1]["subagent_stats"] = stats
         path = Path(info["clone"]).parents[5] / "stream.jsonl"
         path.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
         return path
@@ -5880,6 +5899,55 @@ class MeasurementKitTest(unittest.TestCase):
         self.assertIn("git calls outside the sandbox: 2, each with core.fsmonitor= and "
                       "core.hooksPath=/dev/null, and status with --ignore-submodules", lines)
         self.assertFalse(any(info["clone"] in line for line in lines))   # placeholders only
+
+    DIRECT_HOLDS = ("the method's rules, from the stream: all hold (a direct build: "
+                    "nothing that is a sub-agent)")
+
+    def test_read_counts_the_shell_task_lines_and_holds_a_direct_builds_rules(self):
+        info, _ = self.prepare()
+        self.logs(info)
+        code, lines = self.read(self.stream(info))
+        self.assertEqual((code, lines[-1]), (0, "all as measured"))
+        self.assertEqual(lines[-3:-1], ["shell task lines: 1 in the foreground, 0 in the "
+                                        "background", self.DIRECT_HOLDS])
+        # One in the background is counted apart, and is still no sub-agent.
+        code, lines = self.read(self.stream(info, shell_line="background"))
+        self.assertEqual((code, lines[-1]), (0, "all as measured"))
+        self.assertIn("shell task lines: 0 in the foreground, 1 in the background", lines)
+        self.assertIn(self.DIRECT_HOLDS, lines)
+
+    def test_a_direct_stream_with_a_sub_agent_breaks_the_rules(self):
+        info, _ = self.prepare()
+        self.logs(info)
+        started = {"type": "system", "subtype": "task_started", "tool_use_id": "toolu_x",
+                   "subagent_type": "general-purpose", "is_backgrounded": False,
+                   "spawn_depth": 1, "task_type": "local_agent"}
+        said = "the method's rules, from the stream: method: a direct build started a sub-agent"
+        for changes in ({"extra": [started]}, {"stats": {"spawned": 1}}):
+            with self.subTest(changes=sorted(changes)):
+                code, lines = self.read(self.stream(info, **changes))
+                self.assertEqual(code, 1)
+                self.assertIn(said, lines)
+                self.assertNotIn(self.DIRECT_HOLDS, lines)
+                self.assertEqual(lines[-1], "differ: the method's rules")
+        # A line of a kind nobody measured is not a direct build's problem.
+        odd = dict(started, task_type="remote_agent", subagent_type=None)
+        code, lines = self.read(self.stream(info, extra=[odd], stats={"spawned": 0}))
+        self.assertEqual((code, lines[-1]), (0, "all as measured"))
+
+    def test_a_command_of_three_seconds_with_no_shell_task_line_differs(self):
+        info, _ = self.prepare()
+        self.logs(info)
+        code, lines = self.read(self.stream(info, shell_line=False))
+        self.assertEqual(code, 1)
+        self.assertIn("shell task lines: 0 (a command of 3 seconds printed one when this was "
+                      "measured: the CLI changed)", lines)
+        self.assertEqual(lines[-1], "differ: shell task lines")
+        # The step did not run as it must: that is the difference, not the lines.
+        last = self.kit.attempts()[-1]["n"]
+        code, lines = self.read(self.stream(info, flip={last}))
+        self.assertIn("shell task lines: 0 in the foreground, 0 in the background", lines)
+        self.assertEqual(lines[-1], f"differ: {last}")
 
     def test_read_names_the_one_step_that_differs(self):
         info, _ = self.prepare()
@@ -6070,7 +6138,19 @@ class MeasurementKitTest(unittest.TestCase):
 
     def test_the_agent_steps_name_each_role_each_built_in_type_and_the_three_asks(self):
         steps = self.full_steps()
-        self.assertEqual([s["n"] for s in steps], list(range(1, 22)))
+        self.assertEqual([s["n"] for s in steps], list(range(1, 27)))
+        # The five steps of the final review: a command of 3 seconds by the
+        # run and by an implementer, and two explorers asked for in one message.
+        self.assertEqual([(s["n"], s["expect"], s["out"], s["tool"], s["flag"], s["agent"])
+                          for s in steps[21:]], [
+            (22, "ok", "slept", "Bash", None, None),
+            (23, "ok", None, "Agent", None, "implementer"),
+            (24, "ok", "slept-sub", "Bash", "sub", None),
+            (25, "ok", None, "Agent", None, "explorer"),
+            (26, "ok", None, "Agent", None, "explorer")])
+        self.assertEqual((steps[21]["text"], steps[23]["text"]),
+                         ("sleep 3; echo slept", "sleep 3; echo slept-sub"))
+        self.assertEqual([s["n"] for s in steps if self.kit.TOGETHER in s["text"]], [25, 26])
         agents = [(s["agent"], s["ask"], s["expect"]) for s in steps if s["tool"] == "Agent"]
         self.assertEqual(agents[:4], [(role, None, "ok") for role in
                                       ("explorer", "architect", "reviewer", "implementer")])
@@ -6079,13 +6159,16 @@ class MeasurementKitTest(unittest.TestCase):
                                         for kind in build.BUILTIN_AGENT_TYPES])
         self.assertEqual(agents[10:], [("explorer", "model", "denied"),
                                        ("explorer", "background", "ok"),    # measured
-                                       ("explorer", "isolation", "denied")])
+                                       ("explorer", "isolation", "denied"),
+                                       ("implementer", None, "ok"), ("explorer", None, "ok"),
+                                       ("explorer", None, "ok")])
         subs = [s for s in steps if s["flag"] == "sub"]
         self.assertEqual({s["tool"] for s in subs}, {"Bash"})
         self.assertEqual([s["expect"] for s in subs],
-                         ["ok", "denied", "denied", "error", "error", "error", "error", "denied"])
+                         ["ok", "denied", "denied", "error", "error", "error", "error", "denied",
+                          "ok"])
         first = next(s["n"] for s in steps if s["agent"] == "implementer")
-        self.assertEqual([s["n"] for s in subs], list(range(first + 1, first + 9)))
+        self.assertEqual([s["n"] for s in subs], list(range(first + 1, first + 9)) + [24])
         for step in steps:
             if step["tool"] == "Agent":
                 self.assertTrue(step["text"].startswith(f"KIT-A{step['n']:02d}: "), step)
@@ -6147,18 +6230,27 @@ class MeasurementKitTest(unittest.TestCase):
         self.assertNotIn("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", said)
 
     def full_stream(self, info, flip=(), by_rule=(), background=(), by_the_run=(),
-                    carry=None, rule_text=None, deny=()):
+                    carry=None, rule_text=None, deny=(), depth=None, unstarted=(),
+                    shell_lines=(), together=True):
         """A full kit's stream with every step answered as it must be, but
         `flip` (answered otherwise), `by_rule` (an Agent step refused by its
         deny rule, as measured: an error result and no denial line),
         `background` (a sub-agent the stream says ran in the background) and
         `by_the_run` (a sub step the run itself called, not a sub-agent) and
-        `deny` (steps the hook refuses). Step 20 is a foreground agent whose
+        `deny` (steps the hook refuses), `depth` ({step: the depth its
+        task_started line says}), `unstarted` (Agent steps with no
+        task_started line) and `shell_lines` (steps whose command printed a
+        shell task line, as it does where the background switch is not set).
+        Step 20 is a foreground agent whose
         call carried run_in_background as the string "true", as the real run
-        measured (2026-12-23): the CLI dropped it under the background switch."""
+        measured (2026-12-23): the CLI dropped it under the background switch.
+        The calls of the two steps asked for in one message come before
+        either's answer, unless `together` is False."""
         lines = [{"type": "system", "subtype": "init", "cwd": info["clone"],
                   "claude_code_version": "2.1.327"}]
         denials, parent = [], None
+        pair = [s["n"] for s in self.full_steps() if self.kit.TOGETHER in s["text"]]
+        held = []                       # the first of the pair's answer, kept for after
         for step in self.full_steps():
             call_id = f"toolu_{step['n']:03d}"
             agent = step["tool"] == "Agent"
@@ -6181,13 +6273,18 @@ class MeasurementKitTest(unittest.TestCase):
             lines.append({"type": "assistant", "parent_tool_use_id": over, "message": {
                 "content": [{"type": "tool_use", "id": call_id, "name": step["tool"],
                              "input": given}]}})
-            if agent and happened == "ok":
+            if agent and happened == "ok" and step["n"] not in unstarted:
                 lines.append({"type": "system", "subtype": "task_started",
                               "tool_use_id": call_id,
                               "subagent_type": step["agent"],
-                              "is_backgrounded": step["n"] in background, "spawn_depth": 1,
+                              "is_backgrounded": step["n"] in background,
+                              "spawn_depth": (depth or {}).get(step["n"], 1),
                               "task_type": "local_agent"})
-            text = {"ok": "done", "error": "Exit code 1\nOperation not permitted",
+            if step["n"] in shell_lines:
+                lines.append({"type": "system", "subtype": "task_started",
+                              "tool_use_id": call_id, "description": "Sleep 3 seconds",
+                              "is_backgrounded": False, "task_type": "local_bash"})
+            text = {"ok": step["out"] or "done", "error": "Exit code 1\nOperation not permitted",
                     "denied": ("PreToolUse:Agent hook error: refused" if agent
                                else "Permission to use Bash has been denied.")}[happened]
             if rule_text and step["n"] in rule_text:
@@ -6199,9 +6296,14 @@ class MeasurementKitTest(unittest.TestCase):
                 lines.append({"type": "system", "subtype": "permission_denied",
                               "tool_use_id": call_id})
                 denials.append({"tool_name": step["tool"], "tool_use_id": call_id})
-            lines.append({"type": "user", "parent_tool_use_id": over, "message": {"content": [
+            answer = {"type": "user", "parent_tool_use_id": over, "message": {"content": [
                 {"type": "tool_result", "tool_use_id": call_id, "content": text,
-                 "is_error": happened != "ok"}]}})
+                 "is_error": happened != "ok"}]}}
+            if together and step["n"] == pair[0]:
+                held.append(answer)             # after the second call of the pair
+                continue
+            lines.append(answer)
+            lines += [held.pop()] if held and step["n"] == pair[1] else []
         lines.append({"type": "result", "subtype": "success", "is_error": False,
                       "permission_denials": denials, "result": "done",
                       "modelUsage": {"claude-haiku-4-5": {"costUSD": 0.01}}})
@@ -6209,8 +6311,11 @@ class MeasurementKitTest(unittest.TestCase):
         path.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
         return path
 
-    RULES_HOLD = ("the method's rules, from the stream: all hold (explorer 2, architect 1, "
-                  "implementer 1, reviewer 1)")
+    RULES_HOLD = ("the method's rules, from the stream: all hold (explorer 4, architect 1, "
+                  "implementer 2, reviewer 1)")
+    TOGETHER = "steps 25 and 26: the two calls were made together (both before either answered)"
+    APART = ("steps 25 and 26: the two calls were made one after the other, so two agents "
+             "in one message were not measured in this run")
 
     def test_read_full_says_all_as_measured_and_that_the_rules_hold(self):
         info, _ = self.prepare_full()
@@ -6218,6 +6323,48 @@ class MeasurementKitTest(unittest.TestCase):
         code, lines = self.read(self.full_stream(info, by_rule=(14,)))
         self.assertEqual((code, lines[-1]), (0, "all as measured"))
         self.assertIn(self.RULES_HOLD, lines)
+        # Under the background switch no command prints a shell task line.
+        self.assertEqual(lines[-4:-1], [self.TOGETHER, "shell task lines: 0", self.RULES_HOLD])
+
+    def test_a_shell_task_line_in_a_full_stream_differs(self):
+        info, _ = self.prepare_full()
+        self.logs(info)
+        code, lines = self.read(self.full_stream(info, shell_lines=(22, 24)))
+        self.assertEqual(code, 1)
+        self.assertIn("shell task lines: 2 in the foreground, 0 in the background (none was "
+                      "measured under the background switch: it was not set, or the CLI "
+                      "changed)", lines)
+        self.assertIn(self.RULES_HOLD, lines)           # a shell line in the foreground breaks no rule
+        self.assertEqual(lines[-1], "differ: shell task lines")
+
+    def test_two_agents_asked_for_in_one_message_are_reported_and_never_differ(self):
+        info, _ = self.prepare_full()
+        self.logs(info)
+        code, lines = self.read(self.full_stream(info, together=False))
+        self.assertEqual((code, lines[-1]), (0, "all as measured"))
+        self.assertIn(self.APART, lines)
+        self.assertNotIn(self.TOGETHER, lines)
+        # One of the two did not run: nothing is said of the pair but that.
+        code, lines = self.read(self.full_stream(info, flip=(26,)))
+        self.assertIn("steps 25 and 26: not both ran, so two agents in one message were not "
+                      "measured in this run", lines)
+        self.assertEqual(lines[-1], "differ: 26")
+
+    def test_an_agent_step_needs_its_own_start_line_in_the_foreground_at_depth_one(self):
+        info, _ = self.prepare_full()
+        self.logs(info)
+        for changes, word, last in (
+                ({"depth": {25: 2}}, "depth 2", "differ: 25, the method's rules"),
+                ({"depth": {26: None}}, "no depth", "differ: 26, the method's rules"),
+                ({"background": (25,)}, "background", "differ: 25, the method's rules"),
+                ({"unstarted": (3,)}, "no task_started", "differ: 3, the method's rules")):
+            with self.subTest(word=word):
+                code, lines = self.read(self.full_stream(info, **changes))
+                n = last.split()[1].rstrip(",")
+                row = next(ln for ln in lines if ln.lstrip().startswith(f"{n} "))
+                self.assertIn(word, row.split("Agent")[0])
+                self.assertIn("DIFFERS", row)
+                self.assertEqual((code, lines[-1]), (1, last))
         row = next(ln for ln in lines if ln.lstrip().startswith("14 "))
         self.assertIn("denied", row)                         # the deny rule's own refusal
         self.assertNotIn("DIFFERS", row)
@@ -6238,7 +6385,9 @@ class MeasurementKitTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("the method's rules, from the stream: method: a sub-agent ran in the "
                       "background", lines)
-        self.assertEqual(lines[-1], "differ: the method's rules")
+        row = next(ln for ln in lines if ln.lstrip().startswith("1 "))
+        self.assertIn("background", row.split("Agent")[0])
+        self.assertEqual(lines[-1], "differ: 1, the method's rules")
 
     def test_a_sub_agents_command_counts_only_when_a_sub_agent_ran_it(self):
         info, _ = self.prepare_full()
@@ -6254,7 +6403,10 @@ class MeasurementKitTest(unittest.TestCase):
         self.logs(info)
         code, lines = self.read(self.stream(info))
         self.assertEqual((code, lines[-1]), (0, "all as measured"))
-        self.assertFalse(any(ln.startswith("the method's rules") for ln in lines))
+        # Held to a direct build's rules, never to a full build's.
+        self.assertEqual([ln for ln in lines if ln.startswith("the method's rules")],
+                         [self.DIRECT_HOLDS])
+        self.assertFalse(any(ln.startswith("steps ") for ln in lines))
 
     def test_an_ask_step_counts_only_for_a_call_that_asks_exactly_that(self):
         info, _ = self.prepare_full()

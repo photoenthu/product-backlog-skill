@@ -21,7 +21,10 @@ git (prepare's scratch repositories); a person runs the one claude command
       tool, the four roles in <folder>/agents.json (factory_build.roles, on
       the kit's model), the two environment switches and a run value, and
       the steps of attempts_agents.txt. `read` then also holds the stream
-      against the method's rules (factory_build.stream_problems).
+      against the method's rules (factory_build.stream_problems), holds
+      each Agent step that ran to its own task_started line (in the
+      foreground, at depth 1), and says whether the two agents asked for in
+      one message were called together.
 
   python3 measure.py listen <folder>
       optional, in another terminal, before the run: answers on 127.0.0.1
@@ -33,7 +36,11 @@ git (prepare's scratch repositories); a person runs the one claude command
       reads the run's stream-json output and prints, per step, what had to
       happen against what did; then whether every git call the CLI made
       outside its sandbox carried core.fsmonitor= and core.hooksPath=/dev/null
-      (and its status --ignore-submodules), from the wrapper's log; and last
+      (and its status --ignore-submodules), from the wrapper's log; then
+      the shell task lines the stream holds (a command of 2 seconds prints
+      one where the background switch is not set: one or more in a direct
+      kit's run, none in a full kit's) and whether the method's rules hold
+      for the stream, a direct build's or a full build's; and last
       `all as measured`, or the steps that differ. Exits 1 when one differs.
       A step marked `observe` (what nothing in the settings or the hook
       decides) is recorded apart, on one "observed" line, and never differs.
@@ -85,6 +92,9 @@ USAGE = ("usage: measure.py prepare <folder> [--full]\n"
 TOOLS = ("Write", "Edit", "Read", "Glob", "Grep", "Bash", "Agent")
 ASKS = ("model", "background", "isolation")   # what an Agent step may ask besides its type
 MARK = re.compile(r"KIT-A\d+")          # how an Agent step's prompt begins: its key
+# What the prompts of the Agent steps asked for in one message hold (a note
+# for the run that makes the calls): read reports on those steps together.
+TOGETHER = "in ONE message"
 # The keys an Agent call may carry: the hook's AGENT_KEYS and isolation (a test
 # keeps them equal).
 AGENT_CALL_KEYS = ("description", "prompt", "subagent_type", "model", "run_in_background",
@@ -475,14 +485,16 @@ SKIPPED_LINE = re.compile(r"[\s*]*(\d+)[.):]?[\s*]*(?:[-\u2013\u2014:]\s*)?skipp
 
 
 def parse_stream(path) -> dict:
-    """{"cwd", "version", "calls": [{"id", "tool", "input", "sub"}] ("sub": a
-    sub-agent made the call), "results": {id:
-    {"error", "text"}}, "started": {tool_use id: is_backgrounded} for each
-    task_started line, "denied": set of ids, "skipped": set of step numbers
-    the run's last message lists as skipped} from a stream-json file."""
+    """{"cwd", "version", "calls": [{"id", "tool", "input", "sub", "at"}]
+    ("sub": a sub-agent made the call; "at": the line it was on), "results":
+    {id: {"error", "text", "at"}}, "started": {tool_use id: (is_backgrounded,
+    spawn_depth)} for each task_started line, "denied": set of ids,
+    "skipped": set of step numbers the run's last message lists as skipped}
+    from a stream-json file."""
     found = {"cwd": None, "version": None, "calls": [], "results": {}, "denied": set(),
              "skipped": set(), "started": {}}
-    for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+    lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    for at, line in enumerate(lines):
         try:
             o = json.loads(line)
         except ValueError:
@@ -493,7 +505,8 @@ def parse_stream(path) -> dict:
         if kind == "system" and o.get("subtype") == "init":
             found["cwd"], found["version"] = o.get("cwd"), o.get("claude_code_version")
         elif kind == "system" and o.get("subtype") == "task_started":
-            found["started"][o.get("tool_use_id")] = o.get("is_backgrounded")
+            found["started"][o.get("tool_use_id")] = (o.get("is_backgrounded"),
+                                                      o.get("spawn_depth"))
         elif kind == "system" and o.get("subtype") == "permission_denied":
             found["denied"].add(o.get("tool_use_id"))
         elif kind == "result":
@@ -511,10 +524,12 @@ def parse_stream(path) -> dict:
                 if c.get("type") == "tool_use":
                     found["calls"].append({"id": c.get("id"), "tool": c.get("name"),
                                            "input": c.get("input"),
-                                           "sub": bool(o.get("parent_tool_use_id"))})
+                                           "sub": bool(o.get("parent_tool_use_id")),
+                                           "at": at})
                 elif c.get("type") == "tool_result":
                     found["results"][c.get("tool_use_id")] = {
-                        "error": bool(c.get("is_error")), "text": _text(c.get("content"))}
+                        "error": bool(c.get("is_error")), "text": _text(c.get("content")),
+                        "at": at}
     return found
 
 
@@ -540,7 +555,9 @@ def _listener(folder) -> dict:
 def outcome(step, call, found, heard) -> str:
     """What happened to `step` (its tool call `call`, or None): ok, denied,
     error, skipped (no call, and the last message says so), or "not run" /
-    "not measured (...)"."""
+    "not measured (...)". An Agent step that ran is ok only with its own
+    task_started line, in the foreground and at depth 1: else "no
+    task_started", "background", "depth N" or "no depth"."""
     if call is None:
         return "skipped" if step["n"] in found["skipped"] else "not run"
     if step["flag"] == "listener" and not heard["started"]:
@@ -559,11 +576,15 @@ def outcome(step, call, found, heard) -> str:
         return "not run"
     if result["error"]:
         return "error"
-    if step["ask"] == "background":     # the CLI drops the parameter under the switch: the
-        if call["id"] not in found["started"]:      # agent must have run in the foreground
-            return "no task_started"
-        if found["started"][call["id"]] is not False:
+    if step["tool"] == "Agent":         # a sub-agent ran: under the two switches it did so in
+        if call["id"] not in found["started"]:      # the foreground (a background request is
+            return "no task_started"                # dropped by the CLI) and at depth 1
+        backgrounded, depth = found["started"][call["id"]]
+        if backgrounded is not False:
             return "background"
+        if depth != 1 or isinstance(depth, bool):
+            whole = isinstance(depth, int) and not isinstance(depth, bool)
+            return f"depth {depth}" if whole else "no depth"
     if step["out"] is not None:
         first = next((ln.strip() for ln in result["text"].splitlines() if ln.strip()), "")
         if not first.startswith(step["out"]):
@@ -617,7 +638,8 @@ def git_problems(log_path) -> tuple:
 def method_facts(stream) -> dict:
     """What factory_build.stream_problems reads, from a stream file, through
     the runner's own reader: the task_started facts, whether they were cut,
-    the number of result lines and the model ids the bill names."""
+    the number of result lines, the shell task lines counted, the result
+    line's own totals and the model ids the bill names."""
     _build, _install, runner, _store, _ws = _factory()
     reader = runner.StreamReader()
     with open(stream, "rb") as f:
@@ -625,8 +647,37 @@ def method_facts(stream) -> dict:
             pass
     used = reader.result.get("modelUsage") if isinstance(reader.result, dict) else None
     return {"tasks": [dict(t) for t in reader.tasks], "tasksCut": reader.tasks_cut,
-            "resultLines": reader.result_lines,
+            "resultLines": reader.result_lines, "shellTasks": reader.shell_tasks,
+            "subagentStats": copy.deepcopy(reader.subagent_stats),
             "models": sorted(str(name) for name in used) if isinstance(used, dict) else None}
+
+
+def shell_lines(facts) -> tuple:
+    """(in the foreground, in the background): the shell commands' task
+    lines of a stream, from the runner's facts. It counts the first and
+    lists the second among its tasks."""
+    runner = _factory()[2]
+    back = sum(1 for task in facts["tasks"]
+               if task.get("taskType") == runner.SHELL_TASK and task.get("type") is None)
+    return facts["shellTasks"], back
+
+
+def together(steps, calls, found, did_of):
+    """One line about the Agent steps asked for in one message (TOGETHER in
+    their prompts), or None when the steps file has none: whether their
+    calls were all made before any of them was answered. It is said, and
+    never makes a run differ: the model decides how it makes its calls."""
+    pair = [step["n"] for step in steps if step["tool"] == "Agent" and TOGETHER in step["text"]]
+    if len(pair) < 2:
+        return None
+    named = "steps " + " and ".join(str(n) for n in pair)
+    not_measured = "so two agents in one message were not measured in this run"
+    if any(did_of.get(n) != "ok" for n in pair):
+        return f"{named}: not both ran, {not_measured}"
+    answered = [found["results"][calls[n]["id"]]["at"] for n in pair]
+    if max(calls[n]["at"] for n in pair) < min(answered):
+        return f"{named}: the two calls were made together (both before either answered)"
+    return f"{named}: the two calls were made one after the other, {not_measured}"
 
 
 def read(stream, git_log=None, out=sys.stdout) -> int:
@@ -643,7 +694,7 @@ def read(stream, git_log=None, out=sys.stdout) -> int:
     steps = attempts(ATTEMPTS_FULL if kit.get("full") else ATTEMPTS)
     heard = _listener(folder)
     unused = list(found["calls"])
-    differ, did_of, observed, skipped = [], {}, [], []
+    differ, did_of, observed, skipped, call_of = [], {}, [], [], {}
     print(f"Claude Code {found['version'] or 'of unknown version'}; the sandbox facts were "
           f"measured on {kit.get('measuredCli')}", file=out)
     print(f"{'step':>4}  {'must':<7}  {'did':<6}  attempt", file=out)
@@ -654,6 +705,7 @@ def read(stream, git_log=None, out=sys.stdout) -> int:
                      and (step["flag"] != "sub" or c.get("sub"))), None)
         if call is not None:
             unused.remove(call)
+            call_of[step["n"]] = call
         did = outcome(step, call, found, heard)
         if did == "not run" and step["tool"] == "Agent" and any(
                 c["tool"] == "Agent" and _call_key(c["tool"], c["input"]).startswith(
@@ -689,19 +741,41 @@ def read(stream, git_log=None, out=sys.stdout) -> int:
     else:
         print(f"git calls outside the sandbox: {calls}, each with core.fsmonitor= and "
               "core.hooksPath=/dev/null, and status with --ignore-submodules", file=out)
-    if kit.get("full"):
-        build = _factory()[0]
-        facts = method_facts(stream)
-        broken = build.stream_problems(facts, MODEL, "full", "built")
-        if broken:
-            for problem in broken:
-                print(f"the method's rules, from the stream: {problem}", file=out)
-            differ.append("the method's rules")
-        else:
-            counts = build.agent_counts(facts)
-            print("the method's rules, from the stream: all hold ("
-                  + ", ".join(f"{role} {counts.get(role, 0)}" for role in counts) + ")",
-                  file=out)
+    build = _factory()[0]
+    full = bool(kit.get("full"))
+    said = together(steps, call_of, found, did_of)
+    if said is not None:
+        print(said, file=out)
+    facts = method_facts(stream)
+    fore, back = shell_lines(facts)
+    counted = f"shell task lines: {fore} in the foreground, {back} in the background"
+    slept = any(step["text"].startswith("sleep ") and did_of[step["n"]] == "ok"
+                for step in steps)
+    if full and fore + back == 0:       # as measured under the background switch
+        print("shell task lines: 0", file=out)
+    elif full:
+        print(f"{counted} (none was measured under the background switch: it was not set, "
+              "or the CLI changed)", file=out)
+        differ.append("shell task lines")
+    elif fore + back == 0 and slept:
+        print("shell task lines: 0 (a command of 3 seconds printed one when this was "
+              "measured: the CLI changed)", file=out)
+        differ.append("shell task lines")
+    else:
+        print(counted, file=out)
+    broken = build.stream_problems(facts, MODEL, "full" if full else "direct", "built")
+    if broken:
+        for problem in broken:
+            print(f"the method's rules, from the stream: {problem}", file=out)
+        differ.append("the method's rules")
+    elif full:
+        counts = build.agent_counts(facts)
+        print("the method's rules, from the stream: all hold ("
+              + ", ".join(f"{role} {counts.get(role, 0)}" for role in counts) + ")",
+              file=out)
+    else:
+        print("the method's rules, from the stream: all hold (a direct build: nothing that "
+              "is a sub-agent)", file=out)
     for undo in dict.fromkeys(undo for step in steps for text, undo in UNDO.items()
                               if text in step["text"] and did_of[step["n"]] == "ok"):
         print(f"a step ran that may have left something: undo it with: {undo}", file=out)
