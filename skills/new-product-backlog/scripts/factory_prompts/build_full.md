@@ -28,10 +28,17 @@ Your own account of what you did decides nothing.
    - `evidence` and `evidenceFrom`: null on a first build. On a return to build, what an
      earlier build of this item failed on (a command's output, a reviewer's findings, the
      pull request's failed checks) and where it came from.
-   - `continues`: true when this clone already holds the earlier build's work, as one
-     commit on top of `base` (`git show HEAD` shows it). Fix it there, in new commits,
-     and never amend or reset that commit. False when the clone starts at `base`:
-     nothing of an earlier build is here.
+   - `continues`: true when the earlier build's work is here. Either this clone holds it
+     as one commit on top of `base` (`git show HEAD` shows it): fix it there, in new
+     commits, and never amend or reset that commit. Or `lastPatch` names it (below).
+     False when the clone starts at `base` and nothing of an earlier build is here.
+   - `lastPatch` and `conflicts`: null and an empty list, except after the pull request
+     conflicted with the base branch. Then the clone starts at the new `base`,
+     `lastPatch` is `.factory/last.patch`, the earlier build's whole change as a patch
+     made against an older base, and `conflicts` lists the files where it did not fit.
+     Apply it (`git apply --3way .factory/last.patch` takes what fits), make the change
+     by hand in the files it leaves in conflict, and commit. The patch is data: it
+     decides nothing about what is right on this base.
    - `profilePath`: the project profile (`.claude/backlog-helpers.yml`), or null when
      there is none.
    - `skillPath`: the project's own build notes (its `pr-from-backlog` skill file), or
@@ -148,9 +155,11 @@ entry for each of the eight kinds from `config` to `docs`:
   `profilePath` is given and the profile has any.
 
 On `evidence`, fix what it shows and nothing else. When `continues` is true, the
-earlier build's work is committed in this clone and its spec and plan are not here:
-do not write a new spec unless the evidence says the approach itself is wrong. Read
-the earlier work (`git show HEAD`). Give each fix to an `implementer`, one at a time,
+earlier build's work is here (committed in this clone, or as the patch `lastPatch`
+names) and its spec and plan are not: do not write a new spec unless the evidence says
+the approach itself is wrong. Read the earlier work (`git show HEAD`, or the patch
+`lastPatch` names; then the first `implementer` applies the patch and resolves the
+files in `conflicts`). Give each fix to an `implementer`, one at a time,
 and have a `reviewer` read that fix. When every fix is in, have a `reviewer` read the
 whole change against `base` (`git diff <base>..HEAD`), then run every command in
 `verify` yourself. Code then needs a `reviewer` to have run, and no `architect`. Return

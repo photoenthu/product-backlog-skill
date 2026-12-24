@@ -2780,6 +2780,83 @@ class ReplayTest(Project):
     def test_the_handler_is_registered(self):
         self.assertIs(stages.STAGES["build"]["shortcut"], build.build_shortcut)
 
+    def prepare(self):
+        run_dir = store.runs_dir(self.backlog) / "run-1"
+        self.spec = build.build_spec(self.item, self.cfg, run_dir / "result.json", self.ctx())
+        ctx = self.ctx(runDir=run_dir, check=lambda: None, spec=self.spec)
+        build.build_prepare(copy.deepcopy(self.item), self.cfg, ctx)
+        return Path(self.spec["cwd"])
+
+    def given(self):
+        payload = build.build_input(self.item, self.cfg, core.load(self.backlog), self.ctx())
+        return payload["continues"], payload["conflicts"], payload["lastPatch"]
+
+    def test_after_a_conflict_the_new_copy_holds_the_patch_and_the_input_says_so(self):
+        new_base = self.publish({"src/a.py": "other\n"})
+        self.assertIsNone(self.shortcut())
+        repo = self.prepare()
+        self.assertEqual(fgit.head_of(repo, "HEAD"), new_base)       # at the base: nothing applied
+        self.assertEqual((repo / "src" / "a.py").read_text(), "other\n")
+        patch = repo / ".factory" / "last.patch"
+        self.assertFalse(patch.is_symlink())
+        text = patch.read_text()
+        self.assertIn("diff --git a/src/a.py b/src/a.py", text)
+        self.assertIn("+a", text)
+        self.assertEqual(raw_git(repo, "status", "--porcelain").strip(), "")   # .factory/ excluded
+        meta = ws.read_meta(self.backlog, "BL-001")
+        self.assertEqual(meta["replay"]["result"], "conflict")       # the note outlived make
+        self.assertEqual((meta["conflicts"], meta["lastPatch"]),
+                         (["src/a.py"], ".factory/last.patch"))
+        self.assertNotIn("head", meta)                               # not a continued copy
+        self.assertEqual(self.given(), (True, ["src/a.py"], ".factory/last.patch"))
+        with mock.patch.object(build.fgit, "fetch_base") as fetch:
+            self.assertIsNone(self.shortcut())                       # still remembered
+        fetch.assert_not_called()
+        second = self.prepare()                                      # a retry gets it again
+        self.assertTrue((second / ".factory" / "last.patch").is_file())
+        self.assertEqual((build.LAST_PATCH, build.LAST_PATCH_MAX),
+                         (".factory/last.patch", 2 * 1024 * 1024))
+
+    def test_a_replay_that_failed_leaves_no_patch_and_is_still_remembered(self):
+        self.assertIsNone(self.shortcut())                           # the base has not moved
+        repo = self.prepare()
+        self.assertFalse((repo / ".factory").exists())
+        self.assertEqual(self.memo()["result"], "failed")
+        self.assertEqual(self.given(), (False, [], None))
+
+    def test_a_patch_that_cannot_be_made_is_left_out(self):
+        self.publish({"src/a.py": "other\n"})
+        self.assertIsNone(self.shortcut())
+        for how in ({"return_value": None},                          # longer than the limit
+                    {"side_effect": fgit.GitError("other", "bad object")}):
+            with self.subTest(how=list(how)), \
+                    mock.patch.object(build.fgit, "patch_bytes", **how):
+                repo = self.prepare()
+                self.assertFalse((repo / ".factory").exists())
+                self.assertEqual(self.given(), (False, [], None))
+                self.assertEqual(self.memo()["result"], "conflict")
+
+    def test_a_note_about_another_commit_gives_no_patch(self):
+        self.publish({"src/a.py": "other\n"})
+        self.assertIsNone(self.shortcut())
+        ws.note(self.backlog, "BL-001", "replay", dict(self.memo(), head="e" * 40))
+        repo = self.prepare()
+        self.assertFalse((repo / ".factory").exists())
+        self.assertEqual(self.given(), (False, [], None))
+
+    def test_a_factory_folder_that_is_a_link_is_never_written_through(self):
+        target = self.scratch / "elsewhere"
+        target.mkdir()
+        new_base = plumbed_commit(self.root, self.old_base, {"src/a.py": "other\n"},
+                                  links={".factory": str(target)})
+        raw_git(self.root, "update-ref", "refs/heads/main", new_base)
+        raw_git(self.root, "reset", "-q", "--hard", new_base)
+        fixture_git(self.root, "push", "-q", "origin", "main")
+        self.assertIsNone(self.shortcut())
+        self.prepare()
+        self.assertEqual(list(target.iterdir()), [])
+        self.assertEqual(self.given(), (False, [], None))
+
 
 # ----------------------------------------------------------------- input ----
 
@@ -2815,6 +2892,7 @@ class InputTest(Project):
         self.assertIsNone(payload["evidence"])
         self.assertIsNone(payload["evidenceFrom"])
         self.assertIs(payload["continues"], False)
+        self.assertEqual((payload["conflicts"], payload["lastPatch"]), ([], None))
         self.assertIsNone(payload["profilePath"])
         self.assertIsNone(payload["skillPath"])
         self.assertNotIn("previousProblem", payload)
@@ -4470,8 +4548,14 @@ class PromptTest(unittest.TestCase):
                       "names `gh` or `launchctl` anywhere", "use the Grep tool"):
             self.assertIn(words, text)
         for name in ("item", "decisions", "assumptions", "triage", "branch", "base",
-                     "evidenceFrom", "previousProblem", "continues"):
+                     "evidenceFrom", "previousProblem", "continues", "conflicts", "lastPatch"):
             self.assertIn(f"`{name}`", text)
+
+    def test_it_says_how_to_use_the_patch(self):
+        text = self.text()
+        for words in ("`git apply --3way .factory/last.patch`", "an older base",
+                      "make the change by hand"):
+            self.assertIn(words, text)
 
     def test_it_says_what_a_continued_clone_holds(self):
         text = self.text()
@@ -5174,6 +5258,70 @@ class TickTest(Project):
         self.assertEqual((replayed[0]["item"], replayed[0]["from"], replayed[0]["head"]),
                          (self.a, first["head"], record["head"]))
         self.assertEqual(fgit.current_branch(self.root), "main")
+
+    def test_a_conflicting_replay_runs_the_build_with_the_patch(self):
+        factory.tick(self.backlog, runner=self.runner, now=NOW)
+        first = self.item_factory()["build"]
+        new_base = self.conflicted({"src/thing.py": "THING = 2\n"}, NOW + timedelta(minutes=1))
+        seen = {}
+
+        def runner(spec, on_start=None, on_heartbeat=None):
+            repo = Path(spec["cwd"])
+            seen["patch"] = (repo / ".factory" / "last.patch").read_text()
+            seen["base"] = raw_git(repo, "rev-parse", "HEAD").strip()
+            return self.runner(spec, on_start, on_heartbeat)
+
+        result = factory.tick(self.backlog, runner=runner, now=NOW + timedelta(minutes=5))
+        self.assertEqual((result["outcome"], result["stage"], result["result"]),
+                         ("ran", "build", "ok"))
+        self.assertEqual(len(self.specs), 2)
+        self.assertEqual(seen["base"], new_base)
+        self.assertIn("+THING = 1", seen["patch"])
+        self.assertEqual((self.copied["continues"], self.copied["conflicts"],
+                          self.copied["lastPatch"]),
+                         (True, ["src/thing.py"], ".factory/last.patch"))
+        self.assertEqual(self.copied["evidence"], "the pull request conflicts with main")
+        obj = self.item_factory()
+        self.assertEqual(obj["stage"], "verify")
+        self.assertNotIn("replayed", obj["build"])
+        self.assertNotEqual(obj["build"]["run"], first["run"])
+        # The run was the conflict's return's: none of the rework allowance is used.
+        self.assertEqual((obj["rework"]["count"], obj["rework"]["conflicts"]), (0, 1))
+        self.assertEqual(raw_git(self.root, "rev-list", "--parents", "-n", "1",
+                                 obj["build"]["head"]).split(), [obj["build"]["head"], new_base])
+        told = [e["files"] for e in events.recent(self.backlog, 200)
+                if e["type"] == "replay-conflicted"]
+        self.assertEqual(told, [["src/thing.py"]])
+
+    def test_a_conflict_and_a_failing_set_up_are_each_tried_once(self):
+        # Two ticks after a conflict whose build's set-up fails: the replay's
+        # note outlives prepare's make, prepare's memory of the failed set-up
+        # is kept beside it, and the second tick clones and replays nothing.
+        factory.tick(self.backlog, runner=self.runner, now=NOW)
+        cfg = store.load_config(self.backlog)
+        cfg["workspace"]["setup"] = [{"name": "deps", "run": "exit 4", "timeoutSeconds": 30}]
+        cfg["stages"]["verify"]["sandbox"] = "off"
+        store.save_config(self.backlog, cfg)
+        self.conflicted({"src/thing.py": "THING = 2\n"}, NOW + timedelta(minutes=1))
+        with mock.patch.object(build.ws, "setup", wraps=ws.setup) as setup, \
+                mock.patch.object(build.ws, "make", wraps=ws.make) as make, \
+                mock.patch.object(build.fgit, "replay", wraps=fgit.replay) as replay:
+            results = [factory.tick(self.backlog, runner=self.runner,
+                                    now=NOW + timedelta(minutes=minutes))
+                       for minutes in (5, 10)]
+        self.assertEqual([r["outcome"] for r in results], ["setup", "setup"])
+        self.assertTrue(all(r["detail"].startswith("deps failed: ") for r in results))
+        self.assertEqual(setup.call_count, 1)
+        self.assertEqual(replay.call_count, 1)
+        self.assertEqual(make.call_count, 2)        # the replay's copy and the build's, once
+        self.assertEqual(len(self.specs), 1)        # the first build's, and no other
+        told = [e for e in events.recent(self.backlog, 200) if e["type"] == "replay-conflicted"]
+        self.assertEqual(len(told), 1)
+        obj = self.item_factory()
+        self.assertEqual((obj["stage"], obj["attempts"].get("build", 0)), ("build", 0))
+        meta = ws.read_meta(self.backlog, self.a)
+        self.assertEqual(meta["replay"]["result"], "conflict")
+        self.assertEqual(meta["setupFailed"]["check"], "setup")
 
 
 

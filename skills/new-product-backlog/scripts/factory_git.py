@@ -964,6 +964,17 @@ def replay(repo, commit, env=None, timeout=REPLAY_TIMEOUT):
     return paths[:CONFLICT_PATHS_MAX]
 
 
+def patch_bytes(root, base, head, limit, timeout=60) -> bytes | None:
+    """The change from `base` to `head` as one patch `git apply` takes:
+    binary files included, full object ids (so `git apply --3way` can find
+    the blobs), no rename detection, no external diff driver, no textconv
+    and no colour. None when it is longer than `limit` bytes. GitError when
+    git cannot read either commit."""
+    return _bounded(root, ["diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff",
+                           "--no-textconv", "--no-color", "--end-of-options",
+                           _commit_arg(base), _commit_arg(head), "--"], limit, timeout)
+
+
 def push(root, remote, branch, lease=None, timeout=PUSH_TIMEOUT, commit=None) -> None:
     """Push local `branch` (a factory/ branch, else ValueError before git is
     called) to the same name on `remote`. With `lease` (a commit) the remote

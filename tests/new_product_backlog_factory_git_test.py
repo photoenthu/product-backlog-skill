@@ -1057,6 +1057,24 @@ class ReplayTest(Project):
             fgit.replay(self.copy, self.change)             # never fetched
         self.clean()
 
+    def test_the_patch_of_a_change_applies_elsewhere(self):
+        patch = fgit.patch_bytes(self.root, self.first, self.change, 100000)
+        self.assertIn(b"diff --git a/src/a.py b/src/a.py", patch)
+        self.assertIn(b"+one", patch)
+        done = subprocess.run(["git", "-C", str(self.copy), "apply", "--check", "-"],
+                              input=patch, capture_output=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIsNone(fgit.patch_bytes(self.root, self.first, self.change, 10))
+
+    def test_a_binary_file_is_in_the_patch(self):
+        change = plumbed_commit(self.root, self.first, {"logo.bin": b"\x00\x01\x02" * 50})
+        patch = fgit.patch_bytes(self.root, self.first, change, 100000)
+        self.assertIn(b"GIT binary patch", patch)
+
+    def test_a_patch_of_something_that_is_no_commit_is_an_error(self):
+        with self.assertRaises((fgit.GitError, ValueError)):
+            fgit.patch_bytes(self.root, self.first, "0" * 40, 100000)
+
 
 class UnpushedTest(Project):
     def test_a_backlog_only_commit_a_code_commit_and_no_tracking_ref(self):

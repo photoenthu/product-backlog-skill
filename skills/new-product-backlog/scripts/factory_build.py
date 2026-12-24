@@ -254,6 +254,8 @@ REPLAY_KEY = "replay"           # meta.json: the replay tried for the row's pres
 REPLAY_SAME_BASE = "the base has not moved since the last build"
 REPLAY_BRANCH_MOVED = "the item's branch no longer names the last build's commit"
 REPLAY_NOT_FETCHED = "the last build's commit could not be fetched into the copy: {said}"
+LAST_PATCH = ".factory/last.patch"      # in the copy, from its root: the last build's change
+LAST_PATCH_MAX = 2 * 1024 * 1024        # bytes of it, at most
 
 
 # ------------------------------------------------------------- the level ----
@@ -2100,6 +2102,48 @@ def _replay(item, cfg, now, backlog):
                                            "files": facts["files"], "lines": facts["lines"]}]]}
 
 
+def _leave_patch(backlog_path, item, root, repo, memo) -> None:
+    """After a replay that conflicted (`memo`, _replay_memo's): write the
+    last build's whole change into the new copy `repo` as LAST_PATCH, a
+    patch against the base that build started from, and note in meta.json
+    the files that conflicted ("conflicts") and the patch ("lastPatch"), for
+    build_input.
+
+    Nothing is written, and the build starts from the base with its
+    evidence alone, when the row no longer names the commit the replay
+    tried, when git cannot make the patch, when it is longer than
+    LAST_PATCH_MAX, or when the base's own tree holds a .factory that is not
+    a real folder. The file is new (O_EXCL) and no link is followed. Raises
+    OSError or GitError when the copy or meta.json cannot be written; the
+    caller refuses the tick."""
+    record = (item.get("factory") or {}).get("build")
+    if not isinstance(record, dict):
+        return
+    old_base, head = record.get("base"), record.get("head")
+    if head != memo.get("head") or not all(isinstance(v, str) and _COMMIT.fullmatch(v)
+                                           for v in (old_base, head)):
+        return
+    try:
+        data = fgit.patch_bytes(root, old_base, head, LAST_PATCH_MAX)
+    except (fgit.GitError, ValueError):
+        return
+    if data is None:
+        return
+    folder = Path(repo) / ".factory"
+    try:
+        os.mkdir(folder, 0o755)
+    except FileExistsError:             # the base's own tree holds one
+        if folder.is_symlink() or not folder.is_dir():
+            return
+    fd = os.open(folder / "last.patch", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                 0o644)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    files = [p for p in memo.get("files") or [] if isinstance(p, str)]
+    ws.note(backlog_path, item["id"], "conflicts", files[:fgit.CONFLICT_PATHS_MAX])
+    ws.note(backlog_path, item["id"], "lastPatch", LAST_PATCH)
+
+
 def build_prepare(item, cfg, ctx) -> None:
     """Refuse the tick (factory.NotNow, never an attempt) when the build
     cannot start now; else make a new attempt on the fetched base and run
@@ -2160,6 +2204,13 @@ def build_prepare(item, cfg, ctx) -> None:
     factory_workspace.HOME_CLOSED_NOTE. The snapshot comparison stays: it is
     the guard when the sandbox is off.
 
+    A note that the replay of a conflicting pull request was tried for this
+    return (build_shortcut) is read before make and written back after it,
+    so the shortcut does not try again. After a replay that conflicted, the
+    last build's change is left in the new copy as .factory/last.patch
+    (_leave_patch), on every attempt of that return: the copy itself is at
+    the base.
+
     However the set-up ends, what its commands left running is ended
     (factory_workspace.end_left_behind), and make ends what earlier
     attempts and passes left before it removes their folders."""
@@ -2210,6 +2261,7 @@ def build_prepare(item, cfg, ctx) -> None:
     remembered = _remembered(backlog, item["id"], base, ran, now)
     if remembered is not None:
         raise NotNow(remembered["check"], remembered["detail"])
+    memo = _replay_memo(backlog, item)      # read now: make starts meta.json again
     ctx["check"]()
     run_dir = Path(ctx["runDir"])
     made_here = not run_dir.exists()
@@ -2219,6 +2271,10 @@ def build_prepare(item, cfg, ctx) -> None:
             made = ws.make(backlog, item, base, cfg, token,
                            head=continue_head(item, root, base))
             note_history(backlog, item["id"], made["repo"])
+            if memo is not None:
+                ws.note(backlog, item["id"], REPLAY_KEY, memo)
+                if memo["result"] == "conflict":
+                    _leave_patch(backlog, item, root, made["repo"], memo)
         except (ws.CopyMoved, ws.CopyEmpty) as e:    # the base moved: the next tick tries again
             raise NotNow("fetch", e.text or e.kind) from None
         except fgit.GitError as e:      # a grafts file, a disk that is full
@@ -2267,8 +2323,10 @@ def build_input(item, cfg, data, ctx) -> dict:
     """What the build run reads as input.json. The branch and base are the
     work folder's (meta.json, written by prepare's make). The profile and
     the project's build notes are named only when they exist at the base.
-    `continues` says whether the copy holds the last build's commit
-    (meta.json, written by make)."""
+    `continues` says whether the earlier build's work is here: as the copy's
+    one commit (meta.json's "continues", written by make), or as the patch
+    prepare left after a replay that conflicted (`lastPatch`, with the files
+    in `conflicts`)."""
     import factory_decisions as decisions
     backlog, root = ctx["backlog_path"], ctx["root"]
     meta = ws.read_meta(backlog, item["id"]) or {}
@@ -2278,6 +2336,8 @@ def build_input(item, cfg, data, ctx) -> dict:
     obj = item.get("factory") or {}
     triage = obj.get("triage") if isinstance(obj.get("triage"), dict) else {}
     rework = obj.get("rework") if isinstance(obj.get("rework"), dict) else {}
+    patch = meta.get("lastPatch") == LAST_PATCH
+    conflicts = meta.get("conflicts") if patch and isinstance(meta.get("conflicts"), list) else []
     payload = {
         "item": {key: item.get(key) for key in ("id", "name", "description")},
         "decisions": [{"question": d["question"], "answer": decisions.answer_text(d)}
@@ -2293,7 +2353,9 @@ def build_input(item, cfg, data, ctx) -> dict:
         "base": base,
         "evidence": rework.get("evidence"),
         "evidenceFrom": rework.get("from"),
-        "continues": meta.get("continues") is True,
+        "continues": meta.get("continues") is True or patch,
+        "conflicts": [path for path in conflicts if isinstance(path, str)],
+        "lastPatch": LAST_PATCH if patch else None,
         "profilePath": PROFILE_PATH if fgit.exists_in(root, base, PROFILE_PATH) else None,
         "skillPath": SKILL_PATH if fgit.exists_in(root, base, SKILL_PATH) else None,
     }

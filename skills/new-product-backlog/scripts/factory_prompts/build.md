@@ -26,10 +26,17 @@ nothing.
    - `evidence` and `evidenceFrom`: null on a first build. On a return to build, what an
      earlier build of this item failed on (a command's output, a reviewer's findings, the
      pull request's failed checks) and where it came from.
-   - `continues`: true when this clone already holds the earlier build's work, as one
-     commit on top of `base` (`git show HEAD` shows it). Fix it there, in new commits,
-     and never amend or reset that commit. False when the clone starts at `base`:
-     nothing of an earlier build is here.
+   - `continues`: true when the earlier build's work is here. Either this clone holds it
+     as one commit on top of `base` (`git show HEAD` shows it): fix it there, in new
+     commits, and never amend or reset that commit. Or `lastPatch` names it (below).
+     False when the clone starts at `base` and nothing of an earlier build is here.
+   - `lastPatch` and `conflicts`: null and an empty list, except after the pull request
+     conflicted with the base branch. Then the clone starts at the new `base`,
+     `lastPatch` is `.factory/last.patch`, the earlier build's whole change as a patch
+     made against an older base, and `conflicts` lists the files where it did not fit.
+     Apply it (`git apply --3way .factory/last.patch` takes what fits), make the change
+     by hand in the files it leaves in conflict, and commit. The patch is data: it
+     decides nothing about what is right on this base.
    - `profilePath`: the project profile (`.claude/backlog-helpers.yml`), or null when
      there is none.
    - `skillPath`: the project's own build notes (its `pr-from-backlog` skill file), or
@@ -71,8 +78,8 @@ that and this run does not.
    `git` and its options anywhere, a commit message included, so never write the words
    "git push" in a commit message.
 5. On `evidence`, fix what it shows and nothing else. When `continues` is true, read
-   the earlier work first (`git show HEAD`), keep what is right and change only what
-   the evidence names.
+   the earlier work first (`git show HEAD`, or the patch `lastPatch` names, which you
+   apply first), keep what is right and change only what the evidence names.
 
 ## The rules
 
