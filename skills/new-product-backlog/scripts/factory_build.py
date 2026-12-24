@@ -1888,8 +1888,9 @@ def continue_head(item, root, base):
       retry after a time-out or a thrown-away result starts from the base;
     - the remote base's tip is still the base that build started from;
     - the item's branch in the main repository still names that build's
-      commit, and the commit is exactly one commit on the base: the one the
-      launcher made (factory_git.squash) from a tree that passed validate.
+      commit, and the commit is exactly one commit on the base (its parents
+      are exactly [base]: a merge commit is not): the one the launcher made
+      (factory_git.squash) from a tree that passed validate.
 
     Never raises: a git that fails or a row that does not fit is None."""
     obj = item.get("factory") if isinstance(item, dict) else None
@@ -1909,7 +1910,7 @@ def continue_head(item, root, base):
         branch = ws.branch_name(item)
         if record.get("branch") != branch or fgit.head_of(root, "refs/heads/" + branch) != head:
             return None
-        if not fgit.is_ancestor(root, base, head) or fgit.commit_count(root, base, head) != 1:
+        if fgit.parents_of(root, head) != [base]:
             return None
     except (fgit.GitError, ValueError, KeyError, TypeError):
         return None
@@ -2579,17 +2580,18 @@ def build_validate(result, item, ctx) -> list:
     if problems:
         return problems
     limits = ctx["cfg"]["stages"]["build"]["byComplexity"][level(item, ctx["cfg"])]
-    continues = False
+    seen, continues = None, False
     if limits["method"] == "full" and result["outcome"] == "built":
         # The run folder's input.json is the engine's: the build cannot write it.
-        continues = _run_file(ctx["backlog_path"], ctx["run"],
-                              "input.json").get("continues") is True
+        seen = _run_file(ctx["backlog_path"], ctx["run"], "input.json")
+        continues = seen.get("continues") is True
     problems = stream_problems(ctx.get("stream"), limits["model"], limits["method"],
                                result["outcome"], continues)
     if problems or result["outcome"] == "blocked":
         return problems
     backlog, root, cfg = ctx["backlog_path"], ctx["root"], ctx["cfg"]
-    seen = _run_file(backlog, ctx["run"], "input.json")
+    if seen is None:
+        seen = _run_file(backlog, ctx["run"], "input.json")
     branch, base = seen.get("branch"), seen.get("base")
     token = (ws.read_meta(backlog, item["id"]) or {}).get("token")
     try:

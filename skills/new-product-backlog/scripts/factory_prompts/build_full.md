@@ -94,7 +94,8 @@ How to start one. Code holds each of these rules:
 
 A build is thrown away whole when another type of sub-agent ran, when one ran in the
 background or inside another, when a second model was used, or when no `architect` or no
-`reviewer` ran.
+`reviewer` ran. A build that continues an earlier one (`continues` is true) needs the
+`reviewer` and no `architect`.
 
 ## The method
 
@@ -152,9 +153,10 @@ do not write a new spec unless the evidence says the approach itself is wrong. R
 the earlier work (`git show HEAD`). Give each fix to an `implementer`, one at a time,
 and have a `reviewer` read that fix. When every fix is in, have a `reviewer` read the
 whole change against `base` (`git diff <base>..HEAD`), then run every command in
-`verify` yourself. Code then needs a `reviewer` to have run, and no `architect`. When
-`continues` is false, steps 2 to 5 are as short as the fix, and steps 6 to 9 are as
-above.
+`verify` yourself. Code then needs a `reviewer` to have run, and no `architect`. Return
+the result as step 9 says, with `surfaces` for the whole change since `base` (every
+fixed kind again), not only for the fix. When `continues` is false, steps 2 to 5 are as
+short as the fix, and steps 6 to 9 are as above.
 
 ## The rules
 

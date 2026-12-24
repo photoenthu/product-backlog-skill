@@ -1644,7 +1644,14 @@ class PrepareTest(Project):
         def no_rework():
             del self.item["factory"]["rework"]
 
-        for change in (blocked_build, stale_return, another_branch, two_commits, no_rework):
+        def pr_names_another_branch():  # the ref exists, at the same head
+            other = "factory/BL-001-other"
+            raw_git(self.root, "update-ref", "refs/heads/" + other,
+                    self.item["factory"]["build"]["head"])
+            self.item["factory"]["pr"] = {"branch": other}
+
+        for change in (blocked_build, stale_return, another_branch, two_commits, no_rework,
+                       pr_names_another_branch):
             with self.subTest(change=change.__name__):
                 self.sent_back()
                 change()
@@ -1653,12 +1660,34 @@ class PrepareTest(Project):
                 self.assertEqual(fgit.head_of(self.copy(), "HEAD"), self.head())
                 self.assertNotIn("continues", ws.read_meta(self.backlog, "BL-001"))
 
+    def test_a_head_that_is_not_one_commit_on_the_base_starts_from_the_base(self):
+        earlier = self.head()
+        self.publish({"other.txt": "x\n"})
+        base = self.head()
+        tree = raw_git(self.root, "rev-parse", base + "^{tree}").strip()
+        merge = raw_git(self.root, "commit-tree", tree, "-p", base, "-p", earlier,
+                        "-m", "BL-001: Add the thing").strip()
+        orphan = raw_git(self.root, "commit-tree", tree, "-m", "BL-001: Add the thing").strip()
+        side = plumbed_commit(self.root, earlier, {"src/a.py": "a\n"})
+        # The merge is one commit beyond the base by count, and descends from it.
+        self.assertEqual(fgit.commit_count(self.root, base, merge), 1)
+        self.assertTrue(fgit.is_ancestor(self.root, base, merge))
+        for name, head in (("merge", merge), ("orphan", orphan), ("side", side)):
+            with self.subTest(head=name):
+                self.sent_back()
+                self.assertEqual(self.item["factory"]["build"]["base"], base)
+                raw_git(self.root, "update-ref", "refs/heads/" + self.BRANCH, head)
+                self.item["factory"]["build"]["head"] = head
+                self.assertIsNone(build.continue_head(self.item, self.root, base))
+                self.prepare()
+                self.from_the_base()
+
     def test_continue_head_never_raises(self):
         head = self.sent_back()
         base = self.head()
         self.assertEqual(build.continue_head(self.item, self.root, base), head)
         self.assertIsNone(build.continue_head(self.item, self.root, "f" * 40))
-        with mock.patch.object(build.fgit, "is_ancestor",
+        with mock.patch.object(build.fgit, "parents_of",
                                side_effect=fgit.GitError("timeout", "slow")):
             self.assertIsNone(build.continue_head(self.item, self.root, base))
         for broken in ({}, {"id": "BL-001", "factory": None},
@@ -3635,6 +3664,17 @@ class MethodValidateTest(Validated):
         store.write_json(folder / "input.json", dict(seen, continues=True))
         self.assertEqual(self.validate(self.full_result(), stream=fix), [])
 
+    def test_the_copys_input_copy_does_not_make_a_build_continue(self):
+        folder = self.ready()
+        seen = json.loads((folder / "input.json").read_text())
+        store.write_json(folder / "input.json", dict(seen, continues=False))
+        written = self.repo / ".factory" / "input.json"
+        written.parent.mkdir(exist_ok=True)
+        written.write_text(json.dumps(dict(seen, continues=True)))
+        self.assertEqual(self.validate(self.full_result(), stream=played("implementer", "reviewer")),
+                         ["method: no architect ran"])
+        self.assertFalse(self.branch_kept())
+
     def test_a_blocked_full_build_is_held_too(self):
         self.ready()
         self.assertEqual(self.validate(blocked(), stream=played("explorer")), [])
@@ -4062,7 +4102,11 @@ class FullPromptTest(PromptTest):
         for words in ("do not write a new spec unless the evidence says the approach itself "
                       "is wrong", "Give each fix to an `implementer`",
                       "have a `reviewer` read the whole change against `base`",
-                      "then run every command in `verify` yourself"):
+                      "then run every command in `verify` yourself",
+                      "A build that continues an earlier one (`continues` is true) needs the "
+                      "`reviewer` and no `architect`",
+                      "Return the result as step 9 says, with `surfaces` for the whole change "
+                      "since `base` (every fixed kind again), not only for the fix"):
             self.assertIn(words, text)
 
     def test_it_has_the_nine_steps_in_order(self):

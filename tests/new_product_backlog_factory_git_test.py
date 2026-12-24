@@ -363,6 +363,23 @@ class ReadTest(Project):
         with self.assertRaises(fgit.GitError):
             fgit.is_ancestor(self.root, "no-such", third)
 
+    def test_parents_of(self):
+        second = self.commit(files={"a.txt": "a\n"})
+        third = self.commit(files={"b.txt": "b\n"})
+        self.assertEqual(fgit.parents_of(self.root, third), [second])
+        self.assertEqual(fgit.parents_of(self.root, second), [self.first])
+        tree = fixture_git(self.root, "rev-parse", third + "^{tree}").strip()
+        merge = fixture_git(self.root, "commit-tree", tree, "-p", third, "-p", self.first,
+                            "-m", "merge").strip()
+        self.assertEqual(fgit.parents_of(self.root, merge), [third, self.first])
+        orphan = fixture_git(self.root, "commit-tree", tree, "-m", "root").strip()
+        self.assertEqual(fgit.parents_of(self.root, orphan), [])
+        with self.assertRaises(fgit.GitError):
+            fgit.parents_of(self.root, "f" * 40)
+        for bad in ("--all", "", "a b", 7):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                fgit.parents_of(self.root, bad)
+
 
 class FetchTest(Project):
     def test_fetch_base_returns_the_remote_commit(self):

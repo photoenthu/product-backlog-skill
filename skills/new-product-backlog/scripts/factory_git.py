@@ -463,6 +463,16 @@ def is_ancestor(root, a, b) -> bool:
     raise GitError(_kind(text), text)
 
 
+def parents_of(root, commit, timeout=30) -> list:
+    """The parents of `commit`, in order ([] for a root commit). GitError
+    when git cannot read it (no such commit, a time-out)."""
+    out = run(root, ["rev-list", "--parents", "-n", "1", "--end-of-options",
+                     _commit_arg(commit)], timeout=timeout).split()
+    if not out or not all(_HEX40.fullmatch(x) for x in out):
+        raise GitError("other", f"git gave no commit for {commit[:12]}")
+    return out[1:]
+
+
 def commit_count(root, base, head) -> int:
     """How many commits `head` has that `base` lacks."""
     out = run(root, ["rev-list", "--count", "--end-of-options",
