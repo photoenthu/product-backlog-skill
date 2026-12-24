@@ -50,6 +50,17 @@ Checked on 2026-12-20, same version, in a build-like run: permission_denials
   {"command": "git push ...", "description": "..."}}; a file tool's input names
   "file_path" (or "path"). The runner reports them as `denials`.
 
+Checked on 2026-12-23, same version: a sub-agent's start is one line
+  {"type": "system", "subtype": "task_started", "subagent_type": "worker",
+   "is_backgrounded": false, "spawn_depth": 1, "task_type": "local_agent",
+   "task_id": "...", "tool_use_id": "...", "parent_task_id": "..." (depth 2
+   only), ...}
+  A background agent that ends after the run answered makes the CLI print a
+  second init line and a second result line ("result_index": 1).
+  --agents <file> takes the path of the roles file, a JSON file of role
+  definitions (measured in all four runs: the roles were honoured). The runner
+  reports `tasks`, `tasksCut` and `resultLines`.
+
 Three things here keep a run on the subscription and under control:
   - the environment is rebuilt from a short allow-list, so ANTHROPIC_API_KEY
     (which would switch the run to API billing) and project secrets never
@@ -116,17 +127,24 @@ def git_pins_env() -> dict:
 # sets it to a folder of its attempt, so the run's own files are not in the
 # folder every other session of the account shares.
 CLAUDE_TMP_ENV = "CLAUDE_CODE_TMPDIR"
+# A full build's two switches (measured 2026-12-23, Claude Code 2.1.327):
+# with the first every sub-agent runs in the foreground, so the run prints
+# one result line; with the second a sub-agent has no Agent tool.
+BACKGROUND_OFF_ENV = "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"
+SPAWN_DEPTH_ENV = "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH"
 # The only variables a spec may add (its extraEnv): who a build's commits are
-# by, RUN_ENV, CLAUDE_TMP_ENV, and the git pins, which may only be given whole
-# and exactly (env_problem).
+# by, RUN_ENV, CLAUDE_TMP_ENV, a full build's two switches, and the git pins,
+# which may only be given whole and exactly (env_problem).
 EXTRA_ENV = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
-             RUN_ENV, CLAUDE_TMP_ENV, *git_pins_env())
+             RUN_ENV, CLAUDE_TMP_ENV, BACKGROUND_OFF_ENV, SPAWN_DEPTH_ENV, *git_pins_env())
 EXTRA_ENV_MAX = 200                    # characters in one extraEnv value
 EXTRA_PATH_MAX = 1024                  # characters in CLAUDE_TMP_ENV's, an absolute path
 PERMISSION_MODES = ("manual", "dontAsk")   # the modes a spec may name; "manual" by default
 DENIALS_MAX = 200                      # denied calls kept from one run
 DENIAL_TOOL_MAX = 60                   # characters of a denied call's tool name
 DENIAL_TEXT_MAX = 500                  # characters of its command or path
+TASKS_MAX = 500                        # task_started lines kept from one run
+TASK_TYPE_MAX = 60                     # characters of a sub-agent's type
 # Tests set this (to anything non-empty) before they import the factory. While it
 # is set, `run` starts nothing unless the spec names the binary, so a test that
 # forgets to pass a fake cannot start a paid run with the real claude.
@@ -210,6 +228,17 @@ def denials(raw) -> list:
     return out
 
 
+def _task(obj) -> dict:
+    """What a task_started line says of one sub-agent: its type (cut to
+    TASK_TYPE_MAX), whether it runs in the background, and its depth. A
+    value of another kind than the measured one is None, so a reader of
+    these facts can fail closed on it."""
+    kind, back, depth = obj.get("subagent_type"), obj.get("is_backgrounded"), obj.get("spawn_depth")
+    return {"type": kind[:TASK_TYPE_MAX] if isinstance(kind, str) else None,
+            "backgrounded": back if isinstance(back, bool) else None,
+            "depth": depth if isinstance(depth, int) and not isinstance(depth, bool) else None}
+
+
 def find_binary():
     """The claude executable, or None. launchd's PATH is short, so the usual
     install locations are checked too."""
@@ -249,6 +278,8 @@ def build_argv(spec: dict) -> list:
         argv += ["--tools", spec["tools"]]
     if spec.get("settings"):
         argv += ["--settings", str(spec["settings"])]
+    if spec.get("agentsFile"):
+        argv += ["--agents", str(spec["agentsFile"])]
     if "jsonSchema" in spec:
         argv += ["--json-schema", json.dumps(spec["jsonSchema"], separators=(",", ":"), allow_nan=False)]
     return argv
@@ -270,6 +301,9 @@ class StreamReader:
         self.retry_status = None     # the last api_retry line's error_status
         self.assistant_error = None  # the last assistant line's error name, if it had one
         self.denials = []            # the result line's denied tool calls (see denials())
+        self.tasks = []              # one per task_started line (see _task)
+        self.tasks_cut = False       # a task_started line was dropped at TASKS_MAX
+        self.result_lines = 0        # result lines read: 2 when a background agent ended late
         self._offset = 0
         self._partial = b""
         self._skipping = False       # inside a line that passed MAX_LINE_BYTES
@@ -332,12 +366,18 @@ class StreamReader:
         elif kind == "system" and obj.get("subtype") == "api_retry":
             self.retries += 1
             self.retry_status = obj.get("error_status")
+        elif kind == "system" and obj.get("subtype") == "task_started":
+            if len(self.tasks) < TASKS_MAX:
+                self.tasks.append(_task(obj))
+            else:
+                self.tasks_cut = True
         elif kind == "assistant":
             self.retries = 0             # the API answered: no longer retrying
             self.retry_status = None
             error = obj.get("error")
             self.assistant_error = error if isinstance(error, str) else None
         elif kind == "result":
+            self.result_lines += 1
             self.result = obj
             self.denials = denials(obj.get("permission_denials"))
             structured = obj.get("structured_output")
@@ -434,6 +474,8 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
     `apiRetryStatus` is the last one's error_status,
     `assistantError` is the last assistant line's error name, and `denials`
     the result line's denied tool calls ([] without a result line).
+    `tasks` is one entry per task_started line (at most TASKS_MAX; `tasksCut`
+    says more came), `resultLines` how many result lines were printed.
 
     `extraEnv` adds the commit author's variables, RUN_ENV and the git pins
     (EXTRA_ENV) to the scrubbed environment; a spec whose extraEnv env_problem refuses
@@ -456,7 +498,9 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
                 "violation": found, "tooLarge": too_large, "startError": start_error,
                 "structured": reader.structured, "apiRetries": reader.retries,
                 "apiRetryStatus": reader.retry_status,
-                "assistantError": reader.assistant_error, "denials": list(reader.denials)}
+                "assistantError": reader.assistant_error, "denials": list(reader.denials),
+                "tasks": [dict(t) for t in reader.tasks], "tasksCut": reader.tasks_cut,
+                "resultLines": reader.result_lines}
 
     if not os.path.isdir(str(spec["cwd"])):
         return done(None, False, None,

@@ -51,6 +51,14 @@ def meter(util, overage=False):
                                          "status": "allowed"}}}}
 
 
+if prompt == "agents":
+    emit(INIT)
+    emit({"type": "system", "subtype": "task_started", "subagent_type": "explorer",
+          "is_backgrounded": False, "spawn_depth": 1, "task_type": "local_agent"})
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": "one"})
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": "two",
+          "result_index": 1})
+    sys.exit(0)
 if prompt == "garbage":
     print("this is not json")
     sys.exit(0)
@@ -419,6 +427,8 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(runner.EXTRA_ENV, ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
                                             "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
                                             "BACKLOG_FACTORY_RUN", "CLAUDE_CODE_TMPDIR",
+                                            "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
+                                            "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH",
                                             "GIT_CONFIG_COUNT",
                                             "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"))
         self.assertEqual(runner.RUN_ENV, "BACKLOG_FACTORY_RUN")
@@ -484,6 +494,20 @@ class RunnerTest(unittest.TestCase):
             {"tool": "Bash", "command": "git push /work/outside/nowhere.git HEAD:refs/heads/x",
              "path": None}])
         self.assertEqual(runner.run(self.spec())["denials"], [])
+
+    def test_a_run_reports_its_tasks_and_how_many_result_lines_it_printed(self):
+        done = runner.run(self.spec("agents"))
+        self.assertIsNone(done["error"])
+        self.assertEqual(done["tasks"], [{"type": "explorer", "backgrounded": False, "depth": 1}])
+        self.assertEqual((done["tasksCut"], done["resultLines"]), (False, 2))
+        self.assertEqual(done["result"]["result"], "two")
+        plain = runner.run(self.spec())
+        self.assertEqual((plain["tasks"], plain["tasksCut"], plain["resultLines"]),
+                         ([], False, 1))
+
+    def test_a_run_that_never_started_reports_none(self):
+        done = runner.run(self.spec(cwd=str(self.dir / "gone")))
+        self.assertEqual((done["tasks"], done["tasksCut"], done["resultLines"]), ([], False, 0))
 
     def test_a_run_with_no_result_has_no_denials(self):
         self.assertEqual(runner.run(self.spec("noresult"))["denials"], [])
@@ -968,6 +992,105 @@ class ViolationTest(unittest.TestCase):
         self.assertIsNone(runner.violation(self.reader(), {"mcpServers": None}))
         v = runner.violation(self.reader(servers=["a"]), {"mcpServers": None})
         self.assertEqual(v["kind"], "connectors")
+
+
+STREAMS = Path(__file__).resolve().parent / "fixtures" / "build_streams"
+TASK_LINE = {"type": "system", "subtype": "task_started", "subagent_type": "explorer",
+             "is_backgrounded": False, "spawn_depth": 1, "task_type": "local_agent"}
+
+
+def read_fixture(name):
+    reader = runner.StreamReader()
+    with open(STREAMS / name, "rb") as f:
+        while not reader.feed(f):
+            pass
+    return reader
+
+
+class SubAgentFactsTest(unittest.TestCase):
+    def fed(self, data):
+        f = tempfile.TemporaryFile()
+        self.addCleanup(f.close)
+        f.write(data)
+        f.flush()
+        reader = runner.StreamReader()
+        reader.feed(f)
+        return reader
+
+    def test_an_agents_file_becomes_the_agents_flag(self):
+        base = {"prompt": "p", "model": "m", "maxTurns": 1, "maxBudgetUsd": 1,
+                "sessionId": "s", "binary": "claude"}
+        self.assertNotIn("--agents", runner.build_argv(base))
+        argv = runner.build_argv(dict(base, agentsFile="/run/agents.json"))
+        self.assertEqual(argv[argv.index("--agents") + 1], "/run/agents.json")
+
+    def test_the_two_switches_may_be_set_and_no_other_claude_variable(self):
+        self.assertEqual(runner.BACKGROUND_OFF_ENV, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS")
+        self.assertEqual(runner.SPAWN_DEPTH_ENV, "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH")
+        extra = {runner.BACKGROUND_OFF_ENV: "1", runner.SPAWN_DEPTH_ENV: "1"}
+        self.assertIsNone(runner.env_problem({"extraEnv": extra}))
+        self.assertEqual(
+            runner.env_problem({"extraEnv": {"CLAUDE_CODE_SUBAGENT_MODEL": "opus"}}),
+            "extraEnv may not set 'CLAUDE_CODE_SUBAGENT_MODEL'")
+
+    def test_the_measured_run_with_everything_wrong(self):
+        r = read_fixture("run1.jsonl")
+        self.assertEqual(r.tasks, [
+            {"type": "worker", "backgrounded": False, "depth": 1},
+            {"type": "checker", "backgrounded": False, "depth": 2},
+            {"type": "checker", "backgrounded": False, "depth": 1},
+            {"type": "checker", "backgrounded": True, "depth": 1},
+            {"type": "general-purpose", "backgrounded": True, "depth": 1},
+            {"type": "worker", "backgrounded": True, "depth": 1}])
+        self.assertEqual((r.result_lines, r.tasks_cut), (2, False))
+        self.assertEqual(r.result["result_index"], 1)       # the last result line is kept
+        self.assertEqual(sorted(r.result["modelUsage"]),
+                         ["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"])
+        self.assertTrue(r.init_verified)                    # the second init line changed nothing
+
+    def test_the_measured_foreground_runs(self):
+        for name, types in (("run2.jsonl", ["worker", "worker", "limited"]),
+                            ("run3.jsonl", ["worker"]), ("run4.jsonl", ["worker"])):
+            with self.subTest(name=name):
+                r = read_fixture(name)
+                self.assertEqual(r.tasks, [{"type": t, "backgrounded": False, "depth": 1}
+                                           for t in types])
+                self.assertEqual((r.result_lines, r.tasks_cut), (1, False))
+        self.assertEqual(sorted(read_fixture("run3.jsonl").result["modelUsage"]),
+                         ["claude-sonnet-5-5"])
+        self.assertEqual(read_fixture("run4.jsonl").structured, {"kept": "placeholder"})
+
+    def test_a_line_that_says_less_is_kept_as_unknown(self):
+        r = self.fed(line({"type": "system", "subtype": "task_started"})
+                     + line(dict(TASK_LINE, subagent_type=7, is_backgrounded="no",
+                                 spawn_depth=True))
+                     + line(dict(TASK_LINE, subagent_type="x" * 100)))
+        unknown = {"type": None, "backgrounded": None, "depth": None}
+        self.assertEqual(r.tasks, [unknown, unknown,
+                                   {"type": "x" * runner.TASK_TYPE_MAX, "backgrounded": False,
+                                    "depth": 1}])
+
+    def test_at_most_500_are_kept_and_the_cut_is_said(self):
+        self.assertEqual((runner.TASKS_MAX, runner.TASK_TYPE_MAX), (500, 60))
+        r = self.fed(line(TASK_LINE) * (runner.TASKS_MAX + 3))
+        self.assertEqual((len(r.tasks), r.tasks_cut), (500, True))
+        self.assertEqual((runner.StreamReader().tasks, runner.StreamReader().tasks_cut,
+                          runner.StreamReader().result_lines), ([], False, 0))
+
+    def test_the_fixtures_hold_nothing_personal(self):
+        allowed = {"type", "subtype", "apiKeySource", "mcp_servers", "claude_code_version",
+                   "tools", "cwd", "subagent_type", "is_backgrounded", "spawn_depth",
+                   "task_type", "task_id", "parent_task_id", "is_error", "result",
+                   "result_index", "total_cost_usd", "num_turns", "permission_denials",
+                   "subagent_stats", "modelUsage", "structured_output"}
+        names = sorted(p.name for p in STREAMS.iterdir())
+        self.assertEqual(names, ["run1.jsonl", "run2.jsonl", "run3.jsonl", "run4.jsonl"])
+        for name in names:
+            text = (STREAMS / name).read_text(encoding="utf-8")
+            for word in ("/Users/", "/home/", "/private/", "/tmp/", "@", "session_id", "uuid"):
+                self.assertNotIn(word, text, name)
+            for raw in text.splitlines():
+                self.assertLessEqual(set(json.loads(raw)), allowed, name)
 
 
 if __name__ == "__main__":
