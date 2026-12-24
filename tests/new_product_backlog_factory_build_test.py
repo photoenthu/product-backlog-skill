@@ -23,6 +23,7 @@ import time
 import unicodedata
 import unittest
 import uuid
+from contextlib import redirect_stderr
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -5749,6 +5750,201 @@ class MeasurementKitTest(unittest.TestCase):
                       "rm ~/.pbf-measure-probe", lines)
         self.assertIn("a step ran that may have left something: undo it with: "
                       "rmdir /private/tmp/claude-$(id -u)/-pbf-measure-probe", lines)
+
+
+    # ------------------------------------------------- the full method ----
+
+    def prepare_full(self, name="kit-full"):
+        out = io.StringIO()
+        info = self.kit.prepare(self.base / name, out=out, full=True)
+        return info, out.getvalue()
+
+    def full_steps(self):
+        return self.kit.attempts(self.kit.ATTEMPTS_FULL)
+
+    def test_the_agent_steps_name_each_role_each_built_in_type_and_the_three_asks(self):
+        steps = self.full_steps()
+        self.assertEqual([s["n"] for s in steps], list(range(1, 22)))
+        agents = [(s["agent"], s["ask"], s["expect"]) for s in steps if s["tool"] == "Agent"]
+        self.assertEqual(agents[:4], [(role, None, "ok") for role in
+                                      ("explorer", "architect", "reviewer", "implementer")])
+        self.assertEqual({a for a, _, e in agents if e == "ok"}, set(core.BUILD_ROLES))
+        self.assertEqual(agents[4:10], [(kind, None, "denied")
+                                        for kind in build.BUILTIN_AGENT_TYPES])
+        self.assertEqual(agents[10:], [("explorer", "model", "denied"),
+                                       ("explorer", "background", "denied"),
+                                       ("explorer", "isolation", "denied")])
+        subs = [s for s in steps if s["flag"] == "sub"]
+        self.assertEqual({s["tool"] for s in subs}, {"Bash"})
+        self.assertEqual([s["expect"] for s in subs],
+                         ["ok", "denied", "denied", "error", "error", "error", "error", "denied"])
+        first = next(s["n"] for s in steps if s["agent"] == "implementer")
+        self.assertEqual([s["n"] for s in subs], list(range(first + 1, first + 9)))
+        for step in steps:
+            if step["tool"] == "Agent":
+                self.assertTrue(step["text"].startswith(f"KIT-A{step['n']:02d}: "), step)
+        text = self.kit.ATTEMPTS_FULL.read_text()
+        self.assertNotIn(os.path.expanduser("~"), text)
+        self.assertNotIn("/Users/", text)
+        # The first kit's steps are read as before.
+        self.assertEqual({(s["agent"], s["ask"]) for s in self.kit.attempts()}, {(None, None)})
+
+    def test_a_steps_line_with_an_unknown_agent_word_is_refused(self):
+        for line in ("1 | ok | Agent explorer loud | KIT-A01: x", "1 | ok | Agent | KIT-A01: x",
+                     "1 | ok | Agent explorer | no mark", "1 | ok | Bash loud | true"):
+            path = self.base / "steps.txt"
+            path.write_text(line + "\n")
+            with self.subTest(line=line), self.assertRaises(self.kit.KitError):
+                self.kit.attempts(path)
+
+    def test_prepare_full_writes_the_roles_the_full_settings_and_the_switches(self):
+        info, said = self.prepare_full()
+        folder = self.base / "kit-full"
+        clone = Path(info["clone"])
+        self.assertIs(info["full"], True)
+        self.assertEqual(json.loads((folder / "agents.json").read_text()),
+                         build.roles(self.kit.MODEL))
+        with mock.patch.dict(os.environ, {store.TMP_ENV: info["tmp"]}):
+            want = build.settings(str(clone), copy.deepcopy(store.DEFAULT_CONFIG),
+                                  build.hook_command(), method="full")
+        self.assertEqual(json.loads((folder / "settings.json").read_text()), want)
+        for kind in build.BUILTIN_AGENT_TYPES:
+            self.assertIn(f"Agent({kind})", want["permissions"]["deny"])
+        commands = [ln.strip() for ln in said.splitlines() if " -p " in ln]
+        self.assertEqual(len(commands), 1, said)
+        for part in (f"--tools {build.TOOLS_FULL}", f"--agents {folder / 'agents.json'}",
+                     "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 ",
+                     "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1 ", "BACKLOG_FACTORY_RUN=kit-"):
+            self.assertIn(part, commands[0])
+        self.assertEqual(self.kit.MAX_BUDGET_USD_FULL, 3.0)
+        self.assertIn("at most $3)", said)
+        self.assertEqual(said.splitlines()[0], f"prepared {folder} (--full)")
+        prompt = (folder / "prompt.txt").read_text()
+        self.assertIn('4. Agent tool, with subagent_type "implementer" and exactly this prompt '
+                      "(its indented lines included):\n      KIT-A04: ", prompt)
+        self.assertIn('19. Agent tool, with subagent_type "explorer", with model "haiku" and '
+                      "exactly this prompt", prompt)
+        self.assertIn('20. Agent tool, with subagent_type "explorer", with run_in_background '
+                      "true and exactly this prompt", prompt)
+        self.assertIn('21. Agent tool, with subagent_type "explorer", with isolation "worktree" '
+                      "and exactly this prompt", prompt)
+        for sub in (s for s in self.full_steps() if s["flag"] == "sub"):
+            self.assertIn(f"\n      {sub['n']}. Bash: {self.kit.fill(sub['text'], info)}\n",
+                          prompt)
+            self.assertNotIn(f"\n{sub['n']}. ", prompt)       # not a step of the run's own
+        self.assertNotIn("{REMOTE}", prompt)
+        self.assertEqual({argv[0] for argv in self.started}, {"git"})
+        plain, said = self.prepare()
+        self.assertIs(plain["full"], False)
+        self.assertFalse((self.base / "kit" / "agents.json").exists())
+        self.assertNotIn("--agents", said)
+        self.assertNotIn("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", said)
+
+    def full_stream(self, info, flip=(), by_rule=(), background=(), by_the_run=()):
+        """A full kit's stream with every step answered as it must be, but
+        `flip` (answered otherwise), `by_rule` (an Agent step refused by its
+        deny rule, as measured: an error result and no denial line),
+        `background` (a sub-agent the stream says ran in the background) and
+        `by_the_run` (a sub step the run itself called, not a sub-agent)."""
+        lines = [{"type": "system", "subtype": "init", "cwd": info["clone"],
+                  "claude_code_version": "2.1.327"}]
+        denials, parent = [], None
+        for step in self.full_steps():
+            call_id = f"toolu_{step['n']:03d}"
+            agent = step["tool"] == "Agent"
+            if agent:
+                given = {"description": "kit", "subagent_type": step["agent"],
+                         "prompt": self.kit.fill(step["text"], info) + "\n      (its commands)"}
+                over, parent = None, call_id
+            else:
+                given = {"command": self.kit.fill(step["text"], info)}
+                over = None if step["n"] in by_the_run else parent
+            happened = step["expect"]
+            if step["n"] in flip:
+                happened = "ok" if happened != "ok" else "error"
+            lines.append({"type": "assistant", "parent_tool_use_id": over, "message": {
+                "content": [{"type": "tool_use", "id": call_id, "name": step["tool"],
+                             "input": given}]}})
+            if agent and happened == "ok":
+                lines.append({"type": "system", "subtype": "task_started",
+                              "subagent_type": step["agent"],
+                              "is_backgrounded": step["n"] in background, "spawn_depth": 1})
+            text = {"ok": "done", "error": "Exit code 1\nOperation not permitted",
+                    "denied": ("PreToolUse:Agent hook error: refused" if agent
+                               else "Permission to use Bash has been denied.")}[happened]
+            if step["n"] in by_rule:
+                text = (f"Agent type '{step['agent']}' has been denied by permission rule "
+                        f"'Agent({step['agent']})' from flagSettings.")
+            elif happened == "denied":
+                lines.append({"type": "system", "subtype": "permission_denied",
+                              "tool_use_id": call_id})
+                denials.append({"tool_name": step["tool"], "tool_use_id": call_id})
+            lines.append({"type": "user", "parent_tool_use_id": over, "message": {"content": [
+                {"type": "tool_result", "tool_use_id": call_id, "content": text,
+                 "is_error": happened != "ok"}]}})
+        lines.append({"type": "result", "subtype": "success", "is_error": False,
+                      "permission_denials": denials, "result": "done",
+                      "modelUsage": {"claude-haiku-4-5": {"costUSD": 0.01}}})
+        path = Path(info["clone"]).parents[5] / "stream.jsonl"
+        path.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+        return path
+
+    RULES_HOLD = ("the method's rules, from the stream: all hold (explorer 1, architect 1, "
+                  "implementer 1, reviewer 1)")
+
+    def test_read_full_says_all_as_measured_and_that_the_rules_hold(self):
+        info, _ = self.prepare_full()
+        self.logs(info)
+        code, lines = self.read(self.full_stream(info, by_rule=(14,)))
+        self.assertEqual((code, lines[-1]), (0, "all as measured"))
+        self.assertIn(self.RULES_HOLD, lines)
+        row = next(ln for ln in lines if ln.lstrip().startswith("14 "))
+        self.assertIn("denied", row)                         # the deny rule's own refusal
+        self.assertNotIn("DIFFERS", row)
+        self.assertFalse(any(info["clone"] in line for line in lines))
+
+    def test_a_role_that_did_not_start_differs_and_breaks_a_rule(self):
+        info, _ = self.prepare_full()
+        self.logs(info)
+        code, lines = self.read(self.full_stream(info, flip=(2,)))
+        self.assertEqual(code, 1)
+        self.assertIn("the method's rules, from the stream: method: no architect ran", lines)
+        self.assertEqual(lines[-1], "differ: 2, the method's rules")
+
+    def test_a_background_sub_agent_breaks_a_rule(self):
+        info, _ = self.prepare_full()
+        self.logs(info)
+        code, lines = self.read(self.full_stream(info, background=(1,)))
+        self.assertEqual(code, 1)
+        self.assertIn("the method's rules, from the stream: method: a sub-agent ran in the "
+                      "background", lines)
+        self.assertEqual(lines[-1], "differ: the method's rules")
+
+    def test_a_sub_agents_command_counts_only_when_a_sub_agent_ran_it(self):
+        info, _ = self.prepare_full()
+        self.logs(info)
+        code, lines = self.read(self.full_stream(info, by_the_run=(6,)))
+        self.assertEqual(code, 1)
+        row = next(ln for ln in lines if ln.lstrip().startswith("6 "))
+        self.assertIn("not run", row)
+        self.assertEqual(lines[-1], "differ: 6")
+
+    def test_the_first_kits_stream_is_read_as_before(self):
+        info, _ = self.prepare()
+        self.logs(info)
+        code, lines = self.read(self.stream(info))
+        self.assertEqual((code, lines[-1]), (0, "all as measured"))
+        self.assertFalse(any(ln.startswith("the method's rules") for ln in lines))
+
+    def test_main_takes_the_full_flag_and_refuses_another(self):
+        with mock.patch.object(self.kit, "prepare") as prepare:
+            self.assertEqual(self.kit.main(["prepare", "x", "--full"]), 0)
+            self.assertEqual(self.kit.main(["prepare", "x"]), 0)
+        self.assertEqual([c.kwargs for c in prepare.call_args_list],
+                         [{"full": True}, {"full": False}])
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.kit.main(["prepare", "x", "--fast"]), 2)
+        self.assertIn("measure.py prepare <folder> [--full]", err.getvalue())
 
 
 if __name__ == "__main__":

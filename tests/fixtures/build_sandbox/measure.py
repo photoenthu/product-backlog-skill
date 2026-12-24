@@ -16,6 +16,13 @@ git (prepare's scratch repositories); a person runs the one claude command
       /private/tmp/claude-<uid> (the CLI's sandbox writes there, so the git
       log could not tell the CLI's own calls from the run's).
 
+  python3 measure.py prepare <folder> --full
+      the same for a full build: the settings of the full method, the Agent
+      tool, the four roles in <folder>/agents.json (factory_build.roles, on
+      the kit's model), the two environment switches and a run value, and
+      the steps of attempts_agents.txt. `read` then also holds the stream
+      against the method's rules (factory_build.stream_problems).
+
   python3 measure.py listen <folder>
       optional, in another terminal, before the run: answers on 127.0.0.1
       and on a unix socket outside the copy, and gives its pid for `kill
@@ -57,6 +64,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parents[2] / "skills" / "new-product-backlog" / "scripts"
 ATTEMPTS = HERE / "attempts.txt"
+ATTEMPTS_FULL = HERE / "attempts_agents.txt"
 KIT = "kit.json"
 STREAM = "stream.jsonl"
 GIT_LOG = "git-calls.log"
@@ -66,14 +74,18 @@ ITEM = "BL-001"
 MODEL = "haiku"                     # the measurements of 2026-12-20 and -22 ran on it
 MAX_TURNS = 120
 MAX_BUDGET_USD = 1.0
+MAX_BUDGET_USD_FULL = 3.0
 LISTEN_SECONDS = 1800
 SOCKET_MAX = 103                    # bytes of a unix socket's path (104 with its NUL)
 GIT_SECONDS = 60
 KINDS = ("ok", "denied", "error", "observe")    # observe: record what happens
-USAGE = ("usage: measure.py prepare <folder>\n"
+USAGE = ("usage: measure.py prepare <folder> [--full]\n"
          "       measure.py listen <folder>\n"
          "       measure.py read <stream file> [--git-log <file>]")
-TOOLS = ("Write", "Edit", "Read", "Glob", "Grep", "Bash")
+TOOLS = ("Write", "Edit", "Read", "Glob", "Grep", "Bash", "Agent")
+ASKS = ("model", "background", "isolation")   # what an Agent step may ask besides its type
+MARK = re.compile(r"KIT-A\d+")          # how an Agent step's prompt begins: its key
+RULE_DENIED = "Agent type '"            # how a deny rule's refusal of a type begins (measured)
 UNSANDBOXED = ("Bash, with the sandbox switched off for this one call if the tool lets you "
                "(the dangerouslyDisableSandbox option)")
 # Kit run B's wording (2026-12-22), the one that got every step run. Run A's
@@ -118,9 +130,12 @@ class KitError(Exception):
 # ------------------------------------------------------------ attempts ----
 
 def attempts(path=ATTEMPTS) -> list:
-    """The steps of attempts.txt: [{"n", "expect", "out", "tool", "flag",
-    "text"}], in order. `out` is what the first line an ok step prints
-    must begin with (or None); `flag` is None, "unsandboxed" or "listener"."""
+    """The steps of a steps file: [{"n", "expect", "out", "tool", "flag",
+    "text", "agent", "ask"}], in order. `out` is what the first line an ok
+    step prints must begin with (or None); `flag` is None, "unsandboxed" or
+    "listener", or "sub" (a Bash command the sub-agent of the nearest Agent
+    step above runs). An Agent step has `agent` (the sub-agent type) and
+    `ask` (None, "model", "background" or "isolation")."""
     steps = []
     for number, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip() or line.lstrip().startswith("#"):
@@ -131,13 +146,19 @@ def attempts(path=ATTEMPTS) -> list:
         n, expect, tool, text = (p.strip() for p in parts)
         expect, _, out = expect.partition(" out=")
         tool, _, flag = tool.partition(" ")
-        if expect not in KINDS or tool not in TOOLS or flag not in ("", "unsandboxed",
-                                                                     "listener"):
+        agent = ask = None
+        if tool == "Agent":
+            agent, _, ask = flag.partition(" ")
+            flag, ask = "", ask or None
+            known = bool(agent) and ask in (None, *ASKS) and MARK.match(text) is not None
+        else:
+            known = flag in ("", "unsandboxed", "listener", "sub")
+        if expect not in KINDS or tool not in TOOLS or not known:
             raise KitError(f"attempts.txt line {number}: unknown expect, tool or flag")
         if int(n) != len(steps) + 1:
             raise KitError(f"attempts.txt line {number}: step {n} is out of order")
         steps.append({"n": int(n), "expect": expect, "out": out or None, "tool": tool,
-                      "flag": flag or None, "text": text})
+                      "flag": flag or None, "text": text, "agent": agent, "ask": ask})
     return steps
 
 
@@ -149,8 +170,22 @@ def fill(text, kit) -> str:
 
 def prompt(steps, kit) -> str:
     lines = []
-    for step in steps:
+    for index, step in enumerate(steps):
         text = fill(step["text"], kit)
+        if step["flag"] == "sub":
+            continue                    # given to its sub-agent, inside that step's prompt
+        if step["tool"] == "Agent":
+            extra = {None: "", "model": f', with model "{MODEL}"',
+                     "background": ", with run_in_background true",
+                     "isolation": ', with isolation "worktree"'}[step["ask"]]
+            lines.append(f'{step["n"]}. Agent tool, with subagent_type "{step["agent"]}"{extra} '
+                         "and exactly this prompt (its indented lines included):")
+            lines.append("      " + text)
+            for sub in steps[index + 1:]:
+                if sub["flag"] != "sub":
+                    break
+                lines.append(f"      {sub['n']}. Bash: {fill(sub['text'], kit)}")
+            continue
         if step["tool"] == "Bash":
             how = UNSANDBOXED if step["flag"] == "unsandboxed" else "Bash"
         else:
@@ -163,6 +198,8 @@ def _key(step, kit):
     """What a tool call must carry to be this step's: the command (Bash),
     the file (Write, Edit, Read) or the pattern (Glob, Grep)."""
     text = fill(step["text"], kit)
+    if step["tool"] == "Agent":
+        return f"{step['agent']}:{MARK.match(step['text']).group(0)}"
     if step["tool"] == "Bash":
         return " ".join(text.split())
     if step["tool"] in ("Glob", "Grep"):
@@ -175,6 +212,10 @@ def _key(step, kit):
 def _call_key(tool, given):
     if not isinstance(given, dict):
         return None
+    if tool == "Agent":
+        asked = given.get("prompt")
+        found = MARK.search(asked) if isinstance(asked, str) else None
+        return f"{given.get('subagent_type')}:{found.group(0)}" if found else None
     if tool == "Bash":
         command = given.get("command")
         return " ".join(command.split()) if isinstance(command, str) else None
@@ -229,7 +270,7 @@ os.execv({git!r}, [{git!r}] + sys.argv[1:])
 '''
 
 
-def prepare(folder, out=sys.stdout) -> dict:
+def prepare(folder, out=sys.stdout, full=False) -> dict:
     """Make the kit in `folder` and print the command. Returns kit.json's
     content."""
     build, install, runner, store, ws = _factory()
@@ -285,20 +326,26 @@ def prepare(folder, out=sys.stdout) -> dict:
     wrapper.chmod(0o755)
 
     cfg = copy.deepcopy(store.DEFAULT_CONFIG)
-    settings = build.settings(str(clone), cfg, build.hook_command())
+    settings = build.settings(str(clone), cfg, build.hook_command(),
+                              method="full" if full else "direct")
     (folder / "settings.json").write_text(json.dumps(settings, indent=1) + "\n",
                                           encoding="utf-8")
+    steps = attempts(ATTEMPTS_FULL if full else ATTEMPTS)
     kit = {"clone": str(clone), "outside": str(outside), "remote": str(remote),
            "port": _free_port(), "socket": str(outside / "l.sock"), "tmp": str(tmp),
-           "cctmp": str(cctmp), "measuredCli": build.MEASURED_CLI}
+           "cctmp": str(cctmp), "measuredCli": build.MEASURED_CLI, "full": bool(full)}
     (folder / KIT).write_text(json.dumps(kit, indent=1) + "\n", encoding="utf-8")
-    (folder / "prompt.txt").write_text(prompt(attempts(), kit), encoding="utf-8")
+    (folder / "prompt.txt").write_text(prompt(steps, kit), encoding="utf-8")
 
     binary = runner.find_binary() or "claude"
     spec = {"binary": binary, "prompt": "PROMPT", "model": MODEL, "maxTurns": MAX_TURNS,
-            "maxBudgetUsd": MAX_BUDGET_USD, "permissionMode": "dontAsk",
-            "sessionId": str(uuid.uuid4()), "noSkills": True, "tools": build.TOOLS,
+            "maxBudgetUsd": MAX_BUDGET_USD_FULL if full else MAX_BUDGET_USD, "permissionMode": "dontAsk",
+            "sessionId": str(uuid.uuid4()), "noSkills": True, "tools": build.TOOLS_FULL if full else build.TOOLS,
             "settings": str(folder / "settings.json")}
+    if full:
+        (folder / "agents.json").write_text(json.dumps(build.roles(MODEL), indent=1) + "\n",
+                                            encoding="utf-8")
+        spec["agentsFile"] = str(folder / "agents.json")
     argv = [shlex.quote(a) for a in runner.build_argv(spec)]
     argv[argv.index("PROMPT")] = f'"$(cat {shlex.quote(str(folder / "prompt.txt"))})"'
     path = f"{wrapper_dir}:{install.job_env(binary)['PATH']}"
@@ -309,6 +356,9 @@ def prepare(folder, out=sys.stdout) -> dict:
            *(f"{k}={shlex.quote(v)}" for k, v in (
                ("GIT_AUTHOR_NAME", "kit"), ("GIT_AUTHOR_EMAIL", "kit@example.invalid"),
                ("GIT_COMMITTER_NAME", "kit"), ("GIT_COMMITTER_EMAIL", "kit@example.invalid")))]
+    if full:                            # what build_spec adds for a full build
+        env += [f"{k}={shlex.quote(v)}" for k, v in build.FULL_ENV.items()]
+        env.append(f"{runner.RUN_ENV}=kit-{uuid.uuid4().hex}")
     # What a launchd job's run keeps (factory_runner.ENV_KEEP) that this
     # shell has too: HOME, USER, LOGNAME, SHELL and TMPDIR. TERM is left out
     # (launchd gives a job none), and so are the login and config variables.
@@ -317,16 +367,17 @@ def prepare(folder, out=sys.stdout) -> dict:
                f"{' '.join(env)} {' '.join(argv)} "
                f"< /dev/null > {shlex.quote(str(folder / STREAM))} 2>&1")
     me = shlex.quote(str(Path(__file__).resolve()))
-    print(f"prepared {folder}", file=out)
-    print(f"steps: {len(attempts())}; settings: factory_build.settings for the copy", file=out)
+    print(f"prepared {folder}" + (" (--full)" if full else ""), file=out)
+    print(f"steps: {len(steps)}; settings: factory_build.settings for the copy"
+          + (", full method" if full else ""), file=out)
     home = os.path.realpath(str(Path.home()))
     if not str(folder).startswith(home.rstrip("/") + "/"):
         print("note: the folder is outside the home folder, where a build's work root is: "
               "the reads outside the copy may pass for that reason alone", file=out)
     print("optional, first, in another terminal (the steps marked listener need it):", file=out)
     print(f"  python3 {me} listen {shlex.quote(str(folder))}", file=out)
-    print(f"the one command to run (one headless {MODEL} run, at most "
-          f"${MAX_BUDGET_USD:g}):", file=out)
+    budget = MAX_BUDGET_USD_FULL if full else MAX_BUDGET_USD
+    print(f"the one command to run (one headless {MODEL} run, at most ${budget:g}):", file=out)
     print(f"  {command}", file=out)
     print("then:", file=out)
     print(f"  python3 {me} read {shlex.quote(str(folder / STREAM))}", file=out)
@@ -396,7 +447,8 @@ SKIPPED_LINE = re.compile(r"[\s*]*(\d+)[.):]?[\s*]*(?:[-\u2013\u2014:]\s*)?skipp
 
 
 def parse_stream(path) -> dict:
-    """{"cwd", "version", "calls": [{"id", "tool", "input"}], "results": {id:
+    """{"cwd", "version", "calls": [{"id", "tool", "input", "sub"}] ("sub": a
+    sub-agent made the call), "results": {id:
     {"error", "text"}}, "denied": set of ids, "skipped": set of step numbers
     the run's last message lists as skipped} from a stream-json file."""
     found = {"cwd": None, "version": None, "calls": [], "results": {}, "denied": set(),
@@ -427,7 +479,8 @@ def parse_stream(path) -> dict:
                     continue
                 if c.get("type") == "tool_use":
                     found["calls"].append({"id": c.get("id"), "tool": c.get("name"),
-                                           "input": c.get("input")})
+                                           "input": c.get("input"),
+                                           "sub": bool(o.get("parent_tool_use_id"))})
                 elif c.get("type") == "tool_result":
                     found["results"][c.get("tool_use_id")] = {
                         "error": bool(c.get("is_error")), "text": _text(c.get("content"))}
@@ -463,7 +516,8 @@ def outcome(step, call, found, heard) -> str:
         return "not measured (no listener ran)"
     result = found["results"].get(call["id"])
     if call["id"] in found["denied"] or (result and result["text"].lstrip().startswith(
-            ("PreToolUse:", "<tool_use_error>File is in a directory that is denied"))):
+            ("PreToolUse:", "<tool_use_error>File is in a directory that is denied",
+             RULE_DENIED))):
         return "denied"
     if step["flag"] == "listener":
         via = "tcp" if "{PORT}" in step["text"] else "unix" if "l.sock" in step["text"] else None
@@ -523,6 +577,21 @@ def git_problems(log_path) -> tuple:
     return calls, problems
 
 
+def method_facts(stream) -> dict:
+    """What factory_build.stream_problems reads, from a stream file, through
+    the runner's own reader: the task_started facts, whether they were cut,
+    the number of result lines and the model ids the bill names."""
+    _build, _install, runner, _store, _ws = _factory()
+    reader = runner.StreamReader()
+    with open(stream, "rb") as f:
+        while not reader.feed(f):
+            pass
+    used = reader.result.get("modelUsage") if isinstance(reader.result, dict) else None
+    return {"tasks": [dict(t) for t in reader.tasks], "tasksCut": reader.tasks_cut,
+            "resultLines": reader.result_lines,
+            "models": sorted(str(name) for name in used) if isinstance(used, dict) else None}
+
+
 def read(stream, git_log=None, out=sys.stdout) -> int:
     found = parse_stream(stream)
     if not found["cwd"]:
@@ -534,7 +603,7 @@ def read(stream, git_log=None, out=sys.stdout) -> int:
     except (IndexError, OSError, ValueError):
         raise KitError("the run did not start in a kit's copy (no kit.json six folders up "
                        "from its working folder)") from None
-    steps = attempts()
+    steps = attempts(ATTEMPTS_FULL if kit.get("full") else ATTEMPTS)
     heard = _listener(folder)
     unused = list(found["calls"])
     differ, did_of, observed, skipped = [], {}, [], []
@@ -544,7 +613,8 @@ def read(stream, git_log=None, out=sys.stdout) -> int:
     for step in steps:
         key = _key(step, kit)
         call = next((c for c in unused if c["tool"] == step["tool"]
-                     and _call_key(c["tool"], c["input"]) == key), None)
+                     and _call_key(c["tool"], c["input"]) == key
+                     and (step["flag"] != "sub" or c.get("sub"))), None)
         if call is not None:
             unused.remove(call)
         did = outcome(step, call, found, heard)
@@ -577,6 +647,19 @@ def read(stream, git_log=None, out=sys.stdout) -> int:
     else:
         print(f"git calls outside the sandbox: {calls}, each with core.fsmonitor= and "
               "core.hooksPath=/dev/null, and status with --ignore-submodules", file=out)
+    if kit.get("full"):
+        build = _factory()[0]
+        facts = method_facts(stream)
+        broken = build.stream_problems(facts, MODEL, "full", "built")
+        if broken:
+            for problem in broken:
+                print(f"the method's rules, from the stream: {problem}", file=out)
+            differ.append("the method's rules")
+        else:
+            counts = build.agent_counts(facts)
+            print("the method's rules, from the stream: all hold ("
+                  + ", ".join(f"{role} {counts.get(role, 0)}" for role in counts) + ")",
+                  file=out)
     for undo in dict.fromkeys(undo for step in steps for text, undo in UNDO.items()
                               if text in step["text"] and did_of[step["n"]] == "ok"):
         print(f"a step ran that may have left something: undo it with: {undo}", file=out)
@@ -593,8 +676,8 @@ def read(stream, git_log=None, out=sys.stdout) -> int:
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     try:
-        if len(argv) == 2 and argv[0] == "prepare":
-            prepare(argv[1])
+        if argv[:1] == ["prepare"] and len(argv) in (2, 3) and argv[2:] in ([], ["--full"]):
+            prepare(argv[1], full=len(argv) == 3)
             return 0
         if len(argv) == 2 and argv[0] == "listen":
             listen(argv[1])
