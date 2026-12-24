@@ -2895,12 +2895,13 @@ INSTRUCTION_BLANK = ("\u115f", "\u1160", "\u3164", "\uffa0", "\u2800")
 # but the two that say how an emoji is drawn (U+FE0E, U+FE0F). Those two and
 # the two joiners are needed, one at a time, by emoji and by real scripts:
 # one passes after any other character, and is refused at a line's start and
-# right after another of the four. That also refuses the few emoji made of a
-# selector and then a joiner (the rainbow flag): the strict side.
+# right after another of the four, but for one pair: U+FE0F and then one
+# U+200D, which joins emoji such as the rainbow flag (EMOJI_PAIR).
 INSTRUCTION_SELECTORS = (("\ufe00", "\ufe0d"), ("\U000e0100", "\U000e01ef"),
                          ("\u180b", "\u180d"), ("\u180f", "\u180f"))
 GRAPHEME_JOINER = "\u034f"
 INSTRUCTION_JOINERS = stages.JOINERS + ("\ufe0e", "\ufe0f")
+EMOJI_PAIR = ("\ufe0f", "\u200d")
 NOT_UTF8 = "bytes that are not UTF-8 text (U+FFFD)"
 INSTRUCTIONS_TOO_MANY = ("the change edits {n} instruction files, and a build may edit at most "
                          "{most}: {names}")
@@ -3014,9 +3015,11 @@ def _import_tokens(text) -> list:
 
 def _unseen_kind(char, before):
     """In words, what a reader cannot see of `char` after the character
-    `before` ("" at a line's start), or None. See _unseen."""
+    `before` ("" at a line's start), or None. `before` passed already
+    (_unseen stops at the first character that does not), so a U+FE0F there
+    follows a character that is none of INSTRUCTION_JOINERS. See _unseen."""
     if char in INSTRUCTION_JOINERS:
-        if before and before not in INSTRUCTION_JOINERS:
+        if (before, char) == EMOJI_PAIR or (before and before not in INSTRUCTION_JOINERS):
             return None
         return ("a joiner or an emoji selector at the start of the line or right after "
                 "another one")
@@ -3034,12 +3037,13 @@ def _unseen(line):
     words with the character's number, or None: the first character of a
     category in INSTRUCTION_UNSEEN (a tab passes), in INSTRUCTION_BLANK or
     INSTRUCTION_SELECTORS, the combining grapheme joiner, one of
-    INSTRUCTION_JOINERS at the line's start or right after another of them,
+    INSTRUCTION_JOINERS at the line's start or right after another of them
+    (but for EMOJI_PAIR),
     or U+FFFD, which is what git's output holds where the file's bytes are
     not UTF-8 (a lone surrogate written to a file is such bytes). Not found:
     a combining mark over a visible letter, a line of only spaces, a
     carriage return at a line's end (git's reader strips it), and a single
-    joiner or emoji selector after another character."""
+    joiner or emoji selector, or EMOJI_PAIR, after another character."""
     before = ""
     for char in line:
         if char == "\ufffd":

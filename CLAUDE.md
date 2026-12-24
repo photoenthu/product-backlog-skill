@@ -1413,13 +1413,13 @@ docs stage). The rest of sub-project 6 remains, upkeep and oversight (the audito
 - **The character check refuses what can carry a hidden text, and has stated gaps**
   (`_unseen_kind`). Refused: every variation selector but U+FE0E and U+FE0F
   (`INSTRUCTION_SELECTORS`), U+034F, and one of `INSTRUCTION_JOINERS` (the two joiners and
-  those two selectors) at a line's start or right after another of them. Not caught: a
-  combining mark over a visible letter, a line of only spaces, a carriage return at a
-  line's end, and a single joiner or emoji selector after another character. Why: a run of
-  selectors can hold a whole text behind one plain letter, while emoji and some scripts
-  need a joiner. An emoji made of a selector and then a joiner (the rainbow flag) is
-  refused too. Never write that an edit holds no invisible character: say "no invisible
-  character the check knows".
+  those two selectors) at a line's start or right after another of them. One pair passes
+  (`EMOJI_PAIR`): U+FE0F followed by one U+200D, which emoji such as the rainbow flag need.
+  Not caught: a combining mark over a visible letter, a line of only spaces, a carriage
+  return at a line's end, and a single joiner or emoji selector, or that pair, after
+  another character. Why: a run of selectors can hold a whole text behind one plain letter,
+  while emoji and some scripts need a joiner. Never write that an edit holds no invisible
+  character: say "no invisible character the check knows".
 - **Two checks leave an allowed edit out, and nothing else on the protected list opens.**
   The protected-path check drops it from its hits, and `imports_problem(..., allowed=...)`
   does not refuse it for being an imported path (a `CLAUDE.md` that is the one line

@@ -1598,12 +1598,27 @@ class InstructionBoundsTest(Project):
     def test_a_joiner_or_an_emoji_selector_with_nothing_to_join_is_refused(self):
         four = ("\ufe0e", "\ufe0f", "\u200c", "\u200d")
         for char in four:
-            for line in [char + "a"] + ["a" + before + char + "b" for before in four]:
+            # One pair passes: an emoji selector, then one U+200D (below).
+            pairs = ["a" + before + char + "b" for before in four
+                     if (before, char) != ("\ufe0f", "\u200d")]
+            for line in [char + "a"] + pairs:
                 with self.subTest(line=ascii(line)):
                     self.assertEqual(self.problems({"CLAUDE.md": self.rules(0, [line])}), [
                         "CLAUDE.md: added line 1 holds a joiner or an emoji selector at the "
                         "start of the line or right after another one "
                         f"(U+{ord(char):04X}), which a reader of the pull request cannot see"])
+
+    def test_a_selector_and_one_joiner_pass_and_nothing_longer(self):
+        fine = ["\U0001f3f3\ufe0f\u200d\U0001f308 is the rainbow flag",
+                "\u2764\ufe0f\u200d\U0001f525 is a heart on fire"]
+        self.assertEqual(self.problems({"CLAUDE.md": self.rules(0, fine)}), [])
+        for line, number in (("a\ufe0f\u200d\u200db", "200D"), ("a\ufe0f\u200d\ufe0fb", "FE0F"),
+                             ("a\ufe0f\u200d\u200cb", "200C"), ("\ufe0f\u200da", "FE0F")):
+            with self.subTest(line=ascii(line)):
+                self.assertEqual(self.problems({"CLAUDE.md": self.rules(0, [line])}), [
+                    "CLAUDE.md: added line 1 holds a joiner or an emoji selector at the start "
+                    f"of the line or right after another one (U+{number}), which a reader of "
+                    "the pull request cannot see"])
 
     def test_an_emoji_and_a_word_with_one_joiner_pass(self):
         fine = ["\u2764\ufe0f is a heart", "\u2764\ufe0e too",
