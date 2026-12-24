@@ -275,12 +275,32 @@ class PromptTest(unittest.TestCase):
 
         walk(review.REVIEW_SCHEMA)
         self.assertEqual(names, {"verdict", "acceptance", "criterion", "status", "where",
-                                 "findings", "severity", "file", "line", "text", "reason"})
+                                 "findings", "severity", "file", "line", "text", "reason",
+                                 "unfinished"})
         self.assertEqual(values, {"pass", "changes", "escalate", "met", "not-met", "unclear",
                                   "blocker", "should", "note"})
         text = self.text()
         for name in names | values:
             self.assertIn(f"`{name}`", text)
+
+    def test_it_asks_whether_the_change_is_finished(self):
+        text = self.text()
+        for words in ("Is it finished?", "follow it end to end",
+                      "a value that is computed is shown or used somewhere",
+                      "a setting can be set", "a stored field has a reader",
+                      "a rule stated in several places is changed in all of them",
+                      "Look for a surface the build did not list",
+                      'unless the brief\'s "not in scope" names it',
+                      "nothing in `unfinished`", "It is the build's claim, not a fact",
+                      "that is a `should` finding", "reviewed by nobody before you"):
+            self.assertIn(words, text)
+        for name in ("method", "agents", "reviewedLast", "replayed", "surfaces", "docNotes",
+                     "direct", "full", "changed", "not-impacted", "already-covered", "left-out",
+                     "CLAUDE.md", "AGENTS.md"):
+            self.assertIn(f"`{name}`", text)
+        # It never sees the build's own papers.
+        self.assertNotIn("spec.md", text)
+        self.assertNotIn("plan.md", text)
 
     def test_it_holds_the_input_the_two_sentences_and_no_em_dash(self):
         raw = stages.prompt("review")
@@ -333,6 +353,8 @@ class PromptTest(unittest.TestCase):
         self.assertEqual(review.REVIEW_SCHEMA["required"], ["verdict", "reason"])
         self.assertEqual(props["reason"]["maxLength"], 1000)
         self.assertEqual(props["findings"]["maxItems"], 20)
+        self.assertEqual(props["unfinished"], {"type": "array", "maxItems": 10, "items": {
+            "type": "string", "minLength": 1, "maxLength": 300}})
         self.assertEqual(props["acceptance"]["maxItems"], 20)
         item = props["findings"]["items"]
         self.assertEqual(item["properties"]["text"]["maxLength"], 500)
@@ -623,7 +645,9 @@ class InputTest(Project):
             "summary": "Added the thing.",
             "choices": [{"question": "Where?", "choice": "src/", "why": "The convention."}],
             "followUps": ["Document it."], "door": None, "testsChanged": [],
-            "triedToPush": False, "files": 2, "lines": 2})
+            "triedToPush": False, "files": 2, "lines": 2,
+            "method": "direct", "agents": None, "reviewedLast": None, "replayed": False,
+            "surfaces": [], "docNotes": []})
         self.assertEqual(payload["verify"], {"commands": [{"name": "tests", "exit": 0}],
                                              "baseTests": "pass"})
         self.assertEqual(payload["files"],
@@ -638,6 +662,67 @@ class InputTest(Project):
         self.assertIn("\n-old\n", patch)
         self.assertNotIn(review.MARK, patch)
         json.dumps(payload, allow_nan=False)
+
+    FULL = [{"kind": "config", "name": "the timeout", "status": "changed",
+             "paths": ["src/thing.py"]},
+            {"kind": "docs", "name": "the README", "status": "left-out", "why": "w" * 300}]
+    ROW = [{"kind": "config", "name": "the timeout", "status": "changed"},
+           {"kind": "docs", "name": "the README", "status": "left-out", "why": "w" * 200}]
+    RUN = "20261221T093000Z-build-BL-001"
+
+    def built_fully(self, **over):
+        counts = {"explorer": 2, "architect": 1, "implementer": 3, "reviewer": 4}
+        notes = [{"file": "CLAUDE.md", "text": "The timeout has one owner."}]
+        self.make_branch()
+        data = core.load(self.backlog)
+        obj = dict(core.get_item(data, self.a)["factory"])
+        obj["build"] = dict(obj["build"], run=self.RUN, method="full", agents=counts,
+                            reviewedLast=False, surfaces=self.ROW, docNotes=notes, **over)
+        core.set_factory(data, self.a, obj)
+        core.save(self.backlog, data)
+        self.prepare()
+        return counts, notes
+
+    def facts_file(self, content):
+        folder = store.runs_dir(self.backlog) / self.RUN
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "build.json").write_text(content)
+
+    def test_a_full_build_is_described_with_its_surfaces_in_full(self):
+        counts, notes = self.built_fully()
+        self.facts_file(json.dumps({"head": self.head, "surfaces": self.FULL}))
+        got = self.payload()["build"]
+        self.assertEqual((got["method"], got["agents"], got["reviewedLast"], got["replayed"]),
+                         ("full", counts, False, False))
+        self.assertEqual(got["surfaces"], self.FULL)            # paths and the whole why
+        self.assertEqual(got["docNotes"], notes)
+        json.dumps(self.payload(), allow_nan=False)
+
+    def test_without_a_usable_build_json_the_rows_surfaces_are_given(self):
+        self.built_fully(replayed=True)
+        self.assertEqual(self.payload()["build"]["surfaces"], self.ROW)     # no file
+        self.assertIs(self.payload()["build"]["replayed"], True)
+        for content in ("not json", "[]", json.dumps({"surfaces": "x"}),
+                        json.dumps({"surfaces": [{"kind": "ui", "name": "x",
+                                                  "status": "changed", "paths": ["a"]}]}),
+                        json.dumps({"surfaces": self.FULL * 16}),          # 32: over the limit
+                        json.dumps({"surfaces": []}),
+                        json.dumps({"surfaces": self.FULL, "pad": "p" * (1024 * 1024)})):
+            with self.subTest(content=content[:40]):
+                self.facts_file(content)
+                self.assertEqual(self.payload()["build"]["surfaces"], self.ROW)
+
+    def test_a_run_name_that_is_no_run_id_is_never_opened(self):
+        self.built_fully()
+        data = core.load(self.backlog)
+        obj = dict(core.get_item(data, self.a)["factory"])
+        obj["build"] = dict(obj["build"], run="../../../elsewhere")
+        core.set_factory(data, self.a, obj)
+        core.save(self.backlog, data)
+        elsewhere = store.runs_dir(self.backlog).parent.parent.parent / "elsewhere"
+        elsewhere.mkdir(parents=True, exist_ok=True)
+        (elsewhere / "build.json").write_text(json.dumps({"surfaces": self.FULL}))
+        self.assertEqual(self.payload()["build"]["surfaces"], self.ROW)
 
     def test_the_diff_file_has_real_line_breaks_and_stays_out_of_the_checkouts_status(self):
         self.make_branch({"src/thing.py": "THING = 1\nOTHER = 2\n"})
@@ -1073,6 +1158,37 @@ class ValidateTest(Project):
 
 # --------------------------------------------------------------------- next ----
 
+    def test_unfinished(self):
+        thing = "The new value is shown on no screen."
+        self.assertEqual(self.problems(changes(unfinished=[thing])), [])
+        # Unfinished alone carries a `changes` verdict: no blocker is needed.
+        self.assertEqual(self.problems(changes(unfinished=[thing], findings=[])), [])
+        self.assertEqual(self.problems({"verdict": "changes", "reason": "Not finished.",
+                                        "unfinished": [thing]}), [])
+        self.assertEqual(self.problems({"verdict": "escalate", "reason": "A person decides.",
+                                        "unfinished": [thing]}), [])
+        self.assertEqual(self.problems(passed(unfinished=[])), [])
+        self.assertEqual(self.problems(passed(unfinished=[thing])),
+                         ["verdict: pass must carry nothing in unfinished"])
+        self.assertEqual(self.problems(changes(findings=[finding("should")])),
+                         ["verdict: changes needs at least one finding of severity blocker, "
+                          "or an entry in unfinished"])
+        self.assertEqual(self.problems(changes(findings=[], unfinished=[])),
+                         ["verdict: changes needs at least one finding of severity blocker, "
+                          "or an entry in unfinished"])
+
+    def test_unfinished_must_be_short_plain_lines(self):
+        self.assertEqual(self.problems(changes(unfinished=["x"] * 11)),
+                         ["unfinished: must be a list of at most 10"])
+        self.assertEqual(self.problems(changes(unfinished="x")),
+                         ["unfinished: must be a list of at most 10"])
+        for bad in ("", "   ", "t" * 301, "two\nlines", 7, None):
+            with self.subTest(bad=str(bad)[:20]):
+                found = self.problems(changes(unfinished=["Fine.", bad]))
+                self.assertEqual(len(found), 1, found)
+                self.assertTrue(found[0].startswith("unfinished[1]: "), found)
+
+
 class NextTest(Project):
     def setUp(self):
         super().setUp()
@@ -1100,6 +1216,42 @@ class NextTest(Project):
                                "events": [["reviewed", {"run": "run-1", "verdict": "pass",
                                                         "blockers": 0}]]})
         self.assertEqual(core._validate_reviewed(record, "reviewed"), [])
+
+    def test_unfinished_is_recorded_counted_and_leads_the_evidence(self):
+        things = ["The new value is shown on no screen.", "The setting cannot be set."]
+        got = self.answer(changes(unfinished=things))
+        record = got["factory"]["reviewed"]
+        self.assertEqual(record["unfinished"], things)
+        self.assertEqual(core._validate_reviewed(record, "reviewed"), [])
+        self.assertEqual(got["events"][0], ["reviewed", {"run": "run-1", "verdict": "changes",
+                                                         "blockers": 1, "unfinished": 2}])
+        self.assertEqual(got["factory"]["rework"]["evidence"],
+                         "unfinished The new value is shown on no screen.\n"
+                         "unfinished The setting cannot be set.\n"
+                         "blocker src/thing.py:1 THING must be 2.\n"
+                         "should src/thing.py Name it better.")
+        alone = self.answer({"verdict": "changes", "reason": "Not finished.",
+                             "unfinished": things[:1]})
+        self.assertEqual(alone["stage"], "build")
+        self.assertEqual(alone["factory"]["rework"]["evidence"],
+                         "unfinished The new value is shown on no screen.")
+        self.assertEqual(alone["events"][0][1], {"run": "run-1", "verdict": "changes",
+                                                 "blockers": 0, "unfinished": 1})
+
+    def test_an_escalation_keeps_what_is_unfinished_and_a_pass_has_none(self):
+        got = self.answer({"verdict": "escalate", "reason": "A person decides.",
+                           "unfinished": ["The migration is not written."]})
+        self.assertEqual(got["stage"], "merge")
+        self.assertEqual(got["factory"]["reviewed"]["unfinished"],
+                         ["The migration is not written."])
+        plain = self.answer(passed(unfinished=[]))
+        self.assertNotIn("unfinished", plain["factory"]["reviewed"])
+        self.assertNotIn("unfinished", plain["events"][0][1])
+
+    def test_evidence_without_unfinished_is_as_before(self):
+        self.assertEqual(review.evidence([finding("blocker")]),
+                         "blocker src/thing.py:1 THING must be 2.")
+        self.assertEqual(review.evidence([], ["One thing."]), "unfinished One thing.")
 
     def test_escalate_goes_to_merge_too(self):
         result = {"verdict": "escalate", "reason": "The item looks wrong.",

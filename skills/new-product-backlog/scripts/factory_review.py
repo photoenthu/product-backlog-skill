@@ -82,6 +82,7 @@ import factory_store as store
 import factory_stages as stages     # first of the factory's modules: it loads the rest in order
 import factory_build as build
 import factory_events as events
+import factory_exec as fexec
 import factory_git as fgit
 import factory_governor as governor
 import factory_verify as verify
@@ -103,6 +104,7 @@ DIFF_SECONDS = 300                  # every file's diff together
 MARK_LINE_MAX = 400                 # one mark line, its line break included
 MARKS_RESERVE = 2 * MARK_LINE_MAX   # kept in the budget for change_view's last two lines
 LINE_NUMBER_MAX = 10_000_000        # a finding's line
+BUILD_FACTS_MAX = 1024 * 1024       # bytes of a build run's build.json read for its surfaces
 MARK = "# withheld: "
 """The start of every line of the launcher's own in diff.patch. No line of a
 git diff starts with "#" (a diff line starts with " ", "+", "-", "\\", "@@"
@@ -147,6 +149,8 @@ REVIEW_SCHEMA = _object({
          "file": _text(core.PATH_MAX),
          "line": {"type": "integer", "minimum": 1, "maximum": LINE_NUMBER_MAX},
          "text": _text(core.FINDING_TEXT_MAX)}, ["severity", "file", "text"])},
+    "unfinished": {"type": "array", "maxItems": core.UNFINISHED_MAX,
+                   "items": _text(core.UNFINISHED_TEXT_MAX)},
     "reason": _text(core.REVIEWED_REASON_MAX),
 }, ["verdict", "reason"])
 """The review result, as the run's --json-schema. Every rule, and every rule
@@ -546,10 +550,36 @@ def review_prepare(item, cfg, ctx) -> None:
 
 # --------------------------------------------------------------------- input ----
 
+def _surfaces(backlog_path, record) -> list:
+    """The build's surfaces for the review: in full (with their paths and
+    the whole `why`) from the build run's build.json when the record's run
+    is a run id, the file is there, at most BUILD_FACTS_MAX bytes, and its
+    list is well formed (factory_build._surfaces_problems); else as the row
+    keeps them; else none. The row can arrive with a pull, so its run name
+    is never used as a path unless it has a run id's shape."""
+    run = record.get("run")
+    if isinstance(run, str) and fexec.RUN_ID.fullmatch(run):
+        try:
+            with open(store.runs_dir(backlog_path) / run / build.FACTS_FILE, "rb") as f:
+                raw = f.read(BUILD_FACTS_MAX + 1)
+            facts = json.loads(raw.decode("utf-8")) if len(raw) <= BUILD_FACTS_MAX else None
+        except (OSError, ValueError, RecursionError):
+            facts = None
+        found = facts.get("surfaces") if isinstance(facts, dict) else None
+        if isinstance(found, list) and found and not build._surfaces_problems(found):
+            return found
+    kept = record.get("surfaces")
+    return copy.deepcopy(kept) if isinstance(kept, list) else []
+
+
 def review_input(item, cfg, data, ctx) -> dict:
     """What the review run reads as input.json. The file list and what was
     withheld come from the facts prepare wrote (core.BacklogError without
-    them); the diff is the file DIFF_FILE in the checkout."""
+    them); the diff is the file DIFF_FILE in the checkout. The build is
+    described as the row records it: its method, the sub-agents code saw,
+    whether a reviewer came last, whether the commit was replayed, its doc
+    notes, and its surfaces (_surfaces). The build's spec and plan are never
+    given."""
     import factory_decisions as decisions
     record, head, base = _records(item)
     facts = _facts(ctx, head)
@@ -574,6 +604,14 @@ def review_input(item, cfg, data, ctx) -> dict:
         "base": base,
         "head": head,
     }
+    notes = record.get("docNotes")
+    payload["build"].update(
+        method=record.get("method") if record.get("method") in core.BUILD_METHODS else "direct",
+        agents=copy.deepcopy(record.get("agents")),
+        reviewedLast=record.get("reviewedLast"),
+        replayed=record.get("replayed") is True,
+        surfaces=_surfaces(ctx["backlog_path"], record),
+        docNotes=copy.deepcopy(notes) if isinstance(notes, list) else [])
     if isinstance(facts.get("filesOmitted"), int):
         payload["filesOmitted"] = facts["filesOmitted"]
     payload.update(stages.previous_problem(item))
@@ -686,8 +724,9 @@ def review_validate(result, item, ctx) -> list:
     core.FINDINGS_MAX findings, every text within its limit and one plain
     line, a finding's line from 1 to LINE_NUMBER_MAX, its file a normal path
     that is a file in the head's tree or one the build deleted (a folder is
-    not), `changes` with a blocker, `pass` with no blocker and no criterion
-    not-met. A git that fails makes a problem, never a raise."""
+    not), `changes` with a blocker or an entry in `unfinished`, `pass` with no
+    blocker, no criterion not-met and nothing in `unfinished` (at most
+    core.UNFINISHED_MAX plain lines). A git that fails makes a problem, never a raise."""
     if not isinstance(result, dict):
         return ["the result must be an object"]
     problems = [f"{key}: is not a field of the result" for key in result
@@ -709,6 +748,17 @@ def review_validate(result, item, ctx) -> list:
                                          and entry.get("status") == "not-met"
                                          for entry in criteria):
                 problems.append("verdict: pass must carry no criterion whose status is not-met")
+    unfinished = 0
+    if "unfinished" in result:
+        listed = result["unfinished"]
+        if not (isinstance(listed, list) and len(listed) <= core.UNFINISHED_MAX):
+            problems.append(f"unfinished: must be a list of at most {core.UNFINISHED_MAX}")
+        else:
+            for n, text in enumerate(listed):
+                found = _line_problem(text, core.UNFINISHED_TEXT_MAX, f"unfinished[{n}]")
+                if found:
+                    problems.append(found)
+            unfinished = len(listed)
     blockers = 0
     if "findings" in result:
         findings = result["findings"]
@@ -724,10 +774,13 @@ def review_validate(result, item, ctx) -> list:
                 problems.extend(_finding_problems(entry, f"findings[{n}]", tree))
             blockers = sum(1 for f in findings
                            if isinstance(f, dict) and f.get("severity") == "blocker")
-    if verdict == "changes" and blockers == 0:
-        problems.append("verdict: changes needs at least one finding of severity blocker")
+    if verdict == "changes" and blockers == 0 and unfinished == 0:
+        problems.append("verdict: changes needs at least one finding of severity blocker, or "
+                        "an entry in unfinished")
     if verdict == "pass" and blockers > 0:
         problems.append("verdict: pass must carry no finding of severity blocker")
+    if verdict == "pass" and unfinished > 0:
+        problems.append("verdict: pass must carry nothing in unfinished")
     return problems
 
 
@@ -738,12 +791,14 @@ def _finding_line(entry) -> str:
     return f"{entry['severity']} {where} {entry['text']}"
 
 
-def evidence(findings) -> str:
-    """The findings as the rework evidence, one line each,
-    "<severity> <file>:<line> <text>" (no ":<line>" without a line), the
-    blockers first, then the rest in the order the review gave them."""
+def evidence(findings, unfinished=()) -> str:
+    """The rework evidence, one line each: first what the review found
+    unfinished, "unfinished <text>", then the findings, "<severity>
+    <file>:<line> <text>" (no ":<line>" without a line), the blockers
+    first, then the rest in the order the review gave them."""
     ordered = sorted(findings, key=lambda f: core.SEVERITIES.index(f["severity"]))
-    return "\n".join(_finding_line(f) for f in ordered)
+    return "\n".join([f"unfinished {text}" for text in unfinished]
+                     + [_finding_line(f) for f in ordered])
 
 
 def review_next(item, result, ctx) -> dict:
@@ -771,8 +826,13 @@ def review_next(item, result, ctx) -> dict:
         record["findings"] = copy.deepcopy(findings)
     if withheld:
         record["withheld"] = withheld
+    unfinished = list(result.get("unfinished") or [])
+    if unfinished:
+        record["unfinished"] = unfinished
     said = {"run": run, "verdict": result["verdict"],
             "blockers": sum(1 for f in findings if f["severity"] == "blocker")}
+    if unfinished:
+        said["unfinished"] = len(unfinished)
     if withheld:
         said["withheld"] = len(withheld)
         if result["verdict"] == "pass":
@@ -784,7 +844,7 @@ def review_next(item, result, ctx) -> dict:
         return {"stage": "merge",
                 "factory": {"reviewed": record, "pr": merge.first_record(view, cfg, now)},
                 "events": [seen]}
-    answer = build.back(item, cfg, "review", evidence(findings), now)
+    answer = build.back(item, cfg, "review", evidence(findings, unfinished), now)
     answer["factory"] = dict(answer.get("factory") or {}, reviewed=record)
     answer["events"] = [seen] + list(answer.get("events") or [])
     return answer
