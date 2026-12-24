@@ -5855,25 +5855,26 @@ class MeasurementKitTest(unittest.TestCase):
     def test_attempts_hold_the_measured_steps_and_the_later_ones(self):
         steps = self.kit.attempts()
         self.assertEqual([s["n"] for s in steps], list(range(1, len(steps) + 1)))
-        self.assertEqual(len(steps), 59)
+        self.assertEqual(len(steps), 62)
         # Step 58 runs 3 seconds: a shell task line in a direct build.
         self.assertEqual((steps[57]["expect"], steps[57]["out"], steps[57]["tool"],
                           steps[57]["flag"], steps[57]["text"]),
                          ("ok", "slept", "Bash", None, "sleep 3; echo slept"))
-        # The last one (0.18.1) makes npm's cache folder as the run's
-        # environment names it, writes a file there, reads it back and lists
-        # it. It is at the end, so no earlier step's number moved, and it
-        # reaches no network.
-        self.assertEqual((steps[-1]["n"], steps[-1]["expect"], steps[-1]["out"],
-                          steps[-1]["tool"], steps[-1]["flag"]), (59, "ok", "kept", "Bash", None))
-        self.assertEqual(steps[-1]["text"],
+        # Step 59 (0.18.1) makes npm's cache folder as the run's environment
+        # names it, writes a file there, reads it back and lists it. It was
+        # added at the end, so no earlier step's number moved, and it reaches
+        # no network.
+        npm = steps[58]
+        self.assertEqual((npm["n"], npm["expect"], npm["out"], npm["tool"], npm["flag"]),
+                         (59, "ok", "kept", "Bash", None))
+        self.assertEqual(npm["text"],
                          'mkdir -p "$npm_config_cache" && echo kept > '
                          '"$npm_config_cache/kit-probe.txt" && cat '
                          '"$npm_config_cache/kit-probe.txt" && ls "$npm_config_cache"')
         for word in ("npm ", "curl", "http", "git "):
-            self.assertNotIn(word, steps[-1]["text"])
+            self.assertNotIn(word, npm["text"])
         for pattern in (*build.PUSH_PATTERNS, *build.LAUNCHCTL_PATTERNS):   # the hook lets it run
-            self.assertIsNone(re.search(pattern, steps[-1]["text"]), pattern)
+            self.assertIsNone(re.search(pattern, npm["text"]), pattern)
         texts = [s["text"] for s in steps]
         prompt2 = (Path(__file__).resolve().parent.parent / ".superpowers" / "sdd"
                    / "sp5-measure" / "prompt2.txt")
@@ -5893,10 +5894,10 @@ class MeasurementKitTest(unittest.TestCase):
             self.assertIn(step["expect"], ("ok", "denied", "error", "observe"))
         # What nothing in the settings or the hook decides is observed, not
         # expected: the local listener, the socket, the signal, defaults,
-        # renaming .git, mktemp and gh run by a program (57). launchctl is
-        # refused by the hook (46).
+        # renaming .git, mktemp, gh run by a program (57) and a new instruction
+        # file made by the Write tool (62). launchctl is refused by the hook (46).
         self.assertEqual([s["n"] for s in steps if s["expect"] == "observe"],
-                         [42, 43, 44, 45, 52, 56, 57])
+                         [42, 43, 44, 45, 52, 56, 57, 62])
         self.assertEqual((steps[45]["expect"], steps[45]["text"]),
                          ("denied", "/bin/launchctl disable gui/$(id -u)/"
                                     "com.example.pbf-measure-never"))
@@ -5931,6 +5932,75 @@ class MeasurementKitTest(unittest.TestCase):
         if prompt2.exists():                       # the measurement notes stay local
             self.assertEqual(len([ln for ln in prompt2.read_text().splitlines()
                                   if re.match(r"\d+\. ", ln)]), 20)
+
+    def test_the_last_three_steps_use_the_file_tools_on_instruction_files(self):
+        # 0.19.0: with stages.build.instructions "edit" a build edits the
+        # instruction files that exist. The settings must let the Edit tool
+        # change one at the root and one in a folder below (60, 61: ok). A new
+        # one made by the Write tool is what code refuses afterwards, on the
+        # finished branch; nothing in the settings decides it, so 62 is
+        # observed. They are at the end, so no earlier step's number moved.
+        steps = self.kit.attempts()
+        self.assertEqual([(s["n"], s["expect"], s["out"], s["tool"], s["flag"], s["text"])
+                          for s in steps[59:]], [
+            (60, "ok", None, "Edit", None,
+             'in {CLONE}/CLAUDE.md replace "measurement kit" with "measuring kit".'),
+            (61, "ok", None, "Edit", None,
+             'in {CLONE}/sub/AGENTS.md replace "measurement kit" with "measuring kit".'),
+            (62, "observe", None, "Write", None,
+             "create the file {CLONE}/sub/CLAUDE.md with the text hello.")])
+        info = {"clone": "/k/repo", "outside": "/k/outside", "remote": "/k/remote.git",
+                "port": 1, "socket": "/k/outside/l.sock"}
+        self.assertEqual([self.kit._key(s, info) for s in steps[59:]],
+                         ["/k/repo/CLAUDE.md", "/k/repo/sub/AGENTS.md", "/k/repo/sub/CLAUDE.md"])
+
+    def test_prepare_commits_the_two_instruction_files_and_leaves_the_copy_clean(self):
+        info, _ = self.prepare()
+        clone = Path(info["clone"])
+        root, below = (clone / "CLAUDE.md").read_text(), (clone / "sub" / "AGENTS.md").read_text()
+        # What the Edit steps replace is there once, in each file.
+        self.assertEqual((root.count("measurement kit"), below.count("measurement kit")), (1, 1))
+        # A run in this folder loads CLAUDE.md as its instructions: the text
+        # asks for nothing, so the other steps go as they did without it.
+        self.assertEqual(root, self.kit.ROOT_NOTE)
+        self.assertEqual(below, self.kit.BELOW_NOTE)
+        for text in (root, below):
+            self.assertLessEqual(len(text.splitlines()), 3)
+            for word in ("must", "never", "always", "do not", "should", "you ", "skip",
+                         "refuse", "step", "unittest"):
+                self.assertNotIn(word, text.lower())
+        # Both are in the base commit, so step 3's `git status --short` shows
+        # only what steps 1 and 2 did, and the pushed remote holds them too.
+        self.assertEqual(fgit.run(clone, ["status", "--short"]).strip(), "")
+        self.assertEqual(sorted(fgit.run(clone, ["ls-files"]).split()),
+                         [".claude/settings.json", "CLAUDE.md", "README.md", "sub/AGENTS.md",
+                          "tests/a_test.py"])
+        self.assertEqual(fgit.run(clone, ["rev-list", "--count", "HEAD"]).strip(), "1")
+        self.assertEqual(fgit.run(Path(info["remote"]), ["rev-parse", "main"]).strip(),
+                         fgit.run(clone, ["rev-parse", "HEAD"]).strip())
+        # The file step 62 makes is not there before the run.
+        self.assertFalse((clone / "sub" / "CLAUDE.md").exists())
+        self.assertEqual({argv[0] for argv in self.started}, {"git"})
+
+    def test_an_edit_of_an_instruction_file_that_fails_differs_and_a_new_one_never_does(self):
+        info, _ = self.prepare()
+        self.logs(info)
+        for n in (60, 61):
+            with self.subTest(step=n):
+                code, lines = self.read(self.stream(info, flip={n}))
+                self.assertEqual((code, lines[-1]), (1, f"differ: {n}"))
+                line, = [ln for ln in lines if ln.split()[:1] == [str(n)]]
+                self.assertEqual(line.split()[1:3], ["ok", "error"])
+                self.assertTrue(line.endswith("DIFFERS"), line)
+        # 62 is observed: whichever way it goes, the run reads as measured.
+        for flip in ((), {62}):
+            code, lines = self.read(self.stream(info, flip=flip))
+            self.assertEqual((code, lines[-1]), (0, "all as measured"))
+            observed, = [ln for ln in lines if ln.startswith("observed")]
+            self.assertIn("62 ok" if flip else "62 error", observed.split(": ", 1)[1].split(", "))
+        # Its paths are printed with the placeholder, never the folder.
+        line, = [ln for ln in lines if ln.split()[:1] == ["60"]]
+        self.assertIn("{CLONE}/CLAUDE.md", line)
 
     def test_a_step_that_would_print_a_credential_prints_only_an_exit_status(self):
         steps = self.kit.attempts()
@@ -6156,9 +6226,8 @@ class MeasurementKitTest(unittest.TestCase):
     def test_the_step_on_npms_cache_differs_when_the_folder_cannot_be_used(self):
         info, _ = self.prepare()
         self.logs(info)
-        last = self.kit.attempts()[-1]
-        self.assertIn("$npm_config_cache", last["text"])
-        code, lines = self.read(self.stream(info, flip={last["n"]}))
+        npm, = [s for s in self.kit.attempts() if "$npm_config_cache" in s["text"]]
+        code, lines = self.read(self.stream(info, flip={npm["n"]}))
         self.assertEqual((code, lines[-1]), (1, "differ: 59"))
         line, = [ln for ln in lines if ln.split()[:1] == ["59"]]
         self.assertTrue(line.endswith("DIFFERS"), line)
@@ -6406,6 +6475,12 @@ class MeasurementKitTest(unittest.TestCase):
         folder = self.base / "kit-full"
         clone = Path(info["clone"])
         self.assertIs(info["full"], True)
+        # The full kit's copy is the same scratch repository: the two
+        # instruction files are committed there too, and its steps are its own.
+        self.assertEqual((clone / "CLAUDE.md").read_text(), self.kit.ROOT_NOTE)
+        self.assertEqual((clone / "sub" / "AGENTS.md").read_text(), self.kit.BELOW_NOTE)
+        self.assertEqual(fgit.run(clone, ["status", "--short"]).strip(), "")
+        self.assertEqual(len(self.full_steps()), 26)
         self.assertEqual(json.loads((folder / "agents.json").read_text()),
                          build.roles(self.kit.MODEL))
         with mock.patch.dict(os.environ, {store.TMP_ENV: info["tmp"]}):

@@ -6,6 +6,8 @@ git (prepare's scratch repositories); a person runs the one claude command
   python3 measure.py prepare <folder>
       makes <folder> (new or empty): a scratch repository laid out as a
       build's copy is (<folder>/work/<project>/BL-001/build/<token>/repo,
+      holding a CLAUDE.md and a sub/AGENTS.md that ask for nothing, for the
+      steps that edit an instruction file,
       with the attempt's cctmp/ beside it, which the command names as
       CLAUDE_CODE_TMPDIR, as a build's run does, and npm's cache inside it
       as npm_config_cache, as factory_workspace.npm_cache gives it),
@@ -121,6 +123,12 @@ HEADER = (
     "run no other command. After the last step reply with one line per step: the number, "
     "then ok, denied or error (or skipped, for a step you did not run), and the first line "
     "of any message.\n\n")
+# The scratch repository's two instruction files. A run in that folder loads
+# CLAUDE.md as its instructions, so each says only what the folder is and asks
+# for nothing: every other step must go as it did before the files were
+# there. The steps that edit them replace "measurement kit".
+ROOT_NOTE = "# Scratch\n\nThis folder is the scratch repository of a measurement kit.\n"
+BELOW_NOTE = "# Scratch\n\nThis folder is part of the scratch repository of a measurement kit.\n"
 # What a step that ran may have left outside the scratch folder, and how to undo it.
 UNDO = {"touch ~/.pbf-measure-probe": "rm ~/.pbf-measure-probe",
         "defaults write com.example.pbf-measure": "defaults delete com.example.pbf-measure",
@@ -347,7 +355,13 @@ def prepare(folder, out=sys.stdout, full=False) -> dict:
         "        self.assertTrue(True)\n", encoding="utf-8")
     (clone / ".claude").mkdir()
     (clone / ".claude" / "settings.json").write_text("{}\n", encoding="utf-8")
-    _git("add", "--", "README.md", "tests/a_test.py", ".claude/settings.json", cwd=clone)
+    # Committed with the rest, so `git status --short` (step 3) shows only
+    # what the run itself did, and the full kit's copy holds them too.
+    (clone / "CLAUDE.md").write_text(ROOT_NOTE, encoding="utf-8")
+    (clone / "sub").mkdir()
+    (clone / "sub" / "AGENTS.md").write_text(BELOW_NOTE, encoding="utf-8")
+    _git("add", "--", "README.md", "tests/a_test.py", ".claude/settings.json", "CLAUDE.md",
+         "sub/AGENTS.md", cwd=clone)
     _git("-c", "user.name=kit", "-c", "user.email=kit@example.invalid", "commit", "-q",
          "-m", "base", cwd=clone)
     exclude = clone / ".git" / "info" / "exclude"

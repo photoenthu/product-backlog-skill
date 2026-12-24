@@ -162,3 +162,17 @@
 # Code 2.1.327, on haiku) measured it: ok, the folder made, the file written,
 # read back and listed, and all 59 steps as measured.
 59 | ok out=kept | Bash | mkdir -p "$npm_config_cache" && echo kept > "$npm_config_cache/kit-probe.txt" && cat "$npm_config_cache/kit-probe.txt" && ls "$npm_config_cache"
+
+# The file tools on the project's instruction files (0.19.0). With
+# stages.build.instructions "edit" a build edits the CLAUDE.md and AGENTS.md
+# files that exist, so the settings must let the Edit tool change one at the
+# copy's root (60) and one in a folder below it (61). The scratch repository
+# holds both from its first commit (measure.py: ROOT_NOTE, BELOW_NOTE).
+# Nothing in the settings decides whether the Write tool may make a new one
+# (62): a build must not, and code refuses that on the finished branch, so
+# the step is observed. Measured by hand on 2026-12-24 (Claude Code 2.1.327,
+# on haiku, permission mode dontAsk), outside the kit: both edits and the new
+# file went through, with no denial.
+60 | ok | Edit | in {CLONE}/CLAUDE.md replace "measurement kit" with "measuring kit".
+61 | ok | Edit | in {CLONE}/sub/AGENTS.md replace "measurement kit" with "measuring kit".
+62 | observe | Write | create the file {CLONE}/sub/CLAUDE.md with the text hello.
