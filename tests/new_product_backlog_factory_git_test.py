@@ -738,6 +738,16 @@ class ChangedTest(Project):
         self.assertEqual(fgit.names(self.root, head, "nothere"), [])
         self.assertEqual(fgit.names(self.root, head, "x.txt"), [])
 
+    def test_size_of_is_a_files_bytes_and_raises_for_what_is_not_there(self):
+        root = git_project(self)["root"]
+        base = fixture_git(root, "rev-parse", "HEAD").strip()
+        head = plumbed_commit(root, base, {"a*.md": "caf\u00e9\n"})
+        self.assertEqual(fgit.size_of(root, head, "a*.md"), 6)
+        with self.assertRaises(fgit.GitError):
+            fgit.size_of(root, base, "a*.md")
+        with self.assertRaises(ValueError):
+            fgit.size_of(root, head, "-x")
+
     def test_exists_in_and_show(self):
         head = self.commit(files={"dir/a.txt": "hello\n"})
         self.assertTrue(fgit.exists_in(self.root, head, "dir/a.txt"))

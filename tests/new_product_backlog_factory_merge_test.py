@@ -320,6 +320,28 @@ class GatesTest(unittest.TestCase):
             with self.subTest(notPlain=empty):
                 self.assertFalse(review.person_merges(dict(record, notPlain=empty)))
 
+    def test_an_instruction_edit_needs_the_mode_edit_still_set(self):
+        in_edit, in_notes = config(), config()
+        in_edit["stages"]["build"]["instructions"] = "edit"
+        in_notes["stages"]["build"]["instructions"] = "notes"
+        self.assertEqual(self.gates(edited_item(), in_edit), [])
+        self.assertTrue(merge.would_merge(edited_item(), in_edit))
+        # The switch went back while the pull request waited.
+        self.assertEqual(self.gates(edited_item(), in_notes), ["door"])
+        self.assertFalse(merge.would_merge(edited_item(), in_notes))
+        record = merge.first_record(edited_item(), in_notes, NOW)
+        self.assertEqual((record["who"], record["why"]), ("operator", ["door"]))
+        # Beside a door of its own the reason is said once.
+        both = edited_item()
+        both["factory"]["build"]["door"] = {"name": "schema", "matched": "path x.sql"}
+        self.assertEqual(self.gates(both, in_notes), ["door"])
+        # Without the record nothing changes in either mode.
+        empty = item()
+        empty["factory"]["build"]["instructions"] = []
+        for it in (item(), empty):
+            for cfg in (in_edit, in_notes):
+                self.assertEqual(self.gates(it, cfg), [])
+
     def test_class_fails_for_an_empty_list_and_a_class_not_in_auto(self):
         self.assertEqual(self.gates(item(build=build_record(C1, C2, classes=[]))), ["class"])
         cfg = config()
@@ -3475,8 +3497,11 @@ class PullsTest(unittest.TestCase):
         self.assertEqual(entry["notPlain"], NOT_PLAIN)
 
     def test_an_instruction_edit_alone_holds_no_pull_request_back(self):
-        # No gate of its own: the files and the counts change no reason.
-        self.assertEqual(merge.gates(edited_item(), config()), merge.gates(item(), config()))
+        # No gate of its own while the mode is `edit`: the files and the
+        # counts change no reason (GatesTest has the switch gone back).
+        cfg = config()
+        cfg["stages"]["build"]["instructions"] = "edit"
+        self.assertEqual(merge.gates(edited_item(), cfg), merge.gates(item(), cfg))
 
     def test_an_entry_carries_the_notes(self):
         it = noted_item(verdict="escalate", unfinished=["One thing."])

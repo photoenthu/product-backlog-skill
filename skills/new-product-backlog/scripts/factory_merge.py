@@ -265,7 +265,11 @@ def gates(item, cfg) -> list:
     if not (isinstance(classes, list) and classes
             and all(isinstance(c, str) and c in limits["auto"] for c in classes)):
         found.append("class")
-    if "door" not in built or built.get("door") or "door" not in triage or triage.get("door"):
+    if "door" not in built or built.get("door") or "door" not in triage or triage.get("door") \
+            or (built.get("instructions") and store.instruction_mode(cfg) != "edit"):
+        # The last: an instruction edit made in the mode `edit`, after the
+        # switch went back. In `notes` the built-in agent-settings door names
+        # these files, and nobody may merge such a change unread.
         found.append("door")
     if built.get("testsChanged") != []:
         found.append("tests-changed")

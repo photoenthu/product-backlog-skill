@@ -13,14 +13,18 @@ and decides the next stage.
             (factory_build.settings_problem): the run loads the checkout's
             project settings and CLAUDE.md, so settings it cannot run beside
             are a failed attempt. The build's checks should have refused
-            such a commit already (every .claude and CLAUDE.md is a
-            protected path): this is the second lock. So is the next: a
+            such a commit already (.claude is protected in both modes of
+            stages.build.instructions, and CLAUDE.md but for an allowed
+            edit): this is the second lock. So is the next: a
             change to a file the project's instructions import at the base,
             to a folder above one, or one that appears at the head
             (factory_build.imports_problem, which asks ctx["check"] between
             its git reads) is a failed attempt; an allowed instruction
             edit (factory_build.instruction_edits: none in the mode
-            `notes`) is not refused there for being an imported path. Then
+            `notes`) is not refused there for being an imported path. A
+            file the row's build record names as an instruction edit that
+            is no allowed edit now is a failed attempt too (EDITS_GONE):
+            the run would not be asked about it. Then
             what the reviewer is shown (change_view, git in the main
             repository, the allowed instruction edits first),
             and a new checkout of the head (factory_workspace.new_pass,
@@ -31,8 +35,10 @@ and decides the next stage.
             instruction file is made what it was at the base (put_back, in
             every mode, before anything else is written there): the run
             loads the checkout's CLAUDE.md and AGENTS.md as its own
-            instructions, so it loads only text that is on the base
-            branch, and the build's edit reaches it in the diff. A put-back
+            instructions, so the build's edit of one reaches it in the diff
+            and not as an instruction. That goes by name: an instruction
+            file that is a link at the base, and .claude/rules, rest on the
+            build's validate. A put-back
             that fails refuses the tick ("workspace"); a head whose shape
             refuses it is a failed attempt. Last, code writes the diff to
             <checkout>/.factory/diff.patch (a file, with real line breaks)
@@ -134,6 +140,10 @@ IS_FOLDER = ("the build's head cannot be reviewed: {path} is a folder there, so 
              "file of that name cannot be put back")
 TOO_LARGE = ("the build's head cannot be reviewed: {path} at the base is larger than {most} "
              "bytes, so it cannot be put back")
+EDITS_GONE = ("the build record names instruction files the review does not find as allowed "
+              "edits now ({names}): stages.build.instructions or the protected list changed "
+              "since the build, or git could not answer. Set the setting back, or build the "
+              "item again: factory set-stage <path> <id> build")
 MARK = "# withheld: "
 """The start of every line of the launcher's own in diff.patch. No line of a
 git diff starts with "#" (a diff line starts with " ", "+", "-", "\\", "@@"
@@ -572,14 +582,20 @@ def put_back(root, base, checkout, changed) -> list:
     text.
 
     Why: the review run loads the checkout's instruction files as its own
-    instructions. After this it loads only text that is on the base branch,
-    and the build's change to those files reaches it as data, in the diff.
+    instructions. After this a changed file with an instruction file's name
+    holds the base's text, and the build's change to it reaches the run as
+    data, in the diff. Not held here: an instruction file that is a link at
+    the base and unchanged reads its target as the head has it, and a file
+    under .claude/rules is the head's. Both rest on the build's validate,
+    which refuses such a change.
 
     Everything is read with git in the main repository, by path, before the
     checkout is touched, and written with no git and no link followed.
     Raises OSError or factory_git.GitError when a read or a write fails
     (not the item's fault), and core.BacklogError when the head's own shape
-    refuses a write or the base's file is larger than PUT_BACK_MAX."""
+    refuses a write or the base's file is larger than PUT_BACK_MAX.
+    factory_git.show gives None for that file and also when git failed, so
+    the size is asked before it is said."""
     names = set()
     for entry in changed:
         for path in (entry.get("path"), entry.get("old")):
@@ -596,8 +612,10 @@ def put_back(root, base, checkout, changed) -> list:
             continue
         data = fgit.show(root, base, path, PUT_BACK_MAX)
         if data is None:
-            raise core.BacklogError(TOO_LARGE.format(path=store.one_line(path, core.PATH_MAX),
-                                                     most=PUT_BACK_MAX))
+            shown = store.one_line(path, core.PATH_MAX)
+            if fgit.size_of(root, base, path) > PUT_BACK_MAX:
+                raise core.BacklogError(TOO_LARGE.format(path=shown, most=PUT_BACK_MAX))
+            raise fgit.GitError("other", f"git could not show {shown} at the base")
         writes.append((path, data, mode == "100755"))
     for path in removals:
         _remove_in(checkout, path)
@@ -613,6 +631,21 @@ def _counted(edits) -> list:
     and its diff is withheld as any binary file's is."""
     return [dict(e) for e in edits
             if _is_whole(e.get("added")) and _is_whole(e.get("deleted"))]
+
+
+def _edits_gone(record, edits):
+    """EDITS_GONE when the row's build `record` names an instruction file
+    that is not among the allowed `edits` found now, else None.
+    factory_build.instruction_edits never raises and answers [] when git
+    fails or the mode is `notes`. In the build that is the closed side; here
+    it would be the open one: facts with no edit, a run asked for no
+    `notPlain`, and an edit nobody answered for that the factory may merge
+    alone."""
+    found = {edit["file"] for edit in edits}
+    recorded = record.get("instructions")
+    gone = [entry["file"] for entry in recorded if entry["file"] not in found] \
+        if isinstance(recorded, list) else []
+    return EDITS_GONE.format(names=build._named(gone)) if gone else None
 
 
 def _edits_first(changed, edits) -> list:
@@ -706,7 +739,7 @@ def review_prepare(item, cfg, ctx) -> None:
     import factory                      # at call time: factory imports this module's registry
     NotNow = factory.NotNow
     backlog, root = ctx["backlog_path"], ctx["root"]
-    _record, head, base = _records(item)
+    record, head, base = _records(item)
     _verified(item, head)
     token = _pass_token(backlog, item["id"], ctx.get("spec"))
     try:
@@ -731,6 +764,9 @@ def review_prepare(item, cfg, ctx) -> None:
             raise core.BacklogError("the change could not be read: "
                                     f"{e.text or e.kind}") from None
         edits = _counted(build.instruction_edits(root, base, head, changed, cfg))
+        gone = _edits_gone(record, edits)
+        if gone is not None:            # before a checkout is made and a run is paid for
+            raise core.BacklogError(gone)
         problem = build.imports_problem(root, base, head, changed, check=ctx["check"],
                                          stage="review",
                                          allowed=tuple(e["file"] for e in edits))

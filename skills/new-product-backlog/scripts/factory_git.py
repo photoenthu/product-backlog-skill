@@ -849,6 +849,15 @@ def exists_in(root, commit, path) -> bool:
     return done.returncode == 0
 
 
+def size_of(root, commit, path, timeout=30) -> int:
+    """How many bytes the file `path` holds at `commit`. GitError when git
+    cannot say (nothing there, a time-out): it tells show's None for a file
+    over the limit from its None for a git that failed."""
+    out = _run_path(root, ["cat-file", "-s", "--end-of-options",
+                           f"{_commit_arg(commit)}:{check_path(path)}"], timeout=timeout)
+    return int(out.strip())
+
+
 def show(root, commit, path, limit, timeout=30, deadline=None) -> bytes | None:
     """The bytes of file `path` at `commit`, or None when it is not there,
     is not a file (a folder, a submodule) or is longer than `limit` bytes
