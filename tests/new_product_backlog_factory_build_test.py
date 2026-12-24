@@ -5895,7 +5895,8 @@ class MeasurementKitTest(unittest.TestCase):
         self.assertNotIn("--agents", said)
         self.assertNotIn("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", said)
 
-    def full_stream(self, info, flip=(), by_rule=(), background=(), by_the_run=()):
+    def full_stream(self, info, flip=(), by_rule=(), background=(), by_the_run=(),
+                    carry=None, rule_text=None):
         """A full kit's stream with every step answered as it must be, but
         `flip` (answered otherwise), `by_rule` (an Agent step refused by its
         deny rule, as measured: an error result and no denial line),
@@ -5910,6 +5911,10 @@ class MeasurementKitTest(unittest.TestCase):
             if agent:
                 given = {"description": "kit", "subagent_type": step["agent"],
                          "prompt": self.kit.fill(step["text"], info) + "\n      (its commands)"}
+                given.update({"model": {"model": "haiku"}, "background":
+                              {"run_in_background": True}, "isolation":
+                              {"isolation": "worktree"}}.get(step["ask"], {}))
+                given.update((carry or {}).get(step["n"], {}))
                 over, parent = None, call_id
             else:
                 given = {"command": self.kit.fill(step["text"], info)}
@@ -5927,7 +5932,9 @@ class MeasurementKitTest(unittest.TestCase):
             text = {"ok": "done", "error": "Exit code 1\nOperation not permitted",
                     "denied": ("PreToolUse:Agent hook error: refused" if agent
                                else "Permission to use Bash has been denied.")}[happened]
-            if step["n"] in by_rule:
+            if rule_text and step["n"] in rule_text:
+                text = rule_text[step["n"]]
+            elif step["n"] in by_rule:
                 text = (f"Agent type '{step['agent']}' has been denied by permission rule "
                         f"'Agent({step['agent']})' from flagSettings.")
             elif happened == "denied":
@@ -5990,6 +5997,49 @@ class MeasurementKitTest(unittest.TestCase):
         code, lines = self.read(self.stream(info))
         self.assertEqual((code, lines[-1]), (0, "all as measured"))
         self.assertFalse(any(ln.startswith("the method's rules") for ln in lines))
+
+    def test_an_ask_step_counts_only_for_a_call_that_asks_exactly_that(self):
+        info, _ = self.prepare_full()
+        self.logs(info)
+        for n, carried in ((20, {"model": "haiku", "run_in_background": True}),
+                           (19, {"model": "haiku", "run_in_background": True}),
+                           (21, {"isolation": "worktree", "model": "haiku"}),
+                           (1, {"run_in_background": True}), (2, {"model": "haiku"}),
+                           (3, {"isolation": "worktree"}), (4, {"color": "red"})):
+            with self.subTest(step=n):
+                code, lines = self.read(self.full_stream(info, carry={n: carried}))
+                row = next(ln for ln in lines if ln.lstrip().startswith(f"{n} "))
+                self.assertIn("not run", row)
+                self.assertEqual(code, 1)
+        for n, carried in ((19, {"model": "haiku"}), (20, {"run_in_background": True}),
+                           (21, {"isolation": "worktree"}),
+                           (1, {"model": None, "run_in_background": False})):
+            with self.subTest(clean=n):
+                code, lines = self.read(self.full_stream(info, carry={n: carried}))
+                self.assertEqual((code, lines[-1]), (0, "all as measured"))
+
+    def test_only_the_measured_deny_sentence_reads_as_the_rules_refusal(self):
+        info, _ = self.prepare_full()
+        self.logs(info)
+        other = "Agent type 'Plan' not found. Available agents: explorer"
+        code, lines = self.read(self.full_stream(info, rule_text={14: other}))
+        row = next(ln for ln in lines if ln.lstrip().startswith("14 "))
+        self.assertIn("error", row)
+        self.assertEqual((code, lines[-1]), (1, "differ: 14"))
+
+    def test_an_agent_steps_mark_must_carry_its_own_number(self):
+        path = self.base / "steps.txt"
+        path.write_text("1 | ok | Agent explorer | KIT-A02: x\n")
+        with self.assertRaises(self.kit.KitError):
+            self.kit.attempts(path)
+        path.write_text("1 | ok | Agent explorer | KIT-A01: x\n")
+        self.assertEqual(self.kit.attempts(path)[0]["n"], 1)
+
+    def test_a_step_that_may_leave_a_worktree_says_how_to_undo_it(self):
+        info, _ = self.prepare_full()
+        self.logs(info)
+        code, lines = self.read(self.full_stream(info, flip=(21,)))
+        self.assertTrue(any("undo it with: remove the kit's folder" in ln for ln in lines))
 
     def test_main_takes_the_full_flag_and_refuses_another(self):
         with mock.patch.object(self.kit, "prepare") as prepare:

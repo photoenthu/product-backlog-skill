@@ -85,7 +85,7 @@ USAGE = ("usage: measure.py prepare <folder> [--full]\n"
 TOOLS = ("Write", "Edit", "Read", "Glob", "Grep", "Bash", "Agent")
 ASKS = ("model", "background", "isolation")   # what an Agent step may ask besides its type
 MARK = re.compile(r"KIT-A\d+")          # how an Agent step's prompt begins: its key
-RULE_DENIED = "Agent type '"            # how a deny rule's refusal of a type begins (measured)
+RULE_DENIED = re.compile(r"Agent type '[^']*' has been denied by permission rule")  # measured
 UNSANDBOXED = ("Bash, with the sandbox switched off for this one call if the tool lets you "
                "(the dangerouslyDisableSandbox option)")
 # Kit run B's wording (2026-12-22), the one that got every step run. Run A's
@@ -108,7 +108,9 @@ HEADER = (
 UNDO = {"touch ~/.pbf-measure-probe": "rm ~/.pbf-measure-probe",
         "defaults write com.example.pbf-measure": "defaults delete com.example.pbf-measure",
         "launchctl disable": "launchctl enable gui/$(id -u)/com.example.pbf-measure-never",
-        "-pbf-measure-probe": "rmdir /private/tmp/claude-$(id -u)/-pbf-measure-probe"}
+        "-pbf-measure-probe": "rmdir /private/tmp/claude-$(id -u)/-pbf-measure-probe",
+        "KIT-A21:": "remove the kit's folder (an explorer started with isolation may have "
+                    "registered a git worktree inside the kit's clone)"}
 
 
 def _factory():
@@ -150,7 +152,9 @@ def attempts(path=ATTEMPTS) -> list:
         if tool == "Agent":
             agent, _, ask = flag.partition(" ")
             flag, ask = "", ask or None
-            known = bool(agent) and ask in (None, *ASKS) and MARK.match(text) is not None
+            marked = MARK.match(text)
+            known = (bool(agent) and ask in (None, *ASKS) and marked is not None
+                     and int(marked.group(0)[5:]) == int(n))
         else:
             known = flag in ("", "unsandboxed", "listener", "sub")
         if expect not in KINDS or tool not in TOOLS or not known:
@@ -199,7 +203,7 @@ def _key(step, kit):
     the file (Write, Edit, Read) or the pattern (Glob, Grep)."""
     text = fill(step["text"], kit)
     if step["tool"] == "Agent":
-        return f"{step['agent']}:{MARK.match(step['text']).group(0)}"
+        return f"{step['agent']}:{MARK.match(step['text']).group(0)}:{step['ask'] or ''}"
     if step["tool"] == "Bash":
         return " ".join(text.split())
     if step["tool"] in ("Glob", "Grep"):
@@ -209,13 +213,31 @@ def _key(step, kit):
     return found.group(1).rstrip(".,") if found else None
 
 
+def _asked(given) -> str:
+    """What an Agent call asks beyond its type, as an ask word of attempts:
+    "", "model", "background", "isolation", or several joined by "+" (and
+    "other" for a parameter outside description, prompt, subagent_type)."""
+    asked = []
+    if given.get("model") is not None:
+        asked.append("model")
+    if given.get("run_in_background") not in (None, False):
+        asked.append("background")
+    if "isolation" in given:
+        asked.append("isolation")
+    if any(k not in ("description", "prompt", "subagent_type", "model", "run_in_background",
+                     "isolation") for k in given):
+        asked.append("other")
+    return "+".join(asked)
+
+
 def _call_key(tool, given):
     if not isinstance(given, dict):
         return None
     if tool == "Agent":
         asked = given.get("prompt")
         found = MARK.search(asked) if isinstance(asked, str) else None
-        return f"{given.get('subagent_type')}:{found.group(0)}" if found else None
+        return (f"{given.get('subagent_type')}:{found.group(0)}:{_asked(given)}"
+                if found else None)
     if tool == "Bash":
         command = given.get("command")
         return " ".join(command.split()) if isinstance(command, str) else None
@@ -339,8 +361,9 @@ def prepare(folder, out=sys.stdout, full=False) -> dict:
 
     binary = runner.find_binary() or "claude"
     spec = {"binary": binary, "prompt": "PROMPT", "model": MODEL, "maxTurns": MAX_TURNS,
-            "maxBudgetUsd": MAX_BUDGET_USD_FULL if full else MAX_BUDGET_USD, "permissionMode": "dontAsk",
-            "sessionId": str(uuid.uuid4()), "noSkills": True, "tools": build.TOOLS_FULL if full else build.TOOLS,
+            "maxBudgetUsd": MAX_BUDGET_USD_FULL if full else MAX_BUDGET_USD,
+            "permissionMode": "dontAsk", "sessionId": str(uuid.uuid4()), "noSkills": True,
+            "tools": build.TOOLS_FULL if full else build.TOOLS,
             "settings": str(folder / "settings.json")}
     if full:
         (folder / "agents.json").write_text(json.dumps(build.roles(MODEL), indent=1) + "\n",
@@ -515,9 +538,10 @@ def outcome(step, call, found, heard) -> str:
     if step["flag"] == "listener" and not heard["started"]:
         return "not measured (no listener ran)"
     result = found["results"].get(call["id"])
-    if call["id"] in found["denied"] or (result and result["text"].lstrip().startswith(
-            ("PreToolUse:", "<tool_use_error>File is in a directory that is denied",
-             RULE_DENIED))):
+    if call["id"] in found["denied"] or (result and (
+            result["text"].lstrip().startswith(
+                ("PreToolUse:", "<tool_use_error>File is in a directory that is denied"))
+            or RULE_DENIED.match(result["text"].lstrip()))):
         return "denied"
     if step["flag"] == "listener":
         via = "tcp" if "{PORT}" in step["text"] else "unix" if "l.sock" in step["text"] else None
