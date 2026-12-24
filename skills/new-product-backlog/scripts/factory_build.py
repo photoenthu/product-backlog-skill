@@ -76,6 +76,30 @@ import factory_runner
 import factory_workspace as ws
 
 TOOLS = "Bash,Edit,Write,Read,Glob,Grep"
+# The full method (measured 2026-12-23 on MEASURED_CLI): the run that directs
+# the work gets the Agent tool and four roles, written by code into the run
+# folder for each run (roles). No role has the Agent tool. The built-in types
+# a session of this CLI lists are denied by rule, each by name.
+TOOLS_FULL = TOOLS + ",Agent"
+BUILTIN_AGENT_TYPES = ("general-purpose", "Explore", "Plan", "claude", "statusline-setup",
+                       "web-fetch")
+_READ_ONLY = ("Read", "Grep", "Glob")
+ROLES = {
+    "explorer": {"tools": _READ_ONLY, "maxTurns": 60, "description": (
+        "Reads only. Traces one surface or one question through the code and reports what "
+        "it found, with paths.")},
+    "architect": {"tools": _READ_ONLY, "maxTurns": 60, "description": (
+        "Reads only. Reviews the build's spec against the code: correctness, failure modes, "
+        "fit, and what the spec missed.")},
+    "implementer": {"tools": tuple(TOOLS.split(",")), "maxTurns": 200, "description": (
+        "Builds one task of the plan: the failing test first, then the code, then its "
+        "commit.")},
+    "reviewer": {"tools": _READ_ONLY, "maxTurns": 80, "description": (
+        "Reads only. Reviews one task's change, or the whole change, against the spec, and "
+        "reports findings. Changes nothing.")},
+}
+AGENTS_FOLDER = "build_agents"
+FULL_ENV = {factory_runner.BACKGROUND_OFF_ENV: "1", factory_runner.SPAWN_DEPTH_ENV: "1"}
 PROTECTED = (".factory/**", ".claude/**", "**/.claude/**", "CLAUDE.md", "**/CLAUDE.md",
              "CLAUDE.local.md", "**/CLAUDE.local.md", "AGENTS.md", "**/AGENTS.md", ".mcp.json",
              ".github/**", ".gitlab-ci.yml", ".circleci/**", "Jenkinsfile",
@@ -234,6 +258,25 @@ def level(item, cfg) -> str:
         found = core.COMPLEXITIES[min(core.COMPLEXITIES.index(found) + 1,
                                       len(core.COMPLEXITIES) - 1)]
     return found
+
+
+def method_of(item, cfg) -> str:
+    """The item's build method, `direct` or `full`: its level's."""
+    return cfg["stages"]["build"]["byComplexity"][level(item, cfg)]["method"]
+
+
+def role_prompt(name) -> str:
+    """The text of factory_prompts/build_agents/<name>.md."""
+    return stages.prompt(f"{AGENTS_FOLDER}/{name}")
+
+
+def roles(model) -> dict:
+    """The roles file of one full build: each of ROLES with its prompt, its
+    tools, its turn limit and the build's own `model`. A new object every
+    time: the engine writes it into the run folder."""
+    return {name: {"description": role["description"], "prompt": role_prompt(name),
+                   "tools": list(role["tools"]), "model": model, "maxTurns": role["maxTurns"]}
+            for name, role in ROLES.items()}
 
 
 # ----------------------------------------------------------- the patterns ----
@@ -1065,7 +1108,7 @@ def claude_tmp_denied(uid=None) -> list:
             for name in CLAUDE_TMP_NAMES]
 
 
-def settings(repo, cfg, hook_command) -> dict:
+def settings(repo, cfg, hook_command, method="direct") -> dict:
     """The settings block of a build run in the clone `repo`, as measured
     (sp5-measure/settings2.json), with `R` the clone's real path. denyRead is
     the measured three, then factory_exec's hidden list in the same ~/ form,
@@ -1102,6 +1145,12 @@ def settings(repo, cfg, hook_command) -> dict:
     anyway (the Write tool on .git/info/attributes was denied with no rule
     naming it). Renaming the ancestor (`mv .git g`) was refused (the kit's
     second real run, 2026-12-22: "Operation not permitted").
+
+    A full build (`method`) is also denied each built-in agent type by name,
+    `Agent(<type>)` for BUILTIN_AGENT_TYPES, after the launchctl rule
+    (measured 2026-12-23: `Agent(Explore)` refused that type and no other;
+    the hook refuses any type but the four roles, so these are defence in
+    depth).
 
     Not one rule for the whole work root: the format, as measured, has
     denyRead and denyWrite and no rule that opens a folder again inside a
@@ -1145,7 +1194,9 @@ def settings(repo, cfg, hook_command) -> dict:
                      f"Edit(/{real}/.claude/**)",
                      *(f"Edit(/{path}/**)" if kind == "folder" else f"Edit(/{path})"
                        for path, kind in git),
-                     "Bash(launchctl *)"],
+                     "Bash(launchctl *)",
+                     *(f"Agent({kind})" for kind in BUILTIN_AGENT_TYPES
+                       if method == "full")],
         },
         "sandbox": {
             "enabled": True,
@@ -1382,22 +1433,32 @@ def build_spec(item, cfg, result_path, ctx) -> dict:
     dead tick (factory._end_run_left_behind, factory._recover),
     and the git pins (factory_runner.git_pins_env): the claude process is
     not sandboxed and may run git in the copy, whose own configuration then
-    cannot name an fsmonitor command."""
+    cannot name an fsmonitor command.
+
+    A full build (method_of) gets the prompt build_full, the Agent tool, the
+    roles as agentsJson (the engine writes them into the run folder and
+    passes the file), and the two switches of FULL_ENV: no background task,
+    no agent inside an agent."""
     backlog = ctx["backlog_path"]
     repo = os.path.realpath(ws.attempt_paths(backlog, item["id"], ws.new_token())["repo"])
     limits = cfg["stages"]["build"]["byComplexity"][level(item, cfg)]
+    method = limits["method"]
+    full = method == "full"
     copy_path = os.path.join(repo, *INPUT_COPY)
-    spec = {"prompt": stages.prompt("build").replace("{input}", copy_path)}
+    spec = {"prompt": stages.prompt("build_full" if full else "build").replace("{input}",
+                                                                               copy_path)}
     spec.update({key: limits[key] for key in stages.RUN_SETTINGS})
-    spec.update(tools=TOOLS, noSkills=True, permissionMode="dontAsk", cwd=repo,
-                settingsJson=settings(repo, cfg, hook_command()),
-                extraEnv=dict(author(stages.project_root(backlog)),
-                              **{factory_runner.RUN_ENV: fexec.run_value(ctx["run"]),
-                                 factory_runner.CLAUDE_TMP_ENV: os.path.join(
-                                     os.path.dirname(repo), ws.CLAUDE_TMP)},
-                              **factory_runner.git_pins_env()),
-                jsonSchema=BUILD_SCHEMA,
-                inputCopy=copy_path)
+    env = dict(author(stages.project_root(backlog)),
+               **{factory_runner.RUN_ENV: fexec.run_value(ctx["run"]),
+                  factory_runner.CLAUDE_TMP_ENV: os.path.join(os.path.dirname(repo),
+                                                              ws.CLAUDE_TMP)},
+               **factory_runner.git_pins_env())
+    if full:
+        env.update(FULL_ENV)
+        spec["agentsJson"] = roles(limits["model"])
+    spec.update(tools=TOOLS_FULL if full else TOOLS, noSkills=True, permissionMode="dontAsk",
+                cwd=repo, settingsJson=settings(repo, cfg, hook_command(), method),
+                extraEnv=env, jsonSchema=BUILD_SCHEMA, inputCopy=copy_path)
     return spec
 
 

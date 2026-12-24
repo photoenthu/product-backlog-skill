@@ -128,7 +128,9 @@ A handler is a dict of three callables and some optional keys:
               author, factory_runner.EXTRA_ENV), jsonSchema (see
               factory_runner), settingsJson (an object, written to the run
               folder as settings.json and passed as settings; not with
-              settings) and inputCopy (an absolute path inside cwd where a
+              settings), agentsJson (an object, written to the run folder
+              as agents.json and passed as agentsFile; not with agentsFile)
+              and inputCopy (an absolute path inside cwd where a
               copy of input.json is written; outside it, or not writable, is
               a failed attempt with no run).
               A stage done by code gives "run" and "limit" in its place
@@ -222,9 +224,11 @@ A handler is a dict of three callables and some optional keys:
               each get one more, last argument, ctx = {"cfg", "data",
               "backlog_path", "root", "now", "run"}; validate's also has
               "denials", the run's denied tool calls
-              (factory_runner.denials). A spec or limit that does not take it
-              raises, a failed attempt like any other. "data" is a deep copy
-              of the backlog as the engine holds it then (as the run was
+              (factory_runner.denials), and what the runner saw of
+              sub-agents as "stream" (_stream_facts). A spec or limit that
+              does not take it raises, a failed attempt like any other.
+              "data" is a deep copy of the backlog as the engine holds it
+              then (as the run was
               chosen, for spec, input and validate; as loaded for the write,
               for next), "root" is the project root and "run" the run id (for
               spec and input, of the run about to start). "now" is when the
@@ -1308,6 +1312,8 @@ def _bad_spec_key(spec: dict):
         return "extraEnv"
     if "settingsJson" in spec and ("settings" in spec or not _plain_object(spec["settingsJson"])):
         return "settingsJson"
+    if "agentsJson" in spec and ("agentsFile" in spec or not _plain_object(spec["agentsJson"])):
+        return "agentsJson"
     return None
 
 
@@ -1376,6 +1382,20 @@ def _denials(done) -> list:
     """The runner's denied tool calls for a finished run ([] if none)."""
     found = done.get("denials")
     return copy.deepcopy(found) if isinstance(found, list) else []
+
+
+def _stream_facts(done) -> dict:
+    """What the runner saw of a finished run's sub-agents, for a handler's
+    validate: the task_started facts (None when the runner reported none),
+    whether that list was cut, how many result lines the run printed (None
+    when unknown), and the model ids its bill names (None with no result)."""
+    tasks, lines, result = done.get("tasks"), done.get("resultLines"), done.get("result")
+    used = result.get("modelUsage") if isinstance(result, dict) else None
+    known = isinstance(lines, int) and not isinstance(lines, bool)
+    return {"tasks": copy.deepcopy(tasks) if isinstance(tasks, list) else None,
+            "tasksCut": done.get("tasksCut") is True,
+            "resultLines": lines if known else None,
+            "models": sorted(str(name) for name in used) if isinstance(used, dict) else None}
 
 
 def _prepare_check(path, cfg, clock):
@@ -1569,6 +1589,7 @@ def _begin(path, cfg, state, clock, work, now):
     Either refusal removes the run folder and counts no attempt."""
     spec = dict(work["spec"])
     settings_json = spec.pop("settingsJson", None)     # the runner gets its path instead
+    agents_json = spec.pop("agentsJson", None)         # the same way: the runner gets a path
     spec["sessionId"] = factory_runner.new_session_id()
     is_item, is_job = work["kind"] == "item", work["kind"] == "job"
     code = work.get("code") is True
@@ -1643,6 +1664,9 @@ def _begin(path, cfg, state, clock, work, now):
         if settings_json is not None:
             store.write_json(folder / "settings.json", settings_json)
             spec["settings"] = str(folder / "settings.json")
+        if agents_json is not None:
+            store.write_json(folder / "agents.json", agents_json)
+            spec["agentsFile"] = str(folder / "agents.json")
     state["run"] = {"id": work["runId"], "stage": work["stage"], "item": work["item"],
                     "startedAt": store.iso(now), "heartbeat": store.iso(now), "pid": None,
                     "timeoutSeconds": spec["timeoutSeconds"], "sessionId": spec["sessionId"],
@@ -1950,7 +1974,7 @@ def _judge(path, work, done, cfg, now, interrupted=None):
         stage_result, why = None, f"the handler names an unknown result kind: {kind!r}"
     if why is not None:
         return "invalid-result", why, None
-    return _validated(path, work, cfg, now, stage_result, _denials(done))
+    return _validated(path, work, cfg, now, stage_result, _denials(done), _stream_facts(done))
 
 
 def _judge_code(path, work, cfg, now, interrupted, failure, returned):
@@ -1973,10 +1997,12 @@ def _judge_code(path, work, cfg, now, interrupted, failure, returned):
     return _validated(path, work, cfg, now, stage_result, None)
 
 
-def _validated(path, work, cfg, now, stage_result, denials):
+def _validated(path, work, cfg, now, stage_result, denials, stream=None):
     """(outcome, error, stage_result) once the handler's validate has looked
     at `stage_result`. An item handler with context gets it last, with the
-    run's denied calls as "denials" (None for a stage done by code: none)."""
+    run's denied calls as "denials" (None for a stage done by code: none),
+    and what the runner saw of sub-agents as "stream" (None for a stage done
+    by code)."""
     try:
         args = (stage_result, work["row"])
         if work["kind"] == "item":
@@ -1984,6 +2010,8 @@ def _validated(path, work, cfg, now, stage_result, denials):
                                  work["runId"])
             if work["handler"].get("context") is True and denials is not None:
                 args[-1]["denials"] = denials
+            if work["handler"].get("context") is True and stream is not None:
+                args[-1]["stream"] = stream
         problems = work["handler"]["validate"](*args)
     except Exception as e:
         return "invalid-result", f"validate raised: {type(e).__name__}: {e}", None

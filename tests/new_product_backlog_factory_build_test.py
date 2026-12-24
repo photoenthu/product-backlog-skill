@@ -223,6 +223,20 @@ class SettingsTest(unittest.TestCase):
         text = text.replace("{CLONE}", self.real).replace("{HOOK}", "/x/hook")
         return json.loads(text)
 
+    def test_a_full_build_is_also_denied_every_built_in_agent_type(self):
+        direct_block = build.settings(self.repo, config(), "/x/hook")
+        self.assertEqual(build.settings(self.repo, config(), "/x/hook", "direct"), direct_block)
+        full_block = build.settings(self.repo, config(), "/x/hook", "full")
+        added = ["Agent(general-purpose)", "Agent(Explore)", "Agent(Plan)", "Agent(claude)",
+                 "Agent(statusline-setup)", "Agent(web-fetch)"]
+        self.assertEqual(full_block["permissions"]["deny"],
+                         direct_block["permissions"]["deny"] + added)
+        self.assertEqual(direct_block["permissions"]["deny"][-1], "Bash(launchctl *)")
+        full_block["permissions"]["deny"] = direct_block["permissions"]["deny"]
+        self.assertEqual(full_block, direct_block)      # nothing else differs
+        for role in core.BUILD_ROLES:                   # a role is never denied
+            self.assertNotIn(f"Agent({role})", added)
+
     def test_the_block_is_the_measured_one_with_the_hidden_list_and_tmp_root_added(self):
         made = build.settings(self.repo, config(), "/x/hook")
         deny_read = made["sandbox"]["filesystem"]["denyRead"]
@@ -1326,6 +1340,101 @@ class SpecTest(Project):
         self.assertEqual(spec["extraEnv"]["GIT_AUTHOR_NAME"], "backlog-factory")
         self.assertEqual(spec["extraEnv"]["GIT_COMMITTER_EMAIL"], "test@example.invalid")
         self.assertIsNone(factory._bad_spec_key(spec))
+
+
+class RolesTest(unittest.TestCase):
+    READ_ONLY = ["Read", "Grep", "Glob"]
+
+    def test_the_names(self):
+        self.assertEqual(build.TOOLS_FULL, "Bash,Edit,Write,Read,Glob,Grep,Agent")
+        self.assertEqual(build.TOOLS_FULL, build.TOOLS + ",Agent")
+        self.assertEqual(build.BUILTIN_AGENT_TYPES, ("general-purpose", "Explore", "Plan",
+                                                     "claude", "statusline-setup", "web-fetch"))
+        self.assertEqual(build.FULL_ENV, {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
+                                          "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH": "1"})
+        self.assertEqual(tuple(build.ROLES), core.BUILD_ROLES)
+        self.assertEqual(tuple(load_hook().ROLES), tuple(build.ROLES))
+
+    def test_the_roles_file(self):
+        made = build.roles("opus")
+        self.assertEqual(list(made), list(core.BUILD_ROLES))
+        self.assertEqual({name: (role["tools"], role["maxTurns"]) for name, role in made.items()},
+                         {"explorer": (self.READ_ONLY, 60), "architect": (self.READ_ONLY, 60),
+                          "implementer": (build.TOOLS.split(","), 200),
+                          "reviewer": (self.READ_ONLY, 80)})
+        for name, role in made.items():
+            with self.subTest(role=name):
+                self.assertEqual(set(role), {"description", "prompt", "tools", "model",
+                                             "maxTurns"})
+                self.assertEqual(role["model"], "opus")
+                self.assertNotIn("Agent", role["tools"])        # no agent inside an agent
+                self.assertEqual(role["prompt"], build.role_prompt(name))
+                self.assertEqual(role["prompt"], (stages.PROMPTS_DIR / "build_agents"
+                                                  / f"{name}.md").read_text(encoding="utf-8"))
+                self.assertTrue(role["description"].strip())
+                self.assertIsNone(stages.plain_line_problem(role["description"]))
+        self.assertEqual(build.roles("fable")["reviewer"]["model"], "fable")
+        self.assertTrue(factory._plain_object(made))
+        self.assertIsNot(build.roles("opus")["explorer"]["tools"],
+                         build.roles("opus")["explorer"]["tools"])    # a new list each time
+
+    def test_the_method_follows_the_level(self):
+        cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+        for complexity, wanted in (("simple", "direct"), ("moderate", "full"),
+                                   ("complex", "full"), (None, "full")):
+            self.assertEqual(build.method_of(row(triage=triage_record(complexity)), cfg), wanted)
+        self.assertEqual(build.method_of(row(), cfg), "full")          # no triage: moderate
+        # level() reads only whether the triage record holds a door: one raises the level.
+        door = {"name": "schema", "matched": "path db/x.sql"}
+        self.assertEqual(build.method_of(row(triage=triage_record("simple", door=door)), cfg),
+                         "full")
+        cfg["stages"]["build"]["byComplexity"]["moderate"]["method"] = "direct"
+        self.assertEqual(build.method_of(row(triage=triage_record("moderate")), cfg), "direct")
+
+
+class FullSpecTest(Project):
+    def spec(self, complexity, cfg=None):
+        return build.build_spec(row(triage=triage_record(complexity)),
+                                cfg or full(copy.deepcopy(self.cfg)),
+                                store.runs_dir(self.backlog) / "run-1" / "result.json",
+                                self.ctx())
+
+    def test_a_full_build_gets_the_tool_the_roles_the_switches_and_its_prompt(self):
+        for complexity, model in (("moderate", "opus"), ("complex", "fable")):
+            with self.subTest(complexity=complexity):
+                spec = self.spec(complexity)
+                repo = spec["cwd"]
+                self.assertEqual(spec["tools"], build.TOOLS_FULL)
+                self.assertEqual(spec["model"], model)
+                self.assertEqual(spec["agentsJson"], build.roles(model))
+                self.assertNotIn("agentsFile", spec)
+                self.assertEqual(spec["prompt"], stages.prompt("build_full").replace(
+                    "{input}", spec["inputCopy"]))
+                self.assertEqual(spec["settingsJson"],
+                                 build.settings(repo, self.cfg, build.hook_command(), "full"))
+                for key, value in build.FULL_ENV.items():
+                    self.assertEqual(spec["extraEnv"][key], value)
+                self.assertIn("BACKLOG_FACTORY_RUN", spec["extraEnv"])
+                self.assertIn("CLAUDE_CODE_TMPDIR", spec["extraEnv"])
+                self.assertIs(spec["jsonSchema"], build.BUILD_SCHEMA)
+                self.assertEqual((spec["noSkills"], spec["permissionMode"]), (True, "dontAsk"))
+                self.assertIsNone(factory._bad_spec_key(spec))
+                self.assertIsNone(factory_runner.env_problem(spec))
+
+    def test_a_direct_build_gets_none_of_it(self):
+        for complexity, cfg in (("simple", full(copy.deepcopy(self.cfg), "moderate", "complex")),
+                                ("moderate", self.cfg)):          # self.cfg: every level direct
+            with self.subTest(complexity=complexity):
+                spec = self.spec(complexity, cfg)
+                self.assertEqual(spec["tools"], build.TOOLS)
+                self.assertNotIn("agentsJson", spec)
+                self.assertEqual(spec["prompt"], stages.prompt("build").replace(
+                    "{input}", spec["inputCopy"]))
+                self.assertEqual(spec["settingsJson"],
+                                 build.settings(spec["cwd"], self.cfg, build.hook_command()))
+                for key in build.FULL_ENV:
+                    self.assertNotIn(key, spec["extraEnv"])
+                self.assertNotIn("Agent(Explore)", spec["settingsJson"]["permissions"]["deny"])
 
 
 class GitPinsTest(Project):

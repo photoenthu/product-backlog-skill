@@ -1359,7 +1359,10 @@ class HandlerFailureTest(Project):
                  ("settingsJson", lambda o: o.update(settingsJson="{}")),
                  ("settingsJson", lambda o: o.update(settingsJson={"x": {1, 2}})),
                  ("settingsJson", lambda o: o.update(settingsJson={"x": float("nan")})),
-                 ("settingsJson", lambda o: o.update(settingsJson={}, settings="/s.json")))
+                 ("settingsJson", lambda o: o.update(settingsJson={}, settings="/s.json")),
+                 ("agentsJson", lambda o: o.update(agentsJson="{}")),
+                 ("agentsJson", lambda o: o.update(agentsJson={"x": {1, 2}})),
+                 ("agentsJson", lambda o: o.update(agentsJson={}, agentsFile="/a.json")))
         for n, (key, mutate) in enumerate(cases):
             with self.subTest(key=key, n=n):
                 data = core.load(self.path)
@@ -4088,7 +4091,7 @@ class ContextTest(Engine):
             with self.subTest(name):
                 ctx = seen[name]
                 # validate also gets the run's denied tool calls
-                extra = {"denials"} if name == "validate" else set()
+                extra = {"denials", "stream"} if name == "validate" else set()
                 self.assertEqual(set(ctx), self.CONTEXT_KEYS | extra)
                 self.assertEqual(ctx["backlog_path"], self.path)
                 self.assertEqual(ctx["root"], self.root)
@@ -4283,6 +4286,64 @@ class SpecRulesTest(Engine):
         self.tick(self.writes(), stages={"groom": handler()})
         self.assertNotIn("settings", self.specs[0])
         self.assertFalse((Path(self.specs[0]["resultPath"]).parent / "settings.json").exists())
+
+    def test_agents_json_is_written_to_the_run_folder_and_passed_as_agents_file(self):
+        roles = {"explorer": {"description": "Reads.", "prompt": "Trace it.",
+                              "tools": ["Read"], "model": "opus", "maxTurns": 60}}
+        seen = []
+
+        def during(spec, on_start, on_heartbeat):
+            seen.append(json.loads(Path(spec["agentsFile"]).read_text()))
+            Path(spec["resultPath"]).write_text("{}")
+
+        result = self.tick(self.runner(during=during),
+                           stages={"groom": with_spec(agentsJson=roles)})
+        self.assertEqual(result["result"], "ok")
+        spec = self.specs[0]
+        self.assertNotIn("agentsJson", spec)
+        self.assertEqual(Path(spec["agentsFile"]), Path(spec["resultPath"]).parent / "agents.json")
+        self.assertEqual(seen, [roles])
+
+    def test_a_spec_without_agents_json_passes_no_agents_file(self):
+        self.tick(self.writes(), stages={"groom": handler()})
+        self.assertNotIn("agentsFile", self.specs[0])
+        self.assertFalse((Path(self.specs[0]["resultPath"]).parent / "agents.json").exists())
+
+    def test_stream_facts(self):
+        tasks = [{"type": "explorer", "backgrounded": False, "depth": 1}]
+        done = good(tasks=tasks, tasksCut=False, resultLines=1)
+        facts = factory._stream_facts(done)
+        self.assertEqual(facts, {"tasks": tasks, "tasksCut": False, "resultLines": 1,
+                                 "models": ["claude-haiku-5-5"]})
+        self.assertIsNot(facts["tasks"], tasks)
+        self.assertIsNot(facts["tasks"][0], tasks[0])
+        self.assertEqual(factory._stream_facts(good()),          # an older runner: unknown
+                         {"tasks": None, "tasksCut": False, "resultLines": None,
+                          "models": ["claude-haiku-5-5"]})
+        self.assertEqual(factory._stream_facts({"result": None, "tasks": "x", "tasksCut": 1,
+                                                "resultLines": True}),
+                         {"tasks": None, "tasksCut": False, "resultLines": None, "models": None})
+        two = good(tasks=[], tasksCut=True, resultLines=2)
+        two["result"]["modelUsage"] = {"claude-opus-5-5": {}, "claude-haiku-5-5": {}}
+        self.assertEqual(factory._stream_facts(two),
+                         {"tasks": [], "tasksCut": True, "resultLines": 2,
+                          "models": ["claude-haiku-5-5", "claude-opus-5-5"]})
+
+    def test_the_stream_facts_reach_validate(self):
+        seen = []
+
+        def validate(result, item, ctx):
+            seen.append(ctx["stream"])
+            return []
+
+        tasks = [{"type": "reviewer", "backgrounded": False, "depth": 1}]
+        h = dict(handler(), context=True, validate=validate,
+                 next=lambda item, result, ctx: "triage")
+        result = self.tick(self.writes(done=good(tasks=tasks, tasksCut=False, resultLines=1)),
+                           stages={"groom": h})
+        self.assertEqual(result["result"], "ok")
+        self.assertEqual(seen, [{"tasks": tasks, "tasksCut": False, "resultLines": 1,
+                                 "models": ["claude-haiku-5-5"]}])
 
     def input_handler(self, copy_to, cwd=None):
         changes = {"inputCopy": str(copy_to)}
@@ -6555,6 +6616,7 @@ class CodeStageTest(Clocked):
         self.assertTrue(callable(ctx["on_start"]) and callable(ctx["on_heartbeat"]))
         self.assertTrue(590 < seen[0]["left"] <= 600)
         self.assertNotIn("denials", ctx)
+        self.assertNotIn("stream", ctx)
         self.assertEqual(self.factory_of(self.a)["stage"], "triage")
         state = self.state()
         self.assertIsNone(state["run"])
