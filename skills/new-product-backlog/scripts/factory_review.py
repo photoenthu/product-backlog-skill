@@ -18,16 +18,27 @@ and decides the next stage.
             change to a file the project's instructions import at the base,
             to a folder above one, or one that appears at the head
             (factory_build.imports_problem, which asks ctx["check"] between
-            its git reads) is a failed attempt. Then what
-            the reviewer is shown (change_view, git in the main repository),
+            its git reads) is a failed attempt; an allowed instruction
+            edit (factory_build.instruction_edits: none in the mode
+            `notes`) is not refused there for being an imported path. Then
+            what the reviewer is shown (change_view, git in the main
+            repository, the allowed instruction edits first),
             and a new checkout of the head (factory_workspace.new_pass,
             under the token the spec chose), made every time, so the run
             reads exactly the commit and nothing a verification command
             left behind: new_pass removes every earlier pass of the item
-            first, verify's included. Last, code writes the diff to
+            first, verify's included. In that checkout every changed
+            instruction file is made what it was at the base (put_back, in
+            every mode, before anything else is written there): the run
+            loads the checkout's CLAUDE.md and AGENTS.md as its own
+            instructions, so it loads only text that is on the base
+            branch, and the build's edit reaches it in the diff. A put-back
+            that fails refuses the tick ("workspace"); a head whose shape
+            refuses it is a failed attempt. Last, code writes the diff to
             <checkout>/.factory/diff.patch (a file, with real line breaks)
             and the stage's facts (FACTS_FILE: the model, the commits, the
-            file list and what was withheld) to the run folder;
+            file list, the allowed instruction edits and what was
+            withheld) to the run folder;
   spec      the run, built with stage_spec (Read,Grep,Glob, no skills,
             structured): stages.review's limits, the model review_model
             picks, the new checkout as its working folder and a copy of
@@ -35,8 +46,9 @@ and decides the next stage.
             excluded from the checkout's git status);
   input     the item, its decisions and assumptions, the build's summary,
             choices and flags, the verification results, the changed files
-            (at most FILES_MAX, each saying how it is shown), diffFile and
-            diffOmitted, read from the facts prepare wrote;
+            (at most FILES_MAX, each saying how it is shown), the allowed
+            instruction edits (instructionEdits), diffFile and diffOmitted,
+            read from the facts prepare wrote;
   validate  the result's shape, every text within its limit and on one
             plain line, `changes` with at least one blocker, `pass` with no
             blocker and no criterion not-met, a finding's line from 1 to
@@ -59,8 +71,9 @@ No command of any kind runs in the review's checkout: no set-up, no
 verification command, and the run's own tools only read. After new_pass
 returns, the launcher runs no git with the checkout as its repository; every
 git call of this stage (the settings, the imports, the diff, the file list,
-the checks of the findings) runs in the main repository on the commits; the
-diff reaches the checkout as a file code writes. The pass's home
+the base's instruction files, the checks of the findings) runs in the main
+repository on the commits; the diff reaches the checkout as a file code
+writes, and so does each instruction file put back. The pass's home
 and temporary folder are unused.
 
 Registered as factory_stages.STAGES["review"] when this module loads, which
@@ -74,6 +87,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import time
 from pathlib import Path
 
@@ -105,6 +119,15 @@ MARK_LINE_MAX = 400                 # one mark line, its line break included
 MARKS_RESERVE = 2 * MARK_LINE_MAX   # kept in the budget for change_view's last two lines
 LINE_NUMBER_MAX = 10_000_000        # a finding's line
 BUILD_FACTS_MAX = 1024 * 1024       # bytes of a build run's build.json read for its surfaces
+PUT_BACK_MAX = 4 * 1024 * 1024      # bytes of one instruction file read from the base
+_FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW      # a real folder, never a link to one
+NOT_PUT_BACK = "the base's instruction files could not be put back into the review's checkout: "
+NO_FOLDER = ("the build's head cannot be reviewed: {folder} is not a folder there, so the "
+             "base's {path} cannot be put back")
+IS_FOLDER = ("the build's head cannot be reviewed: {path} is a folder there, so the base's "
+             "file of that name cannot be put back")
+TOO_LARGE = ("the build's head cannot be reviewed: {path} at the base is larger than {most} "
+             "bytes, so it cannot be put back")
 MARK = "# withheld: "
 """The start of every line of the launcher's own in diff.patch. No line of a
 git diff starts with "#" (a diff line starts with " ", "+", "-", "\\", "@@"
@@ -433,6 +456,169 @@ def _write_patch(checkout, text) -> None:
                                 + fgit.clean(e, DETAIL_MAX)) from None
 
 
+def _descend(fds, checkout, folders, make) -> bool:
+    """Open `checkout` and then each of `folders` below it, one from the
+    other, appending every descriptor to `fds` (the caller closes them).
+    No link is followed: a name on the way that is a link, a file or
+    anything else but a real folder ends the walk with False, and so does a
+    missing one unless `make`, which makes it (mode 0755). True when the
+    last folder is open. OSError for anything else."""
+    fds.append(os.open(os.fspath(checkout), _FOLDER))
+    for name in folders:
+        try:
+            kind = os.stat(name, dir_fd=fds[-1], follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            if not make:
+                return False
+            os.mkdir(name, 0o755, dir_fd=fds[-1])
+        else:
+            if not stat.S_ISDIR(kind):
+                return False
+        fds.append(os.open(name, _FOLDER, dir_fd=fds[-1]))
+    return True
+
+
+def _remove_in(checkout, path) -> None:
+    """Remove the file or the link at `path` in `checkout`. Nothing is done
+    when a folder on the way is missing or is not a real folder (nothing is
+    at that path then: git's tree holds no path below a link), when nothing
+    is there, or when a folder is. Raises OSError."""
+    parts = path.split("/")
+    fds = []
+    try:
+        if not _descend(fds, checkout, parts[:-1], make=False):
+            return
+        try:
+            kind = os.stat(parts[-1], dir_fd=fds[-1], follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            return
+        if not stat.S_ISDIR(kind):
+            os.unlink(parts[-1], dir_fd=fds[-1])
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def _write_in(checkout, path, data, executable) -> None:
+    """Write `data` as the file `path` in `checkout`, by folder descriptors
+    from the checkout down, as the engine writes inputCopy: a missing folder
+    is made, a file or a link at the path is removed and a new file made in
+    its place (O_EXCL, O_NOFOLLOW), so nothing is ever written through a
+    link. core.BacklogError when the head holds something else than a folder
+    where one of the path's folders must be, or a folder at the path itself:
+    that is the head's shape, a failed attempt. Raises OSError for the
+    rest."""
+    parts = path.split("/")
+    fds = []
+    try:
+        if not _descend(fds, checkout, parts[:-1], make=True):
+            folder = "/".join(parts[:len(fds)])
+            raise core.BacklogError(NO_FOLDER.format(
+                folder=store.one_line(folder, core.PATH_MAX),
+                path=store.one_line(path, core.PATH_MAX)))
+        try:
+            kind = os.stat(parts[-1], dir_fd=fds[-1], follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISDIR(kind):
+                raise core.BacklogError(IS_FOLDER.format(
+                    path=store.one_line(path, core.PATH_MAX)))
+            os.unlink(parts[-1], dir_fd=fds[-1])
+        fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o755 if executable else 0o644, dir_fd=fds[-1])
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def put_back(root, base, checkout, changed) -> list:
+    """Make every changed instruction file in `checkout` what it was at
+    `base`, and return the paths touched, sorted. `changed` is
+    factory_git.changed's list; a path of it, or a rename's old path, counts
+    when factory_build.instruction_named says so (its last segment folds to
+    CLAUDE.md, CLAUDE.local.md or AGENTS.md). It does not read the row or
+    the mode: a row can arrive with a pull.
+
+    Where `base` holds a regular file at the path (factory_build
+    .DOC_NOTE_MODES), its content is written over whatever the checkout
+    holds there (_write_in). Anywhere else (the base holds nothing there, or
+    a link, or git cannot be given the name) the checkout's file or link is
+    removed (_remove_in). Every removal comes before the first write: on a
+    disk that ignores case, `claude.md` and `CLAUDE.md` are one file, and
+    removing the first after writing the second would remove the base's
+    text.
+
+    Why: the review run loads the checkout's instruction files as its own
+    instructions. After this it loads only text that is on the base branch,
+    and the build's change to those files reaches it as data, in the diff.
+
+    Everything is read with git in the main repository, by path, before the
+    checkout is touched, and written with no git and no link followed.
+    Raises OSError or factory_git.GitError when a read or a write fails
+    (not the item's fault), and core.BacklogError when the head's own shape
+    refuses a write or the base's file is larger than PUT_BACK_MAX."""
+    names = set()
+    for entry in changed:
+        for path in (entry.get("path"), entry.get("old")):
+            if isinstance(path, str) and path and build.instruction_named(path):
+                names.add(path)
+    writes, removals = [], []
+    for path in sorted(names):
+        try:
+            mode = fgit.mode_of(root, base, path)
+        except ValueError:              # a name git cannot be given: never loaded
+            mode = None
+        if mode not in build.DOC_NOTE_MODES:
+            removals.append(path)
+            continue
+        data = fgit.show(root, base, path, PUT_BACK_MAX)
+        if data is None:
+            raise core.BacklogError(TOO_LARGE.format(path=store.one_line(path, core.PATH_MAX),
+                                                     most=PUT_BACK_MAX))
+        writes.append((path, data, mode == "100755"))
+    for path in removals:
+        _remove_in(checkout, path)
+    for path, data, executable in writes:
+        _write_in(checkout, path, data, executable)
+    return sorted(names)
+
+
+def _counted(edits) -> list:
+    """The allowed instruction edits that git counted lines for. One it
+    counts as binary (no counts) is no allowed edit here: the build's
+    validate refuses it, and a row that arrives with one gets no exemption,
+    and its diff is withheld as any binary file's is."""
+    return [dict(e) for e in edits
+            if _is_whole(e.get("added")) and _is_whole(e.get("deleted"))]
+
+
+def _edits_first(changed, edits) -> list:
+    """`changed` with the allowed instruction edits first, in `edits`' order
+    (by file), then the rest in git's order. change_view takes each file's
+    diff from one budget in the order given, so an edit's diff is taken
+    before any other file's."""
+    by_path = {entry["path"]: entry for entry in changed}
+    return ([by_path[e["file"]] for e in edits if e["file"] in by_path]
+            + build.without_edits(changed, edits))
+
+
+def _edits_problem(value):
+    """Why `value` is not the facts' instructionEdits, or None: a list of
+    {"file", "added", "deleted"}, a text and two whole numbers of 0 or
+    more."""
+    if not isinstance(value, list):
+        return "instructionEdits is not a list"
+    for entry in value:
+        if not (isinstance(entry, dict) and set(entry) == {"file", "added", "deleted"}
+                and isinstance(entry["file"], str) and entry["file"]
+                and all(_is_whole(entry[k]) and entry[k] >= 0 for k in ("added", "deleted"))):
+            return "instructionEdits holds an entry that is not {file, added, deleted}"
+    return None
+
+
 def _write_facts(run_dir, facts) -> None:
     """The stage's facts in the run folder, written last. A failure removes
     the folder when this made it, then raises."""
@@ -459,7 +645,8 @@ def _facts(ctx, head) -> dict:
     if not (isinstance(facts, dict) and facts.get("head") == head
             and isinstance(facts.get("model"), str) and isinstance(facts.get("files"), list)
             and isinstance(facts.get("withheld"), list)
-            and all(isinstance(w, str) for w in facts["withheld"])):
+            and all(isinstance(w, str) for w in facts["withheld"])
+            and _edits_problem(facts.get("instructionEdits")) is None):
         raise core.BacklogError("the review's facts are not of this run's head")
     return facts
 
@@ -482,14 +669,16 @@ def person_merges(reviewed) -> bool:
 def review_prepare(item, cfg, ctx) -> None:
     """Check the row, the branch, the project's settings at the head and the
     files its instructions import, read what the run is shown, then make the
-    run's checkout and write the diff into it. See the module's docstring
+    run's checkout, put the base's instruction files back into it (put_back)
+    and write the diff into it. See the module's docstring
     for what refuses the tick (NotNow) and what is a failed attempt
     (core.BacklogError). The checkout is bounded by CHECKOUT_SECONDS; it and
     each file's diff call ctx["check"] first (a stop or a blackout window
     passes through). Leftovers of earlier passes that could not be removed
     are a workspace-leftover event. Writes FACTS_FILE in ctx["runDir"], last,
     and runs no command. When it raises after the checkout is made (the
-    head holds .factory, the diff or the facts cannot be written), it
+    instruction files cannot be put back, the head holds .factory, the diff
+    or the facts cannot be written), it
     removes that pass first (factory_workspace.drop_pass), as new_pass does
     for a pass that fails while it is made."""
     import factory                      # at call time: factory imports this module's registry
@@ -512,21 +701,24 @@ def review_prepare(item, cfg, ctx) -> None:
     except fgit.GitError as e:
         raise core.BacklogError("the project's settings could not be read at the build's "
                                 f"head: {e.text or e.kind}") from None
-    changed = None
+    changed, edits = None, []
     if problem is None:
         try:
             changed = fgit.changed(root, base, head)
         except fgit.GitError as e:
             raise core.BacklogError("the change could not be read: "
                                     f"{e.text or e.kind}") from None
+        edits = _counted(build.instruction_edits(root, base, head, changed, cfg))
         problem = build.imports_problem(root, base, head, changed, check=ctx["check"],
-                                         stage="review")
+                                         stage="review",
+                                         allowed=tuple(e["file"] for e in edits))
     if problem is not None:
         raise core.BacklogError("the build's head cannot be reviewed: "
                                 + fgit.clean(problem, DETAIL_MAX))
     ctx["check"]()
     try:
-        view = change_view(root, base, head, check=ctx["check"], entries=changed)
+        view = change_view(root, base, head, check=ctx["check"],
+                           entries=_edits_first(changed, edits))
     except fgit.GitError as e:
         raise core.BacklogError(f"the change could not be read: {e.text or e.kind}") from None
     ctx["check"]()
@@ -537,8 +729,13 @@ def review_prepare(item, cfg, ctx) -> None:
         raise core.BacklogError(f"the checkout could not be made: {e.text or e.kind}") from None
     left = list(folders["leftovers"])
     try:                                # cleaned up below, then raised again
+        try:                            # first: before anything else is written there
+            put_back(root, base, folders["checkout"], changed)
+        except (OSError, fgit.GitError) as e:
+            raise NotNow("workspace", NOT_PUT_BACK + fgit.clean(e, build.DETAIL_MAX)) from None
         _write_patch(folders["checkout"], view.pop("patch"))
-        facts = {"model": ctx["spec"]["model"], "base": base, "head": head}
+        facts = {"model": ctx["spec"]["model"], "base": base, "head": head,
+                 "instructionEdits": edits}
         facts.update(view)
         _write_facts(ctx["runDir"], facts)
     except BaseException:
@@ -578,9 +775,10 @@ def _surfaces(backlog_path, record) -> list:
 
 
 def review_input(item, cfg, data, ctx) -> dict:
-    """What the review run reads as input.json. The file list and what was
-    withheld come from the facts prepare wrote (core.BacklogError without
-    them); the diff is the file DIFF_FILE in the checkout. The build is
+    """What the review run reads as input.json. The file list, the allowed
+    instruction edits and what was withheld come from the facts prepare
+    wrote (core.BacklogError without them); the diff is the file DIFF_FILE
+    in the checkout. The build is
     described as the row records it: its method, the sub-agents code saw,
     whether a reviewer came last, whether the commit was replayed, its doc
     notes, and its surfaces (_surfaces). The build's spec and plan are never
@@ -604,6 +802,7 @@ def review_input(item, cfg, data, ctx) -> dict:
                                 for c in checked.get("commands") or [] if isinstance(c, dict)],
                    "baseTests": checked.get("baseTests")},
         "files": copy.deepcopy(facts["files"]),
+        "instructionEdits": copy.deepcopy(facts["instructionEdits"]),
         "diffFile": DIFF_FILE,
         "diffOmitted": bool(facts["withheld"]),
         "base": base,
