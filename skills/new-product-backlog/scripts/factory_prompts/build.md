@@ -99,6 +99,30 @@ Return one JSON object, and nothing else, with these fields:
 - `checks`: up to twenty commands you ran, each with the `command` (300 characters at
   most) and whether it `passed` (true or false). Code runs them again.
 - `followUps`: up to ten things you deliberately left out, each 300 characters at most.
+- `surfaces`: what the change means for each surface it could touch, at most 30 entries.
+  A build by the full method must carry at least one entry for each of the eight kinds
+  from `config` to `docs`; any other build may leave the field out. Each entry has:
+  - `kind`: `config` (configuration and settings), `operator-surface` (screens, commands
+    and other things the operator uses), `data` (stored data, its format and migration),
+    `callers` (callers and downstream consumers), `scheduled` (scheduled and background
+    work), `observability` (logs, events, status), `tests`, `docs`, or `profile` (one
+    entry of the project profile's `impact_surfaces`).
+  - `name`: what that surface is in this project, 80 characters at most. For `profile`,
+    the entry's name.
+  - `status`: `changed` (this build changed it), `not-impacted` (the change does not
+    reach it), `already-covered` (it already does what the change needs) or `left-out`
+    (the change needs it and this build did not do it).
+  - `paths`: at most 5 paths from the repository's root, 300 characters each. They are
+    required for `changed`, and each must be a path your commits changed: code compares
+    them with git's own list, and a `changed` surface with no changed file throws the
+    result away.
+  - `why`: 300 characters at most. It is required for `left-out`.
+- `docNotes`: at most 3 things the project's instruction files should say after this
+  change. You cannot change those files (they are in `protected`), so the operator adds
+  each note. Each has:
+  - `file`: the path, from the repository's root, of a `CLAUDE.md` or `AGENTS.md` that
+    exists at `base`.
+  - `text`: the text it needs, 400 characters at most, on one line.
 - `blocked`: only with the outcome `blocked`, and required there:
   - `question`: the question for the operator, 300 characters at most.
   - `tried`: what you read and tried before you stopped, 600 characters at most.

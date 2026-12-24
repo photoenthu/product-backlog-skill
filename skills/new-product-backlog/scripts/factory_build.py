@@ -1194,6 +1194,18 @@ BUILD_SCHEMA = _object({
                   "items": _text(core.FOLLOW_UP_MAX)},
     "blocked": _object({"question": _text(core.BLOCKED_QUESTION_MAX),
                         "tried": _text(core.BLOCKED_TRIED_MAX)}, ["question", "tried"]),
+    "surfaces": {"type": "array", "maxItems": core.SURFACES_MAX, "items": {
+        "type": "object", "additionalProperties": False,
+        "required": ["kind", "name", "status"],
+        "properties": {
+            "kind": {"type": "string", "enum": list(core.SURFACE_KINDS)},
+            "name": _text(core.SURFACE_NAME_MAX),
+            "status": {"type": "string", "enum": list(core.SURFACE_STATUSES)},
+            "paths": {"type": "array", "maxItems": core.SURFACE_PATHS_MAX,
+                      "items": _text(core.PATH_MAX)},
+            "why": _text(core.SURFACE_WHY_MAX)}}},
+    "docNotes": {"type": "array", "maxItems": core.DOC_NOTES_MAX, "items": _object(
+        {"file": _text(core.PATH_MAX), "text": _text(core.DOC_NOTE_MAX)}, ["file", "text"])},
 }, ["outcome", "summary"])
 
 
@@ -1243,6 +1255,54 @@ def _records_problems(value, name, most, keys) -> list:
     return problems
 
 
+SURFACE_KEYS = ("kind", "name", "status", "paths", "why")
+
+
+def _surfaces_problems(value) -> list:
+    """The shape of a result's `surfaces`: at most core.SURFACES_MAX entries,
+    each with kind, name and status and, optionally, paths and why; paths
+    required for a changed surface, why for one left out; every text plain.
+    Whether a path was changed is validate's question (_surface_problems)."""
+    if not (isinstance(value, list) and len(value) <= core.SURFACES_MAX):
+        return [f"surfaces: must be a list of at most {core.SURFACES_MAX}"]
+    problems = []
+    for n, entry in enumerate(value):
+        p = f"surfaces[{n}]"
+        if not (isinstance(entry, dict)
+                and set(SURFACE_KEYS[:3]) <= set(entry) <= set(SURFACE_KEYS)):
+            problems.append(f"{p}: must have kind, name and status, and may have paths and why")
+            continue
+        if not (isinstance(entry["kind"], str) and entry["kind"] in core.SURFACE_KINDS):
+            problems.append(f"{p}.kind: must be one of {', '.join(core.SURFACE_KINDS)}")
+        if not (isinstance(entry["status"], str) and entry["status"] in core.SURFACE_STATUSES):
+            problems.append(f"{p}.status: must be one of {', '.join(core.SURFACE_STATUSES)}")
+        if not _is_text(entry["name"], core.SURFACE_NAME_MAX):
+            problems.append(f"{p}.name: must be a text of 1 to {core.SURFACE_NAME_MAX} "
+                            "characters")
+        elif _plain_problem(entry["name"]):
+            problems.append(f"{p}.name: {_plain_problem(entry['name'])}")
+        paths = entry.get("paths", [])
+        if not (isinstance(paths, list) and len(paths) <= core.SURFACE_PATHS_MAX
+                and all(_is_text(path, core.PATH_MAX) for path in paths)):
+            problems.append(f"{p}.paths: must be at most {core.SURFACE_PATHS_MAX} paths of 1 "
+                            f"to {core.PATH_MAX} characters")
+        else:
+            found = next((_plain_problem(path) for path in paths if _plain_problem(path)), None)
+            if found:
+                problems.append(f"{p}.paths: {found}")
+            elif entry["status"] == "changed" and not paths:
+                problems.append(f"{p}.paths: is required for a changed surface")
+        if "why" in entry:
+            if not _is_text(entry["why"], core.SURFACE_WHY_MAX):
+                problems.append(f"{p}.why: must be a text of 1 to {core.SURFACE_WHY_MAX} "
+                                "characters")
+            elif _plain_problem(entry["why"]):
+                problems.append(f"{p}.why: {_plain_problem(entry['why'])}")
+        elif entry["status"] == "left-out":
+            problems.append(f"{p}.why: is required for a left-out surface")
+    return problems
+
+
 def _result_problems(result) -> list:
     """The result's shape, limits and plain texts (_plain_problem), and
     blocked going with its outcome. An unknown key is named cut to one short
@@ -1273,6 +1333,11 @@ def _result_problems(result) -> list:
         else:
             problems += [f"followUps[{n}]: {_plain_problem(u)}"
                          for n, u in enumerate(ups) if _plain_problem(u)]
+    if "surfaces" in result:
+        problems += _surfaces_problems(result["surfaces"])
+    if "docNotes" in result:
+        problems += _records_problems(result["docNotes"], "docNotes", core.DOC_NOTES_MAX,
+                                      {"file": core.PATH_MAX, "text": core.DOC_NOTE_MAX})
     if "blocked" in result:
         problems += [p.replace("blocked[0]", "blocked") for p in _records_problems(
             [result["blocked"]], "blocked", 1,
