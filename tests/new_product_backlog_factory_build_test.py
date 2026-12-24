@@ -1120,6 +1120,427 @@ class ImportsProblemTest(Project):
         self.assertTrue(build._under_protected("cafe\u0301", ["caf\u00e9/**"]))
 
 
+def edit_cfg(cfg, lines=None):
+    """`cfg` with stages.build.instructions set to `edit`, and the line
+    bound set when `lines` is given."""
+    cfg["stages"]["build"]["instructions"] = "edit"
+    if lines is not None:
+        cfg["stages"]["build"]["maxInstructionLines"] = lines
+    return cfg
+
+
+def moded_commit(root, parent, path, data, mode="100755"):
+    """A commit on `parent` in which `path` holds `data` (bytes) with the
+    file mode `mode`, made with git's plumbing. No branch moves."""
+    with tempfile.TemporaryDirectory() as folder:
+        env = dict(os.environ, GIT_INDEX_FILE=os.path.join(folder, "index"))
+        raw_git(root, "read-tree", parent, env=env)
+        done = subprocess.run(["git", "-C", str(root), "hash-object", "-w", "--stdin"],
+                              input=data, capture_output=True, env=env, timeout=60)
+        blob = done.stdout.decode().strip()
+        raw_git(root, "update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}", env=env)
+        tree = raw_git(root, "write-tree", env=env).strip()
+        return raw_git(root, "commit-tree", tree, "-p", parent, "-m", "a mode", env=env).strip()
+
+
+class InstructionEditsTest(Project):
+    """instruction_edits, on two commits of the main repository made with
+    git's plumbing (nothing is checked out, so two cases of one name can
+    sit in one tree)."""
+    LONG = "/".join(["d" * 96] * 3)                 # 290 characters
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = edit_cfg(self.cfg)
+        self.base = plumbed_commit(self.root, self.head(), files={
+            "CLAUDE.md": "# Rules\nOne.\nTwo.\n", "AGENTS.md": "# Agents\n",
+            "docs/CLAUDE.md": "# Docs\n", "docs/deep/AGENTS.md": "# Deep\n",
+            "lower/claude.md": "x\n", "upper/CLAUDE.MD": "x\n", "other/MY-CLAUDE.md": "x\n",
+            "CLAUDE.local.md": "x\n", "local/CLAUDE.local.md": "x\n",
+            ".claude/CLAUDE.md": "x\n", "pkg/.claude/AGENTS.md": "x\n",
+            ".github/AGENTS.md": "x\n", ".factory/CLAUDE.md": "x\n", "src/a.py": "a\n",
+            self.LONG + "/CLAUDE.md": "x\n", self.LONG + "d/CLAUDE.md": "x\n",
+        }, links={"linked/CLAUDE.md": "../README.md"})
+
+    def head_with(self, files=None, **kw):
+        return plumbed_commit(self.root, self.base, files=files, **kw)
+
+    def edits(self, head, changed=None, cfg=None):
+        if changed is None:
+            changed = fgit.changed(self.root, self.base, head)
+        return build.instruction_edits(self.root, self.base, head, changed,
+                                       self.cfg if cfg is None else cfg)
+
+    def statuses(self, head):
+        return sorted(entry["status"] for entry in fgit.changed(self.root, self.base, head))
+
+    def test_a_modified_file_of_either_name_at_any_depth_is_an_edit_with_gits_counts(self):
+        head = self.head_with({"CLAUDE.md": "# Rules\nOne.\nTwo, corrected.\nThree.\n",
+                               "AGENTS.md": "# Agents\nA fact.\n",
+                               "docs/CLAUDE.md": "", "docs/deep/AGENTS.md": "# Deeper\n",
+                               "src/a.py": "b\n"})
+        self.assertEqual(self.edits(head), [
+            {"file": "AGENTS.md", "added": 1, "deleted": 0},
+            {"file": "CLAUDE.md", "added": 2, "deleted": 1},
+            {"file": "docs/CLAUDE.md", "added": 0, "deleted": 1},
+            {"file": "docs/deep/AGENTS.md", "added": 1, "deleted": 1}])
+
+    def test_an_added_a_deleted_a_renamed_and_a_type_changed_file_is_no_edit(self):
+        for name, head, statuses in (
+                ("added", self.head_with({"new/CLAUDE.md": "# New\n"}), ["A"]),
+                ("deleted", self.head_with(remove=["AGENTS.md"]), ["D"]),
+                ("renamed", self.head_with({"moved/CLAUDE.md": "# Docs\n"},
+                                           remove=["docs/CLAUDE.md"]), ["R"]),
+                ("renamed onto another name",
+                 self.head_with({"docs/deep/AGENTS.md": "# Docs\n"},
+                                remove=["docs/CLAUDE.md"]), ["D", "M"]),
+                ("a file made a link", self.head_with(remove=["CLAUDE.md"],
+                                                      links={"CLAUDE.md": "README.md"}), ["T"]),
+                ("a link made a file", self.head_with({"linked/CLAUDE.md": "# Real\n"}), ["T"])):
+            with self.subTest(name=name):
+                self.assertEqual(self.statuses(head), statuses)
+                wanted = ([{"file": "docs/deep/AGENTS.md", "added": 1, "deleted": 1}]
+                          if name == "renamed onto another name" else [])
+                self.assertEqual(self.edits(head), wanted)
+
+    def test_neither_name_of_a_rename_or_a_copy_is_an_edit(self):
+        # git is asked with -M and reports no copy, so the entries are given by hand:
+        # the two files are regular and modified at both commits, and only the status
+        # and the other name say no.
+        head = self.head_with({"CLAUDE.md": "# Rules\nOne.\n", "docs/CLAUDE.md": "# Docs\nx\n"})
+        modified = [{"path": "CLAUDE.md", "status": "M", "old": None},
+                    {"path": "docs/CLAUDE.md", "status": "M", "old": None}]
+        self.assertEqual([e["file"] for e in self.edits(head, modified)],
+                         ["CLAUDE.md", "docs/CLAUDE.md"])
+        for status in ("C", "R"):
+            with self.subTest(status=status):
+                given = [{"path": "CLAUDE.md", "status": "M", "old": None},
+                         {"path": "docs/CLAUDE.md", "status": status, "old": "CLAUDE.md"}]
+                self.assertEqual(self.edits(head, given), [])
+        for status in ("A", "D", "T", "U", "X"):
+            with self.subTest(status=status):
+                given = [{"path": "CLAUDE.md", "status": status, "old": None}]
+                self.assertEqual(self.edits(head, given), [])
+
+    def test_another_case_another_name_and_a_local_file_are_no_edit(self):
+        for path in ("lower/claude.md", "upper/CLAUDE.MD", "other/MY-CLAUDE.md",
+                     "CLAUDE.local.md", "local/CLAUDE.local.md", "src/a.py"):
+            with self.subTest(path=path):
+                head = self.head_with({path: "changed\n"})
+                self.assertEqual(self.statuses(head), ["M"])
+                self.assertEqual(self.edits(head), [])
+
+    def test_a_pattern_that_stays_closed_wins_over_the_name(self):
+        # .claude/CLAUDE.md matches **/CLAUDE.md, which the mode opens, and .claude/**,
+        # which it does not: the closed pattern wins.
+        closed = build.still_closed(list(build.PROTECTED))
+        self.assertEqual(sorted(set(build.PROTECTED) - set(closed)),
+                         sorted(build.INSTRUCTION_OPENED))
+        for path in (".claude/CLAUDE.md", "pkg/.claude/AGENTS.md", ".github/AGENTS.md",
+                     ".factory/CLAUDE.md"):
+            with self.subTest(path=path):
+                self.assertTrue(build._protected(path, closed))
+                head = self.head_with({path: "changed\n"})
+                self.assertEqual(self.statuses(head), ["M"])
+                self.assertEqual(self.edits(head), [])
+        for path in ("CLAUDE.md", "docs/CLAUDE.md", "docs/deep/AGENTS.md"):
+            self.assertFalse(build._protected(path, closed), path)
+
+    def test_the_projects_own_protected_list_stays_closed(self):
+        head = self.head_with({"CLAUDE.md": "# Rules\n", "docs/CLAUDE.md": "# D\n",
+                               "AGENTS.md": "# A\n", "docs/deep/AGENTS.md": "# E\n"})
+        for own, wanted in ((["CLAUDE.md"], ["AGENTS.md", "docs/deep/AGENTS.md"]),
+                            (["docs/**"], ["AGENTS.md", "CLAUDE.md"]),
+                            (["docs/deep/**", 7], ["AGENTS.md", "CLAUDE.md",
+                                                   "docs/CLAUDE.md"])):
+            with self.subTest(own=own):
+                cfg = copy.deepcopy(self.cfg)
+                cfg["protected"] = own
+                self.assertEqual([e["file"] for e in self.edits(head, cfg=cfg)], wanted)
+        # still_closed keeps everything after PROTECTED, the same name included.
+        patterns = build.protected_patterns(dict(self.cfg, protected=["CLAUDE.md"]),
+                                            self.backlog, self.root)
+        self.assertEqual(build.still_closed(patterns)[-2:], ["docs/backlog/**", "CLAUDE.md"])
+
+    def test_a_link_at_the_base_or_at_the_head_is_no_edit(self):
+        retargeted = self.head_with(links={"linked/CLAUDE.md": "../AGENTS.md"})
+        self.assertEqual(self.statuses(retargeted), ["M"])      # a link at both
+        self.assertEqual(self.edits(retargeted), [])
+        for name, head in (("a link at the head", self.head_with(
+                remove=["CLAUDE.md"], links={"CLAUDE.md": "README.md"})),
+                ("a link at the base", self.head_with({"linked/CLAUDE.md": "# Real\n"}))):
+            with self.subTest(name=name):
+                # Even when the status is given as a modification, the modes say no.
+                path = "CLAUDE.md" if name.endswith("head") else "linked/CLAUDE.md"
+                given = [{"path": path, "status": "M", "old": None}]
+                self.assertEqual(self.edits(head, given), [])
+
+    def test_a_change_of_the_files_mode_is_no_edit(self):
+        with_edit = moded_commit(self.root, self.base, "CLAUDE.md", b"# Rules\nOne.\nMore.\n")
+        mode_only = moded_commit(self.root, self.base, "CLAUDE.md", b"# Rules\nOne.\nTwo.\n")
+        for head in (with_edit, mode_only):
+            self.assertEqual(self.statuses(head), ["M"])
+            self.assertEqual(self.edits(head), [])
+        # The same mode at both commits is an edit, 100755 too.
+        again = moded_commit(self.root, with_edit, "CLAUDE.md", b"# Rules\nOne.\nMost.\n")
+        changed = fgit.changed(self.root, with_edit, again)
+        self.assertEqual(build.instruction_edits(self.root, with_edit, again, changed, self.cfg),
+                         [{"file": "CLAUDE.md", "added": 1, "deleted": 1}])
+
+    def test_a_path_a_row_cannot_hold_is_no_edit(self):
+        fits, long = self.LONG + "/CLAUDE.md", self.LONG + "d/CLAUDE.md"
+        self.assertEqual((len(fits), len(long)), (core.PATH_MAX, core.PATH_MAX + 1))
+        head = self.head_with({fits: "y\n", long: "y\n"})
+        self.assertEqual(self.edits(head), [{"file": fits, "added": 1, "deleted": 1}])
+
+    def test_the_file_is_the_path_as_git_stores_it(self):
+        # A folder name in Unicode NFD stays in NFD: core compares `file` as written.
+        stored = "cafe\u0301/CLAUDE.md"
+        base = plumbed_commit(self.root, self.base, files={stored: "x\n"})
+        head = plumbed_commit(self.root, base, files={stored: "y\n"})
+        found = build.instruction_edits(self.root, base, head,
+                                        fgit.changed(self.root, base, head), self.cfg)
+        self.assertEqual(found, [{"file": stored, "added": 1, "deleted": 1}])
+        self.assertNotEqual(found[0]["file"], unicodedata.normalize("NFC", stored))
+
+    def test_the_mode_notes_allows_nothing(self):
+        head = self.head_with({"CLAUDE.md": "# Rules\n"})
+        notes = copy.deepcopy(self.cfg)
+        notes["stages"]["build"]["instructions"] = "notes"
+        missing = copy.deepcopy(self.cfg)
+        del missing["stages"]["build"]["instructions"]
+        with mock.patch.object(fgit, "mode_of", side_effect=AssertionError("asked")):
+            for cfg in (notes, missing, {}):
+                self.assertEqual(self.edits(head, cfg=cfg), [])
+        self.assertEqual(self.edits(head), [{"file": "CLAUDE.md", "added": 0, "deleted": 2}])
+
+    def test_what_git_cannot_answer_is_not_allowed(self):
+        head = self.head_with({"CLAUDE.md": "# Rules\n"})
+        changed = fgit.changed(self.root, self.base, head)
+        failing = fgit.GitError("other", "boom")
+        with mock.patch.object(fgit, "mode_of", side_effect=failing):
+            self.assertEqual(self.edits(head, changed), [])
+        with mock.patch.object(fgit, "line_counts", side_effect=failing):
+            self.assertEqual(self.edits(head, changed), [])
+        with mock.patch.object(fgit, "line_counts", return_value={}):
+            self.assertEqual(self.edits(head, changed), [])
+        gone = "0" * 40
+        self.assertEqual(build.instruction_edits(self.root, self.base, gone, changed, self.cfg), [])
+        self.assertEqual(build.instruction_edits(self.root, gone, head, changed, self.cfg), [])
+        for odd in ([{"path": "../CLAUDE.md", "status": "M", "old": None}],
+                    [{"path": "a\nb/CLAUDE.md", "status": "M", "old": None}],
+                    [{"path": 7, "status": "M", "old": None}], [{}]):
+            self.assertEqual(self.edits(head, odd), [])
+
+    def test_a_file_git_counts_as_binary_is_returned_without_counts(self):
+        head = self.head_with({"AGENTS.md": b"# Agents\n\x00\n", "CLAUDE.md": "# Rules\n"})
+        self.assertEqual(self.edits(head), [
+            {"file": "AGENTS.md", "added": None, "deleted": None},
+            {"file": "CLAUDE.md", "added": 0, "deleted": 2}])
+
+    def test_without_edits_leaves_the_other_entries_as_they_were(self):
+        changed = [{"path": "CLAUDE.md", "status": "M", "old": None},
+                   {"path": "src/a.py", "status": "M", "old": None},
+                   {"path": "docs/x.md", "status": "R", "old": "AGENTS.md"}]
+        edits = [{"file": "CLAUDE.md", "added": 1, "deleted": 0},
+                 {"file": "AGENTS.md", "added": 1, "deleted": 0}]
+        self.assertEqual(build.without_edits(changed, edits), changed[1:])
+        self.assertEqual(build.without_edits(changed, []), changed)
+        self.assertIsNot(build.without_edits(changed, []), changed)
+
+    def test_instruction_named_is_the_wider_folded_test(self):
+        for path in ("CLAUDE.md", "docs/claude.md", "x/CLAUDE.MD", "AGENTS.md", "a/b/agents.md",
+                     "CLAUDE.local.md", "x/claude.LOCAL.md", "sub/AGENT\u017f.md",
+                     ".claude/CLAUDE.md"):
+            self.assertTrue(build.instruction_named(path), path)
+            self.assertTrue(build.starts_chain(path), path)
+        for path in ("README.md", "CLAUDE.md/x.py", "docs/MY-CLAUDE.md", "CLAUDE.md.bak",
+                     ".claude/rules/r.md", "", None, 7):
+            self.assertFalse(build.instruction_named(path), path)
+
+    def test_a_note_is_still_kept_by_the_same_rule(self):
+        notes = [{"file": path, "text": "t"} for path in (
+            "CLAUDE.md", "docs/deep/AGENTS.md", "lower/claude.md", "linked/CLAUDE.md",
+            "gone/CLAUDE.md", "../CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md")]
+        kept, dropped = build.kept_doc_notes({"docNotes": notes}, self.root, self.base)
+        self.assertEqual([n["file"] for n in kept],
+                         ["CLAUDE.md", "docs/deep/AGENTS.md", ".claude/CLAUDE.md"])
+        self.assertEqual(dropped, 5)
+
+
+class InstructionBoundsTest(Project):
+    """instruction_problems: each bound at its limit and one past it."""
+    RULES = "".join(f"Rule {n}.\n" for n in range(1, 61))
+    AGENTS = "# Agents\nSee @docs/rules.md and @docs/more.md\n"
+    MANY = [f"d{n:02}/CLAUDE.md" for n in range(11)]
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = edit_cfg(self.cfg)
+        files = {"CLAUDE.md": self.RULES, "AGENTS.md": self.AGENTS, "docs/rules.md": "r\n",
+                 "docs/more.md": "m\n", "old/CLAUDE.md": "Kept.\nHidden\u200b here.\n"}
+        files.update({path: "# Here\n" for path in self.MANY})
+        self.base = plumbed_commit(self.root, self.head(), files=files)
+
+    def problems(self, files, cfg=None):
+        head = plumbed_commit(self.root, self.base, files=files)
+        cfg = self.cfg if cfg is None else cfg
+        edits = build.instruction_edits(self.root, self.base, head,
+                                        fgit.changed(self.root, self.base, head), cfg)
+        self.assertEqual(sorted(e["file"] for e in edits), sorted(files))
+        return build.instruction_problems(self.root, self.base, head, edits, cfg)
+
+    def rules(self, removed=0, added=()):
+        """CLAUDE.md without its first `removed` lines and with `added` at its end."""
+        lines = self.RULES.splitlines(keepends=True)[removed:]
+        return "".join(lines) + "".join(line + "\n" for line in added)
+
+    def test_no_edit_is_no_problem_and_asks_git_nothing(self):
+        with mock.patch.object(fgit, "show", side_effect=AssertionError("asked")), \
+                mock.patch.object(fgit, "changed_lines_cut", side_effect=AssertionError("asked")):
+            self.assertEqual(build.instruction_problems(self.root, self.base, self.base, [],
+                                                        self.cfg), [])
+
+    def test_the_lines_at_the_bound_pass_and_one_more_is_refused(self):
+        cfg = edit_cfg(copy.deepcopy(self.cfg), lines=5)
+        at_bound = {"CLAUDE.md": self.rules(2, ["A.", "B.", "C."])}
+        self.assertEqual(self.problems(at_bound, cfg), [])
+        past = dict(at_bound, **{"AGENTS.md": self.AGENTS + "A fact.\n"})
+        self.assertEqual(self.problems(past, cfg), [
+            "the change adds and removes 6 lines of instruction files, and "
+            "stages.build.maxInstructionLines allows 5: AGENTS.md (+1, -0), CLAUDE.md (+3, -2)"])
+        # The default bound is the config's 40.
+        self.assertEqual(self.cfg["stages"]["build"]["maxInstructionLines"], 40)
+        self.assertEqual(self.problems({"CLAUDE.md": self.rules(20, ["x"] * 20)}), [])
+        self.assertEqual(len(self.problems({"CLAUDE.md": self.rules(20, ["x"] * 21)})), 1)
+
+    def test_a_config_without_the_bound_fails_closed(self):
+        for value in (None, True, "40", 4.0):
+            cfg = edit_cfg(copy.deepcopy(self.cfg))
+            cfg["stages"]["build"]["maxInstructionLines"] = value
+            self.assertEqual(self.problems({"CLAUDE.md": self.rules(0, ["A."])}, cfg),
+                             [build.INSTRUCTIONS_NO_BOUND], value)
+        cfg = edit_cfg(copy.deepcopy(self.cfg))
+        del cfg["stages"]["build"]["maxInstructionLines"]
+        self.assertEqual(self.problems({"CLAUDE.md": self.rules(0, ["A."])}, cfg),
+                         ["stages.build.maxInstructionLines is not a whole number, so the size "
+                          "of the instruction edit cannot be checked"])
+
+    def test_the_added_characters_at_the_bound_pass_and_one_more_is_refused(self):
+        self.assertEqual(core.INSTRUCTION_CHARS_MAX, 4000)
+        self.assertEqual(self.problems({"CLAUDE.md": self.rules(0, ["x" * 4000])}), [])
+        self.assertEqual(self.problems({"CLAUDE.md": self.rules(0, ["x" * 4001])}), [
+            "the lines the change adds to instruction files hold 4001 characters together, and "
+            "a build may add at most 4000: CLAUDE.md"])
+        # Together, over the files; a deleted line counts for nothing.
+        both = {"CLAUDE.md": self.rules(30, ["x" * 2000]), "AGENTS.md": self.AGENTS + "y" * 2000}
+        self.assertEqual(self.problems(both), [])
+        both["AGENTS.md"] += "y"
+        self.assertEqual(self.problems(both), [
+            "the lines the change adds to instruction files hold 4001 characters together, and "
+            "a build may add at most 4000: AGENTS.md, CLAUDE.md"])
+
+    def test_ten_files_pass_and_eleven_are_refused_before_anything_is_read(self):
+        self.assertEqual(core.INSTRUCTION_FILES_MAX, 10)
+        self.assertEqual(self.problems({path: "# Here\nA fact.\n" for path in self.MANY[:10]}),
+                         [])
+        with mock.patch.object(fgit, "show", side_effect=AssertionError("asked")):
+            found = self.problems({path: "# Here\nA fact.\n" for path in self.MANY})
+        self.assertEqual(found, [
+            "the change edits 11 instruction files, and a build may edit at most 10: "
+            "d00/CLAUDE.md, d01/CLAUDE.md, d02/CLAUDE.md, d03/CLAUDE.md, d04/CLAUDE.md "
+            "and 6 more"])
+
+    def test_an_import_may_stay_move_or_go_but_none_may_be_added(self):
+        for text in (self.AGENTS + "A fact.\n",                          # unchanged
+                     "# Agents\nSee @docs/rules.md\n",                   # one removed
+                     "# Agents\n",                                       # both removed
+                     "# Agents\n@docs/more.md\nAnd @docs/rules.md too.\n"):   # moved
+            with self.subTest(text=text):
+                self.assertEqual(self.problems({"AGENTS.md": text}), [])
+        refusal = ("AGENTS.md: the change adds an @ import, and a build may add none to an "
+                   "instruction file: ")
+        for line, named in (("Also @docs/other.md", "@docs/other.md"),
+                            ("Also @~/.netrc", "@~/.netrc"),
+                            ("Also @../outside.md", "@../outside.md"),
+                            ("Ask me@example.com", "@example.com"),
+                            ("Use @pytest.fixture here.", "@pytest.fixture"),
+                            ("@a.md and @a.md and @b.md", "@a.md, @b.md"),
+                            # The same file with a full stop after it reads as another
+                            # path too (docs/more.md.), which the base's file never named.
+                            ("Again @docs/more.md.", "@docs/more.md.")):
+            with self.subTest(line=line):
+                self.assertEqual(self.problems({"AGENTS.md": self.AGENTS + line + "\n"}),
+                                 [refusal + named])
+
+    def test_each_kind_of_character_nobody_can_see_is_refused_by_name(self):
+        for bad, what in (("\x1b[31m", "a control character (U+001B)"),
+                          ("\x08", "a control character (U+0008)"),
+                          ("a\rb", "a control character (U+000D)"),
+                          ("\x85", "a control character (U+0085)"),
+                          ("\u200b", "a format character (U+200B)"),
+                          ("\u202e", "a format character (U+202E)"),
+                          ("a\ufeffb", "a format character (U+FEFF)"),
+                          ("\U000e0041", "a format character (U+E0041)"),
+                          ("\ue000", "a private-use character (U+E000)"),
+                          ("\U000f0000", "a private-use character (U+F0000)"),
+                          ("\u2028", "a line separator (U+2028)"),
+                          ("\u2029", "a paragraph separator (U+2029)")):
+            with self.subTest(what=what):
+                text = self.rules(0, ["Seen.", "Not " + bad + " seen.", "\x1b too."])
+                self.assertEqual(self.problems({"CLAUDE.md": text}), [
+                    f"CLAUDE.md: added line 2 holds {what}, which a reader of the pull "
+                    "request cannot see"])
+        # A lone surrogate cannot be written as UTF-8: its bytes are not UTF-8 text.
+        raw = self.RULES.encode() + b"A \xed\xa0\x80 here.\n"
+        self.assertEqual(self.problems({"CLAUDE.md": raw}), [
+            "CLAUDE.md: added line 1 holds bytes that are not UTF-8 text (U+FFFD), which a "
+            "reader of the pull request cannot see"])
+        self.assertEqual(build._unseen("a\ud800b"), "a lone surrogate (U+D800)")
+
+    def test_a_tab_a_joiner_a_fence_and_a_removed_bad_line_pass(self):
+        fine = ["\tindented with a tab", "a\u200db and c\u200cd", "```bash", "make test", "```",
+                "caf\u00e9 \U0001f600", "ends with a return\r"]
+        self.assertEqual(self.problems({"CLAUDE.md": self.rules(0, fine)}), [])
+        for line in fine:
+            self.assertIsNone(build._unseen(line.rstrip("\r")), line)
+        # A bad character on a line the change removes is not the change's.
+        self.assertEqual(self.problems({"old/CLAUDE.md": "Kept.\n"}), [])
+        # One the change leaves in place is not judged either: only added lines are.
+        self.assertEqual(self.problems({"old/CLAUDE.md": "Kept, and more.\nHidden\u200b here.\n"}),
+                         [])
+
+    def test_a_binary_file_is_refused_by_name_and_the_rest_is_still_checked(self):
+        cfg = edit_cfg(copy.deepcopy(self.cfg), lines=1)
+        found = self.problems({"AGENTS.md": self.AGENTS.encode() + b"\x00\n",
+                               "CLAUDE.md": self.rules(0, ["A.", "B @new.md"])}, cfg)
+        self.assertEqual(found, [
+            "AGENTS.md: git counts the file as binary, and a build may edit an instruction file "
+            "only as text",
+            "the change adds and removes 2 lines of instruction files, and "
+            "stages.build.maxInstructionLines allows 1: CLAUDE.md (+2, -0)",
+            "CLAUDE.md: the change adds an @ import, and a build may add none to an "
+            "instruction file: @new.md"])
+
+    def test_a_file_that_cannot_be_read_is_a_problem(self):
+        edit = {"CLAUDE.md": self.rules(0, ["A."])}
+        with mock.patch.object(build, "IMPORT_READ_MAX", len(self.RULES)):
+            self.assertEqual(self.problems(edit), [
+                f"CLAUDE.md: the file could not be read at the head (it is larger than "
+                f"{len(self.RULES)} bytes, or git could not show it), so its edit cannot be "
+                "checked"])
+        with mock.patch.object(fgit, "show", side_effect=fgit.GitError("other", "boom")):
+            self.assertIn("could not be read at the base", self.problems(edit)[0])
+        with mock.patch.object(fgit, "changed_lines_cut",
+                               side_effect=fgit.GitError("other", "boom")):
+            self.assertEqual(self.problems(edit),
+                             ["CLAUDE.md: git could not show the lines of the edit: boom"])
+        with mock.patch.object(fgit, "changed_lines_cut", return_value=(["+x"], True)):
+            self.assertEqual(self.problems(edit), [
+                "CLAUDE.md: git could not show the lines of the edit: more than 2000 changed "
+                "lines"])
+
+
 class VersionChangesTest(Project):
     def test_a_version_line_in_a_manifest_and_any_change_of_a_version_file(self):
         base = self.publish({"package.json": '{\n  "name": "x",\n  "version": "1.0.0"\n}\n',

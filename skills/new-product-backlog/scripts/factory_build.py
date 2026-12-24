@@ -2791,6 +2791,24 @@ def _surface_problems(result, changed, method) -> list:
     return problems
 
 
+def _note_file_mode(root, commit, path):
+    """The mode of `path` at `commit` when it is a file a note may name and
+    a build in the mode `edit` may edit: a path inside the repository
+    (factory_git.check_path) that ends in exactly CLAUDE.md or AGENTS.md
+    (DOC_NOTE_FILES, no fold: another case is another name to git) at which
+    `commit` holds a regular file (DOC_NOTE_MODES: not a folder, not a
+    link; factory_git.mode_of, by path). Else None, also for anything git
+    cannot answer."""
+    try:
+        fgit.check_path(path)
+        if posixpath.basename(path) not in DOC_NOTE_FILES:
+            return None
+        mode = fgit.mode_of(root, commit, path)
+    except (ValueError, fgit.GitError):
+        return None
+    return mode if mode in DOC_NOTE_MODES else None
+
+
 def kept_doc_notes(result, root, base) -> tuple:
     """Which of a result's docNotes are kept, as (kept, dropped): a note is
     kept when its path, a path inside the repository (factory_git.check_path),
@@ -2803,16 +2821,253 @@ def kept_doc_notes(result, root, base) -> tuple:
     kept = []
     notes = result.get("docNotes") or []
     for note in notes:
-        path = note["file"]
-        try:
-            fgit.check_path(path)
-            there = (posixpath.basename(path) in DOC_NOTE_FILES
-                     and fgit.mode_of(root, base, path) in DOC_NOTE_MODES)
-        except (ValueError, fgit.GitError):
-            there = False
-        if there:
+        if _note_file_mode(root, base, note["file"]) is not None:
             kept.append(copy.deepcopy(note))
     return kept, len(notes) - len(kept)
+
+
+# ------------------------------------------------ the instruction edits ----
+
+# What the mode `edit` (stages.build.instructions) opens of PROTECTED: the
+# two names a note may name (DOC_NOTE_FILES), at any depth. Every other
+# pattern stays closed, so a CLAUDE.md under .claude, .github or .factory is
+# protected in both modes.
+INSTRUCTION_OPENED = ("CLAUDE.md", "**/CLAUDE.md", "AGENTS.md", "**/AGENTS.md")
+# What an added line of an instruction file may not hold, by Unicode
+# category: a reader of the pull request cannot see it, and an agent would
+# read it. A tab passes, and so do the two joiners a plain line may hold
+# (factory_stages.JOINERS). A code fence passes too, which a result's text
+# may not hold (factory_stages.plain_line_problem): an instruction file
+# shows its commands in fenced blocks.
+INSTRUCTION_UNSEEN = {"Cc": "a control character", "Cf": "a format character",
+                      "Co": "a private-use character", "Zl": "a line separator",
+                      "Zp": "a paragraph separator", "Cs": "a lone surrogate"}
+NOT_UTF8 = "bytes that are not UTF-8 text (U+FFFD)"
+INSTRUCTIONS_TOO_MANY = ("the change edits {n} instruction files, and a build may edit at most "
+                         "{most}: {names}")
+INSTRUCTION_BINARY = ("{file}: git counts the file as binary, and a build may edit an "
+                      "instruction file only as text")
+INSTRUCTIONS_NO_BOUND = ("stages.build.maxInstructionLines is not a whole number, so the size "
+                         "of the instruction edit cannot be checked")
+INSTRUCTIONS_TOO_LONG = ("the change adds and removes {n} lines of instruction files, and "
+                         "stages.build.maxInstructionLines allows {most}: {names}")
+INSTRUCTIONS_TOO_MANY_CHARS = ("the lines the change adds to instruction files hold {n} "
+                               "characters together, and a build may add at most {most}: {names}")
+INSTRUCTION_UNREAD = ("{file}: the file could not be read at the {side} (it is larger than "
+                      "{most} bytes, or git could not show it), so its edit cannot be checked")
+INSTRUCTION_IMPORT = ("{file}: the change adds an @ import, and a build may add none to an "
+                      "instruction file: {names}")
+INSTRUCTION_NOT_PLAIN = ("{file}: added line {n} holds {what}, which a reader of the pull "
+                         "request cannot see")
+INSTRUCTION_LINES_UNREAD = "{file}: git could not show the lines of the edit: {why}"
+
+
+def instruction_named(path) -> bool:
+    """Whether the last segment of `path` folds (factory_store.fold_name) to
+    one of INSTRUCTION_NAMES: a file Claude Code loads as instructions by
+    its name, in any folder, in any case and Unicode form. Wider than what
+    a build may edit (instruction_edits) on purpose: the review puts back
+    every file it would load."""
+    if not isinstance(path, str) or not path:
+        return False
+    return _fold(path).split("/")[-1] in {_fold(name) for name in INSTRUCTION_NAMES}
+
+
+def still_closed(patterns) -> list:
+    """`patterns` (protected_patterns' list, which starts with PROTECTED)
+    without what the mode `edit` opens: PROTECTED's own INSTRUCTION_OPENED
+    entries. What comes after PROTECTED (the backlog's folder, the project's
+    own `protected` list) stays whole, so a project that writes CLAUDE.md
+    into its own list keeps it closed."""
+    return [pattern for n, pattern in enumerate(patterns)
+            if n >= len(PROTECTED) or pattern not in INSTRUCTION_OPENED]
+
+
+def instruction_edits(root, base, head, changed, cfg) -> list:
+    """The allowed instruction edits among `changed` (factory_git.changed's
+    list for `base` to `head`), each {"file", "added", "deleted"}: the path
+    as git stores it and git's two counts (factory_git.line_counts), sorted
+    by `file`. The one place that decides it: the build's validate, its
+    record, the review's prepare and the pull request all ask here.
+
+    A changed path is an allowed edit when all of these hold, each read
+    from git in the main repository, never from a copy:
+
+    - the mode is `edit` (factory_store.instruction_mode);
+    - git's status for it is a modification: not added, not deleted, not a
+      change of type, and neither name of a rename or a copy;
+    - it ends in exactly CLAUDE.md or AGENTS.md, and `base` and `head` both
+      hold a regular file there, with the same mode (_note_file_mode);
+    - no pattern that stays closed matches it (still_closed of PROTECTED and
+      the config's own `protected` list): .claude/CLAUDE.md is under
+      .claude/**, which the mode does not open;
+    - it is at most core.PATH_MAX characters, so a row can hold it.
+
+    A file git counts as binary is returned with both counts None, so that
+    instruction_problems refuses it by name. Never raises: a path git cannot
+    answer about is not allowed, and when git cannot count the lines nothing
+    is. Two git calls for each path that passes the tests on its text, and
+    one for the counts: a base holds at most IMPORT_FILES_MAX instruction
+    files (base_imports_problem refuses more before a build starts)."""
+    if store.instruction_mode(cfg) != "edit":
+        return []
+    try:
+        closed = still_closed(list(PROTECTED) + list(cfg.get("protected") or []))
+        other_names = {entry.get("old") for entry in changed if entry.get("old")}
+        found = []
+        for entry in changed:
+            path = entry.get("path")
+            if (entry.get("status") != "M" or entry.get("old") or not isinstance(path, str)
+                    or path in other_names or len(path) > core.PATH_MAX
+                    or _protected(path, closed)):
+                continue
+            mode = _note_file_mode(root, base, path)
+            if mode is not None and _note_file_mode(root, head, path) == mode:
+                found.append(path)
+        counts = fgit.line_counts(root, base, head) if found else {}
+    except (fgit.GitError, ValueError, TypeError, AttributeError):
+        return []
+    edits = []
+    for path in sorted(found):
+        if path in counts:
+            added, deleted = counts[path] or (None, None)
+            edits.append({"file": path, "added": added, "deleted": deleted})
+    return edits
+
+
+def without_edits(changed, edits) -> list:
+    """`changed` (factory_git.changed's list) without the entries whose
+    path is an allowed instruction edit's file (instruction_edits)."""
+    files = {edit["file"] for edit in edits}
+    return [entry for entry in changed if entry["path"] not in files]
+
+
+def _import_tokens(text) -> list:
+    """Each @ token of `text` as imports_problem's parser takes it (_IMPORT),
+    with its readings (_readings), in order: [(token, [reading])]. Nothing
+    is left out for where it leads, so a token for the home folder or for a
+    path outside the repository counts too."""
+    return [(match.group(1), _readings(match.group(1))) for match in _IMPORT.finditer(text)]
+
+
+def _unseen(line):
+    """What `line` holds that a reader of the pull request cannot see, in
+    words with the character's number, or None: the first character of a
+    category in INSTRUCTION_UNSEEN (a tab and the two joiners pass), or
+    U+FFFD, which is what git's output holds where the file's bytes are not
+    UTF-8 (a lone surrogate written to a file is such bytes)."""
+    for char in line:
+        if char == "\t" or char in stages.JOINERS:
+            continue
+        if char == "\ufffd":
+            return NOT_UTF8
+        what = INSTRUCTION_UNSEEN.get(unicodedata.category(char))
+        if what is not None:
+            return f"{what} (U+{ord(char):04X})"
+    return None
+
+
+def _instruction_text(root, commit, path):
+    """The text of the instruction file `path` at `commit` as the import
+    reader reads it (UTF-8, a byte that is not replaced, a byte-order mark
+    dropped), or None when it is larger than IMPORT_READ_MAX bytes or git
+    cannot show it."""
+    try:
+        data = fgit.show(root, commit, path, IMPORT_READ_MAX)
+    except (fgit.GitError, ValueError):
+        return None
+    if data is None:
+        return None
+    text = data.decode("utf-8", "replace")
+    return text[1:] if text.startswith("\ufeff") else text
+
+
+def _edit_problems(root, base, head, path) -> tuple:
+    """(problems, characters) for one allowed edit that git counts as text:
+    its file read at both commits (INSTRUCTION_UNREAD), no @ token at the
+    head with a reading the base's tokens do not give (INSTRUCTION_IMPORT),
+    and no added line with something unseen (INSTRUCTION_NOT_PLAIN, the
+    first such line). `characters` is how many the added lines hold,
+    without their line ends. The lines come from git by path
+    (factory_git.changed_lines_cut)."""
+    shown = store.one_line(path, 200)
+    texts = {}
+    for side, commit in (("base", base), ("head", head)):
+        texts[side] = _instruction_text(root, commit, path)
+        if texts[side] is None:
+            return [INSTRUCTION_UNREAD.format(file=shown, side=side, most=IMPORT_READ_MAX)], 0
+    problems = []
+    known = {reading for _token, readings in _import_tokens(texts["base"])
+             for reading in readings}
+    new = []
+    for token, readings in _import_tokens(texts["head"]):
+        if any(reading not in known for reading in readings) and "@" + token not in new:
+            new.append("@" + token)
+    if new:
+        problems.append(INSTRUCTION_IMPORT.format(file=shown, names=_named(new)))
+    try:
+        lines, cut = fgit.changed_lines_cut(root, base, head, path)
+    except (fgit.GitError, ValueError) as e:
+        why = (e.text or e.kind) if isinstance(e, fgit.GitError) else _one_line(e)
+        return problems + [INSTRUCTION_LINES_UNREAD.format(file=shown, why=why)], 0
+    if cut:
+        return problems + [INSTRUCTION_LINES_UNREAD.format(
+            file=shown, why=f"more than {fgit.CHANGED_LINES_MAX} changed lines")], 0
+    added = [line[1:] for line in lines if line.startswith("+")]
+    for n, line in enumerate(added, 1):
+        what = _unseen(line)
+        if what is not None:
+            problems.append(INSTRUCTION_NOT_PLAIN.format(file=shown, n=n, what=what))
+            break
+    return problems, sum(len(line) for line in added)
+
+
+def instruction_problems(root, base, head, edits, cfg) -> list:
+    """The sentences for the bounds the allowed instruction edits `edits`
+    (instruction_edits' list) break, each naming the file and the bound; []
+    when all hold or there is no edit. In this order:
+
+    - more than core.INSTRUCTION_FILES_MAX files (alone: nothing more is
+      read);
+    - a file git counts as binary (its counts are None);
+    - the added and deleted lines of the others together, by git's numstat,
+      above stages.build.maxInstructionLines (a config without that whole
+      number is a problem too: it fails closed);
+    - the added lines together above core.INSTRUCTION_CHARS_MAX characters
+      (a line count alone does not bound a paragraph kept on one line);
+    - then for each file (_edit_problems): an @ import the base's file does
+      not hold, and an added line with a character nobody can see.
+
+    Never raises: what git cannot answer is a problem."""
+    if not edits:
+        return []
+    names = [edit["file"] for edit in edits]
+    if len(edits) > core.INSTRUCTION_FILES_MAX:
+        return [INSTRUCTIONS_TOO_MANY.format(n=len(edits), most=core.INSTRUCTION_FILES_MAX,
+                                             names=_named(names))]
+    text = [edit for edit in edits if _whole(edit["added"]) and _whole(edit["deleted"])]
+    problems = [INSTRUCTION_BINARY.format(file=store.one_line(edit["file"], 200))
+                for edit in edits if edit not in text]
+    try:
+        most = cfg["stages"]["build"]["maxInstructionLines"]
+    except (KeyError, TypeError):
+        most = None
+    counted = [f"{edit['file']} (+{edit['added']}, -{edit['deleted']})" for edit in text]
+    total = sum(edit["added"] + edit["deleted"] for edit in text)
+    if not _whole(most):
+        problems.append(INSTRUCTIONS_NO_BOUND)
+    elif total > most:
+        problems.append(INSTRUCTIONS_TOO_LONG.format(n=total, most=most, names=_named(counted)))
+    later, characters = [], 0
+    for edit in text:
+        found, held = _edit_problems(root, base, head, edit["file"])
+        later += found
+        characters += held
+    if characters > core.INSTRUCTION_CHARS_MAX:
+        problems.append(INSTRUCTIONS_TOO_MANY_CHARS.format(
+            n=characters, most=core.INSTRUCTION_CHARS_MAX,
+            names=_named([edit["file"] for edit in text])))
+    return problems + later
 
 
 PAPERS = ("spec.md", "plan.md")
