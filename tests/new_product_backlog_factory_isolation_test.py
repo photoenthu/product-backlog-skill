@@ -11,7 +11,10 @@ the launcher's commits touch is one the factory owns, and the only ref the
 launcher pushes is the item's factory/ branch. A second walk takes the same
 item through a full build (the fake runner plays the four roles), verify,
 review, the pull request with its note for the instruction file, and the
-merge.
+merge. A third walk switches stages.build.instructions to `edit`: the build
+edits CLAUDE.md beside its code change, the review runs in a checkout that
+holds the base's CLAUDE.md and is shown the edit in its diff, the pull
+request names the file, and local main is brought up with the edit.
 
 A fake runner answers every run; no real run is ever started, gh is a fake
 (BACKLOG_FACTORY_GH_BINARY), the remote is a local bare repository whose
@@ -48,6 +51,7 @@ import core  # noqa: E402
 import factory  # noqa: E402
 import factory_build as build  # noqa: E402
 import factory_decisions as decisions  # noqa: E402
+import factory_events as events  # noqa: E402
 import factory_git as fgit  # noqa: E402
 import factory_intake as intake  # noqa: E402
 import factory_machine as machine  # noqa: E402
@@ -128,6 +132,11 @@ def full_surfaces():
     return out
 
 
+# The third walk: the project's instruction file at the base, and the line a
+# build adds to it beside its code change.
+BASE_NOTES = "# Notes for agents\n\nThe app starts in src/app.py.\n"
+EDIT_LINE = "The chart's colours live in src/chart.py.\n"
+
 SLUG = "o/r"
 OTHER_COMMIT = "the other session's own commit"
 URL = "https://github.com/o/r/pull/5"
@@ -157,6 +166,8 @@ class FullDayIsolationTest(unittest.TestCase):
         self.git("config", "user.name", "Factory Test")
         self.git("config", "commit.gpgsign", "false")
         self.runs = []
+        self.edit_instructions = False      # the third walk: the build edits CLAUDE.md too
+        self.review_saw = None              # what that walk's review run found in its checkout
         core.init(self.path)
         data = core.load(self.path)
         for name, priority in (("Export the report", "high"), ("Fix the chart colours", "critical")):
@@ -215,6 +226,8 @@ class FullDayIsolationTest(unittest.TestCase):
             return self.build_run(spec)
         if spec.get("tools") == build.TOOLS_FULL:
             return self.full_build_run(spec)
+        if self.edit_instructions and spec.get("jsonSchema") is review.REVIEW_SCHEMA:
+            return self.review_run(spec)
         return good(copy.deepcopy(RESULTS.get(id(spec["jsonSchema"]), TRIAGE)))
 
     def build_run(self, spec):
@@ -224,7 +237,14 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertFalse(str(repo).startswith(str(self.root)), repo)
         env = dict(os.environ, **spec["extraEnv"])
         (repo / "src" / "chart.py").write_text("COLOURS = ('red', 'blue')\n")
-        for args in (("add", "--", "src/chart.py"), ("commit", "-q", "-m", "chart colours")):
+        paths = ["src/chart.py"]
+        if self.edit_instructions:
+            # The build keeps the instruction file true: one fact, added to
+            # the file the base already holds.
+            with (repo / "CLAUDE.md").open("a", encoding="utf-8") as notes:
+                notes.write(EDIT_LINE)
+            paths.append("CLAUDE.md")
+        for args in (("add", "--", *paths), ("commit", "-q", "-m", "chart colours")):
             done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
                                   text=True, env=env, timeout=30)
             self.assertEqual(done.returncode, 0, done.stderr)
@@ -247,6 +267,19 @@ class FullDayIsolationTest(unittest.TestCase):
                                    "by_type": {role: PLAY.count(role) for role in set(PLAY)}})
         done["result"]["modelUsage"] = {"claude-sonnet-5-5": {"costUSD": 0.01}}
         return done
+
+    def review_run(self, spec):
+        """A review that passes and finds every added instruction line plain.
+        What its checkout held when the run started is kept for the test: the
+        instruction file a run there would load, a file of the change, the
+        diff it is shown and its input."""
+        checkout = Path(spec["cwd"])
+        self.review_saw = {
+            "notes": (checkout / "CLAUDE.md").read_text(encoding="utf-8"),
+            "chart": (checkout / "src" / "chart.py").read_text(encoding="utf-8"),
+            "diff": (checkout / review.DIFF_FILE).read_text(encoding="utf-8"),
+            "input": json.loads(Path(spec["inputCopy"]).read_text(encoding="utf-8"))}
+        return good(dict(copy.deepcopy(REVIEW), notPlain=[]))
 
     def tick(self, now):
         result = factory.tick(self.path, runner=self.runner, now=now)
@@ -739,6 +772,145 @@ class FullDayIsolationTest(unittest.TestCase):
 
         # Over the whole day: only owned paths, and one pushed ref.
         self.assert_owned(day_start, "over the whole day")
+        self.assertEqual(self.pushed_refs(), ["refs/heads/" + branch])
+        self.assertEqual(sorted(self.remote_refs()), ["refs/heads/" + branch, "refs/heads/main"])
+
+    @requires_sandbox
+    def test_an_item_whose_build_edits_claude_md_goes_through_to_merge(self):
+        # The project has an instruction file at the base. Committed by path:
+        # the other session's staged file stays staged.
+        (self.root / "CLAUDE.md").write_text(BASE_NOTES)
+        self.git("add", "--", "CLAUDE.md")
+        self.git("commit", "-q", "-m", "the project's instruction file", "--", "CLAUDE.md")
+        self.git("push", "-q", "origin", "main")
+        self.git("fetch", "-q", "origin")
+        self.assertEqual(self.other_session(), self.other)
+        day_start = self.git("rev-parse", "HEAD").strip()
+        now = self.walk_to_build()
+        base = self.git("rev-parse", "origin/main").strip()
+        hook = self.remote / "hooks" / "pre-receive"
+        hook.write_text(PRE_RECEIVE)
+        hook.chmod(0o755)
+        slug = mock.patch.object(fgit, "remote_slug", return_value=SLUG)
+        slug.start()
+        self.addCleanup(slug.stop)
+        log = planned_gh(self, {"pr list": [{"out": "[]"}, {"out": json.dumps(
+            [{"number": 5, "url": URL, "isCrossRepository": False}])}],
+            "pr create": {"out": URL + "\n"}}, self.path.parent)
+        # The operator switches build on and lets builds edit the instruction files.
+        cfg = store.load_config(self.path)
+        cfg["stages"]["build"].update(mode="on", instructions="edit")
+        cfg["stages"]["verify"]["commands"] = [{
+            "name": "chart", "run": "test -f src/chart.py && grep -q COLOURS src/chart.py",
+            "timeoutSeconds": 60}]
+        store.save_config(self.path, cfg)
+        self.edit_instructions = True
+
+        # Build: the fake run commits the new file and its line in CLAUDE.md.
+        # The edit is recorded with git's counts, and adds no class and no door.
+        now += timedelta(minutes=10)
+        self.assertEqual(self.exec_tick(now, "after the build")["result"], "ok")
+        record = self.row("BL-002")["build"]
+        self.assertEqual(self.stage_of("BL-002"), "verify")
+        edits = [{"file": "CLAUDE.md", "added": 1, "deleted": 0}]
+        self.assertEqual(record["instructions"], edits)
+        self.assertIsNone(record["door"])
+        self.assertEqual(record["classes"], build.change_classes(
+            [{"path": "src/chart.py", "status": "A", "old": None}], cfg))
+        self.assertEqual(json.loads(self.path.read_text())["schemaVersion"],
+                         core.INSTRUCTIONS_SCHEMA_VERSION)
+        built = [e for e in events.recent(self.path, 200) if e["type"] == "built"]
+        self.assertEqual(built[-1]["instructions"], edits)
+        branch = record["branch"]
+        self.assertEqual(sorted(self.git("diff", "--name-only", base, record["head"]).split()),
+                         ["CLAUDE.md", "src/chart.py"])
+        self.assertEqual(self.git("show", f"{record['head']}:CLAUDE.md"), BASE_NOTES + EDIT_LINE)
+        # The operator's own tree is as it was: the edit is only on the branch.
+        self.assertEqual((self.root / "CLAUDE.md").read_text(), BASE_NOTES)
+        self.assertFalse((self.root / "src" / "chart.py").exists())
+
+        # Verify, as for any build.
+        now += timedelta(minutes=10)
+        self.assertEqual(self.exec_tick(now, "after verify")["result"], "ok")
+        self.assertEqual(self.stage_of("BL-002"), "review")
+
+        # Review: the run's checkout holds the base's CLAUDE.md, so the
+        # reviewer never loads the build's line as an instruction. It reads
+        # the line in the diff, and its input names the edit.
+        now += timedelta(minutes=10)
+        self.assertEqual(self.exec_tick(now, "after the review")["result"], "ok")
+        self.assertEqual(self.stage_of("BL-002"), "merge")
+        saw = self.review_saw
+        self.assertEqual(saw["notes"], BASE_NOTES)
+        self.assertEqual(saw["chart"], "COLOURS = ('red', 'blue')\n")    # the rest is the head's
+        self.assertIn("CLAUDE.md", saw["diff"])
+        self.assertIn("\n+" + EDIT_LINE, saw["diff"])
+        self.assertEqual(saw["input"]["instructionEdits"], edits)
+        reviewed = self.row("BL-002")["reviewed"]
+        self.assertEqual(reviewed["verdict"], "pass")
+        self.assertNotIn("notPlain", reviewed)             # every added line was plain
+        self.assertEqual(self.pushed_refs(), [])
+
+        # The pull request names the file and its counts; the edit alone
+        # gives the operator no reason: no door, and nothing escalated.
+        now += timedelta(minutes=10)
+        self.exec_tick(now, "after the pull request was opened")
+        pr = self.row("BL-002")["pr"]
+        self.assertEqual((pr["state"], pr["number"], pr["head"]), ("open", 5, record["head"]))
+        for reason in ("door", "escalated"):
+            self.assertNotIn(reason, pr["why"])
+        created = [c for c in gh_calls(log) if c["key"] == "pr create"]
+        self.assertEqual(len(created), 1)
+        body = created[0]["stdin"]
+        self.assertIn("## Instruction files changed\n\n- CLAUDE.md: 1 line added, 0 removed\n",
+                      body)
+        self.assertNotIn("## Instruction lines to read", body)
+        [pull] = factory.status(self.path)["prs"]
+        self.assertEqual((pull["instructions"], pull["instructionWords"], pull["notPlain"]),
+                         (edits, ["changes CLAUDE.md (+1, -0)"], []))
+        self.assertEqual(self.pushed_refs(), ["refs/heads/" + branch])
+        self.assertEqual(self.remote_refs()["refs/heads/" + branch], record["head"])
+        self.assertEqual(self.remote_refs()["refs/heads/main"], base)
+
+        # The operator merges it on GitHub. The item is shipped and the event
+        # names the file. Git refuses to merge origin/main while the other
+        # session has a file staged, so the local CLAUDE.md is still the base's.
+        squash = self.merge_on_github(record["head"], base)
+        self.replan(log, {"pr view": self.view("MERGED", record["head"], base)})
+        before = self.git("rev-parse", "HEAD").strip()
+        now += timedelta(minutes=10)
+        self.exec_tick(now, "after the merge on GitHub")
+        item = core.get_item(core.load(self.path), "BL-002")
+        self.assertEqual((item["status"], item["factory"]["stage"]), ("shipped", "done"))
+        merged = [e for e in events.recent(self.path, 200) if e["type"] == "pr-merged"]
+        self.assertEqual([(e["item"], e["by"], e["instructions"]) for e in merged],
+                         [("BL-002", "operator", ["CLAUDE.md"])])
+        self.assertEqual(store.load_state(self.path)["mainBehind"]["by"], 1)
+        self.assertEqual((self.root / "CLAUDE.md").read_text(), BASE_NOTES)
+
+        # The other session commits what it had staged. The next tick merges
+        # origin/main into local main, and the edit arrives with it.
+        self.git("commit", "-q", "-m", OTHER_COMMIT)
+        self.other = self.other_session()
+        now += timedelta(minutes=10)
+        self.exec_tick(now, "after local main was brought up to date")
+        self.assertIsNone(store.load_state(self.path)["mainBehind"])
+        merges = self.git("rev-list", "--merges", f"{before}..HEAD").split()
+        self.assertEqual(len(merges), 1)
+        self.assertEqual((self.root / "CLAUDE.md").read_text(), BASE_NOTES + EDIT_LINE)
+        self.assertEqual((self.root / "src" / "chart.py").read_text(),
+                         "COLOURS = ('red', 'blue')\n")
+        owned = {Path(p).resolve().relative_to(self.root).as_posix()
+                 for p in prioritize.owned_paths(self.path)}
+        apart = set(self.git("diff", "--name-only", squash, "HEAD").split())
+        self.assertLessEqual(apart, owned | {"other_staged.txt"})
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all", "--",
+                                  *sorted(owned)), "")
+
+        # Over the whole day: the launcher's commits touched only owned
+        # paths (never CLAUDE.md), and the one ref it pushed is the branch.
+        self.assert_owned(day_start, "over the whole day")
+        self.assertNotIn("CLAUDE.md", self.touched(day_start))
         self.assertEqual(self.pushed_refs(), ["refs/heads/" + branch])
         self.assertEqual(sorted(self.remote_refs()), ["refs/heads/" + branch, "refs/heads/main"])
 
