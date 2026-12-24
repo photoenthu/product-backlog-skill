@@ -1796,6 +1796,45 @@ class AwayPullRequestCliTest(_Rows):
 class FactoryPrsCliTest(_Rows):
     """`factory prs <path> [--json]`: the pull requests and who merges each."""
 
+    NOTED = {"method": "full",
+             "docNotes": [{"file": "CLAUDE.md", "text": "The timeout has one owner."}],
+             "surfaces": [{"kind": "docs", "name": "the README", "status": "left-out",
+                           "why": "No page describes it yet."},
+                          {"kind": "tests", "name": "the suite", "status": "changed"}]}
+
+    def test_the_notes_are_listed_under_their_pull_request(self):
+        self.put("Add the guide", merge_object(
+            pr=open_record(who="operator", why=["review"]),
+            build=dict(build_record(C1, C2), **self.NOTED),
+            reviewed={"at": "2026-12-22T09:30:00Z", "run": "r-review", "head": C2,
+                      "model": "opus", "verdict": "escalate", "reason": "A person decides.",
+                      "unfinished": ["The value is shown on no screen."]}))
+        self.put("Fix the audit", merge_object(since="2026-12-22T09:59:00Z",
+                                               pr=open_record(number=6, url=PR_URL[:-1] + "6")))
+        lines = self.ok("prs").splitlines()
+        self.assertTrue(lines[0].startswith("BL-001  Add the guide  #5  you merge it"))
+        self.assertEqual(lines[1:4], [
+            "    to add to CLAUDE.md: The timeout has one owner.",
+            "    left out (docs, the README): No page describes it yet.",
+            "    unfinished: The value is shown on no screen."])
+        self.assertTrue(lines[4].startswith("BL-002  Fix the audit  #6  "))
+        shown = json.loads(self.ok("prs", "--json"))["prs"][0]
+        self.assertEqual(shown["docNotes"], self.NOTED["docNotes"])
+        self.assertEqual(shown["method"], "full")
+
+    def test_pull_notes_shows_every_text_on_one_line(self):
+        pull = {"docNotes": [{"file": "CLAUDE.md\x1b[2J", "text": "one\ntwo"}],
+                "leftOut": [{"kind": "docs", "name": "n\rm", "why": "w\x07"}],
+                "unfinished": ["u\u202ev"]}
+        lines = backlog._pull_notes(pull)
+        self.assertEqual(len(lines), 3)
+        for line in lines:
+            self.assertTrue(line.startswith("    "))
+            for bad in ("\x1b", "\n", "\r", "\x07", "\u202e"):
+                self.assertNotIn(bad, line)
+        self.assertEqual(backlog._pull_notes({}), [])
+        self.assertEqual(backlog._pull_notes({"docNotes": None, "leftOut": "x"}), [])
+
     def test_none(self):
         self.assertEqual(self.ok("prs").splitlines(), ["no pull requests"])
         shown = json.loads(self.ok("prs", "--json"))
@@ -2314,6 +2353,21 @@ class FactoryPrOpenCliTest(unittest.TestCase):
         event = factory_events.recent(self.path, 1)[0]
         self.assertEqual((event["type"], event["number"], event["by"]),
                          ("pr-opened", 5, "cli"))
+
+    def test_opening_lists_the_notes(self):
+        data = core.load(self.path)
+        obj = dict(core.get_item(data, "BL-001")["factory"])
+        obj["build"] = dict(obj["build"], **FactoryPrsCliTest.NOTED)
+        core.set_factory(data, "BL-001", obj)
+        core.save(self.path, data)
+        planned_gh(self, self.opening, self.path.parent)
+        with mock.patch.object(factory, "_commit"):
+            code, out, err = self.run_cli("--open")
+        self.assertEqual((code, err), (0, ""), err)
+        self.assertEqual(out.splitlines(), [
+            f"BL-001: pull request #5 opened: {PR_URL}",
+            "    to add to CLAUDE.md: The timeout has one owner.",
+            "    left out (docs, the README): No page describes it yet."])
 
     def test_a_gh_that_fails_takes_no_lock_and_writes_nothing(self):
         planned_gh(self, {"pr list": {"err": "HTTP 502: Bad Gateway\n", "code": 1}},

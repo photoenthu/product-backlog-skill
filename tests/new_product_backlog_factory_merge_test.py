@@ -123,6 +123,26 @@ def open_pr(head=C2, **over):
     return pr
 
 
+NOTES = [{"file": "CLAUDE.md", "text": "The timeout has one owner: config.py."},
+         {"file": "docs/AGENTS.md", "text": "Run the export test after a schema change."}]
+ROW_SURFACES = [{"kind": "config", "name": "the timeout", "status": "changed"},
+                {"kind": "docs", "name": "the README", "status": "left-out",
+                 "why": "No page describes it yet."},
+                {"kind": "profile", "name": "billing", "status": "left-out", "why": "Later."},
+                {"kind": "tests", "name": "the suite", "status": "not-impacted"}]
+
+
+def noted_item(**reviewed_over):
+    it = item()
+    it["factory"]["build"].update(method="full", docNotes=copy.deepcopy(NOTES),
+                                  surfaces=copy.deepcopy(ROW_SURFACES), reviewedLast=False,
+                                  replayed=True,
+                                  agents={"explorer": 1, "architect": 1, "implementer": 2,
+                                          "reviewer": 3})
+    it["factory"]["reviewed"].update(reviewed_over)
+    return it
+
+
 # ----------------------------------------------------------- path_class ----
 
 class PathClassTest(unittest.TestCase):
@@ -480,7 +500,8 @@ class SafeTest(unittest.TestCase):
         it["factory"]["build"]["summary"] = "Added the guide."
         text = merge.body(it)
         for heading in ("## Choices the build made", "## Decisions", "## Assumptions",
-                        "## Verification", "## Review", "## Flags", "## Left out on purpose"):
+                        "## Verification", "## Review", "## Flags", "## For you to add",
+                        "## Left out on purpose"):
             self.assertIn(heading, text)
         self.assertTrue(text.startswith("Summary: Added the guide."))
         self.assertTrue(text.endswith("Built by the backlog factory from BL-001."))
@@ -491,6 +512,70 @@ class SafeTest(unittest.TestCase):
         self.assertIn("one-way door", text)
         self.assertIn("changes existing tests", text)
         self.assertIn("binary file", text)              # the withheld reason
+
+    def test_the_notes_are_in_the_body(self):
+        text = merge.body(noted_item(verdict="escalate",
+                                     unfinished=["The value is shown on no screen."]))
+        self.assertIn("## For you to add\n\n"
+                      "- CLAUDE.md: The timeout has one owner: config.py.\n"
+                      "- docs/AGENTS.md: Run the export test after a schema change.\n", text)
+        self.assertIn("## Left out on purpose\n\n- Link it from the README.\n"
+                      "- docs, the README: No page describes it yet.\n"
+                      "- profile, billing: Later.\n", text)
+        self.assertIn("Unfinished, by the review:\n- The value is shown on no screen.\n", text)
+        flags = text.split("## Flags\n\n")[1].split("\n\n")[0].split("\n")
+        self.assertEqual(flags, ["- The review asked for a person to decide.",
+                                 "- The review found the change unfinished.",
+                                 "- Inside the build, nobody reviewed its last changes.",
+                                 "- Code replayed an earlier build of this item onto a newer "
+                                 "base."])
+        order = [text.index(h) for h in ("## Review", "## Flags", "## For you to add",
+                                         "## Left out on purpose", "Built by the backlog")]
+        self.assertEqual(order, sorted(order))
+
+    def test_a_body_without_notes_says_none(self):
+        text = merge.body(item())
+        self.assertIn("## For you to add\n\nNone.\n", text)
+        self.assertNotIn("Unfinished, by the review", text)
+        self.assertIn("## Flags\n\nNone.", text)
+        direct = item()
+        direct["factory"]["build"].update(method="direct")      # no reviewedLast: no flag
+        self.assertIn("## Flags\n\nNone.", merge.body(direct))
+
+    def test_hostile_notes_hold_nothing_raw(self):
+        it = hostile_item()
+        it["factory"]["build"].update(
+            docNotes=[{"file": HOSTILE[:300], "text": HOSTILE[:400]}],
+            surfaces=[{"kind": "docs", "name": HOSTILE[:80], "status": "left-out",
+                       "why": HOSTILE[:200]}])
+        it["factory"]["reviewed"].update(unfinished=[HOSTILE[:300]])
+        text = merge.body(it)
+        for line in text.split("\n"):
+            with self.subTest(line=line[:60]):
+                self.assertTrue(line == "" or line.startswith(merge.LINE_STARTS), line)
+                self.assert_harmless(line[3:] if line.startswith("## ") else
+                                     line[2:] if line.startswith("- ") else line)
+        self.assertLessEqual(len(text), merge.BODY_MAX)
+
+    def test_notes_reads_a_row_of_any_shape(self):
+        self.assertEqual(merge.notes(item()), {"method": "direct", "docNotes": [],
+                                               "leftOut": [], "unfinished": []})
+        self.assertEqual(merge.notes(noted_item(unfinished=["One thing."])), {
+            "method": "full", "docNotes": NOTES,
+            "leftOut": [{"kind": "docs", "name": "the README",
+                         "why": "No page describes it yet."},
+                        {"kind": "profile", "name": "billing", "why": "Later."}],
+            "unfinished": ["One thing."]})
+        odd = item()
+        odd["factory"]["build"].update(method="fast", docNotes=[{"file": 7}, "x", NOTES[0]],
+                                       surfaces=["x", {"status": "left-out"},
+                                                 {"kind": "docs", "name": "n",
+                                                  "status": "left-out"}])
+        odd["factory"]["reviewed"].update(unfinished=["ok", 7, None])
+        self.assertEqual(merge.notes(odd), {
+            "method": "direct", "docNotes": [NOTES[0]],
+            "leftOut": [{"kind": "docs", "name": "n", "why": ""}], "unfinished": ["ok"]})
+        self.assertEqual(merge.notes({"id": "BL-009"})["docNotes"], [])
 
     def test_a_plain_body(self):
         text = merge.body(item())
@@ -2947,7 +3032,19 @@ class PullsTest(unittest.TestCase):
             "who": "operator", "why": ["mode"], "whyWords": ["merge mode is not on"],
             "takenOver": False, "verify": "passed", "baseTests": None,
             "review": "pass", "withheld": False, "withheldWhat": [], "wouldMerge": False,
-            "canPush": True, "urlRefused": False})
+            "canPush": True, "urlRefused": False, "method": "direct", "docNotes": [],
+            "leftOut": [], "unfinished": []})
+
+    def test_an_entry_carries_the_notes(self):
+        it = noted_item(verdict="escalate", unfinished=["One thing."])
+        [entry] = merge.pulls(self.data(it), config())
+        self.assertEqual({key: entry[key] for key in ("method", "docNotes", "leftOut",
+                                                      "unfinished")}, merge.notes(it))
+
+    def test_a_note_holds_no_pull_request_back(self):
+        plain, noted = item(), noted_item()
+        noted["factory"]["build"].pop("reviewedLast")
+        self.assertEqual(merge.gates(noted, config()), merge.gates(plain, config()))
 
     def test_only_an_address_pr_fact_accepts_is_sent(self):
         # The row can arrive with a pull: an address on it is checked again

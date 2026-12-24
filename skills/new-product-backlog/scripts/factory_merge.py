@@ -135,7 +135,7 @@ FAILED_STATES = ("FAILURE", "ERROR")
 PENDING_STATES = ("PENDING", "EXPECTED")
 # What a body line may start with: everything else would be free text.
 LINE_STARTS = ("## ", "- ", "Summary: ", "Verdict: ", "Reason: ", "Verification ",
-               "Not shown to the reviewer", "None.", "Built by the backlog factory")
+               "Not shown to the reviewer", "Unfinished, by the review", "None.", "Built by the backlog factory")
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 # git's words for a push the remote branch's position refused.
 _NOT_FAST_FORWARD = re.compile(r"\((fetch first|non-fast-forward|stale info)\)")
@@ -395,6 +395,30 @@ def _answered(decision) -> tuple:
     return said, by
 
 
+def notes(item) -> dict:
+    """What the build and the review left for the operator, read from the
+    row as it is (it can arrive with a pull, so every shape is checked and
+    a wrong one is left out): the build's method (`direct` unless the record
+    says `full`), its notes for the instruction files ("docNotes": file and
+    text), the surfaces it left out ("leftOut": kind, name, why) and what
+    the review found unfinished. Nothing here is made safe: body does that
+    for the pull request, the command line and the tab for themselves."""
+    obj = _obj(item)
+    built, reviewed = _rec(obj, "build"), _rec(obj, "reviewed")
+    doc = [{"file": n["file"], "text": n["text"]} for n in _list(built.get("docNotes"))
+           if isinstance(n.get("file"), str) and isinstance(n.get("text"), str)
+           ][:core.DOC_NOTES_MAX]
+    left = [{"kind": s["kind"], "name": s["name"],
+             "why": s["why"] if isinstance(s.get("why"), str) else ""}
+            for s in _list(built.get("surfaces"))
+            if s.get("status") == "left-out"
+            and isinstance(s.get("kind"), str) and isinstance(s.get("name"), str)
+            ][:core.SURFACES_MAX]
+    return {"method": "full" if built.get("method") == "full" else "direct",
+            "docNotes": doc, "leftOut": left,
+            "unfinished": _texts(reviewed.get("unfinished"))[:core.UNFINISHED_MAX]}
+
+
 def _section(heading, lines) -> list:
     return [f"## {heading}", ""] + (lines or ["None."]) + [""]
 
@@ -407,8 +431,12 @@ def body(item) -> str:
     last line naming the item. Every text anyone but this code wrote goes
     through safe, and follows a label this code wrote on the same line or
     sits in a list item it wrote (LINE_STARTS). At most BODY_MAX
-    characters, cut at the end of a line."""
+    characters, cut at the end of a line. Also: the notes for the project's
+    instruction files under "For you to add" (the operator applies them,
+    before or after the merge: nothing holds the pull request for them),
+    what the review found unfinished, and the surfaces the build left out."""
     obj = _obj(item)
+    mine = notes(item)
     built, triage = _rec(obj, "build"), _rec(obj, "triage")
     verified, reviewed = _rec(obj, "verify"), _rec(obj, "reviewed")
     out = ["Summary: " + safe(built.get("summary") or "The build gave no summary.",
@@ -453,6 +481,9 @@ def body(item) -> str:
     if withheld:
         said.append("Not shown to the reviewer, so a person merges this:")
         said += [f"- {safe(w, core.WITHHELD_TEXT_MAX)}" for w in withheld]
+    if mine["unfinished"]:
+        said.append("Unfinished, by the review:")
+        said += [f"- {safe(text, core.UNFINISHED_TEXT_MAX)}" for text in mine["unfinished"]]
     out += _section("Review", said)
     flags = []
     door = triage.get("door") or built.get("door")
@@ -465,11 +496,22 @@ def body(item) -> str:
         flags.append("- The build tried to push, and was stopped.")
     if reviewed.get("verdict") == "escalate":
         flags.append("- The review asked for a person to decide.")
+    if mine["unfinished"]:
+        flags.append("- The review found the change unfinished.")
+    if mine["method"] == "full" and built.get("reviewedLast") is False:
+        flags.append("- Inside the build, nobody reviewed its last changes.")
+    if built.get("replayed") is True:
+        flags.append("- Code replayed an earlier build of this item onto a newer base.")
     if withheld:
         flags.append("- The reviewer was not shown all of the change.")
     out += _section("Flags", flags)
-    out += _section("Left out on purpose", [f"- {safe(f, core.FOLLOW_UP_MAX)}"
-                                            for f in _texts(built.get("followUps"))])
+    out += _section("For you to add", [
+        f"- {safe(note['file'], core.PATH_MAX)}: {safe(note['text'], core.DOC_NOTE_MAX)}"
+        for note in mine["docNotes"]])
+    out += _section("Left out on purpose",
+                    [f"- {safe(f, core.FOLLOW_UP_MAX)}" for f in _texts(built.get("followUps"))]
+                    + [f"- {safe(s['kind'], 20)}, {safe(s['name'], core.SURFACE_NAME_MAX)}: "
+                       f"{safe(s['why'], core.SURFACE_WHY_ROW_MAX)}" for s in mine["leftOut"]])
     last = f"Built by the backlog factory from {safe(item.get('id'), 20)}."
     text = "\n".join(out + [last])      # out ends with an empty line: a paragraph of its own
     if len(text) > BODY_MAX:
@@ -955,7 +997,9 @@ def pulls(data, cfg) -> list:
     shown all of the change: a person merges it, whatever the verdict),
     "withheldWhat" (what it was not shown: reviewed.withheld, at most
     core.WITHHELD_MAX short texts, [] when nothing), "wouldMerge",
-    "canPush"}.
+    "canPush", and "method", "docNotes" (the build's notes for the
+    instruction files), "leftOut" (the surfaces it left out), "unfinished"
+    (the review's): notes(row), as they are}.
     wouldMerge is true only when every gate passes today and nothing on the
     row says a person merges: who is factory, no reason, not taken over.
     canPush is true only for a local record the operator's push would not
@@ -978,7 +1022,7 @@ def pulls(data, cfg) -> list:
         head = built.get("head") if _commit(built.get("head")) else None
         passed = verified.get("passed") is True and head is not None \
             and verified.get("head") == head
-        out.append({
+        entry = {
             "id": row["id"], "name": row.get("name"), "since": obj.get("stageSince"),
             "state": state, "number": pr.get("number"), "url": url if checked else None,
             "urlRefused": bool(url) and not checked,
@@ -994,7 +1038,9 @@ def pulls(data, cfg) -> list:
             "wouldMerge": (not gates(row, cfg) and pr.get("who") == "factory" and not why
                            and pr.get("takenOver") is not True),
             "canPush": (state == "local" and not _push_held(pr) and _rows_agree(row)
-                        and _factory_branch(row))})
+                        and _factory_branch(row))}
+        entry.update(notes(row))
+        out.append(entry)
     return out
 
 

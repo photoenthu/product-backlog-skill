@@ -319,6 +319,28 @@ REVIEW_WORDS = {"pass": "review passed", "changes": "the review asked for change
                 "escalate": "the review asked for a person"}
 
 
+def _pull_notes(pull: dict) -> list:
+    """The lines under one pull request of `factory prs` and `factory pr
+    --open`: each note for an instruction file, each surface the build left
+    out, each thing the review found unfinished. Every text through _shown."""
+    def listed(key):
+        value = pull.get(key)
+        return value if isinstance(value, list) else []
+
+    lines = []
+    for note in listed("docNotes"):
+        if isinstance(note, dict):
+            lines.append("    " + _shown(f"to add to {note.get('file')}: {note.get('text')}"))
+    for left in listed("leftOut"):
+        if isinstance(left, dict):
+            lines.append("    " + _shown(f"left out ({left.get('kind')}, {left.get('name')}): "
+                                         f"{left.get('why')}"))
+    for text in listed("unfinished"):
+        if isinstance(text, str):
+            lines.append("    " + _shown(f"unfinished: {text}"))
+    return lines
+
+
 def _pull_line(pull: dict, cfg: dict) -> str:
     """One pull request for `factory prs`: its id, name, number (or that it
     is not pushed), who merges it and why in words, and the results of the
@@ -780,7 +802,10 @@ def _factory(args, path: Path) -> int:
         if args.json:
             print(json.dumps({"prs": prs, "main": main}, indent=2))
             return 0
-        lines = [_pull_line(pull, cfg) for pull in prs]
+        lines = []
+        for pull in prs:
+            lines.append(_pull_line(pull, cfg))
+            lines += _pull_notes(pull)
         print("\n".join((lines or ["no pull requests"]) + _main_line({"main": main,
                                                                       "config": cfg})))
         return 0
@@ -809,6 +834,14 @@ def _factory(args, path: Path) -> int:
         if result["moved"] is not None:         # recorded where the item is now
             raise factory_intake.Changed(_shown(result["moved"]))
         print(_shown(f"{args.id}: pull request #{facts['number']} opened: {facts['url']}"))
+        try:                                    # the notes, as `factory prs` lists them
+            noted = [p for p in factory._no_paths(factory_merge.pulls(core.load(path), cfg))
+                     if p.get("id") == args.id]
+        except core.BacklogError:
+            noted = []
+        for pull in noted:
+            for line in _pull_notes(pull):
+                print(line)
         return 0
 
     if action == "clear-door":
@@ -984,10 +1017,14 @@ def build_parser() -> argparse.ArgumentParser:
     fp.add_argument("--json", action="store_true", help="print the precedents as JSON")
     fp = fsub.add_parser("prs"); fp.add_argument("path")
     fp.add_argument("--json", action="store_true",
-                    help="print the pull requests and main's state as JSON")
+                    help="print the pull requests and main's state as JSON. "
+                         "Under each pull request: the notes for the project's "
+                         "instruction files, what the build left out and what the "
+                         "review found unfinished.")
     fp = fsub.add_parser("pr"); fp.add_argument("path"); fp.add_argument("id")
     fp.add_argument("--open", action="store_true",
-                    help="push the reviewed commit and open its pull request")
+                    help="push the reviewed commit and open its pull request. "
+                         "Then lists the build's notes for you to add.")
     fp.add_argument("--send-back", dest="send_back", metavar="NOTE",
                     help="send it back to build with this note (at most 1,000 characters)")
     fp.add_argument("--since", metavar="TIME",
