@@ -318,7 +318,9 @@ is what remains.
 - **The runner's guards fail closed.** A run whose result arrived without an `init` line
   carrying a string `apiKeySource` and a list `mcp_servers` is `unverified` (an operator
   hold): if the CLI renames a field, the billing and connector checks would otherwise pass
-  by default. The size limit, the time limit and the heartbeat are checked on every pass of
+  by default. A full build's run that prints a task line in a shape nobody measured is
+  `unverified` too, and is ended at that line (see "The build method"). The size limit,
+  the time limit and the heartbeat are checked on every pass of
   the wait loop, before the reader catches up, and every read is bounded
   (`FEED_BUDGET_BYTES`), so a fast writer cannot outrun them.
 - **`load_state(strict=True)` is the tick's own load, and only the tick's.** An unreadable
@@ -339,7 +341,9 @@ is what remains.
   `model` is a model that does not exist (`model_not_found` on the assistant line, or HTTP 404
   with `not_found_error`): it names the model and the stage that uses it (`hold_summary` says
   to fix that stage's model, then resume), and it is never an attempt. No probe ends it,
-  because the probe cannot fix a config.
+  because the probe cannot fix a config. `unverified` has a second cause besides the `init`
+  line: a full build whose stream shows a task line nobody measured, which the runner also
+  ends at once (its detail names the Claude Code version and the exit).
 - **A failure that is not the item's fault is a hold, never an attempt.** `governor.classify`
   is the one place that decides. An unrecognised failure stays the item's. A run that
   succeeded (no `error`, a result that is not `is_error`) is held only by a violation, never
@@ -930,7 +934,8 @@ is what remains.
 - **`rework` bounds the loop.** Verify, review and the operator's send-back return an item
   to build with evidence (at most 4,000 characters); past `stages.build.maxRework` it parks
   with that evidence. A return for a conflicting pull request is counted apart, in
-  `rework.conflicts`, and never against `maxRework` (below). A re-groom clears build, verify, review and rework, and keeps `pr`.
+  `rework.conflicts`, and never against `maxRework` (below). A re-groom clears build,
+  verify, review and rework, and keeps `pr`.
 - **The gates are code, in the order of `core.PR_REASONS`.** A gate that cannot be read
   fails and names itself. A check passes by allow-list; `unknown` never merges. Every merge
   waits `SETTLE_MINUTES` (10); no checks needs two readings in two ticks. A base that moved
@@ -1119,9 +1124,48 @@ is what remains.
 - **Three layers hold the method, and the third is the one that counts.** The roles file,
   the six `Agent(<type>)` deny rules and the two switches (`FULL_ENV`) at the start; the
   hook's `agent_refusal` during the run; and `build.stream_problems` after it, on the
-  runner's own facts (`tasks`, `tasksCut`, `resultLines`, the bill's model ids). A full
-  build with no facts, a cut list or an entry that is not an object fails closed. Why: the
-  first two layers are settings of a CLI that changes; the stream is what happened.
+  runner's own facts (`tasks`, `tasksCut`, `shellTasks`, `subagentStats`, `resultLines`,
+  the bill's model ids). A full build with no facts, a cut list or an entry that is not an
+  object fails closed. Why: the first two layers are settings of a CLI that changes; the
+  stream is what happened.
+- **A task line is one of three kinds, and only one is a sub-agent** (`_on_task` in
+  `factory_runner.py`). A shell command's (`task_type` `local_bash`, no `subagent_type`):
+  in the foreground it is only counted (`shellTasks`), never listed and never against
+  `TASKS_MAX`; in the background it is listed. A sub-agent's (`local_agent`) is listed.
+  Anything else is listed with what it has. Every entry of `tasks` carries `taskType`. A
+  direct build is thrown away only for what is positively a sub-agent (an entry with a
+  string `type` or `taskType` `local_agent`, or `subagentStats.spawned` above 0): shell
+  tasks and unknown kinds are not sub-agents. A full build passes with foreground shell
+  tasks, fails for a command in the background ("method: a command ran as a background
+  task") and for an entry of any other kind. Why: without the background switch every
+  command of 2 seconds prints a `task_started` line (measured on 2026-12-23), a direct
+  build has no Agent tool and no switch, and counting those lines as sub-agents threw
+  away every direct build that ran its tests.
+- **A stream in a shape nobody measured is an `unverified` hold for a full build, never an
+  attempt** (`factory_runner.violation`, for a spec with `agentsFile` only). The reader
+  keeps the first such line in words (`task_shape`): a line that is neither a shell
+  task's nor a sub-agent's, or a sub-agent's without a string `subagent_type`, a bool
+  `is_backgrounded` and a whole `spawn_depth`. The heartbeat ends the run at that line.
+  At the end of a run, a result that counts sub-agents (`subagent_stats.spawned` above 0)
+  with no sub-agent line in a stream read whole is the same hold. The detail names the
+  Claude Code version from the `init` line (`claude_code_version`, else "unknown") and
+  the exit: set the build levels' `method` to `direct` or upgrade the plugin, then
+  `factory resume`. It reaches status, doctor, the tab and Telegram as any hold's detail
+  does; no display code knows it. A direct build never gets it. Why: a CLI change must
+  not be charged to every item at a full build's price. Stated limit: an operator hold is
+  not bounded by `HELD_LIMIT`, so the factory waits for the operator.
+- **A task line too long to read fails closed.** Where the reader gives up on a line past
+  `MAX_LINE_BYTES` and the bytes it holds contain `"subtype":"task_started"`, it sets
+  `tasks_cut`, and a full build is thrown away ("the run's list of tasks is not whole").
+  Why: that line carries the sub-agent's prompt, a model's text, so a model could make
+  it too long to be seen. It is the item's failed attempt, not a hold.
+- **The result's own totals are a second net** (`subagentStats`, from the result line's
+  `subagent_stats`, cleaned: `spawned`, `started_in_background`, `max_depth`, at most 20
+  pairs of `by_type`). For a full build `started_in_background` above 0, `max_depth` above
+  1 and a `by_type` name outside the four roles are problems, in the sentences the lines
+  already use; a None inside it is ignored. Never compare `spawned` with the number of
+  lines for equality: one measured stream had 12 lines and `spawned` 11. `agent_counts`
+  and `reviewed_last` read only the role entries.
 - **The hook refuses any `Agent` parameter it does not know, and cannot see a background
   request under the switch.** `agent_refusal` allows only `AGENT_KEYS` (`description`,
   `prompt`, `subagent_type`, `model`, `run_in_background`: what every measured call
@@ -1156,7 +1200,8 @@ is what remains.
   (`keep_papers`, no symbolic link followed, no file with a second hard link, 512 KiB
   each) for the operator and are read by no code.
 - **A send-back continues only when every check holds** (`build.continue_head`): a rework
-  record from verify, the review or the operator, newer than the build record; no failed
+  record from verify, the review or the operator, not older than the build record (the
+  replay's rule is the strict one: only a later return); no failed
   attempt since; the same base; the branch still at the build's commit, whose parents are
   exactly `[base]` (`fgit.parents_of`: a merge commit, or a commit on another parent,
   starts from the base). Anything else is a copy of the base. The copy is new either way.
@@ -1164,16 +1209,24 @@ is what remains.
   `meta.json`'s `replay` note, `REPLAY_KEY`, one per return). Why: the engine asks a
   shortcut on every tick, before admission, and counts one that raises as a failed
   attempt. `ws.make` starts `meta.json` again, so prepare reads the note before `make`
-  and writes it back; a return is newer than the build only by a strictly later time, and
-  a conflict's note is never written over. Why: without that, a conflicting replay beside
-  a failing set-up was tried again on every tick.
+  and writes it back, also when the copy could not be made (`_memo_kept`, before each
+  `NotNow`); a return is newer than the build only by a strictly later time, and a
+  conflict's note is never written over. Why: without that, a conflicting replay beside
+  a failing set-up, or beside a copy that cannot be made, was tried again and said again
+  on every tick.
+- **A stop set during a replay holds it** (`_replay` asks `store.stopped` just before
+  `ws.hold`, the last point with nothing in the main repository). Nothing is collected
+  and no note is written, so the tick after `resume` replays. Why: the stop switch wins
+  over every result, a shortcut's included.
 - **The replay's git runs only in a copy nothing has run in**, and its commit reaches the
   main repository as a build's does (`ws.hold`, `_branch_problems`, the squash). A clean
   replay keeps the last build's account and sets `replayed`; it changes neither count on
   the rework record.
 - **The patch after a conflict has one format** (`fgit.patch_bytes`:
-  `--src-prefix=a/ --dst-prefix=b/ --no-relative --submodule=short`, whatever the
-  operator's git config says), and a base that already holds `.factory/last.patch` gets
+  `--src-prefix=a/ --dst-prefix=b/ --no-relative --submodule=short -U3
+  --inter-hunk-context=0`, whatever the operator's git config says: with `diff.context`
+  0 a hunk has no line to be placed by), and a base that already holds
+  `.factory/last.patch` gets
   none written (`_leave_patch`; the input's `lastPatch` is null and `conflicts` empty).
 - **A conflict's return is counted apart** (`build.back(..., conflict=True)`, which only
   the merge step passes, and only for `CONFLICTING`). It raises `rework.conflicts` (at most
@@ -1188,16 +1241,27 @@ is what remains.
 - **What is measured and what is not.** The sub-agent facts were measured on 2026-12-23 on
   Claude Code 2.1.327 (four streams, kept as fixtures under
   `tests/fixtures/build_streams/`), and the full kit (`measure.py prepare <folder> --full`,
-  21 steps) ran once the same day on the same CLI, on `haiku`: all 21 as measured, and
+  then 21 steps) ran once the same day on the same CLI, on `haiku`: all 21 as measured, and
   `read`'s "the method's rules, from the stream: all hold". Each role starts, no built-in
   type does, an `implementer` cannot push, reach launchd, the network or a file outside the
   copy, and the hook refuses a named model and an unknown parameter (step 21,
   `isolation`); a background request ran in the foreground under the switch (step 20).
-  The kit run cost about 2 cents, which says nothing about a build. Not measured: the
-  cost, length and blocked rate of a full build; whether the budget cap stops a run inside
-  a sub-agent; several `explorer` agents in one turn; a full build under the launchd job.
-  The design's "Proof" comparison has not been run: until it has, no document says a
-  factory build matches a manual one.
+  The kit run cost about 2 cents, which says nothing about a build. Measured by hand the
+  same day, in real runs outside the kit: a shell command of 2 seconds or more prints a
+  `task_started` line (`task_type` `local_bash`, `is_backgrounded` false, no
+  `subagent_type`, `spawn_depth` or `prompt`) unless
+  `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` is set, and then none, in the directing run
+  and inside an `implementer`; the result line carries `subagent_stats`; two `explorer`
+  agents started in one message under the switch both ran in the foreground at depth 1.
+  The kits ask for these now (the direct kit's step 58 and the full kit's steps 22 to 26;
+  no kit run has made them yet, and `shell1.jsonl` and `roles1.jsonl` beside the four
+  streams are written by hand from the measured shapes). Not measured: the cost, length
+  and blocked rate of a full build; whether the budget cap stops a run inside a
+  sub-agent; a full build under the launchd job; a project's own agent named like a role
+  (`.claude/agents/reviewer.md`) beside `--agents`; `fable` as the alias in a roles file.
+  Stated limit: `reviewedLast` knows nothing of edits the directing run made itself (it
+  holds Edit, Write and Bash). The design's "Proof" comparison has not been run: until
+  it has, no document says a factory build matches a manual one.
 
 ## `gitsync.py`: commit by explicit path, only ever
 

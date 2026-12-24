@@ -89,10 +89,10 @@ The measured line (Claude Code 2.1.327, 2026-12-23), which the docstring must re
 
 A background agent that ends after the run answered makes the CLI print a second `init` line and a second `result` line (`"result_index": 1`).
 
-- [ ] **Step 1: Cut the fixtures.** The measured streams are in the folder the controller names (in this session `/private/tmp/claude-501/s/537360253676/scratchpad/method`; if it is gone, stop and ask). They hold a home folder path and a login name, so only named keys are kept. Run this once from the repository's root. It is not committed.
+- [ ] **Step 1: Cut the fixtures.** The measured streams are in the folder the controller names (in this session the controller's scratch folder; if it is gone, stop and ask). They hold a home folder path and a login name, so only named keys are kept. Run this once from the repository's root. It is not committed.
 
 ```bash
-MEASURED=/private/tmp/claude-501/s/537360253676/scratchpad/method python3 - <<'PY'
+MEASURED=<the controller's scratch folder> python3 - <<'PY'
 import json, os
 from pathlib import Path
 
