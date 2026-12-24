@@ -2250,6 +2250,25 @@ class FactoryClearDoorCliTest(_Rows):
                          "the item or the project's oneWayDoors first")
         self.assertEqual(self.path.read_bytes(), before)
 
+    def test_a_door_the_word_claude_md_gave_is_cleared_once_the_mode_is_edit(self):
+        door = {"name": "agent-settings", "matched": 'word "claude.md" in the name'}
+        a = self.put("Note the export rule in CLAUDE.md", door_object(door=door))
+        before = self.path.read_bytes()
+        r = self.factory("clear-door", a)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.strip(),
+                         f"error: {a}: the door check still finds agent-settings on this item: "
+                         "change the item or the project's oneWayDoors first")
+        self.assertEqual(self.path.read_bytes(), before)
+        # The operator lets builds edit the instruction files: the built-in door
+        # no longer names them, so the recorded door can go.
+        self.set_config(lambda cfg: cfg["stages"]["build"].update(instructions="edit"))
+        self.assertEqual(self.ok("clear-door", a).strip(), f"{a}: door cleared")
+        self.assertIsNone(self.row(a)["factory"]["triage"]["door"])
+        event = self.status()["recent"][0]
+        self.assertEqual((event["type"], event["door"], event["by"]),
+                         ("door-cleared", "agent-settings", "cli"))
+
     def test_a_stale_since_writes_nothing_and_the_right_one_clears(self):
         a = self.put("Export the weekly report", door_object())
         before = self.path.read_bytes()

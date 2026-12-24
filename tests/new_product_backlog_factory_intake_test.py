@@ -1747,6 +1747,22 @@ class OneClickTest(Review):
         self.assertTrue(self.item(result["split"][0])["notes"].endswith(
             f"It carries {a}'s one-way door \"agent-settings\" (claude.md)."))   # its first word
 
+    def test_in_edit_a_recorded_agent_settings_door_is_carried_by_a_word_the_door_kept(self):
+        # stages.build.instructions "edit" takes claude.md out of the built-in
+        # door's words. A door triage recorded from that word is still a door
+        # (nothing takes a door away), so a split carries it under a word the
+        # door has today: its first, hook.
+        self.cfg["stages"]["build"]["instructions"] = "edit"
+        store.save_config(self.path, self.cfg)
+        a = self.split_card(triage=triage_record(door={
+            "name": "agent-settings", "matched": 'word "claude.md" in the name'}))
+        result = self.review(a, "accept")
+        for part in result["split"]:
+            row = self.item(part)
+            self.assertTrue(row["notes"].endswith(
+                f"It carries {a}'s one-way door \"agent-settings\" (hook)."))
+            self.assertEqual(triage.item_door(row, self.cfg)["name"], "agent-settings")
+
     def test_found_by_path_only_for_a_door_with_paths_and_no_usable_word(self):
         self.set_doors([{"name": "generated", "words": ["--"], "paths": ["gen/**"]}])
         a = self.split_card(triage=triage_record(door={"name": "generated",
@@ -2038,6 +2054,43 @@ class ClearDoorTest(Review):
                 self.clear(a)
                 self.assertEqual(self.item(a)["factory"]["triage"]["route"], "operator-merges")
 
+    SETTINGS = {"name": "agent-settings", "matched": 'word "claude.md" in the name'}
+    FOUND = "the door check still finds agent-settings on this item"
+
+    def edit(self, **change):
+        """The project's config with stages.build.instructions "edit"."""
+        cfg = copy.deepcopy(self.cfg)
+        cfg["stages"]["build"]["instructions"] = "edit"
+        cfg.update(change)
+        return cfg
+
+    def test_a_door_only_the_word_claude_md_gave_is_cleared_once_the_mode_is_edit(self):
+        a = self.door_item(name="Note the export rule in CLAUDE.md", door=dict(self.SETTINGS))
+        # In notes the word is the built-in door's, so today's check still finds it.
+        self.refused(a, f"{a}: {self.FOUND}: change the item or the project's oneWayDoors first")
+        since = self.item(a)["factory"]["stageSince"]
+        done = self.clear(a, cfg=self.edit(), since=since)
+        self.assertEqual(done, {"item": a, "line": f"factory: {a} door cleared",
+                                "events": [["door-cleared",
+                                            {"item": a, "door": "agent-settings"}]]})
+        obj = self.item(a)["factory"]
+        self.assertIsNone(obj["triage"]["door"])
+        self.assertEqual((obj["stage"], obj["stageSince"]), ("build", since))
+        self.assertEqual(self.item(a)["name"], "Note the export rule in CLAUDE.md")
+
+    def test_in_edit_a_word_the_door_kept_still_refuses(self):
+        a = self.door_item(name="Add a hook and note it in CLAUDE.md", door=dict(self.SETTINGS))
+        self.refused(a, f"{a}: {self.FOUND}", cfg=self.edit())
+
+    def test_in_edit_the_projects_own_agent_settings_door_still_refuses(self):
+        a = self.door_item(name="Note the export rule in CLAUDE.md", door=dict(self.SETTINGS))
+        mine = [{"name": "agent-settings", "words": ["claude.md"], "paths": []}]
+        self.refused(a, f"{a}: {self.FOUND}", cfg=self.edit(oneWayDoors=mine))
+        # Another door of the project's that names the file refuses under its own name.
+        other = [{"name": "house-rules", "words": ["claude.md"], "paths": []}]
+        self.refused(a, f"{a}: the door check still finds house-rules on this item",
+                     cfg=self.edit(oneWayDoors=other))
+
     def test_no_recorded_door(self):
         a = self.waiting(stage="build")
         self.refused(a, f"{a} has no recorded door to clear")
@@ -2126,6 +2179,27 @@ class ClearBuildDoorTest(ClearDoorTest):
         self.assertEqual(done["events"], [["door-cleared", {"item": a, "door": "schema"}]])
         obj = self.item(a)["factory"]
         self.assertEqual((obj["build"]["door"], obj["triage"]["door"]), (None, None))
+
+    def test_a_build_door_only_instruction_files_gave_is_cleared_once_the_mode_is_edit(self):
+        a = self.waiting(stage="merge", triage=triage_record(scores=dict(ALL_TWOS)))
+        self.set_records(a, build=self.built(
+            {"CLAUDE.md": "# Rules\n", "docs/AGENTS.md": "# Agents\n", "src/app.py": "x = 1\n"},
+            door={"name": "agent-settings", "matched": "path CLAUDE.md"}))
+        self.assertIn("door", merge.gates(self.item(a), self.cfg))
+        self.refused(a, f"{a}: {self.FOUND}")
+        done = self.clear(a, cfg=self.edit())
+        self.assertEqual(done["events"],
+                         [["door-cleared", {"item": a, "door": "agent-settings"}]])
+        obj = self.item(a)["factory"]
+        self.assertEqual((obj["build"]["door"], obj["triage"]["door"]), (None, None))
+        self.assertNotIn("door", merge.gates(self.item(a), self.edit()))
+
+    def test_in_edit_a_build_that_also_changed_a_settings_file_keeps_its_door(self):
+        a = self.waiting(stage="merge", triage=triage_record(scores=dict(ALL_TWOS)))
+        self.set_records(a, build=self.built(
+            {"CLAUDE.md": "# Rules\n", ".claude/settings.json": "{}\n"},
+            door={"name": "agent-settings", "matched": "path CLAUDE.md"}))
+        self.refused(a, f"{a}: {self.FOUND}", cfg=self.edit())
 
     def test_a_door_that_comes_back_with_a_later_build_fails_the_gate_again(self):
         a = self.waiting(stage="merge", triage=triage_record(scores=dict(ALL_TWOS)))

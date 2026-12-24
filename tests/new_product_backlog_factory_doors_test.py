@@ -14,6 +14,8 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 import factory_doors as doors  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
+import factory_intake as intake  # noqa: E402
+import factory_triage as triage  # noqa: E402
 
 NAMES = ["schema", "data-deletion", "credentials", "money", "public-interface", "deploy",
          "dependencies", "agent-settings"]
@@ -377,6 +379,190 @@ class ListTest(unittest.TestCase):
         door_list = [{"name": "d", "words": ["tidy"], "paths": ["src/**"]}]
         self.assertEqual(match(item("Tidy"), ["src/a.py"], door_list)["matched"],
                          'word "tidy" in the name')
+
+
+EDIT_WORDS = ["hook", "launchd", "launch agent", "plist", "settings.json", "mcp", "mcp server",
+              "permissions", "agent settings", "crontab"]
+EDIT_PATHS = [".claude/**", "**/.claude/**", ".mcp.json", "*.plist", "**/LaunchAgents/**",
+              ".husky/**", ".pre-commit-config.yaml"]
+SETTINGS = NAMES.index("agent-settings")
+
+
+def config(mode="notes", mine=None):
+    """A whole config with stages.build.instructions at `mode` and `mine` as
+    the project's own doors."""
+    cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+    cfg["stages"]["build"]["instructions"] = mode
+    if mine is not None:
+        cfg["oneWayDoors"] = copy.deepcopy(mine)
+    return cfg
+
+
+def with_files(paths):
+    """An item whose groom named `paths` as its likely files."""
+    return dict(item(), factory={"stage": "triage", "groom": {"basis": {"paths": list(paths)}}})
+
+
+class InstructionDoorTest(unittest.TestCase):
+    """With stages.build.instructions "edit" a build may edit the project's
+    instruction files, so the built-in agent-settings door no longer names
+    them: a door there would make every such item and pull request a
+    person's, which is what the mode is for avoiding. A door the project
+    wrote itself is the operator's own words and stays as written."""
+
+    def test_the_constants_name_what_the_built_in_door_holds(self):
+        self.assertEqual(doors.INSTRUCTION_DOOR, "agent-settings")
+        self.assertEqual(doors.INSTRUCTION_DOOR_WORDS, ("claude.md", "agents.md"))
+        self.assertEqual(doors.INSTRUCTION_DOOR_PATHS, ("CLAUDE.md", "AGENTS.md"))
+        builtin = doors.DEFAULT_DOORS[SETTINGS]
+        self.assertEqual(builtin["name"], doors.INSTRUCTION_DOOR)
+        for word in doors.INSTRUCTION_DOOR_WORDS:
+            self.assertEqual(builtin["words"].count(word), 1, word)
+        for path in doors.INSTRUCTION_DOOR_PATHS:
+            self.assertEqual(builtin["paths"].count(path), 1, path)
+
+    def test_notes_is_the_list_as_it_was(self):
+        self.assertEqual(doors.active(config("notes")), doors.DEFAULT_DOORS)
+        # A config that says nothing, or one nothing can read, is notes.
+        for cfg in ({}, None, {"stages": {}}, {"stages": {"build": {}}},
+                    {"stages": {"build": {"instructions": "EDIT"}}}):
+            with self.subTest(cfg=cfg):
+                self.assertEqual(doors.active(cfg), doors.DEFAULT_DOORS)
+
+    def test_edit_takes_the_two_words_and_the_two_paths_out_and_nothing_else(self):
+        found = doors.active(config("edit"))
+        self.assertEqual([d["name"] for d in found], NAMES)
+        self.assertEqual(found[SETTINGS],
+                         {"name": "agent-settings", "words": EDIT_WORDS, "paths": EDIT_PATHS})
+        for n, door in enumerate(found):
+            if n != SETTINGS:
+                self.assertEqual(door, doors.DEFAULT_DOORS[n])
+        # What is left is the built-in list in its own order, less the four.
+        builtin = doors.DEFAULT_DOORS[SETTINGS]
+        self.assertEqual(EDIT_WORDS, [w for w in builtin["words"]
+                                      if w not in ("claude.md", "agents.md")])
+        self.assertEqual(EDIT_PATHS, [p for p in builtin["paths"]
+                                      if p not in ("CLAUDE.md", "AGENTS.md")])
+
+    def test_the_built_in_list_itself_is_never_changed(self):
+        before = copy.deepcopy(doors.DEFAULT_DOORS)
+        first = doors.active(config("edit"))
+        first[SETTINGS]["words"].append("zzz")
+        self.assertEqual(doors.active(config("edit"))[SETTINGS]["words"], EDIT_WORDS)
+        self.assertEqual(doors.DEFAULT_DOORS, before)
+        # Asked once per call, kept nowhere: the next config's mode decides.
+        self.assertEqual(doors.active(config("notes")), before)
+        self.assertEqual(doors.active(config("edit"))[SETTINGS]["paths"], EDIT_PATHS)
+
+    def test_a_config_door_named_agent_settings_is_used_as_written_in_both_modes(self):
+        written = [
+            {"name": "agent-settings", "words": ["claude.md", "runbook"],
+             "paths": ["CLAUDE.md", "ops/**"]},
+            copy.deepcopy(doors.DEFAULT_DOORS[SETTINGS]),      # the built-in, pasted in
+            {"name": "agent-settings", "words": ["runbook"], "paths": []},
+        ]
+        for mine in written:
+            for mode in ("notes", "edit"):
+                with self.subTest(mode=mode, words=mine["words"][:2]):
+                    cfg = config(mode, [mine])
+                    found = doors.active(cfg)
+                    self.assertEqual([d["name"] for d in found], NAMES)
+                    self.assertEqual(found[SETTINGS], mine)
+        for mode in ("notes", "edit"):
+            cfg = config(mode, [written[0]])
+            self.assertEqual(triage.item_door(item("Note the export rule in CLAUDE.md"), cfg),
+                             {"name": "agent-settings", "matched": 'word "claude.md" in the name'})
+            self.assertEqual(triage.item_door(with_files(["docs/CLAUDE.md"]), cfg),
+                             {"name": "agent-settings", "matched": "path docs/CLAUDE.md"})
+            self.assertEqual(intake.doors_found(item(), cfg, changed=["CLAUDE.md"]),
+                             ["agent-settings"])
+            # It replaces the built-in whole, as before: its words are the only words.
+            self.assertIsNone(triage.item_door(item("Change the launchd job"), cfg))
+
+    def test_another_config_door_that_names_the_files_is_unchanged(self):
+        mine = {"name": "house-rules", "words": ["claude.md", "agents.md"],
+                "paths": ["CLAUDE.md", "AGENTS.md"]}
+        for mode in ("notes", "edit"):
+            with self.subTest(mode=mode):
+                cfg = config(mode, [mine])
+                found = doors.active(cfg)
+                self.assertEqual([d["name"] for d in found], NAMES + ["house-rules"])
+                self.assertEqual(found[-1], mine)
+        cfg = config("edit", [mine])
+        # The built-in still gives way in edit; only the project's own door is left alone.
+        self.assertEqual(doors.active(cfg)[SETTINGS]["words"], EDIT_WORDS)
+        self.assertEqual(triage.item_door(item("Note the export rule in CLAUDE.md"), cfg),
+                         {"name": "house-rules", "matched": 'word "claude.md" in the name'})
+        self.assertEqual(intake.doors_found(item(), cfg, changed=["sub/AGENTS.md"]),
+                         ["house-rules"])
+
+    def test_the_word_check_in_both_modes(self):
+        texts = (item("Note the export rule in CLAUDE.md"),
+                 item(description="Say so in AGENTS.md as well."),
+                 item(notes="Asked for after the agents.md clean-up."),
+                 item("Tidy claude.md"))
+        for it in texts:
+            with self.subTest(item=it):
+                found = triage.item_door(it, config("notes"))
+                self.assertEqual(found["name"], "agent-settings")
+                self.assertIn(found["matched"].split('"')[1], ("claude.md", "agents.md"))
+                self.assertIsNone(triage.item_door(it, config("edit")))
+                self.assertEqual(intake.doors_found(it, config("notes")), ["agent-settings"])
+                self.assertEqual(intake.doors_found(it, config("edit")), [])
+        # A decision's own words go through word_match with the same list.
+        said = "Should CLAUDE.md name the export rule?"
+        self.assertEqual(doors.word_match(said, doors.active(config("notes"))),
+                         {"name": "agent-settings", "matched": 'word "claude.md"'})
+        self.assertIsNone(doors.word_match(said, doors.active(config("edit"))))
+
+    def test_every_other_word_of_the_door_still_matches_in_edit(self):
+        cases = {"hook": "Add a pre-commit hook", "launchd": "Change the launchd job",
+                 "plist": "Rewrite the plist", "settings.json": "Tidy settings.json",
+                 "mcp": "Add an MCP server for the tracker",
+                 "permissions": "Widen the permissions", "crontab": "Move it to the crontab"}
+        for word, name in cases.items():
+            with self.subTest(word=word):
+                found = triage.item_door(item(name), config("edit"))
+                self.assertEqual(found, {"name": "agent-settings",
+                                         "matched": f'word "{word}" in the name'})
+        # A text that names the file and a word that stayed is still the door's.
+        self.assertEqual(triage.item_door(item("Add a hook and note it in CLAUDE.md"),
+                                          config("edit"))["matched"], 'word "hook" in the name')
+
+    def test_the_path_check_in_both_modes(self):
+        # A pattern with no slash is a file name at any depth, so both the root's
+        # files and those below it are the door's in notes and nobody's in edit.
+        freed = ("CLAUDE.md", "AGENTS.md", "docs/CLAUDE.md", "a/b/AGENTS.md", "claude.md",
+                 "sub/Agents.md")
+        for path in freed:
+            with self.subTest(path=path):
+                self.assertEqual(triage.item_door(with_files([path]), config("notes")),
+                                 {"name": "agent-settings", "matched": f"path {path}"})
+                self.assertIsNone(triage.item_door(with_files([path]), config("edit")))
+                self.assertEqual(intake.doors_found(item(), config("notes"), changed=[path]),
+                                 ["agent-settings"])
+                self.assertEqual(intake.doors_found(item(), config("edit"), changed=[path]), [])
+
+    def test_every_other_path_of_the_door_still_matches_in_edit(self):
+        kept = (".claude/settings.json", "pkg/.claude/skills/x/SKILL.md", ".mcp.json",
+                "ops/job.plist", "Library/LaunchAgents/job.xml", ".husky/pre-commit",
+                ".pre-commit-config.yaml",
+                ".claude/CLAUDE.md", "pkg/.claude/AGENTS.md")       # by the folder, not the name
+        for path in kept:
+            with self.subTest(path=path):
+                self.assertEqual(triage.item_door(with_files([path]), config("edit")),
+                                 {"name": "agent-settings", "matched": f"path {path}"})
+                self.assertEqual(intake.doors_found(item(), config("edit"), changed=[path]),
+                                 ["agent-settings"])
+        # One freed file beside one kept: the kept one is the door.
+        self.assertEqual(triage.item_door(with_files(["CLAUDE.md", ".mcp.json"]),
+                                          config("edit"))["matched"], "path .mcp.json")
+
+    def test_no_other_door_is_touched_by_the_mode(self):
+        self.assertEqual(triage.item_door(item("Send the invoice by email"),
+                                          config("edit"))["name"], "money")
+        self.assertEqual(triage.item_door(with_files(["requirements.txt"]),
+                                          config("edit"))["name"], "dependencies")
 
 
 if __name__ == "__main__":

@@ -24,7 +24,7 @@ import posixpath
 import re
 
 import factory_stages as stages     # without_brief, at call time only
-import factory_store as store       # fold_name
+import factory_store as store       # fold_name, instruction_mode
 
 DEFAULT_DOORS = [
     {"name": "schema",
@@ -90,6 +90,17 @@ same name replaces one; other config doors are checked after these. Each
 word matches as the module docstring says (plurals, and up to two words
 inside a phrase), so no plural and no article form is listed."""
 
+INSTRUCTION_DOOR = "agent-settings"
+INSTRUCTION_DOOR_WORDS = ("claude.md", "agents.md")
+INSTRUCTION_DOOR_PATHS = ("CLAUDE.md", "AGENTS.md")
+"""What the built-in door of that name says about the project's instruction
+files. With stages.build.instructions "edit" a build may edit those files,
+so `active` leaves these words and paths out of the built-in door: with
+them, every item that names CLAUDE.md and every build that changed it would
+be a one-way door, and each such pull request a person's. A path pattern
+with no slash is a file name at any depth, so the two paths cover the files
+of every folder."""
+
 _ALNUM = r"[^\W_]"                  # a letter or a digit: what a word is made of
 _JOIN = r"[\s\-_/]+"                # what may stand between the words of a phrase
 _SPLIT = re.compile(r"[\s\-_/]+")
@@ -102,10 +113,24 @@ _CONSONANT_Y = re.compile(r"[^\W\d_aeiou]y\Z", re.IGNORECASE)
 
 def active(cfg: dict) -> list:
     """The doors in force: the defaults, each replaced by a config door of
-    the same name, then the other config doors in their order. Copies."""
+    the same name, then the other config doors in their order. Copies.
+
+    With stages.build.instructions "edit" the built-in agent-settings door
+    comes without INSTRUCTION_DOOR_WORDS and INSTRUCTION_DOOR_PATHS; every
+    other word and path of it stays. A config door named agent-settings is
+    the operator's own list and is used exactly as written, whatever the
+    mode, and so is every other config door. The mode is asked on every
+    call and nothing is kept, so a changed config takes effect at once. A
+    door already recorded on a triage record is not this function's: it
+    stays until a re-groom or `factory clear-door`."""
     mine = list((cfg or {}).get("oneWayDoors") or [])
     named = {door.get("name"): door for door in mine if isinstance(door, dict)}
     found = [copy.deepcopy(named.get(door["name"], door)) for door in DEFAULT_DOORS]
+    if store.instruction_mode(cfg) == "edit" and INSTRUCTION_DOOR not in named:
+        for door in found:
+            if door["name"] == INSTRUCTION_DOOR:
+                door["words"] = [w for w in door["words"] if w not in INSTRUCTION_DOOR_WORDS]
+                door["paths"] = [p for p in door["paths"] if p not in INSTRUCTION_DOOR_PATHS]
     defaults = {door["name"] for door in DEFAULT_DOORS}
     found.extend(copy.deepcopy(door) for door in mine
                  if isinstance(door, dict) and door.get("name") not in defaults)
