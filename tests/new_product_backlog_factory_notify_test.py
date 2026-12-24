@@ -2285,6 +2285,43 @@ class InstructionDigestTest(unittest.TestCase):
         self.assertLessEqual(len(line), len("- BL-040 changed .") + 3 * (
             notify.INSTRUCTION_FILE_SHOWN + 2) + len(" and 9 more"))
 
+    def test_a_long_path_keeps_its_end(self):
+        most = notify.INSTRUCTION_FILE_SHOWN
+        self.assertEqual(most, 80)
+        long = "a" * 60 + "/" + "b" * 60 + "/packages/api/CLAUDE.md"
+        at_bound = "d" * (most - len("/AGENTS.md")) + "/AGENTS.md"
+        found = [an_event("pr-merged", item="BL-040", number=9, by="factory",
+                          instructions=[long, at_bound, "x" + at_bound])]
+        self.assertIn("- BL-040 changed \u2026/packages/api/CLAUDE.md, " + at_bound
+                      + ", \u2026/AGENTS.md.", self.full(found))
+        longest = "c/" * ((core.PATH_MAX - len("CLAUDE.md")) // 2) + "CLAUDE.md"
+        [line] = [line for line in self.full([an_event(
+            "pr-merged", item="BL-040", number=9, by="factory", instructions=[longest])])
+            if " changed " in line]
+        self.assertTrue(line.startswith("- BL-040 changed \u2026/c/c/"), line)
+        self.assertTrue(line.endswith("/c/CLAUDE.md."), line)
+        self.assertLessEqual(len(line), len("- BL-040 changed .") + most)
+
+    def test_a_later_merge_by_the_operator_hides_no_factory_merge(self):
+        found = [self.EDITED[0],
+                 an_event("pr-merged", item="BL-040", number=14, by="operator",
+                          instructions=["AGENTS.md"])]
+        lines = self.full(found)
+        at = lines.index("- BL-040: shipped, merged by you.")
+        self.assertEqual(lines[at + 1], "- BL-040 changed CLAUDE.md.")
+        self.assertIn("1 changed an instruction file, ",
+                      notify.digest_text("proj", board_like([]), found, "minimal"))
+
+    def test_two_factory_merges_of_one_item_name_the_files_of_both(self):
+        found = [self.EDITED[0],
+                 an_event("pr-merged", item="BL-040", number=14, by="factory",
+                          instructions=["docs/AGENTS.md", "CLAUDE.md"]),
+                 an_event("pr-merged", item="BL-040", number=15, by="factory")]
+        self.assertEqual([line for line in self.full(found) if " changed " in line],
+                         ["- BL-040 changed CLAUDE.md, docs/AGENTS.md."])
+        self.assertIn("1 changed an instruction file, ",
+                      notify.digest_text("proj", board_like([]), found, "minimal"))
+
     def test_the_lines_are_inside_the_digests_cut(self):
         many = [an_event("pr-merged", item=f"BL-{n:03d}", number=n, by="factory",
                          instructions=["d/" + "x" * 70 + "/CLAUDE.md"] * 3)

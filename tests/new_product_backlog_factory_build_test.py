@@ -1583,6 +1583,34 @@ class InstructionBoundsTest(Project):
             "reader of the pull request cannot see"])
         self.assertEqual(build._unseen("a\ud800b"), "a lone surrogate (U+D800)")
 
+    def test_a_variation_selector_and_a_grapheme_joiner_are_refused(self):
+        # They show as nothing after a letter, and a run of them can carry a text.
+        cases = [(char, "a variation selector") for char in
+                 ("\ufe00", "\ufe0d", "\U000e0100", "\U000e01ef", "\u180b", "\u180d", "\u180f")]
+        cases.append(("\u034f", "a combining grapheme joiner"))
+        for char, what in cases:
+            with self.subTest(char=f"U+{ord(char):04X}"):
+                self.assertEqual(
+                    self.problems({"CLAUDE.md": self.rules(0, ["Seen.", f"a{char}b"])}), [
+                        f"CLAUDE.md: added line 2 holds {what} (U+{ord(char):04X}), which a "
+                        "reader of the pull request cannot see"])
+
+    def test_a_joiner_or_an_emoji_selector_with_nothing_to_join_is_refused(self):
+        four = ("\ufe0e", "\ufe0f", "\u200c", "\u200d")
+        for char in four:
+            for line in [char + "a"] + ["a" + before + char + "b" for before in four]:
+                with self.subTest(line=ascii(line)):
+                    self.assertEqual(self.problems({"CLAUDE.md": self.rules(0, [line])}), [
+                        "CLAUDE.md: added line 1 holds a joiner or an emoji selector at the "
+                        "start of the line or right after another one "
+                        f"(U+{ord(char):04X}), which a reader of the pull request cannot see"])
+
+    def test_an_emoji_and_a_word_with_one_joiner_pass(self):
+        fine = ["\u2764\ufe0f is a heart", "\u2764\ufe0e too",
+                "\U0001f468\u200d\U0001f469\u200d\U0001f467 is a family",
+                "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"]
+        self.assertEqual(self.problems({"CLAUDE.md": self.rules(0, fine)}), [])
+
     def test_a_tab_a_joiner_a_fence_and_a_removed_bad_line_pass(self):
         fine = ["\tindented with a tab", "a\u200db and c\u200cd", "```bash", "make test", "```",
                 "caf\u00e9 \U0001f600", "ends with a return\r"]
@@ -4852,6 +4880,21 @@ class InstructionValidateTest(Validated):
             "instruction file: @src/a.py",
             "the change touches protected paths, imported by the project's instructions: "
             "src/a.py (imported at the head by CLAUDE.md, not at the base)"])
+
+    def test_an_added_line_that_repeats_an_at_of_the_base_is_refused_alone(self):
+        found = self.checked({"CLAUDE.md": self.RULES + "Read @AGENTS.md first.\n"})
+        self.assertEqual(found, [build.INSTRUCTION_AT_ADDED.format(file="CLAUDE.md", n=1)])
+        self.assertTrue(self.no_facts())
+
+    def test_an_edit_under_a_test_path_is_a_changed_test_and_a_persons(self):
+        self.assertIn("tests/**", self.cfg["stages"]["verify"]["testPaths"])
+        self.base_with({"tests/CLAUDE.md": "# Tests\n"})
+        self.assertEqual(self.checked({"tests/CLAUDE.md": "# Tests\nA fact.\n",
+                                       "docs/more.md": "m\n"}), [])
+        record, gates = self.gates()
+        self.assertEqual([e["file"] for e in record["instructions"]], ["tests/CLAUDE.md"])
+        self.assertEqual(record["testsChanged"], ["tests/CLAUDE.md"])
+        self.assertIn("tests-changed", gates)
 
     def test_the_classes_and_the_door_are_those_of_the_other_paths(self):
         # src/api/AGENTS.md is in no class and under **/api/**, a path of the built-in

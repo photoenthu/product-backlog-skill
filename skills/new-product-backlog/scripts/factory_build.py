@@ -868,8 +868,8 @@ def imports_problem(root, base, head, changed, links=None, check=None, stage="bu
     operator can do; `stage` ("build" or "review") is the stage asking.
 
     `allowed` holds the files of the allowed instruction edits
-    (instruction_edits): a changed path in it is never refused for being an
-    imported path, directly or read through a link, so a project whose
+    (instruction_edits): a changed path in it is not refused for being
+    imported at the base, directly or read through a link, so a project whose
     CLAUDE.md is the one line `@AGENTS.md` can still get an edit of its
     AGENTS.md. Nothing else is left out for it: the file's own imports are
     held by instruction_problems, no other imported file may change, and a
@@ -2877,8 +2877,9 @@ def kept_doc_notes(result, root, base) -> tuple:
 INSTRUCTION_OPENED = ("CLAUDE.md", "**/CLAUDE.md", "AGENTS.md", "**/AGENTS.md")
 # What an added line of an instruction file may not hold, by Unicode
 # category: a reader of the pull request cannot see it, and an agent would
-# read it. A tab passes, and so do the two joiners a plain line may hold
-# (factory_stages.JOINERS). A code fence passes too, which a result's text
+# read it. A tab passes, and so does one of the two joiners a plain line may
+# hold (factory_stages.JOINERS) after another character (INSTRUCTION_JOINERS
+# below). A code fence passes too, which a result's text
 # may not hold (factory_stages.plain_line_problem): an instruction file
 # shows its commands in fenced blocks. Cn is what Python's Unicode data does
 # not know, so a character newer than that data is refused too.
@@ -2889,6 +2890,17 @@ INSTRUCTION_UNSEEN = {"Cc": "a control character", "Cf": "a format character",
 # Characters of a letter's or a symbol's category that show as blank space:
 # the Hangul fillers and the empty braille pattern.
 INSTRUCTION_BLANK = ("\u115f", "\u1160", "\u3164", "\uffa0", "\u2800")
+# Characters of a mark's category that show as nothing. A run of variation
+# selectors can carry a hidden text after one letter, so every one is refused
+# but the two that say how an emoji is drawn (U+FE0E, U+FE0F). Those two and
+# the two joiners are needed, one at a time, by emoji and by real scripts:
+# one passes after any other character, and is refused at a line's start and
+# right after another of the four. That also refuses the few emoji made of a
+# selector and then a joiner (the rainbow flag): the strict side.
+INSTRUCTION_SELECTORS = (("\ufe00", "\ufe0d"), ("\U000e0100", "\U000e01ef"),
+                         ("\u180b", "\u180d"), ("\u180f", "\u180f"))
+GRAPHEME_JOINER = "\u034f"
+INSTRUCTION_JOINERS = stages.JOINERS + ("\ufe0e", "\ufe0f")
 NOT_UTF8 = "bytes that are not UTF-8 text (U+FFFD)"
 INSTRUCTIONS_TOO_MANY = ("the change edits {n} instruction files, and a build may edit at most "
                          "{most}: {names}")
@@ -3000,22 +3012,42 @@ def _import_tokens(text) -> list:
     return [(match.group(1), _readings(match.group(1))) for match in _IMPORT.finditer(text)]
 
 
+def _unseen_kind(char, before):
+    """In words, what a reader cannot see of `char` after the character
+    `before` ("" at a line's start), or None. See _unseen."""
+    if char in INSTRUCTION_JOINERS:
+        if before and before not in INSTRUCTION_JOINERS:
+            return None
+        return ("a joiner or an emoji selector at the start of the line or right after "
+                "another one")
+    if any(first <= char <= last for first, last in INSTRUCTION_SELECTORS):
+        return "a variation selector"
+    if char == GRAPHEME_JOINER:
+        return "a combining grapheme joiner"
+    if char in INSTRUCTION_BLANK:
+        return "a blank character"
+    return None if char == "\t" else INSTRUCTION_UNSEEN.get(unicodedata.category(char))
+
+
 def _unseen(line):
     """What `line` holds that a reader of the pull request cannot see, in
     words with the character's number, or None: the first character of a
-    category in INSTRUCTION_UNSEEN (a tab and the two joiners pass) or in
-    INSTRUCTION_BLANK, or U+FFFD, which is what git's output holds where the
-    file's bytes are not UTF-8 (a lone surrogate written to a file is such
-    bytes)."""
+    category in INSTRUCTION_UNSEEN (a tab passes), in INSTRUCTION_BLANK or
+    INSTRUCTION_SELECTORS, the combining grapheme joiner, one of
+    INSTRUCTION_JOINERS at the line's start or right after another of them,
+    or U+FFFD, which is what git's output holds where the file's bytes are
+    not UTF-8 (a lone surrogate written to a file is such bytes). Not found:
+    a combining mark over a visible letter, a line of only spaces, a
+    carriage return at a line's end (git's reader strips it), and a single
+    joiner or emoji selector after another character."""
+    before = ""
     for char in line:
-        if char == "\t" or char in stages.JOINERS:
-            continue
         if char == "\ufffd":
             return NOT_UTF8
-        what = ("a blank character" if char in INSTRUCTION_BLANK
-                else INSTRUCTION_UNSEEN.get(unicodedata.category(char)))
+        what = _unseen_kind(char, before)
         if what is not None:
             return f"{what} (U+{ord(char):04X})"
+        before = char
     return None
 
 

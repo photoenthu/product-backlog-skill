@@ -776,31 +776,50 @@ def _shipped(found: list) -> dict:
     return shipped
 
 
+def _file_shown(path: str) -> str:
+    """`path` as one plain line of at most INSTRUCTION_FILE_SHOWN
+    characters. A longer one keeps its end, "\u2026/" and the last segments
+    that fit, because the file's name is what the reader must see."""
+    text = plain(path, core.PATH_MAX)
+    if len(text) <= INSTRUCTION_FILE_SHOWN:
+        return text
+    kept = ""
+    for part in reversed(text.split("/")):
+        longer = "/" + part + kept
+        if len(ELLIPSIS + longer) > INSTRUCTION_FILE_SHOWN:
+            break
+        kept = longer
+    return ELLIPSIS + kept if kept else plain(text, INSTRUCTION_FILE_SHOWN)
+
+
 def _instructed(found: list) -> dict:
     """{item: words} of the pull requests the factory merged whose build
-    edited instruction files: the files a pr-merged event with `by`
+    edited instruction files: the files every pr-merged event with `by`
     factory carries as `instructions` (factory_merge writes them from the
-    merged row's build record, so the digest reads no row). The words name
-    at most INSTRUCTION_FILES_SHOWN files, each one plain line of at most
-    INSTRUCTION_FILE_SHOWN characters, then "and N more". A merge by the
-    operator is left out: they read the pull request before merging it.
+    merged row's build record, so the digest reads no row), each once, in
+    the order of the events. The words name at most INSTRUCTION_FILES_SHOWN
+    files (_file_shown), then "and N more". A merge by the operator adds
+    nothing (they read the pull request before merging it) and hides
+    nothing: what the factory merged earlier in the day is still said.
 
     Why it is said at all: with stages.build.instructions `edit`, a line a
     model wrote can reach main, and so every later session's instructions,
     without the operator reading it first. The digest is where they hear
     of it afterwards."""
-    out: dict = {}
+    merged: dict = {}
     for e in found:
         files = e.get("instructions")
         if e.get("type") != "pr-merged" or e.get("by") != "factory" \
                 or not isinstance(e.get("item"), str) or not isinstance(files, list):
             continue
-        names = [plain(f, INSTRUCTION_FILE_SHOWN) for f in files if isinstance(f, str)]
-        names = [name for name in names if name]
-        if not names:
-            continue
+        for path in files:
+            if isinstance(path, str) and _file_shown(path):
+                merged.setdefault(e["item"], {})[path] = _file_shown(path)
+    out: dict = {}
+    for item, shown in merged.items():
+        names = list(shown.values())
         more = len(names) - INSTRUCTION_FILES_SHOWN
-        out[e["item"]] = ", ".join(names[:INSTRUCTION_FILES_SHOWN]) + (
+        out[item] = ", ".join(names[:INSTRUCTION_FILES_SHOWN]) + (
             f" and {more} more" if more > 0 else "")
     return out
 
@@ -851,7 +870,7 @@ def digest_text(project, like: dict, found, detail) -> str:
     by_factory = sum(1 for by in shipped.values() if by == "factory")
     by_you = sum(1 for by in shipped.values() if by == "operator")
     instructed = _instructed(found)
-    changed = [item for item, by in shipped.items() if by == "factory" and item in instructed]
+    changed = [item for item in shipped if item in instructed]
     assumed = sum(e.get("assumed") for e in found
                   if e.get("type") == "questions-screened" and _whole(e.get("assumed")))
     defaulted = [e for e in found if e.get("type") == "decision-settled"
