@@ -1061,16 +1061,19 @@ def _finding_line(entry) -> str:
 
 def evidence(findings, unfinished=(), not_plain=()) -> str:
     """The rework evidence, one line each: first what the review found
-    unfinished, "unfinished <text>", then each added instruction line it
-    did not take for a plain fact, "not plain <file>: <text> (why: <why>)",
-    then the findings, "<severity> <file>:<line> <text>" (no ":<line>"
-    without a line), the blockers first, then the rest in the order the
-    review gave them."""
+    unfinished, "unfinished <text>", then the blocking findings, "<severity>
+    <file>:<line> <text>" (no ":<line>" without a line), then each added
+    instruction line it did not take for a plain fact, "not plain <file>:
+    <text> (why: <why>)", then the other findings, by severity. Findings of
+    one severity keep the order the review gave them. Why the blockers come
+    before the `not plain` lines: factory_build.back keeps only the first
+    core.EVIDENCE_MAX characters, and those lines alone can fill them."""
     ordered = sorted(findings, key=lambda f: core.SEVERITIES.index(f["severity"]))
     return "\n".join([f"unfinished {text}" for text in unfinished]
+                     + [_finding_line(f) for f in ordered if f["severity"] == "blocker"]
                      + [f"not plain {e['file']}: {e['text']} (why: {e['why']})"
                         for e in not_plain]
-                     + [_finding_line(f) for f in ordered])
+                     + [_finding_line(f) for f in ordered if f["severity"] != "blocker"])
 
 
 def review_next(item, result, ctx) -> dict:
