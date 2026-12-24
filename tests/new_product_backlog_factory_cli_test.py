@@ -2384,6 +2384,26 @@ class FactoryPrOpenCliTest(unittest.TestCase):
             "    to add to CLAUDE.md: The timeout has one owner.",
             "    left out (docs, the README): No page describes it yet."])
 
+    def notes_fail(self, failure):
+        planned_gh(self, self.opening, self.path.parent)
+        with mock.patch.object(factory, "_commit"), \
+                mock.patch.object(factory_merge, "pulls", side_effect=failure):
+            code, out, err = self.run_cli("--open")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.splitlines(), [f"BL-001: pull request #5 opened: {PR_URL}"])
+        self.assertEqual(self.row()["factory"]["pr"]["number"], 5)
+        return err
+
+    def test_notes_that_cannot_be_read_do_not_undo_an_opening(self):
+        # The pull request is open and recorded by then: a backlog that
+        # cannot be read for the notes is one line, never a traceback.
+        err = self.notes_fail(PermissionError(13, "Permission denied"))
+        self.assertEqual(err, "BL-001: its notes could not be listed (Permission denied)\n")
+
+    def test_notes_of_a_backlog_that_is_damaged_by_then_are_one_line_too(self):
+        err = self.notes_fail(core.BacklogError("the backlog\nis not JSON"))
+        self.assertEqual(err, "BL-001: its notes could not be listed (the backlog is not JSON)\n")
+
     def test_a_gh_that_fails_takes_no_lock_and_writes_nothing(self):
         planned_gh(self, {"pr list": {"err": "HTTP 502: Bad Gateway\n", "code": 1}},
                    self.path.parent)

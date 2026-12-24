@@ -263,6 +263,20 @@ class GatesTest(unittest.TestCase):
         it = item(reviewed=reviewed_record(C2, withheld=["docs/big.bin: a binary file"]))
         self.assertEqual(self.gates(it), ["escalated"])
 
+    def test_a_pass_beside_something_unfinished_is_escalated(self):
+        # A row core accepts (written by hand, or arriving with a pull): the
+        # review's own validate refuses the pair, so only the gate can hold it.
+        record = reviewed_record(C2, unfinished=["the settings page has no save button"])
+        self.assertEqual(record["verdict"], "pass")
+        self.assertEqual(core._validate_reviewed(record, "reviewed"), [])
+        self.assertTrue(review.person_merges(record))
+        it = item(reviewed=record)
+        self.assertEqual(self.gates(it), ["escalated"])
+        self.assertFalse(merge.would_merge(it, config()))
+        for empty in ([], None):
+            with self.subTest(unfinished=empty):
+                self.assertFalse(review.person_merges(dict(record, unfinished=empty)))
+
     def test_class_fails_for_an_empty_list_and_a_class_not_in_auto(self):
         self.assertEqual(self.gates(item(build=build_record(C1, C2, classes=[]))), ["class"])
         cfg = config()

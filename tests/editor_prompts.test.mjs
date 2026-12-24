@@ -1936,6 +1936,13 @@ assert.equal(fxEventText({ type: "pr-updated", item: "BL-001", number: 5, who: "
                            why: ["mode", "repo-changed"] }),
   "pr-updated · item BL-001 · number 5 · who operator · why mode, repo-changed");
 
+/* ---------- fxEventText: a build whose doc notes were dropped says how many ---------- */
+assert.equal(fxEventText({ type: "built", item: "BL-001", run: "r-1", head: "c".repeat(40), files: 2,
+                           lines: 30, door: null, testsChanged: 0, triedToPush: false,
+                           method: "full", docNotesDropped: 2 }),
+  "built · item BL-001 · docNotesDropped 2");
+assert.equal(fxEventText({ type: "built", item: "BL-001", method: "direct" }), "built · item BL-001");
+
 /* ---------- fxEditorText: this editor not registered (review D I2) ---------- */
 assert.equal(fxEditorText(false),
   "This editor's port is not registered, so verification commands can reach it: " +

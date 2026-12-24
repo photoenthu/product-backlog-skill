@@ -2011,6 +2011,20 @@ def _failure_why(e) -> str:
     return f"{type(e).__name__}: {e}"
 
 
+def _memo_kept(backlog_path, item, memo) -> None:
+    """Write the replay's note back after a copy that could not be made.
+    make starts meta.json again before it can fail, and without the note
+    the next tick would replay the same return again, and say so again, on
+    every tick while the copy cannot be made. A note that cannot be written
+    either changes nothing: the refusal that follows is the same."""
+    if memo is None:
+        return
+    try:
+        ws.note(backlog_path, item["id"], REPLAY_KEY, memo)
+    except Exception:                   # the work folder itself is what failed
+        pass
+
+
 def _replay(item, cfg, now, backlog):
     """build_shortcut's work. The replay's git runs in a copy nothing has
     run in: ws.make made it in this call, and no build, set-up command or
@@ -2082,6 +2096,8 @@ def _replay(item, cfg, now, backlog):
     conflicts = fgit.replay(repo, head, env=ws.COPY_GIT_ENV)
     if conflicts is not None:
         return _replay_noted(backlog, item, now, base, "conflict", files=conflicts)
+    if store.stopped(backlog):          # the last point with nothing in the main repository:
+        return None                     # no note, so the tick after resume replays
     held = ws.hold(backlog, item["id"], token)
     try:
         problems, new, changed, tests = _branch_problems(item, cfg, backlog, root, branch, base,
@@ -2281,10 +2297,13 @@ def build_prepare(item, cfg, ctx) -> None:
                 if memo["result"] == "conflict":
                     _leave_patch(backlog, item, root, made["repo"], memo)
         except (ws.CopyMoved, ws.CopyEmpty) as e:    # the base moved: the next tick tries again
+            _memo_kept(backlog, item, memo)
             raise NotNow("fetch", e.text or e.kind) from None
         except fgit.GitError as e:      # a grafts file, a disk that is full
+            _memo_kept(backlog, item, memo)
             raise NotNow("workspace", e.text or e.kind) from None
         except (RuntimeError, OSError) as e:     # a temporary root another user made, a full disk
+            _memo_kept(backlog, item, memo)
             raise NotNow("workspace", _one_line(e)) from None
         ctx["check"]()
         commands = cfg["workspace"]["setup"]

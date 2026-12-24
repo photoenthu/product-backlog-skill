@@ -837,8 +837,10 @@ def _factory(args, path: Path) -> int:
         try:                                    # the notes, as `factory prs` lists them
             noted = [p for p in factory._no_paths(factory_merge.pulls(core.load(path), cfg))
                      if p.get("id") == args.id]
-        except core.BacklogError:
+        except (core.BacklogError, OSError) as e:   # the opening stands: one line, the same exit
             noted = []
+            why = e.strerror or type(e).__name__ if isinstance(e, OSError) else str(e)
+            print(_shown(f"{args.id}: its notes could not be listed ({why})"), file=sys.stderr)
         for pull in noted:
             for line in _pull_notes(pull):
                 print(line)

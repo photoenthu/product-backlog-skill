@@ -466,10 +466,15 @@ def _facts(ctx, head) -> dict:
 
 def person_merges(reviewed) -> bool:
     """Whether a person must merge an item with this reviewed record: the
-    reviewer escalated it, or it was not shown everything (`withheld`),
-    whatever its verdict. What the merge stage reads."""
+    reviewer escalated it, it was not shown everything (`withheld`), or it
+    lists something `unfinished`, whatever its verdict. What the merge stage
+    reads. review_validate refuses a pass beside `unfinished`, but core
+    accepts the pair in a row written by hand or arriving with a pull, and
+    the pull request's text would call the change unfinished while the
+    factory merged it."""
     return isinstance(reviewed, dict) and (reviewed.get("verdict") == "escalate"
-                                           or bool(reviewed.get("withheld")))
+                                           or bool(reviewed.get("withheld"))
+                                           or bool(reviewed.get("unfinished")))
 
 
 # ------------------------------------------------------------------- prepare ----

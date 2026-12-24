@@ -914,7 +914,8 @@ def _guarded(add, name, check, *args) -> None:
 def _build_checks(add, path, cfg, state, run, home, binary, version) -> None:
     """The lines a build needs, after every other, while stages.build.mode
     is not off: sandbox, editors, gh, remote, verify, main, job and workspace, then
-    `not now` (a note) for a stage set aside. While build is off only three
+    `not now` (a note) for a stage set aside, and `method` (a note, after job)
+    for a full build under a cap below the default. While build is off only three
     can appear, and none fails: `not now`, `verify` when a
     set-up or verification command is set (a note, so that set-up can read
     the preflight before build is switched on), and `workspace` when a work
@@ -934,8 +935,28 @@ def _build_checks(add, path, cfg, state, run, home, binary, version) -> None:
     if build_on:
         _guarded(add, "main", _main_check, path, root, cfg, state)
         _guarded(add, "job", _job_check, run, path, root, home)
+        _guarded(add, "method", _method_check, cfg)
     _guarded(add, "workspace", _workspace_check, path, build_on, root)
     _guarded(add, "not now", _not_now_check, state)
+
+
+def _method_check(add, cfg) -> None:
+    """A note, never a failure, and only when there is one: each level that
+    builds by the full method under a budget or a time below this release's
+    default for it. A config saved by 0.17.x keeps its own figures, and a
+    full build under a direct build's cap ends at the cap. The operator may
+    want it so."""
+    usual = store.DEFAULT_CONFIG["stages"]["build"]["byComplexity"]
+    notes = []
+    for name, level in cfg["stages"]["build"]["byComplexity"].items():
+        cap, least = (level["maxBudgetUsd"], level["timeoutSeconds"]), usual[name]
+        if level["method"] == "full" and (cap[0] < least["maxBudgetUsd"]
+                                          or cap[1] < least["timeoutSeconds"]):
+            notes.append(f"{name} builds by the full method under a cap of {cap[0]:g} dollars "
+                         f"and {cap[1] // 60} minutes (the defaults are "
+                         f"{least['maxBudgetUsd']:g} and {least['timeoutSeconds'] // 60})")
+    if notes:
+        add("method", True, "; ".join(notes), note=True)
 
 
 def _not_now_check(add, state) -> None:

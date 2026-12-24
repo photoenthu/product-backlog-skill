@@ -88,7 +88,7 @@ How to start one. Code holds each of these rules:
 - Never name a `model` in the call. Every sub-agent runs on this build's model, and a
   call that names one is refused.
 - Never set `run_in_background`. A sub-agent runs in the foreground and you wait for its
-  report. A call that asks for the background is refused.
+  report. Do not ask for the background.
 - Give the call only `subagent_type`, `description` and `prompt`. A call that carries any
   other parameter is refused.
 - One `implementer` at a time: they share this folder and this branch. Several
@@ -193,8 +193,9 @@ every step for the whole item.
 - You are on your own: nobody can be asked. Where a choice is open, make the choice the repository's
   conventions point to and record it in `choices`. When a wrong guess would waste the
   build, stop and answer `blocked` with the question instead.
-- Only committed work counts. Anything left uncommitted is lost, the spec and the plan
-  excepted: code keeps a copy of both beside the run's record.
+- Only committed work counts. Anything left uncommitted is lost. Of a build that returns
+  `built` and passes code's checks, code keeps a copy of the spec and the plan beside the
+  run's record.
 - These rules bind every sub-agent too. Each role's own instructions repeat them.
 
 ## What to return

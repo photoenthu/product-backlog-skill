@@ -5630,6 +5630,94 @@ class TickTest(Project):
         self.assertEqual(meta["replay"]["result"], "conflict")
         self.assertEqual(meta["setupFailed"]["check"], "setup")
 
+    def test_a_replay_whose_copy_cannot_be_made_is_tried_and_said_once(self):
+        # Final review B, I-1: with a standing fault of the copy (a grafts
+        # file in the main repository) prepare's make emptied meta.json and
+        # failed, so the replay's note was lost and every tick replayed and
+        # wrote a replay-failed event again.
+        factory.tick(self.backlog, runner=self.runner, now=NOW)
+        self.conflicted({"src/thing.py": "THING = 2\n"}, NOW + timedelta(minutes=1))
+        (self.root / ".git" / "info").mkdir(exist_ok=True)
+        (self.root / ".git" / "info" / "grafts").write_text("")
+        results = [factory.tick(self.backlog, runner=self.runner,
+                                now=NOW + timedelta(minutes=minutes))
+                   for minutes in (5, 10, 15)]
+        self.assertEqual([r["outcome"] for r in results], ["workspace"] * 3)
+        self.assertTrue(all("grafts" in r["detail"] for r in results), results)
+        seen = events.recent(self.backlog, 200)
+        failed = [e for e in seen if e["type"] == "replay-failed"]
+        self.assertEqual(len(failed), 1, failed)
+        self.assertIn("grafts", failed[0]["why"])
+        self.assertEqual(len([e for e in seen if e["type"] == "stage-not-now"]), 1)
+        self.assertEqual(len(self.specs), 1)        # the first build's, and no other
+        obj = self.item_factory()
+        self.assertEqual((obj["stage"], obj["attempts"].get("build", 0)), ("build", 0))
+        memo = ws.read_meta(self.backlog, self.a)["replay"]
+        self.assertEqual((memo["result"], memo["for"]), ("failed", obj["rework"]["at"]))
+
+    def test_a_conflicts_note_outlives_a_copy_that_could_not_be_made_once(self):
+        # The same for a fault that passes (the base moved while the copy was
+        # made): the conflict is said once and its patch still reaches the build.
+        factory.tick(self.backlog, runner=self.runner, now=NOW)
+        old_base = self.item_factory()["build"]["base"]
+        self.conflicted({"src/thing.py": "THING = 2\n"}, NOW + timedelta(minutes=1))
+        real = ws.make
+        calls = []
+
+        def make(backlog, item, base, *args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:                     # prepare's own, after the replay's:
+                base = old_base                     # the ref is no longer where it was asked
+            return real(backlog, item, base, *args, **kwargs)
+
+        with mock.patch.object(build.ws, "make", side_effect=make):
+            first = factory.tick(self.backlog, runner=self.runner,
+                                 now=NOW + timedelta(minutes=5))
+            self.assertEqual(first["outcome"], "fetch")
+            self.assertEqual(ws.read_meta(self.backlog, self.a)["replay"]["result"], "conflict")
+            second = factory.tick(self.backlog, runner=self.runner,
+                                  now=NOW + timedelta(minutes=10))
+        self.assertEqual((second["outcome"], second["result"]), ("ran", "ok"))
+        self.assertEqual(self.copied["lastPatch"], ".factory/last.patch")
+        told = [e for e in events.recent(self.backlog, 200) if e["type"] == "replay-conflicted"]
+        self.assertEqual(len(told), 1)
+        self.assertEqual(len(calls), 3)             # the replay's, prepare's twice
+
+    def test_a_stop_set_during_a_replay_holds_it(self):
+        # Final review B, M-1: the stop switch wins. A replay that was working
+        # when the stop was set moves nothing into the main repository.
+        factory.tick(self.backlog, runner=self.runner, now=NOW)
+        first = self.item_factory()["build"]
+        new_base = self.conflicted({"other.txt": "x\n"}, NOW + timedelta(minutes=1))
+        real = fgit.replay
+
+        def replay(*args, **kwargs):
+            found = real(*args, **kwargs)
+            store.set_stop(self.backlog, "test", NOW + timedelta(minutes=5))
+            return found
+
+        with mock.patch.object(build.fgit, "replay", side_effect=replay), \
+                mock.patch.object(build.ws, "collect", wraps=ws.collect) as collect:
+            result = factory.tick(self.backlog, runner=self.runner,
+                                  now=NOW + timedelta(minutes=5))
+        self.assertEqual(result["outcome"], "stopped")
+        collect.assert_not_called()                 # nothing reached the main repository
+        obj = self.item_factory()
+        self.assertEqual((obj["stage"], obj["build"]), ("build", first))
+        self.assertEqual(fgit.head_of(self.root, "refs/heads/" + first["branch"]), first["head"])
+        self.assertNotIn("replay", ws.read_meta(self.backlog, self.a) or {})
+        seen = [e["type"] for e in events.recent(self.backlog, 200)]
+        self.assertNotIn("replay-failed", seen)
+        self.assertNotIn("build-replayed", seen)
+        self.assertEqual(len(self.specs), 1)
+        # Resumed, the next tick replays.
+        factory.resume(self.backlog, "test", NOW + timedelta(minutes=8))
+        factory.tick(self.backlog, runner=self.runner, now=NOW + timedelta(minutes=10))
+        obj = self.item_factory()
+        self.assertEqual((obj["stage"], obj["build"]["replayed"], obj["build"]["base"]),
+                         ("verify", True, new_base))
+        self.assertEqual(len(self.specs), 1)
+
 
 
 KIT_DIR = Path(__file__).resolve().parent / "fixtures" / "build_sandbox"

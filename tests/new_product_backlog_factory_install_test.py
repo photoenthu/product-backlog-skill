@@ -2416,6 +2416,31 @@ class BuildDoctorTest(unittest.TestCase):
             install.fexec.profile([], [])
         self.assertEqual(ports.call_count, 2)
 
+    def test_a_full_build_under_a_cap_below_the_default_is_a_note(self):
+        # A config saved by 0.17.x keeps its own figures, and 0.18.0 builds
+        # moderate and complex by the full method under them.
+        self.assertNotIn("method", {c["name"] for c in self.doctor()})
+        cfg = store.load_config(self.path)
+        levels = cfg["stages"]["build"]["byComplexity"]
+        levels["simple"].update(maxBudgetUsd=1.0, timeoutSeconds=600)     # direct: not named
+        levels["moderate"].update(maxBudgetUsd=15.0, timeoutSeconds=5400)
+        levels["complex"].update(timeoutSeconds=3600)
+        store.save_config(self.path, cfg)
+        check = self.line("method")
+        self.assertNote(check)
+        self.assertEqual(check["detail"],
+                         "moderate builds by the full method under a cap of 15 dollars and 90 "
+                         "minutes (the defaults are 30 and 120); complex builds by the full "
+                         "method under a cap of 80 dollars and 60 minutes (the defaults are 80 "
+                         "and 180)")
+        levels["moderate"]["method"] = levels["complex"]["method"] = "direct"
+        store.save_config(self.path, cfg)
+        self.assertNotIn("method", {c["name"] for c in self.doctor()})
+        levels["moderate"]["method"] = "full"
+        store.save_config(self.path, cfg)
+        self.configure(build="off")
+        self.assertNotIn("method", {c["name"] for c in self.doctor()})
+
     def test_a_stage_set_aside_is_a_note(self):
         # Review D I3: build set aside every tick (its set-up fails) was all ok.
         self.assertNotIn("not now", {c["name"] for c in self.doctor()})

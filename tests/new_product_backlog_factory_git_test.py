@@ -1080,6 +1080,27 @@ class ReplayTest(Project):
                               input=patch, capture_output=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
 
+    def test_the_patch_keeps_three_lines_of_context_whatever_the_config_says(self):
+        # diff.context = 0 would leave a hunk no line to be placed by, and
+        # diff.interHunkContext would join hunks: both are pinned by flags.
+        lines = [f"line {n}\n" for n in range(1, 31)]
+        before = plumbed_commit(self.root, self.first, {"src/long.txt": "".join(lines).encode()})
+        lines[9], lines[19] = "line ten\n", "line twenty\n"
+        after = plumbed_commit(self.root, before, {"src/long.txt": "".join(lines).encode()})
+        plain = fgit.patch_bytes(self.root, before, after, 100000)
+        for name, text in (("context", "[diff]\n\tcontext = 0\n"),
+                           ("wide", "[diff]\n\tcontext = 9\n"),
+                           ("joined", "[diff]\n\tinterHunkContext = 20\n")):
+            with self.subTest(config=name):
+                config = self.scratch / f"{name}.gitconfig"
+                config.write_text(text)
+                with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config)}):
+                    patch = fgit.patch_bytes(self.root, before, after, 100000)
+                self.assertEqual(patch, plain)
+        self.assertIn(b"@@ -7,7 +7,7 @@", plain)
+        self.assertIn(b"@@ -17,7 +17,7 @@", plain)
+        self.assertIn(b"\n line 9\n-line 10\n+line ten\n line 11\n", plain)
+
     def test_a_binary_file_is_in_the_patch(self):
         change = plumbed_commit(self.root, self.first, {"logo.bin": b"\x00\x01\x02" * 50})
         patch = fgit.patch_bytes(self.root, self.first, change, 100000)
