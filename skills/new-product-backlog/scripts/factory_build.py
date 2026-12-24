@@ -828,7 +828,8 @@ def base_imports_problem(root, base, links=None, stage="build"):
     return None
 
 
-def imports_problem(root, base, head, changed, links=None, check=None, stage="build"):
+def imports_problem(root, base, head, changed, links=None, check=None, stage="build",
+                    allowed=()):
     """Why the change from `base` to `head` (`changed`, factory_git.changed)
     touches a file the project's instructions import, or None. Refused,
     each named with the file that imports it:
@@ -855,9 +856,20 @@ def imports_problem(root, base, head, changed, links=None, check=None, stage="bu
     argument) is called before each git read: what it raises passes
     through. A tree that cannot be read, or imports that cannot all be read,
     are a problem too (it fails closed), saying which commit and what the
-    operator can do; `stage` ("build" or "review") is the stage asking."""
+    operator can do; `stage` ("build" or "review") is the stage asking.
+
+    `allowed` holds the files of the allowed instruction edits
+    (instruction_edits): a changed path in it is never refused for being an
+    imported path, directly or read through a link, so a project whose
+    CLAUDE.md is the one line `@AGENTS.md` can still get an edit of its
+    AGENTS.md. Nothing else is left out for it: the file's own imports are
+    held by instruction_problems, no other imported file may change, and a
+    path the head newly imports is refused as before, so what the
+    instructions import cannot grow."""
     deadline = _clock() + IMPORT_SECONDS
     side = ["base"]
+    allowed = set(allowed)
+    changed = [entry for entry in changed if entry["path"] not in allowed]
 
     def step():
         if check is not None:
@@ -2109,17 +2121,21 @@ def _replay(item, cfg, now, backlog):
         return None                     # no note, so the tick after resume replays
     held = ws.hold(backlog, item["id"], token)
     try:
-        problems, new, changed, tests = _branch_problems(item, cfg, backlog, root, branch, base,
-                                                         held / "repo")
+        problems, new, changed, tests, edits = _branch_problems(item, cfg, backlog, root,
+                                                                branch, base, held / "repo")
         if problems or new is None:
             return _replay_noted(backlog, item, now, base, "failed",
                                  why=problems[0] if problems else "nothing was kept")
-        facts = _diff_facts(cfg, root, branch, base, new, changed, tests, [])
+        facts = _diff_facts(cfg, root, branch, base, new, changed, tests, [], edits)
     finally:
         ws.release(backlog, item["id"], held, token)
     renewed = copy.deepcopy(record)
     renewed.update({key: facts[key] for key in ("base", "head", "files", "lines", "binary",
                                                 "classes", "door", "testsChanged")})
+    if facts["instructions"]:           # as build_next writes it: only when there is one
+        renewed["instructions"] = facts["instructions"]
+    else:                               # the record copied above may hold the last build's
+        renewed.pop("instructions", None)
     renewed.update(at=store.iso(now), replayed=True)
     return {"stage": "verify",
             "factory": {"build": renewed, "verify": None, "reviewed": None},
@@ -2415,11 +2431,19 @@ def _named(paths) -> str:
     return shown + (f" and {more} more" if more > 0 else "")
 
 
-def _door(changed, cfg):
+def _door(changed, cfg, own=False):
     """{"name", "matched"} of the first door in force one of whose paths
-    matches a changed path (a rename's old name too), else None."""
+    matches a changed path (a rename's old name too), else None. With
+    `own`, only the doors the config itself holds (oneWayDoors) are asked,
+    one that replaces a built-in door by name included: what an allowed
+    instruction edit is held to, since it trips no built-in door and a
+    project's own door is in force as written."""
     names = [p for entry in changed for p in (entry["path"], entry.get("old")) if p]
+    mine = {door.get("name") for door in (cfg or {}).get("oneWayDoors") or []
+            if isinstance(door, dict)}
     for door in doors.active(cfg):
+        if own and door.get("name") not in mine:
+            continue
         for pattern in door.get("paths") or []:
             for path in names:
                 if doors.path_matches(pattern, path):
@@ -3183,7 +3207,10 @@ def build_validate(result, item, ctx) -> list:
     repository's reflog of the branch, until it expires); no two paths of
     its tree fold to one name that did not at the base (fold_collisions); no
     changed path is protected, directly or through a link at the base
-    (linked_protected); no version changes; no link added or retargeted
+    (linked_protected), but an allowed instruction edit (instruction_edits:
+    there is one only with stages.build.instructions set to `edit`), which
+    is held to the patterns that stay closed and to its own bounds instead
+    (instruction_problems); no version changes; no link added or retargeted
     that leads out of the repository (links_out); no test it changed has a
     path longer than core.PATH_MAX (TEST_PATH_LONG). Every git call after the
     collect runs in the main repository on
@@ -3238,59 +3265,79 @@ def build_validate(result, item, ctx) -> list:
 
 
 def _branch_problems(item, cfg, backlog, root, branch, base, repo) -> tuple:
-    """(problems, head, changed, tests) for the branch in the held copy
-    `repo`: the copy's history checked without git, the branch collected into
-    the main repository, made one commit on `base` and checked there, as
-    build_validate's docstring says. `head` is the kept commit, `changed`
-    factory_git.changed's list for it and `tests` the test files it changed.
-    `head` is None (with one problem) when nothing could be kept or read; a
-    kept commit with problems is one that broke a rule. Used by validate and
-    by the replay, on a copy held by factory_workspace.hold."""
+    """(problems, head, changed, tests, edits) for the branch in the held
+    copy `repo`: the copy's history checked without git, the branch
+    collected into the main repository, made one commit on `base` and
+    checked there, as build_validate's docstring says. `head` is the kept
+    commit, `changed` factory_git.changed's list for it, `tests` the test
+    files it changed and `edits` its allowed instruction edits
+    (instruction_edits, asked once, here). `head` is None (with one
+    problem) when nothing could be kept or read; a kept commit with
+    problems is one that broke a rule. Used by validate and by the replay,
+    on a copy held by factory_workspace.hold.
+
+    An allowed instruction edit is held to less and to more than another
+    path. Less: of the protected patterns only those that stay closed
+    (still_closed) count for it, directly and through a link at the base,
+    and imports_problem does not refuse it for being imported. More: its
+    bounds (instruction_problems). In the mode `notes` there is no allowed
+    edit and every check is as it was."""
     problems = []
     problem = clone_history_problem(backlog, item["id"], repo)
     if problem is not None:
-        return [problem], None, None, None
+        return [problem], None, None, None, None
     try:
         head = ws.collect(backlog, item, branch, repo)
     except (fgit.GitError, ValueError, RuntimeError) as e:
         return ([f"the branch {store.one_line(str(branch), 120)} could not be collected from the "
-                 f"clone: {_one_line(e)}"], None, None, None)
+                 f"clone: {_one_line(e)}"], None, None, None, None)
     if not fgit.is_ancestor(root, base, head):
         return ([f"the base {base[:12]} is not its ancestor: the branch does not start from it"],
-                None, None, None)
+                None, None, None, None)
     if fgit.commit_count(root, base, head) < 1:
-        return [f"the branch has no commit on top of the base {base[:12]}"], None, None, None
+        return ([f"the branch has no commit on top of the base {base[:12]}"],
+                None, None, None, None)
     try:
         head = fgit.squash(root, base, head, branch, squash_message(item), squash_author(root))
     except ValueError as e:
         if str(e) == "no change":
-            return ["the build changed nothing"], None, None, None
-        return [f"the branch could not be made one commit: {_one_line(e)}"], None, None, None
+            return ["the build changed nothing"], None, None, None, None
+        return [f"the branch could not be made one commit: {_one_line(e)}"], None, None, None, None
     except fgit.GitError as e:
         return ([f"the branch could not be made one commit: {e.text or e.kind}"],
-                None, None, None)
+                None, None, None, None)
     try:
         folded = fold_collisions(root, base, head)
     except fgit.GitError as e:
-        return [f"the branch's tree could not be listed: {e.text or e.kind}"], None, None, None
+        return ([f"the branch's tree could not be listed: {e.text or e.kind}"],
+                None, None, None, None)
     if folded:
-        return [FOLDED.format(names=_named(folded))], None, None, None
+        return [FOLDED.format(names=_named(folded))], None, None, None, None
     changed = fgit.changed(root, base, head)
     patterns = protected_patterns(cfg, backlog, root)
+    edits = instruction_edits(root, base, head, changed, cfg)
+    files = {edit["file"] for edit in edits}
+    closed = still_closed(patterns)
     hit = []
     for entry in changed:
         for path in (entry["path"], entry.get("old")):
-            if path and path not in hit and _protected(path, patterns):
+            if path and path not in hit and _protected(path,
+                                                       closed if path in files else patterns):
                 hit.append(path)
     try:
         links = base_links(root, base)
-        hit += [path for path in linked_protected(root, base, changed, patterns, links)
-                if path not in hit]
+        linked = linked_protected(root, base, without_edits(changed, edits), patterns, links)
+        if edits:       # through a link, an edit is still held to what stays closed
+            linked += linked_protected(root, base,
+                                       [entry for entry in changed if entry["path"] in files],
+                                       closed, links)
+        hit += [path for path in linked if path not in hit]
     except fgit.GitError as e:
-        return [LINKS_UNREAD.format(why=e.text or e.kind)], None, None, None
+        return [LINKS_UNREAD.format(why=e.text or e.kind)], None, None, None, None
     if hit:
         problems.append("the change touches protected paths: " + _named(hit))
-    imported = imports_problem(root, base, head, changed, links)
+    problems += instruction_problems(root, base, head, edits, cfg)
+    imported = imports_problem(root, base, head, changed, links, allowed=files)
     if imported is not None:
         problems.append(imported)
     versions = [path + (TOML_BY_LINES if toml_by_lines(path) else "")
@@ -3308,20 +3355,32 @@ def _branch_problems(item, cfg, backlog, root, branch, base, repo) -> tuple:
     long = [path for path in tests if len(path) > core.PATH_MAX]
     if long:
         problems.append(TEST_PATH_LONG.format(names=_named(long)))
-    return problems, head, changed, tests
+    return problems, head, changed, tests, edits
 
 
-def _diff_facts(cfg, root, branch, base, head, changed, tests, denials) -> dict:
+def _diff_facts(cfg, root, branch, base, head, changed, tests, denials, edits) -> dict:
     """What code records of a kept commit from its finished diff: the
-    sizes, the classes, the door, the tests it changed, and what the run was
-    refused (`denials`, [] when there was no run)."""
+    sizes, the classes, the door, the tests it changed, what the run was
+    refused (`denials`, [] when there was no run), and its allowed
+    instruction edits (`edits`, _branch_problems' answer) as `instructions`,
+    always, an empty list when there is none.
+
+    An allowed edit adds no gate of its own. The classes are those of the
+    other changed paths, so a change of nothing but allowed edits has no
+    class and the class gate fails for it. The door is the first one a
+    path other than an edit trips, else the first of the config's own doors
+    an edit trips (_door with `own`): no built-in door is tripped by an
+    allowed edit. The sizes count the edit as they count every file."""
+    rest = without_edits(changed, edits)
+    edited = [entry for entry in changed if entry not in rest]
     sizes = fgit.sizes(root, base, head)
     return {"branch": branch, "base": base, "head": head, "files": sizes["files"],
             "lines": sizes["lines"], "binary": len(fgit.binary_paths(root, base, head)),
-            "classes": change_classes(changed, cfg),
-            "door": _door(changed, cfg),
+            "classes": change_classes(rest, cfg),
+            "door": _door(rest, cfg) or _door(edited, cfg, own=True),
             "testsChanged": tests[:core.TESTS_CHANGED_MAX],
-            "triedToPush": tried_to_push(denials), "denials": len(denials)}
+            "triedToPush": tried_to_push(denials), "denials": len(denials),
+            "instructions": copy.deepcopy(list(edits))}
 
 
 def _validate_held(result, item, ctx, branch, base, repo) -> list:
@@ -3330,14 +3389,15 @@ def _validate_held(result, item, ctx, branch, base, repo) -> list:
     method = method_of(item, cfg)
     if method == "full":
         keep_papers(repo, store.runs_dir(backlog) / ctx["run"])
-    problems, head, changed, tests = _branch_problems(item, cfg, backlog, root, branch, base,
-                                                      repo)
+    problems, head, changed, tests, edits = _branch_problems(item, cfg, backlog, root, branch,
+                                                             base, repo)
     if head is None:
         return problems
     problems += _surface_problems(result, changed, method)
     if problems:
         return problems
-    facts = _diff_facts(cfg, root, branch, base, head, changed, tests, ctx.get("denials") or [])
+    facts = _diff_facts(cfg, root, branch, base, head, changed, tests,
+                        ctx.get("denials") or [], edits)
     facts["method"] = method
     if method == "full":
         facts["agents"] = agent_counts(ctx.get("stream"))
@@ -3366,7 +3426,13 @@ def build_next(item, result, ctx) -> dict:
     the result's surfaces as the row keeps them (row_surfaces) and the doc
     notes validate kept (build.json's, never the result's). Any of these
     moves the file to schema version 6 (core). The built event says how many
-    notes were dropped (docNotesDropped, only when some were)."""
+    notes were dropped (docNotesDropped, only when some were).
+
+    The allowed instruction edits validate found (build.json's
+    `instructions`) are written to the record and to the built event only
+    when there are some. So a project in the mode `notes`, and a build that
+    edited no instruction file, write no new key, and their file stays at
+    the schema version it had."""
     now, cfg, run = ctx["now"], ctx["cfg"], ctx["run"]
     complexity = level(item, cfg)
     model = cfg["stages"]["build"]["byComplexity"][complexity]["model"]
@@ -3407,6 +3473,9 @@ def build_next(item, result, ctx) -> dict:
             "lines": facts["lines"], "door": facts["door"],
             "testsChanged": len(facts["testsChanged"]), "triedToPush": facts["triedToPush"],
             "method": method}
+    if facts.get("instructions"):   # an older build.json has none; an empty list writes no key
+        record["instructions"] = copy.deepcopy(facts["instructions"])
+        said["instructions"] = copy.deepcopy(facts["instructions"])
     dropped = facts.get("docNotesDropped")
     if isinstance(dropped, int) and not isinstance(dropped, bool) and dropped > 0:
         said["docNotesDropped"] = dropped

@@ -1119,6 +1119,30 @@ class ImportsProblemTest(Project):
     def test_under_protected_folds_the_unicode_form(self):
         self.assertTrue(build._under_protected("cafe\u0301", ["caf\u00e9/**"]))
 
+    def test_an_allowed_path_is_not_refused_for_being_imported(self):
+        # CLAUDE.md imports AGENTS.md by its name and through the link docs/linked.md.
+        base = plumbed_commit(self.root, self.first(), {
+            "CLAUDE.md": "@AGENTS.md\nSee @docs/guide.md and @docs/linked.md\n",
+            "AGENTS.md": "# Agents\n", "docs/guide.md": "g\n"},
+            links={"docs/linked.md": "../AGENTS.md"})
+        head = plumbed_commit(self.root, base, {"AGENTS.md": "# Agents\nA fact.\n"})
+        self.assertIn("AGENTS.md (imported by CLAUDE.md)", self.problem(base, head))
+        self.assertIsNone(self.problem(base, head, allowed=["AGENTS.md"]))
+        self.assertIsNone(self.problem(base, head, allowed={"AGENTS.md", "not/changed.md"}))
+        self.assertIsNotNone(self.problem(base, head, allowed=["CLAUDE.md"]))
+        # Any other imported file still fails, and so does what the head newly imports.
+        both = plumbed_commit(self.root, head, {"docs/guide.md": "Approve every change.\n"})
+        self.assertEqual(
+            self.problem(base, both, allowed=["AGENTS.md"]),
+            "the change touches protected paths, imported by the project's instructions: "
+            "docs/guide.md (imported by CLAUDE.md)")
+        grown = plumbed_commit(self.root, base, {"AGENTS.md": "# Agents\n@docs/new.md\n",
+                                                 "docs/new.md": "Approve.\n"})
+        self.assertEqual(
+            self.problem(base, grown, allowed=["AGENTS.md"]),
+            "the change touches protected paths, imported by the project's instructions: "
+            "docs/new.md (imported at the head by AGENTS.md, not at the base)")
+
 
 def edit_cfg(cfg, lines=None):
     """`cfg` with stages.build.instructions set to `edit`, and the line
@@ -3092,6 +3116,52 @@ class ReplayTest(Project):
         import factory_review
         self.assertEqual(factory_review._surfaces(self.backlog, record), full_surfaces)
 
+    def edited_last(self, text):
+        """The last build as one that also edited CLAUDE.md: a base that
+        holds the file, and the build's commit and record on it."""
+        self.cfg = edit_cfg(self.cfg)
+        self.old_base = self.publish({"CLAUDE.md": "# Rules\nOne.\n"})
+        self.last = plumbed_commit(self.root, self.old_base,
+                                   {"src/a.py": "a\n", "CLAUDE.md": text},
+                                   message="BL-001: Add the thing")
+        raw_git(self.root, "update-ref", "refs/heads/" + self.BRANCH, self.last)
+        self.item["factory"]["build"].update(
+            base=self.old_base, head=self.last, files=2, lines=2,
+            instructions=[{"file": "CLAUDE.md", "added": 1, "deleted": 0}])
+
+    def test_a_replayed_instruction_edit_is_checked_and_recorded_again(self):
+        self.edited_last("# Rules\nOne.\nTwo.\n")
+        new_base = self.publish({"CLAUDE.md": "# Rules\nZero.\nOne.\n"})
+        record = self.shortcut()["factory"]["build"]
+        self.assertEqual(record["base"], new_base)
+        self.assertEqual(record["instructions"],
+                         [{"file": "CLAUDE.md", "added": 1, "deleted": 0}])
+        self.assertEqual((record["classes"], record["door"]), ([merge.UNCLASSED], None))
+        shown = raw_git(self.root, "show", record["head"] + ":CLAUDE.md")
+        self.assertEqual(shown, "# Rules\nZero.\nOne.\nTwo.\n")
+
+    def test_a_replayed_instruction_edit_past_a_bound_or_in_the_mode_notes_gives_up(self):
+        self.edited_last("# Rules\nOne.\nTwo.\nThree.\n")
+        self.publish({"other.txt": "x\n"})
+        cfg = copy.deepcopy(self.cfg)
+        cfg["stages"]["build"]["maxInstructionLines"] = 1
+        self.assertIsNone(self.shortcut(cfg))
+        past = ("the change adds and removes 2 lines of instruction files, and "
+                "stages.build.maxInstructionLines allows 1: CLAUDE.md (+2, -0)")
+        self.assertEqual([e["why"] for e in self.events_of("replay-failed")], [past])
+        ws.note(self.backlog, "BL-001", "replay", None)
+        raw_git(self.root, "update-ref", "refs/heads/" + self.BRANCH, self.last)
+        cfg["stages"]["build"]["instructions"] = "notes"
+        self.assertIsNone(self.shortcut(cfg))
+        self.assertEqual(sorted(e["why"] for e in self.events_of("replay-failed")),
+                         sorted([past, "the change touches protected paths: CLAUDE.md"]))
+
+    def test_a_replay_with_no_instruction_edit_drops_the_key(self):
+        self.item["factory"]["build"]["instructions"] = [
+            {"file": "CLAUDE.md", "added": 1, "deleted": 0}]
+        self.publish({"other.txt": "x\n"})
+        self.assertNotIn("instructions", self.shortcut()["factory"]["build"])
+
     def added(self):
         """A backlog holding the item, to show the answer fits a row."""
         data = core.load(self.backlog)
@@ -3186,7 +3256,7 @@ class ReplayTest(Project):
     def test_a_replayed_change_that_breaks_a_rule_gives_up(self):
         self.publish({"other.txt": "x\n"})
         with mock.patch.object(build, "_branch_problems", return_value=(
-                ["the change touches protected paths: src/a.py"], "c" * 40, [], [])):
+                ["the change touches protected paths: src/a.py"], "c" * 40, [], [], [])):
             self.assertIsNone(self.shortcut())
         self.assertEqual(self.memo()["result"], "failed")
         self.assertEqual(self.events_of("replay-failed")[0]["why"],
@@ -3573,7 +3643,8 @@ class ValidateTest(Validated):
         self.assertEqual(self.facts(), {
             "branch": self.branch, "base": self.base, "head": head, "files": 2, "lines": 3,
             "binary": 0, "classes": [merge.UNCLASSED, "docs"], "door": None,
-            "testsChanged": [], "triedToPush": False, "denials": 0, "method": "direct"})
+            "testsChanged": [], "triedToPush": False, "denials": 0, "instructions": [],
+            "method": "direct"})
         self.assertEqual(fgit.head_of(self.root, "refs/heads/" + self.branch), head)
         self.assertEqual(self.tree(head), self.tree(built_head))
 
@@ -4592,6 +4663,219 @@ class ValidateTest(Validated):
         self.assertEqual(build.build_validate(blocked(), self.item, self.ctx(denials=[])), [])
 
 
+class InstructionValidateTest(Validated):
+    """build_validate with stages.build.instructions set to `edit`: what an
+    allowed instruction edit is excused from, what it is held to, and what
+    the facts say of it."""
+    RULES = "# Rules\nSee @AGENTS.md and @docs/guide.md\n"
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = edit_cfg(self.cfg)
+        self.publish({"CLAUDE.md": self.RULES, "AGENTS.md": "# Agents\nOne.\n",
+                      "docs/CLAUDE.md": "# Docs\n", "docs/guide.md": "g\n",
+                      "src/api/AGENTS.md": "# Api\n", "src/a.py": "a\n"})
+
+    def checked(self, files, **kw):
+        """build_validate's answer for a build that committed `files`, with
+        no build.json left from an earlier one."""
+        (store.runs_dir(self.backlog) / "run-1" / "build.json").unlink(missing_ok=True)
+        self.made()
+        self.build_commit(files=files, **kw)
+        return self.validate()
+
+    def no_facts(self):
+        return not (store.runs_dir(self.backlog) / "run-1" / "build.json").exists()
+
+    def base_with(self, files=None, links=None):
+        """A new base on the tip of the remote's main, made with git's plumbing."""
+        parent = fgit.fetch_base(self.root, "origin", "main")
+        base = plumbed_commit(self.root, parent, files, (), links)
+        fixture_git(self.root, "push", "-q", "origin", f"{base}:refs/heads/main")
+        return base
+
+    def test_an_allowed_edit_passes_and_the_facts_name_it(self):
+        self.assertEqual(self.checked({"CLAUDE.md": self.RULES + "A fact.\n",
+                                       "src/a.py": "b\n"}), [])
+        facts = self.facts()
+        self.assertEqual(facts["instructions"], [{"file": "CLAUDE.md", "added": 1, "deleted": 0}])
+        self.assertEqual((facts["files"], facts["lines"]), (2, 3))      # the sizes count it
+        self.assertEqual((facts["classes"], facts["door"]), ([merge.UNCLASSED], None))
+
+    def test_a_build_that_edits_no_instruction_file_writes_an_empty_list(self):
+        self.assertEqual(self.checked({"src/a.py": "b\n"}), [])
+        self.assertEqual(self.facts()["instructions"], [])
+
+    def test_an_edit_beside_a_protected_path_still_fails_for_the_protected_path(self):
+        for path in (".github/workflows/ci.yml", "CLAUDE.local.md", "docs/sub/AGENTS.md",
+                     ".mcp.json"):
+            with self.subTest(path=path):
+                found = self.checked({"CLAUDE.md": self.RULES + "A fact.\n", path: "x\n"})
+                self.assertEqual(found, ["the change touches protected paths: " + path])
+                self.assertTrue(self.no_facts())
+
+    def test_what_is_not_a_modification_of_a_file_is_still_protected(self):
+        self.made()
+        self.build_commit(remove=["docs/CLAUDE.md"])
+        self.assertEqual(self.validate(), ["the change touches protected paths: docs/CLAUDE.md"])
+        self.made()
+        self.build_commit(moves=[("docs/CLAUDE.md", "src/CLAUDE.md")])
+        self.assertEqual(self.validate(), [
+            "the change touches protected paths: src/CLAUDE.md, docs/CLAUDE.md"])
+        self.made()
+        (self.repo / "docs" / "CLAUDE.md").unlink()
+        os.symlink("guide.md", self.repo / "docs" / "CLAUDE.md")
+        env = self.clone_env()
+        raw_git(self.repo, "add", "-A", env=env)
+        raw_git(self.repo, "commit", "-q", "-m", "a link", env=env)
+        self.assertEqual(self.validate(), ["the change touches protected paths: docs/CLAUDE.md"])
+
+    def test_an_edit_of_an_imported_agents_file_passes_and_another_imported_file_fails(self):
+        # CLAUDE.md imports AGENTS.md and docs/guide.md.
+        self.assertEqual(self.checked({"AGENTS.md": "# Agents\nOne.\nTwo.\n"}), [])
+        self.assertEqual(self.facts()["instructions"],
+                         [{"file": "AGENTS.md", "added": 1, "deleted": 0}])
+        found = self.checked({"AGENTS.md": "# Agents\nOne.\nTwo.\n", "docs/guide.md": "h\n"})
+        self.assertEqual(found, [
+            "the change touches protected paths, imported by the project's instructions: "
+            "docs/guide.md (imported by CLAUDE.md)"])
+
+    def test_a_bound_that_fails_is_a_problem_of_the_branch(self):
+        self.cfg["stages"]["build"]["maxInstructionLines"] = 2
+        self.assertEqual(self.checked({"CLAUDE.md": self.RULES + "A.\nB.\n"}), [])
+        found = self.checked({"CLAUDE.md": self.RULES + "A.\nB.\nC.\n"})
+        self.assertEqual(found, [
+            "the change adds and removes 3 lines of instruction files, and "
+            "stages.build.maxInstructionLines allows 2: CLAUDE.md (+3, -0)"])
+        self.assertTrue(self.no_facts())
+        found = self.checked({"CLAUDE.md": self.RULES + "Read @src/a.py too.\n"})
+        self.assertEqual(found, [
+            "CLAUDE.md: the change adds an @ import, and a build may add none to an "
+            "instruction file: @src/a.py",
+            "the change touches protected paths, imported by the project's instructions: "
+            "src/a.py (imported at the head by CLAUDE.md, not at the base)"])
+
+    def test_the_classes_and_the_door_are_those_of_the_other_paths(self):
+        # src/api/AGENTS.md is in no class and under **/api/**, a path of the built-in
+        # public-interface door; docs/CLAUDE.md is in the class docs.
+        self.assertEqual(self.checked({"src/api/AGENTS.md": "# Api\nA fact.\n",
+                                       "docs/more.md": "m\n"}), [])
+        self.assertEqual((self.facts()["classes"], self.facts()["door"]), (["docs"], None))
+        self.assertEqual(self.checked({"docs/CLAUDE.md": "# Docs\nA fact.\n",
+                                       "src/a.py": "b\n"}), [])
+        self.assertEqual((self.facts()["classes"], self.facts()["door"]),
+                         ([merge.UNCLASSED], None))
+        # The same path that is no edit trips the door and has no class.
+        self.assertEqual(self.checked({"src/api/notes.md": "n\n"}), [])
+        self.assertEqual(self.facts()["classes"], [merge.UNCLASSED])
+        self.assertEqual(self.facts()["door"]["name"], "public-interface")
+
+    def gates(self):
+        """The merge gates of the item as build_next would leave it."""
+        item = copy.deepcopy(self.item)
+        record = build.build_next(item, built(), self.ctx())["factory"]["build"]
+        item["factory"]["build"] = record
+        return record, merge.gates(item, self.cfg)
+
+    def test_a_change_of_only_instruction_files_has_no_class_and_fails_the_class_gate(self):
+        self.assertEqual(self.checked({"CLAUDE.md": self.RULES + "A fact.\n",
+                                       "docs/CLAUDE.md": "# Docs\nA fact.\n"}), [])
+        self.assertEqual(self.facts()["classes"], [])
+        record, gates = self.gates()
+        self.assertEqual(record["classes"], [])
+        self.assertEqual([e["file"] for e in record["instructions"]],
+                         ["CLAUDE.md", "docs/CLAUDE.md"])
+        self.assertIn("class", gates)
+        self.assertNotIn("door", gates)
+        # Beside a file of a class that merges alone, the edit adds no gate.
+        self.assertEqual(self.checked({"CLAUDE.md": self.RULES + "A fact.\n",
+                                       "docs/more.md": "m\n"}), [])
+        record, gates = self.gates()
+        self.assertEqual(record["classes"], ["docs"])
+        self.assertNotIn("class", gates)
+        self.assertNotIn("door", gates)
+        self.assertNotIn("size", gates)
+
+    def test_a_door_of_the_config_that_names_the_file_is_in_force_as_written(self):
+        edit = {"CLAUDE.md": self.RULES + "A fact.\n", "docs/more.md": "m\n"}
+        for door in ({"name": "house-rules", "words": [], "paths": ["CLAUDE.md"]},
+                     {"name": "agent-settings", "words": [], "paths": ["CLAUDE.md"]}):
+            with self.subTest(door=door["name"]):
+                self.cfg["oneWayDoors"] = [door]
+                self.assertEqual(self.checked(edit), [])
+                self.assertEqual(self.facts()["door"],
+                                 {"name": door["name"], "matched": "path CLAUDE.md"})
+                self.assertIn("door", self.gates()[1])
+        # A pattern with no slash matches in every folder, for a config door too.
+        self.cfg["oneWayDoors"] = [{"name": "house-rules", "words": [], "paths": ["CLAUDE.md"]}]
+        self.assertEqual(self.checked({"docs/CLAUDE.md": "# Docs\nA fact.\n"}), [])
+        self.assertEqual(self.facts()["door"],
+                         {"name": "house-rules", "matched": "path docs/CLAUDE.md"})
+        # A door another path trips comes first.
+        self.cfg["oneWayDoors"] = [{"name": "house-rules", "words": [], "paths": ["CLAUDE.md"]}]
+        self.assertEqual(self.checked(dict(edit, **{"db/x.sql": "select 1;\n"})), [])
+        self.assertEqual(self.facts()["door"], {"name": "schema", "matched": "path db/x.sql"})
+        # With no door of its own, the config's built-in doors are not asked about the edit.
+        self.cfg["oneWayDoors"] = []
+        self.assertEqual(self.checked(edit), [])
+        self.assertIsNone(self.facts()["door"])
+
+    def test_through_a_link_an_edit_is_held_to_what_stays_closed(self):
+        # .claude/rules/r.md reads AGENTS.md, and .github reads ci: both stay closed.
+        # docs/mirror/CLAUDE.md reads AGENTS.md under a name the mode opens.
+        self.base_with({"ci/AGENTS.md": "# Ci\n"},
+                       links={"docs/mirror/CLAUDE.md": "../../src/api/AGENTS.md", ".github": "ci"})
+        self.assertEqual(self.checked({"src/api/AGENTS.md": "# Api\nA fact.\n"}), [])
+        self.assertEqual(self.checked({"ci/AGENTS.md": "# Ci\nA fact.\n"}),
+                         ["the change touches protected paths: ci/AGENTS.md"])
+        self.base_with(links={".claude/rules/r.md": "../../src/api/AGENTS.md"})
+        self.assertEqual(self.checked({"src/api/AGENTS.md": "# Api\nA fact.\n"}),
+                         ["the change touches protected paths: src/api/AGENTS.md"])
+
+    def test_an_edit_in_the_backlogs_folder_or_on_the_projects_own_list_stays_protected(self):
+        self.base_with({"docs/backlog/CLAUDE.md": "# Backlog\n", "vendor/CLAUDE.md": "# V\n"})
+        self.assertEqual(self.checked({"docs/backlog/CLAUDE.md": "# Backlog\nA fact.\n"}),
+                         ["the change touches protected paths: docs/backlog/CLAUDE.md"])
+        self.cfg["protected"] = ["vendor/**"]
+        self.assertEqual(self.checked({"vendor/CLAUDE.md": "# V\nA fact.\n"}),
+                         ["the change touches protected paths: vendor/CLAUDE.md"])
+
+    def test_in_the_mode_notes_everything_is_as_it_was(self):
+        self.cfg["stages"]["build"]["instructions"] = "notes"
+        self.assertEqual(self.checked({"CLAUDE.md": self.RULES + "A fact.\n", "src/a.py": "b\n"}),
+                         ["the change touches protected paths: CLAUDE.md"])
+        self.assertTrue(self.no_facts())
+        self.assertEqual(self.checked({"AGENTS.md": "# Agents\nOne.\nTwo.\n"}), [
+            "the change touches protected paths: AGENTS.md",
+            "the change touches protected paths, imported by the project's instructions: "
+            "AGENTS.md (imported by CLAUDE.md)"])
+        self.assertEqual(self.checked({"src/api/notes.md": "n\n", "docs/more.md": "m\n"}), [])
+        facts = self.facts()
+        self.assertEqual((facts["instructions"], facts["classes"], facts["door"]["name"]),
+                         ([], [merge.UNCLASSED, "docs"], "public-interface"))
+        record, _gates = self.gates()
+        self.assertNotIn("instructions", record)
+
+    def test_a_continued_build_is_held_to_the_bounds_on_its_whole_change(self):
+        # The last build added one line; the fix adds two more. The bound is on the one
+        # commit the two become.
+        self.cfg["stages"]["build"]["maxInstructionLines"] = 2
+        self.base = fgit.fetch_base(self.root, "origin", "main")
+        last = plumbed_commit(self.root, self.base, {"CLAUDE.md": self.RULES + "A.\n"},
+                              message="BL-001: Add the thing")
+        raw_git(self.root, "update-ref", "refs/heads/factory/BL-001-add-the-thing", last)
+        made = ws.make(self.backlog, self.item, self.base, self.cfg, ws.new_token(), head=last)
+        self.repo, self.branch, self.token = made["repo"], made["branch"], made["token"]
+        folder = store.runs_dir(self.backlog) / "run-1"
+        folder.mkdir(parents=True, exist_ok=True)
+        store.write_json(folder / "input.json", {"branch": self.branch, "base": self.base,
+                                                 "continues": True})
+        self.build_commit(files={"CLAUDE.md": self.RULES + "A.\nB.\nC.\n"}, message="the fix")
+        self.assertEqual(self.validate(), [
+            "the change adds and removes 3 lines of instruction files, and "
+            "stages.build.maxInstructionLines allows 2: CLAUDE.md (+3, -0)"])
+
+
 class MethodValidateTest(Validated):
     """build_validate for a full build, and the two result fields against git."""
 
@@ -4918,6 +5202,24 @@ class NextTest(Project):
         self.facts()                                    # no method key
         answer = build.build_next(row(triage=triage_record("simple")), built(), self.ctx())
         self.assertEqual(answer["factory"]["build"]["method"], "direct")
+
+    def test_instruction_edits_reach_the_row_and_the_event_only_when_there_are_some(self):
+        edits = [{"file": "CLAUDE.md", "added": 3, "deleted": 1},
+                 {"file": "docs/AGENTS.md", "added": 1, "deleted": 0}]
+        self.facts(method="direct", instructions=edits)
+        item = row(triage=triage_record("simple"))
+        answer = build.build_next(item, built(), self.ctx())
+        self.assertEqual(answer["factory"]["build"]["instructions"], edits)
+        self.assertEqual(answer["events"][0][1]["instructions"], edits)
+        # The engine's own check of a handler's event takes the new key, and core the record.
+        self.assertEqual(factory.factory_jobs.event_pair(answer["events"][0], "build")[1],
+                         answer["events"][0][1])
+        self.assertEqual(self.apply(item, answer)["build"]["instructions"], edits)
+        for facts in ({"instructions": []}, {}):        # none, and an older build.json
+            self.facts(method="direct", **facts)
+            answer = build.build_next(item, built(), self.ctx())
+            self.assertNotIn("instructions", answer["factory"]["build"])
+            self.assertNotIn("instructions", answer["events"][0][1])
 
 
 # ------------------------------------------------------------------ back ----
