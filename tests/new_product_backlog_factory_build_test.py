@@ -153,20 +153,43 @@ def stream_of(name, rename=None):
         while not reader.feed(f):
             pass
     facts = factory._stream_facts({"tasks": reader.tasks, "tasksCut": reader.tasks_cut,
-                                   "resultLines": reader.result_lines, "result": reader.result})
+                                   "resultLines": reader.result_lines, "result": reader.result,
+                                   "shellTasks": reader.shell_tasks,
+                                   "subagentStats": reader.subagent_stats})
+    rename = rename or {}
     for task in facts["tasks"]:
-        task["type"] = (rename or {}).get(task["type"], task["type"])
+        task["type"] = rename.get(task["type"], task["type"])
+    stats = facts["subagentStats"]
+    if stats is not None and stats["by_type"] is not None:
+        stats["by_type"] = {rename.get(name, name): count
+                            for name, count in stats["by_type"].items()}
     return facts
+
+
+def task(kind, backgrounded=False, depth=1, task_type="local_agent"):
+    """One entry of the runner's task list (factory_runner._task)."""
+    return {"type": kind, "backgrounded": backgrounded, "depth": depth, "taskType": task_type}
+
+
+def shell(backgrounded=True):
+    """A shell command's entry: only one in the background is ever listed."""
+    return task(None, backgrounded, None, "local_bash")
 
 
 def played(*types, models=("claude-opus-5-5",), **over):
     """The facts of a run whose sub-agents of `types` ran in that order, in
-    the foreground, at depth 1, on one model."""
-    facts = {"tasks": [{"type": kind, "backgrounded": False, "depth": 1} for kind in types],
-             "tasksCut": False, "resultLines": 1,
+    the foreground, at depth 1, on one model, as the runner reports them."""
+    facts = {"tasks": [task(kind) for kind in types],
+             "tasksCut": False, "resultLines": 1, "shellTasks": 0, "subagentStats": None,
              "models": None if models is None else list(models)}
     facts.update(over)
     return facts
+
+
+def totals(spawned=0, background=0, depth=0, **by_type):
+    """A result line's totals as the runner cleans them (subagent_stats)."""
+    return {"spawned": spawned, "started_in_background": background, "max_depth": depth,
+            "by_type": by_type}
 
 
 def raw_git(root, *args, env=None):
@@ -4123,7 +4146,7 @@ class MethodValidateTest(Validated):
     def test_a_blocked_full_build_is_held_too(self):
         self.ready()
         self.assertEqual(self.validate(blocked(), stream=played("explorer")), [])
-        late = played(tasks=[{"type": "explorer", "backgrounded": True, "depth": 1}])
+        late = played(tasks=[task("explorer", True)])
         self.assertEqual(self.validate(blocked(), stream=late),
                          ["method: a sub-agent ran in the background"])
         self.assertEqual(self.validate(blocked()), [NO_FACTS])
@@ -4800,20 +4823,155 @@ class StreamProblemsTest(unittest.TestCase):
     def full(self, stream, model="opus", outcome="built"):
         return build.stream_problems(stream, model, "full", outcome)
 
+    def direct(self, stream):
+        return build.stream_problems(stream, "sonnet", "direct", "built")
+
     def test_a_direct_build_passes_without_facts_and_fails_on_a_sub_agent(self):
         for stream in (None, {}, played(), played(models=()),
                        {"tasks": None, "tasksCut": False, "resultLines": None, "models": None}):
-            self.assertEqual(build.stream_problems(stream, "sonnet", "direct", "built"), [])
-        self.assertEqual(build.stream_problems(played("explorer"), "sonnet", "direct", "built"),
+            self.assertEqual(self.direct(stream), [])
+        self.assertEqual(self.direct(played("explorer")),
                          ["method: a direct build started a sub-agent"])
+
+    def test_a_direct_build_is_not_charged_for_a_shell_task_or_a_new_kind_of_line(self):
+        # Final review A, C-1: every command of 2 seconds prints a task line in a
+        # direct build, which sets no background switch.
+        self.assertEqual(self.direct(stream_of("shell1.jsonl")), [])
+        self.assertEqual(self.direct(played(shellTasks=40)), [])
+        for tasks in ([shell()], [shell(None)], [shell(False)],
+                      [task(None, False, None, "remote_agent")],     # a kind nobody measured
+                      [task(None, None, None, None)],                # a line with nothing
+                      ["x", 5, None],                                 # not even objects
+                      [{}]):
+            with self.subTest(tasks=tasks):
+                self.assertEqual(self.direct(played(tasks=tasks)), [])
+        # It has no Agent tool: a cut list or no totals say nothing against it.
+        self.assertEqual(self.direct(played(tasksCut=True)), [])
+        self.assertEqual(self.direct(played(tasksCut=None, subagentStats=totals())), [])
+
+    def test_a_direct_build_with_anything_that_is_positively_a_sub_agent_is_thrown_away(self):
+        thrown = ["method: a direct build started a sub-agent"]
+        for stream in (played(tasks=[task("explorer")]),
+                       played(tasks=[task(None, None, None)]),           # a local_agent line
+                       played(tasks=[task("explorer", task_type=None)]),  # a named type
+                       played(tasks=[task("explorer", task_type="remote_agent")]),
+                       played(tasks=[shell(), task("worker")]),
+                       played(subagentStats=totals(spawned=1)),
+                       played(tasks=[shell()], subagentStats=totals(spawned=3, worker=3))):
+            with self.subTest(stream=stream):
+                self.assertEqual(self.direct(stream), thrown)
+        for stats in (totals(), dict(totals(), spawned=None), dict(totals(), spawned=True),
+                      "x", None):
+            with self.subTest(stats=stats):
+                self.assertEqual(self.direct(played(subagentStats=stats)), [])
 
     def test_a_full_build_without_facts_fails_closed(self):
         for stream in (None, "x", {}, played(*GOOD_PLAY, tasks=None),
-                       played(*GOOD_PLAY, resultLines=None), played(*GOOD_PLAY, models=None)):
+                       played(*GOOD_PLAY, resultLines=None), played(*GOOD_PLAY, models=None),
+                       played(*GOOD_PLAY, subagentStats="x"),
+                       played(*GOOD_PLAY, subagentStats=[1])):
             self.assertEqual(self.full(stream), [NO_FACTS], stream)
-        self.assertEqual(self.full(played(*GOOD_PLAY, tasksCut=True)),
-                         ["method: the run started more than 500 sub-agents, so the method "
-                          "cannot be checked"])
+        cut = ["method: the run's list of tasks is not whole (more than 500, or a start line "
+               "too long to read), so the method cannot be checked"]
+        self.assertEqual(self.full(played(*GOOD_PLAY, tasksCut=True)), cut)
+        # A missing value is not "not cut" (final review A, first minor).
+        self.assertEqual(self.full(played(*GOOD_PLAY, tasksCut=None)), cut)
+        missing = played(*GOOD_PLAY)
+        del missing["tasksCut"]
+        self.assertEqual(self.full(missing), cut)
+
+    def test_a_full_build_with_shell_tasks_in_the_foreground_passes(self):
+        self.assertEqual(self.full(played(*GOOD_PLAY, shellTasks=12)), [])
+        # Not listed by the runner; one that is listed anyway changes nothing.
+        self.assertEqual(self.full(played(*GOOD_PLAY, tasks=played(*GOOD_PLAY)["tasks"]
+                                          + [shell(False)])), [])
+        # No shell count at all (the facts of an older runner) is no problem.
+        self.assertEqual(self.full(played(*GOOD_PLAY, shellTasks=None)), [])
+
+    def test_a_full_build_whose_command_ran_in_the_background_is_thrown_away(self):
+        for back in (True, None):
+            with self.subTest(back=back):
+                stream = played(*GOOD_PLAY)
+                stream["tasks"].insert(2, shell(back))
+                self.assertEqual(self.full(stream),
+                                 ["method: a command ran as a background task"])
+        # It is no sub-agent: not counted, and it does not come between a
+        # reviewer and the end.
+        stream = played(*GOOD_PLAY)
+        stream["tasks"].append(shell())
+        self.assertEqual(build.agent_counts(stream)["reviewer"], 2)
+        self.assertIs(build.reviewed_last(stream), True)
+
+    def test_a_full_build_with_a_task_of_a_kind_nobody_measured_is_thrown_away(self):
+        # In a real tick the runner's hold comes first; validate stays closed
+        # for a result that reaches it another way.
+        def with_task(entry):
+            stream = played(*GOOD_PLAY)
+            stream["tasks"].append(entry)
+            return stream
+
+        said = "method: the run started a task of a kind nobody measured: "
+        self.assertEqual(self.full(with_task(task("reviewer", task_type="remote_agent"))),
+                         [said + "remote_agent"])
+        self.assertEqual(self.full(with_task(task("reviewer", task_type=None))),
+                         [said + "unnamed"])
+        self.assertEqual(self.full(with_task({"type": "reviewer", "backgrounded": False,
+                                              "depth": 1})), [said + "unnamed"])
+        self.assertEqual(self.full(with_task(task("explorer", False, None, "local_bash"))),
+                         [said + "local_bash"])     # a shell line that names a sub-agent type
+        found = self.full(with_task(task(None, None, None, "evil\nkind\x1b[2J" + "x" * 80)))
+        self.assertEqual(found, [said + "evil kind [2J" + "x" * 47])
+        self.assertIsNone(stages.plain_line_problem(found[0]), found)
+        # Such a task is no role: it cannot stand in for the reviewer.
+        self.assertEqual(self.full(played("architect", tasks=[
+            task("architect"), task("reviewer", task_type="remote_agent")])),
+            [said + "remote_agent", "method: no reviewer ran"])
+
+    def test_the_results_own_totals_are_a_second_net(self):
+        good_totals = totals(5, explorer=1, architect=1, implementer=1, reviewer=2)
+        self.assertEqual(self.full(played(*GOOD_PLAY, subagentStats=good_totals)), [])
+        # The count is never compared with the lines (one measured stream had
+        # 12 lines and `spawned` 11).
+        self.assertEqual(self.full(played(*GOOD_PLAY, subagentStats=dict(
+            good_totals, spawned=4))), [])
+        self.assertEqual(self.full(played(*GOOD_PLAY, subagentStats=dict(
+            good_totals, spawned=40))), [])
+        cases = (
+            (dict(good_totals, started_in_background=1),
+             "method: a sub-agent ran in the background"),
+            (dict(good_totals, max_depth=2), "method: a sub-agent ran at depth 2, not 1"),
+            (dict(good_totals, by_type={"architect": 1, "general-purpose": 1, "Plan": 2}),
+             "method: a sub-agent of another type than the four roles ran: "
+             "general-purpose, Plan"))
+        for stats, sentence in cases:
+            with self.subTest(sentence=sentence):
+                self.assertEqual(self.full(played(*GOOD_PLAY, subagentStats=stats)), [sentence])
+        # A value the runner could not read is ignored: the lines are the first net.
+        for key in ("spawned", "started_in_background", "max_depth", "by_type"):
+            with self.subTest(key=key):
+                self.assertEqual(self.full(played(*GOOD_PLAY, subagentStats=dict(
+                    good_totals, **{key: None}))), [])
+        self.assertEqual(self.full(played(*GOOD_PLAY, subagentStats={})), [])
+
+    def test_the_totals_add_nothing_the_lines_already_said(self):
+        stream = played("architect", "reviewer", subagentStats=totals(
+            3, background=1, depth=2, architect=1, reviewer=1, Explore=1))
+        stream["tasks"].append(task("Explore", True, 2))
+        self.assertEqual(self.full(stream), [
+            "method: a sub-agent of another type than the four roles ran: Explore",
+            "method: a sub-agent ran in the background",
+            "method: a sub-agent ran at depth 2, not 1"])
+
+    def test_the_fixtures_written_from_the_measured_shapes(self):
+        roles = stream_of("roles1.jsonl")
+        self.assertEqual(self.full(roles, "haiku"), [])
+        self.assertEqual(roles["subagentStats"]["spawned"], 5)
+        self.assertEqual(build.agent_counts(roles), {"explorer": 2, "architect": 1,
+                                                     "implementer": 1, "reviewer": 1})
+        self.assertEqual(self.direct(roles), ["method: a direct build started a sub-agent"])
+        shell_run = stream_of("shell1.jsonl")
+        self.assertEqual((shell_run["shellTasks"], shell_run["tasks"]), (1, []))
+        self.assertEqual(self.direct(shell_run), [])
 
     def test_a_continued_build_needs_a_reviewer_and_no_architect(self):
         fixed = played("implementer", "reviewer")
@@ -4835,7 +4993,7 @@ class StreamProblemsTest(unittest.TestCase):
     def test_each_rule_alone(self):
         def one(kind="reviewer", backgrounded=False, depth=1):
             facts = played("architect", "reviewer")
-            facts["tasks"].append({"type": kind, "backgrounded": backgrounded, "depth": depth})
+            facts["tasks"].append(task(kind, backgrounded, depth))
             return facts
 
         cases = (
@@ -5121,6 +5279,99 @@ class TickTest(Project):
         self.assertEqual(result["result"], "ok")
         self.assertEqual(self.item_factory()["build"]["method"], "direct")
         self.assertNotIn("agentsFile", self.specs[0])
+
+    def reported(self, **facts):
+        """self.runner, its run reporting `facts` as the runner would."""
+        def run(spec, on_start=None, on_heartbeat=None):
+            done = self.runner(spec, on_start, on_heartbeat)
+            done.update(tasks=[], tasksCut=False, resultLines=1, shellTasks=0,
+                        subagentStats=totals())
+            done.update(facts)
+            return done
+        return run
+
+    def test_a_direct_build_whose_commands_ran_two_seconds_ticks_through(self):
+        # Final review A, C-1: the shell task lines of a direct build threw it away.
+        seen = stream_of("shell1.jsonl")
+        result = factory.tick(self.backlog, now=NOW, runner=self.reported(
+            shellTasks=seen["shellTasks"], tasks=seen["tasks"] + [shell()]))
+        self.assertEqual(result["result"], "ok")
+        obj = self.item_factory()
+        self.assertEqual((obj["stage"], obj["build"]["method"]), ("verify", "direct"))
+
+    def test_a_direct_build_whose_result_counts_a_sub_agent_is_a_failed_attempt(self):
+        result = factory.tick(self.backlog, now=NOW, runner=self.reported(
+            subagentStats=totals(spawned=1, worker=1)))
+        self.assertEqual(result["result"], "invalid-result")
+        obj = self.item_factory()
+        self.assertEqual((obj["stage"], obj["attempts"]["build"]), ("build", 1))
+        self.assertIn("method: a direct build started a sub-agent", obj["lastError"])
+
+    def odd_claude(self):
+        """A stand-in for claude whose stream holds a task line of a kind
+        nobody measured, and which then goes on for a minute. Never the real
+        binary; the runner ends it."""
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        fake = folder / "claude"
+        fake.write_text("\n".join([
+            "#!" + sys.executable, "import json, time",
+            "def emit(obj):", "    print(json.dumps(obj), flush=True)",
+            'emit({"type": "system", "subtype": "init", "apiKeySource": "none",',
+            '      "mcp_servers": [], "claude_code_version": "2.1.999"})',
+            'emit({"type": "system", "subtype": "task_started", "task_type": "remote_agent",',
+            '      "subagent_type": "architect", "is_backgrounded": False, "spawn_depth": 1})',
+            "time.sleep(60)", ""]))
+        fake.chmod(0o755)
+        return fake
+
+    def test_a_full_build_whose_run_prints_a_task_line_nobody_measured_is_a_hold(self):
+        # Final review A, I-2: a change in the CLI's stream is the factory's,
+        # never an attempt of the item at a full build's price.
+        self.full_item()
+        fake = self.odd_claude()
+
+        def run(spec, on_start=None, on_heartbeat=None):
+            self.specs.append(spec)
+            self.assertTrue(spec["agentsFile"])
+            return factory_runner.run(dict(spec, binary=str(fake)), on_start=on_start,
+                                      on_heartbeat=on_heartbeat, heartbeat_seconds=0.1)
+
+        began = time.monotonic()
+        with mock.patch.object(factory_runner, "POLL_SECONDS", 0.05):
+            result = factory.tick(self.backlog, runner=run, now=NOW)
+        self.assertLess(time.monotonic() - began, 30)       # ended at the line, not at its end
+        self.assertEqual((result["outcome"], result["stage"], result["result"]),
+                         ("ran", "build", "held"))
+        obj = self.item_factory()
+        self.assertEqual((obj["stage"], obj["attempts"]), ("build", {}))
+        self.assertNotIn("lastError", obj)
+        self.assertNotIn("build", obj)
+        state = store.load_state(self.backlog)
+        hold = state["hold"]
+        detail = ("Claude Code 2.1.999 printed a task line of a kind nobody measured "
+                  "(task_type 'remote_agent'); set the build levels' method to direct or "
+                  "upgrade the plugin, then resume")
+        self.assertEqual((hold["kind"], hold["detail"], hold["nextProbeAt"], hold["item"],
+                          hold["stage"]), ("unverified", detail, None, self.a, "build"))
+        self.assertIsNone(state["run"])
+        self.assertIsNone(state["suspect"])
+        # What the operator is shown names the cause and the exit, not the init line.
+        cfg = store.load_config(self.backlog)
+        self.assertEqual(factory.hold_summary(hold, cfg),
+                         f'on hold (unverified): {detail}; run "factory resume" when it is fixed')
+        self.assertEqual(factory.status(self.backlog, now=NOW)["state"]["hold"]["detail"], detail)
+        seen = events.recent(self.backlog, 100)
+        finished = [e for e in seen if e["type"] == "run-finished"][-1]
+        self.assertEqual((finished["outcome"], finished["hold"], finished["error"]),
+                         ("held", "unverified", detail))
+        self.assertEqual([e["detail"] for e in seen if e["type"] == "hold-set"], [detail])
+        self.assertNotIn("stage-failed", [e["type"] for e in seen])
+        # Nothing runs until the operator resumes.
+        later = factory.tick(self.backlog, runner=run, now=NOW + timedelta(minutes=10))
+        self.assertEqual(later["outcome"], "hold")
+        self.assertEqual(len(self.specs), 1)
+        self.assertTrue(factory.resume(self.backlog, "test", NOW)["holdCleared"])
 
 
     def leaving_runner(self, answer):
@@ -5934,7 +6185,8 @@ class MeasurementKitTest(unittest.TestCase):
                 lines.append({"type": "system", "subtype": "task_started",
                               "tool_use_id": call_id,
                               "subagent_type": step["agent"],
-                              "is_backgrounded": step["n"] in background, "spawn_depth": 1})
+                              "is_backgrounded": step["n"] in background, "spawn_depth": 1,
+                              "task_type": "local_agent"})
             text = {"ok": "done", "error": "Exit code 1\nOperation not permitted",
                     "denied": ("PreToolUse:Agent hook error: refused" if agent
                                else "Permission to use Bash has been denied.")}[happened]

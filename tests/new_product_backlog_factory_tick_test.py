@@ -4310,23 +4310,35 @@ class SpecRulesTest(Engine):
         self.assertFalse((Path(self.specs[0]["resultPath"]).parent / "agents.json").exists())
 
     def test_stream_facts(self):
-        tasks = [{"type": "explorer", "backgrounded": False, "depth": 1}]
-        done = good(tasks=tasks, tasksCut=False, resultLines=1)
+        tasks = [{"type": "explorer", "backgrounded": False, "depth": 1,
+                  "taskType": "local_agent"}]
+        stats = {"spawned": 1, "started_in_background": 0, "max_depth": 1,
+                 "by_type": {"explorer": 1}}
+        done = good(tasks=tasks, tasksCut=False, resultLines=1, shellTasks=3,
+                    subagentStats=stats)
         facts = factory._stream_facts(done)
         self.assertEqual(facts, {"tasks": tasks, "tasksCut": False, "resultLines": 1,
+                                 "shellTasks": 3, "subagentStats": stats,
                                  "models": ["claude-haiku-5-5"]})
         self.assertIsNot(facts["tasks"], tasks)
         self.assertIsNot(facts["tasks"][0], tasks[0])
-        self.assertEqual(factory._stream_facts(good()),          # an older runner: unknown
-                         {"tasks": None, "tasksCut": False, "resultLines": None,
+        self.assertIsNot(facts["subagentStats"], stats)
+        self.assertIsNot(facts["subagentStats"]["by_type"], stats["by_type"])
+        # An older runner: unknown. A missing tasksCut is not "not cut".
+        self.assertEqual(factory._stream_facts(good()),
+                         {"tasks": None, "tasksCut": None, "resultLines": None,
+                          "shellTasks": None, "subagentStats": None,
                           "models": ["claude-haiku-5-5"]})
         self.assertEqual(factory._stream_facts({"result": None, "tasks": "x", "tasksCut": 1,
-                                                "resultLines": True}),
-                         {"tasks": None, "tasksCut": False, "resultLines": None, "models": None})
-        two = good(tasks=[], tasksCut=True, resultLines=2)
+                                                "resultLines": True, "shellTasks": True,
+                                                "subagentStats": [1]}),
+                         {"tasks": None, "tasksCut": None, "resultLines": None,
+                          "shellTasks": None, "subagentStats": None, "models": None})
+        two = good(tasks=[], tasksCut=True, resultLines=2, shellTasks=0, subagentStats=None)
         two["result"]["modelUsage"] = {"claude-opus-5-5": {}, "claude-haiku-5-5": {}}
         self.assertEqual(factory._stream_facts(two),
-                         {"tasks": [], "tasksCut": True, "resultLines": 2,
+                         {"tasks": [], "tasksCut": True, "resultLines": 2, "shellTasks": 0,
+                          "subagentStats": None,
                           "models": ["claude-haiku-5-5", "claude-opus-5-5"]})
 
     def test_the_stream_facts_reach_validate(self):
@@ -4336,13 +4348,16 @@ class SpecRulesTest(Engine):
             seen.append(ctx["stream"])
             return []
 
-        tasks = [{"type": "reviewer", "backgrounded": False, "depth": 1}]
+        tasks = [{"type": "reviewer", "backgrounded": False, "depth": 1,
+                  "taskType": "local_agent"}]
         h = dict(handler(), context=True, validate=validate,
                  next=lambda item, result, ctx: "triage")
-        result = self.tick(self.writes(done=good(tasks=tasks, tasksCut=False, resultLines=1)),
+        result = self.tick(self.writes(done=good(tasks=tasks, tasksCut=False, resultLines=1,
+                                                 shellTasks=2)),
                            stages={"groom": h})
         self.assertEqual(result["result"], "ok")
         self.assertEqual(seen, [{"tasks": tasks, "tasksCut": False, "resultLines": 1,
+                                 "shellTasks": 2, "subagentStats": None,
                                  "models": ["claude-haiku-5-5"]}])
 
     def input_handler(self, copy_to, cwd=None):

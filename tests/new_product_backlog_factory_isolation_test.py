@@ -239,8 +239,12 @@ class FullDayIsolationTest(unittest.TestCase):
         self.settings_given = json.loads(Path(spec["settings"]).read_text())
         done = self.build_run(spec)
         done["structured"].update(surfaces=full_surfaces(), docNotes=[dict(NOTE)])
-        done.update(tasks=[{"type": role, "backgrounded": False, "depth": 1} for role in PLAY],
-                    tasksCut=False, resultLines=1)
+        done.update(tasks=[{"type": role, "backgrounded": False, "depth": 1,
+                            "taskType": "local_agent"} for role in PLAY],
+                    tasksCut=False, resultLines=1, shellTasks=0,
+                    subagentStats={"spawned": len(PLAY), "started_in_background": 0,
+                                   "max_depth": 1,
+                                   "by_type": {role: PLAY.count(role) for role in set(PLAY)}})
         done["result"]["modelUsage"] = {"claude-sonnet-5-5": {"costUSD": 0.01}}
         return done
 

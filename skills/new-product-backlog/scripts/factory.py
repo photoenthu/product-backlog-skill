@@ -1386,14 +1386,24 @@ def _denials(done) -> list:
 def _stream_facts(done) -> dict:
     """What the runner saw of a finished run's sub-agents, for a handler's
     validate: the task_started facts (None when the runner reported none),
-    whether that list was cut, how many result lines the run printed (None
-    when unknown), and the model ids its bill names (None with no result)."""
+    whether that list was cut (the bool it is; None for anything else, so a
+    missing value is never read as "not cut"), how many result lines the run
+    printed (None when unknown), how many shell commands' task lines it
+    counted (None when unknown), the result line's own totals as the runner
+    cleaned them (None without them), and the model ids its bill names
+    (None with no result)."""
     tasks, lines, result = done.get("tasks"), done.get("resultLines"), done.get("result")
+    cut, shell, stats = done.get("tasksCut"), done.get("shellTasks"), done.get("subagentStats")
     used = result.get("modelUsage") if isinstance(result, dict) else None
-    known = isinstance(lines, int) and not isinstance(lines, bool)
+
+    def whole(value):
+        return isinstance(value, int) and not isinstance(value, bool)
+
     return {"tasks": copy.deepcopy(tasks) if isinstance(tasks, list) else None,
-            "tasksCut": done.get("tasksCut") is True,
-            "resultLines": lines if known else None,
+            "tasksCut": cut if isinstance(cut, bool) else None,
+            "resultLines": lines if whole(lines) else None,
+            "shellTasks": shell if whole(shell) else None,
+            "subagentStats": copy.deepcopy(stats) if isinstance(stats, dict) else None,
             "models": sorted(str(name) for name in used) if isinstance(used, dict) else None}
 
 

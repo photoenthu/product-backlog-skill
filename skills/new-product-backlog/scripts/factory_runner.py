@@ -60,6 +60,24 @@ Checked on 2026-12-23, same version: a sub-agent's start is one line
   --agents <file> takes the path of the roles file, a JSON file of role
   definitions (measured in all four runs: the roles were honoured). The runner
   reports `tasks`, `tasksCut` and `resultLines`.
+Checked later on 2026-12-23, same version:
+  a task_started line is not only a sub-agent's. A shell command that runs 2
+  seconds or more prints one too, unless CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1
+  is set (a full build sets it, a direct build does not):
+    {"type": "system", "subtype": "task_started", "task_id": "...",
+     "run_id": "...", "tool_use_id": "toolu_...", "description": "...",
+     "is_backgrounded": false, "task_type": "local_bash", ...}
+  with no subagent_type, no spawn_depth and no prompt; a task_notification
+  line with "status": "completed" follows. With the switch set the same
+  command printed no task line, in the directing run and inside a sub-agent.
+  A sub-agent's line also carries "prompt", the whole text it was given.
+  The result line carries the run's own totals:
+    "subagent_stats": {"spawned": 5, "started_in_background": 0, "max_depth": 1,
+                       "by_type": {"explorer": 2, "architect": 1, ...}, ...}
+  `spawned` is not always the number of sub-agent lines (one stream had 12
+  lines and `spawned` 11): the two are never compared for equality.
+  The init line carries "claude_code_version" ("2.1.327").
+  The runner reports `shellTasks` and `subagentStats` too.
 
 Three things here keep a run on the subscription and under control:
   - the environment is rebuilt from a short allow-list, so ANTHROPIC_API_KEY
@@ -73,14 +91,19 @@ spec names, optionally no skills and only the plugin directories the spec lists.
 
 The guards read the stream in the shape above, and fail closed when it changes:
 a run that ends with a result but without an init line carrying a string
-apiKeySource and a list mcp_servers is `unverified` (an operator hold). The
-output cap, the time limit and the heartbeat hold however far the reader is
-behind the writer: it reads at most FEED_BUDGET_BYTES between two checks.
+apiKeySource and a list mcp_servers is `unverified` (an operator hold). So is
+a run with a roles file (a full build) that prints a task line in a shape
+nobody measured, at once, or whose result counts sub-agents the stream never
+showed. The output cap, the time limit and the heartbeat hold however far the
+reader is behind the writer: it reads at most FEED_BUDGET_BYTES between two
+checks.
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -144,7 +167,12 @@ DENIALS_MAX = 200                      # denied calls kept from one run
 DENIAL_TOOL_MAX = 60                   # characters of a denied call's tool name
 DENIAL_TEXT_MAX = 500                  # characters of its command or path
 TASKS_MAX = 500                        # task_started lines kept from one run
-TASK_TYPE_MAX = 60                     # characters of a sub-agent's type
+TASK_TYPE_MAX = 60                     # characters of a sub-agent's type, or a task's
+SHELL_TASK = "local_bash"              # the task_type of a shell command's task line
+AGENT_TASK = "local_agent"             # and of a sub-agent's
+BY_TYPE_MAX = 20                       # pairs kept from subagent_stats.by_type
+STAT_MAX = 1_000_000                   # the most a count of subagent_stats is kept as
+VERSION_MAX = 40                       # characters of the init line's claude_code_version
 # Tests set this (to anything non-empty) before they import the factory. While it
 # is set, `run` starts nothing unless the spec names the binary, so a test that
 # forgets to pass a fake cannot start a paid run with the real claude.
@@ -157,6 +185,18 @@ POLL_SECONDS = 2.0                     # how often the stream is read
 KILL_GRACE = 10.0     # seconds between SIGTERM and SIGKILL
 UNVERIFIED_DETAIL = ("the run did not say how it is billed or which MCP servers it loaded; "
                      "check the Claude Code version against factory_runner.py")
+# The second cause of `unverified`: a full build's stream in a shape nobody
+# measured. What the operator can do about it ends each detail.
+UNMEASURED_EXIT = ("set the build levels' method to direct or upgrade the plugin, "
+                   "then resume")
+OTHER_SHAPE = "a task line of a kind nobody measured (task_type {shown})"
+AGENT_SHAPE = "a sub-agent line without its measured fields (task_type {shown})"
+NO_AGENT_LINES = ("the result counts sub-agents, but the stream no longer shows sub-agents "
+                  "starting")
+# A task_started line's own subtype, as the bytes of a line that was too long
+# to parse show it. Inside a JSON string (a prompt, a model's text) the quotes
+# are escaped, so only a key of the line itself matches.
+_TASK_HEAD = re.compile(rb'"subtype"\s*:\s*"task_started"')
 _FALLBACK_BINARIES = (".local/bin/claude",)
 _SYSTEM_BINARIES = ("/opt/homebrew/bin/claude", "/usr/local/bin/claude")
 
@@ -228,15 +268,61 @@ def denials(raw) -> list:
     return out
 
 
+def _whole(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _task(obj) -> dict:
-    """What a task_started line says of one sub-agent: its type (cut to
-    TASK_TYPE_MAX), whether it runs in the background, and its depth. A
-    value of another kind than the measured one is None, so a reader of
-    these facts can fail closed on it."""
+    """What a task_started line says of one task: a sub-agent's type (cut to
+    TASK_TYPE_MAX), whether it runs in the background, its depth, and the
+    line's task_type as `taskType` (cut the same way). A value of another
+    kind than the measured one is None, so a reader of these facts can fail
+    closed on it."""
     kind, back, depth = obj.get("subagent_type"), obj.get("is_backgrounded"), obj.get("spawn_depth")
+    task_type = obj.get("task_type")
     return {"type": kind[:TASK_TYPE_MAX] if isinstance(kind, str) else None,
             "backgrounded": back if isinstance(back, bool) else None,
-            "depth": depth if isinstance(depth, int) and not isinstance(depth, bool) else None}
+            "depth": depth if _whole(depth) else None,
+            "taskType": task_type[:TASK_TYPE_MAX] if isinstance(task_type, str) else None}
+
+
+def _shown_type(value) -> str:
+    """A line's task_type for a hold's detail: a string through repr (so one
+    printable line, whatever it holds), cut to TASK_TYPE_MAX; None and a
+    number as they are; anything else by its kind only."""
+    if isinstance(value, str):
+        return repr(value[:TASK_TYPE_MAX])[:TASK_TYPE_MAX]
+    if value is None or isinstance(value, (bool, int, float)):
+        return repr(value)[:TASK_TYPE_MAX]
+    return "<%s>" % type(value).__name__
+
+
+def subagent_stats(result):
+    """The run's own totals from a result line's subagent_stats, cleaned, or
+    None when it has no such object: `spawned`, `started_in_background` and
+    `max_depth` (a whole number from 0, at most STAT_MAX, else None) and
+    `by_type` ({type: count} for at most BY_TYPE_MAX pairs of a string, cut
+    to TASK_TYPE_MAX, and a whole number; None when it is not an object).
+    A second net under the task_started lines: a reader holds them to the
+    method's rules, and never compares `spawned` with the number of lines."""
+    raw = result.get("subagent_stats") if isinstance(result, dict) else None
+    if not isinstance(raw, dict):
+        return None
+
+    def count(value):
+        return min(value, STAT_MAX) if _whole(value) and value >= 0 else None
+
+    by_type = None
+    if isinstance(raw.get("by_type"), dict):
+        by_type = {}
+        for name, number in raw["by_type"].items():
+            if len(by_type) >= BY_TYPE_MAX:
+                break
+            if isinstance(name, str) and count(number) is not None:
+                by_type[name[:TASK_TYPE_MAX]] = count(number)
+    return {"spawned": count(raw.get("spawned")),
+            "started_in_background": count(raw.get("started_in_background")),
+            "max_depth": count(raw.get("max_depth")), "by_type": by_type}
 
 
 def find_binary():
@@ -301,8 +387,13 @@ class StreamReader:
         self.retry_status = None     # the last api_retry line's error_status
         self.assistant_error = None  # the last assistant line's error name, if it had one
         self.denials = []            # the result line's denied tool calls (see denials())
-        self.tasks = []              # one per task_started line (see _task)
-        self.tasks_cut = False       # a task_started line was dropped at TASKS_MAX
+        self.tasks = []              # one per listed task_started line (see _task, _on_task)
+        self.tasks_cut = False       # a line was dropped at TASKS_MAX, or was too long to read
+        self.shell_tasks = 0         # shell commands' task lines in the foreground: not listed
+        self.agent_lines = 0         # sub-agents' task lines read, listed or not
+        self.task_shape = None       # the first task line in a shape nobody measured, in words
+        self.subagent_stats = None   # the last result line's totals (see subagent_stats)
+        self.claude_version = "unknown"   # the first init line's claude_code_version
         self.result_lines = 0        # result lines read: 2 when a background agent ended late
         self._offset = 0
         self._partial = b""
@@ -336,11 +427,53 @@ class StreamReader:
             line, self._partial = self._partial + piece, b""
             if len(line) <= MAX_LINE_BYTES:
                 self._line(line)
+            else:
+                self._too_long(line)
         if not self._skipping:
             self._partial += pieces[-1]
             if len(self._partial) > MAX_LINE_BYTES:
+                self._too_long(self._partial)
                 self._partial = b""
                 self._skipping = True
+
+    def _too_long(self, held: bytes) -> None:
+        """A line is given up at MAX_LINE_BYTES. If what was read of it shows
+        a task_started line, the list of tasks is no longer whole: that line
+        carries the sub-agent's prompt, a model's text, and a prompt padded
+        past the limit must not make its sub-agent invisible to the method's
+        check. Fails closed (tasks_cut)."""
+        if _TASK_HEAD.search(held):
+            self.tasks_cut = True
+
+    def _on_task(self, obj: dict) -> None:
+        """One task_started line, by its kind. A shell command's (task_type
+        SHELL_TASK and no subagent_type) in the foreground is only counted:
+        every command of 2 seconds prints one where the background switch is
+        not set, and it must not use up TASKS_MAX. One in the background
+        (anything but False) is listed. A sub-agent's (AGENT_TASK) is listed.
+        Any other line is listed with what it has. The first line that is
+        neither, or a sub-agent's without a string type, a bool background
+        and a whole depth, is kept in words as task_shape: the stream is in
+        a shape nobody measured (see violation)."""
+        task_type = obj.get("task_type")
+        shell = task_type == SHELL_TASK and obj.get("subagent_type") is None
+        if shell and obj.get("is_backgrounded") is False:
+            self.shell_tasks += 1
+            return
+        entry = _task(obj)
+        shape = None
+        if task_type == AGENT_TASK:
+            self.agent_lines += 1
+            if None in (entry["type"], entry["backgrounded"], entry["depth"]):
+                shape = AGENT_SHAPE
+        elif not shell:
+            shape = OTHER_SHAPE
+        if shape is not None and self.task_shape is None:
+            self.task_shape = shape.format(shown=_shown_type(task_type))
+        if len(self.tasks) < TASKS_MAX:
+            self.tasks.append(entry)
+        else:
+            self.tasks_cut = True
 
     def _line(self, line: bytes) -> None:
         try:
@@ -357,6 +490,10 @@ class StreamReader:
                 self.api_key_source = source
                 self.mcp_servers = [s.get("name") for s in servers or []
                                     if isinstance(s, dict)] if isinstance(servers, list) else []
+                version = obj.get("claude_code_version")
+                if (isinstance(version, str) and 1 <= len(version) <= VERSION_MAX
+                        and version.isprintable()):
+                    self.claude_version = version
         elif kind == "rate_limit_event":
             info = obj.get("rate_limit_info")
             if isinstance(info, dict):
@@ -367,10 +504,7 @@ class StreamReader:
             self.retries += 1
             self.retry_status = obj.get("error_status")
         elif kind == "system" and obj.get("subtype") == "task_started":
-            if len(self.tasks) < TASKS_MAX:
-                self.tasks.append(_task(obj))
-            else:
-                self.tasks_cut = True
+            self._on_task(obj)
         elif kind == "assistant":
             self.retries = 0             # the API answered: no longer retrying
             self.retry_status = None
@@ -380,6 +514,7 @@ class StreamReader:
             self.result_lines += 1
             self.result = obj
             self.denials = denials(obj.get("permission_denials"))
+            self.subagent_stats = subagent_stats(obj)
             structured = obj.get("structured_output")
             self.structured = structured if isinstance(structured, dict) else None
 
@@ -389,7 +524,18 @@ def violation(reader, spec, ended: bool = False):
     finished on its own), a run that brought a result without a readable init
     line is `unverified`: the stream's shape has changed, and the billing and
     connector checks above cannot see. Fails closed. Never mid-run: the init
-    line may simply not have arrived yet."""
+    line may simply not have arrived yet.
+
+    A spec that names `agentsFile` (a full build, the only run with the Agent
+    tool) is `unverified` too, at any time, once the stream shows a task line
+    in a shape nobody measured (the reader's task_shape), so the heartbeat
+    ends the run before it spends more; and, with `ended`, when the result's
+    own totals count sub-agents and the stream showed no sub-agent line (and
+    lost none: a cut list is the build's own failure). The detail names the
+    Claude Code version and what the operator can do. Why a hold: a change
+    in the CLI is not the item's doing, and as a failed attempt it would be
+    charged to every item at a full build's price. A spec without
+    `agentsFile` never gets this: a direct build has no Agent tool."""
     source = reader.api_key_source
     if isinstance(source, str) and source != "none":
         return {"kind": "api-billing",
@@ -402,6 +548,15 @@ def violation(reader, spec, ended: bool = False):
     if extra:
         return {"kind": "connectors",
                 "detail": "the run loaded MCP server(s) it was not given: " + ", ".join(extra)}
+    if spec.get("agentsFile"):
+        if reader.task_shape is not None:
+            return {"kind": "unverified", "detail": "Claude Code %s printed %s; %s" % (
+                reader.claude_version, reader.task_shape, UNMEASURED_EXIT)}
+        spawned = (reader.subagent_stats or {}).get("spawned")
+        if (ended and _whole(spawned) and spawned > 0 and reader.agent_lines == 0
+                and not reader.tasks_cut):
+            return {"kind": "unverified", "detail": "Claude Code %s: %s; %s" % (
+                reader.claude_version, NO_AGENT_LINES, UNMEASURED_EXIT)}
     if ended and reader.result is not None and not reader.init_verified:
         return {"kind": "unverified", "detail": UNVERIFIED_DETAIL}
     return None
@@ -474,8 +629,11 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
     `apiRetryStatus` is the last one's error_status,
     `assistantError` is the last assistant line's error name, and `denials`
     the result line's denied tool calls ([] without a result line).
-    `tasks` is one entry per task_started line (at most TASKS_MAX; `tasksCut`
-    says more came), `resultLines` how many result lines were printed.
+    `tasks` is one entry per listed task_started line (at most TASKS_MAX;
+    `tasksCut` says more came, or one was too long to read), `shellTasks`
+    counts the shell commands' lines in the foreground, which are not listed,
+    `subagentStats` is the result line's own totals (subagent_stats; None
+    without them) and `resultLines` how many result lines were printed.
 
     `extraEnv` adds the commit author's variables, RUN_ENV and the git pins
     (EXTRA_ENV) to the scrubbed environment; a spec whose extraEnv env_problem refuses
@@ -500,6 +658,8 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
                 "apiRetryStatus": reader.retry_status,
                 "assistantError": reader.assistant_error, "denials": list(reader.denials),
                 "tasks": [dict(t) for t in reader.tasks], "tasksCut": reader.tasks_cut,
+                "shellTasks": reader.shell_tasks,
+                "subagentStats": copy.deepcopy(reader.subagent_stats),
                 "resultLines": reader.result_lines}
 
     if not os.path.isdir(str(spec["cwd"])):

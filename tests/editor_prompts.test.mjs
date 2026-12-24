@@ -675,6 +675,14 @@ assert.equal(factoryHealth(probeOff, T).detail,
   "Unattended runs cannot log in: not logged in. An item run will test it after 2026-12-14T15:30:00Z.");
 assert.equal(factoryHealth(withHold("unverified", "the run did not say how it is billed"), T).detail,
   "The run did not say how it is billed. Nothing runs until you fix it and press Resume.");
+// The hold's second cause (a full build's stream in a shape nobody measured): the
+// runner's detail names the Claude Code version and the exit, and the tab shows it whole.
+assert.equal(factoryHealth(withHold("unverified",
+  "Claude Code 2.1.999 printed a task line of a kind nobody measured (task_type 'remote_agent'); " +
+  "set the build levels' method to direct or upgrade the plugin, then resume"), T).detail,
+  "Claude Code 2.1.999 printed a task line of a kind nobody measured (task_type 'remote_agent'); " +
+  "set the build levels' method to direct or upgrade the plugin, then resume. " +
+  "Nothing runs until you fix it and press Resume.");
 // A hold raised on a model (by a probe: no item) names it and says that Resume ends it.
 const onModel = (kind, model, probeOn, item) => {
   const status = withHold(kind, "the login was refused (HTTP 403)");

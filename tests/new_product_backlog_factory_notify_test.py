@@ -296,6 +296,25 @@ class AlertsTest(unittest.TestCase):
         probe = a_state(hold={"kind": "limit", "since": SINCE, "detail": "the limit"})
         self.assertEqual(notify.alerts(board_like([], probe)), {})
 
+    def test_an_unverified_hold_for_an_unmeasured_stream_says_its_cause_and_its_exit(self):
+        # The runner's own sentences (a full build's task line in a shape
+        # nobody measured), whole: each fits what an alert keeps of a detail.
+        import factory_runner
+        exit_ = "set the build levels' method to direct or upgrade the plugin, then resume"
+        self.assertEqual(factory_runner.UNMEASURED_EXIT, exit_)
+        shapes = (factory_runner.OTHER_SHAPE.format(shown="'remote_agent'"),
+                  factory_runner.AGENT_SHAPE.format(shown="'local_agent'"))
+        details = ["Claude Code 2.1.327 printed %s; %s" % (shape, exit_) for shape in shapes]
+        details.append("Claude Code 2.1.327: %s; %s" % (factory_runner.NO_AGENT_LINES, exit_))
+        for detail in details:
+            with self.subTest(detail=detail):
+                self.assertLessEqual(len(detail), notify.REASON_MAX)
+                held = a_state(hold={"kind": "unverified", "since": SINCE, "detail": detail})
+                self.assertEqual(notify.alerts(board_like([], held)), {
+                    f"hold:unverified:{SINCE}": f"proj: the factory is held: unverified. "
+                                                f"{detail}. Nothing runs until you fix it and "
+                                                "press Resume."})
+
     def test_a_failed_commit(self):
         failed = a_state(commitFailed={"at": SINCE, "reason": "hook /repo/.git/hooks/pre-commit "
                                                               "exited 1"})

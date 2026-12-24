@@ -2538,8 +2538,9 @@ def squash_author(root) -> dict:
 # ------------------------------------------------- the method, after the run ----
 
 NO_STREAM = "method: the run reported no sub-agent facts, so the method cannot be checked"
-STREAM_CUT = ("method: the run started more than {most} sub-agents, so the method cannot be "
-              "checked")
+STREAM_CUT = ("method: the run's list of tasks is not whole (more than {most}, or a start "
+              "line too long to read), so the method cannot be checked")
+DIRECT_AGENT = "method: a direct build started a sub-agent"
 OTHER_TYPES_NAMED = 5
 
 
@@ -2558,47 +2559,102 @@ def _depth_one(task) -> bool:
 
 
 def _shown(name) -> str:
-    """A sub-agent type or a model family from the stream as one plain short
-    line (store.one_line): the runner cuts a type but does not make it
-    plain, and these reach the row, an event and Telegram. `unnamed` for
-    none."""
+    """A sub-agent type, a task type or a model family from the stream as
+    one plain short line (store.one_line): the runner cuts a type but does
+    not make it plain, and these reach the row, an event and Telegram.
+    `unnamed` for none."""
     text = store.one_line(name, 60) if isinstance(name, str) else ""
     return text or "unnamed"
 
 
+def _is_shell(task) -> bool:
+    """A shell command's task line (measured 2026-12-23, Claude Code 2.1.327:
+    a command that runs 2 seconds or more prints one where the background
+    switch is not set): the task type, and no sub-agent type."""
+    return task.get("taskType") == factory_runner.SHELL_TASK and task.get("type") is None
+
+
+def _is_agent(task) -> bool:
+    return task.get("taskType") == factory_runner.AGENT_TASK
+
+
+def _above(stats, key, least) -> bool:
+    """Whether the result line's own total `key` is a whole number above
+    `least`. A total the runner could not read (None) says nothing."""
+    value = stats.get(key) if isinstance(stats, dict) else None
+    return _whole(value) and value > least
+
+
 def stream_problems(stream, model, method, outcome, continues=False) -> list:
     """What the run's own record (the engine's _stream_facts: the runner's
-    task_started facts, its count of result lines, the bill's model ids)
-    shows against the method. Each sentence throws the result away, and
-    every text taken from the stream in it is one plain line (_shown).
+    task_started facts, its count of result lines, the result line's own
+    totals, the bill's model ids) shows against the method. Each sentence
+    throws the result away, and every text taken from the stream in it is
+    one plain line (_shown).
 
-    A direct build has no sub-agent tool: any task is a problem, and no
-    facts at all is none. A full build fails closed: without the facts, or
-    with a list the runner cut, nothing can be shown, so nothing passes.
-    Then, in this order: only the four roles ran; none in the background
-    (the fact must be False); exactly one result line (a background agent
-    that ends late prints a second); every one at depth 1; the bill names
-    one model family, the build's (factory_governor.family); and, for a
-    `built` outcome, an architect and a reviewer ran. A `blocked` build may
-    have stopped before either, and a build that continues an earlier one
-    (`continues`) fixes what the evidence shows without a new spec: it needs
-    a reviewer and no architect."""
+    A direct build has no sub-agent tool, and no facts at all is no
+    problem. It is thrown away only for what is positively a sub-agent: an
+    entry with a sub-agent type or a sub-agent's task type, or totals that
+    count one. A shell command's task line, in the background too (a 0.17.x
+    build could start one, and what it leaves is ended by the run's mark),
+    a line of a kind nobody measured and a cut list are not sub-agents.
+    Why: charging a direct build for a new kind of CLI line threw away
+    every build whose commands ran 2 seconds (final review A, C-1).
+
+    A full build fails closed: without the facts, or with a list that is
+    not whole (a missing value is not "whole"), nothing can be shown, so
+    nothing passes. A shell command's line in the foreground is no problem
+    (the runner does not list it). Then, in this order: no task of a kind
+    nobody measured (the runner's hold comes first in a real tick; this
+    stays closed for a result that reaches validate another way); only the
+    four roles ran; no sub-agent in the background (the fact must be False)
+    and no command either; exactly one result line (a background agent
+    that ends late prints a second); every sub-agent at depth 1; the bill
+    names one model family, the build's (factory_governor.family); and,
+    for a `built` outcome, an architect and a reviewer ran. A `blocked`
+    build may have stopped before either, and a build that continues an
+    earlier one (`continues`) fixes what the evidence shows without a new
+    spec: it needs a reviewer and no architect.
+
+    The result line's totals (`subagentStats`) are a second net under the
+    lines, in the same sentences: an agent started in the background, a
+    depth above 1, a type outside the four roles. A total that is None is
+    ignored, and `spawned` is never compared with the number of lines (one
+    measured stream had 12 lines and `spawned` 11)."""
     raw = stream.get("tasks") if isinstance(stream, dict) else None
+    stats = stream.get("subagentStats") if isinstance(stream, dict) else None
     if method != "full":
-        return ["method: a direct build started a sub-agent"] if isinstance(raw, list) and raw \
-            else []
+        named = any(isinstance(task.get("type"), str) or _is_agent(task)
+                    for task in _tasks(stream))
+        return [DIRECT_AGENT] if named or _above(stats, "spawned", 0) else []
     if not (isinstance(raw, list) and _whole(stream.get("resultLines"))
-            and isinstance(stream.get("models"), list)):
+            and isinstance(stream.get("models"), list)
+            and (stats is None or isinstance(stats, dict))):
         return [NO_STREAM]
     tasks = _tasks(stream)
     if len(tasks) != len(raw):                      # an entry that is not an object
         return [NO_STREAM]
     if stream.get("tasksCut") is not False:
         return [STREAM_CUT.format(most=factory_runner.TASKS_MAX)]
+    stats = stats or {}
+    shells = [task for task in tasks if _is_shell(task)]
+    agents = [task for task in tasks if _is_agent(task)]
     problems = []
-    others = []
+    unknown = []
     for task in tasks:
-        kind = task.get("type")
+        if not (_is_shell(task) or _is_agent(task)):
+            shown = _shown(task.get("taskType"))
+            if shown not in unknown:
+                unknown.append(shown)
+    if unknown:
+        more = len(unknown) - OTHER_TYPES_NAMED
+        problems.append("method: the run started a task of a kind nobody measured: "
+                        + ", ".join(unknown[:OTHER_TYPES_NAMED])
+                        + (f" and {more} more" if more > 0 else ""))
+    by_type = stats.get("by_type")
+    others = []
+    for kind in [task.get("type") for task in agents] + (
+            list(by_type) if isinstance(by_type, dict) else []):
         if not (isinstance(kind, str) and kind in core.BUILD_ROLES):
             shown = _shown(kind)
             if shown not in others:
@@ -2608,15 +2664,20 @@ def stream_problems(stream, model, method, outcome, continues=False) -> list:
         problems.append("method: a sub-agent of another type than the four roles ran: "
                         + ", ".join(others[:OTHER_TYPES_NAMED])
                         + (f" and {more} more" if more > 0 else ""))
-    if any(task.get("backgrounded") is not False for task in tasks):
+    if (any(task.get("backgrounded") is not False for task in agents)
+            or _above(stats, "started_in_background", 0)):
         problems.append("method: a sub-agent ran in the background")
+    if any(task.get("backgrounded") is not False for task in shells):
+        problems.append("method: a command ran as a background task")
     if stream["resultLines"] != 1:
         problems.append(f"method: the run printed {stream['resultLines']} result lines, not one")
-    off = next((task for task in tasks if not _depth_one(task)), None)
+    off = next((task for task in agents if not _depth_one(task)), None)
     if off is not None:
         depth = off.get("depth")
         problems.append("method: a sub-agent ran at "
                         + (f"depth {depth}" if _whole(depth) else "an unknown depth") + ", not 1")
+    elif _above(stats, "max_depth", 1):
+        problems.append(f"method: a sub-agent ran at depth {stats['max_depth']}, not 1")
     families = sorted({_shown(str(governor.family(name))) for name in stream["models"]})
     own = governor.family(model)
     if not families:
@@ -2625,7 +2686,7 @@ def stream_problems(stream, model, method, outcome, continues=False) -> list:
         problems.append(f"method: the run's bill names another model family than {model}: "
                         + ", ".join(f for f in families if f != own))
     if outcome == "built":
-        ran = {task.get("type") for task in tasks if isinstance(task.get("type"), str)}
+        ran = {task.get("type") for task in agents if isinstance(task.get("type"), str)}
         needed = ("reviewer",) if continues else ("architect", "reviewer")
         problems += [f"method: no {role} ran" for role in needed if role not in ran]
     return problems

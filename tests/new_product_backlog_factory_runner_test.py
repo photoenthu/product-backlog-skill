@@ -59,6 +59,18 @@ if prompt == "agents":
     emit({"type": "result", "subtype": "success", "is_error": False, "result": "two",
           "result_index": 1})
     sys.exit(0)
+if prompt in ("odd-task", "odd-task-quick", "lost-agents"):
+    emit(dict(INIT, claude_code_version="2.1.999"))
+    if prompt == "lost-agents":
+        emit({"type": "result", "subtype": "success", "is_error": False, "result": "OK",
+              "subagent_stats": {"spawned": 2}})
+        sys.exit(0)
+    emit({"type": "system", "subtype": "task_started", "task_type": "remote_agent",
+          "subagent_type": "architect", "is_backgrounded": False, "spawn_depth": 1})
+    if prompt == "odd-task":
+        time.sleep(60)
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": "OK"})
+    sys.exit(0)
 if prompt == "garbage":
     print("this is not json")
     sys.exit(0)
@@ -498,16 +510,50 @@ class RunnerTest(unittest.TestCase):
     def test_a_run_reports_its_tasks_and_how_many_result_lines_it_printed(self):
         done = runner.run(self.spec("agents"))
         self.assertIsNone(done["error"])
-        self.assertEqual(done["tasks"], [{"type": "explorer", "backgrounded": False, "depth": 1}])
+        self.assertEqual(done["tasks"], [{"type": "explorer", "backgrounded": False, "depth": 1,
+                                          "taskType": "local_agent"}])
         self.assertEqual((done["tasksCut"], done["resultLines"]), (False, 2))
+        self.assertEqual((done["shellTasks"], done["subagentStats"]), (0, None))
         self.assertEqual(done["result"]["result"], "two")
         plain = runner.run(self.spec())
         self.assertEqual((plain["tasks"], plain["tasksCut"], plain["resultLines"]),
                          ([], False, 1))
 
+    def test_a_full_builds_run_is_ended_at_a_task_line_nobody_measured(self):
+        # The fake sleeps 60 seconds after the line: the runner ends it.
+        began = time.monotonic()
+        with mock.patch.object(runner, "POLL_SECONDS", 0.05):
+            done = runner.run(self.spec("odd-task", agentsFile=str(self.dir / "agents.json")))
+        self.assertLess(time.monotonic() - began, 15)
+        self.assertEqual(done["violation"], {"kind": "unverified", "detail": (
+            "Claude Code 2.1.999 printed a task line of a kind nobody measured (task_type "
+            "'remote_agent'); " + runner.UNMEASURED_EXIT)})
+        self.assertEqual(done["error"], done["violation"]["detail"])
+        self.assertIsNone(done["result"])
+        self.assertEqual(done["tasks"], [{"type": "architect", "backgrounded": False,
+                                          "depth": 1, "taskType": "remote_agent"}])
+
+    def test_a_run_with_no_roles_file_is_not_held_for_a_task_line(self):
+        # A direct build has no Agent tool: a new kind of line is not its doing.
+        done = runner.run(self.spec("odd-task-quick"))
+        self.assertIsNone(done["violation"])
+        self.assertIsNone(done["error"])
+        self.assertEqual(done["tasks"][0]["taskType"], "remote_agent")
+
+    def test_a_full_build_whose_result_counts_agents_the_stream_never_showed(self):
+        done = runner.run(self.spec("lost-agents", agentsFile=str(self.dir / "agents.json")))
+        self.assertEqual(done["violation"], {"kind": "unverified", "detail": (
+            "Claude Code 2.1.999: the result counts sub-agents, but the stream no longer "
+            "shows sub-agents starting; " + runner.UNMEASURED_EXIT)})
+        self.assertEqual(done["error"], done["violation"]["detail"])
+        self.assertEqual(done["subagentStats"], {"spawned": 2, "started_in_background": None,
+                                                 "max_depth": None, "by_type": None})
+        self.assertIsNone(runner.run(self.spec("lost-agents"))["violation"])
+
     def test_a_run_that_never_started_reports_none(self):
         done = runner.run(self.spec(cwd=str(self.dir / "gone")))
         self.assertEqual((done["tasks"], done["tasksCut"], done["resultLines"]), ([], False, 0))
+        self.assertEqual((done["shellTasks"], done["subagentStats"]), (0, None))
 
     def test_a_run_with_no_result_has_no_denials(self):
         self.assertEqual(runner.run(self.spec("noresult"))["denials"], [])
@@ -988,6 +1034,110 @@ class ViolationTest(unittest.TestCase):
             odd.result = {"type": "result"}
             self.assertEqual(runner.violation(odd, {}, ended=True)["kind"], "unverified")
 
+    def shaped(self, *lines, version="2.1.327"):
+        r = runner.StreamReader()
+        init = {"type": "system", "subtype": "init", "apiKeySource": "none", "mcp_servers": []}
+        if version is not None:
+            init["claude_code_version"] = version
+        for obj in (init,) + lines:
+            r._line(json.dumps(obj).encode())
+        return r
+
+    def test_a_task_line_nobody_measured_holds_a_full_build_at_any_time(self):
+        full = {"agentsFile": "/run/agents.json"}
+        odd = dict(TASK_LINE, task_type="remote_agent")
+        r = self.shaped(odd)
+        want = {"kind": "unverified", "detail": (
+            "Claude Code 2.1.327 printed a task line of a kind nobody measured (task_type "
+            "'remote_agent'); " + runner.UNMEASURED_EXIT)}
+        self.assertEqual(runner.violation(r, full), want)               # mid-run
+        self.assertEqual(runner.violation(r, full, ended=True), want)
+        # A direct build (no roles file) is never held for it: 0.17.x had no stream check.
+        self.assertIsNone(runner.violation(r, {}))
+        self.assertIsNone(runner.violation(r, {"agentsFile": None}))
+        r.result = {"type": "result"}
+        self.assertIsNone(runner.violation(r, {}, ended=True))
+        self.assertEqual(runner.UNMEASURED_EXIT,
+                         "set the build levels' method to direct or upgrade the plugin, "
+                         "then resume")
+
+    def test_a_sub_agent_line_without_a_measured_field_holds_too(self):
+        full = {"agentsFile": "/run/agents.json"}
+        for change in ({"spawn_depth": None}, {"spawn_depth": True}, {"subagent_type": 7},
+                       {"is_backgrounded": "no"}):
+            with self.subTest(change=change):
+                r = self.shaped(TASK_LINE, dict(TASK_LINE, **change))
+                found = runner.violation(r, full)
+                self.assertEqual(found["kind"], "unverified")
+                self.assertEqual(found["detail"], (
+                    "Claude Code 2.1.327 printed a sub-agent line without its measured fields "
+                    "(task_type 'local_agent'); " + runner.UNMEASURED_EXIT))
+        gone = {k: v for k, v in TASK_LINE.items() if k != "spawn_depth"}
+        self.assertEqual(runner.violation(self.shaped(gone), full)["kind"], "unverified")
+        # The measured lines hold nothing: a sub-agent, a shell task in the
+        # foreground and one in the background.
+        measured = self.shaped(TASK_LINE, SHELL_LINE, dict(SHELL_LINE, is_backgrounded=True))
+        self.assertIsNone(measured.task_shape)
+        self.assertIsNone(runner.violation(measured, full, ended=True))
+
+    def test_the_first_such_line_is_the_one_named_and_its_type_is_shown_safely(self):
+        full = {"agentsFile": "/run/agents.json"}
+        r = self.shaped(dict(TASK_LINE, task_type="a\nb\x1b[2J" + "x" * 200),
+                        dict(TASK_LINE, task_type="later"))
+        shown = r.task_shape
+        self.assertTrue(shown.startswith(
+            "a task line of a kind nobody measured (task_type 'a\\nb\\x1b[2J"), shown)
+        self.assertLessEqual(len(shown), 60 + runner.TASK_TYPE_MAX)
+        self.assertTrue(shown.isprintable())
+        self.assertNotIn("later", shown)
+        for value, word in ((None, "None"), (7, "7"), (["x"], "<list>"), ({"a": 1}, "<dict>")):
+            with self.subTest(value=value):
+                r = self.shaped(dict(TASK_LINE, task_type=value))
+                self.assertEqual(r.task_shape, "a task line of a kind nobody measured "
+                                               f"(task_type {word})")
+                self.assertEqual(runner.violation(r, full)["kind"], "unverified")
+
+    def test_the_version_is_the_init_lines_or_unknown(self):
+        full = {"agentsFile": "/run/agents.json"}
+        odd = dict(TASK_LINE, task_type="remote_agent")
+        for version in (None, 7, "", "x" * 41, "2.1\n.327"):
+            with self.subTest(version=version):
+                r = self.shaped(odd, version=version)
+                self.assertEqual(r.claude_version, "unknown")
+                self.assertTrue(runner.violation(r, full)["detail"].startswith(
+                    "Claude Code unknown printed a task line"))
+        self.assertEqual(self.shaped(version="x" * 40).claude_version, "x" * 40)
+        self.assertEqual(runner.StreamReader().claude_version, "unknown")
+
+    def test_agents_the_result_counts_and_the_stream_never_showed(self):
+        full = {"agentsFile": "/run/agents.json"}
+        result = {"type": "result", "subtype": "success", "subagent_stats": {"spawned": 3}}
+        r = self.shaped(result)
+        self.assertIsNone(runner.violation(r, full))                    # only once it ended
+        self.assertEqual(runner.violation(r, full, ended=True), {
+            "kind": "unverified", "detail": (
+                "Claude Code 2.1.327: the result counts sub-agents, but the stream no longer "
+                "shows sub-agents starting; " + runner.UNMEASURED_EXIT)})
+        self.assertIsNone(runner.violation(r, {}, ended=True))          # a direct build
+        # One sub-agent line seen is enough: the two counts are never compared.
+        self.assertIsNone(runner.violation(self.shaped(TASK_LINE, result), full, ended=True))
+        # None spawned, or a count of another kind: nothing to hold.
+        for stats in ({"spawned": 0}, {"spawned": True}, {"spawned": "3"}, {}, None, "x"):
+            with self.subTest(stats=stats):
+                r = self.shaped(dict(result, subagent_stats=stats))
+                self.assertIsNone(runner.violation(r, full, ended=True))
+        # A start line too long to read was a line: the cut list fails the
+        # build closed instead (the item's attempt, not a hold).
+        r = self.shaped(result)
+        r.tasks_cut = True
+        self.assertIsNone(runner.violation(r, full, ended=True))
+
+    def test_the_older_checks_come_first(self):
+        full = {"agentsFile": "/run/agents.json"}
+        r = self.shaped(dict(TASK_LINE, task_type="remote_agent"))
+        r.api_key_source = "k"
+        self.assertEqual(runner.violation(r, full)["kind"], "api-billing")
+
     def test_a_null_server_list_in_the_spec_allows_none(self):
         self.assertIsNone(runner.violation(self.reader(), {"mcpServers": None}))
         v = runner.violation(self.reader(servers=["a"]), {"mcpServers": None})
@@ -997,6 +1147,16 @@ class ViolationTest(unittest.TestCase):
 STREAMS = Path(__file__).resolve().parent / "fixtures" / "build_streams"
 TASK_LINE = {"type": "system", "subtype": "task_started", "subagent_type": "explorer",
              "is_backgrounded": False, "spawn_depth": 1, "task_type": "local_agent"}
+# A shell command that ran 2 seconds or more with no background switch set
+# (measured 2026-12-23, Claude Code 2.1.327): no subagent_type, no spawn_depth.
+SHELL_LINE = {"type": "system", "subtype": "task_started", "task_id": "task-1",
+              "run_id": "run-1", "tool_use_id": "toolu_1",
+              "description": "Sleep 4 seconds then echo done", "is_backgrounded": False,
+              "task_type": "local_bash"}
+
+
+def agent(kind, backgrounded=False, depth=1, task_type="local_agent"):
+    return {"type": kind, "backgrounded": backgrounded, "depth": depth, "taskType": task_type}
 
 
 def read_fixture(name):
@@ -1036,13 +1196,13 @@ class SubAgentFactsTest(unittest.TestCase):
     def test_the_measured_run_with_everything_wrong(self):
         r = read_fixture("run1.jsonl")
         self.assertEqual(r.tasks, [
-            {"type": "worker", "backgrounded": False, "depth": 1},
-            {"type": "checker", "backgrounded": False, "depth": 2},
-            {"type": "checker", "backgrounded": False, "depth": 1},
-            {"type": "checker", "backgrounded": True, "depth": 1},
-            {"type": "general-purpose", "backgrounded": True, "depth": 1},
-            {"type": "worker", "backgrounded": True, "depth": 1}])
+            agent("worker"), agent("checker", depth=2), agent("checker"),
+            agent("checker", True), agent("general-purpose", True), agent("worker", True)])
         self.assertEqual((r.result_lines, r.tasks_cut), (2, False))
+        self.assertEqual((r.shell_tasks, r.task_shape, r.agent_lines), (0, None, 6))
+        self.assertEqual(r.subagent_stats, {
+            "spawned": 6, "started_in_background": 3, "max_depth": 2,
+            "by_type": {"worker": 2, "checker": 3, "general-purpose": 1}})
         self.assertEqual(r.result["result_index"], 1)       # the last result line is kept
         self.assertEqual(sorted(r.result["modelUsage"]),
                          ["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"])
@@ -1053,9 +1213,9 @@ class SubAgentFactsTest(unittest.TestCase):
                             ("run3.jsonl", ["worker"]), ("run4.jsonl", ["worker"])):
             with self.subTest(name=name):
                 r = read_fixture(name)
-                self.assertEqual(r.tasks, [{"type": t, "backgrounded": False, "depth": 1}
-                                           for t in types])
+                self.assertEqual(r.tasks, [agent(t) for t in types])
                 self.assertEqual((r.result_lines, r.tasks_cut), (1, False))
+                self.assertEqual((r.shell_tasks, r.task_shape), (0, None))
         self.assertEqual(sorted(read_fixture("run3.jsonl").result["modelUsage"]),
                          ["claude-sonnet-5-5"])
         self.assertEqual(read_fixture("run4.jsonl").structured, {"kept": "placeholder"})
@@ -1065,15 +1225,142 @@ class SubAgentFactsTest(unittest.TestCase):
                      + line(dict(TASK_LINE, subagent_type=7, is_backgrounded="no",
                                  spawn_depth=True))
                      + line(dict(TASK_LINE, subagent_type="x" * 100)))
-        unknown = {"type": None, "backgrounded": None, "depth": None}
-        self.assertEqual(r.tasks, [unknown, unknown,
-                                   {"type": "x" * runner.TASK_TYPE_MAX, "backgrounded": False,
-                                    "depth": 1}])
+        self.assertEqual(r.tasks, [agent(None, None, None, None), agent(None, None, None),
+                                   agent("x" * runner.TASK_TYPE_MAX)])
+        # The first of them is a line of no measured kind, and it is the one named.
+        self.assertEqual(r.task_shape,
+                         "a task line of a kind nobody measured (task_type None)")
+
+    def test_a_shell_task_in_the_foreground_is_counted_and_not_listed(self):
+        # Every command of 2 seconds prints one where the background switch is
+        # not set (a direct build): 600 of them use up nothing.
+        r = self.fed(line(SHELL_LINE) * 600 + line(TASK_LINE))
+        self.assertEqual((r.shell_tasks, r.tasks, r.tasks_cut), (600, [agent("explorer")], False))
+        self.assertEqual((r.task_shape, r.agent_lines), (None, 1))
+        # A null subagent_type is no subagent_type.
+        self.assertEqual(self.fed(line(dict(SHELL_LINE, subagent_type=None))).shell_tasks, 1)
+
+    def test_a_shell_task_in_the_background_is_listed(self):
+        for back, kept in ((True, True), ("yes", None), (None, None)):
+            with self.subTest(back=back):
+                r = self.fed(line(dict(SHELL_LINE, is_backgrounded=back)))
+                self.assertEqual((r.shell_tasks, r.tasks),
+                                 (0, [agent(None, kept, None, "local_bash")]))
+                self.assertIsNone(r.task_shape)
+        gone = {k: v for k, v in SHELL_LINE.items() if k != "is_backgrounded"}
+        self.assertEqual(self.fed(line(gone)).tasks, [agent(None, None, None, "local_bash")])
+
+    def test_a_line_of_another_kind_is_listed_with_what_it_has_and_noted(self):
+        r = self.fed(line(dict(TASK_LINE, task_type="remote_agent"))
+                     + line(dict(SHELL_LINE, subagent_type="explorer")))
+        self.assertEqual(r.tasks, [agent("explorer", task_type="remote_agent"),
+                                   agent("explorer", False, None, "local_bash")])
+        self.assertEqual(r.task_shape,
+                         "a task line of a kind nobody measured (task_type 'remote_agent')")
+        self.assertEqual(r.agent_lines, 0)
+        named = self.fed(line(dict(SHELL_LINE, subagent_type="explorer")))
+        self.assertEqual(named.task_shape,
+                         "a task line of a kind nobody measured (task_type 'local_bash')")
+        long_type = self.fed(line(dict(TASK_LINE, task_type="t" * 100)))
+        self.assertEqual(long_type.tasks, [agent("explorer", task_type="t" * 60)])
+
+    def test_a_sub_agent_line_without_its_depth_is_listed_and_noted(self):
+        gone = {k: v for k, v in TASK_LINE.items() if k != "spawn_depth"}
+        r = self.fed(line(TASK_LINE) + line(gone))
+        self.assertEqual(r.tasks, [agent("explorer"), agent("explorer", depth=None)])
+        self.assertEqual(r.task_shape, "a sub-agent line without its measured fields "
+                                       "(task_type 'local_agent')")
+        self.assertEqual(r.agent_lines, 2)
+
+    def test_a_task_line_too_long_to_read_cuts_the_list(self):
+        # The line carries the sub-agent's whole prompt, a model's text: one
+        # padded past the limit must not make its sub-agent invisible.
+        prompt = "p" * (runner.MAX_LINE_BYTES + 10)
+        for spaced in (True, False):
+            for tail in (b"", b"partial"):
+                with self.subTest(spaced=spaced, tail=tail):
+                    separators = None if spaced else (",", ":")
+                    big = json.dumps(dict(TASK_LINE, prompt=prompt),
+                                     separators=separators).encode() + b"\n"
+                    r = self.fed(line(TASK_LINE) + big + line(RESULT) + tail)
+                    self.assertEqual((r.tasks, r.tasks_cut), ([agent("explorer")], True))
+                    self.assertEqual(r.result, RESULT)
+        # Fed in small pieces the head is still seen.
+        f = tempfile.TemporaryFile()
+        self.addCleanup(f.close)
+        f.write(json.dumps(dict(TASK_LINE, prompt=prompt)).encode() + b"\n" + line(RESULT))
+        f.flush()
+        r = runner.StreamReader()
+        while not r.feed(f, budget=64 * 1024):
+            pass
+        self.assertEqual((r.tasks, r.tasks_cut, r.result), ([], True, RESULT))
+
+    def test_another_line_too_long_to_read_cuts_nothing(self):
+        big = json.dumps({"type": "assistant", "message": {"text": "m" * (
+            runner.MAX_LINE_BYTES + 10)}}).encode() + b"\n"
+        # A model's text that quotes the words is inside a JSON string, so its
+        # quotes are escaped: it is not the line's own subtype.
+        quoted = json.dumps({"type": "assistant", "text": '"subtype":"task_started"' + "m" * (
+            runner.MAX_LINE_BYTES + 10)}).encode() + b"\n"
+        r = self.fed(big + quoted + line(TASK_LINE) + line(RESULT))
+        self.assertEqual((r.tasks, r.tasks_cut, r.result), ([agent("explorer")], False, RESULT))
+
+    def test_the_results_own_totals_are_cleaned(self):
+        self.assertEqual(runner.BY_TYPE_MAX, 20)
+        stats = {"spawned": 5, "requested": {"background": 0, "foreground": 0, "unset": 5},
+                 "started_in_background": 0, "max_depth": 1, "completed": 5,
+                 "by_type": {"explorer": 2, "architect": 1, "reviewer": 1, "implementer": 1}}
+        self.assertEqual(runner.subagent_stats({"subagent_stats": stats}), {
+            "spawned": 5, "started_in_background": 0, "max_depth": 1,
+            "by_type": {"explorer": 2, "architect": 1, "reviewer": 1, "implementer": 1}})
+        for raw in (None, "x", 5, [], {"subagent_stats": None}, {"subagent_stats": [1]},
+                    {"subagent_stats": "x"}, {}):
+            with self.subTest(raw=raw):
+                self.assertIsNone(runner.subagent_stats(raw))
+        odd = {"spawned": True, "started_in_background": "0", "max_depth": 1.5, "by_type": [1]}
+        self.assertEqual(runner.subagent_stats({"subagent_stats": odd}), {
+            "spawned": None, "started_in_background": None, "max_depth": None, "by_type": None})
+        self.assertEqual(runner.subagent_stats({"subagent_stats": {
+            "spawned": -1, "max_depth": 10 ** 30}}), {
+                "spawned": None, "started_in_background": None, "max_depth": runner.STAT_MAX,
+                "by_type": None})
+        many = {"by_type": dict({"t%02d" % n: n for n in range(30)}, **{"x" * 100: 1})}
+        many["by_type"].update(bad="2", worse=True, none=None)
+        kept = runner.subagent_stats({"subagent_stats": many})["by_type"]
+        self.assertEqual(kept, {"t%02d" % n: n for n in range(20)})
+        long_name = runner.subagent_stats({"subagent_stats": {"by_type": {"x" * 100: 1}}})
+        self.assertEqual(long_name["by_type"], {"x" * runner.TASK_TYPE_MAX: 1})
+        # The reader keeps the last result line's.
+        r = self.fed(line(dict(RESULT, subagent_stats={"spawned": 1}))
+                     + line(dict(RESULT, subagent_stats={"spawned": 2})))
+        self.assertEqual(r.subagent_stats["spawned"], 2)
+        self.assertIsNone(self.fed(line(RESULT)).subagent_stats)
+        self.assertIsNone(runner.StreamReader().subagent_stats)
+
+    def test_the_fixtures_written_from_the_measured_shapes(self):
+        shell = read_fixture("shell1.jsonl")
+        self.assertEqual((shell.shell_tasks, shell.tasks, shell.tasks_cut, shell.task_shape),
+                         (1, [], False, None))
+        self.assertEqual(shell.subagent_stats, {"spawned": 0, "started_in_background": 0,
+                                                "max_depth": 0, "by_type": {}})
+        self.assertEqual(shell.claude_version, "2.1.327")
+        roles = read_fixture("roles1.jsonl")
+        self.assertEqual(roles.tasks, [agent(kind) for kind in (
+            "explorer", "explorer", "architect", "implementer", "reviewer")])
+        self.assertEqual((roles.shell_tasks, roles.task_shape, roles.result_lines),
+                         (0, None, 1))
+        self.assertEqual(roles.subagent_stats, {
+            "spawned": 5, "started_in_background": 0, "max_depth": 1,
+            "by_type": {"explorer": 2, "architect": 1, "reviewer": 1, "implementer": 1}})
+        for reader in (shell, roles):
+            self.assertIsNone(runner.violation(reader, {"agentsFile": "/run/agents.json"},
+                                               ended=True))
 
     def test_at_most_500_are_kept_and_the_cut_is_said(self):
         self.assertEqual((runner.TASKS_MAX, runner.TASK_TYPE_MAX), (500, 60))
         r = self.fed(line(TASK_LINE) * (runner.TASKS_MAX + 3))
         self.assertEqual((len(r.tasks), r.tasks_cut), (500, True))
+        self.assertEqual(r.agent_lines, 503)                # counted past the cut
         self.assertEqual((runner.StreamReader().tasks, runner.StreamReader().tasks_cut,
                           runner.StreamReader().result_lines), ([], False, 0))
 
@@ -1082,9 +1369,11 @@ class SubAgentFactsTest(unittest.TestCase):
                    "tools", "cwd", "subagent_type", "is_backgrounded", "spawn_depth",
                    "task_type", "task_id", "parent_task_id", "is_error", "result",
                    "result_index", "total_cost_usd", "num_turns", "permission_denials",
-                   "subagent_stats", "modelUsage", "structured_output"}
+                   "subagent_stats", "modelUsage", "structured_output",
+                   "run_id", "tool_use_id", "description", "prompt", "status"}
         names = sorted(p.name for p in STREAMS.iterdir())
-        self.assertEqual(names, ["run1.jsonl", "run2.jsonl", "run3.jsonl", "run4.jsonl"])
+        self.assertEqual(names, ["roles1.jsonl", "run1.jsonl", "run2.jsonl", "run3.jsonl",
+                                 "run4.jsonl", "shell1.jsonl"])
         for name in names:
             text = (STREAMS / name).read_text(encoding="utf-8")
             for word in ("/Users/", "/home/", "/private/", "/tmp/", "@", "session_id", "uuid"):
