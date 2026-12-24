@@ -27,8 +27,11 @@ Your own account of what you did decides nothing.
    - `branch` and `base`: the branch you are on and the commit it starts from.
    - `evidence` and `evidenceFrom`: null on a first build. On a return to build, what an
      earlier build of this item failed on (a command's output, a reviewer's findings, the
-     pull request's failed checks) and where it came from. This build starts again from
-     a fresh clone: nothing of the earlier build is here.
+     pull request's failed checks) and where it came from.
+   - `continues`: true when this clone already holds the earlier build's work, as one
+     commit on top of `base` (`git show HEAD` shows it). Fix it there, in new commits,
+     and never amend or reset that commit. False when the clone starts at `base`:
+     nothing of an earlier build is here.
    - `profilePath`: the project profile (`.claude/backlog-helpers.yml`), or null when
      there is none.
    - `skillPath`: the project's own build notes (its `pr-from-backlog` skill file), or
@@ -143,8 +146,15 @@ entry for each of the eight kinds from `config` to `docs`:
 - `profile`: one entry for each entry of the profile's `impact_surfaces`, when
   `profilePath` is given and the profile has any.
 
-On `evidence`, fix what it shows and nothing else: steps 2 to 5 are then as short as the
-fix, and steps 6 to 9 are as above.
+On `evidence`, fix what it shows and nothing else. When `continues` is true, the
+earlier build's work is committed in this clone and its spec and plan are not here:
+do not write a new spec unless the evidence says the approach itself is wrong. Read
+the earlier work (`git show HEAD`). Give each fix to an `implementer`, one at a time,
+and have a `reviewer` read that fix. When every fix is in, have a `reviewer` read the
+whole change against `base` (`git diff <base>..HEAD`), then run every command in
+`verify` yourself. Code then needs a `reviewer` to have run, and no `architect`. When
+`continues` is false, steps 2 to 5 are as short as the fix, and steps 6 to 9 are as
+above.
 
 ## The rules
 

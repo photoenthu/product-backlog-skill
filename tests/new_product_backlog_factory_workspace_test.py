@@ -26,8 +26,8 @@ import factory_exec as fexec  # noqa: E402
 import factory_git as fgit  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_workspace as ws  # noqa: E402
-from support import (fixture_git, git_project, requires_ps, requires_sandbox,  # noqa: E402
-                     temporary_work_dir)
+from support import (fixture_git, git_project, plumbed_commit, requires_ps,  # noqa: E402
+                     requires_sandbox, temporary_work_dir)
 
 LEFT_BEHIND = Path(__file__).resolve().parent / "left_behind.py"
 
@@ -523,6 +523,59 @@ class MakeTest(Project):
             ws.make(self.backlog, item(), "main", self.cfg, ws.new_token())
         with self.assertRaises(fgit.GitError):
             ws.make(self.backlog, item(), "0" * 40, self.cfg, ws.new_token())
+
+    BRANCH = "factory/BL-001-add-the-thing"
+
+    def last_build(self, files=None):
+        """One commit on the base, on the item's branch in the main
+        repository, as a build's validate leaves it."""
+        head = plumbed_commit(self.root, self.base, files or {"src/a.py": "a\n"},
+                              message="BL-001: Add the thing")
+        fixture_git(self.root, "update-ref", "refs/heads/" + self.BRANCH, head)
+        return head
+
+    def test_make_from_a_head_holds_the_base_and_that_one_commit(self):
+        head = self.last_build()
+        token = ws.new_token()
+        got = ws.make(self.backlog, item(), self.base, self.cfg, token, head=head)
+        a = ws.attempt_paths(self.backlog, "BL-001", token)
+        self.assertEqual(got, {"token": token, "dir": a["dir"], "repo": a["repo"],
+                               "home": a["home"], "cctmp": a["cctmp"], "tmp": a["tmp"],
+                               "branch": self.BRANCH, "base": self.base})
+        repo = got["repo"]
+        self.assertEqual(fgit.current_branch(repo), self.BRANCH)
+        self.assertEqual(fgit.head_of(repo, "HEAD"), head)
+        self.assertEqual(fixture_git(repo, "rev-list", "--parents", "-n", "1", "HEAD").split(),
+                         [head, self.base])
+        self.assertEqual((repo / "src" / "a.py").read_text(), "a\n")
+        self.assertEqual(fixture_git(repo, "status", "--porcelain").strip(), "")
+        self.assertEqual(fixture_git(repo, "remote").strip(), "")
+        self.assertFalse((repo / ".git" / "objects" / "info" / "alternates").exists())
+        self.assertFalse((repo / ".git" / "FETCH_HEAD").exists())
+        meta = ws.read_meta(self.backlog, "BL-001")
+        self.assertEqual((meta["base"], meta["head"], meta["continues"], meta["token"]),
+                         (self.base, head, True, token))
+
+    def test_make_without_a_head_says_nothing_of_one(self):
+        ws.make(self.backlog, item(), self.base, self.cfg, ws.new_token())
+        meta = ws.read_meta(self.backlog, "BL-001")
+        self.assertNotIn("continues", meta)
+        self.assertNotIn("head", meta)
+
+    def test_make_from_a_head_the_branch_left_is_refused(self):
+        head = self.last_build()
+        other = self.last_build({"src/b.py": "b\n"})        # the branch moved on
+        self.assertNotEqual(head, other)
+        with self.assertRaises(ws.CopyMoved):
+            ws.make(self.backlog, item(), self.base, self.cfg, ws.new_token(), head=head)
+        fixture_git(self.root, "update-ref", "-d", "refs/heads/" + self.BRANCH)
+        with self.assertRaises(fgit.GitError):               # CopyMoved or CopyEmpty
+            ws.make(self.backlog, item(), self.base, self.cfg, ws.new_token(), head=head)
+
+    def test_a_head_that_is_no_commit_id_is_refused(self):
+        for bad in ("HEAD", "refs/heads/main", "abc", 7, ""):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ws.make(self.backlog, item(), self.base, self.cfg, ws.new_token(), head=bad)
 
 
 class OnlyTheBaseTest(Project):

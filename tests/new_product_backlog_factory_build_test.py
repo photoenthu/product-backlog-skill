@@ -1533,6 +1533,138 @@ class PrepareTest(Project):
         """The copy the last prepare was asked to make (its spec's cwd)."""
         return Path(self.spec["cwd"])
 
+    BRANCH = "factory/BL-001-add-the-thing"
+
+    def sent_back(self, origin="review", **over):
+        """self.item sent back to build from `origin` after a build whose one
+        commit is on its branch in the main repository. Returns that commit."""
+        base = self.head()
+        head = plumbed_commit(self.root, base, {"src/a.py": "a\n"},
+                              message="BL-001: Add the thing")
+        raw_git(self.root, "update-ref", "refs/heads/" + self.BRANCH, head)
+        record = {"at": at(NOW - timedelta(minutes=30)), "run": "run-0", "outcome": "built",
+                  "model": "sonnet", "complexity": "simple", "branch": self.BRANCH,
+                  "base": base, "head": head, "files": 1, "lines": 1, "binary": 0,
+                  "classes": [], "summary": "Added the thing.", "door": None,
+                  "testsChanged": [], "triedToPush": False, "denials": 0}
+        rework = {"count": 1, "from": origin, "at": at(NOW - timedelta(minutes=10)),
+                  "evidence": "tests failed"}
+        self.item = row(triage=triage_record("simple"), build=record, rework=rework)
+        self.item["factory"].update(over)
+        return head
+
+    def from_the_base(self):
+        """The last prepare's copy starts at the remote's base and says so."""
+        self.assertEqual(fgit.head_of(self.copy(), "HEAD"), self.head())
+        self.assertFalse((self.copy() / "src" / "a.py").exists())
+        self.assertNotIn("continues", ws.read_meta(self.backlog, "BL-001"))
+
+    def test_a_send_back_continues_from_the_last_builds_commit(self):
+        for origin in ("verify", "review", "operator"):
+            with self.subTest(origin=origin):
+                head = self.sent_back(origin)
+                self.assertIsNone(self.prepare())
+                repo = self.copy()
+                self.assertEqual(fgit.head_of(repo, "HEAD"), head)
+                self.assertEqual(fgit.current_branch(repo), self.BRANCH)
+                self.assertEqual(raw_git(repo, "rev-list", "--parents", "-n", "1", "HEAD").split(),
+                                 [head, self.head()])
+                self.assertEqual(raw_git(repo, "remote").strip(), "")
+                meta = ws.read_meta(self.backlog, "BL-001")
+                self.assertEqual((meta["base"], meta["head"], meta["continues"]),
+                                 (self.head(), head, True))
+                self.assertIsInstance(meta["gitBytes"], int)      # note_history ran
+        self.assertEqual(build.CONTINUE_FROM, ("verify", "review", "operator"))
+
+    def test_a_continued_copy_is_new_every_time(self):
+        head = self.sent_back()
+        self.prepare()
+        first = self.copy()
+        (first / "left.txt").write_text("left by an earlier attempt\n")
+        self.prepare()
+        second = self.copy()
+        self.assertNotEqual(first, second)
+        self.assertFalse(os.path.lexists(first))
+        self.assertFalse((second / "left.txt").exists())
+        self.assertEqual(fgit.head_of(second, "HEAD"), head)
+
+    def test_the_counts_on_the_rework_record_decide_nothing(self):
+        # A return from verify after a conflict was replayed (Task 12): the
+        # conflict's return did not raise count, and conflicts is counted apart.
+        head = self.sent_back("verify")
+        self.item["factory"]["rework"].update(count=0, conflicts=2)
+        self.assertIsNone(self.prepare())
+        self.assertEqual(fgit.head_of(self.copy(), "HEAD"), head)
+
+    def test_a_return_from_merge_starts_from_the_base(self):
+        self.sent_back("merge")
+        self.prepare()
+        self.from_the_base()
+
+    def test_a_retry_after_a_failed_attempt_starts_from_the_base(self):
+        self.sent_back(attempts={"build": 1})
+        self.prepare()
+        self.from_the_base()
+
+    def test_a_base_that_moved_starts_from_the_new_base(self):
+        self.sent_back()
+        self.publish({"other.txt": "x\n"})
+        self.prepare()
+        self.from_the_base()
+        self.assertTrue((self.copy() / "other.txt").is_file())
+
+    def test_a_branch_that_is_gone_or_moved_starts_from_the_base(self):
+        self.sent_back()
+        raw_git(self.root, "update-ref", "-d", "refs/heads/" + self.BRANCH)
+        self.prepare()
+        self.from_the_base()
+        head = self.sent_back()
+        other = plumbed_commit(self.root, self.head(), {"src/b.py": "b\n"})
+        raw_git(self.root, "update-ref", "refs/heads/" + self.BRANCH, other)
+        self.assertNotEqual(head, other)
+        self.prepare()
+        self.from_the_base()
+
+    def test_a_record_that_does_not_fit_starts_from_the_base(self):
+        def blocked_build():
+            self.item["factory"]["build"]["outcome"] = "blocked"
+
+        def stale_return():             # set-stage by hand keeps an older rework record
+            self.item["factory"]["rework"]["at"] = at(NOW - timedelta(hours=2))
+
+        def another_branch():
+            self.item["factory"]["build"]["branch"] = "factory/BL-001-other"
+
+        def two_commits():              # never the launcher's own: it makes one
+            second = plumbed_commit(self.root, self.item["factory"]["build"]["head"],
+                                    {"src/b.py": "b\n"})
+            raw_git(self.root, "update-ref", "refs/heads/" + self.BRANCH, second)
+            self.item["factory"]["build"]["head"] = second
+
+        def no_rework():
+            del self.item["factory"]["rework"]
+
+        for change in (blocked_build, stale_return, another_branch, two_commits, no_rework):
+            with self.subTest(change=change.__name__):
+                self.sent_back()
+                change()
+                self.assertIsNone(build.continue_head(self.item, self.root, self.head()))
+                self.prepare()
+                self.assertEqual(fgit.head_of(self.copy(), "HEAD"), self.head())
+                self.assertNotIn("continues", ws.read_meta(self.backlog, "BL-001"))
+
+    def test_continue_head_never_raises(self):
+        head = self.sent_back()
+        base = self.head()
+        self.assertEqual(build.continue_head(self.item, self.root, base), head)
+        self.assertIsNone(build.continue_head(self.item, self.root, "f" * 40))
+        with mock.patch.object(build.fgit, "is_ancestor",
+                               side_effect=fgit.GitError("timeout", "slow")):
+            self.assertIsNone(build.continue_head(self.item, self.root, base))
+        for broken in ({}, {"id": "BL-001", "factory": None},
+                       {"id": "BL-001", "name": "x", "factory": {"rework": "x", "build": []}}):
+            self.assertIsNone(build.continue_head(broken, self.root, base))
+
     def refusal(self, **kw):
         with self.assertRaises(factory.NotNow) as caught:
             self.prepare(**kw)
@@ -2300,6 +2432,7 @@ class InputTest(Project):
                          ("factory/BL-001-add-the-thing", base))
         self.assertIsNone(payload["evidence"])
         self.assertIsNone(payload["evidenceFrom"])
+        self.assertIs(payload["continues"], False)
         self.assertIsNone(payload["profilePath"])
         self.assertIsNone(payload["skillPath"])
         self.assertNotIn("previousProblem", payload)
@@ -2329,6 +2462,16 @@ class InputTest(Project):
     def test_no_workspace_is_an_error(self):
         with self.assertRaises(Exception):
             build.build_input(row(), self.cfg, core.load(self.backlog), self.ctx())
+
+    def test_a_continued_copy_is_said(self):
+        item = row()
+        base = fgit.fetch_base(self.root, "origin", "main")
+        head = plumbed_commit(self.root, base, {"src/a.py": "a\n"})
+        raw_git(self.root, "update-ref", "refs/heads/factory/BL-001-add-the-thing", head)
+        ws.make(self.backlog, item, base, self.cfg, ws.new_token(), head=head)
+        payload = build.build_input(item, self.cfg, core.load(self.backlog), self.ctx())
+        self.assertIs(payload["continues"], True)
+        self.assertEqual(payload["base"], base)
 
 
 # -------------------------------------------------------------- validate ----
@@ -2378,6 +2521,37 @@ class Validated(Project):
 
 
 class ValidateTest(Validated):
+    def continued(self):
+        """A continued copy: the last build's commit on the base, and a run folder."""
+        self.base = fgit.fetch_base(self.root, "origin", "main")
+        last = plumbed_commit(self.root, self.base, {"src/a.py": "a\n"},
+                              message="BL-001: Add the thing")
+        raw_git(self.root, "update-ref", "refs/heads/factory/BL-001-add-the-thing", last)
+        made = ws.make(self.backlog, self.item, self.base, self.cfg, ws.new_token(), head=last)
+        self.repo, self.branch, self.token = made["repo"], made["branch"], made["token"]
+        folder = store.runs_dir(self.backlog) / "run-1"
+        folder.mkdir(parents=True, exist_ok=True)
+        store.write_json(folder / "input.json", {"branch": self.branch, "base": self.base,
+                                                 "continues": True})
+        return last
+
+    def test_a_continued_build_is_still_one_commit_on_the_base(self):
+        self.continued()
+        fixed = self.build_commit(files={"src/b.py": "b\n"}, message="the fix")
+        self.assertEqual(self.validate(), [])
+        head = self.facts()["head"]
+        self.assertEqual(self.parents(head), [self.base])
+        self.assertEqual(self.tree(head), self.tree(fixed))
+        self.assertEqual((self.facts()["files"], self.facts()["lines"]), (2, 2))
+        self.assertEqual(fgit.head_of(self.root, "refs/heads/" + self.branch), head)
+
+    def test_a_continued_build_that_commits_nothing_keeps_the_last_tree(self):
+        # The spec: validate is unchanged. The return is bounded by maxRework, and
+        # verify and the review read the same tree again.
+        last = self.continued()
+        self.assertEqual(self.validate(), [])
+        self.assertEqual(self.tree(self.facts()["head"]), self.tree(last))
+
     def test_a_good_branch_passes_and_its_facts_are_written(self):
         self.made()
         built_head = self.build_commit(files={"src/a.py": "a\nb\n", "docs/a.md": "x\n"})
@@ -3451,6 +3625,16 @@ class MethodValidateTest(Validated):
                 self.assertFalse(self.branch_kept())
                 self.assertFalse((store.runs_dir(self.backlog) / "run-1" / "build.json").exists())
 
+    def test_a_continued_full_build_passes_without_an_architect(self):
+        folder = self.ready()
+        fix = played("implementer", "reviewer")
+        self.assertEqual(self.validate(self.full_result(), stream=fix),
+                         ["method: no architect ran"])
+        folder = self.ready()
+        seen = json.loads((folder / "input.json").read_text())
+        store.write_json(folder / "input.json", dict(seen, continues=True))
+        self.assertEqual(self.validate(self.full_result(), stream=fix), [])
+
     def test_a_blocked_full_build_is_held_too(self):
         self.ready()
         self.assertEqual(self.validate(blocked(), stream=played("explorer")), [])
@@ -3822,8 +4006,15 @@ class PromptTest(unittest.TestCase):
                       "names `gh` or `launchctl` anywhere", "use the Grep tool"):
             self.assertIn(words, text)
         for name in ("item", "decisions", "assumptions", "triage", "branch", "base",
-                     "evidenceFrom", "previousProblem"):
+                     "evidenceFrom", "previousProblem", "continues"):
             self.assertIn(f"`{name}`", text)
+
+    def test_it_says_what_a_continued_clone_holds(self):
+        text = self.text()
+        for words in ("`git show HEAD`", "never amend or reset that commit",
+                      "nothing of an earlier build is here"):
+            self.assertIn(words, text)
+        self.assertNotIn("This build starts again from a fresh clone", text)
 
     def test_the_schema_allows_no_other_keys(self):
         def walk(schema):
@@ -3864,6 +4055,14 @@ class FullPromptTest(PromptTest):
                       "Never name a `model`", "`run_in_background`", "in the foreground",
                       "One `implementer` at a time", "at most three rounds",
                       "cannot start a sub-agent", "is thrown away"):
+            self.assertIn(words, text)
+
+    def test_the_fix_path_goes_through_the_roles(self):
+        text = self.text()
+        for words in ("do not write a new spec unless the evidence says the approach itself "
+                      "is wrong", "Give each fix to an `implementer`",
+                      "have a `reviewer` read the whole change against `base`",
+                      "then run every command in `verify` yourself"):
             self.assertIn(words, text)
 
     def test_it_has_the_nine_steps_in_order(self):
@@ -4043,6 +4242,16 @@ class StreamProblemsTest(unittest.TestCase):
         self.assertEqual(self.full(played(*GOOD_PLAY, tasksCut=True)),
                          ["method: the run started more than 500 sub-agents, so the method "
                           "cannot be checked"])
+
+    def test_a_continued_build_needs_a_reviewer_and_no_architect(self):
+        fixed = played("implementer", "reviewer")
+        self.assertEqual(self.full(fixed), ["method: no architect ran"])
+        self.assertEqual(build.stream_problems(fixed, "opus", "full", "built", continues=True), [])
+        self.assertEqual(build.stream_problems(played("implementer"), "opus", "full", "built",
+                                               continues=True), ["method: no reviewer ran"])
+        self.assertEqual(build.stream_problems(played("implementer", "Explore"), "opus", "full",
+                                               "built", continues=True)[0],
+                         "method: a sub-agent of another type than the four roles ran: Explore")
 
     def test_a_run_that_followed_the_method_passes(self):
         self.assertEqual(self.full(played(*GOOD_PLAY)), [])

@@ -243,6 +243,8 @@ FACTS_FILE = "build.json"
 FACT_KEYS = ("branch", "base", "head", "files", "lines", "classes", "door", "testsChanged",
              "triedToPush", "denials")
 DETAIL_MAX = 200
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+CONTINUE_FROM = ("verify", "review", "operator")   # the returns a build continues from
 
 
 # ------------------------------------------------------------- the level ----
@@ -1872,6 +1874,48 @@ def _attempt_token(backlog, item_id, spec) -> str:
     return token
 
 
+def continue_head(item, root, base):
+    """The commit of the item's last build when this attempt may start from
+    it, else None (the attempt starts from the base, as every build did
+    before). All of these must hold:
+
+    - the row carries a rework record from verify, the review or the
+      operator (CONTINUE_FROM; a conflict comes from merge and is the
+      replay's), and a `built` build record made before that return (a
+      set-stage by hand keeps an older rework record: no evidence, no
+      continuing);
+    - no build attempt failed since the item came back (attempts.build): a
+      retry after a time-out or a thrown-away result starts from the base;
+    - the remote base's tip is still the base that build started from;
+    - the item's branch in the main repository still names that build's
+      commit, and the commit is exactly one commit on the base: the one the
+      launcher made (factory_git.squash) from a tree that passed validate.
+
+    Never raises: a git that fails or a row that does not fit is None."""
+    obj = item.get("factory") if isinstance(item, dict) else None
+    if not isinstance(obj, dict):
+        return None
+    rework, record, attempts = obj.get("rework"), obj.get("build"), obj.get("attempts")
+    if not (isinstance(rework, dict) and rework.get("from") in CONTINUE_FROM
+            and isinstance(record, dict) and record.get("outcome") == "built"):
+        return None
+    if isinstance(attempts, dict) and attempts.get("build"):
+        return None
+    head, built_at, back_at = record.get("head"), record.get("at"), rework.get("at")
+    if not (isinstance(head, str) and _COMMIT.fullmatch(head) and record.get("base") == base
+            and isinstance(built_at, str) and isinstance(back_at, str) and back_at >= built_at):
+        return None
+    try:
+        branch = ws.branch_name(item)
+        if record.get("branch") != branch or fgit.head_of(root, "refs/heads/" + branch) != head:
+            return None
+        if not fgit.is_ancestor(root, base, head) or fgit.commit_count(root, base, head) != 1:
+            return None
+    except (fgit.GitError, ValueError, KeyError, TypeError):
+        return None
+    return head
+
+
 def build_prepare(item, cfg, ctx) -> None:
     """Refuse the tick (factory.NotNow, never an attempt) when the build
     cannot start now; else make a new attempt on the fetched base and run
@@ -1881,9 +1925,12 @@ def build_prepare(item, cfg, ctx) -> None:
     .new_token) and named <item>/build/<token>/repo as the run's working
     folder, and make removes whatever the item's work folder held and
     makes that copy, its home and its TMPDIR, none of which an earlier
-    profile named. So a retry after a time-out, a stop or an interruption,
-    and a return from verify or review, each get a new copy, and a process
-    an earlier attempt left running cannot write where git runs.
+    profile named. So a process an earlier attempt left running cannot
+    write where git runs. A retry after a time-out, a stop, an interruption
+    or a thrown-away result gets a copy of the base. A return from verify,
+    from the review or from the operator gets a copy that also holds the
+    last build's one commit, when that is safe (continue_head): the copy is
+    as new, and what it holds beyond the base is a commit the launcher made.
 
     The set-up commands' log and profile go in ctx["runDir"], outside the
     work folder. Whatever leaves here by an exception (a refusal, a stop or
@@ -1985,7 +2032,8 @@ def build_prepare(item, cfg, ctx) -> None:
     ready = False
     try:                                # never an except BaseException: Terminated passes
         try:
-            made = ws.make(backlog, item, base, cfg, token)
+            made = ws.make(backlog, item, base, cfg, token,
+                           head=continue_head(item, root, base))
             note_history(backlog, item["id"], made["repo"])
         except (ws.CopyMoved, ws.CopyEmpty) as e:    # the base moved: the next tick tries again
             raise NotNow("fetch", e.text or e.kind) from None
@@ -2034,7 +2082,9 @@ def build_prepare(item, cfg, ctx) -> None:
 def build_input(item, cfg, data, ctx) -> dict:
     """What the build run reads as input.json. The branch and base are the
     work folder's (meta.json, written by prepare's make). The profile and
-    the project's build notes are named only when they exist at the base."""
+    the project's build notes are named only when they exist at the base.
+    `continues` says whether the copy holds the last build's commit
+    (meta.json, written by make)."""
     import factory_decisions as decisions
     backlog, root = ctx["backlog_path"], ctx["root"]
     meta = ws.read_meta(backlog, item["id"]) or {}
@@ -2059,6 +2109,7 @@ def build_input(item, cfg, data, ctx) -> dict:
         "base": base,
         "evidence": rework.get("evidence"),
         "evidenceFrom": rework.get("from"),
+        "continues": meta.get("continues") is True,
         "profilePath": PROFILE_PATH if fgit.exists_in(root, base, PROFILE_PATH) else None,
         "skillPath": SKILL_PATH if fgit.exists_in(root, base, SKILL_PATH) else None,
     }
@@ -2264,7 +2315,7 @@ def _shown(name) -> str:
     return text or "unnamed"
 
 
-def stream_problems(stream, model, method, outcome) -> list:
+def stream_problems(stream, model, method, outcome, continues=False) -> list:
     """What the run's own record (the engine's _stream_facts: the runner's
     task_started facts, its count of result lines, the bill's model ids)
     shows against the method. Each sentence throws the result away, and
@@ -2278,7 +2329,9 @@ def stream_problems(stream, model, method, outcome) -> list:
     that ends late prints a second); every one at depth 1; the bill names
     one model family, the build's (factory_governor.family); and, for a
     `built` outcome, an architect and a reviewer ran. A `blocked` build may
-    have stopped before either."""
+    have stopped before either, and a build that continues an earlier one
+    (`continues`) fixes what the evidence shows without a new spec: it needs
+    a reviewer and no architect."""
     raw = stream.get("tasks") if isinstance(stream, dict) else None
     if method != "full":
         return ["method: a direct build started a sub-agent"] if isinstance(raw, list) and raw \
@@ -2322,8 +2375,8 @@ def stream_problems(stream, model, method, outcome) -> list:
                         + ", ".join(f for f in families if f != own))
     if outcome == "built":
         ran = {task.get("type") for task in tasks if isinstance(task.get("type"), str)}
-        problems += [f"method: no {role} ran" for role in ("architect", "reviewer")
-                     if role not in ran]
+        needed = ("reviewer",) if continues else ("architect", "reviewer")
+        problems += [f"method: no {role} ran" for role in needed if role not in ran]
     return problems
 
 
@@ -2475,8 +2528,10 @@ def build_validate(result, item, ctx) -> list:
     held against the item's method (stream_problems, from ctx["stream"]): a
     full build in which another type of sub-agent ran, one ran in the
     background or inside another, a second model was billed, or (for
-    `built`) no architect or no reviewer ran, and a direct build that
-    started any, is thrown away before anything is collected. The method is
+    `built`) no architect or no reviewer ran (no architect is needed when
+    the run folder's input.json says the build `continues` an earlier one),
+    and a direct build that started any, is thrown away before anything is
+    collected. The method is
     the config's for the row the run was started for (method_of), the same
     the spec was built from. Later, on the kept commit: every path of a
     `changed` surface is a path the change touched, a full build answers
@@ -2524,8 +2579,13 @@ def build_validate(result, item, ctx) -> list:
     if problems:
         return problems
     limits = ctx["cfg"]["stages"]["build"]["byComplexity"][level(item, ctx["cfg"])]
+    continues = False
+    if limits["method"] == "full" and result["outcome"] == "built":
+        # The run folder's input.json is the engine's: the build cannot write it.
+        continues = _run_file(ctx["backlog_path"], ctx["run"],
+                              "input.json").get("continues") is True
     problems = stream_problems(ctx.get("stream"), limits["model"], limits["method"],
-                               result["outcome"])
+                               result["outcome"], continues)
     if problems or result["outcome"] == "blocked":
         return problems
     backlog, root, cfg = ctx["backlog_path"], ctx["root"], ctx["cfg"]

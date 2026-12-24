@@ -25,8 +25,11 @@ nothing.
    - `branch` and `base`: the branch you are on and the commit it starts from.
    - `evidence` and `evidenceFrom`: null on a first build. On a return to build, what an
      earlier build of this item failed on (a command's output, a reviewer's findings, the
-     pull request's failed checks) and where it came from. This build starts again from
-     a fresh clone: nothing of the earlier build is here.
+     pull request's failed checks) and where it came from.
+   - `continues`: true when this clone already holds the earlier build's work, as one
+     commit on top of `base` (`git show HEAD` shows it). Fix it there, in new commits,
+     and never amend or reset that commit. False when the clone starts at `base`:
+     nothing of an earlier build is here.
    - `profilePath`: the project profile (`.claude/backlog-helpers.yml`), or null when
      there is none.
    - `skillPath`: the project's own build notes (its `pr-from-backlog` skill file), or
@@ -67,7 +70,9 @@ that and this run does not.
    `.factory/`. The factory's hook refuses a command line in which `push` follows
    `git` and its options anywhere, a commit message included, so never write the words
    "git push" in a commit message.
-5. On `evidence`, fix what it shows and nothing else.
+5. On `evidence`, fix what it shows and nothing else. When `continues` is true, read
+   the earlier work first (`git show HEAD`), keep what is right and change only what
+   the evidence names.
 
 ## The rules
 

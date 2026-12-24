@@ -768,7 +768,7 @@ def _ready_dir(path: Path) -> None:
     _owned_folder(path)
 
 
-def make(backlog_path, item, base, cfg, token) -> dict:
+def make(backlog_path, item, base, cfg, token, head=None) -> dict:
     """A new build attempt for the item at `base`, under `token` (new_token,
     chosen by the build's spec, which names the copy as the run's working
     folder): whatever the item's work folder held removed first (earlier
@@ -791,6 +791,14 @@ def make(backlog_path, item, base, cfg, token) -> dict:
     objects): a `git clone --no-hardlinks` and checkout took 0.79 s, this
     init, fetch and checkout 0.39 s.
 
+    With `head` (the commit the launcher made of the item's last build,
+    which the main repository's branch refs/heads/<branch> must still name:
+    CopyMoved when it moved, CopyEmpty when it is gone), the copy is filled
+    from that branch instead and checked out at `head`: the base's history
+    and that one commit. meta.json then says "continues": true and "head".
+    The copy is as new as any other: nothing of an earlier attempt's folder
+    is used.
+
     Raises GitError for any failure of git or of the file system (a folder
     that cannot be removed or written included, and a token whose folder
     exists), and ValueError for a base that is not a commit, a token that is
@@ -800,6 +808,8 @@ def make(backlog_path, item, base, cfg, token) -> dict:
     p = paths(backlog_path, item["id"])
     if not (isinstance(base, str) and _HEX40.fullmatch(base)):
         raise ValueError(f"not a commit: {base!r}")
+    if head is not None and not (isinstance(head, str) and _HEX40.fullmatch(head)):
+        raise ValueError(f"not a commit: {head!r}")
     check_token(token)
     branch = fgit.check_factory_branch(branch_name(item))
     left = []
@@ -815,11 +825,17 @@ def make(backlog_path, item, base, cfg, token) -> dict:
         folder, home, tmp = _fresh_folders(backlog_path, item["id"], p["build"], token)
         cctmp = _new_folder(folder / CLAUDE_TMP)
         repo = folder / "repo"
-        source = f"refs/remotes/{cfg['git']['remote']}/{cfg['git']['branch']}"
-        _clone(_root(backlog_path), repo, source, base, branch)
+        if head is None:
+            source, commit = f"refs/remotes/{cfg['git']['remote']}/{cfg['git']['branch']}", base
+        else:                           # the last build's one commit, kept by the launcher
+            source, commit = f"refs/heads/{branch}", head
+        _clone(_root(backlog_path), repo, source, commit, branch)
         os.chmod(repo, 0o700, follow_symlinks=False)
-        store.write_json(p["meta"], {"item": item["id"], "branch": branch, "base": base,
-                                     "madeAt": store.iso(store.now_utc()), "token": token})
+        meta = {"item": item["id"], "branch": branch, "base": base,
+                "madeAt": store.iso(store.now_utc()), "token": token}
+        if head is not None:
+            meta.update(continues=True, head=head)
+        store.write_json(p["meta"], meta)
     except (OSError, RuntimeError) as e:
         raise _as_git_error("the work folder could not be made", e) from None
     return {"token": token, "dir": folder, "repo": repo, "home": home, "cctmp": cctmp,
