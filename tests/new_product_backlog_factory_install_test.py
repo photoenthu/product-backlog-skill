@@ -1633,6 +1633,16 @@ class StageChecksTest(DoctorBase):
         self.assertEqual(check["detail"],
                          "prioritize off, select off, groom off, triage off, questions off, "
                          "build off, merge off")
+        # Builds may edit the instruction files: said beside build's mode,
+        # and only then.
+        cfg = store.load_config(self.path)
+        cfg["stages"]["build"]["instructions"] = "edit"
+        store.save_config(self.path, cfg)
+        self.assertEqual(self.doctor()["stages"]["detail"],
+                         "prioritize off, select off, groom off, triage off, questions off, "
+                         "build off, instructions edit, merge off")
+        cfg["stages"]["build"]["instructions"] = "notes"
+        store.save_config(self.path, cfg)
         self.modes(prioritize="report", select="on", groom="report", triage="report")
         self.git_beside_claude()
         self.goals("Grow the user base.")
@@ -2415,6 +2425,52 @@ class BuildDoctorTest(unittest.TestCase):
             self.line("editors")
             install.fexec.profile([], [])
         self.assertEqual(ports.call_count, 2)
+
+    EDIT_BUILT_IN = ("builds may edit CLAUDE.md and AGENTS.md; the built-in agent-settings "
+                     "door does not name them")
+    EDIT_OWN_DOOR = ("builds may edit CLAUDE.md and AGENTS.md; this project's own "
+                     "agent-settings door is used as written")
+
+    def instructions(self, mode, doors=None, build=None):
+        cfg = store.load_config(self.path)
+        cfg["stages"]["build"]["instructions"] = mode
+        if build is not None:
+            cfg["stages"]["build"]["mode"] = build
+        if doors is not None:
+            cfg["oneWayDoors"] = doors
+        store.save_config(self.path, cfg)
+
+    def test_in_the_mode_notes_no_line_names_the_instruction_files(self):
+        # 0.18.1's doctor: no `instructions` line, and the stages line as it was.
+        checks = {c["name"]: c for c in self.doctor()}
+        self.assertNotIn("instructions", checks)
+        self.assertIn("build report, merge off", checks["stages"]["detail"])
+        self.assertNotIn("instructions", checks["stages"]["detail"])
+
+    def test_in_the_mode_edit_a_note_says_builds_may_edit_them(self):
+        self.instructions("edit")
+        check = self.line("instructions")
+        self.assertNote(check)
+        self.assertEqual(check["detail"], self.EDIT_BUILT_IN)
+        self.assertIn("build report, instructions edit, merge off",
+                      self.line("stages")["detail"])
+        # While build is off too: read before build is switched on.
+        self.instructions("edit", build="off")
+        self.assertEqual(self.line("instructions")["detail"], self.EDIT_BUILT_IN)
+        self.assertIn("build off, instructions edit, merge off", self.line("stages")["detail"])
+
+    def test_a_config_door_of_that_name_is_said_to_be_used_as_written(self):
+        own = {"name": "agent-settings", "words": ["claude.md"], "paths": ["CLAUDE.md"]}
+        self.instructions("edit", doors=[own])
+        check = self.line("instructions")
+        self.assertNote(check)
+        self.assertEqual(check["detail"], self.EDIT_OWN_DOOR)
+        # A config door of another name leaves the built-in one in force.
+        self.instructions("edit", doors=[{"name": "money", "words": ["invoice"], "paths": []}])
+        self.assertEqual(self.line("instructions")["detail"], self.EDIT_BUILT_IN)
+        # And in the mode notes a config door says nothing here.
+        self.instructions("notes", doors=[own])
+        self.assertNotIn("instructions", {c["name"] for c in self.doctor()})
 
     def test_a_full_build_under_a_cap_below_the_default_is_a_note(self):
         # A config saved by 0.17.x keeps its own figures, and 0.18.0 builds

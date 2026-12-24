@@ -31,6 +31,7 @@ from pathlib import Path
 import core
 import factory
 import factory_build
+import factory_doors as doors
 import factory_events as events
 import factory_exec as fexec
 import factory_git as fgit
@@ -764,7 +765,12 @@ def _stage_checks(add, path, cfg, binary) -> None:
     # A stage with no mode of its own (screen follows questions) has no entry.
     named = [name for name, defaults in store.DEFAULT_CONFIG["stages"].items()
              if "mode" in defaults]
-    detail = ", ".join(f"{name} {stages[name]['mode']}" for name in named)
+    # Beside build's mode, only when builds may edit the instruction files:
+    # in the mode notes the line reads as it always did.
+    edit = store.instruction_mode(cfg) == "edit"
+    detail = ", ".join(f"{name} {stages[name]['mode']}"
+                       + (", instructions edit" if edit and name == "build" else "")
+                       for name in named)
     notes = _waiting_notes(stages)
     add("stages", True, detail + "".join("; note: " + note for note in notes))
     mode = stages["prioritize"]["mode"]
@@ -920,7 +926,9 @@ def _build_checks(add, path, cfg, state, run, home, binary, version) -> None:
     the preflight before build is switched on), `workspace` when a work
     folder is left over, and `method` (a note, before workspace, whatever
     build's mode) for a level that builds by the full method under a cap
-    below the default. Every program goes through `run` with the launchd
+    below the default, then `instructions` (a note too, whatever build's
+    mode) while stages.build.instructions is `edit`. Every program goes
+    through `run` with the launchd
     job's environment (job_env); git runs itself only in the project, for
     main's count. None starts a model, and none writes or removes anything."""
     build_on = store.stage_mode(cfg, "build") != "off"
@@ -937,6 +945,7 @@ def _build_checks(add, path, cfg, state, run, home, binary, version) -> None:
         _guarded(add, "main", _main_check, path, root, cfg, state)
         _guarded(add, "job", _job_check, run, path, root, home)
     _guarded(add, "method", _method_check, cfg)
+    _guarded(add, "instructions", _instructions_check, cfg)
     _guarded(add, "workspace", _workspace_check, path, build_on, root)
     _guarded(add, "not now", _not_now_check, state)
 
@@ -959,6 +968,28 @@ def _method_check(add, cfg) -> None:
                          f"{least['maxBudgetUsd']:g} and {least['timeoutSeconds'] // 60})")
     if notes:
         add("method", True, "; ".join(notes), note=True)
+
+
+INSTRUCTIONS_EDIT = "builds may edit CLAUDE.md and AGENTS.md; "
+INSTRUCTIONS_BUILT_IN = "the built-in agent-settings door does not name them"
+INSTRUCTIONS_OWN_DOOR = "this project's own agent-settings door is used as written"
+
+
+def _instructions_check(add, cfg) -> None:
+    """A note, never a failure, and only while stages.build.instructions is
+    `edit`: builds may change the project's CLAUDE.md and AGENTS.md files,
+    and which agent-settings door is in force. The built-in one then names
+    neither file (factory_doors.active), so an allowed edit trips no door.
+    A config door of that name replaces the built-in one and is used
+    exactly as written: a project that names CLAUDE.md there means it, and
+    its edits stay the operator's to merge. Shown whatever build's mode,
+    as the method note is: the operator reads it before switching build on."""
+    if store.instruction_mode(cfg) != "edit":
+        return
+    own = any(isinstance(door, dict) and door.get("name") == doors.INSTRUCTION_DOOR
+              for door in cfg.get("oneWayDoors") or [])
+    add("instructions", True,
+        INSTRUCTIONS_EDIT + (INSTRUCTIONS_OWN_DOOR if own else INSTRUCTIONS_BUILT_IN), note=True)
 
 
 def _not_now_check(add, state) -> None:
