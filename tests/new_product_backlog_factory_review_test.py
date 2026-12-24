@@ -442,7 +442,8 @@ class EditPromptTest(PromptTest):
                       "is plain", "A `pass` must carry an empty list",
                       "`file`: the instruction file, exactly as `instructionEdits` names it",
                       "`text`: the line, or its first 200 characters, as plain text (a tab "
-                      "written as a space)",
+                      "written as a space). This quote is the one exception to the rule on "
+                      "copying a file into your answer",
                       "`why`: why it is not plain, 300 characters at most",
                       "read in the diff every line the build added to or deleted from those "
                       "files", "Each line that is not plain goes into `notPlain`",
@@ -462,6 +463,23 @@ class EditPromptTest(PromptTest):
             with self.subTest(text=text):
                 self.assertEqual(bool(review._not_plain_problems(entry, "notPlain[0]",
                                                                  ["CLAUDE.md"])), refused)
+
+    def test_the_verdict_step_and_the_closing_paragraph_name_the_field(self):
+        text = self.text()
+        for words in ("`pass` only with no blocker, no criterion `not-met`, nothing in "
+                      "`unfinished` and nothing in `notPlain`",
+                      "`changes` when the builder can fix it from your answer alone: a blocker, "
+                      "what is unfinished, or a line in `notPlain`",
+                      "`verdict` and `reason` are required, and so is `notPlain` when "
+                      "`instructionEdits` is not empty, even as an empty list",
+                      "Every other field is optional",
+                      "`changes` must carry at least one `blocker`, one entry in `unfinished` "
+                      "or one entry in `notPlain`",
+                      "`pass` must carry no `blocker`, no criterion `not-met`, nothing in "
+                      "`unfinished` and nothing in `notPlain`"):
+            self.assertIn(words, text)
+        self.assertNotIn("the other fields are optional", text)
+        self.assertNotIn("one `blocker` or one entry in `unfinished`;", text)
 
     def test_the_field_stands_between_unfinished_and_reason(self):
         raw = self.raw()
@@ -1713,6 +1731,22 @@ class NotPlainValidateTest(Edited):
         self.assertEqual(self.problems(changes(findings=[], notPlain=[])),
                          ["verdict: changes needs at least one finding of severity blocker, "
                           "or an entry in unfinished or in notPlain"])
+
+    def test_the_prompts_closing_paragraph_says_what_the_validator_does(self):
+        text = " ".join(stages.filled("review", "edit").split())
+        entry = [not_plain()]
+        only = {"verdict": "changes", "reason": "A line is an order."}
+        for words, refused, accepted in (
+                ("so is `notPlain` when `instructionEdits` is not empty, even as an empty list",
+                 passed(), passed(notPlain=[])),
+                ("`changes` must carry at least one `blocker`, one entry in `unfinished` or one "
+                 "entry in `notPlain`", dict(only, notPlain=[]), dict(only, notPlain=entry)),
+                ("nothing in `unfinished` and nothing in `notPlain`. A result",
+                 passed(notPlain=entry), passed(notPlain=[]))):
+            with self.subTest(words=words):
+                self.assertIn(words, text)
+                self.assertEqual(len(self.problems(refused)), 1)
+                self.assertEqual(self.problems(accepted), [])
 
     def test_the_file_is_one_of_the_edited_instruction_files(self):
         for path in ("CLAUDE.md", "./CLAUDE.md", "docs//AGENTS.md"):

@@ -3009,7 +3009,7 @@ class FilledTest(unittest.TestCase):
 
 class InstructionTextsTest(unittest.TestCase):
     """The two real files, and the five prompts they fill."""
-    PARTS = {"build": 2, "build_full": 2, "review": 3, "build_agents/implementer": 1,
+    PARTS = {"build": 2, "build_full": 2, "review": 5, "build_agents/implementer": 1,
              "build_agents/reviewer": 1}
 
     def test_in_notes_every_prompt_is_release_0_18_1_byte_for_byte(self):

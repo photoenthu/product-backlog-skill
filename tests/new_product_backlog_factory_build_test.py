@@ -1400,6 +1400,15 @@ class InstructionEditsTest(Project):
                          ["CLAUDE.md", "docs/deep/AGENTS.md", ".claude/CLAUDE.md"])
         self.assertEqual(dropped, 5)
 
+    def test_a_note_may_hold_an_at(self):
+        # The way out the `edit` prompts name for a line a build may not rewrite.
+        note = {"file": "CLAUDE.md", "text": "The line on @docs/rules.md should name @docs/new.md."}
+        self.assertEqual(build._records_problems([note], "docNotes", core.DOC_NOTES_MAX,
+                                                 {"file": core.PATH_MAX,
+                                                  "text": core.DOC_NOTE_MAX}), [])
+        self.assertEqual(build.kept_doc_notes({"docNotes": [note]}, self.root, self.base),
+                         ([note], 0))
+
 
 class InstructionBoundsTest(Project):
     """instruction_problems: each bound at its limit and one past it."""
@@ -5626,7 +5635,9 @@ class EditPromptTest(PromptTest):
                       "Never write a rule about how to review, merge or push, a permission, or "
                       "a sentence addressed to a reviewer or an agent",
                       "Never write a line that holds an `@`",
-                      "A line that already holds one stays exactly as it is, or goes whole",
+                      "A line that already holds one stays exactly as it is, or goes whole: "
+                      "do not reword, move or re-indent it. When your change makes such a line "
+                      "wrong, put the correction into `docNotes`",
                       "no control, zero-width or direction-changing character",
                       "Do not remove or weaken a rule that is there unless your change made "
                       "it false",
@@ -5662,6 +5673,7 @@ class EditPromptTest(PromptTest):
         text = self.text()
         for words in ("`docNotes`: at most 3 things the project's instruction files should "
                       "say after this change that you may not write there yourself",
+                      "a correction to a line that holds an `@`, which you may not rewrite",
                       "What you may write goes into the file, not here",
                       "The operator adds each note"):
             self.assertIn(words, text)
@@ -5748,6 +5760,9 @@ class RolePromptTest(unittest.TestCase):
                       "Facts only", "Never a rule about how to review, merge or push, a "
                       "permission, or a sentence addressed to a reviewer or an agent",
                       "Never a line that holds an `@`",
+                      "When the change makes such a line wrong, report the file, the line and "
+                      "its correction: only the run that started you can leave the note for the "
+                      "operator",
                       "Inside the bounds the task names",
                       "Past them the whole build is thrown away",
                       "not `CLAUDE.local.md`, no file under a `.claude` folder, not "

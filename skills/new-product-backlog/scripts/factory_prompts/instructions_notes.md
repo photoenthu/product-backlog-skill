@@ -38,5 +38,16 @@ nothing here unless that test's fixtures change with it.
    of commands, a new file in a list of files) and `docNotes` is empty, that is a
    `should` finding.
 {instructions}
+   - `pass` only with no blocker, no criterion `not-met` and nothing in `unfinished`.
+   - `changes` when the builder can fix it from your answer alone: a blocker, or what
+     is unfinished.
+{instructions}
+{instructions}
+`verdict` and `reason` are required; the other fields are optional. Every text is one
+plain line: no line break, no code fence. No other field is allowed. Code checks every
+field, its length, and that every finding names a real file. `changes` must carry at
+least one `blocker` or one entry in `unfinished`; `pass` must carry no `blocker`, no
+criterion `not-met` and nothing in `unfinished`. A result
+that fails a check is thrown away.
 ## build_agents/implementer
 ## build_agents/reviewer

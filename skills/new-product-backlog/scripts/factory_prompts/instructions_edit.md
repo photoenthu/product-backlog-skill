@@ -45,9 +45,10 @@ section is thrown away whole.
   rule about how to review, merge or push, a permission, or a sentence addressed to a
   reviewer or an agent. Never write a line that holds an `@`: it can make the file
   import another file. A line that already holds one stays exactly as it is, or goes
-  whole: do not reword, move or re-indent it. Write visible text only: no control,
-  zero-width or direction-changing character. Do not remove or weaken a rule that is
-  there unless your change made it false.
+  whole: do not reword, move or re-indent it. When your change makes such a line wrong,
+  put the correction into `docNotes`. Write visible text only: no control, zero-width
+  or direction-changing character. Do not remove or weaken a rule that is there unless
+  your change made it false.
 - How much. Over all instruction files together: at most {maxInstructionLines} lines,
   counting every line you add and every line you delete (a line you change is one of
   each), at most 4,000 characters in the lines you add, and at most 10 instruction
@@ -68,9 +69,10 @@ a fact your change shows.
 {instructions}
 - `docNotes`: at most 3 things the project's instruction files should say after this
   change that you may not write there yourself: text that would take your edit past its
-  bounds, or something that is not a plain fact about the project (a rule for
-  reviewers, a permission). What you may write goes into the file, not here. The
-  operator adds each note. Each has:
+  bounds, a correction to a line that holds an `@`, which you may not rewrite, or
+  something that is not a plain fact about the project (a rule for reviewers, a
+  permission). What you may write goes into the file, not here. The operator adds each
+  note. Each has:
 ## build_full
 
 ### The instruction files
@@ -95,9 +97,10 @@ section is thrown away whole.
   rule about how to review, merge or push, a permission, or a sentence addressed to a
   reviewer or an agent. Never write a line that holds an `@`: it can make the file
   import another file. A line that already holds one stays exactly as it is, or goes
-  whole: do not reword, move or re-indent it. Write visible text only: no control,
-  zero-width or direction-changing character. Do not remove or weaken a rule that is
-  there unless your change made it false.
+  whole: do not reword, move or re-indent it. When your change makes such a line wrong,
+  put the correction into `docNotes`. Write visible text only: no control, zero-width
+  or direction-changing character. Do not remove or weaken a rule that is there unless
+  your change made it false.
 - How much. Over all instruction files together: at most {maxInstructionLines} lines,
   counting every line you add and every line you delete (a line you change is one of
   each), at most 4,000 characters in the lines you add, and at most 10 instruction
@@ -128,9 +131,10 @@ does not hold.
 {instructions}
 - `docNotes`: at most 3 things the project's instruction files should say after this
   change that you may not write there yourself: text that would take your edit past its
-  bounds, or something that is not a plain fact about the project (a rule for
-  reviewers, a permission). What you may write goes into the file, not here. The
-  operator adds each note. Each has:
+  bounds, a correction to a line that holds an `@`, which you may not rewrite, or
+  something that is not a plain fact about the project (a rule for reviewers, a
+  permission). What you may write goes into the file, not here. The operator adds each
+  note. Each has:
 ## review
      - `docNotes`: what the build says the project's instruction files (`CLAUDE.md`,
        `AGENTS.md`) should say after this change and did not write there itself, each
@@ -167,15 +171,29 @@ does not hold.
    `changes` when the builder can put it right by removing or rewriting the line,
    `escalate` when a person must decide.
 {instructions}
+   - `pass` only with no blocker, no criterion `not-met`, nothing in `unfinished` and
+     nothing in `notPlain`.
+   - `changes` when the builder can fix it from your answer alone: a blocker, what is
+     unfinished, or a line in `notPlain`.
+{instructions}
 - `notPlain`: required when `instructionEdits` is not empty, and left out when it is
   empty. Up to ten entries, one for each line of an edited instruction file that is not
   plain (step 5). An empty list says that every line the build added or deleted there
   is plain. A `pass` must carry an empty list. Each entry has:
   - `file`: the instruction file, exactly as `instructionEdits` names it.
   - `text`: the line, or its first 200 characters, as plain text (a tab written as a
-    space). A quote may hold no code fence mark (three backquotes) and no invisible
+    space). This quote is the one exception to the rule on copying a file into your
+    answer. A quote may hold no code fence mark (three backquotes) and no invisible
     character: leave them out, and when nothing is left, say in words which line it is.
   - `why`: why it is not plain, 300 characters at most.
+{instructions}
+`verdict` and `reason` are required, and so is `notPlain` when `instructionEdits` is
+not empty, even as an empty list. Every other field is optional. Every text is one
+plain line: no line break, no code fence. No other field is allowed. Code checks every
+field, its length, and that every finding names a real file. `changes` must carry at
+least one `blocker`, one entry in `unfinished` or one entry in `notPlain`; `pass` must
+carry no `blocker`, no criterion `not-met`, nothing in `unfinished` and nothing in
+`notPlain`. A result that fails a check is thrown away.
 ## build_agents/implementer
 
 In this project the rule on `protected` has one exception, and it is yours only when
@@ -191,8 +209,10 @@ build (`base` in `.factory/input.json` is the commit the build started from):
   the file's own form and voice, as short as the file's own entries. Never a rule about
   how to review, merge or push, a permission, or a sentence addressed to a reviewer or
   an agent. Never a line that holds an `@`, and a line that already holds one stays
-  exactly as it is or goes whole. Visible text only. Do not remove or weaken a rule
-  that is there unless the change made it false.
+  exactly as it is or goes whole. When the change makes such a line wrong, report the
+  file, the line and its correction: only the run that started you can leave the note
+  for the operator. Visible text only. Do not remove or weaken a rule that is there
+  unless the change made it false.
 - Inside the bounds the task names (lines added and deleted, characters added, over all
   instruction files together). Past them the whole build is thrown away: when the facts
   do not fit, write the ones a later session needs most and report the rest.

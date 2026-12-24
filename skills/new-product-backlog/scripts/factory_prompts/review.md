@@ -127,9 +127,7 @@ it; name the file instead. That holds for every text you return.
    - `should`: it ought to be fixed, but the change can merge without it.
    - `note`: for the record.
 7. Give the verdict:
-   - `pass` only with no blocker, no criterion `not-met` and nothing in `unfinished`.
-   - `changes` when the builder can fix it from your answer alone: a blocker, or what
-     is unfinished.
+{instructions}
    - `escalate` when a person must decide: the item itself looks wrong, a door is
      involved in a way you cannot judge, or the change is bigger than the item. With
      `escalate`, a person merges.
@@ -155,9 +153,4 @@ Return one JSON object, and nothing else, with these fields:
 {instructions}
 - `reason`: one paragraph on why you gave this verdict, 1,000 characters at most.
 
-`verdict` and `reason` are required; the other fields are optional. Every text is one
-plain line: no line break, no code fence. No other field is allowed. Code checks every
-field, its length, and that every finding names a real file. `changes` must carry at
-least one `blocker` or one entry in `unfinished`; `pass` must carry no `blocker`, no
-criterion `not-met` and nothing in `unfinished`. A result
-that fails a check is thrown away.
+{instructions}
