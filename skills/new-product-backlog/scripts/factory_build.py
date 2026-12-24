@@ -2838,10 +2838,15 @@ INSTRUCTION_OPENED = ("CLAUDE.md", "**/CLAUDE.md", "AGENTS.md", "**/AGENTS.md")
 # read it. A tab passes, and so do the two joiners a plain line may hold
 # (factory_stages.JOINERS). A code fence passes too, which a result's text
 # may not hold (factory_stages.plain_line_problem): an instruction file
-# shows its commands in fenced blocks.
+# shows its commands in fenced blocks. Cn is what Python's Unicode data does
+# not know, so a character newer than that data is refused too.
 INSTRUCTION_UNSEEN = {"Cc": "a control character", "Cf": "a format character",
                       "Co": "a private-use character", "Zl": "a line separator",
-                      "Zp": "a paragraph separator", "Cs": "a lone surrogate"}
+                      "Zp": "a paragraph separator", "Cs": "a lone surrogate",
+                      "Cn": "an unassigned character"}
+# Characters of a letter's or a symbol's category that show as blank space:
+# the Hangul fillers and the empty braille pattern.
+INSTRUCTION_BLANK = ("\u115f", "\u1160", "\u3164", "\uffa0", "\u2800")
 NOT_UTF8 = "bytes that are not UTF-8 text (U+FFFD)"
 INSTRUCTIONS_TOO_MANY = ("the change edits {n} instruction files, and a build may edit at most "
                          "{most}: {names}")
@@ -2857,6 +2862,9 @@ INSTRUCTION_UNREAD = ("{file}: the file could not be read at the {side} (it is l
                       "{most} bytes, or git could not show it), so its edit cannot be checked")
 INSTRUCTION_IMPORT = ("{file}: the change adds an @ import, and a build may add none to an "
                       "instruction file: {names}")
+INSTRUCTION_AT_ADDED = ("{file}: added line {n} holds an @, and a build may add no line with one "
+                        "to an instruction file: where an @ stands decides whether it is an "
+                        "import")
 INSTRUCTION_NOT_PLAIN = ("{file}: added line {n} holds {what}, which a reader of the pull "
                          "request cannot see")
 INSTRUCTION_LINES_UNREAD = "{file}: git could not show the lines of the edit: {why}"
@@ -2953,15 +2961,17 @@ def _import_tokens(text) -> list:
 def _unseen(line):
     """What `line` holds that a reader of the pull request cannot see, in
     words with the character's number, or None: the first character of a
-    category in INSTRUCTION_UNSEEN (a tab and the two joiners pass), or
-    U+FFFD, which is what git's output holds where the file's bytes are not
-    UTF-8 (a lone surrogate written to a file is such bytes)."""
+    category in INSTRUCTION_UNSEEN (a tab and the two joiners pass) or in
+    INSTRUCTION_BLANK, or U+FFFD, which is what git's output holds where the
+    file's bytes are not UTF-8 (a lone surrogate written to a file is such
+    bytes)."""
     for char in line:
         if char == "\t" or char in stages.JOINERS:
             continue
         if char == "\ufffd":
             return NOT_UTF8
-        what = INSTRUCTION_UNSEEN.get(unicodedata.category(char))
+        what = ("a blank character" if char in INSTRUCTION_BLANK
+                else INSTRUCTION_UNSEEN.get(unicodedata.category(char)))
         if what is not None:
             return f"{what} (U+{ord(char):04X})"
     return None
@@ -2974,7 +2984,7 @@ def _instruction_text(root, commit, path):
     cannot show it."""
     try:
         data = fgit.show(root, commit, path, IMPORT_READ_MAX)
-    except (fgit.GitError, ValueError):
+    except (fgit.GitError, ValueError, OSError):    # OSError: no temporary file for git
         return None
     if data is None:
         return None
@@ -2986,10 +2996,14 @@ def _edit_problems(root, base, head, path) -> tuple:
     """(problems, characters) for one allowed edit that git counts as text:
     its file read at both commits (INSTRUCTION_UNREAD), no @ token at the
     head with a reading the base's tokens do not give (INSTRUCTION_IMPORT),
-    and no added line with something unseen (INSTRUCTION_NOT_PLAIN, the
-    first such line). `characters` is how many the added lines hold,
-    without their line ends. The lines come from git by path
-    (factory_git.changed_lines_cut)."""
+    else no added line with an @ at all (INSTRUCTION_AT_ADDED, the first
+    such line: the token check compares whole files, so it does not see a
+    code span taken off a token the file held), and no added line with
+    something unseen (INSTRUCTION_NOT_PLAIN, the first such line). Stated
+    limit: a change of other lines that makes an untouched @ line an import
+    (a fence line removed around it) is not seen. `characters` is how many
+    the added lines hold, without their line ends. The lines come from git
+    by path (factory_git.changed_lines_cut)."""
     shown = store.one_line(path, 200)
     texts = {}
     for side, commit in (("base", base), ("head", head)):
@@ -3007,13 +3021,16 @@ def _edit_problems(root, base, head, path) -> tuple:
         problems.append(INSTRUCTION_IMPORT.format(file=shown, names=_named(new)))
     try:
         lines, cut = fgit.changed_lines_cut(root, base, head, path)
-    except (fgit.GitError, ValueError) as e:
+    except (fgit.GitError, ValueError, OSError) as e:
         why = (e.text or e.kind) if isinstance(e, fgit.GitError) else _one_line(e)
         return problems + [INSTRUCTION_LINES_UNREAD.format(file=shown, why=why)], 0
     if cut:
         return problems + [INSTRUCTION_LINES_UNREAD.format(
             file=shown, why=f"more than {fgit.CHANGED_LINES_MAX} changed lines")], 0
     added = [line[1:] for line in lines if line.startswith("+")]
+    at = next((n for n, line in enumerate(added, 1) if "@" in line), None)
+    if at is not None and not new:
+        problems.append(INSTRUCTION_AT_ADDED.format(file=shown, n=at))
     for n, line in enumerate(added, 1):
         what = _unseen(line)
         if what is not None:
@@ -3036,7 +3053,8 @@ def instruction_problems(root, base, head, edits, cfg) -> list:
     - the added lines together above core.INSTRUCTION_CHARS_MAX characters
       (a line count alone does not bound a paragraph kept on one line);
     - then for each file (_edit_problems): an @ import the base's file does
-      not hold, and an added line with a character nobody can see.
+      not hold, or else an added line with any @, and an added line with a
+      character nobody can see.
 
     Never raises: what git cannot answer is a problem."""
     if not edits:

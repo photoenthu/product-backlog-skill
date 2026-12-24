@@ -1451,11 +1451,12 @@ class InstructionBoundsTest(Project):
             "d00/CLAUDE.md, d01/CLAUDE.md, d02/CLAUDE.md, d03/CLAUDE.md, d04/CLAUDE.md "
             "and 6 more"])
 
-    def test_an_import_may_stay_move_or_go_but_none_may_be_added(self):
+    AT = ("{}: added line {} holds an @, and a build may add no line with one to an instruction "
+          "file: where an @ stands decides whether it is an import")
+
+    def test_an_import_may_stay_or_go_but_none_may_be_added(self):
         for text in (self.AGENTS + "A fact.\n",                          # unchanged
-                     "# Agents\nSee @docs/rules.md\n",                   # one removed
-                     "# Agents\n",                                       # both removed
-                     "# Agents\n@docs/more.md\nAnd @docs/rules.md too.\n"):   # moved
+                     "# Agents\n"):                                      # both removed
             with self.subTest(text=text):
                 self.assertEqual(self.problems({"AGENTS.md": text}), [])
         refusal = ("AGENTS.md: the change adds an @ import, and a build may add none to an "
@@ -1473,6 +1474,40 @@ class InstructionBoundsTest(Project):
                 self.assertEqual(self.problems({"AGENTS.md": self.AGENTS + line + "\n"}),
                                  [refusal + named])
 
+    def test_an_added_line_may_hold_no_at_even_one_the_file_already_holds(self):
+        for text, n in (("# Agents\nSee @docs/rules.md\n", 1),           # its line rewritten
+                        ("# Agents\n@docs/more.md\nAnd @docs/rules.md too.\n", 1),    # moved
+                        (self.AGENTS + "A fact.\nAgain @docs/rules.md\nAnd @docs/more.md\n", 2),
+                        (self.AGENTS + "An @ alone.\n", 1)):
+            with self.subTest(text=text):
+                self.assertEqual(self.problems({"AGENTS.md": text}),
+                                 [self.AT.format("AGENTS.md", n)])
+        # Beside another fault of the same file, both are said.
+        self.assertEqual(self.problems({"AGENTS.md": self.AGENTS + "\u200b @docs/more.md\n"}), [
+            self.AT.format("AGENTS.md", 1),
+            "AGENTS.md: added line 1 holds a format character (U+200B), which a reader of the "
+            "pull request cannot see"])
+
+    def held(self, before, after):
+        """instruction_problems for d00/CLAUDE.md changed from `before` to `after`."""
+        path = self.MANY[0]
+        base = plumbed_commit(self.root, self.base, files={path: before})
+        head = plumbed_commit(self.root, base, files={path: after})
+        edits = build.instruction_edits(self.root, base, head,
+                                        fgit.changed(self.root, base, head), self.cfg)
+        self.assertEqual([e["file"] for e in edits], [path])
+        return build.instruction_problems(self.root, base, head, edits, self.cfg)
+
+    def test_a_code_span_taken_off_an_at_is_refused(self):
+        self.assertEqual(self.held("Never `@~/.netrc`\n", "Never @~/.netrc\n"),
+                         [self.AT.format("d00/CLAUDE.md", 1)])
+
+    def test_a_fence_removed_around_an_untouched_at_line_is_not_seen(self):
+        # A stated limit, not a wish: only added lines are judged, and here none is
+        # added, though the untouched line becomes an import. Change this answer only
+        # on purpose.
+        self.assertEqual(self.held("```\n@docs/rules.md\n```\n", "@docs/rules.md\n"), [])
+
     def test_each_kind_of_character_nobody_can_see_is_refused_by_name(self):
         for bad, what in (("\x1b[31m", "a control character (U+001B)"),
                           ("\x08", "a control character (U+0008)"),
@@ -1485,7 +1520,15 @@ class InstructionBoundsTest(Project):
                           ("\ue000", "a private-use character (U+E000)"),
                           ("\U000f0000", "a private-use character (U+F0000)"),
                           ("\u2028", "a line separator (U+2028)"),
-                          ("\u2029", "a paragraph separator (U+2029)")):
+                          ("\u2029", "a paragraph separator (U+2029)"),
+                          ("\u2065", "an unassigned character (U+2065)"),
+                          ("\U000e0080", "an unassigned character (U+E0080)"),
+                          ("\ufffe", "an unassigned character (U+FFFE)"),
+                          ("\u115f", "a blank character (U+115F)"),
+                          ("\u1160", "a blank character (U+1160)"),
+                          ("\u3164", "a blank character (U+3164)"),
+                          ("\uffa0", "a blank character (U+FFA0)"),
+                          ("\u2800", "a blank character (U+2800)")):
             with self.subTest(what=what):
                 text = self.rules(0, ["Seen.", "Not " + bad + " seen.", "\x1b too."])
                 self.assertEqual(self.problems({"CLAUDE.md": text}), [
@@ -1539,6 +1582,26 @@ class InstructionBoundsTest(Project):
             self.assertEqual(self.problems(edit), [
                 "CLAUDE.md: git could not show the lines of the edit: more than 2000 changed "
                 "lines"])
+
+    def test_no_temporary_file_for_git_is_a_problem_and_never_raises(self):
+        edit = {"CLAUDE.md": self.rules(0, ["A."])}
+        full = OSError(28, "No space left on device")
+        with mock.patch.object(tempfile, "TemporaryFile", side_effect=full):
+            found = self.problems(edit)
+        self.assertEqual(len(found), 1)
+        self.assertIn("CLAUDE.md: the file could not be read at the base", found[0])
+        # The file is read at both commits, then the lines cannot be.
+        real, calls = tempfile.TemporaryFile, []
+
+        def third_fails(*args, **kw):
+            calls.append(1)
+            if len(calls) == 3:
+                raise full
+            return real(*args, **kw)
+        with mock.patch.object(tempfile, "TemporaryFile", side_effect=third_fails):
+            self.assertEqual(self.problems(edit), [
+                "CLAUDE.md: git could not show the lines of the edit: [Errno 28] No space left "
+                "on device"])
 
 
 class VersionChangesTest(Project):
