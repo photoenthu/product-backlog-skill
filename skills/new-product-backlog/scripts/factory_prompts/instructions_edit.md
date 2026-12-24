@@ -170,9 +170,9 @@ does not hold.
    when it removes or adds a code fence's line or a comment mark (`<!--`, `-->`) around
    a line that holds an `@`, or takes code marks off one: that can turn the `@` into an
    import, and code checks only the lines the edit adds. Name the line it removes or
-   adds. Each line that is not plain goes into `notPlain`. With an entry there the verdict is never `pass`: give
-   `changes` when the builder can put it right by removing or rewriting the line,
-   `escalate` when a person must decide.
+   adds. Each line that is not plain goes into `notPlain`. With an entry there the
+   verdict is never `pass`: give `changes` when the builder can put it right by removing
+   or rewriting the line, `escalate` when a person must decide.
 {instructions}
    - `pass` only with no blocker, no criterion `not-met`, nothing in `unfinished` and
      nothing in `notPlain`.

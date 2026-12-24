@@ -1570,7 +1570,9 @@ class InstructionBoundsTest(Project):
                           ("\u1160", "a blank character (U+1160)"),
                           ("\u3164", "a blank character (U+3164)"),
                           ("\uffa0", "a blank character (U+FFA0)"),
-                          ("\u2800", "a blank character (U+2800)")):
+                          ("\u2800", "a blank character (U+2800)"),
+                          ("\u17b4", "a blank character (U+17B4)"),
+                          ("\u17b5", "a blank character (U+17B5)")):
             with self.subTest(what=what):
                 text = self.rules(0, ["Seen.", "Not " + bad + " seen.", "\x1b too."])
                 self.assertEqual(self.problems({"CLAUDE.md": text}), [

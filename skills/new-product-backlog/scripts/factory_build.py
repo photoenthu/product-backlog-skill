@@ -2887,9 +2887,10 @@ INSTRUCTION_UNSEEN = {"Cc": "a control character", "Cf": "a format character",
                       "Co": "a private-use character", "Zl": "a line separator",
                       "Zp": "a paragraph separator", "Cs": "a lone surrogate",
                       "Cn": "an unassigned character"}
-# Characters of a letter's or a symbol's category that show as blank space:
-# the Hangul fillers and the empty braille pattern.
-INSTRUCTION_BLANK = ("\u115f", "\u1160", "\u3164", "\uffa0", "\u2800")
+# Characters of a letter's, a symbol's or a mark's category that show as
+# blank space or as nothing: the Hangul fillers, the empty braille pattern
+# and the two Khmer inherent vowels.
+INSTRUCTION_BLANK = ("\u115f", "\u1160", "\u3164", "\uffa0", "\u2800", "\u17b4", "\u17b5")
 # Characters of a mark's category that show as nothing. A run of variation
 # selectors can carry a hidden text after one letter, so every one is refused
 # but the two that say how an emoji is drawn (U+FE0E, U+FE0F). Those two and
