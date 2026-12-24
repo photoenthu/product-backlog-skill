@@ -54,10 +54,16 @@ and decides the next stage.
             blocker and no criterion not-met, a finding's line from 1 to
             LINE_NUMBER_MAX, and its file a normal repository path that is
             a file in the head's tree or one the build deleted (checked
-            with git in the main repository, never opened);
+            with git in the main repository, never opened); with allowed
+            instruction edits in the facts, `notPlain` is required (each
+            added instruction line that is not a plain fact, an empty list
+            for none), each entry's file one of the edits' files, and a
+            `pass` beside an entry is refused; with none, `notPlain` must
+            be left out or empty;
   next      (inside the write lock: no git, no slow work) the reviewed
-            record, with the model the run used and what it was not shown
-            (`withheld`); `pass` and `escalate` go to merge with a
+            record, with the model the run used, what it was not shown
+            (`withheld`) and `notPlain` when it has entries (a person then
+            merges: person_merges); `pass` and `escalate` go to merge with a
             pull-request record (factory_merge.first_record), `changes` back to build with the findings
             as evidence (factory_build.back), or parks a return past the
             rework limit.
@@ -174,6 +180,9 @@ REVIEW_SCHEMA = _object({
          "text": _text(core.FINDING_TEXT_MAX)}, ["severity", "file", "text"])},
     "unfinished": {"type": "array", "maxItems": core.UNFINISHED_MAX,
                    "items": _text(core.UNFINISHED_TEXT_MAX)},
+    "notPlain": {"type": "array", "maxItems": core.NOT_PLAIN_MAX, "items": _object(
+        {"file": _text(core.PATH_MAX), "text": _text(core.NOT_PLAIN_TEXT_MAX),
+         "why": _text(core.NOT_PLAIN_WHY_MAX)}, ["file", "text", "why"])},
     "reason": _text(core.REVIEWED_REASON_MAX),
 }, ["verdict", "reason"])
 """The review result, as the run's --json-schema. Every rule, and every rule
@@ -182,6 +191,10 @@ a schema cannot say, is checked again in review_validate."""
 CRITERION_KEYS = ("criterion", "status", "where")
 FINDING_KEYS = ("severity", "file", "text")
 FINDING_OPTIONAL = ("line",)
+NOT_PLAIN_KEYS = ("file", "text", "why")
+NOT_PLAIN_REQUIRED = ("notPlain: is required, because the change edits an instruction file: an "
+                      "empty list says every added line is plain")
+NOT_PLAIN_REFUSED = "notPlain: must be left out or empty: the change edits no instruction file"
 
 
 # ------------------------------------------------------------------- the row ----
@@ -653,15 +666,17 @@ def _facts(ctx, head) -> dict:
 
 def person_merges(reviewed) -> bool:
     """Whether a person must merge an item with this reviewed record: the
-    reviewer escalated it, it was not shown everything (`withheld`), or it
-    lists something `unfinished`, whatever its verdict. What the merge stage
-    reads. review_validate refuses a pass beside `unfinished`, but core
-    accepts the pair in a row written by hand or arriving with a pull, and
-    the pull request's text would call the change unfinished while the
-    factory merged it."""
+    reviewer escalated it, it was not shown everything (`withheld`), it
+    lists something `unfinished`, or it names an added instruction line
+    that is not a plain fact (`notPlain`), whatever its verdict. What the
+    merge stage reads. review_validate refuses a pass beside `unfinished`
+    or `notPlain`, but core accepts the pair in a row written by hand or
+    arriving with a pull, and the pull request's text would call the change
+    unfinished, or show a line to read, while the factory merged it."""
     return isinstance(reviewed, dict) and (reviewed.get("verdict") == "escalate"
                                            or bool(reviewed.get("withheld"))
-                                           or bool(reviewed.get("unfinished")))
+                                           or bool(reviewed.get("unfinished"))
+                                           or bool(reviewed.get("notPlain")))
 
 
 # ------------------------------------------------------------------- prepare ----
@@ -922,15 +937,46 @@ def _finding_problems(entry, label, tree) -> list:
     return problems
 
 
+def _not_plain_problems(entry, label, edited) -> list:
+    """Problems with one entry of `notPlain`: exactly a file, a text and a
+    why, each one plain line within its limit, and the file (compared as a
+    finding's is, normal_path) one of `edited`, the files of the allowed
+    instruction edits."""
+    if not (isinstance(entry, dict) and set(entry) == set(NOT_PLAIN_KEYS)):
+        return [f"{label}: must have exactly " + ", ".join(NOT_PLAIN_KEYS)]
+    problems = []
+    found = _line_problem(entry["file"], core.PATH_MAX, f"{label}.file")
+    if found is None and normal_path(entry["file"]) not in edited:
+        found = (f"{label}.file: {entry['file']!r} is not an instruction file this change "
+                 "edits (see instructionEdits)")
+    if found:
+        problems.append(found)
+    for key, most in (("text", core.NOT_PLAIN_TEXT_MAX), ("why", core.NOT_PLAIN_WHY_MAX)):
+        found = _line_problem(entry[key], most, f"{label}.{key}")
+        if found:
+            problems.append(found)
+    return problems
+
+
 def review_validate(result, item, ctx) -> list:
     """Problems with a review result, whatever the schema said: no unknown
     key, a verdict and a reason, at most core.CRITERIA_MAX criteria and
     core.FINDINGS_MAX findings, every text within its limit and one plain
     line, a finding's line from 1 to LINE_NUMBER_MAX, its file a normal path
     that is a file in the head's tree or one the build deleted (a folder is
-    not), `changes` with a blocker or an entry in `unfinished`, `pass` with no
-    blocker, no criterion not-met and nothing in `unfinished` (at most
-    core.UNFINISHED_MAX plain lines). A git that fails makes a problem, never a raise."""
+    not), `changes` with a blocker or an entry in `unfinished` or `notPlain`,
+    `pass` with no blocker, no criterion not-met and nothing in `unfinished`
+    (at most core.UNFINISHED_MAX plain lines) or `notPlain`.
+
+    `notPlain` follows the facts prepare wrote (instructionEdits): with
+    allowed instruction edits it is required, a list of at most
+    core.NOT_PLAIN_MAX entries (_not_plain_problems), and an empty one says
+    every added line is plain; with none it must be left out or empty. Why
+    required: whether an added instruction line is a plain fact is the one
+    question code cannot answer, so the review may not skip it.
+
+    A git that fails, and facts that cannot be read, make a problem, never
+    a raise."""
     if not isinstance(result, dict):
         return ["the result must be an object"]
     problems = [f"{key}: is not a field of the result" for key in result
@@ -963,28 +1009,46 @@ def review_validate(result, item, ctx) -> list:
                 if found:
                     problems.append(found)
             unfinished = len(listed)
+    try:
+        _record, head, base = _records(item)
+        edited = [e["file"] for e in _facts(ctx, head)["instructionEdits"]]
+    except core.BacklogError as e:
+        return problems + [str(e)]
+    not_plain = 0
+    if not edited:
+        if result.get("notPlain", []) != []:
+            problems.append(NOT_PLAIN_REFUSED)
+    elif "notPlain" not in result:
+        problems.append(NOT_PLAIN_REQUIRED)
+    else:
+        listed = result["notPlain"]
+        if not (isinstance(listed, list) and len(listed) <= core.NOT_PLAIN_MAX):
+            problems.append(f"notPlain: must be a list of at most {core.NOT_PLAIN_MAX}")
+        else:
+            for n, entry in enumerate(listed):
+                problems.extend(_not_plain_problems(entry, f"notPlain[{n}]", edited))
+            not_plain = len(listed)
     blockers = 0
     if "findings" in result:
         findings = result["findings"]
         if not (isinstance(findings, list) and len(findings) <= core.FINDINGS_MAX):
             problems.append(f"findings: must be a list of at most {core.FINDINGS_MAX}")
         else:
-            try:
-                _record, head, base = _records(item)
-            except core.BacklogError as e:
-                return problems + [str(e)]
             tree = _Tree(ctx["root"], base, head)
             for n, entry in enumerate(findings):
                 problems.extend(_finding_problems(entry, f"findings[{n}]", tree))
             blockers = sum(1 for f in findings
                            if isinstance(f, dict) and f.get("severity") == "blocker")
-    if verdict == "changes" and blockers == 0 and unfinished == 0:
+    if verdict == "changes" and blockers == 0 and unfinished == 0 and not_plain == 0:
+        # The sentence names notPlain only where the field is asked for.
         problems.append("verdict: changes needs at least one finding of severity blocker, or "
-                        "an entry in unfinished")
+                        "an entry in unfinished" + (" or in notPlain" if edited else ""))
     if verdict == "pass" and blockers > 0:
         problems.append("verdict: pass must carry no finding of severity blocker")
     if verdict == "pass" and unfinished > 0:
         problems.append("verdict: pass must carry nothing in unfinished")
+    if verdict == "pass" and not_plain > 0:
+        problems.append("verdict: pass must carry nothing in notPlain")
     return problems
 
 
@@ -995,13 +1059,17 @@ def _finding_line(entry) -> str:
     return f"{entry['severity']} {where} {entry['text']}"
 
 
-def evidence(findings, unfinished=()) -> str:
+def evidence(findings, unfinished=(), not_plain=()) -> str:
     """The rework evidence, one line each: first what the review found
-    unfinished, "unfinished <text>", then the findings, "<severity>
-    <file>:<line> <text>" (no ":<line>" without a line), the blockers
-    first, then the rest in the order the review gave them."""
+    unfinished, "unfinished <text>", then each added instruction line it
+    did not take for a plain fact, "not plain <file>: <text> (why: <why>)",
+    then the findings, "<severity> <file>:<line> <text>" (no ":<line>"
+    without a line), the blockers first, then the rest in the order the
+    review gave them."""
     ordered = sorted(findings, key=lambda f: core.SEVERITIES.index(f["severity"]))
     return "\n".join([f"unfinished {text}" for text in unfinished]
+                     + [f"not plain {e['file']}: {e['text']} (why: {e['why']})"
+                        for e in not_plain]
                      + [_finding_line(f) for f in ordered])
 
 
@@ -1010,10 +1078,12 @@ def review_next(item, result, ctx) -> dict:
     core.write_lock: no git, no slow work (it reads the small facts file
     prepare wrote; core.BacklogError without it). The reviewed record is the
     result with when, the run, the head reviewed, the model the run used,
-    each finding's file normalised, and `withheld` when the run was not
-    shown everything; the `reviewed` event comes first, with "withheld" (how
-    many reasons) and, for a pass, "escalated": a person merges it
-    (person_merges)."""
+    each finding's file normalised, `withheld` when the run was not shown
+    everything, and `unfinished` and `notPlain` (each file normalised) when
+    the result has any; the `reviewed` event comes first, with "unfinished"
+    and "notPlain" (how many), "withheld" (how many reasons) and, for a
+    pass, "escalated": a person merges it (person_merges). A `changes`
+    sends all three back to the build as evidence."""
     now, cfg, run = ctx["now"], ctx["cfg"], ctx["run"]
     _build_record, head, _base = _records(item)
     facts = _facts(ctx, head)
@@ -1033,10 +1103,16 @@ def review_next(item, result, ctx) -> dict:
     unfinished = list(result.get("unfinished") or [])
     if unfinished:
         record["unfinished"] = unfinished
+    not_plain = [dict(e, file=normal_path(e["file"]) or e["file"])
+                 for e in result.get("notPlain") or []]
+    if not_plain:
+        record["notPlain"] = not_plain
     said = {"run": run, "verdict": result["verdict"],
             "blockers": sum(1 for f in findings if f["severity"] == "blocker")}
     if unfinished:
         said["unfinished"] = len(unfinished)
+    if not_plain:
+        said["notPlain"] = len(not_plain)
     if withheld:
         said["withheld"] = len(withheld)
         if result["verdict"] == "pass":
@@ -1048,7 +1124,7 @@ def review_next(item, result, ctx) -> dict:
         return {"stage": "merge",
                 "factory": {"reviewed": record, "pr": merge.first_record(view, cfg, now)},
                 "events": [seen]}
-    answer = build.back(item, cfg, "review", evidence(findings, unfinished), now)
+    answer = build.back(item, cfg, "review", evidence(findings, unfinished, not_plain), now)
     answer["factory"] = dict(answer.get("factory") or {}, reviewed=record)
     answer["events"] = [seen] + list(answer.get("events") or [])
     return answer
