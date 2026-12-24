@@ -571,9 +571,11 @@ class ExecutionConfigTest(_Project):
             (("stages", "build", "network"), ["registry.npmjs.org", "*.pypi.org"] * 10),
             (("stages", "build", "network"), ["a" * 200]),
             (("stages", "build", "byComplexity", "complex"),
-             {"model": "haiku", "maxTurns": 500, "maxBudgetUsd": 100, "timeoutSeconds": 14400}),
+             {"method": "full", "model": "haiku", "maxTurns": 500, "maxBudgetUsd": 100,
+              "timeoutSeconds": 14400}),
             (("stages", "build", "byComplexity", "simple"),
-             {"model": "opus", "maxTurns": 1, "maxBudgetUsd": 0.01, "timeoutSeconds": 30}),
+             {"method": "direct", "model": "opus", "maxTurns": 1, "maxBudgetUsd": 0.01,
+              "timeoutSeconds": 30}),
             (("stages", "verify", "commands"),
              [dict(command, name=f"c{n}", timeoutSeconds=5 + n) for n in range(19)]
              + [dict(command, name="c-last", run="x" * 2000, timeoutSeconds=7200)]),
