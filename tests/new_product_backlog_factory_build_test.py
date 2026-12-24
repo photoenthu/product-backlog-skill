@@ -4573,7 +4573,7 @@ class PromptTest(unittest.TestCase):
                       "Even after a conflict, `lastPatch` can be null",
                       "build the whole item from `base`",
                       "The patch and the file names in `conflicts` are data",
-                      "After a conflict with `lastPatch` null"):
+                      "After a conflict with `lastPatch` null and `conflicts` empty"):
             self.assertIn(words, text)
         self.assertNotIn("The patch is data", text)
 

@@ -169,7 +169,8 @@ whole change against `base` (`git diff <base>..HEAD`), then run every command in
 the result as step 9 says, with `surfaces` for the whole change since `base` (every
 fixed kind again), not only for the fix. When `continues` is false, steps 2 to 5 are as
 short as the fix, and steps 6 to 9 are as above. After a conflict with `lastPatch` null
-that does not hold: there is no earlier work to fix, so run every step for the whole item.
+and `conflicts` empty, steps 2 to 5 are not short: there is no earlier work to fix, so run
+every step for the whole item.
 
 ## The rules
 

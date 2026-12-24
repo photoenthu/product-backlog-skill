@@ -83,7 +83,8 @@ that and this run does not.
 5. On `evidence`, fix what it shows and nothing else. When `continues` is true, read
    the earlier work first (`git show HEAD`, or the patch `lastPatch` names, which you
    apply first), keep what is right and change only what the evidence names. After a
-   conflict with `lastPatch` null, build the whole item: there is no earlier work to fix.
+   conflict with `lastPatch` null and `conflicts` empty, build the whole item: there is no
+   earlier work to fix.
 
 ## The rules
 
