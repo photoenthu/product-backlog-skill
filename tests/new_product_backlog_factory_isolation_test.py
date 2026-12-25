@@ -13,7 +13,9 @@ item through a full build (the fake runner plays the four roles), verify,
 review, the pull request with its note for the instruction file, and the
 merge. A third walk switches stages.build.instructions to `edit`: the build
 edits CLAUDE.md beside its code change, the review runs in a checkout that
-holds the base's CLAUDE.md and is shown the edit in its diff, the pull
+holds the base's CLAUDE.md and is shown the edit in its diff, the review
+writes an ask with one part that is not well-formed, which is left out while
+the rest reaches the row and opens the pull request's text, the pull
 request names the file, and local main is brought up with the edit.
 
 A fake runner answers every run; no real run is ever started, gh is a fake
@@ -136,6 +138,16 @@ def full_surfaces():
 # build adds to it beside its code change.
 BASE_NOTES = "# Notes for agents\n\nThe app starts in src/app.py.\n"
 EDIT_LINE = "The chart's colours live in src/chart.py.\n"
+# What that walk's review writes for the person who merges: a point about the
+# edit (a concern the review is told of), one of its own, and one that is not
+# well-formed (a title of two lines), which code leaves out by itself.
+ASK = {"changed": "The charts now use red and blue.",
+       "points": [
+           {"about": "instructions", "level": "know",
+            "title": "It adds one line to the project's notes for agents."},
+           {"about": "own", "level": "look", "title": "Red and blue may be hard to tell apart.",
+            "text": "Open a chart and look before you merge."},
+           {"about": "own", "level": "know", "title": "Two\nlines."}]}
 
 SLUG = "o/r"
 OTHER_COMMIT = "the other session's own commit"
@@ -279,7 +291,7 @@ class FullDayIsolationTest(unittest.TestCase):
             "chart": (checkout / "src" / "chart.py").read_text(encoding="utf-8"),
             "diff": (checkout / review.DIFF_FILE).read_text(encoding="utf-8"),
             "input": json.loads(Path(spec["inputCopy"]).read_text(encoding="utf-8"))}
-        return good(dict(copy.deepcopy(REVIEW), notPlain=[]))
+        return good(dict(copy.deepcopy(REVIEW), notPlain=[], ask=copy.deepcopy(ASK)))
 
     def tick(self, now):
         result = factory.tick(self.path, runner=self.runner, now=now)
@@ -849,6 +861,14 @@ class FullDayIsolationTest(unittest.TestCase):
         reviewed = self.row("BL-002")["reviewed"]
         self.assertEqual(reviewed["verdict"], "pass")
         self.assertNotIn("notPlain", reviewed)             # every added line was plain
+        # The review was told what is in force. Its ask is on the row without
+        # the part that was not well-formed, and the event counts both.
+        self.assertEqual([c["key"] for c in saw["input"]["concerns"]], ["instructions"])
+        self.assertEqual(reviewed["ask"], dict(ASK, points=ASK["points"][:2]))
+        self.assertEqual(json.loads(self.path.read_text())["schemaVersion"],
+                         core.ASK_SCHEMA_VERSION)
+        said = [e for e in events.recent(self.path, 200) if e["type"] == "reviewed"]
+        self.assertEqual(said[-1]["ask"], {"points": 2, "dropped": 1})
         self.assertEqual(self.pushed_refs(), [])
 
         # The pull request names the file and its counts; the edit alone
@@ -865,9 +885,18 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertIn("## Instruction files changed\n\n- CLAUDE.md: 1 line added, 0 removed\n",
                       body)
         self.assertNotIn("## Instruction lines to read", body)
+        # It opens with the ask: what changed, the point to look at, then the
+        # rest in a fold. "merge", although the branch was not pushed yet.
+        self.assertTrue(body.startswith("**What changed:** " + ASK["changed"] + "\n"), body[:200])
+        top, fold = body.split("<details>")
+        self.assertIn("## Before you merge, look at 1 thing\n", top)
+        self.assertLess(top.index(ASK["points"][1]["title"]), top.index(ASK["points"][0]["title"]))
+        self.assertIn("## Instruction files changed", fold)
         [pull] = factory.status(self.path)["prs"]
         self.assertEqual((pull["instructions"], pull["instructionWords"], pull["notPlain"]),
                          (edits, ["changes CLAUDE.md (+1, -0)"], []))
+        self.assertEqual([p["title"] for p in pull["ask"]["look"]], [ASK["points"][1]["title"]])
+        self.assertEqual([p["title"] for p in pull["ask"]["know"]], [ASK["points"][0]["title"]])
         self.assertEqual(self.pushed_refs(), ["refs/heads/" + branch])
         self.assertEqual(self.remote_refs()["refs/heads/" + branch], record["head"])
         self.assertEqual(self.remote_refs()["refs/heads/main"], base)
