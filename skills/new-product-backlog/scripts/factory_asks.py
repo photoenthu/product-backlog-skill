@@ -557,3 +557,234 @@ def ready(key, facts, verb) -> dict:
             "title": _fill(entry["title"], core.ASK_TITLE_MAX, mark, fit, verb=verb, **marks),
             "text": _fill(text, core.ASK_TEXT_MAX, mark, fit, verb=verb, **marks),
             "by": "code"}
+
+
+# ------------------------------------------- what is kept of a model's ask ----
+
+def _plain(text, most) -> bool:
+    """Whether `text` is one plain line of 1 to `most` characters: what
+    core asks of a stored ask (core.is_plain_line), so that nothing kept
+    here is refused when the row is saved."""
+    return core.is_plain_line(text, most)
+
+
+def _kept_point(point, keys):
+    """A review's point as it is stored, or None when any part of it is not
+    well-formed. A `know` whose text is empty is stored without one."""
+    if not (isinstance(point, dict) and {"about", "level", "title"} <= set(point)
+            and set(point) <= {"about", "level", "title", "text"}):
+        return None
+    about, level = point["about"], point["level"]
+    if not (isinstance(about, str) and about in core.ASK_ABOUT
+            and (about == core.ASK_OWN or about in keys)
+            and isinstance(level, str) and level in core.ASK_LEVELS
+            and _plain(point["title"], core.ASK_TITLE_MAX)):
+        return None
+    said = {"about": about, "level": level, "title": point["title"]}
+    if point.get("text", "") == "":
+        return said if level == "know" else None
+    return dict(said, text=point["text"]) if _plain(point["text"], core.ASK_TEXT_MAX) else None
+
+
+def kept(ask, keys) -> tuple:
+    """(what is stored of the `ask` a review returned, or None when nothing
+    is, how many parts were left out). `keys` are the concerns a point may
+    be about; `own` always may be.
+
+    Kept, never refused: the review passed and was paid for, so a sentence
+    that is not well-formed is left out by itself and a ready-made one takes
+    its place. Nothing is cut to fit, because half a sentence can say the
+    opposite of the whole one. A part left out uses up no count: of two
+    points about one concern the first well-formed one stays. Never raises."""
+    if not isinstance(ask, dict):
+        return None, 1
+    keys = [key for key in keys if isinstance(key, str)]
+    found, dropped = {}, 0
+    if "changed" in ask:
+        if _plain(ask["changed"], core.ASK_CHANGED_MAX):
+            found["changed"] = ask["changed"]
+        else:
+            dropped += 1
+    points = []
+    given = ask.get("points", [])
+    for point in given if isinstance(given, list) else [None]:
+        said = _kept_point(point, keys)
+        abouts = [p["about"] for p in points]
+        most = core.ASK_OWN_MAX if said and said["about"] == core.ASK_OWN else 1
+        if said and len(points) < core.ASK_POINTS_MAX and abouts.count(said["about"]) < most:
+            points.append(said)
+        else:
+            dropped += 1
+    after = []
+    given = ask.get("after", [])
+    for line in given if isinstance(given, list) else [None]:
+        if len(after) < core.ASK_AFTERS_MAX and _plain(line, core.ASK_AFTER_MAX):
+            after.append(line)
+        else:
+            dropped += 1
+    if points:
+        found["points"] = points
+    if after:
+        found["after"] = after
+    return found or None, dropped
+
+
+# ----------------------------------------------------------- what is shown ----
+
+NO_SUMMARY = "The build gave no summary."
+_SENTENCE_END = re.compile(r"[.!?](?= )")
+
+
+def _first_sentences(text, most) -> str:
+    """`text`, or as many of its first whole sentences as fit in `most`
+    characters; when the first alone does not fit, its first words and CUT."""
+    if len(text) <= most:
+        return text
+    ends = [found.end() for found in _SENTENCE_END.finditer(text) if found.end() <= most]
+    return text[:ends[-1]] if ends else _start(text, most)
+
+
+def _changed(built, said) -> tuple:
+    """(what changed, who says so)."""
+    if "changed" in said:
+        return said["changed"], "review"
+    summary = store.one_line(built.get("summary"), core.SUMMARY_MAX)
+    if summary:
+        return _first_sentences(summary, core.ASK_CHANGED_MAX), "build"
+    return NO_SUMMARY, "code"
+
+
+def _after(built, said) -> list:
+    """What is left to do after merging: the review's lines, else one line
+    for the notes the build left for the project's instruction files."""
+    if said.get("after"):
+        return list(said["after"])
+    notes = [note for note in _dicts(built.get("docNotes"))
+             if store.one_line(note.get("file")) and store.one_line(note.get("text"))
+             ][:core.DOC_NOTES_MAX]
+    if not notes:
+        return []
+    return [_fill(AFTER_NOTES, core.ASK_AFTER_MAX, "files",
+                  lambda room: _listed(_files(notes), room), notes=_count(len(notes), "note"))]
+
+
+def _detail(obj) -> dict:
+    """How much stands in the detail, each counted as factory_merge.body
+    lists it."""
+    built = _rec(obj, "build")
+    ups = built.get("followUps")
+    left = [s for s in _dicts(built.get("surfaces"))
+            if s.get("status") == "left-out" and isinstance(s.get("kind"), str)
+            and isinstance(s.get("name"), str)][:core.SURFACES_MAX]
+    return {"choices": len(_dicts(built.get("choices"))),
+            "decisions": len(_dicts(obj.get("decisions"))),
+            "assumptions": len(_dicts(obj.get("assumptions"))),
+            "leftOut": len(left) + len([up for up in ups if isinstance(up, str)]
+                                       if isinstance(ups, list) else [])}
+
+
+def pull_ask(item, cfg) -> dict:
+    """The ask of an item's pull request as it is shown now: {"verb",
+    "changed", "changedBy", "look", "know", "after", "standing", "detail"},
+    a point {"about", "title", "text", "by"}.
+
+    `look`: a ready-made point for each concern that came after the review,
+    then the review's points that need a look (it said so, or code does:
+    always_look), then a ready-made one for each such concern it wrote
+    nothing about. `know`: the review's other points, then a ready-made one
+    for each concern left. A review's point is shown only while its concern
+    is in force. `standing` says why the decision is still the operator's,
+    and only when nothing needs a look.
+
+    The stored ask goes through `kept` again, because a row can arrive with
+    a pull. Pure and cheap (the tab asks for it on every refresh); never
+    raises. Nothing here is made safe for GitHub or a terminal: each place
+    that shows it does that."""
+    obj = _obj(item)
+    built, reviewed, pr = _rec(obj, "build"), _rec(obj, "reviewed"), _rec(obj, "pr")
+    verb = "push" if pr.get("state", "local") == "local" else "merge"
+    force = {found["key"]: found["facts"] for found in concerns(item, cfg)}
+    force.update((key, facts_for(key, item, cfg)) for key in outcomes(reviewed))
+    said = kept(reviewed["ask"], list(force))[0] or {} if "ask" in reviewed else {}
+    look = [ready(key, facts_for(key, item, cfg), verb) for key in late(pr)]
+    know, covered = [], set()
+    for point in said.get("points", []):
+        about = point["about"]
+        covered.add(about)
+        needs = point["level"] == "look" or (about in force and always_look(about, force[about]))
+        (look if needs else know).append(dict(point, by="review"))
+    for key, facts in force.items():
+        if key not in covered:
+            point = ready(key, facts, verb)
+            (look if point["level"] == "look" else know).append(point)
+    changed, by = _changed(built, said)
+    why = pr.get("why") if isinstance(pr.get("why"), list) else []
+    standing = next((STANDING[key] for key in SETTINGS if key in why), None)
+
+    def shown(points):
+        return [{"about": p["about"], "title": p["title"], "text": p.get("text", ""),
+                 "by": p["by"]} for p in points]
+
+    return {"verb": verb, "changed": changed, "changedBy": by, "look": shown(look),
+            "know": shown(know), "after": _after(built, said),
+            "standing": None if look else standing, "detail": _detail(obj)}
+
+
+DETAIL_WORDS = (("choices", "choice", "choices"), ("decisions", "decision", "decisions"),
+                ("assumptions", "assumption", "assumptions"), ("leftOut", "left out", "left out"))
+
+
+def _text(value) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _points(ask, name) -> list:
+    """The points of a list of the ask that have a title."""
+    found = ask.get(name) if isinstance(ask, dict) else None
+    return [point for point in _dicts(found) if _text(point.get("title"))]
+
+
+def look_count(ask) -> int:
+    """How many things the ask asks its reader to look at: the number its
+    heading says. 0 for an ask of a wrong shape."""
+    return len(_points(ask, "look"))
+
+
+def lines(ask) -> list:
+    """The ask as [kind, text] pairs in the order they are shown, for the
+    command line and the tab (whose fxAskLines gives the same pairs):
+    `changed`, `head` (a section's heading; a section with nothing in it has
+    none), `point` (numbered) and `more` (its text), `know`, `after`,
+    `standing`, `detail`. Never raises: what has a wrong shape is left out."""
+    if not isinstance(ask, dict):
+        return []
+    out = []
+    if _text(ask.get("changed")):
+        out.append(["changed", ask["changed"]])
+    look = _points(ask, "look")
+    if look:
+        verb = "push" if ask.get("verb") == "push" else "merge"
+        out.append(["head", f"Before you {verb}, look at {_count(len(look), 'thing')}"])
+    for n, point in enumerate(look, 1):
+        out.append(["point", f"{n}. {point['title']}"])
+        if _text(point.get("text")):
+            out.append(["more", point["text"]])
+    know = _points(ask, "know")
+    if know:
+        out.append(["head", "Good to know, no action needed"])
+    for point in know:
+        text = _text(point.get("text"))
+        out.append(["know", f"{point['title']} {text}" if text else point["title"]])
+    after = ask.get("after")
+    after = [line for line in after if _text(line)] if isinstance(after, list) else []
+    if after:
+        out.append(["head", "After merging"])
+    out.extend(["after", line] for line in after)
+    if _text(ask.get("standing")):
+        out.append(["standing", ask["standing"]])
+    detail = _rec(ask, "detail")
+    counts = [f"{detail[key]} {one if detail[key] == 1 else many}"
+              for key, one, many in DETAIL_WORDS if _whole(detail.get(key)) and detail[key]]
+    if counts:
+        out.append(["detail", "Full detail: " + ", ".join(counts)])
+    return out

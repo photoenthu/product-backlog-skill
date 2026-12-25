@@ -478,5 +478,340 @@ class SentencesTest(unittest.TestCase):
                         self.assertTrue(core.is_plain_line(point["title"], core.ASK_TITLE_MAX))
 
 
+def point(about="own", level="look", title="A title.", text="A text.") -> dict:
+    found = {"about": about, "level": level, "title": title, "text": text}
+    return {k: v for k, v in found.items() if v is not None}
+
+
+class KeptTest(unittest.TestCase):
+    KEYS = ("door", "size", "escalated")
+
+    def test_a_well_formed_ask_is_kept_whole(self):
+        ask = {"changed": "The page has a new button.",
+               "points": [point("door"), point("size", "know", text=None), point()],
+               "after": ["Tell the team."]}
+        given = copy.deepcopy(ask)
+        self.assertEqual(asks.kept(ask, self.KEYS), (ask, 0))
+        self.assertEqual(ask, given)                        # nothing given is changed
+        for part in ask:
+            self.assertEqual(asks.kept({part: ask[part]}, self.KEYS), ({part: ask[part]}, 0))
+
+    def test_what_is_not_an_object_is_one_part_left_out(self):
+        for ask in (None, [], "text", 5, True):
+            self.assertEqual(asks.kept(ask, self.KEYS), (None, 1))
+
+    def test_an_ask_with_nothing_in_it_stores_nothing(self):
+        for ask in ({}, {"points": []}, {"after": []}, {"points": [], "after": []}):
+            self.assertEqual(asks.kept(ask, self.KEYS), (None, 0))
+
+    def test_changed_at_its_limit_and_one_past(self):
+        self.assertEqual(asks.kept({"changed": "c" * 400}, ()), ({"changed": "c" * 400}, 0))
+        for bad in ("c" * 401, "", "  ", "two\nlines", "a\u202eb", "\ud800", "```", None, 5):
+            with self.subTest(bad=repr(bad)[:20]):
+                self.assertEqual(asks.kept({"changed": bad, "after": ["a"]}, ()),
+                                 ({"after": ["a"]}, 1))
+
+    def test_a_points_texts_at_their_limits_and_one_past(self):
+        most = point(title="t" * 140, text="x" * 300)
+        self.assertEqual(asks.kept({"points": [most]}, ()), ({"points": [most]}, 0))
+        for bad in (point(title="t" * 141), point(text="x" * 301), point(title=""),
+                    point(title="a\tb"), point(text="a\nb"), point(text=5), point(title=None),
+                    point(level="know", text="x" * 301), point(level="know", text=None, title=7)):
+            with self.subTest(bad=str(bad)[:60]):
+                self.assertEqual(asks.kept({"points": [bad]}, ()), (None, 1))
+
+    def test_a_look_needs_a_text_and_a_know_does_not(self):
+        for text in (None, ""):
+            self.assertEqual(asks.kept({"points": [point(text=text)]}, ()), (None, 1))
+            self.assertEqual(asks.kept({"points": [point(level="know", text=text)]}, ()),
+                             ({"points": [{"about": "own", "level": "know",
+                                           "title": "A title."}]}, 0))
+
+    def test_a_point_of_another_shape_is_left_out_alone(self):
+        good = point()
+        for bad in (None, "x", [], {}, dict(good, extra=1), point(about=None), point(level=None),
+                    point("mode"), point("withheld"), point("base-moved"), point(["door"]),
+                    point(level="blocker"), point(level=["look"])):
+            with self.subTest(bad=str(bad)[:60]):
+                self.assertEqual(asks.kept({"points": [bad, good]}, self.KEYS),
+                                 ({"points": [good]}, 1))
+        # A key nothing stored may be about is not kept, whoever names it.
+        self.assertEqual(asks.kept({"points": [point("base-moved")]}, ["base-moved"]), (None, 1))
+
+    def test_the_first_well_formed_point_about_a_concern_stays(self):
+        first, second = point("door", title="First."), point("door", title="Second.")
+        self.assertEqual(asks.kept({"points": [first, second]}, self.KEYS),
+                         ({"points": [first]}, 1))
+        self.assertEqual(asks.kept({"points": [dict(first, title=""), second]}, self.KEYS),
+                         ({"points": [second]}, 1))
+
+    def test_the_counts_at_their_limits_and_one_past(self):
+        own = [point(title=f"{n}.") for n in range(4)]
+        self.assertEqual(asks.kept({"points": own[:3]}, ()), ({"points": own[:3]}, 0))
+        self.assertEqual(asks.kept({"points": own}, ()), ({"points": own[:3]}, 1))
+        about = core.ASK_ABOUT[:-1]
+        self.assertEqual(len(about), 11)
+        many = [point(key) for key in about]
+        self.assertEqual(asks.kept({"points": many[:10]}, about), ({"points": many[:10]}, 0))
+        self.assertEqual(asks.kept({"points": many}, about), ({"points": many[:10]}, 1))
+        # A point left out uses up no place.
+        self.assertEqual(asks.kept({"points": [None] * 20 + own[:3]}, ()),
+                         ({"points": own[:3]}, 20))
+
+    def test_after_at_its_limits_and_one_past(self):
+        lines = ["a" * 200, "b", "c"]
+        self.assertEqual(asks.kept({"after": lines}, ()), ({"after": lines}, 0))
+        self.assertEqual(asks.kept({"after": lines + ["d"]}, ()), ({"after": lines}, 1))
+        self.assertEqual(asks.kept({"after": ["a" * 201, "", 5, None, "b"]}, ()),
+                         ({"after": ["b"]}, 4))
+
+    def test_a_list_that_is_none_is_one_part_left_out(self):
+        for value in ("x", {"about": "own"}, None, 5):
+            self.assertEqual(asks.kept({"points": value, "after": value, "changed": "c"}, ()),
+                             ({"changed": "c"}, 2))
+
+    def test_core_accepts_whatever_is_kept(self):
+        broken = {"changed": "c" * 400, "extra": 1, "after": ["a", 5, "b", "c", "d"],
+                  "points": [point(k) for k in core.ASK_ABOUT] + [point(), None, point("door")]}
+        for ask in (broken, *WRONG, *({"points": w} for w in WRONG),
+                    *({"after": w} for w in WRONG)):
+            found, dropped = asks.kept(ask, core.ASK_ABOUT)
+            self.assertGreaterEqual(dropped, 0)
+            if found is not None:
+                self.assertEqual(core._validate_ask(found, "ask"), [])
+
+
+class PullAskTest(unittest.TestCase):
+    def shown(self, cfg=None, **records):
+        return asks.pull_ask(row(**records), cfg or config())
+
+    def abouts(self, points):
+        return [(p["about"], p["by"]) for p in points]
+
+    def test_a_quiet_pull_request(self):
+        self.assertEqual(self.shown(), {
+            "verb": "merge", "changed": "Added an Export button.", "changedBy": "build",
+            "look": [], "know": [], "after": [], "standing": asks.STANDING["mode"],
+            "detail": {"choices": 0, "decisions": 0, "assumptions": 0, "leftOut": 0}})
+
+    def test_a_row_from_before_the_release_gets_a_whole_ask(self):
+        ask = self.shown(
+            build={"files": 11, "testsChanged": ["tests/a_test.py"]},
+            verify={"baseTests": "pass"},
+            triage={"door": {"name": "deploy", "matched": WHY}},
+            pr={"why": ["mode", "door", "size", "checks-failed", "base-moved"],
+                "seen": {"failed": ["Build"]}})
+        self.assertEqual(self.abouts(ask["look"]), [("base-moved", "code"),
+                                                    ("checks-failed", "code")])
+        self.assertEqual(ask["look"][1]["title"], 'GitHub\'s "Build" check failed on this change.')
+        self.assertEqual(self.abouts(ask["know"]),
+                         [("door", "code"), ("tests-changed", "code"), ("size", "code")])
+        self.assertIsNone(ask["standing"])
+        for shown in ask["look"] + ask["know"]:
+            self.assertEqual(set(shown), {"about", "title", "text", "by"})
+
+    def test_the_order_of_what_needs_a_look(self):
+        said = {"points": [point("own", title="Own."), point("size", title="Size."),
+                           point("withheld", "know", "Withheld.", None)]}
+        ask = self.shown(build={"files": 11, "triedToPush": True, "replayed": True},
+                         reviewed={"verdict": "escalate", "withheld": ["a.png"], "ask": said},
+                         pr={"why": ["refused", "verify"]})
+        self.assertEqual(self.abouts(ask["look"]),
+                         [("verify", "code"), ("refused", "code"),        # later, in their order
+                          ("own", "review"), ("size", "review"), ("withheld", "review"),
+                          ("tried-to-push", "code"), ("escalated", "code")])      # the gaps
+        self.assertEqual(ask["look"][4], {"about": "withheld", "title": "Withheld.", "text": "",
+                                          "by": "review"})
+        self.assertEqual(self.abouts(ask["know"]), [("replayed", "code")])
+
+    def test_the_order_of_what_is_good_to_know(self):
+        said = {"points": [point("replayed", "know"), point("own", "know", text=None),
+                           point("door", "know")]}
+        ask = self.shown(build={"files": 11, "replayed": True},
+                         triage={"door": {"name": "deploy", "matched": WHY}},
+                         reviewed={"ask": said})
+        self.assertEqual(self.abouts(ask["know"]),
+                         [("replayed", "review"), ("own", "review"), ("door", "review"),
+                          ("size", "code")])
+        self.assertEqual(ask["know"][1]["text"], "")
+        self.assertEqual(ask["look"], [])
+        self.assertEqual(ask["standing"], asks.STANDING["mode"])
+
+    def test_code_decides_where_being_wrong_is_costly(self):
+        inside = {"name": "deploy", "matched": "path ci.yml"}
+        cases = (
+            ("withheld", {"reviewed": {"withheld": ["x"]}}),
+            ("escalated", {"reviewed": {"verdict": "escalate"}}),
+            ("not-plain", {"reviewed": {"notPlain": [{"file": "CLAUDE.md"}]}}),
+            ("unfinished", {"reviewed": {"unfinished": ["x"]}}),
+            ("tried-to-push", {"build": {"triedToPush": True}}),
+            ("door", {"build": {"door": inside}}),
+            ("door", {"build": {"instructions": [EDIT]}}),
+            ("tests-changed", {"build": {"testsChanged": ["a"]}, "verify": {"baseTests": "fail"}}),
+            ("tests-changed", {"build": {"testsChanged": ["a"]}}))
+        for key, records in cases:
+            with self.subTest(key=key, records=str(records)[:60]):
+                records = copy.deepcopy(records)
+                self.assertEqual(self.abouts(self.shown(**records)["look"]), [(key, "code")])
+                records.setdefault("reviewed", {})["ask"] = {"points": [point(key, "know")]}
+                ask = self.shown(**records)
+                self.assertEqual(self.abouts(ask["look"]), [(key, "review")])
+                self.assertEqual(ask["know"], [])
+        # Elsewhere the review decides, both ways.
+        for level, other in (("look", "know"), ("know", "look")):
+            ask = self.shown(build={"files": 11},
+                             reviewed={"ask": {"points": [point("size", level)]}})
+            self.assertEqual(self.abouts(ask[level]), [("size", "review")])
+            self.assertEqual(ask[other], [])
+
+    def test_a_point_is_shown_only_while_its_concern_is_in_force(self):
+        said = {"ask": {"points": [point("size"), point("instructions", "know")]}}
+        big = {"files": 11, "instructions": [EDIT]}
+        ask = self.shown(config("edit"), build=big, reviewed=said)
+        self.assertEqual(self.abouts(ask["look"] + ask["know"]),
+                         [("size", "review"), ("instructions", "review")])
+        ask = self.shown(config("notes", maxFiles=50), build=big, reviewed=said)
+        self.assertEqual(self.abouts(ask["look"] + ask["know"]), [("door", "code")])
+
+    def test_the_verb(self):
+        for pr, verb in (({"state": "open"}, "merge"), ({"state": "merged"}, "merge"),
+                         ({"state": "local"}, "push"), ({"state": None}, "push")):
+            item = row(pr=pr, build={"triedToPush": True, "door": {"name": "x", "matched": ""}})
+            ask = asks.pull_ask(item, config())
+            self.assertEqual(ask["verb"], verb)
+            self.assertIn(f"before you {verb}.", ask["look"][0]["text"])
+        item = row()
+        del item["factory"]["pr"]
+        self.assertEqual(asks.pull_ask(item, config())["verb"], "push")
+
+    def test_what_changed(self):
+        def changed(summary, **reviewed):
+            ask = self.shown(build={"summary": summary}, reviewed=reviewed)
+            return ask["changed"], ask["changedBy"]
+        self.assertEqual(changed("x", ask={"changed": "By the review."}),
+                         ("By the review.", "review"))
+        self.assertEqual(changed("One line,\n  then more"), ("One line, then more", "build"))
+        self.assertEqual(changed("s" * 400), ("s" * 400, "build"))
+        # Whole sentences only, a sentence that ends exactly at the limit included.
+        self.assertEqual(changed("a" * 399 + ". Second."), ("a" * 399 + ".", "build"))
+        self.assertEqual(changed("One! Two? " + "a" * 390 + ". Four."), ("One! Two?", "build"))
+        self.assertEqual(changed("In v1.2 it works. " + "a" * 400), ("In v1.2 it works.", "build"))
+        # The first sentence alone is too long: its first words.
+        text, by = changed("word " * 100 + "end. Then.")
+        self.assertEqual((text, by), ("word " * 78 + "word...", "build"))
+        self.assertLessEqual(len(text), core.ASK_CHANGED_MAX)
+        self.assertEqual(len(changed("a" * 401)[0]), 400)
+        for none in (None, "", " \n ", 5):
+            self.assertEqual(changed(none), ("The build gave no summary.", "code"))
+
+    def test_after_merging(self):
+        note = {"file": "CLAUDE.md", "text": "The timeout has one owner."}
+        notes = {"docNotes": [note]}
+        self.assertEqual(self.shown(build=notes)["after"],
+                         ["Add 1 note to CLAUDE.md (the text is in the detail)."])
+        two = {"docNotes": [note, note, dict(note, file="docs/AGENTS.md")]}
+        self.assertEqual(self.shown(build=two)["after"],
+                         ["Add 3 notes to CLAUDE.md, docs/AGENTS.md (the text is in the "
+                          "detail)."])
+        self.assertEqual(self.shown(build=notes, reviewed={"ask": {"after": ["Mine."]}})["after"],
+                         ["Mine."])
+        long = {"docNotes": [dict(note, file=c + "f" * 299) for c in "abc"]}
+        self.assertLessEqual(len(self.shown(build=long)["after"][0]), core.ASK_AFTER_MAX)
+
+    def test_the_standing_line(self):
+        for why, key in ((["mode", "route", "class"], "mode"), (["class", "route"], "route"),
+                         (["class"], "class"), (["door"], None), ([], None)):
+            self.assertEqual(self.shown(pr={"why": why})["standing"],
+                             asks.STANDING[key] if key else None, why)
+        self.assertIsNone(self.shown(pr={"why": ["mode", "refused"]})["standing"])
+        # Something good to know does not take the line away.
+        self.assertEqual(self.shown(build={"replayed": True})["standing"], asks.STANDING["mode"])
+
+    def test_the_detail_counts_what_the_pull_requests_text_lists(self):
+        left = {"kind": "docs", "name": "the README", "status": "left-out"}
+        item = row(build={"choices": [{}, {"question": "q"}, "x"],
+                          "followUps": ["one", "two", 5],
+                          "surfaces": [left, dict(left, status="changed"), dict(left, name=5)]},
+                   decisions=[{}, None], assumptions=[{}, {}, {}, "x"])
+        self.assertEqual(asks.pull_ask(item, config())["detail"],
+                         {"choices": 2, "decisions": 1, "assumptions": 3, "leftOut": 3})
+
+    def test_rows_of_wrong_shapes_raise_nothing(self):
+        whole = {"verb", "changed", "changedBy", "look", "know", "after", "standing", "detail"}
+        for value in WRONG:
+            items = [value, {"factory": value}, row(decisions=value, assumptions=value)]
+            for record in ("build", "reviewed", "triage", "verify", "pr"):
+                items.append({"factory": {record: value}})
+            for key in ("summary", "choices", "followUps", "surfaces", "docNotes", "door"):
+                items.append(row(build={key: value}))
+            items += [row(reviewed={"ask": value}), row(reviewed={"ask": {"points": value}}),
+                      row(pr={"why": value}), row(pr={"state": value})]
+            for item in items:
+                with self.subTest(item=repr(item)[:90]):
+                    ask = asks.pull_ask(item, config())
+                    self.assertEqual(set(ask), whole)
+                    self.assertTrue(core.is_plain_line(ask["changed"], core.ASK_CHANGED_MAX))
+                    asks.lines(ask)
+
+
+class LinesTest(unittest.TestCase):
+    ASK = {"verb": "merge", "changed": "The page has a new button.", "changedBy": "review",
+           "look": [{"about": "own", "title": "First.", "text": "Do this.", "by": "review"},
+                    {"about": "withheld", "title": "Second.", "text": "", "by": "review"}],
+           "know": [{"about": "size", "title": "Large.", "text": "", "by": "code"},
+                    {"about": "door", "title": "Flagged.", "text": "By a word.", "by": "code"}],
+           "after": ["Tell the team.", "Close the ticket."], "standing": None,
+           "detail": {"choices": 4, "decisions": 1, "assumptions": 3, "leftOut": 2}}
+
+    def test_the_whole_ask_in_order(self):
+        self.assertEqual(asks.lines(self.ASK), [
+            ["changed", "The page has a new button."],
+            ["head", "Before you merge, look at 2 things"],
+            ["point", "1. First."], ["more", "Do this."], ["point", "2. Second."],
+            ["head", "Good to know, no action needed"],
+            ["know", "Large."], ["know", "Flagged. By a word."],
+            ["head", "After merging"],
+            ["after", "Tell the team."], ["after", "Close the ticket."],
+            ["detail", "Full detail: 4 choices, 1 decision, 3 assumptions, 2 left out"]])
+
+    def test_one_thing_and_the_verb_push(self):
+        ask = dict(self.ASK, verb="push", look=self.ASK["look"][:1])
+        self.assertIn(["head", "Before you push, look at 1 thing"], asks.lines(ask))
+
+    def test_a_section_with_nothing_in_it_has_no_heading(self):
+        ask = dict(self.ASK, look=[], know=[], after=[], standing="Nothing here needs checking.",
+                   detail={"choices": 0, "decisions": 0, "assumptions": 0, "leftOut": 0})
+        self.assertEqual(asks.lines(ask), [["changed", "The page has a new button."],
+                                           ["standing", "Nothing here needs checking."]])
+
+    def test_the_detail_line(self):
+        def detail(*counts):
+            keys = ("choices", "decisions", "assumptions", "leftOut")
+            return asks.lines({"detail": dict(zip(keys, counts))})
+        self.assertEqual(detail(1, 2, 1, 1),
+                         [["detail", "Full detail: 1 choice, 2 decisions, 1 assumption, "
+                                     "1 left out"]])
+        self.assertEqual(detail(0, 0, 0, 5), [["detail", "Full detail: 5 left out"]])
+        self.assertEqual(detail(0, 0, 0, 0), [])
+
+    def test_the_count_is_the_one_in_the_heading(self):
+        self.assertEqual(asks.look_count(self.ASK), 2)
+        self.assertEqual(asks.look_count(dict(self.ASK, look=[])), 0)
+        ask = dict(self.ASK, look=[None, {}, {"title": 5}, {"title": "One."}])
+        self.assertEqual(asks.look_count(ask), 1)
+        self.assertIn(["head", "Before you merge, look at 1 thing"], asks.lines(ask))
+
+    def test_an_ask_of_a_wrong_shape_raises_nothing(self):
+        for value in WRONG:
+            self.assertEqual(asks.look_count(value), 0)
+            for ask in (value, dict.fromkeys(self.ASK, value)):
+                with self.subTest(ask=repr(ask)[:60]):
+                    for pair in asks.lines(ask):
+                        self.assertTrue(isinstance(pair, list) and len(pair) == 2
+                                        and all(isinstance(t, str) for t in pair), pair)
+        for ask in (None, [], "x", 5):
+            self.assertEqual(asks.lines(ask), [])
+
+
 if __name__ == "__main__":
     unittest.main()
