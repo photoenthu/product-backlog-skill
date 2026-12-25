@@ -1486,7 +1486,8 @@ CARD_SAID = {
 
 
 class CardTest(unittest.TestCase):
-    KEYS = {"headline", "proposes", "why", "accept", "notes", "offerAccept", "removeOnly"}
+    KEYS = {"headline", "proposes", "why", "accept", "notes", "offerAccept", "removeOnly", "target"}
+    TARGET = {"id": "BL-004", "name": "Export every report", "status": "pending"}
 
     def buttons(self, found, offer, only=False):
         self.assertIs(found["offerAccept"], offer, found)
@@ -1626,6 +1627,72 @@ class CardTest(unittest.TestCase):
                 self.assertEqual(found["notes"][-1], note)
                 # Only a refused new name or description leaves a button.
                 self.buttons(found, "Accept it without the changes" in note)
+
+    def test_an_open_target_of_a_repeat_is_named(self):
+        for status in asks.OPEN_STATUSES:
+            found = asks.card(waiting("groom-merge"), None, None, dict(self.TARGET, status=status))
+            self.assertEqual(found["target"], f"Merges into BL-004 Export every report ({status}).")
+            self.assertIsNotNone(found["accept"])
+            self.buttons(found, True)
+        found = asks.card(waiting("groom-merge"), None, None, dict(self.TARGET, name=""))
+        self.assertEqual(found["target"], "Merges into BL-004 (pending).")
+        long = asks.card(waiting("groom-merge"), None, None, dict(self.TARGET, name="word " * 400))
+        self.sound(long["target"])
+        self.assertTrue(long["target"].endswith("(pending)."), long["target"])
+
+    def test_a_target_that_is_gone_or_closed_refuses_the_accept(self):
+        way = " Send this item back to be looked at again, or remove it."
+        cases = [(False, "BL-004 is not in the backlog." + way)]
+        cases += [(dict(self.TARGET, status=status),
+                   f"BL-004 Export every report is {status}: it is no longer open." + way)
+                  for status in ("shipped", "discarded")]
+        for target, note in cases:
+            with self.subTest(target=target):
+                found = asks.card(waiting("groom-merge"), PASSED_ON, None, target)
+                self.assertEqual((found["accept"], found["target"]), (None, None))
+                self.assertEqual(found["notes"], [note])
+                self.buttons(found, False)
+                self.sound(note)
+
+    def test_a_target_nobody_looked_for_says_and_decides_nothing(self):
+        found = asks.card(waiting("groom-merge"))
+        self.assertIsNone(found["target"])
+        self.buttons(found, True)
+
+    def test_only_a_repeat_of_another_item_on_an_open_item_names_a_target(self):
+        for item in (waiting("groom-split"), dict(waiting("groom-merge"), status="shipped"),
+                     waiting("groom-merge", pending={"duplicateOf": "BL-012"}),
+                     waiting("groom-merge", pending={})):
+            self.assertIsNone(asks.card(item, None, None, self.TARGET)["target"])
+
+    def test_a_target_of_a_wrong_shape_raises_nothing(self):
+        for target in [*WRONG, ["BL-004"], {"id": "BL-004", "name": "x"}, {"status": 7},
+                       dict(self.TARGET, name="a\nb"), dict(self.TARGET, status="a\nb"),
+                       dict(self.TARGET, name=7)]:
+            with self.subTest(target=repr(target)[:60]):
+                found = asks.card(waiting("groom-merge"), None, None, target)
+                self.assertIs(type(found["offerAccept"]), bool)
+                self.assertIs(type(found["removeOnly"]), bool)
+                for text in [found["headline"], found["target"], *found["notes"]]:
+                    if text is not None:
+                        self.sound(text)
+
+    def test_a_reason_nobody_knows_offers_nothing_the_card_refuses(self):
+        for item, stale, target in (
+                (waiting("new-reason", groom=None), None, None),
+                (waiting("new-reason", triage=False), None, None),
+                (waiting("new-reason", verdict="split"), "the item changed", None),
+                (waiting("new-reason", verdict="split", pending={}), None, None),
+                (waiting("new-reason", verdict="merge", pending={}), None, None),
+                (waiting("new-reason", verdict="merge"), None, False)):
+            found = asks.card(item, None, stale, target)
+            self.assertTrue(found["notes"], found)
+            self.buttons(found, False)
+        # The one refusal the same button gets past, without the changes.
+        found = asks.card(waiting("new-reason", pending={"changes": {"name": "Other"}}), None,
+                          "the item changed")
+        self.assertTrue(found["notes"])
+        self.buttons(found, True)
 
     def test_a_rewrite_with_no_record_of_what_was_read_keeps_its_button(self):
         for verdict in ("stands", "revise"):

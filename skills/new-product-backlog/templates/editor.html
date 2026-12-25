@@ -1858,9 +1858,9 @@ function fxBudgetRows(budget, nowMs, probe) {
    sentence), and ask.removeOnly leaves Remove alone. This helper holds none
    of those rules or sentences. A split or merge card's Accept carries the
    verdict out (acceptText is its button) and has no route. door says why a
-   routed card does not offer to merge by itself. mergeTarget is the id a
-   merge names, which the DOM code looks up in the page's items
-   (fxMergeTarget). */
+   routed card does not offer to merge by itself. target is the server's
+   sentence on the item a repeat names (ask.target): the page looks nothing
+   up. */
 function fxReviewCard(entry) {
   if (!entry || typeof entry !== "object") return null;
   const review = entry.review;
@@ -1959,7 +1959,7 @@ function fxReviewCard(entry) {
     }
   }
   // The flag a split or merge carries is said in the server's notes (ask.notes).
-  const target = isText(pending.duplicateOf) ? pending.duplicateOf : null;
+  const duplicateOf = isText(pending.duplicateOf) ? pending.duplicateOf : null;
 
   const parts = Array.isArray(pending.parts) && pending.parts.length ? pending.parts : null;
   const noRoute = verdict === "done" || verdict === "retire" || oneClick;
@@ -1972,7 +1972,7 @@ function fxReviewCard(entry) {
     (typeof ask.offerAccept === "boolean" ? ask.offerAccept : sent("accept") !== null);
   let acceptText = "Accept";
   if (accept && verdict === "split" && parts) acceptText = "Accept: split into " + parts.length + " items";
-  else if (accept && verdict === "merge" && target) acceptText = "Accept: merge into " + target;
+  else if (accept && verdict === "merge" && duplicateOf) acceptText = "Accept: merge into " + duplicateOf;
   const routed = accept && !noRoute && !!triage;
   let route = null;
   if (routed) {
@@ -2006,34 +2006,13 @@ function fxReviewCard(entry) {
     // What "Look at it again" sends: the note a stale row sends for the same signal.
     groomAgainNote: stale ? ("Groom again: " + stale).slice(0, 500) : null,
     acceptText: acceptText,
-    mergeTarget: verdict === "merge" ? target : null,
+    target: sent("target"),
     tooMany: tooVague ? texts(questions.tooMany) : [],
     actions: { accept: accept, route: routed, withoutGroom: routed && hasPending,
                sendBack: !removeOnly, remove: true, groomAgain: !!stale && !removeOnly },
   };
 }
 // </fxReviewCard>
-
-// <fxMergeTarget>
-/* The merge card's target as the page's items show it: its name and status,
-   and whether it is still open (only then is Accept offered). Text only: the
-   DOM code puts it in textContent. */
-function fxMergeTarget(target, items) {
-  const id = String(target);
-  const found = (Array.isArray(items) ? items : []).filter(function (it) {
-    return it && it.id === id;
-  })[0];
-  const way = "send this item back to be looked at again, or remove it.";
-  if (!found) return { open: false, text: id + " is not in the backlog: " + way };
-  const name = typeof found.name === "string" && found.name ? " " + found.name : "";
-  const status = typeof found.status === "string" ? found.status : "unknown";
-  if (status !== "new" && status !== "pending") {
-    return { open: false, text: id + name + " is " + status + ": it is no longer open. " +
-      way.charAt(0).toUpperCase() + way.slice(1) };
-  }
-  return { open: true, text: "Merges into " + id + name + " (" + status + ")." };
-}
-// </fxMergeTarget>
 
 // <fxReadyRows>
 /* The "Ready" list: items waiting at build, then at questions, with how the
@@ -4492,10 +4471,7 @@ function fxReviewCardEl(card, blocked) {
   if (!card.proposes && !card.why && card.summary) {
     kids.push(h("p", { class: "fx-pre fx-summary" }, card.summary));
   }
-  // A merge's target as the page knows it: the operator's eye is the check that it is
-  // still the same work. One that is gone or closed withholds Accept.
-  const target = card.mergeTarget ? fxMergeTarget(card.mergeTarget, state.items) : null;
-  const offered = card.actions.accept && !(target && !target.open);
+  const offered = card.actions.accept;
   // What Accept does, in the server's words, above the changes it speaks of.
   const says = offered ? card.acceptLine : null;
   if (says) {
@@ -4543,7 +4519,9 @@ function fxReviewCardEl(card, blocked) {
       card.tooMany.map(function (q) { return h("li", null, q); })));
   }
 
-  if (target) kids.push(h("div", { class: "fx-detail fx-pre fx-merge-target" }, target.text));
+  // A repeat's target in the server's words: the operator's eye is the check that it is
+  // still the same work.
+  if (card.target) kids.push(h("div", { class: "fx-detail fx-pre fx-merge-target" }, card.target));
 
   // What else to know, in the server's words, above the controls.
   card.notes.forEach(function (n) { kids.push(h("div", { class: "fx-detail fx-pre fx-card-note" }, n)); });

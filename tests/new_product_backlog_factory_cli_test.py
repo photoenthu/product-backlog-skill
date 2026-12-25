@@ -2692,6 +2692,17 @@ class CardWordsTabTest(unittest.TestCase):
                      "ask": factory_asks.card(item)}
             self.assertIsNone(entry["ask"]["accept"])
             out.append(entry)
+        # A repeat, by what the server found for its target.
+        record = groom("merge", duplicateOf="BL-002")
+        for target in ({"id": "BL-002", "name": "Export <b>", "status": "new"}, False,
+                       {"id": "BL-002", "name": "Old", "status": "shipped"}):
+            obj = {"stage": "decide", "review": {"since": "s", "reasons": ["groom-merge"]},
+                   "groom": record}
+            item = {"id": "BL-001", "name": "Export", "factory": obj}
+            out.append({"id": "BL-001", "name": "Export", "stageSince": "s", "stale": None,
+                        "review": obj["review"], "groom": record,
+                        "ask": factory_asks.card(item, None, None, target)})
+        self.assertEqual([e["ask"]["offerAccept"] for e in out[-3:]], [True, False, False])
         return out
 
     @requires_node
@@ -2701,8 +2712,9 @@ class CardWordsTabTest(unittest.TestCase):
         for entry, card in zip(entries, cards):
             sent, reasons = entry["ask"], entry["review"]["reasons"]
             with self.subTest(reasons=reasons, headline=sent["headline"]):
-                self.assertEqual([card[k] for k in ("headline", "proposes", "why", "acceptLine", "notes")],
-                                 [sent[k] for k in ("headline", "proposes", "why", "accept", "notes")])
+                self.assertEqual(
+                    [card[k] for k in ("headline", "proposes", "why", "acceptLine", "notes", "target")],
+                    [sent[k] for k in ("headline", "proposes", "why", "accept", "notes", "target")])
                 # The buttons are the server's: offerAccept and removeOnly.
                 self.assertEqual(card["actions"]["accept"], sent["offerAccept"])
                 self.assertEqual([card["actions"][k] for k in ("sendBack", "remove")],
@@ -2728,6 +2740,10 @@ class CardWordsTabTest(unittest.TestCase):
         html = re.sub(r'"\s*\+\s*"', "", EDITOR.read_text(encoding="utf-8"))
         sentences = [s for entry in factory_asks.CARDS.values() for s in entry.values() if s]
         sentences += list(factory_asks.CARD_NOTES.values())
+        # The target's sentence has no piece long enough for the check below.
+        self.assertTrue(factory_asks.CARD_TARGET.startswith("Merges into "))
+        self.assertNotIn("Merges into", html)
+        self.assertNotIn("fxMergeTarget", html)
         looked = 0
         for sentence in sentences:
             for piece in re.split(r"\{[a-z]+\}", sentence):

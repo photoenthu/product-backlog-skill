@@ -2880,6 +2880,23 @@ def telegram_status(cfg: dict, state: dict, now, home=None) -> dict:
     return out
 
 
+def _repeat_target(item: dict, data: dict):
+    """What `asks.card` is told of the item a repeat names: {"id", "name",
+    "status"} from the backlog, False when it holds no such item, None for a
+    row that is no repeat or names none."""
+    groom = item["factory"].get("groom")
+    if not isinstance(groom, dict) or groom.get("verdict") != "merge":
+        return None
+    pending = groom.get("pending")
+    named = pending.get("duplicateOf") if isinstance(pending, dict) else None
+    if not isinstance(named, str) or not named:
+        return None
+    for other in data["items"]:
+        if other.get("id") == named:
+            return {key: other.get(key) for key in ("id", "name", "status")}
+    return False
+
+
 def status(backlog_path, now: datetime | None = None) -> dict:
     """Everything the Factory tab and `factory status` show. Reads only.
 
@@ -2964,7 +2981,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
                 entry["oneClickDoorCarried"] = plan["refusal"] is None
                 if plan["refusal"]:
                     entry["oneClickDoorNote"] = plan["refusal"]
-            review_card = asks.card(item, plan, entry["stale"])
+            review_card = asks.card(item, plan, entry["stale"], _repeat_target(item, data))
             if review_card is not None:
                 entry["ask"] = review_card
         card = _questions_ask(item, cfg, now, halted)

@@ -717,7 +717,8 @@ class StatusTest(Project):
             # A review with a reason nobody knows: code's own headline, and no promise.
             "ask": {"headline": "This item needs your decision before the factory goes on.",
                     "proposes": None, "why": None, "accept": None, "notes": [],
-                    "offerAccept": True, "removeOnly": False}})])
+                    "offerAccept": True, "removeOnly": False,
+                    "target": None}})])
         self.assertEqual(sorted(board["groom"][0]), [
             "attempts", "id", "lastError", "name", "parkedFrom", "parkedReason", "priority",
             "stageSince"])

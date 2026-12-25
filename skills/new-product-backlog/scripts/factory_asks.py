@@ -1271,11 +1271,22 @@ CARD_NOTES = {
                 "or remove it.",
     "no-target": "The factory did not say which other item this repeats. Send it back or remove "
                  "it.",
+    "target-gone": "{target} is not in the backlog. Send this item back to be looked at "
+                   "again, or remove it.",
+    "target-closed": "{target}{name} is {status}: it is no longer open. Send this item "
+                     "back to be looked at again, or remove it.",
     "nothing": "There is nothing to accept for {id} yet. Send it back or remove it.",
     "no-plan": "The factory has not yet worked out how to build {id}. Send it back or remove it.",
 }
 """What a card says beside its headline: the flag a split or a repeat passes
 on, and each case code can see on the row in which Accept is refused."""
+
+CARD_TARGET = "Merges into {target}{name} ({status})."
+"""What a repeat's card says of the open item it repeats."""
+
+OPEN_STATUSES = ("new", "pending")
+"""The statuses of a target on which factory_intake._merge goes through (a
+test keeps the two equal, because this module imports no other)."""
 
 CLOSED = ("shipped", "discarded")
 """The statuses on which factory_intake.review refuses every action but
@@ -1318,7 +1329,15 @@ def _usable_parts(parts) -> bool:
                     and "\n" not in part["name"] for part in parts))
 
 
-def _refused(item, reason, verdict, stale):
+def _target_marks(marks, target) -> dict:
+    """`marks` with {name} and {status} of a repeat's target, as the caller
+    found it."""
+    name = _start(store.one_line(target.get("name"), core.PATH_MAX), NAME_SHOWN)
+    return dict(marks, name=" " + name if name else "",
+                status=store.one_line(target["status"], ID_SHOWN))
+
+
+def _refused(item, reason, verdict, stale, target):
     """The key of CARD_NOTES that says why an Accept with the suggested
     changes is refused now, or None. In the order factory_intake.review,
     _accept, _split and _merge refuse in. A reason the card knows that names
@@ -1343,7 +1362,11 @@ def _refused(item, reason, verdict, stale):
             return "no-basis"
         return "changed" if stale == "the item changed" else None
     if verdict == "merge":
-        return "no-target" if _marks(obj, item.get("id"))["target"] == "another item" else None
+        if _marks(obj, item.get("id"))["target"] == "another item":
+            return "no-target"
+        if target is False:
+            return "target-gone"
+        return "target-closed" if target and target["status"] not in OPEN_STATUSES else None
     if verdict in ("done", "retire"):
         return None
     if not isinstance(obj.get("triage"), dict):
@@ -1361,10 +1384,10 @@ def _refused(item, reason, verdict, stale):
     return "changed-text" if stale == "the item changed" else None
 
 
-def card(item, plan=None, stale=None):
+def card(item, plan=None, stale=None, target=None):
     """The words of an item's review card, or None when its row has no
     review record: {"headline", "proposes", "why", "accept", "notes",
-    "offerAccept", "removeOnly"}.
+    "offerAccept", "removeOnly", "target"}.
 
     `headline` is code's, from the first of the card's reasons in
     CARD_ORDER. `proposes` and `why` are what the groom wrote, and only
@@ -1379,13 +1402,18 @@ def card(item, plan=None, stale=None):
     `accept` is a sentence; where only the suggested name or description is
     refused, since Accept without the suggested changes goes through; and
     where no reason of the card is known to this release, since the server
-    then decides. `removeOnly`: the item is closed, and the server takes no
-    action on it but remove.
+    then decides, unless the card itself says why Accept is refused.
+    `removeOnly`: the item is closed, and the server takes no action on it
+    but remove.
+
+    `target` is what the caller found in the backlog for the item a repeat
+    names: {"id", "name", "status"}, False when the backlog holds no such
+    item, or None when nobody looked, and then nothing is said or decided of
+    it. A target that is gone or not open refuses the Accept, as
+    factory_intake._merge does. The key `target` names an open one.
 
     Pure and cheap (the tab asks for it on every refresh); never raises,
-    because a row can arrive with a pull. A repeat whose target has since
-    been closed cannot be seen here: the backlog is not at hand, and the
-    page says it from the items it holds."""
+    because a row can arrive with a pull."""
     obj = _obj(item)
     review = obj.get("review")
     if not isinstance(review, dict):
@@ -1401,7 +1429,11 @@ def card(item, plan=None, stale=None):
         kept = kept_groom(groom.get("ask"))[0] or {}
     notes = [_said(CARDS[other]["headline"], marks) for other in reasons[1:]
              if other != "triage-report"]
-    refused = _refused(item, reason, verdict, stale)
+    # Anything else is as good as not looked.
+    if target is not False and not (isinstance(target, dict)
+                                    and isinstance(target.get("status"), str)):
+        target = None
+    refused = _refused(item, reason, verdict, stale, target)
     flag = _rec(plan, "door")
     # That a flag is passed on is said only of an Accept that can happen; that
     # it cannot be, also beside another reason, but not where "Send it back" is
@@ -1418,18 +1450,24 @@ def card(item, plan=None, stale=None):
         notes.append(_said(CARD_NOTES[name], marks, cause))
     if refused == "closed":
         marks = dict(marks, status=item["status"])
+    elif refused == "target-closed":
+        marks = _target_marks(marks, target)
     if refused is not None:
         notes.append(_said(CARD_NOTES[refused], marks))
     can = refused is None and not plan.get("refusal")
     accept = CARDS[reason]["accept"] if reason else None
     # A rewrite alone is refused: the same button works without the changes.
     without = refused == "changed-text" or (refused == "no-basis" and verdict in ("stands", "revise"))
-    offer = (refused != "closed" and not plan.get("refusal")
-             and (reason is None or without or (can and accept is not None)))
+    offer = not plan.get("refusal") and (without or (can and (reason is None or accept is not None)))
+    merges = None
+    if target and verdict == "merge" and refused != "closed" and target["status"] in OPEN_STATUSES \
+            and marks["target"] != "another item":
+        merges = _said(CARD_TARGET, _target_marks(marks, target))
     return {"headline": _said(CARDS[reason]["headline"], marks) if reason else CARD_UNKNOWN,
             "proposes": kept.get("proposes"), "why": kept.get("why"),
             "accept": _said(accept, marks) if accept and can else None,
-            "notes": notes, "offerAccept": offer, "removeOnly": refused == "closed"}
+            "notes": notes, "offerAccept": offer, "removeOnly": refused == "closed",
+            "target": merges}
 
 
 # ------------------------------------------------------------ the alerts ----

@@ -843,6 +843,8 @@ These decide what the spec's Part 2 leaves open, and override it where they diff
     | `changed-text` | a new name or description for an item that changed since | {id} has changed since the factory looked at it, so the suggested name or description cannot replace what is there now. Accept it without the changes, have it looked at again, or remove it. |
     | `no-basis` | a split, or a new name or description, with no record of what the groom read | The factory kept no record of what {id} said when it looked at it. Send it back or remove it. |
     | `no-target` | a repeat with no other item named | The factory did not say which other item this repeats. Send it back or remove it. |
+    | `target-gone` | a repeat of an item the backlog no longer holds | {target} is not in the backlog. Send this item back to be looked at again, or remove it. |
+    | `target-closed` | a repeat of an item that is no longer open | {target}{name} is {status}: it is no longer open. Send this item back to be looked at again, or remove it. |
     | `nothing` | nothing to accept yet | There is nothing to accept for {id} yet. Send it back or remove it. |
     | `no-plan` | no plan for building it yet | The factory has not yet worked out how to build {id}. Send it back or remove it. |
 
@@ -1047,12 +1049,14 @@ These decide what the spec's Part 2 leaves open, and override it where they diff
     `offerAccept` is true when `accept` is a sentence; when Accept goes through only with
     "Without the suggested changes" ticked (`changed-text`, or `no-basis` on a new name or
     description), where `accept` is `None` and a note says why; and when none of the card's
-    reasons is known to this release. It is never true for a closed item, or for a split
-    or a repeat whose flag cannot be passed on. `removeOnly` is true for an item already shipped or
+    reasons is known to this release and the card says of no refusal. It is never true for a
+    closed item, or for a split or a repeat whose flag cannot be passed on. `removeOnly` is true for an item already shipped or
     discarded, whose card offers Remove alone. The page reads those two and holds no list
     of its own; without a boolean `offerAccept` (an older server) it goes by `accept` being
-    a sentence. It adds one check, about another item: a repeat whose target is gone or
-    closed has no Accept (item 36).
+    a sentence. A repeat whose target is gone or closed has no Accept either, and the server
+    says so (`target-gone`, `target-closed`); an open target is named in the card's key
+    `target` ("Merges into BL-004 <name> (<status>)."), from what `factory.status` hands
+    `asks.card`.
 35. **The page's words around a card** are everyday words too. On a review card: "If you
     accept" (right after the card's opening, above the changes), "What Accept would write"
     (over the changes, or "What the factory suggests" when no "If you accept" is shown), "How the factory rated it (0 to 2)", "Look at it
@@ -1070,9 +1074,6 @@ These decide what the spec's Part 2 leaves open, and override it where they diff
     The health area is labelled "Paused" for a hold and "Changes are not saved to git" for
     a refused commit, and the parked items stand under "Stopped".
 36. **Sentences the page adds by itself**, beside the server's:
-    - a repeat whose target was closed or deleted since: "<id> is not in the backlog: send
-      this item back to be looked at again, or remove it.", or "<id> <name> is <status>: it
-      is no longer open. Send this item back to be looked at again, or remove it.";
     - a flag on a card with a choice of how it goes on: "This was flagged as possibly hard
       to undo (<cause>), so the factory will not merge it by itself.";
     - both stops at once: "Every factory on this computer is stopped too (by <who>). Resume
@@ -1246,3 +1247,11 @@ These override the text above them.
    changes, the evidence and the scores. Why: the sentence says "The changes below", and it
    was drawn under them. The list of changes is headed "What the factory suggests" when
    they cannot be applied.
+10. **A repeat's target is the server's to judge.** `asks.card` takes a fourth argument,
+    `target`: the id, name and status `factory.status` found in the backlog it loaded, False
+    when there is no such item, None when nobody looked. A target that is gone or not open
+    refuses the Accept, as the accept does, with the note `target-gone` or `target-closed`;
+    an open one is named in the card's key `target`. The page draws that sentence and reads
+    nothing of its own list of items for a card. Why: that list is not loaded again by the
+    30 second refresh, so a target added or shipped from the command line gave a false
+    sentence and a wrong button.

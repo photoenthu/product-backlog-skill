@@ -2023,6 +2023,29 @@ class CardWordsTest(Review):
                          ("discarded", [self.c]))
         self.assertIn(f"Also covers {m}", self.item(self.c)["notes"])
 
+    def test_a_repeat_is_offered_only_where_its_target_is_open(self):
+        self.assertEqual(asks.OPEN_STATUSES, intake.OPEN_STATUSES)
+        gone, done, still = self.add("Gone"), self.add("Done"), self.add("Still open")
+        merges = [self.one_click("merge", {"duplicateOf": t}) for t in (gone, done, still)]
+        data = self.data()
+        data["items"] = [i for i in data["items"] if i["id"] != gone]
+        core.save(self.path, data)
+        self.close(done, "shipped")
+        way = " Send this item back to be looked at again, or remove it."
+        for item_id, note in ((merges[0], f"{gone} is not in the backlog."),
+                              (merges[1], f"{done} Done is shipped: it is no longer open.")):
+            said = self.card(item_id)
+            self.assertEqual((said["offerAccept"], said["accept"], said["target"]),
+                             (False, None, None))
+            self.assertEqual(said["notes"][-1], note + way)
+            with self.assertRaises(core.BacklogError):
+                self.review(item_id, "accept")
+        said = self.card(merges[2])
+        self.assertEqual((said["offerAccept"], said["target"]),
+                         (True, f"Merges into {still} Still open (new)."))
+        self.review(merges[2], "accept")
+        self.assertEqual(self.item(merges[2])["status"], "discarded")
+
     def test_a_card_that_offers_no_accept_is_refused_when_accepted(self):
         door = {"name": "ledger", "matched": 'word "journal" in the description'}
         stale = self.one_click("split", {"parts": copy.deepcopy(PARTS)})
@@ -2069,10 +2092,13 @@ class CardWordsTest(Review):
                 self.assertIs(said["removeOnly"], item_id in (retired, shipped))
                 with self.assertRaises(core.BacklogError):
                     self.review(item_id, "accept")
-                # No button: the server refuses it without the changes too.
+                # No button: the server refuses it without the changes too. A split
+                # or a repeat takes no route, as the page sends none.
                 if not said["offerAccept"]:
+                    verdict = self.item(item_id)["factory"]["groom"]["verdict"]
+                    route = {} if verdict in intake.ONE_CLICK else {"route": "operator-merges"}
                     with self.assertRaises(core.BacklogError):
-                        self.review(item_id, "accept", groom=False, route="operator-merges")
+                        self.review(item_id, "accept", groom=False, **route)
         # The ones with a button: accepted without the suggested changes.
         self.review(rewrite, "accept", groom=False, route="operator-merges")
         self.assertEqual(self.item(rewrite)["description"], "Changed by hand.")

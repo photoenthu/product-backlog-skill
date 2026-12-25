@@ -32,7 +32,6 @@ const fxDraftAfterToggle = extract("fxDraftAfterToggle");
 const fxBudgetRows = extract("fxBudgetRows");
 const fxHoldResumable = extract("fxHoldResumable");
 const fxReviewCard = extract("fxReviewCard");
-const fxMergeTarget = extract("fxMergeTarget");
 const fxSettledText = extract("fxSettledText");
 const fxReadyRows = extract("fxReadyRows");
 const fxStaleRows = extract("fxStaleRows");
@@ -104,7 +103,7 @@ for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBack
                     "dxCards", "dxDeadlineText", "dxAskLines", "dxCount", "dxShareText", "dxPrecedentRows",
                     "dxDecideBody", "fxResumeNotice", "fxTelegramLines", "fxPullRows", "fxAskLines", "fxMainText",
                     "fxBlockedCard", "fxCountsText", "fxNotNowLines", "fxMergeErrorText",
-                    "fxEditorText", "fxAwayPullText", "fxBuildText", "fxInstructionsText", "deleteNotice", "fxMergeTarget", "fxSettledText"]) {
+                    "fxEditorText", "fxAwayPullText", "fxBuildText", "fxInstructionsText", "deleteNotice", "fxSettledText"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
   assert.ok(
     occurrences >= 2,
@@ -1028,23 +1027,14 @@ const changedSplit = fxReviewCard(reviewEntry({ id: "BL-008", triage: undefined,
   ask: ruled(false, false), groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: five.slice(0, 2) } } }));
 assert.equal(changedSplit.actions.accept, false);
 assert.equal(changedSplit.actions.groomAgain, true);
-// The merge card names its target for the DOM code, which looks it up in the page's items.
-assert.equal(merge.mergeTarget, "BL-002");
-assert.equal(split.mergeTarget, null);
-
-/* ---------- fxMergeTarget: the merge card's target, from the page's items ---------- */
-const items = [{ id: "BL-002", name: "Export every report", status: "pending" },
-               { id: "BL-003", name: "Old export", status: "discarded" },
-               { id: "BL-004", name: "Shipped export", status: "shipped" }];
-assert.deepEqual(fxMergeTarget("BL-002", items), { open: true, text: "Merges into BL-002 Export every report (pending)." });
-assert.deepEqual(fxMergeTarget("BL-003", items), { open: false,
-  text: "BL-003 Old export is discarded: it is no longer open. Send this item back to be looked at again, or remove it." });
-assert.deepEqual(fxMergeTarget("BL-004", items).open, false);
-assert.deepEqual(fxMergeTarget("BL-009", items), { open: false,
-  text: "BL-009 is not in the backlog: send this item back to be looked at again, or remove it." });
-assert.deepEqual(fxMergeTarget("BL-009", null).open, false);
-assert.equal(fxMergeTarget("BL-002", [{ id: "BL-002", name: IMG, status: "new" }]).text,
-  "Merges into BL-002 " + IMG + " (new).");                // text only: the DOM puts it in textContent
+// A repeat's target is the server's sentence, carried through as it is.
+const named = "Merges into BL-002 " + IMG + " (new).";
+assert.equal(buttons({ headline: "H", target: named }) && fxReviewCard(reviewEntry({ ask: { target: named } })).target,
+  named);                                                  // text only: the DOM puts it in textContent
+for (const none of [undefined, null, "", 7, { a: 1 }]) {
+  assert.equal(fxReviewCard(reviewEntry({ ask: { headline: "H", target: none } })).target, null, String(none));
+}
+assert.equal("mergeTarget" in merge, false);
 
 /* ---------- fxSettledText: what the card says after its action ---------- */
 assert.equal(fxSettledText({ item: "BL-015", action: "accept", split: ["BL-033", "BL-034"] }, "BL-015"),

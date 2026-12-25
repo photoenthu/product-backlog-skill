@@ -1729,16 +1729,21 @@ auditor).
   the words. `offerAccept` is true when `accept` is a sentence; when Accept goes through only
   "Without the suggested changes" (a new name or description on an item that changed since,
   or on a groom record with no basis), where `accept` is null and a note says why; and when
-  none of the card's reasons is known to this release, since the server then decides. It is
-  false in every case for a closed item and for a split or repeat whose flag cannot be
-  passed on.
+  none of the card's reasons is known to this release, since the server then decides, unless
+  the card itself says why Accept is refused. It is false in every case for a closed item and
+  for a split or repeat whose flag cannot be passed on.
   `removeOnly` is true for an item already shipped or discarded: no Accept, no "Send back",
   no "Look at it again". `fxReviewCard` reads only those two for a card's buttons and holds
   no list of its own (`CardWordsTabTest`); without a boolean `offerAccept` (an older server)
-  it falls back to `accept` being a sentence. The one check the page adds is about another
-  item: a repeat whose target is gone or closed has no Accept (`fxMergeTarget`). Why: the
-  page's item list is not reloaded by the 30 second refresh, so an item shipped from the
-  command line kept a live Accept beside "there is nothing to accept".
+  it falls back to `accept` being a sentence.
+- **A repeat's target is the server's to judge too.** `factory.status` looks it up in the
+  backlog it has loaded (`_repeat_target`) and hands it to `asks.card` as `target`: its id,
+  name and status, False when the backlog holds none, None when nobody looked. A target that
+  is gone or not open (`asks.OPEN_STATUSES`, which a test keeps equal to the accept's) has no
+  Accept and the note `target-gone` or `target-closed`; an open one is named in the card's
+  key `target`. The page reads nothing of its own list for a card. Why: that list is not
+  reloaded by the 30 second refresh, so an item added, shipped or closed from the command
+  line gave a false sentence and a wrong button.
 - **"If you accept" and its sentence stand above the changes**, right after the headline and
   the groom's two sentences, before the evidence and the scores: the sentence says "The
   changes below". The list of changes is headed "What the factory suggests" when no such
