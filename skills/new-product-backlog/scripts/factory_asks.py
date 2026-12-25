@@ -1,6 +1,6 @@
 # skills/new-product-backlog/scripts/factory_asks.py
-"""The words of the factory's asks: what the operator of a pull request is
-told, and in which order.
+"""The words of the factory's asks: what the operator is told about a pull
+request and about the questions of an item, and in which order.
 
 A concern is one fact about a pull request its reader may need. `concerns`
 finds the ones a row shows before the review (they are handed to it),
@@ -737,6 +737,41 @@ def kept(ask, keys) -> tuple:
     if after:
         found["after"] = after
     return found or None, dropped
+
+
+ENTRY_PARTS = ("detail", "says", "notice")
+"""What a questions run may write on an entry beside its question and answer:
+the exact technical meaning, what an assumption says in everyday words, and
+who would notice it (core.NOTICES)."""
+
+
+def kept_entry(entry) -> tuple:
+    """(the entry of a questions run as it is stored, the names of the parts
+    left out, in the order of ENTRY_PARTS). A copy of the entry without each
+    part core would refuse (core._validate_entry); every other key is as it
+    was. As for `kept`: the run passed and was paid for, so a text over its
+    limit costs that text and not the run, and nothing is cut to fit. What
+    is not an object is returned as it is. Never raises."""
+    if not isinstance(entry, dict):
+        return entry, []
+    good = {"detail": lambda text: _plain(text, core.DETAIL_MAX),
+            "says": lambda text: _plain(text, core.SAYS_MAX),
+            "notice": lambda value: value in core.NOTICES}
+    dropped = [part for part in ENTRY_PARTS if part in entry and not good[part](entry[part])]
+    return {key: value for key, value in entry.items() if key not in dropped}, dropped
+
+
+def kept_groom(ask) -> tuple:
+    """(what is stored of the `ask` a groom returned, or None when nothing
+    is, how many parts were left out): `proposes` and `why`, each when core
+    would accept it (core._validate_groom_ask). An unknown key is a part left
+    out, and so is an `ask` that is not an object. Never raises."""
+    if not isinstance(ask, dict):
+        return None, 1
+    limits = {"proposes": core.GROOM_PROPOSES_MAX, "why": core.GROOM_WHY_MAX}
+    found = {key: ask[key] for key, most in limits.items()
+             if key in ask and _plain(ask[key], most)}
+    return found or None, len(ask) - len(found)
 
 
 # ----------------------------------------------------------- what is shown ----

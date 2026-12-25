@@ -1,5 +1,6 @@
 """factory_asks: the concerns of a pull request, the ready-made sentences,
-what is kept of the ask a review wrote, and the ask as it is shown."""
+what is kept of what a review, a questions run or a groom wrote, and the ask
+as it is shown."""
 import copy
 import json
 import os
@@ -734,6 +735,112 @@ class KeptTest(unittest.TestCase):
             self.assertGreaterEqual(dropped, 0)
             if found is not None:
                 self.assertEqual(core._validate_ask(found, "ask"), [])
+
+
+NOT_PLAIN_LINES = ("", "  ", "two\nlines", "a\tb", "a\u202eb", "\ud800", "```", "\u200d", "...",
+                   None, 5, True, [], ["a"], {})
+
+
+class KeptEntryTest(unittest.TestCase):
+    ENTRY = {"id": "E1", "question": "Who sees it?", "kind": "assumption", "answer": "Admins.",
+             "irreversible": False}
+    PARTS = {"detail": "Is `GET /export` behind `require_admin`?",
+             "says": "Only admins see the export.", "notice": "user"}
+
+    def test_an_entry_with_good_parts_is_kept_whole(self):
+        entry = dict(self.ENTRY, **self.PARTS)
+        given = copy.deepcopy(entry)
+        found, dropped = asks.kept_entry(entry)
+        self.assertEqual((found, dropped), (given, []))
+        self.assertIsNot(found, entry)
+        self.assertEqual(entry, given)                      # nothing given is changed
+        self.assertEqual(asks.kept_entry(self.ENTRY), (self.ENTRY, []))
+        self.assertEqual(asks.ENTRY_PARTS, ("detail", "says", "notice"))
+
+    def test_a_part_at_its_limit_is_kept_and_one_past_is_left_out(self):
+        for part, most in (("detail", 400), ("says", 160)):
+            with self.subTest(part=part):
+                full = dict(self.ENTRY, **{part: "x" * most})
+                self.assertEqual(asks.kept_entry(full), (full, []))
+                self.assertEqual(asks.kept_entry(dict(full, **{part: "x" * (most + 1)})),
+                                 (self.ENTRY, [part]))
+
+    def test_a_part_that_is_not_plain_is_left_out_alone(self):
+        whole = dict(self.ENTRY, **self.PARTS)
+        for part in ("detail", "says"):
+            for bad in NOT_PLAIN_LINES:
+                with self.subTest(part=part, bad=ascii(bad)):
+                    found, dropped = asks.kept_entry(dict(whole, **{part: bad}))
+                    self.assertEqual(dropped, [part])
+                    self.assertEqual(found, {k: v for k, v in whole.items() if k != part})
+
+    def test_only_the_two_values_of_notice_are_kept(self):
+        for value in core.NOTICES:
+            entry = dict(self.ENTRY, notice=value)
+            self.assertEqual(asks.kept_entry(entry), (entry, []))
+        for bad in ("", "User", "user ", "operator", None, 5, True, ["user"], {"user": 1}):
+            with self.subTest(bad=bad):
+                self.assertEqual(asks.kept_entry(dict(self.ENTRY, notice=bad)),
+                                 (self.ENTRY, ["notice"]))
+
+    def test_the_names_left_out_are_in_the_order_of_the_parts(self):
+        bad = {"notice": 1, "says": 1, "id": "E1", "detail": 1}
+        self.assertEqual(asks.kept_entry(bad), ({"id": "E1"}, ["detail", "says", "notice"]))
+
+    def test_what_is_not_an_entry_is_returned_as_it_is(self):
+        for value in (None, [], "x", 5, ["detail"]):
+            self.assertEqual(asks.kept_entry(value), (value, []))
+
+    def test_core_accepts_whatever_is_kept(self):
+        for value in (*WRONG, *NOT_PLAIN_LINES, "x", "x" * 161, "x" * 401, "user"):
+            entry = {"id": "E1", "question": "Q?", "kind": "open",
+                     **dict.fromkeys(asks.ENTRY_PARTS, value)}
+            with self.subTest(value=ascii(value)[:40]):
+                self.assertEqual(core._validate_entry(asks.kept_entry(entry)[0], "e"), [])
+
+
+class KeptGroomTest(unittest.TestCase):
+    ASK = {"proposes": "Close it: the export is already there.", "why": "It came in May."}
+
+    def test_a_well_formed_ask_is_kept_whole(self):
+        given = copy.deepcopy(self.ASK)
+        self.assertEqual(asks.kept_groom(self.ASK), (given, 0))
+        self.assertEqual(self.ASK, given)
+        for key in given:
+            self.assertEqual(asks.kept_groom({key: given[key]}), ({key: given[key]}, 0))
+
+    def test_a_text_at_its_limit_is_kept_and_one_past_is_left_out(self):
+        for key, most, other in (("proposes", 160, "why"), ("why", 300, "proposes")):
+            with self.subTest(key=key):
+                full = dict(self.ASK, **{key: "x" * most})
+                self.assertEqual(asks.kept_groom(full), (full, 0))
+                self.assertEqual(asks.kept_groom(dict(full, **{key: "x" * (most + 1)})),
+                                 ({other: self.ASK[other]}, 1))
+
+    def test_a_text_that_is_not_plain_is_left_out_alone(self):
+        for bad in NOT_PLAIN_LINES:
+            with self.subTest(bad=ascii(bad)):
+                self.assertEqual(asks.kept_groom(dict(self.ASK, why=bad)),
+                                 ({"proposes": self.ASK["proposes"]}, 1))
+                self.assertEqual(asks.kept_groom({"proposes": bad, "why": bad}), (None, 2))
+
+    def test_every_unknown_key_counts_and_is_not_kept(self):
+        self.assertEqual(asks.kept_groom({**self.ASK, "more": "x", 5: "y"}), (self.ASK, 2))
+        self.assertEqual(asks.kept_groom({"more": "x"}), (None, 1))
+
+    def test_nothing_to_keep(self):
+        self.assertEqual(asks.kept_groom({}), (None, 0))
+        for value in (None, [], "text", 5, True):
+            self.assertEqual(asks.kept_groom(value), (None, 1))
+
+    def test_core_accepts_whatever_is_kept(self):
+        for value in (*WRONG, *NOT_PLAIN_LINES, "x", "x" * 161, "x" * 301):
+            for ask in (value, {"proposes": value, "why": value}):
+                with self.subTest(ask=ascii(ask)[:60]):
+                    found, dropped = asks.kept_groom(ask)
+                    self.assertGreaterEqual(dropped, 0)
+                    if found is not None:
+                        self.assertEqual(core._validate_groom_ask(found, "ask"), [])
 
 
 class PullAskTest(unittest.TestCase):
