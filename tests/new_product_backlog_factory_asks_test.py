@@ -1424,5 +1424,245 @@ class DecisionLinesTest(unittest.TestCase):
             self.assertEqual(asks.decision_lines(card), [])
 
 
+# ------------------------------------------------------------ the review card ----
+
+PARTS = [{"name": "Export as CSV", "description": "One button."},
+         {"name": "Export as PDF", "description": "Another button."}]
+PASSED_ON = {"door": {"name": "deploy", "matched": WHY}, "sentences": ["s"], "refusal": None}
+REFUSED = {"door": {"name": "deploy", "matched": WHY}, "sentences": [], "refusal": "no"}
+VERDICTS = {"groom-report": "stands", "groom-pending": "revise", "groom-done": "done",
+            "groom-retire": "retire", "groom-split": "split", "groom-merge": "merge"}
+
+
+def waiting(*reasons, verdict=None, pending=None, triage=True, ask=None, **more) -> dict:
+    """A row whose review card waits for `reasons`, whole enough to be accepted."""
+    verdict = verdict or VERDICTS.get(reasons[0] if reasons else None, "stands")
+    if pending is None:
+        pending = {"split": {"parts": copy.deepcopy(PARTS)},
+                   "merge": {"duplicateOf": "BL-004"}}.get(verdict, {})
+    groom = {"verdict": verdict, "summary": "A reason.", "pending": pending,
+             "basis": {"item": "x"}}
+    if ask is not None:
+        groom["ask"] = ask
+    obj = {"stage": "decide", "review": {"since": "2026-12-20T10:00:00Z",
+                                         "reasons": list(reasons)}, "groom": groom}
+    if triage:
+        obj["triage"] = {"route": "operator-merges"}
+    return {"id": "BL-012", "name": "Export", "description": "Export it.",
+            "factory": {**obj, **more}}
+
+
+CARD_SAID = {
+    "groom-report": ("The factory suggests changes to this item and has not made them",
+                     "The changes below are made to BL-012, and it goes on to be built the way "
+                     "you choose."),
+    "groom-pending": ("The factory suggests changes to this item that need your go-ahead",
+                      "The changes below are made to BL-012, and it goes on to be built the way "
+                      "you choose."),
+    "groom-done": ("The factory thinks this is already built",
+                   "BL-012 is closed as already done. Nothing is built."),
+    "groom-retire": ("The factory suggests dropping this item",
+                     "BL-012 is closed. Nothing is built."),
+    "groom-split": ("The factory suggests splitting this into 2 items",
+                    "BL-012 is closed and 2 new items take its place, with its priority and what "
+                    "it depends on."),
+    "groom-merge": ("The factory thinks this repeats BL-004",
+                    "BL-012 is closed and noted on BL-004. Items that depend on BL-012 will "
+                    "depend on BL-004."),
+    "triage-report": ("The factory has looked at this item and waits for your go-ahead",
+                      "BL-012 goes on to be built the way you choose below."),
+    "triage-not-evaluated": ("The factory could not work out how to handle this item",
+                             "BL-012 goes on to be built the way you choose below."),
+    "triage-send-back": ("The factory thinks this item is not ready to be built yet",
+                         "BL-012 goes on to be built anyway, the way you choose below."),
+    "triage-sent-back-again": ("The factory still thinks this item is not ready to be built",
+                               "BL-012 goes on to be built anyway, the way you choose below."),
+    "too-many-questions": ("This item is too open to build: it would need more than five answers "
+                           "from you", None),
+    "build-blocked": ("Building this stopped on a question the factory could not settle", None),
+}
+
+
+class CardTest(unittest.TestCase):
+    KEYS = {"headline", "proposes", "why", "accept", "notes"}
+
+    def sound(self, text):
+        self.assertTrue(core.is_plain_line(text, asks.CARD_LINE_MAX), (len(text), text))
+        self.assertEqual(factory_words(text), [], text)
+        self.assertNotRegex(text, r"[{}]|\s\s|\.\.\.\.|None|^[a-z]")
+
+    def test_every_card_word_for_word(self):
+        self.assertEqual(set(CARD_SAID), set(asks.CARDS))
+        for reason, (headline, accept) in CARD_SAID.items():
+            with self.subTest(reason=reason):
+                found = asks.card(waiting(reason))
+                self.assertEqual(set(found), self.KEYS)
+                self.assertEqual((found["headline"], found["accept"]), (headline, accept))
+                self.assertEqual((found["proposes"], found["why"]), (None, None))
+
+    def test_the_words_hold_the_numbers_the_code_holds(self):
+        self.assertEqual(core.ASK_MAX, 5)           # "more than five answers"
+        self.assertEqual(set(asks.CARD_ORDER), set(asks.CARDS))
+        self.assertEqual(len(asks.CARD_ORDER), len(asks.CARDS))
+
+    def test_only_the_two_that_accept_always_refuses_have_no_sentence(self):
+        self.assertEqual([r for r in asks.CARD_ORDER if asks.CARDS[r]["accept"] is None],
+                         ["too-many-questions", "build-blocked"])
+        self.assertEqual(asks.card(waiting("too-many-questions"))["notes"],
+                         ["Send it back with a note that makes it specific, or remove it."])
+        self.assertEqual(asks.card(waiting("build-blocked"))["notes"],
+                         ["Send it back with a note that answers the question, or remove it."])
+
+    def test_a_row_with_no_review_has_no_card(self):
+        self.assertIsNone(asks.card(row()))
+        for item in (None, 5, {}, {"factory": None}, {"factory": {"review": "x"}}):
+            self.assertIsNone(asks.card(item))
+
+    def test_a_reason_nobody_knows_gets_the_general_headline(self):
+        for reasons in ([], ["new-reason"], [None, 7, []]):
+            found = asks.card(waiting(*reasons))
+            self.assertEqual((found["headline"], found["accept"]),
+                             ("This item needs your decision before the factory goes on.", None))
+
+    def test_the_first_reason_in_the_order_is_the_headline_and_the_others_are_notes(self):
+        for n, first in enumerate(asks.CARD_ORDER):
+            for second in asks.CARD_ORDER[n + 1:]:
+                with self.subTest(first=first, second=second):
+                    # Whatever the order on the row.
+                    found = asks.card(waiting(second, first, verdict=VERDICTS.get(first)))
+                    self.assertEqual(found["headline"], CARD_SAID[first][0])
+                    # That the card waits is no news beside another reason.
+                    self.assertEqual(asks.CARDS[second]["headline"].partition("{")[0]
+                                     in " ".join(found["notes"]), second != "triage-report")
+
+    def test_suggested_changes_are_named_before_anything_about_building_it(self):
+        # Accept makes the changes: the sentence of the headline's reason must say so.
+        for reason in ("triage-not-evaluated", "triage-send-back", "triage-sent-back-again",
+                       "triage-report"):
+            for changes in ("groom-report", "groom-pending"):
+                self.assertIn("The changes below are made",
+                              asks.card(waiting(changes, reason))["accept"])
+
+    def test_the_grooms_words_stand_only_under_its_own_verdict(self):
+        ask = {"proposes": "Drop it.", "why": "Nobody uses it any more."}
+        for reason in asks.CARD_ORDER:
+            with self.subTest(reason=reason):
+                found = asks.card(waiting(reason, ask=ask))
+                said = (found["proposes"], found["why"])
+                self.assertEqual(said, ("Drop it.", "Nobody uses it any more.")
+                                 if reason.startswith("groom-") else (None, None))
+        one = asks.card(waiting("groom-retire", ask={"proposes": "Drop it.", "why": "a\nb"}))
+        self.assertEqual((one["proposes"], one["why"]), ("Drop it.", None))
+
+    def test_a_flag_is_passed_on(self):
+        cause = '(the word "publish" in the notes)'
+        self.assertEqual(asks.card(waiting("groom-split"), PASSED_ON)["notes"], [
+            f"This work was flagged as possibly hard to undo {cause}. Each new item carries a "
+            "note of that flag."])
+        self.assertEqual(asks.card(waiting("groom-merge"), PASSED_ON)["notes"], [
+            f"This work was flagged as possibly hard to undo {cause}. BL-004 gets a note of that "
+            "flag."])
+        for reason in ("groom-split", "groom-merge"):
+            self.assertIsNotNone(asks.card(waiting(reason), PASSED_ON)["accept"])
+        bare = dict(PASSED_ON, door={"name": "deploy", "matched": None})
+        self.assertEqual(asks.card(waiting("groom-split"), bare)["notes"], [
+            "This work was flagged as possibly hard to undo. Each new item carries a note of that "
+            "flag."])
+
+    def test_a_flag_that_cannot_be_passed_on_refuses_the_accept(self):
+        for reason in ("groom-split", "groom-merge"):
+            found = asks.card(waiting(reason), REFUSED)
+            self.assertIsNone(found["accept"])
+            self.assertEqual(found["notes"], [
+                "BL-012 cannot be accepted this way: it was flagged as possibly hard to undo (the "
+                'word "publish" in the notes), and a flag on it cannot be passed on here. Send it '
+                "back or remove it."])
+        # Of two flags one is passed on: the plan names the first, which may be that one.
+        both = dict(REFUSED, sentences=["s"])
+        self.assertIn("possibly hard to undo, and a flag on it",
+                      asks.card(waiting("groom-split"), both)["notes"][0])
+
+    def test_why_an_accept_is_refused(self):
+        cases = [
+            ("The suggested items cannot be used as they are. Send it back or remove it.",
+             waiting("groom-split", pending={"parts": PARTS[:1]}), None),
+            ("The factory kept no record of what BL-012 said when it looked at it. Send it back "
+             "or remove it.",
+             waiting("groom-split", groom={"verdict": "split", "pending": {"parts": PARTS}}),
+             None),
+            ("BL-012 has changed since the factory looked at it. Have it looked at again, or "
+             "remove it.", waiting("groom-split"), "the item changed"),
+            ("The factory did not say which other item this repeats. Send it back or remove it.",
+             waiting("groom-merge", pending={}), None),
+            ("The factory did not say which other item this repeats. Send it back or remove it.",
+             waiting("groom-merge", pending={"duplicateOf": "BL-012"}), None),
+            ("There is nothing to accept for BL-012 yet. Send it back or remove it.",
+             waiting("triage-report", groom=None), None),
+            ("There is nothing to accept for BL-012 yet. Send it back or remove it.",
+             waiting("groom-retire", verdict="stands"), None),
+            ("The factory has not yet worked out how to build BL-012. Send it back or remove it.",
+             waiting("groom-report", triage=False), None),
+            ("BL-012 has changed since the factory looked at it, so the suggested name or "
+             "description cannot replace what is there now. Accept it without the changes, have "
+             "it looked at again, or remove it.",
+             waiting("groom-pending", pending={"changes": {"name": "Other"}}),
+             "the item changed")]
+        for note, item, stale in cases:
+            with self.subTest(note=note):
+                found = asks.card(item, None, stale)
+                self.assertIsNone(found["accept"])
+                self.assertEqual(found["notes"][-1], note)
+
+    def test_a_change_elsewhere_or_with_no_rewrite_refuses_nothing(self):
+        for item, stale in ((waiting("groom-split"), "an adjacent item changed"),
+                            (waiting("groom-merge"), "the item changed"),
+                            (waiting("groom-pending", pending={"changes": {
+                                "addDependencies": ["BL-001"]}}), "the item changed"),
+                            (waiting("groom-pending", pending={"changes": {"name": "Export"}}),
+                             "the item changed")):
+            self.assertIsNotNone(asks.card(item, None, stale)["accept"])
+
+    def test_headlines_without_the_number_or_the_item(self):
+        self.assertEqual(asks.card(waiting("groom-split", pending={}))["headline"],
+                         "The factory suggests splitting this into several items")
+        self.assertEqual(asks.card(waiting("groom-merge", pending={}))["headline"],
+                         "The factory thinks this repeats another item")
+
+    def test_every_text_is_in_the_voice_and_within_its_limit(self):
+        ids = ("BL-012", "BL-" + "9" * 400, None, 5)
+        for reason in asks.CARD_ORDER:
+            for item_id in ids:
+                for plan in (None, PASSED_ON, REFUSED,
+                             dict(PASSED_ON, door={"name": "d", "matched": "path " + P}),
+                             dict(REFUSED, door={"name": "d", "matched": "x" * 900})):
+                    for stale in (None, "the item changed"):
+                        item = dict(waiting(reason), id=item_id)
+                        found = asks.card(item, plan, stale)
+                        for text in [found["headline"], found["accept"], *found["notes"]]:
+                            if text is not None:
+                                self.sound(text)
+        for text in asks.CARD_NOTES.values():
+            self.assertEqual(factory_words(text), [], text)
+
+    def test_rows_and_plans_of_wrong_shapes_raise_nothing(self):
+        for value in WRONG:
+            items = [value, {"factory": value}, {"factory": {"review": value}},
+                     {"factory": {"review": {"reasons": value}}}, dict(waiting(), id=value)]
+            for reason in asks.CARD_ORDER:
+                items += [waiting(reason, groom=value), waiting(reason, triage=value),
+                          waiting(reason, pending=value), waiting(reason, ask=value),
+                          waiting(reason, pending={"parts": value, "duplicateOf": value,
+                                                   "changes": value}),
+                          waiting(reason, groom={"verdict": value, "basis": value})]
+            for item in items:
+                for plan in (None, value, {"door": value, "sentences": value, "refusal": value}):
+                    with self.subTest(item=repr(item)[:90], plan=repr(plan)[:40]):
+                        found = asks.card(item, plan, value)
+                        if found is not None:
+                            self.assertEqual(set(found), self.KEYS)
+                            for text in [found["headline"], *found["notes"]]:
+                                self.sound(text)
+
+
 if __name__ == "__main__":
     unittest.main()

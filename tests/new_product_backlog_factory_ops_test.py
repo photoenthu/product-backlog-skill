@@ -709,7 +709,10 @@ class StatusTest(Project):
         board = factory.status(self.path, NOW)["board"]
         self.assertEqual(board["decide"], [dict(record, **{
             "id": a, "name": "A", "priority": "medium", "stageSince": "s", "attempts": {},
-            "lastError": None, "parkedFrom": None, "parkedReason": None, "stale": None})])
+            "lastError": None, "parkedFrom": None, "parkedReason": None, "stale": None,
+            # A review with a reason nobody knows: code's own headline, and no promise.
+            "ask": {"headline": "This item needs your decision before the factory goes on.",
+                    "proposes": None, "why": None, "accept": None, "notes": []}})])
         self.assertEqual(sorted(board["groom"][0]), [
             "attempts", "id", "lastError", "name", "parkedFrom", "parkedReason", "priority",
             "stageSince"])

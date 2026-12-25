@@ -1127,3 +1127,215 @@ def decision_lines(card, full=False) -> list:
             if full:
                 add("detail", record.get("detail"))
     return out
+
+
+# -------------------------------------------------------- the review card ----
+
+ID_SHOWN = 20                   # characters of an item's id in a sentence
+PARTS_MIN, PARTS_MAX = 2, 5     # what factory_stages asks of a split; a test keeps them equal
+PART_TEXTS = {"name": 200, "description": 2000}     # a part's two texts and their limits, likewise
+
+CARDS = {
+    "groom-report": {
+        "headline": "The factory suggests changes to this item and has not made them",
+        "accept": "The changes below are made to {id}, and it goes on to be built the way you "
+                  "choose."},
+    "groom-pending": {
+        "headline": "The factory suggests changes to this item that need your go-ahead",
+        "accept": "The changes below are made to {id}, and it goes on to be built the way you "
+                  "choose."},
+    "groom-done": {
+        "headline": "The factory thinks this is already built",
+        "accept": "{id} is closed as already done. Nothing is built."},
+    "groom-retire": {
+        "headline": "The factory suggests dropping this item",
+        "accept": "{id} is closed. Nothing is built."},
+    "groom-split": {
+        "headline": "The factory suggests splitting this into {n} items",
+        "accept": "{id} is closed and {n} new items take its place, with its priority and what "
+                  "it depends on."},
+    "groom-merge": {
+        "headline": "The factory thinks this repeats {target}",
+        "accept": "{id} is closed and noted on {target}. Items that depend on {id} will depend "
+                  "on {target}."},
+    "triage-report": {
+        "headline": "The factory has looked at this item and waits for your go-ahead",
+        "accept": "{id} goes on to be built the way you choose below."},
+    "triage-not-evaluated": {
+        "headline": "The factory could not work out how to handle this item",
+        "accept": "{id} goes on to be built the way you choose below."},
+    "triage-send-back": {
+        "headline": "The factory thinks this item is not ready to be built yet",
+        "accept": "{id} goes on to be built anyway, the way you choose below."},
+    "triage-sent-back-again": {
+        "headline": "The factory still thinks this item is not ready to be built",
+        "accept": "{id} goes on to be built anyway, the way you choose below."},
+    "too-many-questions": {
+        "headline": "This item is too open to build: it would need more than five answers from "
+                    "you",
+        "accept": None},
+    "build-blocked": {
+        "headline": "Building this stopped on a question the factory could not settle",
+        "accept": None},
+}
+"""A waiting card's words, one entry per reason a review record can hold. An
+`accept` says what factory_intake._accept does for that reason's verdict,
+and is None where it always refuses. The headline is code's and never the
+model's: Accept acts on the verdict, not on a sentence."""
+
+CARD_ORDER = ("too-many-questions", "build-blocked", "groom-done", "groom-retire", "groom-split",
+              "groom-merge", "groom-report", "groom-pending", "triage-not-evaluated",
+              "triage-sent-back-again", "triage-send-back", "triage-report")
+"""The first of a card's reasons in this order gives the headline and the
+"If you accept" sentence. The two that cannot be accepted come first. Then
+the verdicts that end the item. Then the suggested changes, before anything
+about how to build it: Accept makes those changes, and its sentence must
+say so. `triage-report` is last and never a note, because it says no more
+than that the card waits."""
+
+CARD_UNKNOWN = "This item needs your decision before the factory goes on."
+"""The headline of a card none of whose reasons is known (a row of a later
+release)."""
+
+CARD_NOTES = {
+    "split-flag": "This work was flagged as possibly hard to undo{cause}. Each new item carries a "
+                  "note of that flag.",
+    "merge-flag": "This work was flagged as possibly hard to undo{cause}. {target} gets a note of "
+                  "that flag.",
+    "refused-flag": "{id} cannot be accepted this way: it was flagged as possibly hard to "
+                    "undo{cause}, and a flag on it cannot be passed on here. Send it back or "
+                    "remove it.",
+    "too-many-questions": "Send it back with a note that makes it specific, or remove it.",
+    "build-blocked": "Send it back with a note that answers the question, or remove it.",
+    "parts": "The suggested items cannot be used as they are. Send it back or remove it.",
+    "changed": "{id} has changed since the factory looked at it. Have it looked at again, or "
+               "remove it.",
+    "changed-text": "{id} has changed since the factory looked at it, so the suggested name or "
+                    "description cannot replace what is there now. Accept it without the changes, "
+                    "have it looked at again, or remove it.",
+    "no-basis": "The factory kept no record of what {id} said when it looked at it. Send it back "
+                "or remove it.",
+    "no-target": "The factory did not say which other item this repeats. Send it back or remove "
+                 "it.",
+    "nothing": "There is nothing to accept for {id} yet. Send it back or remove it.",
+    "no-plan": "The factory has not yet worked out how to build {id}. Send it back or remove it.",
+}
+"""What a card says beside its headline: the flag a split or a repeat passes
+on, and each case code can see on the row in which Accept is refused."""
+
+_VERDICT_OF = {"groom-done": "done", "groom-retire": "retire", "groom-split": "split",
+               "groom-merge": "merge"}
+
+
+def _marks(obj, item_id) -> dict:
+    """The marks of the card's sentences that code fills: {id}, {n}, {target}."""
+    pending = _rec(_rec(obj, "groom"), "pending")
+    parts, target = pending.get("parts"), pending.get("duplicateOf")
+    usable = isinstance(parts, list) and PARTS_MIN <= len(parts) <= PARTS_MAX
+    named = (isinstance(target, str) and core.ID_RE.fullmatch(target) and target != item_id)
+    return {"id": _start(store.one_line(item_id, core.PATH_MAX), ID_SHOWN) or "this item",
+            "n": len(parts) if usable else "several",
+            "target": _start(target, ID_SHOWN) if named else "another item"}
+
+
+def _said(template, marks, cause="") -> str:
+    """One text of a card: its marks filled, the cause of a flag fitted to
+    what the rest leaves, the first letter a capital, never over
+    CARD_LINE_MAX."""
+    def fit(room):
+        return f" ({_cause(cause, room - 3)})" if cause and room > 20 else ""
+
+    text = _start(_fill(template, CARD_LINE_MAX, "cause", fit, **marks), CARD_LINE_MAX)
+    return text[:1].upper() + text[1:]
+
+
+def _usable_parts(parts) -> bool:
+    """Whether a split's parts have the shape factory_stages._parts_problems
+    asks for. (Accept refuses one thing more: a part that says nothing
+    outside a planted brief.)"""
+    return (isinstance(parts, list) and PARTS_MIN <= len(parts) <= PARTS_MAX
+            and all(isinstance(part, dict) and set(part) == set(PART_TEXTS)
+                    and all(isinstance(part[key], str) and part[key].strip()
+                            and len(part[key]) <= most for key, most in PART_TEXTS.items())
+                    and "\n" not in part["name"] for part in parts))
+
+
+def _refused(item, reason, verdict, stale):
+    """The key of CARD_NOTES that says why an Accept with the suggested
+    changes is refused now, or None. In the order factory_intake._accept,
+    _split and _merge refuse in."""
+    obj = _obj(item)
+    groom, pending = _rec(obj, "groom"), _rec(_rec(obj, "groom"), "pending")
+    if reason in ("too-many-questions", "build-blocked"):
+        return reason
+    if not groom or verdict not in core.GROOM_VERDICTS \
+            or _VERDICT_OF.get(reason, verdict) != verdict:
+        return "nothing"
+    if verdict == "split":
+        if not _usable_parts(pending.get("parts")):
+            return "parts"
+        if not isinstance(groom.get("basis"), dict):
+            return "no-basis"
+        return "changed" if stale == "the item changed" else None
+    if verdict == "merge":
+        return "no-target" if _marks(obj, item.get("id"))["target"] == "another item" else None
+    if verdict in ("done", "retire"):
+        return None
+    if not isinstance(obj.get("triage"), dict):
+        return "no-plan"
+    changes = _rec(pending, "changes")
+    rewrites = any(isinstance(changes.get(key), str) and changes[key] != item.get(key)
+                   for key in ("name", "description"))
+    return "changed-text" if rewrites and stale == "the item changed" else None
+
+
+def card(item, plan=None, stale=None):
+    """The words of an item's review card, or None when its row has no
+    review record: {"headline", "proposes", "why", "accept", "notes"}.
+
+    `headline` is code's, from the first of the card's reasons in
+    CARD_ORDER. `proposes` and `why` are what the groom wrote, and only
+    under a headline that is about the groom's verdict. `accept` says what
+    happens on Accept, None where it is refused; the last note then says
+    why. `notes`: the headlines of the other reasons, the flag a split or a
+    repeat passes on (`plan`, what factory_intake.one_click_plan gave), why
+    Accept is refused. `stale` is factory_intake.stale's answer for the row.
+
+    Pure and cheap (the tab asks for it on every refresh); never raises,
+    because a row can arrive with a pull. A repeat whose target has since
+    been closed cannot be seen here: the backlog is not at hand, and the
+    page says it from the items it holds."""
+    obj = _obj(item)
+    review = obj.get("review")
+    if not isinstance(review, dict):
+        return None
+    given = review.get("reasons")
+    reasons = [r for r in CARD_ORDER if r in given] if isinstance(given, list) else []
+    reason = reasons[0] if reasons else None
+    marks = _marks(obj, item.get("id"))
+    groom, plan = _rec(obj, "groom"), plan if isinstance(plan, dict) else {}
+    verdict = groom.get("verdict") if isinstance(groom.get("verdict"), str) else None
+    kept = {}
+    if reason and reason.startswith("groom-"):
+        kept = kept_groom(groom.get("ask"))[0] or {}
+    notes = [_said(CARDS[other]["headline"], marks) for other in reasons[1:]
+             if other != "triage-report"]
+    refused = _refused(item, reason, verdict, stale)
+    flag = _rec(plan, "door")
+    if flag and verdict in ("split", "merge") and refused not in ("too-many-questions",
+                                                                  "build-blocked", "nothing"):
+        cause = store.one_line(flag.get("matched"), core.PATH_MAX + 100)
+        name = "refused-flag" if plan.get("refusal") else f"{verdict}-flag"
+        if plan.get("refusal") and plan.get("sentences"):
+            # Of two flags one can be passed on and the other cannot, and the
+            # plan names the first of them: whose cause it is cannot be told.
+            cause = ""
+        notes.append(_said(CARD_NOTES[name], marks, cause))
+    if refused is not None:
+        notes.append(_said(CARD_NOTES[refused], marks))
+    can = refused is None and not plan.get("refusal")
+    accept = CARDS[reason]["accept"] if reason else None
+    return {"headline": _said(CARDS[reason]["headline"], marks) if reason else CARD_UNKNOWN,
+            "proposes": kept.get("proposes"), "why": kept.get("why"),
+            "accept": _said(accept, marks) if accept and can else None,
+            "notes": notes}

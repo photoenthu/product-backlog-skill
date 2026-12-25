@@ -19,6 +19,7 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
 import core  # noqa: E402
 import factory  # noqa: E402
+import factory_asks as asks  # noqa: E402
 import factory_events as events  # noqa: E402
 import factory_intake as intake  # noqa: E402
 import factory_stages as stages  # noqa: E402
@@ -1941,6 +1942,128 @@ BLOCKED = {"at": "2026-12-12T10:00:00Z", "run": "r-build", "outcome": "blocked",
            "model": "opus", "blocked": {"question": "Which export library?",
                                         "tried": "Read the code; both are used."}}
 ALL_TWOS = {k: 2 for k in SCORES}
+
+
+class CardWordsTest(Review):
+    """What a card says of Accept is what Accept does: each card is built as
+    the status builds it, and then accepted."""
+
+    def card(self, item_id):
+        for entries in factory.status(self.path, NOW)["board"].values():
+            for entry in entries:
+                if entry["id"] == item_id:
+                    return entry.get("ask")
+
+    def test_the_status_sends_a_card_only_where_a_review_waits(self):
+        a = self.waiting()
+        b = self.waiting(stage="questions")
+        self.assertEqual(self.card(a)["headline"],
+                         "The factory suggests changes to this item and has not made them")
+        self.assertIsNone(self.card(b))
+
+    def test_accepting_makes_the_changes_and_sends_it_on(self):
+        for reasons in (("groom-report", "triage-report"), ("groom-pending",)):
+            with self.subTest(reasons=reasons):
+                a = self.waiting(verdict="revise", reasons=reasons,
+                                 pending={"changes": {"name": "Export it as CSV"}})
+                self.assertEqual(self.card(a)["accept"],
+                                 f"The changes below are made to {a}, and it goes on to be built "
+                                 "the way you choose.")
+                self.review(a, "accept", route="operator-merges")
+                self.assertEqual(self.item(a)["name"], "Export it as CSV")
+                self.assertEqual(self.item(a)["factory"]["stage"], "build")
+
+    def test_accepting_one_the_factory_would_not_build_yet_builds_it_anyway(self):
+        for reason in ("triage-report", "triage-not-evaluated", "triage-send-back",
+                       "triage-sent-back-again"):
+            with self.subTest(reason=reason):
+                a = self.waiting(reasons=(reason,), pending={}, applied=True)
+                self.assertTrue(self.card(a)["accept"].startswith(f"{a} goes on to be built"))
+                self.review(a, "accept", route="operator-merges")
+                self.assertEqual(self.item(a)["factory"]["stage"], "build")
+
+    def test_accepting_a_retire_or_a_done_closes_it(self):
+        a = self.waiting(verdict="retire", reasons=("groom-retire",), triage=None,
+                         pending={"notes": NOTE_LINE, "status": "discarded"})
+        self.assertEqual(self.card(a)["accept"], f"{a} is closed. Nothing is built.")
+        self.review(a, "accept")
+        self.assertEqual(self.item(a)["status"], "discarded")
+        b = self.waiting(verdict="done", reasons=("groom-done",), triage=None,
+                         pending={"notes": NOTE_LINE, "status": "shipped", "commit": "a" * 40})
+        self.assertEqual(self.card(b)["accept"],
+                         f"{b} is closed as already done. Nothing is built.")
+        self.review(b, "accept")
+        self.assertEqual(self.item(b)["status"], "shipped")
+
+    def one_click(self, verdict, pending, **kw):
+        return self.waiting(**dict({"verdict": verdict, "triage": None, "paths": (),
+                                    "reasons": (f"groom-{verdict}",), "pending": pending}, **kw))
+
+    def test_accepting_a_split_or_a_repeat_does_what_its_card_says(self):
+        a = self.one_click("split", {"parts": copy.deepcopy(PARTS)}, priority="high",
+                           deps=[self.b], description="Needs a database change.")
+        said = self.card(a)
+        self.assertEqual(said["accept"],
+                         f"{a} is closed and {len(PARTS)} new items take its place, with its "
+                         "priority and what it depends on.")
+        self.assertIn("Each new item carries a note of that flag.", said["notes"][0])
+        new = self.review(a, "accept")["split"]
+        self.assertEqual((len(new), self.item(a)["status"]), (len(PARTS), "discarded"))
+        for part in new:
+            self.assertEqual((self.item(part)["priority"], self.item(part)["dependencies"]),
+                             ("high", [self.b]))
+            self.assertIn("one-way door", self.item(part)["notes"])
+        m = self.one_click("merge", {"duplicateOf": self.c})
+        d = self.add("Mail the export", deps=[m])
+        self.assertEqual(self.card(m)["accept"],
+                         f"{m} is closed and noted on {self.c}. Items that depend on {m} will "
+                         f"depend on {self.c}.")
+        self.review(m, "accept")
+        self.assertEqual((self.item(m)["status"], self.item(d)["dependencies"]),
+                         ("discarded", [self.c]))
+        self.assertIn(f"Also covers {m}", self.item(self.c)["notes"])
+
+    def test_a_card_that_offers_no_accept_is_refused_when_accepted(self):
+        door = {"name": "ledger", "matched": 'word "journal" in the description'}
+        stale = self.one_click("split", {"parts": copy.deepcopy(PARTS)})
+        rewrite = self.waiting(verdict="revise", reasons=("groom-pending",),
+                               pending={"changes": {"description": "Another text."}})
+        data = self.data()
+        for item_id in (stale, rewrite):
+            core.edit_item(data, item_id, description="Changed by hand.")
+        core.save(self.path, data)
+        rows = [stale, rewrite, self.waiting(reasons=("too-many-questions",)),
+                self.waiting(reasons=("build-blocked",)),
+                self.one_click("split", {"parts": PARTS[:1]}),
+                self.one_click("merge", {}),
+                self.one_click("split", {"parts": copy.deepcopy(PARTS)},
+                               triage=triage_record(door=door)),
+                self.waiting(triage=None, reasons=("groom-report",))]
+        for item_id in rows:
+            with self.subTest(reasons=self.item(item_id)["factory"]["review"]["reasons"]):
+                said = self.card(item_id)
+                self.assertIsNone(said["accept"])
+                self.assertTrue(said["notes"])
+                with self.assertRaises(core.BacklogError):
+                    self.review(item_id, "accept")
+        # The one whose note offers it: accepted without the suggested changes.
+        self.review(rewrite, "accept", groom=False, route="operator-merges")
+        self.assertEqual(self.item(rewrite)["description"], "Changed by hand.")
+
+    def test_the_shape_of_a_part_is_the_one_accept_asks_for(self):
+        self.assertEqual((asks.PARTS_MIN, asks.PARTS_MAX), (stages.PARTS_MIN, stages.PARTS_MAX))
+        self.assertEqual(asks.PART_TEXTS, {"name": stages.NAME_MAX,
+                                           "description": stages.PART_DESCRIPTION_MAX})
+        part = {"name": "A", "description": "b"}
+        for parts in (None, "x", [], [part], [part] * 2, [part] * 5, [part] * 6, [part, None],
+                      [part, {"name": "A"}], [part, dict(part, more="x")],
+                      [part, dict(part, name=" ")], [part, dict(part, name="a\nb")],
+                      [part, dict(part, name=5)], [part, dict(part, name="n" * 200)],
+                      [part, dict(part, name="n" * 201)],
+                      [part, dict(part, description="d" * 2000)],
+                      [part, dict(part, description="d" * 2001)]):
+            with self.subTest(parts=repr(parts)[:60]):
+                self.assertEqual(asks._usable_parts(parts), not stages._parts_problems(parts))
 
 
 class ExecutionAcceptTest(Review):
