@@ -1798,17 +1798,27 @@ class AlertTest(unittest.TestCase):
     def test_a_pause_an_items_run_raised_names_the_item_and_the_way_out(self):
         hold = dict(PAUSE, kind="login", model="opus", item="BL-007", stage="review")
         self.assertEqual(asks.alert("hold-login", asks.hold_facts(hold)), LOGIN + AGAIN +
-                         " It happened while working on BL-007 with the model opus. To go on "
-                         "without that item, run factory leave BL-007, then factory resume. "
-                         "Choosing another model for it and then factory resume works too.")
+                         " It happened while working on BL-007 with the model opus. To try again "
+                         "now, run factory resume. If only that item keeps causing it, run factory "
+                         "leave BL-007 first, or choose another model for it.")
+
+    def test_how_to_try_again_stands_before_how_to_leave_the_item_out(self):
+        # The cause may be the whole account: leaving a good item out would not help.
+        for kind in asks.PROBE_HOLDS:
+            hold = dict(PAUSE, kind=kind, model="opus", item="BL-007", stage="build")
+            said = asks.alert(f"hold-{kind}", asks.hold_facts(hold))
+            with self.subTest(kind=kind):
+                again = said.index("To try again now, run factory resume.")
+                self.assertLess(again, said.index("factory leave BL-007"))
+                self.assertNotIn("To go on without", said)
 
     def test_a_pause_the_daily_job_raised_says_how_to_switch_the_job_off(self):
         hold = dict(PAUSE, kind="service", model="opus", item=None, stage="prioritize")
         said = asks.alert("hold-service", asks.hold_facts(hold))
         self.assertTrue(said.endswith(
-            AGAIN + " It happened while putting the backlog in order with the model opus. To go on "
-            'without that, set stages.prioritize.mode to "off" in factory/config.json or choose '
-            "another model for it, then run factory resume."), said)
+            AGAIN + " It happened while putting the backlog in order with the model opus. To try "
+            "again now, run factory resume. If only that keeps causing it, first set "
+            'stages.prioritize.mode to "off" in factory/config.json or change its model.'), said)
 
     def test_a_pause_on_a_model_alone_ends_by_resume(self):
         hold = dict(PAUSE, kind="limit", model="opus", item=None, stage=None)
@@ -1828,7 +1838,7 @@ class AlertTest(unittest.TestCase):
         self.assertNotIn("again by itself", asks.alert("hold-limit", {}))
         self.assertIn("(no reason was recorded)", asks.alert("hold-service", {}))
         self.assertIn("is set to use cannot be used", asks.alert("hold-model", {}))
-        self.assertIn("is some way behind the remote copy", asks.alert("main-behind", {}))
+        self.assertIn("main branch may be behind the remote copy", asks.alert("main-behind", {}))
         self.assertIn("working on BL-007.",
                       asks.alert("hold-service", {"item": "BL-007", "leave": False}))
 
@@ -1848,6 +1858,23 @@ class AlertTest(unittest.TestCase):
         self.assertIn("Last problem: the end was cut... Send",
                       said("build failed 3 times: the end was cut..."))
         self.assertIn("no reason was recorded", said(None))
+
+    def test_main_behind_says_a_count_only_when_there_is_one(self):
+        def said(count):
+            return asks.alert("main-behind", {"count": count, "reason": "a conflict"})
+        rest = (" the remote copy, and the factory could not bring it up to date: a conflict. "
+                "Building does not wait for this: it starts from the remote copy.")
+        self.assertEqual(said(3), "Your copy of the main branch is 3 commits behind" + rest)
+        self.assertEqual(said(1), "Your copy of the main branch is 1 commit behind" + rest)
+        for count in (None, 0, -1, True, "3", 2.5):
+            self.assertEqual(said(count), "Your copy of the main branch may be behind" + rest, count)
+
+    def test_an_item_whose_failure_holds_no_reason(self):
+        for reason in ("build failed 2 times: ", "build failed 2 times:  \n "):
+            self.assertEqual(
+                asks.alert("parked-other", {"id": "BL-012", "reason": reason}),
+                "BL-012 has stopped: building it failed 2 times. Last problem: no reason was "
+                "recorded. Send it back with a note, or take it out of the factory.")
 
     def test_an_item_that_stopped_is_named_by_its_id_and_its_name(self):
         def said(name, reason="build failed 2 times: x"):
@@ -1875,11 +1902,13 @@ class AlertTest(unittest.TestCase):
                         if not hold:
                             self.assertTrue(said.endswith(text[-25:]), said)
         # The longest: a login that failed on an item's run, or on the daily job's.
-        for hold, end in (({"item": "BL-007", "leave": True}, "works too."),
-                          ({"job": "prioritize"}, "then run factory resume.")):
-            said = asks.alert("hold-login", dict(hold, detail=long, model="opus",
+        for hold, end in (
+                ({"item": "BL-" + "9" * 90, "leave": True}, " first, or choose another model for it."),
+                ({"job": "prioritize"}, 'in factory/config.json or change its model.')):
+            said = asks.alert("hold-login", dict(hold, detail=long, model="opus" * 50,
                                                  next=PAUSE["nextProbeAt"]))
             self.sound(said)
+            self.assertIn("To try again now, run factory resume. If only that", said)
             self.assertTrue(said.endswith(end), said)
 
     def test_a_kind_nobody_knows_sends_the_reader_to_doctor(self):

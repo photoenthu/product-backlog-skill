@@ -3324,9 +3324,9 @@ class HoldOnModelTest(Governed):
         self.assertTrue(status.startswith("The factory has paused itself because it could not "
                                           "use its Claude login ("), status)
         self.assertTrue(status.endswith(
-            f"It happened while working on {self.a} with the model fable. To go on without that "
-            f"item, run factory leave {self.a}, then factory resume. Choosing another model for "
-            "it and then factory resume works too."), status)
+            f"It happened while working on {self.a} with the model fable. To try again now, run "
+            f"factory resume. If only that item keeps causing it, run factory leave {self.a} first, "
+            "or choose another model for it."), status)
         # The operator takes A out and resumes: the hold ends, and B runs.
         later = NOW + timedelta(days=1)
         factory.leave(self.path, self.a, now=later)
@@ -5389,9 +5389,9 @@ class JobHoldBoundTest(Engine):
                          "The factory has paused itself because it could not get an answer from "
                          "Claude's service (the service returned HTTP 503). It tries again by "
                          "itself after 2026-12-14 01:10 UTC. It happened while putting the "
-                         "backlog in order with the model opus. To go on without that, set "
-                         'stages.prioritize.mode to "off" in factory/config.json or choose '
-                         "another model for it, then run factory resume.")
+                         "backlog in order with the model opus. To try again now, run factory "
+                         "resume. If only that keeps causing it, first set stages.prioritize.mode "
+                         'to "off" in factory/config.json or change its model.')
 
     def test_the_days_upkeep_keeps_a_jobs_count(self):
         state = self.state()

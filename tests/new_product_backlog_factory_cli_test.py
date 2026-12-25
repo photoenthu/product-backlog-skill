@@ -312,9 +312,8 @@ class FactoryCliTest(_Cli):
                  "claude and type /login. It tries again by itself after 2026-12-14 16:00 UTC. ")
         self.assertEqual(self.lines(state={"hold": hold})[0], start +
                          "It happened while working on BL-001 with the model claude-fable-5-2. "
-                         "To go on without that item, run factory leave BL-001, then factory "
-                         "resume. Choosing another model for it and then factory resume works "
-                         "too.")
+                         "To try again now, run factory resume. If only that item keeps causing "
+                         "it, run factory leave BL-001 first, or choose another model for it.")
         del hold["item"]                                 # raised by a probe: no item
         self.assertEqual(self.lines(state={"hold": hold})[0], start +
                          "It happened with the model claude-fable-5-2. To try again now, run "
@@ -2122,13 +2121,14 @@ class FactoryPrsCliTest(_Rows):
         self.assertEqual(shown["main"], {"sync": "merge", "behind": None, "unpushed": None})
 
     def test_the_main_line_when_main_is_behind(self):
-        for by, words in ((3, "3 commits"), (1, "1 commit"), (None, "some way")):
+        for by, words in ((3, "is 3 commits behind"), (1, "is 1 commit behind"),
+                          (None, "may be behind")):
             with self.subTest(by=by):
                 self.state(mainBehind={"by": by, "since": "2026-12-22T09:00:00Z",
                                        "reason": "a merge is in progress here"})
                 self.assertEqual(self.ok("prs").splitlines(), [
                     "no pull requests",
-                    f"main: Your copy of the main branch is {words} behind the remote copy, and "
+                    f"main: Your copy of the main branch {words} the remote copy, and "
                     "the factory could not bring it up to date: a merge is in progress here. "
                     "Building does not wait for this: it starts from the remote copy."])
 

@@ -2392,7 +2392,7 @@ class BuildDoctorTest(unittest.TestCase):
         self.set_state(mainBehind={"by": 1, "since": "x", "reason": "r"})
         self.assertIn("is 1 commit behind the remote copy", self.line("main")["detail"])
         self.set_state(mainBehind={"by": None, "since": "x", "reason": "r"})
-        self.assertIn("is some way behind the remote copy", self.line("main")["detail"])
+        self.assertIn("main branch may be behind the remote copy", self.line("main")["detail"])
 
     # --------------------------------------------------------- editors ----
 

@@ -1389,6 +1389,8 @@ STAGE_WORDS = {
 "working on it"."""
 NOT_NOW_WORDS = {"build": "Nothing is being built", "verify": "Nothing is being tested",
                  "review": "Nothing is being reviewed"}
+BEHIND_WORDS = ("is {count} behind", "may be behind")
+"""How far main is behind: with a count, and when git could not count."""
 BY_WORDS = {"cli": "a command", "editor": "the Factory tab", "telegram": "a Telegram message",
             "file": "a stop file"}
 """Who set a stop, by the word the stop file holds (factory_store.stopped)."""
@@ -1428,7 +1430,7 @@ ALERTS = {
     "merge": "The factory could not finish its work on pull requests: {reason}. It tries again "
              "by itself.",
     "not-now": "{opening} for now: {detail}. It starts again by itself once that is gone.",
-    "main-behind": "Your copy of the main branch is {count} behind the remote copy, and the "
+    "main-behind": "Your copy of the main branch {behind} the remote copy, and the "
                    "factory could not bring it up to date: {reason}. Building does not wait for "
                    "this: it starts from the remote copy.",
     "stopped": "The factory is stopped: {by} stopped it. Nothing runs until you resume it.",
@@ -1442,24 +1444,25 @@ wrote for another reader; it is shown as it is and shortened to fit."""
 
 ALERT_CLAUSES = {
     "again": " It tries again by itself after {next}.",
-    "item": " It happened while working on {item} with the model {model}. To go on without that "
-            "item, run factory leave {item}, then factory resume. Choosing another model for it "
-            "and then factory resume works too.",
+    "item": " It happened while working on {item} with the model {model}. To try again now, "
+            "run factory resume. If only that item keeps causing it, run factory leave {item} "
+            "first, or choose another model for it.",
     "item, no model": " It happened while working on {item}.",
-    "job": " It happened while {job} with the model {model}. To go on without that, set "
-           "stages.{name}.mode to \"off\" in factory/config.json or choose another model for it, "
-           "then run factory resume.",
+    "job": " It happened while {job} with the model {model}. To try again now, run factory "
+           "resume. If only that keeps causing it, first set stages.{name}.mode to \"off\" in "
+           "factory/config.json or change its model.",
     "model": " It happened with the model {model}. To try again now, run factory resume.",
     "login": " To check now, run factory doctor with --probe.",
 }
 """What an alert for a pause the factory ends by itself adds, in this order:
-when it tries again, then the way out that is true for what raised it. A
-pause raised on a model may never end by itself, because only that model's
-answer ends it."""
+when it tries again by itself, then how to try again now, then the way past
+an item or a job that alone keeps causing it. The cause may be the whole
+account, so leaving an item out is never said first. A pause raised on a
+model may never end by itself, because only that model's answer ends it."""
 
 ALERT_UNKNOWN = "Something about the factory needs a look. Run factory doctor."
 
-_FAILED = re.compile(r"([a-z]+) failed (\d+) times: (.+)", re.S)    # factory.py, a parked row
+_FAILED = re.compile(r"([a-z]+) failed (\d+) times: (.*)", re.S)    # factory.py, a parked row
 
 
 def _model(value) -> str:
@@ -1547,14 +1550,16 @@ def alert(kind, facts, most=ALERT_MAX) -> str:
         times = int(found.group(2)[:9])
         marks["doing"] = STAGE_WORDS.get(found.group(1), "working on it")
         marks["times"] = "once" if times == 1 else f"{_number(times)} times"
-        text = store.one_line(found.group(3), 1000).strip()
+        text = store.one_line(found.group(3), 1000).strip()     # "" reads as REASONLESS
     if kind == "not-now":
         stage = facts.get("stage")
         marks["opening"] = NOT_NOW_WORDS.get(stage if isinstance(stage, str) else None,
                                              "Nothing new is being started")
     if kind == "main-behind":
         count = facts.get("count")
-        marks["count"] = _count(count, "commit") if _whole(count) and count else "some way"
+        counted, uncounted = BEHIND_WORDS
+        marks["behind"] = (counted.format(count=_count(count, "commit"))
+                           if _whole(count) and count else uncounted)
     if kind.startswith("stopped"):
         by = _start(store.one_line(facts.get("by"), 1000), 40)
         marks["by"] = BY_WORDS.get(by, by) or "a stop file"
