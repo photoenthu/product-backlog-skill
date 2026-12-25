@@ -1803,6 +1803,12 @@ assert.deepEqual(noted.noteLines, [
   "to add to docs/AGENTS.md: Run the export test.",
   "left out (docs, the README): No page describes it yet.",
   "unfinished: The value is shown on no screen."]);
+// A server that sends the sections lists what was left out there, and only there.
+assert.deepEqual(prRow({
+  docNotes: [{ file: "CLAUDE.md", text: "One owner." }], detailSections: [],
+  leftOut: [{ kind: "docs", name: "the README", why: "Later." }],
+  unfinished: ["No screen shows it."] }).noteLines,
+  ["to add to CLAUDE.md: One owner.", "unfinished: No screen shows it."]);
 // A server not restarted since the upgrade sends none of the three.
 assert.deepEqual(prRow({}).noteLines, []);
 // Anything of the wrong shape is left out, never shown as "[object Object]".

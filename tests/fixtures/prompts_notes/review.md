@@ -219,8 +219,8 @@ This is what to write:
    reads the ask first. When a person must decide before the change goes in, your verdict
    is `escalate`. Code shows some points as `look` whatever you say, so write these as
    `look`: `escalated`, `unfinished`, `not-plain`, `door` when `inChange` or
-   `instructionEdit` is true, `tests-changed` when `baseTests` is not `pass`, and
-   `unreviewed-end` when `withheld` is listed too.
+   `instructionEdit` is true, `door` when `withheld` is listed too, and `tests-changed`
+   when `baseTests` is not `pass`.
 5. `after`: what is left for the person to do once the change is in, one line for each
    thing: a setting to switch on, for example. Write no line for the notes the build left
    (`docNotes`): the factory adds that line itself. Leave `after` out when nothing is left.
@@ -239,9 +239,10 @@ What each `key` of `concerns` means, and what its `facts` hold:
   compared only the names of the changed files with the flag, and none matched. That says
   little: a flag may watch no file at all. You have read the change, so say whether it does
   what the flag is about. When it does not, say so plainly, and the point is a `know`. When
-  it does, or you cannot tell, the point is a `look` and says what to read. `edited` lists
-  the project's instruction files the build changed, as this project lets it: when it names
-  any, say that the change does edit them.
+  it does, or you cannot tell, the point is a `look` and says what to read. With `withheld`
+  listed too you have not read the whole change, and the point is a `look`. The fact
+  `withheld` is true then. `edited` lists the project's instruction files the build changed,
+  as this project lets it: when it names any, say that the change does edit them.
 - `tests-changed`: tests that were there before were changed. `count` is how many files,
   `files` the first five of them, `more` how many others there are. `baseTests` is `pass`
   when those tests, as they were before, still pass on the new code, `fail` when they do
@@ -262,8 +263,9 @@ What each `key` of `concerns` means, and what its `facts` hold:
   factory writes this point itself).
 - `instructions`: the build edited the project's instruction files. `files` holds each
   one's `file` and how many lines were `added` and `deleted`.
-- `unreviewed-end`: nobody inside the build read its last changes. You have read them now,
-  unless `withheld` is listed too. The fact `withheld` is true then.
+- `unreviewed-end`: nobody inside the build read its last changes. You have read them now.
+  With `withheld` listed too, write no point for it: the factory says it itself. The fact
+  `withheld` is true then.
 - `replayed`: this is an earlier build of the item, put onto a newer main without building
   again.
 

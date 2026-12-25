@@ -501,7 +501,8 @@ class PromptTest(unittest.TestCase):
         for key in always + ["door"]:
             with self.subTest(key=key):
                 self.assertIn(f"`{key}`", said)
-        self.assertIn("`unreviewed-end` when `withheld` is listed too", said)
+        self.assertIn("`door` when `withheld` is listed too", said)
+        self.assertNotIn("`unreviewed-end`", said)
         for key in ("size", "instructions", "tried-to-push", "replayed"):
             self.assertNotIn(f"`{key}`", said)
 
@@ -512,6 +513,10 @@ class PromptTest(unittest.TestCase):
 
     def test_it_says_what_the_factory_writes_itself(self):
         text = self.text()
+        self.assertIn("With `withheld` listed too you have not read the whole change, and the "
+                      "point is a `look`.", text)
+        self.assertIn("With `withheld` listed too, write no point for it: the factory says it "
+                      "itself.", text)
         self.assertIn("Write no point for `withheld` or `tried-to-push`: the factory says those "
                       "two itself.", text)
         self.assertEqual(text.count("(the factory writes this point itself)"),
@@ -1036,7 +1041,7 @@ class InputTest(Project):
         self.assertEqual([entry["key"] for entry in got], ["door", "tests-changed", "withheld"])
         self.assertEqual(got[0]["facts"], {"name": "publishing", "why": "path src/thing.py",
                                            "inChange": True, "instructionEdit": False,
-                                           "edited": []})
+                                           "edited": [], "withheld": True})
         self.assertEqual(got[1]["facts"], {"files": ["tests/a_test.py"], "more": 0, "count": 1,
                                            "baseTests": "pass"})
         # The row has no reviewed record yet: this comes from the run's facts.

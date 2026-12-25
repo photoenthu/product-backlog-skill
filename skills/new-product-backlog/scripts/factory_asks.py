@@ -175,6 +175,8 @@ def concerns(item, cfg, withheld=None) -> list:
     what = _withheld(reviewed.get("withheld") if withheld is None else withheld)
     if what:
         found["withheld"] = {"what": what}
+    if found["door"] is not None:
+        found["door"]["withheld"] = bool(what)
     edits = _edits(built)
     if edits and store.instruction_mode(cfg) == "edit":
         found["instructions"] = {"files": edits}
@@ -208,7 +210,9 @@ def always_look(key, facts) -> bool:
     said of it: where being wrong is costly, code decides the weight."""
     facts = facts if isinstance(facts, dict) else {}
     if key == "door":
-        return bool(facts.get("inChange") or facts.get("instructionEdit"))
+        # A review that was not shown the whole change cannot clear a flag.
+        return bool(facts.get("inChange") or facts.get("instructionEdit")
+                    or facts.get("withheld") is True)
     if key == "tests-changed":
         return facts.get("baseTests") != "pass"
     if key == "unreviewed-end":
@@ -346,6 +350,14 @@ SENTENCES = {
         "level": "look", "title": "It changes something marked as hard to undo.",
         "text": "The change itself matched the project's \"{name}\" flag. Read it before you "
                 "{verb}."},
+    "door, in the change, no name": {
+        "level": "look", "title": "It changes something marked as hard to undo.",
+        "text": "The change touches {why}, which the project flags as hard to undo. Read that "
+                "part before you {verb}."},
+    "door, in the change, no name, no reason": {
+        "level": "look", "title": "It changes something marked as hard to undo.",
+        "text": "The change itself matched one of the project's flags for things that are hard "
+                "to undo. Read it before you {verb}."},
     "door, an instruction edit": {
         "level": "look", "title": "It edits {files}, and builds are no longer allowed to.",
         "text": "The project's setting changed after this was built. Read the added lines "
@@ -354,24 +366,24 @@ SENTENCES = {
         "level": "look",
         "title": "It was flagged as possibly hard to undo because of {why}.",
         "text": "The factory compared only the names of the changed files with that flag, and "
-                "none matched. It cannot tell whether the change itself does this, so check "
-                "before you {verb}."},
+                "none matched. It cannot tell whether the change itself is hard to undo, so "
+                "read it with that in mind before you {verb}."},
     "door, no reason": {
         "level": "look", "title": "It was flagged as possibly hard to undo.",
         "text": "The factory compared only the names of the changed files with that flag, and "
-                "none matched. It cannot tell whether the change itself does this, so check "
-                "before you {verb}."},
+                "none matched. It cannot tell whether the change itself is hard to undo, so "
+                "read it with that in mind before you {verb}."},
     "door, beside an edit": {
         "level": "look",
         "title": "It was flagged as possibly hard to undo because of {why}.",
-        "text": "By the names of its files the finished change matched no such flag, and the "
-                "factory cannot tell more. It does edit {files}, which this project lets a "
-                "build do. Check before you {verb}."},
+        "text": "By the names of its files the finished change did not match that flag, and "
+                "the factory cannot tell more. It does edit {files}, which this project lets a "
+                "build do. Read it with that in mind before you {verb}."},
     "door, beside an edit, no reason": {
         "level": "look", "title": "It was flagged as possibly hard to undo.",
-        "text": "By the names of its files the finished change matched no such flag, and the "
-                "factory cannot tell more. It does edit {files}, which this project lets a "
-                "build do. Check before you {verb}."},
+        "text": "By the names of its files the finished change did not match that flag, and "
+                "the factory cannot tell more. It does edit {files}, which this project lets a "
+                "build do. Read it with that in mind before you {verb}."},
     "tests-changed": {
         "level": "know", "title": "It changed {tests} that already existed.",
         "text": "The tests that were already there still pass unchanged."},
@@ -397,8 +409,8 @@ SENTENCES = {
     "unreviewed-end, withheld": {
         "level": "look",
         "title": "The build's last changes were not checked inside the build.",
-        "text": "The final review was not shown the whole change either. Read the build's last "
-                "changes yourself before you {verb}."},
+        "text": "The final review was not shown the whole change either. Read the whole change "
+                "yourself before you {verb}."},
     "replayed": {
         "level": "know",
         "title": "This is an earlier build of the item, moved onto a newer main without "
@@ -566,12 +578,15 @@ def _sentence(key, facts) -> tuple:
             return ("door, an instruction edit", {}, "files",
                     lambda room: _listed(files, room) or "an instruction file")
         if facts.get("inChange"):
-            named = text("name") or "unnamed"
-            # Two long marks in one text: the name is cut here, the other fitted to the rest.
-            marks = {"name": _start(named, core.ASK_TITLE_MAX // 2)}
+            name, marks = "door, in the change", {}
+            if text("name"):
+                # Two long marks in one text: the name is cut here, the other fitted to the rest.
+                marks = {"name": _start(text("name"), core.ASK_TITLE_MAX // 2)}
+            else:
+                name += ", no name"
             if not why:
-                return "door, in the change, no reason", marks, None, None
-            return "door, in the change", marks, "why", lambda room: _cause(why, room)
+                return name + ", no reason", marks, None, None
+            return name, marks, "why", lambda room: _cause(why, room)
         edited = _lines(facts.get("edited"), core.PATH_MAX)
         if edited:
             # Two long marks again: the files are fitted to the text they stand in.
@@ -658,13 +673,16 @@ def _plain(text, most) -> bool:
 
 def _kept_point(point, keys):
     """A review's point as it is stored, or None when any part of it is not
-    well-formed, or when it is about a concern code always says itself
-    (CODE_SAYS). A `know` whose text is empty is stored without one."""
+    well-formed, or when it is about a concern code says itself: CODE_SAYS
+    always, `unreviewed-end` while `withheld` is in force (the review did
+    not read those changes whole either). A `know` whose text is empty is
+    stored without one."""
     if not (isinstance(point, dict) and {"about", "level", "title"} <= set(point)
             and set(point) <= {"about", "level", "title", "text"}):
         return None
     about, level = point["about"], point["level"]
     if not (isinstance(about, str) and about in core.ASK_ABOUT and about not in CODE_SAYS
+            and not (about == "unreviewed-end" and "withheld" in keys)
             and (about == core.ASK_OWN or about in keys)
             and isinstance(level, str) and level in core.ASK_LEVELS
             and _plain(point["title"], core.ASK_TITLE_MAX)):
@@ -678,7 +696,9 @@ def _kept_point(point, keys):
 def kept(ask, keys) -> tuple:
     """(what is stored of the `ask` a review returned, or None when nothing
     is, how many parts were left out). `keys` are the concerns a point may
-    be about, less CODE_SAYS; `own` always may be.
+    be about, less CODE_SAYS, and less `unreviewed-end` when `withheld` is
+    one of them (that key stands there exactly when the fact `withheld` of
+    `concerns` is true); `own` always may be.
 
     Kept, never refused: the review passed and was paid for, so a sentence
     that is not well-formed is left out by itself and a ready-made one takes

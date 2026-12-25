@@ -1,6 +1,7 @@
 """factory_asks: the concerns of a pull request, the ready-made sentences,
 what is kept of the ask a review wrote, and the ask as it is shown."""
 import copy
+import json
 import os
 import re
 import sys
@@ -94,7 +95,8 @@ class ConcernsTest(unittest.TestCase):
     def test_the_door_of_the_triage_record(self):
         item = row(triage={"door": {"name": "deploy", "matched": WHY}})
         self.assertEqual(facts(item, "door"), {"name": "deploy", "why": WHY, "inChange": False,
-                                               "instructionEdit": False, "edited": []})
+                                               "instructionEdit": False, "edited": [],
+                                               "withheld": False})
 
     def test_the_door_of_the_finished_change_is_read_first(self):
         item = row(triage={"door": {"name": "deploy", "matched": WHY}},
@@ -102,13 +104,13 @@ class ConcernsTest(unittest.TestCase):
                           "instructions": [EDIT]})
         self.assertEqual(facts(item, "door"), {"name": "schema", "why": "path db/a.sql",
                                                "inChange": True, "instructionEdit": False,
-                                               "edited": []})
+                                               "edited": [], "withheld": False})
 
     def test_an_instruction_edit_counts_as_the_door_only_in_notes(self):
         item = row(build={"instructions": [EDIT, dict(EDIT, file="docs/AGENTS.md")]})
         self.assertEqual(facts(item, "door"),
                          {"name": "", "why": "CLAUDE.md, docs/AGENTS.md", "inChange": False,
-                          "instructionEdit": True, "edited": []})
+                          "instructionEdit": True, "edited": [], "withheld": False})
         self.assertIsNone(facts(item, "instructions"))
         self.assertIsNone(facts(item, "door", config("edit")))
         self.assertEqual(facts(item, "instructions", config("edit"))["files"],
@@ -216,6 +218,7 @@ class ConcernsTest(unittest.TestCase):
         self.assertIs(asks.always_look("door", {"inChange": True}), True)
         self.assertIs(asks.always_look("door", {"instructionEdit": True}), True)
         self.assertIs(asks.always_look("door", {"inChange": False}), False)
+        self.assertIs(asks.always_look("door", {"withheld": True}), True)
         self.assertIs(asks.always_look("tests-changed", {"baseTests": "pass"}), False)
         self.assertIs(asks.always_look("tests-changed", {"baseTests": "fail"}), True)
         self.assertIs(asks.always_look("tests-changed", {"baseTests": None}), True)
@@ -297,11 +300,11 @@ OUTSIDE = ("The factory's own checks passed, so the fault may lie outside the co
 READ_LINES = ("An instruction file is read by every later session. Read the lines listed in the "
               "detail before you {verb}.")
 WATCHED = ("The factory compared only the names of the changed files with that flag, and none "
-           "matched. It cannot tell whether the change itself does this, so check before you "
-           "{verb}.")
-EDITS = ("By the names of its files the finished change matched no such flag, and the factory "
+           "matched. It cannot tell whether the change itself is hard to undo, so read it with "
+           "that in mind before you {verb}.")
+EDITS = ("By the names of its files the finished change did not match that flag, and the factory "
          "cannot tell more. It does edit CLAUDE.md, docs/AGENTS.md, which this project lets a "
-         "build do. Check before you {verb}.")
+         "build do. Read it with that in mind before you {verb}.")
 EDITED = ["CLAUDE.md", "docs/AGENTS.md"]
 # (the entry of SENTENCES, the concern, its facts, the level, the title, the text)
 SAID = [
@@ -375,9 +378,15 @@ SAID = [
     ("door, in the change, no reason", "door", dict(DOOR, inChange=True, why=""), "look",
      "It changes something marked as hard to undo.",
      'The change itself matched the project\'s "deploy" flag. Read it before you {verb}.'),
-    ("door, in the change, no reason", "door", dict(DOOR, inChange=True, why="", name=""), "look",
+    ("door, in the change, no name", "door", dict(DOOR, inChange=True, name="", why="path db/a.sql"),
+     "look", "It changes something marked as hard to undo.",
+     "The change touches the path db/a.sql, which the project flags as hard to undo. Read that "
+     "part before you {verb}."),
+    ("door, in the change, no name, no reason", "door",
+     dict(DOOR, inChange=True, why="", name=""), "look",
      "It changes something marked as hard to undo.",
-     'The change itself matched the project\'s "unnamed" flag. Read it before you {verb}.'),
+     "The change itself matched one of the project's flags for things that are hard to undo. "
+     "Read it before you {verb}."),
     ("door, an instruction edit", "door",
      {"name": "", "why": "CLAUDE.md, docs/AGENTS.md", "inChange": False, "instructionEdit": True},
      "look", "It edits CLAUDE.md, docs/AGENTS.md, and builds are no longer allowed to.",
@@ -422,8 +431,8 @@ SAID = [
      "The final review read them."),
     ("unreviewed-end, withheld", "unreviewed-end", {"withheld": True}, "look",
      "The build's last changes were not checked inside the build.",
-     "The final review was not shown the whole change either. Read the build's last changes "
-     "yourself before you {verb}."),
+     "The final review was not shown the whole change either. Read the whole change yourself "
+     "before you {verb}."),
     ("replayed", "replayed", {}, "know",
      "This is an earlier build of the item, moved onto a newer main without building again.",
      ""),
@@ -438,6 +447,7 @@ LONG = [
     ("door", dict(DOOR, why="path " + P)), ("door", dict(DOOR, why="x" * 400)),
     ("door", dict(DOOR, why=f"carried from BL-004 by a merge: path {P}")),
     ("door", dict(DOOR, inChange=True, name="n" * 200, why="path " + P)),
+    ("door", dict(DOOR, inChange=True, name="", why="path " + P)),
     ("door", {"why": ", ".join([P] * 10), "instructionEdit": True}),
     ("door", dict(DOOR, why="path " + P, edited=[P] * 10)),
     ("tests-changed", dict(TESTS, files=[P] * 5, more=45, count=50, baseTests="fail")),
@@ -687,15 +697,21 @@ class KeptTest(unittest.TestCase):
         own = [point(title=f"{n}.") for n in range(4)]
         self.assertEqual(asks.kept({"points": own[:3]}, ()), ({"points": own[:3]}, 0))
         self.assertEqual(asks.kept({"points": own}, ()), ({"points": own[:3]}, 1))
-        about = core.ASK_ABOUT[:-1]
-        self.assertEqual(len(about), 11)
-        many = [point(key) for key in about if key not in asks.CODE_SAYS] + own[:2]
+        about = [key for key in core.ASK_ABOUT[:-1] if key not in asks.CODE_SAYS]
+        self.assertEqual(len(about), 9)
+        many = [point(key) for key in about] + own[:2]
         self.assertEqual(len(many), 11)
         self.assertEqual(asks.kept({"points": many[:10]}, about), ({"points": many[:10]}, 0))
         self.assertEqual(asks.kept({"points": many}, about), ({"points": many[:10]}, 1))
         # A point left out uses up no place.
         self.assertEqual(asks.kept({"points": [None] * 20 + own[:3]}, ()),
                          ({"points": own[:3]}, 20))
+
+    def test_the_last_changes_are_codes_to_say_once_something_was_withheld(self):
+        said = {"points": [point("unreviewed-end", "know"), point("size")]}
+        self.assertEqual(asks.kept(said, ("unreviewed-end", "size")), (said, 0))
+        self.assertEqual(asks.kept(said, ("unreviewed-end", "size", "withheld")),
+                         ({"points": [point("size")]}, 1))
 
     def test_after_at_its_limits_and_one_past(self):
         lines = ["a" * 200, "b", "c"]
@@ -787,6 +803,7 @@ class PullAskTest(unittest.TestCase):
             ("tried-to-push", {"build": {"triedToPush": True}}),
             ("unreviewed-end", {"build": {"method": "full", "reviewedLast": False},
                                 "reviewed": {"withheld": ["x"]}}),
+            ("door", {"triage": {"door": inside}, "reviewed": {"withheld": ["x"]}}),
             ("door", {"build": {"door": inside}}),
             ("door", {"build": {"instructions": [EDIT]}}),
             ("tests-changed", {"build": {"testsChanged": ["a"]}, "verify": {"baseTests": "fail"}}),
@@ -797,7 +814,7 @@ class PullAskTest(unittest.TestCase):
                 self.assertIn((key, "code"), self.abouts(self.shown(**records)["look"]))
                 records.setdefault("reviewed", {})["ask"] = {"points": [point(key, "know")]}
                 ask = self.shown(**records)
-                by = "code" if key in asks.CODE_SAYS else "review"
+                by = "code" if key in asks.CODE_SAYS + ("unreviewed-end",) else "review"
                 self.assertIn((key, by), self.abouts(ask["look"]))
                 self.assertEqual([p for p in ask["look"] if p["about"] == key][1:], [])
                 self.assertEqual(ask["know"], [])
@@ -813,6 +830,27 @@ class PullAskTest(unittest.TestCase):
                              reviewed={"ask": {"points": [point("size", level)]}})
             self.assertEqual(self.abouts(ask[level]), [("size", "review")])
             self.assertEqual(ask[other], [])
+
+    def test_a_review_not_shown_the_whole_change_is_not_believed_about_it(self):
+        unseen = ["db/purge.sql: its diff did not fit"]
+        about = point("door", "know", "The change deletes nothing.",
+                      "I read it and it only adds a button.")
+        flag = {"triage": {"door": {"name": "data-deletion",
+                                    "matched": 'word "purge" in the name'}}}
+        ask = self.shown(**flag, reviewed={"withheld": unseen, "ask": {"points": [about]}})
+        self.assertEqual(self.abouts(ask["look"]), [("door", "review"), ("withheld", "code")])
+        self.assertEqual(ask["know"], [])
+        self.assertIn(["head", "Before you merge, look at 2 things"], asks.lines(ask))
+        fine = point("unreviewed-end", "know", "I read the last changes and they are fine.", None)
+        full = {"method": "full", "reviewedLast": False}
+        ask = self.shown(build=full, reviewed={"withheld": unseen, "ask": {"points": [fine]}})
+        self.assertEqual(self.abouts(ask["look"]),
+                         [("withheld", "code"), ("unreviewed-end", "code")])
+        self.assertEqual(ask["know"], [])
+        self.assertNotIn("fine", json.dumps(ask))
+        # With nothing withheld the review read them, and is believed.
+        ask = self.shown(build=full, reviewed={"ask": {"points": [fine]}})
+        self.assertEqual(self.abouts(ask["know"]), [("unreviewed-end", "review")])
 
     def test_a_point_is_shown_only_while_its_concern_is_in_force(self):
         said = {"ask": {"points": [point("size"), point("instructions", "know")]}}

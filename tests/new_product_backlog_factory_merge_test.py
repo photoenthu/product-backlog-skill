@@ -163,7 +163,7 @@ DETAIL_0_19_0 = (
     "- Link it from the README.\n")
 FOLD = "<details>\n<summary>"
 LAST = ("\n</details>\n\nBuilt by the backlog factory from BL-001. This text is from when the pull "
-        "request was last pushed: GitHub shows what has happened since.")
+        "request was last pushed. The checks and comments on this page are newer.")
 
 
 def body_of(it, cfg=None):

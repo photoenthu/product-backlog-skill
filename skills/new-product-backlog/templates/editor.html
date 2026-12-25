@@ -2315,8 +2315,9 @@ function fxAskLines(ask) {
    the build and the review left for the operator, in the command line's
    words (backlog._pull_notes): each instruction file the build edited
    (the server's own sentence, instructionWords), each line the review
-   found not plain, each note for an instruction file, each
-   surface the build left out, each thing the review found unfinished. ask is
+   found not plain, each note for an instruction file, each thing the review
+   found unfinished, and, only for an older server that sends no
+   detailSections, each surface the build left out. ask is
    what askLines (fxAskLines, handed in because this helper calls nothing
    outside itself) gives for the entry's ask, [] without askLines. detail is
    one line each for the results, the reasons, what the review could not see
@@ -2381,7 +2382,7 @@ function fxPullRows(prs, buildMode, askLines) {
         noteLines.push("to add to " + n.file + ": " + n.text);
       }
     });
-    (Array.isArray(p.leftOut) ? p.leftOut : []).forEach(function (s) {
+    (Array.isArray(p.leftOut) && !Array.isArray(p.detailSections) ? p.leftOut : []).forEach(function (s) {
       if (s && typeof s === "object" && isText(s.kind) && isText(s.name)) {
         noteLines.push("left out (" + s.kind + ", " + s.name + "): " + (isText(s.why) ? s.why : ""));
       }

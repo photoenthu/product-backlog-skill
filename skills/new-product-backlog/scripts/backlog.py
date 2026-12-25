@@ -325,8 +325,9 @@ def _pull_notes(pull: dict) -> list:
     """The notes of one pull request, for `factory prs --full`: each
     instruction file the build edited (the sentence pulls
     sends, instructionWords), each line the review found not plain, each
-    note for an instruction file, each surface the build left out, each
-    thing the review found unfinished. Every text through _shown."""
+    note for an instruction file, each thing the review found unfinished.
+    What the build left out is a section of its own (_pull_detail). Every
+    text through _shown."""
     def listed(key):
         value = pull.get(key)
         return value if isinstance(value, list) else []
@@ -342,10 +343,6 @@ def _pull_notes(pull: dict) -> list:
     for note in listed("docNotes"):
         if isinstance(note, dict):
             lines.append("    " + _shown(f"to add to {note.get('file')}: {note.get('text')}"))
-    for left in listed("leftOut"):
-        if isinstance(left, dict):
-            lines.append("    " + _shown(f"left out ({left.get('kind')}, {left.get('name')}): "
-                                         f"{left.get('why')}"))
     for text in listed("unfinished"):
         if isinstance(text, str):
             lines.append("    " + _shown(f"unfinished: {text}"))

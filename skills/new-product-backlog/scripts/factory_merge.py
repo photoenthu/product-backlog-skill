@@ -113,8 +113,8 @@ BODY_MAX = 60_000
 BODY_CUT = ("- The rest of this description was cut. Run factory prs with --full to see "
             "the notes for you to add.")
 # The end of the last line: nothing rewrites the text after its push.
-BODY_AGE = ("This text is from when the pull request was last pushed: GitHub shows what has "
-            "happened since.")
+BODY_AGE = ("This text is from when the pull request was last pushed. The checks and comments "
+            "on this page are newer.")
 # safe writes some characters as several (a "&" as "&amp;", a "_" with a
 # backslash), so a text of the ask gets this many times its own limit: one
 # within its limit is then cut only when it is mostly such characters.
