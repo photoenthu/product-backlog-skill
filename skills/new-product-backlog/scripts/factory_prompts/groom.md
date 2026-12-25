@@ -115,7 +115,36 @@ Return one JSON object, and nothing else, with these fields:
 - `duplicateOf`: only for `merge`. The id of the other open item.
 - `parts`: only for `split`. Two to five proposed items, each with a `name` (200
   characters at most) and a `description` (2000 characters at most).
+- `ask`: for every verdict, what the operator reads when the item waits for them. "What the
+  operator reads" below says how to write it.
 
 No other field is allowed. Code checks that every commit, file and item id exists, that
 paths stay inside the repository, and that each text is within its limit. A result that
-fails a check is thrown away.
+fails a check is thrown away. Only `ask` is different: a text in it that breaks a rule is
+left out, and the rest of your answer stands.
+
+## What the operator reads
+
+When the item waits for the operator, they see a card. Its headline is written by code from
+your verdict. Under it stand the two texts of `ask`. Write them last, for every verdict: you
+cannot know whether the item will wait. They change nothing about your verdict.
+
+This is how to write them:
+
+{voice}
+
+The example above is about a finished change. You write about an item nobody has built from
+your answer yet:
+
+- `proposes`: one sentence, 160 characters at most, that says what you suggest. For `stands`,
+  that the item is right as it is and what your brief adds. For `revise`, what would be
+  different about it. For `done`, what already does this. For `retire`, that it be dropped.
+  For `split`, what the pieces are. For `merge`, which other work it repeats, in words and
+  not by its id.
+- `why`: the reason in everyday words, 300 characters at most. Say what somebody who uses the
+  product gains or loses, not what you read.
+
+Each is one line of plain text with no line break. A text over its limit is left out, not
+shortened, so stay well under it. Do not say what happens when the operator accepts: code
+says that. `summary` stays as it is, with the verdict's reason and the evidence: do not copy
+it here.

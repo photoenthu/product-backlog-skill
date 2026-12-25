@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import core
+import factory_asks as asks
 import factory_store as store
 import prioritize
 
@@ -547,9 +548,13 @@ GROOM_SCHEMA = {
             "required": ["name", "description"],
             "properties": {"name": _text(NAME_MAX),
                            "description": _text(PART_DESCRIPTION_MAX)}}},
+        "ask": {"type": "object", "properties": {"proposes": {"type": "string"},
+                                                 "why": {"type": "string"}}},
     },
 }
-"""The groom result table of the spec, as the run's --json-schema. The
+"""The groom result table of the spec, as the run's --json-schema. `ask` is a
+bare shape with no limit: the CLI refuses a result that breaks a limit of its
+schema, and a groom must not be lost over a sentence for the operator. The
 limits are checked again in groom_validate: the schema is the CLI's check,
 not ours."""
 
@@ -1166,8 +1171,9 @@ def groom_validate(result, item, data, root, backlog_path=None) -> list:
     change something (a missing changes changes nothing). A changes that
     changes nothing counts as absent for the other verdicts. Given the
     backlog's path, a done's commit must touch something outside the
-    backlog's folder. Git is run with an argument list and a time limit; a
-    git that fails makes a problem, never a raise."""
+    backlog's folder. `ask` is never a problem, whatever it holds: groom_next
+    leaves out what is not well-formed. Git is run with an argument list and a
+    time limit; a git that fails makes a problem, never a raise."""
     if not isinstance(result, dict):
         return ["the result must be an object"]
     problems = []
@@ -1482,6 +1488,28 @@ def _seen_basis(seen, own, data) -> tuple:
     return _item_hash(seen["item"], own), _near_hash(near)
 
 
+ASK_ROOM = 4096
+"""Bytes of the row's bound (core.FACTORY_MAX_BYTES) a groom's ask must leave
+free, or it is not stored: the next stages write to the same row, and a groom
+that fits without the ask must not fail because of it."""
+
+
+def _kept_ask(item, record, factory, ask) -> tuple:
+    """(the ask to store or None, how many parts were left out) of what a
+    groom wrote for the operator. `factory` is what the groom writes to the
+    row, `record` in it."""
+    kept, dropped = asks.kept_groom(ask)
+    if kept is None:
+        return None, dropped
+    obj = dict(item.get("factory") or {}, **factory)
+    obj = {k: v for k, v in dict(obj, groom=dict(record, ask=kept)).items() if v is not None}
+    size = len(store.plain_text(json.dumps(obj, separators=(",", ":"), ensure_ascii=False))
+               .encode("utf-8"))
+    if size > core.FACTORY_MAX_BYTES - ASK_ROOM:
+        return None, dropped + len(kept)
+    return kept, dropped
+
+
 def groom_next(item, result, ctx) -> dict:
     """The groom record and the item's next stage, from a result that passed
     groom_validate. Mode on applies the additive part (the brief in the
@@ -1491,7 +1519,8 @@ def groom_next(item, result, ctx) -> dict:
     records (questions, decisions, assumptions, confirmedAt) and the four
     execution records (build, verify, reviewed, rework) are cleared;
     tooVague and pr stay. Runs inside core.write_lock: no git, no lock, no slow
-    work.
+    work. What the groom wrote for the operator (`ask`) is kept part by part
+    on the record, and the event says how many parts were left out.
 
     The basis is what the run saw, read from its input.json, never the
     backlog as it is now: an edit made while the run was going is a reason
@@ -1555,6 +1584,11 @@ def groom_next(item, result, ctx) -> dict:
     # So do the execution records: a rebuilt item starts afresh. pr stays, so
     # it goes back onto its own pull request.
     placed["factory"].update(build=None, verify=None, reviewed=None, rework=None)
+    dropped = 0
+    if "ask" in result:
+        kept, dropped = _kept_ask(item, record, placed["factory"], result["ask"])
+        if kept is not None:
+            record["ask"] = kept    # the record is the one placed["factory"] holds
     # The brief's Decisions and Assumptions sections go with the records they
     # were written from, in every mode.
     described = edits.get("description", item.get("description") or "")
@@ -1565,6 +1599,8 @@ def groom_next(item, result, ctx) -> dict:
     fields = {"verdict": verdict, "applied": mode == "on", "run": ctx["run"]}
     if verdict == "done":
         fields["commit"] = result["commit"]
+    if dropped:
+        fields["dropped"] = dropped
     placed["event"] = ["groomed", fields]
     return placed
 
@@ -1609,7 +1645,7 @@ def groom_shortcut(item, cfg, data, now, backlog_path):
 
 
 def _groom_spec(item, cfg, result_path, ctx) -> dict:
-    text = prompt("groom").replace("{input}", str(Path(result_path).parent / "input.json"))
+    text = voiced("groom").replace("{input}", str(Path(result_path).parent / "input.json"))
     return stage_spec(cfg, "groom", text, jsonSchema=GROOM_SCHEMA)
 
 

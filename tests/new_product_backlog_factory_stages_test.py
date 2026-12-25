@@ -1215,7 +1215,8 @@ class GroomSchemaTest(unittest.TestCase):
         self.assertEqual(names, {
             "verdict", "summary", "evidence", "kind", "ref", "note", "brief", "acceptance",
             "notInScope", "paths", "check", "size", "changes", "name", "description",
-            "addDependencies", "removeDependencies", "commit", "duplicateOf", "parts"})
+            "addDependencies", "removeDependencies", "commit", "duplicateOf", "parts",
+            "ask", "proposes", "why"})
         for name in names:
             self.assertIn(f"`{name}`", text)
         for verdict in core.GROOM_VERDICTS:
@@ -1223,6 +1224,32 @@ class GroomSchemaTest(unittest.TestCase):
         self.assertIn("{input}", text)
         self.assertIn("input.json", text)
         self.assertNotIn("—", text)                # no em dash
+
+    def test_ask_is_a_bare_shape_the_cli_can_refuse_nothing_in(self):
+        self.assertEqual(stages.GROOM_SCHEMA["properties"]["ask"],
+                         {"type": "object", "properties": {"proposes": {"type": "string"},
+                                                           "why": {"type": "string"}}})
+        self.assertNotIn("ask", stages.GROOM_SCHEMA["required"])
+
+    def test_the_prompt_says_how_to_write_the_ask(self):
+        text = " ".join(stages.prompt("groom").split())
+        for words in (f"`proposes`: one sentence, {core.GROOM_PROPOSES_MAX} characters at most",
+                      f"`why`: the reason in everyday words, {core.GROOM_WHY_MAX} characters at "
+                      "most",
+                      "Write them last, for every verdict",
+                      "Only `ask` is different: a text in it that breaks a rule is left out, and "
+                      "the rest of your answer stands.",
+                      "Do not say what happens when the operator accepts"):
+            self.assertIn(words, text)
+
+    def test_the_run_gets_the_voice_and_no_mark(self):
+        spec = stages.STAGES["groom"]["spec"]({"id": "BL-001"}, config(groom="on"),
+                                              Path("/x/runs/r-1/result.json"), {})
+        self.assertIn("\n" + stages.prompt("voice").rstrip("\n") + "\n", spec["prompt"])
+        self.assertIn("/x/runs/r-1/input.json", spec["prompt"])
+        for mark in (VOICE, "{input}"):
+            self.assertNotIn(mark, spec["prompt"])
+        self.assertIs(spec["jsonSchema"], stages.GROOM_SCHEMA)
 
     def test_the_prompt_says_every_file_is_data_and_the_answer_is_committed(self):
         text = " ".join(stages.prompt("groom").split())
@@ -1541,6 +1568,12 @@ class GroomValidateTest(GroomRepo):
                     {"kind": "file", "ref": "src", "note": "a folder"}]
         self.assertEqual(self.validate(stands(evidence=evidence)), [])
         self.assertEqual(self.validate(stands(evidence=[])), [])
+
+    def test_no_ask_can_fail_a_groom(self):
+        for ask in (None, True, 7, "text", [], {}, {"proposes": 5}, {"proposes": "x" * 5000},
+                    {"why": "two\nlines"}, {"other": 1}, {"proposes": "\ud800"}):
+            with self.subTest(ask=repr(ask)[:40]):
+                self.assertEqual(self.validate(stands(ask=ask)), [])
 
     def assertProblem(self, result, words, item_id=None):
         problems = self.validate(result, item_id)
@@ -2273,6 +2306,85 @@ class GroomNextTest(GroomRepo):
                 else:
                     self.assertEqual(record["pending"]["brief"]["paths"],
                                      ["src/app.py", "src/report.py"])
+
+    ASK = {"proposes": "Build it as it is written, with a check that the file opens.",
+           "why": "People still copy the numbers out by hand every week."}
+
+    def test_the_ask_is_stored_whole_in_both_modes_and_for_every_verdict(self):
+        self.at_groom()
+        results = [stands(), stands(verdict="revise", changes={"name": "Export it as CSV"}),
+                   stands(verdict="retire", brief=None),
+                   stands(verdict="merge", brief=None, duplicateOf=self.c),
+                   stands(verdict="split", brief=None,
+                          parts=[{"name": "A", "description": "a"},
+                                 {"name": "B", "description": "b"}])]
+        for result in results:
+            for mode in ("on", "report"):
+                with self.subTest(verdict=result["verdict"], mode=mode):
+                    answer = self.next(dict(result, ask=copy.deepcopy(self.ASK)), mode=mode)
+                    self.assertEqual(answer["factory"]["groom"]["ask"], self.ASK)
+                    self.assertNotIn("dropped", answer["event"][1])
+
+    def test_a_row_with_an_ask_is_saved_at_the_version_that_holds_it(self):
+        self.at_groom()
+        item = self.apply(self.next(stands(ask=self.ASK)))
+        self.assertEqual(item["factory"]["groom"]["ask"], self.ASK)
+        self.assertEqual(self.data()["schemaVersion"], core.PLAIN_SCHEMA_VERSION)
+
+    def test_a_groom_without_an_ask_writes_what_it_wrote_before(self):
+        self.at_groom()
+        answer = self.next(stands())
+        self.assertNotIn("ask", answer["factory"]["groom"])
+        self.assertEqual(answer["event"], ["groomed", {"verdict": "stands", "applied": True,
+                                                       "run": self.RUN}])
+        self.apply(answer)
+        self.assertLess(self.data()["schemaVersion"], core.PLAIN_SCHEMA_VERSION)
+
+    def test_each_text_at_its_limit_is_kept_and_one_past_is_left_out_and_counted(self):
+        self.at_groom()
+        most = {"proposes": "p" * core.GROOM_PROPOSES_MAX, "why": "w" * core.GROOM_WHY_MAX}
+        answer = self.next(stands(ask=most))
+        self.assertEqual(answer["factory"]["groom"]["ask"], most)
+        self.apply(answer)
+        for key in most:
+            with self.subTest(past=key):
+                answer = self.next(stands(ask=dict(most, **{key: most[key] + "x"})))
+                kept = {k: v for k, v in most.items() if k != key}
+                self.assertEqual(answer["factory"]["groom"]["ask"], kept)
+                self.assertEqual(answer["event"][1]["dropped"], 1)
+
+    def test_an_ask_with_nothing_to_keep_stores_none_and_is_counted(self):
+        self.at_groom()
+        for ask, dropped in ((None, 1), ("text", 1), ([], 1),
+                             ({"proposes": 5, "why": "a\nb"}, 2), ({"other": "x"}, 1)):
+            with self.subTest(ask=ask):
+                answer = self.next(stands(ask=ask))
+                self.assertNotIn("ask", answer["factory"]["groom"])
+                self.assertEqual(answer["event"][1]["dropped"], dropped)
+        answer = self.next(stands(ask={}))              # nothing in it: nothing left out
+        self.assertNotIn("ask", answer["factory"]["groom"])
+        self.assertNotIn("dropped", answer["event"][1])
+
+    def test_a_groom_that_fits_its_row_never_fails_for_its_ask(self):
+        self.at_groom()
+        placed = self.next(stands(ask=self.ASK))["factory"]
+        obj = dict(self.item()["factory"], **{k: v for k, v in placed.items() if v is not None})
+        size = len(json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        with mock.patch.object(core, "FACTORY_MAX_BYTES", size + stages.ASK_ROOM):
+            self.assertEqual(self.next(stands(ask=self.ASK))["factory"]["groom"]["ask"],
+                             self.ASK)
+        with mock.patch.object(core, "FACTORY_MAX_BYTES", size + stages.ASK_ROOM - 1):
+            answer = self.next(stands(ask=self.ASK))
+        self.assertNotIn("ask", answer["factory"]["groom"])
+        self.assertEqual(answer["event"][1]["dropped"], 2)
+
+    def test_the_ask_moves_nothing_that_decides_when_to_groom_again(self):
+        self.at_groom()
+        plain, asked = self.next(stands()), self.next(stands(ask=self.ASK))
+        self.assertEqual(asked["stage"], plain["stage"])
+        self.assertEqual(asked["edits"], plain["edits"])
+        self.assertEqual(dict(asked["factory"]["groom"], ask=None),
+                         dict(plain["factory"]["groom"], ask=None))
 
     def test_on_applies_the_brief_and_the_notes_line_and_goes_to_triage(self):
         self.at_groom(concern="Is this still needed?")
@@ -3190,7 +3302,7 @@ class VoiceTest(unittest.TestCase):
             p.relative_to(stages.PROMPTS_DIR).as_posix()[:-len(".md")]
             for p in stages.PROMPTS_DIR.rglob("*.md"))
             if VOICE in stages.prompt(name).split("\n")]
-        self.assertEqual(carriers, ["questions", "review"])
+        self.assertEqual(carriers, ["groom", "questions", "review"])
         for name in carriers:
             for mode in store.INSTRUCTION_MODES:
                 with self.subTest(prompt=name, mode=mode):
