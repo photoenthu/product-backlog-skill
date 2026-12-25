@@ -730,7 +730,6 @@ table.fx-table { width: 100%; min-width: 0; border-collapse: collapse; font-size
 .dx-options { margin-top: 8px; }
 .dx-option { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
 .dx-option .dx-leads { margin-top: 0; }
-.dx-door { border-color: var(--block); color: var(--block); }
 .dx-write[hidden], .dx-change[hidden] { display: none; }
 .dx-assumed { color: var(--muted); }
 .dx-assumed-group + .dx-assumed-group, #dx-settled + .dx-assumed-group { margin-top: 10px; }
@@ -1886,17 +1885,23 @@ function fxBudgetRows(budget, nowMs, probe) {
    entry carries no review (an older server sends none). Every string a model
    wrote is returned as it is: the DOM code puts it in textContent only.
    tooMany lists the questions of an item too vague to build (review reason
-   too-many-questions), whose card offers no Accept. A split or merge card's
-   Accept carries the verdict out (acceptText says what it does, acceptNote
-   what it writes); its parts or its duplicate, when the server would refuse
-   them, and a split of an item that changed since its groom, leave no
-   Accept. Such a card has no route: the door it would carry comes from the
-   server (oneClickDoor, else the triage record's), and its line says where
-   Accept carries it; a door the server says Accept cannot carry
-   (oneClickDoorCarried false) leaves no Accept and shows the server's
-   sentence (oneClickDoorNote). mergeTarget is the id a merge names, which
-   the DOM code looks up in the page's items (fxMergeTarget). */
-function fxReviewCard(entry) {
+   too-many-questions), whose card offers no Accept. What the card says is
+   the server's (entry.ask, factory_asks.card): headline, proposes and why
+   (what a model suggests, null without one), acceptLine ("If you accept",
+   null where Accept is refused) and notes. This helper holds none of those
+   sentences: it decides only which controls the card has. A split or merge
+   card's Accept carries the verdict out (acceptText is its button); its
+   parts or its duplicate, when the server would refuse them, a split of an
+   item that changed since its groom and a door the server says Accept cannot
+   carry (oneClickDoorCarried false) leave no Accept. Such a card has no
+   route. So does a card whose ask says nothing of Accept, unless the same
+   button still works with "Without the suggested changes". itemStatus is the
+   item's status as the page's items hold it: the server takes nothing but
+   Remove for a shipped or discarded one, so it has no Accept either. door
+   says why a routed card does not offer to merge by itself. mergeTarget is
+   the id a merge names, which the DOM code looks up in the page's items
+   (fxMergeTarget). */
+function fxReviewCard(entry, itemStatus) {
   if (!entry || typeof entry !== "object") return null;
   const review = entry.review;
   if (!review || typeof review !== "object" || Array.isArray(review)) return null;
@@ -1912,24 +1917,13 @@ function fxReviewCard(entry) {
     return lines.length ? lines.map(function (l) { return "- " + l; }).join("\n") : "none";
   };
   const ROUTES = ["hands-off", "operator-merges", "needs-decisions"];
-  const REASONS = {
-    "groom-report": "The groom ran in report mode: its changes wait for you.",
-    "groom-pending": "The groom proposed changes that only you can make.",
-    "groom-done": "The groom found it already done.",
-    "groom-retire": "The groom proposes to retire it.",
-    "groom-split": "The groom proposes to split it.",
-    "groom-merge": "The groom found that it duplicates another item.",
-    "triage-report": "Triage ran in report mode: its route waits for you.",
-    "triage-not-evaluated": "Triage could not evaluate the item.",
-    "triage-send-back": "Triage would send it back to groom.",
-    "triage-sent-back-again": "Triage would send it back to groom a second time.",
-    "too-many-questions": "The factory would have to ask more than five questions about it, " +
-      "a second time. Send it back with a note that makes it specific, or remove it.",
-    "build-blocked": "The build stopped on a question it could not settle.",
-  };
+  const ROUTE_WORDS = { "hands-off": "The factory merges it", "operator-merges": "You merge it",
+                        "needs-decisions": "Ask me questions first" };
   const SCORES = [["selfContained", "Self-contained"], ["narrow", "Narrow"],
                   ["unambiguous", "Unambiguous"], ["checkable", "Checkable"]];
   const id = String(entry.id);
+  const ask = isObj(entry.ask) ? entry.ask : {};
+  const sent = function (key) { return isText(ask[key]) ? ask[key] : null; };
   const groom = isObj(entry.groom) ? entry.groom : null;
   const triage = isObj(entry.triage) ? entry.triage : null;
   const verdict = groom && isText(groom.verdict) ? groom.verdict : null;
@@ -1999,25 +1993,14 @@ function fxReviewCard(entry) {
     texts(triage.couldNotCheck).forEach(function (c) { facts.push("Could not check: " + c); });
     if (!oneClick && isObj(triage.door) && isText(triage.door.name)) {
       doorFound = true;
-      door = "Matched the one-way door " + triage.door.name +
+      door = "This was flagged as possibly hard to undo" +
         (isText(triage.door.matched) ? " (" + triage.door.matched + ")" : "") +
-        ", so it is never routed hands-off.";
+        ", so the factory will not merge it by itself.";
     }
   }
-  // The door a split carries to its parts, or a merge to its target: such a card has no
-  // route. The server says whether Accept can carry it (oneClickDoorCarried).
   const target = isText(pending.duplicateOf) ? pending.duplicateOf : null;
-  const oneDoor = !oneClick ? null
-    : isObj(entry.oneClickDoor) && isText(entry.oneClickDoor.name) ? entry.oneClickDoor
-    : triage && isObj(triage.door) && isText(triage.door.name) ? triage.door : null;
+  // The flag a split or merge carries is said in the server's notes (ask.notes).
   const uncarried = oneClick && entry.oneClickDoorCarried === false;
-  if (oneDoor) {
-    doorFound = true;
-    door = "Matched the one-way door " + oneDoor.name +
-      (isText(oneDoor.matched) ? " (" + oneDoor.matched + ")" : "") +
-      (uncarried ? "." : verdict === "split" ? ": Accept carries it to every part."
-        : ": Accept carries it to " + (target || "the item it merges into") + ".");
-  }
 
   // The parts the server accepts: 2 to 5, each a one-line name of 1 to 200 characters
   // and a description of 1 to 2000 (factory_stages._parts_problems).
@@ -2034,41 +2017,19 @@ function fxReviewCard(entry) {
   // A build that stopped on a question: the exits are the same two (the server refuses Accept).
   const blocked = texts(review.reasons).indexOf("build-blocked") >= 0;
   const questions = isObj(entry.questions) ? entry.questions : {};
-  let acceptNote = null;
-  if (tooVague) {
-    acceptNote = id + " would need more than five questions answered before it could be built. " +
-      "Send it back with a note that makes it specific, or remove it.";
-  } else if (blocked) {
-    acceptNote = "The build of " + id + " stopped on a question. " +
-      "Send it back with a note that answers it, or remove it.";
-  } else if (verdict === "split" && !parts) {
-    acceptNote = "The groom's parts cannot be used. Send it back or remove it.";
-  } else if (verdict === "split" && entry.stale === "the item changed") {
-    acceptNote = id + " changed since it was groomed. Send it back to be groomed again " +
-      "(Groom again), or remove it.";
-  } else if (verdict === "merge" && !target) {
-    acceptNote = "The groom names no item it duplicates. Send it back or remove it.";
-  } else if (uncarried) {
-    // The server's own refusal, as the accept would raise it.
-    const why = isText(entry.oneClickDoorNote) ? entry.oneClickDoorNote
-      : id + " carries a one-way door Accept cannot carry. Send it back or remove it";
-    acceptNote = /[.!?]$/.test(why) ? why : why + ".";
-  } else if (!groom) {
-    acceptNote = id + " has no groom record to accept. Send it back or remove it.";
-  } else if (!noRoute && !triage) {
-    acceptNote = id + " has no triage record to accept. Send it back or remove it.";
-  }
-  const accept = acceptNote === null;
+  const hasPending = Object.keys(pending).length > 0;
+  const closed = itemStatus === "shipped" || itemStatus === "discarded";
+  // The server sees what the page cannot (a split with no record of what was read).
+  // Where the same button also accepts without the changes, it stays.
+  const withoutWorks = (verdict === "revise" || verdict === "stands") && !!triage && hasPending;
+  const refused = sent("headline") !== null && sent("accept") === null && !withoutWorks;
+  // Each case below is one the server's accept refuses; the card's notes say why.
+  const accept = !(closed || tooVague || blocked ||
+    (verdict === "split" && (!parts || entry.stale === "the item changed")) ||
+    (verdict === "merge" && !target) || uncarried || refused || !groom || (!noRoute && !triage));
   let acceptText = "Accept";
-  if (accept && verdict === "split") {
-    acceptText = "Accept: split into " + parts.length + " items";
-    acceptNote = "Accept creates " + parts.length + " new items from the parts above, with " + id +
-      "'s priority and dependencies, and discards " + id + ".";
-  } else if (accept && verdict === "merge") {
-    acceptText = "Accept: merge into " + target;
-    acceptNote = "Accept discards " + id + " and notes it on " + target + ". Items that depend on " +
-      id + " will depend on " + target + ".";
-  }
+  if (accept && verdict === "split") acceptText = "Accept: split into " + parts.length + " items";
+  else if (accept && verdict === "merge") acceptText = "Accept: merge into " + target;
   const routed = accept && !noRoute;
   let route = null;
   if (routed) {
@@ -2076,23 +2037,21 @@ function fxReviewCard(entry) {
     const proposed = ROUTES.indexOf(triage.route) >= 0 ? triage.route : null;
     let selected = proposed && options.indexOf(proposed) >= 0 ? proposed : "";
     if (proposed === "hands-off" && doorFound) selected = "operator-merges";
-    route = { proposed: proposed, selected: selected, options: options };
+    route = { proposed: proposed, selected: selected, options: options, words: ROUTE_WORDS };
   }
-  const hasPending = Object.keys(pending).length > 0;
   const stale = isText(entry.stale) ? entry.stale : null;
   return {
     id: id,
     since: entry.stageSince,
-    title: (tooVague ? "Too many open questions: " : blocked ? "The build stopped on a question: " : "") +
-      (shown(entry.name) ? id + " " + shown(entry.name) : id),
+    title: shown(entry.name) ? id + " " + shown(entry.name) : id,
+    headline: sent("headline"),
+    proposes: sent("proposes"),
+    why: sent("why"),
+    acceptLine: sent("accept"),
+    notes: texts(ask.notes),
     verdict: verdict,
-    // A stopped build is about the build, not the groom: no verdict tag.
-    verdictText: blocked ? null : verdict ? "Groom verdict: " + verdict : "No groom verdict",
     sendBackText: blocked ? "Send back with a note" : "Send back",
     summary: groom && isText(groom.summary) ? groom.summary : "",
-    reasons: texts(review.reasons).map(function (r) {
-      return Object.prototype.hasOwnProperty.call(REASONS, r) ? REASONS[r] : r;
-    }),
     changes: out,
     evidence: evidence,
     scores: scores,
@@ -2100,9 +2059,8 @@ function fxReviewCard(entry) {
     door: door,
     route: route,
     stale: stale ? "May be out of date: " + stale + "." : null,
-    // What "Groom again" sends: the note a stale row sends for the same signal.
+    // What "Look at it again" sends: the note a stale row sends for the same signal.
     groomAgainNote: stale ? ("Groom again: " + stale).slice(0, 500) : null,
-    acceptNote: acceptNote,
     acceptText: acceptText,
     mergeTarget: verdict === "merge" ? target : null,
     tooMany: tooVague ? texts(questions.tooMany) : [],
@@ -2121,7 +2079,7 @@ function fxMergeTarget(target, items) {
   const found = (Array.isArray(items) ? items : []).filter(function (it) {
     return it && it.id === id;
   })[0];
-  const way = "send this item back to be groomed again, or remove it.";
+  const way = "send this item back to be looked at again, or remove it.";
   if (!found) return { open: false, text: id + " is not in the backlog: " + way };
   const name = typeof found.name === "string" && found.name ? " " + found.name : "";
   const status = typeof found.status === "string" ? found.status : "unknown";
@@ -2134,20 +2092,25 @@ function fxMergeTarget(target, items) {
 // </fxMergeTarget>
 
 // <fxReadyRows>
-/* The "Ready" list: items waiting at build, then at questions, with the
-   route triage recorded and how many decisions and assumptions the item
+/* The "Ready" list: items waiting at build, then at questions, with how the
+   item goes on (the recorded route, in the words of the review card's
+   choice; one no choice has is shown as it is) and how many decisions and assumptions the item
    carries. A board without them (an older server) gives []. */
 function fxReadyRows(board) {
   const rows = [];
+  // fxReviewCard's words for the same three (a test keeps them equal).
+  const WORDS = { "hands-off": "The factory merges it", "operator-merges": "You merge it",
+                  "needs-decisions": "Ask me questions first" };
   ["build", "questions"].forEach(function (stage) {
     const list = board && Array.isArray(board[stage]) ? board[stage] : [];
     list.forEach(function (it) {
       const route = it && it.triage && typeof it.triage.route === "string" && it.triage.route
-        ? it.triage.route : "no route recorded";
+        ? it.triage.route : "not chosen yet";
       const count = function (v) {
         return Array.isArray(v) ? v.filter(function (x) { return !!x && typeof x === "object"; }).length : 0;
       };
-      rows.push({ id: it.id, name: it.name, stage: stage, route: route,
+      rows.push({ id: it.id, name: it.name, stage: stage,
+        route: Object.prototype.hasOwnProperty.call(WORDS, route) ? WORDS[route] : route,
         decisions: count(it.decisions), assumptions: count(it.assumptions) });
     });
   });
@@ -2159,7 +2122,7 @@ function fxReadyRows(board) {
 /* Items waiting at decide, questions, screen or build whose groom may be
    out of date (the entry's stale is the signal; intake.WAITING_STAGES). An
    item with a review card shows the signal there instead. note is what
-   "Groom again" sends, cut to 500. */
+   "Look at it again" sends, cut to 500. */
 function fxStaleRows(board) {
   const rows = [];
   ["decide", "questions", "screen", "build"].forEach(function (stage) {
@@ -2565,20 +2528,71 @@ function fxBuildText(entry) {
 }
 // </fxBuildText>
 
+// <dxAskLines>
+/* The decision card of one item (a board entry's questionsAsk,
+   factory_asks.decision_card) as [kind, text] pairs in the order they are
+   shown. The same pairs as factory_asks.decision_lines gives, which the
+   command line prints: DecisionLinesTabTest runs both on the same cards, so
+   change both. Without full there is no "detail", and the engineering
+   choices are their count alone. A section with nothing in it has no line.
+   Every string is returned as it is: the DOM code puts it in textContent
+   only. [] for anything but an object. */
+function dxAskLines(card, full) {
+  const isObj = function (v) { return !!v && typeof v === "object" && !Array.isArray(v); };
+  if (!isObj(card)) return [];
+  const text = function (o, k) { return typeof o[k] === "string" ? o[k] : ""; };
+  const objects = function (v) { return Array.isArray(v) ? v.filter(isObj) : []; };
+  const lines = [];
+  const add = function (kind, t) { if (t) lines.push([kind, t]); };
+  add("head", text(card, "headline"));
+  objects(card.open).forEach(function (d) {
+    add("context", text(d, "context"));
+    add("question", text(d, "question"));
+    objects(d.options).forEach(function (o) {
+      if (!text(o, "key")) return;
+      if (text(o, "label")) {
+        add("option", o.key + ") " + o.label + (o.recommended === true ? "  (recommended)" : ""));
+      }
+      add("leads", text(o, "leadsTo"));
+    });
+    add("waits", text(d, "waits"));
+    if (full) add("detail", text(d, "detail"));
+  });
+  const said = function (v) { return objects(v).filter(function (a) { return text(a, "text") !== ""; }); };
+  const user = said(card.user), engineering = said(card.engineering);
+  add("head", text(card, "goes"));
+  [["What users will notice", user, true], ["Engineering choices", engineering, !!full]].forEach(function (s) {
+    if (s[1].length) add("count", s[0] + " (" + s[1].length + ")");
+    if (!s[2]) return;
+    s[1].forEach(function (a) {
+      add("says", "- " + text(a, "text"));
+      if (full) add("detail", text(a, "detail"));
+    });
+  });
+  return lines;
+}
+// </dxAskLines>
+
 // <dxDeadlineText>
-/* What happens to an open decision at its deadline, for its card in the
-   Decisions tab. mode is the questions mode (status.decisions.mode); any mode
-   but "on" settles nothing by itself. A one-way door has no deadline, and a
-   decision whose suggested precedent the screen doubts fits takes no
-   default (factory_decisions.doubted). waits says the factory is switched
-   off or stopped: in mode on a passed deadline is then used by the first
-   tick after it runs again. The time is said in UTC, as the server keeps
-   it. */
+/* Why an open decision waits, for a line whose words change with the time:
+   the server sends no sentence that says a time has passed, since the page
+   stays open after it. The sentences are factory_asks.WAITS, and
+   DeadlineWordingTest runs this beside Python on the same decisions, so
+   change both. mode is the questions mode (status.decisions.mode); any mode
+   but "on" settles nothing by itself. A decision that cannot be taken back
+   has no deadline (this helper does not know what flagged it: the server's
+   own line says that), and one whose earlier answer the factory doubts takes
+   no default (factory_decisions.doubted). waits says the factory is switched
+   off or stopped: in mode on a passed deadline is then used once it runs
+   again. The time is said in UTC, as the server keeps it. */
 function dxDeadlineText(decision, nowMs, mode, waits) {
   const d = decision && typeof decision === "object" ? decision : {};
-  if (d.reversible !== true) return "A one-way door: it waits for you.";
+  if (d.reversible !== true) {
+    return "This one waits for you, with no deadline: it was flagged as possibly hard to undo.";
+  }
   if (d.suggested && typeof d.suggested === "object" && d.suggested.fits === false) {
-    return "The screen doubts the precedent fits: it waits for you.";
+    return "An earlier answer of yours may fit here, but the factory is not sure it does. " +
+      "This waits for your answer.";
   }
   let label = null;
   (Array.isArray(d.options) ? d.options : []).forEach(function (o) {
@@ -2586,7 +2600,7 @@ function dxDeadlineText(decision, nowMs, mode, waits) {
         typeof o.label === "string") label = o.label;
   });
   const at = typeof d.deadline === "string" ? Date.parse(d.deadline) : NaN;
-  if (label === null || isNaN(at)) return "Waits for your answer.";
+  if (label === null || isNaN(at)) return "This waits for your answer. Nothing is chosen for you.";
   const pad = function (n) { return (n < 10 ? "0" : "") + n; };
   const t = new Date(at);
   const when = t.getUTCFullYear() + "-" + pad(t.getUTCMonth() + 1) + "-" + pad(t.getUTCDate()) + " " +
@@ -2594,13 +2608,15 @@ function dxDeadlineText(decision, nowMs, mode, waits) {
   const passed = nowMs >= at;
   if (mode === "on") {
     return passed
-      ? "The deadline passed: the factory uses " + label +
-        (waits ? " on the first tick after it runs again." : " on its next tick.")
-      : "If nobody answers by " + when + ", the factory uses " + label + ".";
+      ? "The time to answer has passed. The factory goes with " + label +
+        (waits ? " once it is running again." : " the next time it runs.")
+      : "If you do not answer by " + when + ", the factory goes with " + label + ".";
   }
   return passed
-    ? "The deadline passed: the factory would have used " + label + "."
-    : "Waits for your answer. In mode on the factory would use " + label + " at " + when + ".";
+    ? "This waits for your answer. The factory chooses nothing by itself in this project. " +
+      "Left to itself it would have gone with " + label + " by now."
+    : "This waits for your answer. The factory chooses nothing by itself in this project. " +
+      "Left to itself it would go with " + label + " at " + when + ".";
 }
 // </dxDeadlineText>
 
@@ -2609,46 +2625,30 @@ function dxDeadlineText(decision, nowMs, mode, waits) {
    decide or build that has decisions, assumptions, or waits for Continue,
    and one per item anywhere else that has an open decision. Oldest stageSince
    first. A decision or an assumption is answered only at decide or build
-   (canChange). Assumptions are numbered from 1 among the records that are
-   objects, as the server counts them. The deadline text is dxDeadlineText's,
-   repeated here because a helper stands alone (a test keeps the two equal);
-   on an item anywhere but decide nothing settles a decision (the deadline
-   settles only items at decide), so its text says so instead. waits is
-   dxDeadlineText's. An item at build keeps its card and canChange.
+   (canChange). What the operator reads comes from the entry's questionsAsk
+   (factory_asks.decision_card): the headline, each open decision's texts and
+   why it waits, and the assumptions in their two lists. The controls come
+   from the stored records. deadlineText (dxDeadlineText) and askLines
+   (dxAskLines) are handed in, because this helper calls nothing outside
+   itself. A line marked clock is worded by deadlineText, since it changes
+   with the time; any other line is the sent one. waits is dxDeadlineText's.
+   Away from decide and build an item shows its headline and its open
+   decisions, and no assumptions, since nothing goes ahead on them there.
+   An assumption's index is its number for a dispute: from 1 among the
+   records that are objects, as the server counts them.
    Every string a model or the operator wrote is returned as it is. */
-function dxCards(board, nowMs, mode, waits) {
+function dxCards(board, nowMs, mode, waits, deadlineText, askLines) {
   const isObj = function (v) { return !!v && typeof v === "object" && !Array.isArray(v); };
   const isText = function (v) { return typeof v === "string" && v !== ""; };
   const text = function (v) { return typeof v === "string" ? v : ""; };
-  const pad = function (n) { return (n < 10 ? "0" : "") + n; };
-  const deadlineText = function (d) {
-    if (d.reversible !== true) return "A one-way door: it waits for you.";
-    if (isObj(d.suggested) && d.suggested.fits === false) {
-      return "The screen doubts the precedent fits: it waits for you.";
-    }
-    let label = null;
-    (Array.isArray(d.options) ? d.options : []).forEach(function (o) {
-      if (label === null && isObj(o) && o.key === d.recommended && typeof o.label === "string") label = o.label;
-    });
-    const at = typeof d.deadline === "string" ? Date.parse(d.deadline) : NaN;
-    if (label === null || isNaN(at)) return "Waits for your answer.";
-    const t = new Date(at);
-    const when = t.getUTCFullYear() + "-" + pad(t.getUTCMonth() + 1) + "-" + pad(t.getUTCDate()) + " " +
-      pad(t.getUTCHours()) + ":" + pad(t.getUTCMinutes()) + " UTC";
-    const passed = nowMs >= at;
-    if (mode === "on") {
-      return passed
-        ? "The deadline passed: the factory uses " + label +
-          (waits ? " on the first tick after it runs again." : " on its next tick.")
-        : "If nobody answers by " + when + ", the factory uses " + label + ".";
-    }
-    return passed
-      ? "The deadline passed: the factory would have used " + label + "."
-      : "Waits for your answer. In mode on the factory would use " + label + " at " + when + ".";
-  };
+  const objects = function (v) { return Array.isArray(v) ? v.filter(isObj) : []; };
   const options = function (d) {
-    return (Array.isArray(d.options) ? d.options : []).filter(isObj).map(function (o) {
-      return { key: o.key, label: text(o.label), leadsTo: text(o.leadsTo), recommended: o.key === d.recommended };
+    return objects(d.options).map(function (o) {
+      const one = { key: o.key, label: text(o.label), leadsTo: text(o.leadsTo), recommended: o.key === d.recommended };
+      // The button's words are the line the command line prints for the option.
+      const line = askLines({ open: [{ options: [one] }] }).filter(function (l) { return l[0] === "option"; })[0];
+      one.line = line ? line[1] : "";
+      return one;
     });
   };
   const VIA = { tab: "you (in the editor)", cli: "you (command line)", telegram: "you (Telegram)" };
@@ -2671,40 +2671,54 @@ function dxCards(board, nowMs, mode, waits) {
   Object.keys(isObj(board) ? board : {}).forEach(function (stage) {
     (Array.isArray(board[stage]) ? board[stage] : []).forEach(function (it) {
       if (!isObj(it)) return;
-      const decisions = Array.isArray(it.decisions) ? it.decisions.filter(isObj) : [];
+      const decisions = objects(it.decisions);
       const open = decisions.filter(function (d) { return !isObj(d.answer); });
       const settled = decisions.filter(function (d) { return isObj(d.answer); });
-      const assumptions = Array.isArray(it.assumptions) ? it.assumptions.filter(isObj) : [];
+      const stored = Array.isArray(it.assumptions) ? it.assumptions : [];
       const settling = stage === "decide" || stage === "build";
       const questions = isObj(it.questions) ? it.questions : {};
       const canContinue = stage === "decide" && !it.review && isText(questions.screenedAt) &&
         !open.length && !isText(it.confirmedAt);
-      if (!open.length && !(settling && (decisions.length || assumptions.length || canContinue))) return;
+      if (!open.length && !(settling && (decisions.length || objects(stored).length || canContinue))) return;
+      const ask = isObj(it.questionsAsk) ? it.questionsAsk : {};
+      const sent = {};
+      objects(ask.open).forEach(function (d) { sent[d.id] = d; });
+      const assumed = function (list) {
+        return objects(list).filter(function (a) { return isObj(stored[a.index]); }).map(function (a) {
+          const src = stored[a.index].source;
+          return { index: objects(stored.slice(0, a.index)).length + 1, text: text(a.text),
+            question: text(a.question), answer: text(a.answer), detail: text(a.detail),
+            source: isObj(src) ? text(src.kind) + " " + text(src.ref) : null };
+        });
+      };
+      const counts = askLines(ask, false).filter(function (l) { return l[0] === "count"; })
+        .map(function (l) { return l[1]; });
+      // Elsewhere nothing goes ahead on them and none can be answered.
+      const user = settling ? assumed(ask.user) : [], engineering = settling ? assumed(ask.engineering) : [];
       cards.push({
         id: String(it.id), name: text(it.name), since: it.stageSince, stage: stage,
+        headline: text(ask.headline), goes: settling ? text(ask.goes) : "",
         open: open.map(function (d) {
           const s = isObj(d.suggested) ? d.suggested : null;
+          const say = isObj(sent[d.id]) ? sent[d.id] : {};
           let suggestion = null;
           if (s) {
             let label = String(s.option);
             options(d).forEach(function (o) { if (o.key === s.option) label = o.label; });
-            suggestion = { precedent: text(s.precedent), option: s.option, label: label, fits: s.fits !== false,
-              text: "Precedent " + text(s.precedent) + " suggests: " + label +
-                (s.fits === false ? " (the screen doubts it fits)." : ".") };
+            suggestion = { precedent: text(s.precedent), option: s.option,
+              text: "An earlier answer of yours (" + text(s.precedent) + ") would choose: " + label + "." };
           }
           return { id: d.id, question: text(d.question), context: text(d.context), options: options(d),
-            oneWayDoor: d.reversible !== true, door: isText(d.door) ? d.door : null,
-            deadlineText: stage === "decide" ? deadlineText(d) : "Nothing is applied while it is at " + stage + ".",
+            flagged: d.reversible !== true, door: isText(d.door) ? d.door : null, detail: text(d.detail),
+            deadlineText: say.clock === true ? deadlineText(d, nowMs, mode, waits) : text(say.waits),
             suggestion: suggestion };
         }),
         settled: settled.map(function (d) {
           return { id: d.id, question: text(d.question), answerText: answerText(d), byText: byText(d.answer),
             canChange: settling, at: text(d.answer.at), note: text(d.answer.note), options: options(d) };
         }),
-        assumptions: assumptions.map(function (a, i) {
-          const src = isObj(a.source) ? text(a.source.kind) + " " + text(a.source.ref) : null;
-          return { index: i + 1, question: text(a.question), answer: text(a.answer), source: src };
-        }),
+        user: user, userHead: user.length ? counts[0] : "",
+        engineering: engineering, engineeringHead: engineering.length ? counts[counts.length - 1] : "",
         canContinue: canContinue,
       });
     });
@@ -4463,7 +4477,7 @@ function fxDismissButton(id, after) {
 
 function fxNoteField(id, label) {
   const ta = h("textarea", { class: "fx-note", rows: "2", id: "fx-note-" + id.replace(/[^\w-]/g, "_"),
-    "aria-label": label, placeholder: "What should the next groom look at? (1 to 500 characters)" });
+    "aria-label": label, placeholder: "What should the factory look at this time? (1 to 500 characters)" });
   ta.value = fxUI.notes[id] || "";
   ta.addEventListener("input", function () {
     if (ta.value) fxUI.notes[id] = ta.value;
@@ -4492,13 +4506,13 @@ function fxRemoveButton(id, onConfirm) {
   } };
 }
 
-/* "Groom again" sends the item back to groom with the stale signal as its note,
+/* "Look at it again" sends the item back to groom with the stale signal as its note,
    from a stale row and from a review card alike. */
 function fxGroomAgainButton(id, since, note, ui) {
   const btn = h("button", { class: "btn small", type: "button", "data-action": "groom-again",
     onClick: function () {
       fxReview({ id: id, action: "send-back", since: since, note: note, stale: true }, ui);
-    } }, "Groom again");
+    } }, "Look at it again");
   ui.controls.push(btn);
   return btn;
 }
@@ -4526,12 +4540,13 @@ function fxReviewCardEl(card, blocked) {
   });
   const ui = fxActionUI(say, [remove.el], remove.reset);
   const kids = [h("div", { class: "fx-card-head" },
-    h("strong", { class: "fx-card-title" }, card.title),
-    card.verdictText ? h("span", { class: "fx-tag" }, card.verdictText) : null)];
-  if (card.summary) kids.push(h("p", { class: "fx-pre fx-summary" }, card.summary));
-  if (card.reasons.length) {
-    kids.push(h("ul", { class: "fx-list fx-reasons" },
-      card.reasons.map(function (r) { return h("li", null, r); })));
+    h("strong", { class: "fx-card-title" }, card.title))];
+  if (card.headline) kids.push(h("div", { class: "fx-ask-head fx-headline" }, card.headline));
+  if (card.proposes) kids.push(h("p", { class: "fx-pre fx-summary fx-proposes" }, card.proposes));
+  if (card.why) kids.push(h("p", { class: "fx-pre fx-summary fx-why" }, card.why));
+  // Without a suggestion in the voice, the summary the look at the item left.
+  if (!card.proposes && !card.why && card.summary) {
+    kids.push(h("p", { class: "fx-pre fx-summary" }, card.summary));
   }
   if (blocked) {
     kids.push(h("div", { class: "fx-subhead" }, "What the build asked"));
@@ -4545,7 +4560,7 @@ function fxReviewCardEl(card, blocked) {
   }
   if (card.changes.length) {
     kids.push(h("div", { class: "fx-subhead" },
-      card.actions.accept ? "What Accept would write" : "What the groom proposes"));
+      card.actions.accept ? "What Accept would write" : "What the factory suggests"));
     kids.push(h("dl", { class: "fx-changes" }, card.changes.map(function (c) {
       return [h("dt", null, c.label), h("dd", { class: "fx-pre" }, c.text)];
     })));
@@ -4556,7 +4571,7 @@ function fxReviewCardEl(card, blocked) {
       card.evidence.map(function (e) { return h("li", null, e); })));
   }
   if (card.scores.length) {
-    kids.push(h("div", { class: "fx-subhead" }, "Triage scores (0 to 2)"));
+    kids.push(h("div", { class: "fx-subhead" }, "How the factory rated it (0 to 2)"));
     kids.push(h("table", { class: "fx-table fx-scores" }, h("tbody", null,
       card.scores.map(function (s) {
         return h("tr", { "data-score": s.key }, h("th", { scope: "row" }, s.label),
@@ -4580,31 +4595,38 @@ function fxReviewCardEl(card, blocked) {
   if (target) kids.push(h("div", { class: "fx-detail fx-pre fx-merge-target" }, target.text));
   const offered = card.actions.accept && !(target && !target.open);
 
-  // Accept, with the route and the "without the groom changes" box.
+  // What Accept does and what else to know, in the server's words, above the controls.
+  if (offered && card.acceptLine) {
+    kids.push(h("div", { class: "fx-ask-head" }, "If you accept"));
+    kids.push(h("p", { class: "fx-pre fx-summary fx-accept-line" }, card.acceptLine));
+  }
+  card.notes.forEach(function (n) { kids.push(h("div", { class: "fx-detail fx-pre fx-card-note" }, n)); });
+
+  // Accept, with the way it goes on and the "without the suggested changes" box.
   const accept = [];
   if (offered) {
     let sel = null;
     let box = null;
     if (card.actions.route) {
-      sel = h("select", { class: "fx-route", "aria-label": "Route for " + card.id },
-        card.route.selected ? null : h("option", { value: "" }, "Choose a route"),
+      sel = h("select", { class: "fx-route", "aria-label": "How " + card.id + " goes on" },
+        card.route.selected ? null : h("option", { value: "" }, "Choose one"),
         card.route.options.map(function (r) {
-          return h("option", { value: r }, r + (r === card.route.proposed ? " (proposed)" : ""));
+          return h("option", { value: r }, card.route.words[r] + (r === card.route.proposed ? " (suggested)" : ""));
         }));
       sel.value = card.route.selected;
       ui.controls.push(sel);
-      accept.push(h("label", { class: "fx-inline" }, "Route ", sel));
+      accept.push(h("label", { class: "fx-inline" }, "How it goes on ", sel));
     }
     if (card.actions.withoutGroom) {
       box = h("input", { type: "checkbox", class: "fx-nogroom" });
       ui.controls.push(box);
-      accept.push(h("label", { class: "fx-inline" }, box, " Without the groom changes"));
+      accept.push(h("label", { class: "fx-inline" }, box, " Without the suggested changes"));
     }
     const acceptBtn = h("button", { class: "btn small primary", type: "button", "data-action": "accept",
       onClick: function () {
         const body = { id: card.id, action: "accept", since: card.since };
         if (sel) {
-          if (!sel.value) { say("Choose a route first."); return; }
+          if (!sel.value) { say("Choose how it goes on first."); return; }
           // The proposed route is left to the server, which may lower it at a door.
           if (sel.value !== card.route.proposed) body.route = sel.value;
         }
@@ -4614,10 +4636,6 @@ function fxReviewCardEl(card, blocked) {
     ui.controls.push(acceptBtn);
     accept.push(acceptBtn);
   }
-  // Why there is no Accept, or what a split's or merge's Accept writes.
-  if (card.acceptNote && (offered || !card.actions.accept)) {
-    accept.push(h("div", { class: "fx-detail fx-accept-note" }, card.acceptNote));
-  }
 
   const note = fxNoteField(card.id, "Note for sending " + card.id + " back");
   const sendBack = h("button", { class: "btn small", type: "button", "data-action": "send-back",
@@ -4625,7 +4643,7 @@ function fxReviewCardEl(card, blocked) {
       const text = note.value.trim();
       if (!text || text.length > 500) {
         say("Send back needs a note of 1 to 500 characters" +
-          (text ? " (this one has " + text.length + ")" : "") + ": what the next groom should look at.");
+          (text ? " (this one has " + text.length + ")" : "") + ": what the factory should look at this time.");
         return;
       }
       fxReview({ id: card.id, action: "send-back", since: card.since, note: text }, ui);
@@ -4666,7 +4684,7 @@ function fxParkedRowEl(row) {
       const text = note.value.trim();
       if (!text || text.length > 500) {
         err.say("Send back needs a note of 1 to 500 characters" +
-          (text ? " (this one has " + text.length + ")" : "") + ": what the next groom should look at.");
+          (text ? " (this one has " + text.length + ")" : "") + ": what the factory should look at this time.");
         return;
       }
       fxReview({ id: row.id, action: "send-back", since: row.since, note: text }, ui);
@@ -4814,7 +4832,10 @@ function fxPullRowEl(row) {
 function fxNeedsYouPanel(fx) {
   const board = fx.board || {};
   const reviewed = (board.decide || []).filter(function (it) { return fxReviewCard(it); });
-  const cards = reviewed.map(function (it) { return fxReviewCardEl(fxReviewCard(it), fxBlockedCard(it)); });
+  const cards = reviewed.map(function (it) {
+    const item = (state.items || []).filter(function (x) { return x && x.id === it.id; })[0];
+    return fxReviewCardEl(fxReviewCard(it, item && item.status), fxBlockedCard(it));
+  });
   // A pull request the factory takes the rest of the way is not the operator's:
   // the board says so at merge.
   const pulls = fxPullRows(fx.prs, fxBuildMode(fx), function (ask) { return fxAskLines(ask); })
@@ -4860,7 +4881,7 @@ function fxReadyPanel(fx) {
   const body = rows.length
     ? h("table", { class: "fx-table", id: "fx-ready" },
         h("thead", null, h("tr", null, h("th", null, "Item"), h("th", null, "Name"),
-          h("th", null, "Route"), h("th", null, "Decisions"), h("th", null, ""))),
+          h("th", null, "How it goes on"), h("th", null, "Decisions"), h("th", null, ""))),
         h("tbody", null, rows.map(function (r) {
           const btn = byHand
             ? h("button", { class: "btn small", type: "button", "data-action": "copy" }, "Copy prompt")
@@ -5050,8 +5071,11 @@ function fxSettingsPanel(fx) {
 // drafts: {key: text}, what is typed in a field, kept across redraws.
 // shown: {key: true}, the text boxes the operator opened.
 // noPrecedent: {key: true}, answers whose "Use this for similar questions" is unticked.
+// details: {key: true}, the folds that are open (dxFold): a redraw keeps them open.
+// folds: {key: true}, the folds drawn now, so a gone one is forgotten.
 // scrollTo: an item id to bring into view on the next draw.
-const dxUI = { msgs: {}, busy: {}, drafts: {}, shown: {}, noPrecedent: {}, notice: null, error: null,
+const dxUI = { msgs: {}, busy: {}, drafts: {}, shown: {}, noPrecedent: {}, details: {}, folds: {},
+               notice: null, error: null,
                scrollTo: null, drawn: {} };
 
 /* The count on the tab button. Called whenever state.fx is set. */
@@ -5095,26 +5119,26 @@ async function loadDecisions() {
 function dxWaits(fx) {
   return !!(fx && (fx.stopped || !(fx.config && fx.config.enabled)));
 }
-/* Rewrite each drawn deadline line from the decision as the status has it now. */
+/* The tab's cards from a status, as of now. */
+function dxCardsNow(fx) {
+  return dxCards(fx.board, Date.now(), fx.decisions && fx.decisions.mode, dxWaits(fx),
+    function (d, nowMs, mode, waits) { return dxDeadlineText(d, nowMs, mode, waits); },
+    function (ask, full) { return dxAskLines(ask, full); });
+}
+/* Rewrite each drawn line that says why a decision waits, as the status and
+   the clock have it now. One whose words do not change with the time is
+   written again with the same text. */
 function dxRefreshDeadlines() {
   const root = document.getElementById("decisions-root");
-  const fx = state.fx;
-  if (!root || !fx) return;
+  if (!root || !state.fx) return;
+  const said = {};
+  dxCardsNow(state.fx).forEach(function (card) {
+    card.open.forEach(function (d) { said[card.id + ":" + d.id] = d.deadlineText; });
+  });
   const lines = root.querySelectorAll(".dx-deadline");
   for (let i = 0; i < lines.length; i++) {
-    const id = lines[i].getAttribute("data-id"), qid = lines[i].getAttribute("data-decision");
-    Object.keys(fx.board || {}).forEach(function (stage) {
-      // Elsewhere the line says nothing is applied (dxCards): it does not follow the clock.
-      if (stage !== "decide") return;
-      (Array.isArray(fx.board[stage]) ? fx.board[stage] : []).forEach(function (it) {
-        if (!it || String(it.id) !== id || !Array.isArray(it.decisions)) return;
-        it.decisions.forEach(function (d) {
-          if (d && d.id === qid && !d.answer) {
-            lines[i].textContent = dxDeadlineText(d, Date.now(), fx.decisions && fx.decisions.mode, dxWaits(fx));
-          }
-        });
-      });
-    });
+    const text = said[lines[i].getAttribute("data-id") + ":" + lines[i].getAttribute("data-decision")];
+    if (typeof text === "string") lines[i].textContent = text;
   }
 }
 /* Open the Decisions tab at an item's card, or its first settled decision. */
@@ -5142,6 +5166,21 @@ function dxCloseBox(box, keys) {
   keys.forEach(function (k) { delete dxUI.drafts[k]; delete dxUI.shown[k]; });
   const fields = box.querySelectorAll(".dx-field");
   for (let i = 0; i < fields.length; i++) fields[i].value = "";
+}
+/* A closed part of a card, opened by the operator and kept open across
+   redraws. It does not close over a text box that holds text: a hidden box
+   never holds any (dxCloseBox). */
+function dxFold(key, summary, kids) {
+  dxUI.folds[key] = true;
+  const el = h("details", { class: "fx-pr-detail dx-fold", open: !!dxUI.details[key] },
+    h("summary", null, summary), kids);
+  el.addEventListener("toggle", function () {
+    const fields = el.querySelectorAll(".dx-field");
+    for (let i = 0; i < fields.length && !el.open; i++) if (fields[i].value) el.open = true;
+    if (el.open) dxUI.details[key] = true;
+    else delete dxUI.details[key];
+  });
+  return el;
 }
 /* Forget what was typed and opened for the keys `test` names. */
 function dxForget(test) {
@@ -5241,7 +5280,7 @@ function dxExtras(base, controls) {
 }
 
 /* The ways to answer decision d (open, or settled and being changed): a
-   button per option, the recommended one marked; "Write an answer"; the
+   button per option with the option's line; "Write an answer"; the
    precedent box and the note. change is true only in the Change box of a
    settled decision: an open one's answer never replaces one given since. */
 function dxAnswerControls(card, d, ui, change) {
@@ -5257,12 +5296,10 @@ function dxAnswerControls(card, d, ui, change) {
       dxDecideBody(card.id, card.since, "answer", what, extras.values()), ui, forget);
   };
   const opts = d.options.map(function (o) {
-    const suggested = d.suggestion && d.suggestion.option === o.key;
     const btn = h("button", { class: "btn small" + (o.recommended ? " primary" : ""), type: "button",
       "data-action": "option", "data-decision": d.id, "data-option": o.key,
       onClick: function () { send({ option: o.key }); } },
-      o.label + (o.recommended ? " (recommended)" : "") +
-        (suggested ? " (precedent " + d.suggestion.precedent + " suggests it)" : ""));
+      o.line);
     ui.controls.push(btn);
     return h("li", { class: "dx-option" }, btn, o.leadsTo ? h("span", { class: "fx-detail dx-leads" }, o.leadsTo) : null);
   });
@@ -5293,31 +5330,59 @@ function dxAnswerControls(card, d, ui, change) {
     toggle ? h("div", { class: "fx-card-actions" }, toggle) : null, box, extras.el];
 }
 
+/* One open decision: the situation, the question, the options, why it waits.
+   Its exact technical meaning and the name of what flagged it are in the
+   fold. */
 function dxOpenEl(card, d, ui) {
+  const settling = card.stage === "decide" || card.stage === "build";
+  const controls = settling ? dxAnswerControls(card, d, ui, false) : [];
+  const exact = [d.detail ? h("div", { class: "fx-pre dx-detail" }, d.detail) : null,
+    d.door ? h("div", { class: "fx-detail fx-pre" }, "What flagged it: " + d.door + ".") : null];
   return h("div", { class: "dx-decision", "data-decision": d.id },
-    h("div", { class: "fx-card-head" },
-      h("strong", { class: "fx-pre dx-question" }, d.id + ". " + d.question),
-      d.oneWayDoor ? h("span", { class: "fx-tag dx-door" }, "One-way door" + (d.door ? ": " + d.door : "")) : null),
     d.context ? h("p", { class: "fx-pre dx-context" }, d.context) : null,
-    h("div", { class: "fx-detail dx-deadline" + (d.oneWayDoor ? " fx-door" : ""), "data-id": card.id,
+    h("strong", { class: "fx-pre dx-question" }, d.question),
+    controls[0],
+    h("div", { class: "fx-detail dx-deadline" + (d.flagged ? " fx-door" : ""), "data-id": card.id,
       "data-decision": d.id }, d.deadlineText),
-    d.suggestion ? h("div", { class: "fx-detail dx-suggestion" }, d.suggestion.text) : null,
-    card.stage === "decide" || card.stage === "build"
-      ? dxAnswerControls(card, d, ui, false)
+    d.suggestion ? h("div", { class: "fx-detail fx-pre dx-suggestion" }, d.suggestion.text) : null,
+    settling ? controls.slice(1)
       : h("div", { class: "fx-detail dx-readonly" }, "It can be answered when " + card.id +
-          " is at decide or build. It is at " + card.stage + " now."));
+          " is at decide or build. It is at " + card.stage + " now."),
+    d.detail || d.door ? dxFold("decision:" + card.id + ":" + d.id, "Exact meaning", exact) : null);
 }
 
-/* One assumption, with "That is wrong" opening a box for the right answer:
-   the assumption becomes a decision settled by that answer. */
+/* What the factory goes ahead on: what someone using the product would
+   notice as a list, the engineering choices counted on a closed fold.
+   No assumption is left out: one the run did not sort is in the fold. */
+function dxAssumedEls(card, ui, canChange) {
+  const list = function (rows) {
+    return h("ul", { class: "fx-list dx-assumptions" },
+      rows.map(function (a) { return dxAssumptionEl(card, a, ui, canChange); }));
+  };
+  if (!card.user.length && !card.engineering.length) return null;
+  return [h("div", { class: "fx-ask-head dx-goes" }, card.goes),
+    card.user.length ? [h("div", { class: "fx-subhead" }, card.userHead), list(card.user)] : null,
+    card.engineering.length
+      ? dxFold("engineering:" + card.id, card.engineeringHead, list(card.engineering)) : null];
+}
+
+/* One assumption, with its question, its answer, its exact meaning and where
+   it comes from in a fold, and "That is wrong" opening a box for the right
+   answer: the assumption becomes a decision settled by that answer. The box
+   shows the stored question and the exact meaning first, because the answer
+   is recorded against those and not against the everyday sentence. */
 function dxAssumptionEl(card, a, ui, canChange) {
   // Keyed by the question too: after the assumptions shift, a text typed for
   // one is never shown under another.
   const base = card.id + ":A" + a.index + ":" + a.question;
   const key = "wrong:" + base;
-  const kids = [h("div", { class: "fx-pre dx-question" }, a.question),
-    h("div", { class: "fx-pre dx-assumed" }, "Assumed: " + a.answer),
-    h("div", { class: "fx-detail" }, a.source ? "Source: " + a.source + "." : "No source: the factory assumed it.")];
+  const kids = [h("div", { class: "fx-pre dx-says" }, a.text),
+    dxFold("assumption:" + base, "Exact meaning", [
+      h("div", { class: "fx-pre dx-question" }, a.question),
+      h("div", { class: "fx-pre dx-assumed" }, "Assumed: " + a.answer),
+      a.detail ? h("div", { class: "fx-pre dx-detail" }, a.detail) : null,
+      h("div", { class: "fx-detail fx-pre" }, a.source ? "Source: " + a.source + "."
+        : "No source: the factory assumed it.")])];
   if (canChange) {
     const text = dxField(key, "What is right instead, for " + card.id + " assumption " + a.index,
       "What is right instead? One line (up to 1,000 characters)", 1000);
@@ -5336,6 +5401,8 @@ function dxAssumptionEl(card, a, ui, canChange) {
     // Open while it holds text: a hidden box never holds any (dxCloseBox).
     const open = dxUI.shown[key] || dxUI.drafts[key] || dxUI.drafts["note:" + base];
     const box = h("div", { class: "dx-write", hidden: !open },
+      h("div", { class: "fx-detail fx-pre dx-disputed" }, "You are answering: " + a.question),
+      a.detail ? h("div", { class: "fx-detail fx-pre dx-disputed-detail" }, a.detail) : null,
       h("div", { class: "fx-card-actions" }, text, send), extras.el);
     const toggle = h("button", { class: "btn small ghost", type: "button", "data-action": "wrong",
       onClick: function () {
@@ -5362,14 +5429,10 @@ function dxCardEl(card) {
     h("strong", { class: "fx-card-title" }, card.id + " " + card.name),
     h("span", { class: "fx-tag" }, "at " + card.stage + " since " + fxWhen(card.since)))];
   if (card.open.length) {
-    kids.push(h("div", { class: "fx-subhead" }, card.open.length === 1 ? "Open decision" : "Open decisions"));
+    kids.push(h("div", { class: "fx-ask-head dx-headline" }, card.headline));
     kids.push(h("div", { class: "dx-decisions" }, card.open.map(function (d) { return dxOpenEl(card, d, ui); })));
   }
-  if (card.assumptions.length) {
-    kids.push(h("div", { class: "fx-subhead" }, "What the factory assumed"));
-    kids.push(h("ul", { class: "fx-list dx-assumptions" },
-      card.assumptions.map(function (a) { return dxAssumptionEl(card, a, ui, canChange); })));
-  }
+  kids.push(dxAssumedEls(card, ui, canChange));
   if (card.canContinue) {
     const cont = h("button", { class: "btn small primary", type: "button", "data-action": "continue",
       onClick: function () {
@@ -5381,13 +5444,13 @@ function dxCardEl(card) {
       h("span", { class: "fx-detail" }, "Nothing is left to ask. Continue sends " + card.id + " to build."), cont));
   }
   const note = dxField("back:" + card.id, "Note for sending " + card.id + " back",
-    "What should the next groom look at? (1 to 500 characters)", 500);
+    "What should the factory look at this time? (1 to 500 characters)", 500);
   const sendBack = h("button", { class: "btn small", type: "button", "data-action": "send-back",
     onClick: function () {
       const text = dxLine(note.value);
       if (!text || text.length > 500) {
         ui.say("Send back needs a note of 1 to 500 characters" +
-          (text ? " (this one has " + text.length + ")" : "") + ": what the next groom should look at.");
+          (text ? " (this one has " + text.length + ")" : "") + ": what the factory should look at this time.");
         return;
       }
       dxSend(card.id, "/api/factory/review", { id: card.id, action: "send-back", since: card.since, note: text },
@@ -5410,10 +5473,10 @@ function dxWaitingPanel(fx, cards) {
   const away = cards.filter(function (c) { return !settling(c) && c.open.length; });
   const mode = fx.decisions && fx.decisions.mode;
   const sub = mode === "on"
-    ? "Mode on: a reversible decision takes its recommended answer at its deadline."
+    ? "When a question has a time to answer by and you do not answer by then, the factory goes with the answer it suggested."
     : mode === "report"
-      ? "Mode report: nothing is settled without you, and an item leaves decide only when you answer or press Continue."
-      : "The questions stage is switched off. What is here was asked before.";
+      ? "The factory chooses nothing by itself in this project. An item goes on only when you have answered its questions or pressed Continue."
+      : "The factory asks no new questions in this project. What is here was asked before.";
   const body = [waiting.length
     ? h("div", { class: "fx-cards", id: "dx-waiting" }, waiting.map(dxCardEl))
     : h("div", { class: "fx-detail", id: "dx-waiting" }, "Nothing is waiting for your answer.")];
@@ -5470,7 +5533,7 @@ function dxSettledPanel(cards) {
     })));
   }
   const quiet = cards.filter(function (c) {
-    return !c.open.length && !c.canContinue && c.assumptions.length;
+    return !c.open.length && !c.canContinue && c.user.length + c.engineering.length;
   });
   quiet.forEach(function (card) {
     const err = dxCardError(card.id, "assumed:" + card.id);
@@ -5479,9 +5542,7 @@ function dxSettledPanel(cards) {
     const canChange = card.stage === "decide" || card.stage === "build";
     ui.el = h("div", { class: "dx-assumed-group", "data-id": card.id, "data-dx-item": card.id },
       h("div", { class: "fx-subhead" }, "Assumed for " + card.id + " " + card.name),
-      h("ul", { class: "fx-list dx-assumptions" },
-        card.assumptions.map(function (a) { return dxAssumptionEl(card, a, ui, canChange); })),
-      err.box);
+      dxAssumedEls(card, ui, canChange), err.box);
     if (dxUI.busy[card.id]) ui.busy(true);
     body.push(ui.el);
   });
@@ -5577,8 +5638,10 @@ function renderDecisions() {
       "This editor's server is older than the Decisions tab. Restart the editor to see decisions here."));
   }
   dxUI.drawn = {};
-  const cards = dxCards(fx.board, Date.now(), fx.decisions && fx.decisions.mode, dxWaits(fx));
+  dxUI.folds = {};
+  const cards = dxCardsNow(fx);
   const panels = [dxWaitingPanel(fx, cards), dxSettledPanel(cards), dxPrecedentsPanel(fx), dxSharesPanel(fx)];
+  Object.keys(dxUI.details).forEach(function (key) { if (!dxUI.folds[key]) delete dxUI.details[key]; });
   if (fxUI.loadError) root.append(h("div", { class: "band error" }, "Could not refresh. " + fxUI.loadError));
   if (dxUI.error) root.append(h("div", { class: "band error" }, dxUI.error));
   if (dxUI.notice) root.append(h("div", { class: "band ok" }, dxUI.notice));

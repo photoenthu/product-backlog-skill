@@ -43,6 +43,7 @@ const fxEventText = extract("fxEventText");
 const fxDraftAfterRemove = extract("fxDraftAfterRemove");
 const dxCards = extract("dxCards");
 const dxDeadlineText = extract("dxDeadlineText");
+const dxAskLines = extract("dxAskLines");
 const dxCount = extract("dxCount");
 const dxShareText = extract("dxShareText");
 const dxPrecedentRows = extract("dxPrecedentRows");
@@ -100,7 +101,7 @@ for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBack
                     "prioritizePrompt", "proposalDecisions", "projectedDistribution", "factoryHealth", "fxDraftAfterToggle", "fxBudgetRows",
                     "fxHoldResumable", "fxReviewCard", "fxReadyRows", "fxStaleRows", "fxShareText",
                     "fxDailyText", "fxParkedRows", "fxEventText", "fxDraftAfterRemove",
-                    "dxCards", "dxDeadlineText", "dxCount", "dxShareText", "dxPrecedentRows",
+                    "dxCards", "dxDeadlineText", "dxAskLines", "dxCount", "dxShareText", "dxPrecedentRows",
                     "dxDecideBody", "fxResumeNotice", "fxTelegramLines", "fxPullRows", "fxAskLines", "fxMainText",
                     "fxBlockedCard", "fxCountsText", "fxNotNowLines", "fxMergeErrorText",
                     "fxEditorText", "fxAwayPullText", "fxBuildText", "fxInstructionsText", "deleteNotice", "fxMergeTarget", "fxSettledText"]) {
@@ -893,6 +894,10 @@ const reviewEntry = (over) => Object.assign({
     route: "operator-merges", confirmedBy: null,
   },
   review: { since: "2026-12-17T09:00:00Z", reasons: ["groom-report", "triage-report"] },
+  // What the server says (factory_asks.card). Not its real sentences: the tab
+  // holds none of them, so any text must come through as it is.
+  ask: { headline: "Headline " + IMG, proposes: "Proposes this.", why: "For that reason.",
+         accept: "What accept does.", notes: ["First note.", "Second note."] },
 }, over);
 
 const full = fxReviewCard(reviewEntry({}));
@@ -900,12 +905,24 @@ assert.equal(full.id, "BL-007");
 assert.equal(full.since, "2026-12-17T09:00:00Z");      // the entry's stageSince, sent back as is
 assert.equal(full.title, "BL-007 Frobnicate the widget");
 assert.equal(full.verdict, "revise");
-assert.equal(full.verdictText, "Groom verdict: revise");
 assert.equal(full.summary, "The item is right but vague.");
-assert.deepEqual(full.reasons, [
-  "The groom ran in report mode: its changes wait for you.",
-  "Triage ran in report mode: its route waits for you.",
-]);
+// The words are the server's, untouched.
+assert.equal(full.headline, "Headline " + IMG);
+assert.equal(full.proposes, "Proposes this.");
+assert.equal(full.why, "For that reason.");
+assert.equal(full.acceptLine, "What accept does.");
+assert.deepEqual(full.notes, ["First note.", "Second note."]);
+for (const gone of ["verdictText", "reasons", "acceptNote"]) assert.equal(gone in full, false, gone);
+// A part the server sent as nothing, or did not send, is null; a note that is no text is left out.
+const quietAsk = fxReviewCard(reviewEntry({ ask: { headline: "H", proposes: null, why: "", accept: null,
+  notes: ["n", 7, null] } }));
+assert.deepEqual([quietAsk.headline, quietAsk.proposes, quietAsk.why, quietAsk.acceptLine, quietAsk.notes],
+  ["H", null, null, null, ["n"]]);
+for (const noAsk of [undefined, null, "x", []]) {
+  const c = fxReviewCard(reviewEntry({ ask: noAsk }));
+  assert.deepEqual([c.headline, c.acceptLine, c.notes], [null, null, []], String(noAsk));
+  assert.equal(c.actions.accept, true);              // no ask at all takes no control away
+}
 assert.deepEqual(full.changes, [
   { label: "New name", text: "Frobnicate the widget quickly" },
   { label: "New description", text: "New text " + IMG },     // the model's text, untouched
@@ -927,13 +944,15 @@ assert.deepEqual(full.scores, [
 ]);
 assert.deepEqual(full.facts, ["Task type: feature. Complexity: simple.",
   "Open question: Which widget?", "Could not check: the CI config"]);
-assert.equal(full.door, "Matched the one-way door database (word \"migration\" in the description), " +
-  "so it is never routed hands-off.");
+assert.equal(full.door, "This was flagged as possibly hard to undo (word \"migration\" in the description), " +
+  "so the factory will not merge it by itself.");
+// The selector's words are everyday ones; the values are what the server takes.
+const WORDS = { "hands-off": "The factory merges it", "operator-merges": "You merge it",
+  "needs-decisions": "Ask me questions first" };
 assert.deepEqual(full.route, { proposed: "operator-merges", selected: "operator-merges",
-  options: ["operator-merges", "needs-decisions"] });
+  options: ["operator-merges", "needs-decisions"], words: WORDS });
 assert.deepEqual(full.actions, { accept: true, route: true, withoutGroom: true, sendBack: true, remove: true,
   groomAgain: false });
-assert.equal(full.acceptNote, null);
 assert.equal(full.stale, null);
 assert.equal(full.groomAgainNote, null);
 
@@ -942,14 +961,13 @@ const open = fxReviewCard(reviewEntry({ triage: Object.assign({}, reviewEntry({}
   { door: null, route: "hands-off" }) }));
 assert.equal(open.door, null);
 assert.deepEqual(open.route, { proposed: "hands-off", selected: "hands-off",
-  options: ["hands-off", "operator-merges", "needs-decisions"] });
+  options: ["hands-off", "operator-merges", "needs-decisions"], words: WORDS });
 // Triage proposed no route (a review row of the route table): the operator must choose.
 const noRoute = fxReviewCard(reviewEntry({ triage: Object.assign({}, reviewEntry({}).triage,
   { door: null, route: null }), review: { since: "x", reasons: ["triage-sent-back-again"] } }));
 assert.deepEqual(noRoute.route, { proposed: null, selected: "",
-  options: ["hands-off", "operator-merges", "needs-decisions"] });
+  options: ["hands-off", "operator-merges", "needs-decisions"], words: WORDS });
 assert.equal(noRoute.actions.accept, true);
-assert.deepEqual(noRoute.reasons, ["Triage would send it back to groom a second time."]);
 // A stored hands-off with a door (a hand edit): the server lowers it, so does the select.
 const lowered = fxReviewCard(reviewEntry({ triage: Object.assign({}, reviewEntry({}).triage,
   { route: "hands-off" }) }));
@@ -960,7 +978,7 @@ const applied = fxReviewCard(reviewEntry({ groom: Object.assign({}, reviewEntry(
   { applied: true, pending: {} }) }));
 assert.equal(applied.actions.withoutGroom, false);
 assert.deepEqual(applied.changes, []);
-// The signal of an item that may be out of date is on its card, with "Groom again"
+// The signal of an item that may be out of date is on its card, with "Look at it again"
 // beside it: the same send-back and note as a stale row's.
 const staleCard = fxReviewCard(reviewEntry({ stale: "a commit touched src/widget.py" }));
 assert.equal(staleCard.stale, "May be out of date: a commit touched src/widget.py.");
@@ -997,8 +1015,6 @@ assert.equal(split.verdict, "split");
 assert.deepEqual(split.actions, { accept: true, route: false, withoutGroom: false, sendBack: true, remove: true,
   groomAgain: false });
 assert.equal(split.acceptText, "Accept: split into 2 items");
-assert.equal(split.acceptNote, "Accept creates 2 new items from the parts above, with BL-008's priority " +
-  "and dependencies, and discards BL-008.");
 assert.equal(split.door, null);                  // no door: no door line
 assert.deepEqual(split.changes, [
   { label: "Part 1", text: "Thing one\nThe first." },
@@ -1006,21 +1022,19 @@ assert.deepEqual(split.changes, [
 ]);
 assert.deepEqual(split.scores, []);
 assert.equal(split.route, null);
-assert.deepEqual(split.reasons, ["The groom proposes to split it."]);
 // Five parts: the count follows.
 const five = [1, 2, 3, 4, 5].map(function (n) { return { name: "Part " + n, description: "d" }; });
 const split5 = fxReviewCard(reviewEntry({ triage: undefined,
   groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: five } } }));
 assert.equal(split5.acceptText, "Accept: split into 5 items");
 assert.equal(split5.actions.accept, true);
-// Parts the server would refuse: no Accept, and the note says why and what is left.
+// Parts the server would refuse: no Accept (the server's note says why).
 for (const parts of [[], [five[0]], five.concat([five[0]]), [five[0], { name: "x" }],
                      [five[0], { name: "", description: "d" }], [five[0], null], "two", undefined]) {
   const c = fxReviewCard(reviewEntry({ triage: undefined,
     groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: parts } } }));
   assert.equal(c.actions.accept, false, JSON.stringify(parts));
   assert.equal(c.acceptText, "Accept");
-  assert.equal(c.acceptNote, "The groom's parts cannot be used. Send it back or remove it.");
 }
 // A merge: one Accept carries it out; the duplicate is named.
 const merge = fxReviewCard(reviewEntry({ triage: undefined,
@@ -1029,8 +1043,6 @@ const merge = fxReviewCard(reviewEntry({ triage: undefined,
 assert.deepEqual(merge.actions, { accept: true, route: false, withoutGroom: false, sendBack: true, remove: true,
   groomAgain: false });
 assert.equal(merge.acceptText, "Accept: merge into BL-002");
-assert.equal(merge.acceptNote, "Accept discards BL-007 and notes it on BL-002. Items that depend on BL-007 " +
-  "will depend on BL-002.");
 assert.deepEqual(merge.changes, [{ label: "Duplicate of", text: "BL-002" }]);
 assert.equal(merge.route, null);
 // A merge that names no duplicate: no Accept.
@@ -1038,60 +1050,70 @@ for (const dup of [undefined, "", 7, { a: 1 }]) {
   const c = fxReviewCard(reviewEntry({ triage: undefined,
     groom: { verdict: "merge", summary: "s", evidence: [], pending: { duplicateOf: dup } } }));
   assert.equal(c.actions.accept, false, String(dup));
-  assert.equal(c.acceptNote, "The groom names no item it duplicates. Send it back or remove it.");
 }
-// A split or merge card shows the door it would carry (the server's oneClickDoor) and where
-// Accept carries it: such a card has no route.
-const doorSplit = fxReviewCard(reviewEntry({ triage: undefined,
-  oneClickDoor: { name: "schema", matched: "word \"database\" in the description" },
-  oneClickDoorCarried: true,
-  groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: five.slice(0, 2) } } }));
-assert.equal(doorSplit.door, "Matched the one-way door schema (word \"database\" in the description): " +
-  "Accept carries it to every part.");
-assert.equal(doorSplit.actions.accept, true);
-const doorMerge = fxReviewCard(reviewEntry({ triage: undefined, oneClickDoor: { name: "money" },
-  groom: { verdict: "merge", summary: "s", evidence: [], pending: { duplicateOf: "BL-002" } } }));
-assert.equal(doorMerge.door, "Matched the one-way door money: Accept carries it to BL-002.");
-// A triage record's door on a split card (no oneClickDoor from an older server) is said the same way.
-const triagedSplit = fxReviewCard(reviewEntry({
-  triage: Object.assign({}, reviewEntry({}).triage, { door: { name: "schema", matched: "m" } }),
-  groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: five.slice(0, 2) } } }));
-assert.equal(triagedSplit.door, "Matched the one-way door schema (m): Accept carries it to every part.");
-assert.equal(triagedSplit.route, null);
-// A door the server says Accept cannot carry: no Accept, and the server's own sentence.
-const gone = "BL-007 carries the one-way door \"ledger\", which is no longer in the factory's config, " +
-  "so its parts cannot carry it: put the door back in the config, or clear it (factory clear-door), " +
-  "then accept again; or send it back or remove it";
-const goneSplit = fxReviewCard(reviewEntry({ id: "BL-007", triage: undefined,
-  oneClickDoor: { name: "ledger", matched: "word \"journal\" in the description" },
-  oneClickDoorCarried: false, oneClickDoorNote: gone,
-  groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: five.slice(0, 2) } } }));
-assert.equal(goneSplit.actions.accept, false);
-assert.equal(goneSplit.acceptNote, gone + ".");
-assert.equal(goneSplit.door, "Matched the one-way door ledger (word \"journal\" in the description).");
-const goneMerge = fxReviewCard(reviewEntry({ id: "BL-007", triage: undefined, oneClickDoor: { name: "ledger" },
-  oneClickDoorCarried: false,
-  groom: { verdict: "merge", summary: "s", evidence: [], pending: { duplicateOf: "BL-002" } } }));
-assert.equal(goneMerge.actions.accept, false);
-assert.equal(goneMerge.acceptNote, "BL-007 carries a one-way door Accept cannot carry. Send it back or " +
-  "remove it.");
-for (const bad of [null, "schema", { matched: "x" }, { name: "" }]) {
-  assert.equal(fxReviewCard(reviewEntry({ triage: undefined, oneClickDoor: bad,
-    groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: five.slice(0, 2) } } })).door, null);
+// The flag a split or merge carries is said in the server's notes: the card adds no line of its own.
+for (const over of [{ triage: undefined, oneClickDoor: { name: "schema", matched: "m" }, oneClickDoorCarried: true },
+                    { triage: Object.assign({}, reviewEntry({}).triage, { door: { name: "schema", matched: "m" } }) }]) {
+  for (const groom of [{ verdict: "split", pending: { parts: five.slice(0, 2) } },
+                       { verdict: "merge", pending: { duplicateOf: "BL-002" } }]) {
+    const c = fxReviewCard(reviewEntry(Object.assign({}, over,
+      { groom: Object.assign({ summary: "s", evidence: [] }, groom) })));
+    assert.equal(c.door, null, groom.verdict);
+    assert.equal(c.route, null);
+    assert.equal(c.actions.accept, true);
+    assert.deepEqual(c.notes, ["First note.", "Second note."]);
+  }
 }
-// Only a split or merge card reads oneClickDoor.
-assert.equal(fxReviewCard(reviewEntry({ triage: Object.assign({}, reviewEntry({}).triage, { door: null }),
-  oneClickDoor: { name: "schema", matched: "m" } })).door, null);
+// A flag the server says Accept cannot carry: no Accept, and the server's refusal (written
+// for the command line) is not shown.
+for (const groom of [{ verdict: "split", pending: { parts: five.slice(0, 2) } },
+                     { verdict: "merge", pending: { duplicateOf: "BL-002" } }]) {
+  const c = fxReviewCard(reviewEntry({ triage: undefined, oneClickDoor: { name: "ledger" },
+    oneClickDoorCarried: false, oneClickDoorNote: "BL-007 carries the one-way door \"ledger\"",
+    groom: Object.assign({ summary: "s", evidence: [] }, groom) }));
+  assert.equal(c.actions.accept, false, groom.verdict);
+  assert.doesNotMatch(JSON.stringify(c), /one-way door/);
+}
+// Only a routed card says a flag by itself, and only one with a name.
+for (const door of [null, "schema", { matched: "x" }, { name: "" }]) {
+  assert.equal(fxReviewCard(reviewEntry({ triage: Object.assign({}, reviewEntry({}).triage, { door: door }) })).door,
+    null);
+}
+assert.equal(fxReviewCard(reviewEntry({ triage: Object.assign({}, reviewEntry({}).triage,
+  { door: { name: "money" } }) })).door,
+  "This was flagged as possibly hard to undo, so the factory will not merge it by itself.");
 // A split card marked "the item changed": Accept is withheld, as the server would refuse it.
 const changedSplit = fxReviewCard(reviewEntry({ id: "BL-008", triage: undefined, stale: "the item changed",
   groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: five.slice(0, 2) } } }));
 assert.equal(changedSplit.actions.accept, false);
 assert.equal(changedSplit.actions.groomAgain, true);
-assert.equal(changedSplit.acceptNote, "BL-008 changed since it was groomed. Send it back to be groomed " +
-  "again (Groom again), or remove it.");
 // Another stale signal leaves the split's Accept: the server refuses only a changed item.
 assert.equal(fxReviewCard(reviewEntry({ triage: undefined, stale: "an adjacent item changed",
   groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: five.slice(0, 2) } } })).actions.accept, true);
+// A split or merge whose ask says nothing of Accept has none: the server sees a refusal the
+// page cannot. On any other card the same button also accepts without the changes, and stays.
+for (const groom of [{ verdict: "split", summary: "s", evidence: [], pending: { parts: five.slice(0, 2) } },
+                     { verdict: "merge", summary: "s", evidence: [], pending: { duplicateOf: "BL-002" } }]) {
+  for (const [ask, offered] of [[{ headline: "H", accept: null }, false], [{ headline: "H", accept: "A" }, true]]) {
+    assert.equal(fxReviewCard(reviewEntry({ triage: undefined, groom: groom, ask: ask })).actions.accept, offered);
+  }
+}
+assert.equal(quietAsk.actions.accept, true);
+// An ask that says nothing of Accept leaves a button only where the same button works
+// with "Without the suggested changes": a verdict that ends the item has no such box.
+const silent = { headline: "H", accept: null };
+for (const verdict of ["done", "retire"]) {
+  assert.equal(fxReviewCard(reviewEntry({ ask: silent,
+    groom: { verdict: verdict, summary: "s", evidence: [], pending: { notes: "n" } } })).actions.accept, false, verdict);
+}
+assert.equal(fxReviewCard(reviewEntry({ ask: silent,
+  groom: { verdict: "stands", summary: "s", evidence: [], pending: {} } })).actions.accept, false);
+// An item closed in the backlog (its status is the page's own) has no Accept at all.
+for (const [status, offered] of [["shipped", false], ["discarded", false], ["new", true], ["pending", true]]) {
+  const c = fxReviewCard(reviewEntry({ ask: silent }), status);
+  assert.equal(c.actions.accept, offered, status);
+  assert.equal(c.actions.route, offered, status);
+}
 // The merge card names its target for the DOM code, which looks it up in the page's items.
 assert.equal(merge.mergeTarget, "BL-002");
 assert.equal(split.mergeTarget, null);
@@ -1102,10 +1124,10 @@ const items = [{ id: "BL-002", name: "Export every report", status: "pending" },
                { id: "BL-004", name: "Shipped export", status: "shipped" }];
 assert.deepEqual(fxMergeTarget("BL-002", items), { open: true, text: "Merges into BL-002 Export every report (pending)." });
 assert.deepEqual(fxMergeTarget("BL-003", items), { open: false,
-  text: "BL-003 Old export is discarded: it is no longer open. Send this item back to be groomed again, or remove it." });
+  text: "BL-003 Old export is discarded: it is no longer open. Send this item back to be looked at again, or remove it." });
 assert.deepEqual(fxMergeTarget("BL-004", items).open, false);
 assert.deepEqual(fxMergeTarget("BL-009", items), { open: false,
-  text: "BL-009 is not in the backlog: send this item back to be groomed again, or remove it." });
+  text: "BL-009 is not in the backlog: send this item back to be looked at again, or remove it." });
 assert.deepEqual(fxMergeTarget("BL-009", null).open, false);
 assert.equal(fxMergeTarget("BL-002", [{ id: "BL-002", name: IMG, status: "new" }]).text,
   "Merges into BL-002 " + IMG + " (new).");                // text only: the DOM puts it in textContent
@@ -1141,15 +1163,13 @@ assert.deepEqual(retire.changes[0], { label: "Discards it, because", text: "Nobo
 // Stands with no triage record: nothing to route, so no Accept.
 const noTriage = fxReviewCard(reviewEntry({ triage: undefined }));
 assert.equal(noTriage.actions.accept, false);
-assert.equal(noTriage.acceptNote, "BL-007 has no triage record to accept. Send it back or remove it.");
 // No groom record at all: no Accept either.
 const noGroom = fxReviewCard(reviewEntry({ groom: undefined }));
 assert.equal(noGroom.actions.accept, false);
 assert.equal(noGroom.verdict, null);
-assert.equal(noGroom.acceptNote, "BL-007 has no groom record to accept. Send it back or remove it.");
-// An unknown reason is shown as it is; damaged parts never throw.
-assert.deepEqual(fxReviewCard(reviewEntry({ review: { since: "x", reasons: ["something-new"] } })).reasons,
-  ["something-new"]);
+// A reason nothing knows leaves the controls as they are; damaged parts never throw.
+assert.equal(fxReviewCard(reviewEntry({ review: { since: "x", reasons: ["something-new"] } })).actions.accept, true);
+assert.equal(fxReviewCard(reviewEntry({ review: { since: "x", reasons: 7 } })).actions.accept, true);
 const damaged = fxReviewCard(reviewEntry({ groom: { verdict: "revise", summary: 7, evidence: "x",
   pending: { brief: "x", changes: [1], notes: 3 } }, triage: { scores: "x", reasons: null, route: "nonsense" } }));
 assert.deepEqual(damaged.changes, []);
@@ -1187,20 +1207,24 @@ assert.deepEqual(fxReadyRows({
   questions: [{ id: "BL-012", name: "C", triage: { route: "needs-decisions" } }],
   decide: [reviewEntry({})], parked: [{ id: "BL-013", name: "D" }],
 }), [
-  { id: "BL-010", name: "A", stage: "build", route: "hands-off", decisions: 0, assumptions: 0 },
-  { id: "BL-011", name: "B", stage: "build", route: "no route recorded", decisions: 0, assumptions: 0 },
-  { id: "BL-012", name: "C", stage: "questions", route: "needs-decisions", decisions: 0, assumptions: 0 },
+  { id: "BL-010", name: "A", stage: "build", route: "The factory merges it", decisions: 0, assumptions: 0 },
+  { id: "BL-011", name: "B", stage: "build", route: "not chosen yet", decisions: 0, assumptions: 0 },
+  { id: "BL-012", name: "C", stage: "questions", route: "Ask me questions first", decisions: 0, assumptions: 0 },
 ]);
 // A row counts the item's decisions and assumptions; anything that is not a list counts 0.
 assert.deepEqual(fxReadyRows({ build: [{ id: "BL-030", name: "E",
   decisions: [{ id: "Q1" }, { id: "Q2" }, "x"], assumptions: [{ question: "q" }] },
   { id: "BL-031", name: "F", decisions: "x", assumptions: null }] }), [
-  { id: "BL-030", name: "E", stage: "build", route: "no route recorded", decisions: 2, assumptions: 1 },
-  { id: "BL-031", name: "F", stage: "build", route: "no route recorded", decisions: 0, assumptions: 0 }]);
+  { id: "BL-030", name: "E", stage: "build", route: "not chosen yet", decisions: 2, assumptions: 1 },
+  { id: "BL-031", name: "F", stage: "build", route: "not chosen yet", decisions: 0, assumptions: 0 }]);
 assert.deepEqual(fxReadyRows({}), []);
 assert.deepEqual(fxReadyRows(undefined), []);
 assert.deepEqual(fxReadyRows({ build: [{ id: "BL-1", name: "x", triage: { route: 7 } }] })[0].route,
-  "no route recorded");
+  "not chosen yet");
+// The words are the review card's own; a value of another release is shown as it is.
+for (const [value, words] of Object.entries(WORDS).concat([["later", "later"], ["constructor", "constructor"]])) {
+  assert.equal(fxReadyRows({ build: [{ id: "BL-1", name: "x", triage: { route: value } }] })[0].route, words);
+}
 
 /* ---------- fxStaleRows: items marked out of date ---------- */
 const longSignal = "a commit touched " + "x".repeat(600);
@@ -1285,7 +1309,7 @@ assert.equal(factoryHealth(oldStatus, T).state, "idle");
 assert.deepEqual(oldStatus.board.decide.map(fxReviewCard), [null]);
 assert.deepEqual(fxStaleRows(oldStatus.board), []);
 assert.deepEqual(fxReadyRows(oldStatus.board), [
-  { id: "BL-002", name: "Old build", stage: "build", route: "no route recorded", decisions: 0,
+  { id: "BL-002", name: "Old build", stage: "build", route: "not chosen yet", decisions: 0,
     assumptions: 0 }]);
 assert.deepEqual(dxCards(oldStatus.board, T, undefined), []);
 assert.equal(dxCount(oldStatus.board), 0);
@@ -1311,7 +1335,7 @@ assert.deepEqual(fxParkedRows(oldStatus.board), [
 /* ---------- fxReviewCard: a too-vague item's card offers no Accept ---------- */
 const vague = fxReviewCard(reviewEntry({ review: { since: "x", reasons: ["too-many-questions"] },
   questions: { at: "t", screenedAt: "t", tooMany: ["Which widget?", "How fast " + IMG, 7] } }));
-assert.equal(vague.title, "Too many open questions: BL-007 Frobnicate the widget");
+assert.equal(vague.title, "BL-007 Frobnicate the widget");       // the headline says what it is
 assert.deepEqual(vague.tooMany, ["Which widget?", "How fast " + IMG]);     // the model's text, untouched
 assert.equal(vague.actions.accept, false);
 assert.equal(vague.actions.route, false);
@@ -1319,8 +1343,6 @@ assert.equal(vague.actions.withoutGroom, false);
 assert.equal(vague.actions.sendBack, true);
 assert.equal(vague.actions.remove, true);
 assert.equal(vague.route, null);
-assert.match(vague.acceptNote, /more than five questions/);
-assert.match(vague.reasons[0], /more than five questions/);
 assert.deepEqual(full.tooMany, []);
 assert.equal(fxReviewCard(reviewEntry({ review: { since: "x", reasons: ["too-many-questions"] } })).tooMany.length, 0);
 
@@ -1367,42 +1389,80 @@ const dByTelegram = { id: "Q3", question: "Ship on Friday?",
   deadline: "2026-12-20T08:00:00Z",
   answer: { option: "zz", by: "operator", via: "telegram", at: "2026-12-19T10:00:00Z" } };
 
+// The sentences are factory_asks.WAITS. DeadlineWordingTest compares them with Python's.
+const FLAGGED = "This one waits for you, with no deadline: it was flagged as possibly hard to undo.";
+const DOUBTED = "An earlier answer of yours may fit here, but the factory is not sure it does. " +
+  "This waits for your answer.";
+const WAITING = "This waits for your answer. Nothing is chosen for you.";
+const BY_ITSELF = "This waits for your answer. The factory chooses nothing by itself in this project. " +
+  "Left to itself it would ";
 assert.equal(dxDeadlineText(dOpen, DNOW, "on"),
-  "If nobody answers by 2026-12-20 12:00 UTC, the factory uses Use SQLite.");
+  "If you do not answer by 2026-12-20 12:00 UTC, the factory goes with Use SQLite.");
 assert.equal(dxDeadlineText(dOpen, DNOW, "report"),
-  "Waits for your answer. In mode on the factory would use Use SQLite at 2026-12-20 12:00 UTC.");
-// A suggested precedent the screen doubts fits: no default, whatever the deadline says.
+  BY_ITSELF + "go with Use SQLite at 2026-12-20 12:00 UTC.");
+// An earlier answer the factory doubts fits: no default, whatever the deadline says.
 for (const mode of ["on", "report", undefined]) {
-  assert.equal(dxDeadlineText(dSuggested, DNOW, mode), "The screen doubts the precedent fits: it waits for you.");
-  assert.equal(dxDeadlineText(Object.assign({}, dSuggested, { deadline: null }), DNOW, mode),
-    "The screen doubts the precedent fits: it waits for you.");
+  assert.equal(dxDeadlineText(dSuggested, DNOW, mode), DOUBTED);
+  assert.equal(dxDeadlineText(Object.assign({}, dSuggested, { deadline: null }), DNOW, mode), DOUBTED);
 }
 const dFits = Object.assign({}, dSuggested, { suggested: { precedent: "D-003", option: "b", fits: true } });
-assert.equal(dxDeadlineText(dFits, DNOW, "report"), "The deadline passed: the factory would have used 8080.");
-assert.equal(dxDeadlineText(dFits, DNOW, "on"), "The deadline passed: the factory uses 8080 on its next tick.");
-// A one-way door stays one, doubted or not.
-assert.equal(dxDeadlineText(Object.assign({}, dSuggested, { reversible: false }), DNOW, "on"),
-  "A one-way door: it waits for you.");
-assert.equal(dxDeadlineText(dDoor, DNOW, "on"), "A one-way door: it waits for you.");
-assert.equal(dxDeadlineText(dDoor, DNOW, "report"), "A one-way door: it waits for you.");
+assert.equal(dxDeadlineText(dFits, DNOW, "report"), BY_ITSELF + "have gone with 8080 by now.");
+assert.equal(dxDeadlineText(dFits, DNOW, "on"),
+  "The time to answer has passed. The factory goes with 8080 the next time it runs.");
+// A flagged one stays flagged, doubted or not.
+assert.equal(dxDeadlineText(Object.assign({}, dSuggested, { reversible: false }), DNOW, "on"), FLAGGED);
+assert.equal(dxDeadlineText(dDoor, DNOW, "on"), FLAGGED);
+assert.equal(dxDeadlineText(dDoor, DNOW, "report"), FLAGGED);
 // A reversible decision with nothing to fall back on waits too.
-assert.equal(dxDeadlineText(Object.assign({}, dOpen, { recommended: "zz" }), DNOW, "on"), "Waits for your answer.");
-assert.equal(dxDeadlineText(Object.assign({}, dOpen, { deadline: null }), DNOW, "on"), "Waits for your answer.");
-assert.equal(dxDeadlineText(null, DNOW, "on"), "A one-way door: it waits for you.");
-// Mode off (or an older server, no mode) speaks as report does.
+assert.equal(dxDeadlineText(Object.assign({}, dOpen, { recommended: "zz" }), DNOW, "on"), WAITING);
+assert.equal(dxDeadlineText(Object.assign({}, dOpen, { deadline: null }), DNOW, "on"), WAITING);
+assert.equal(dxDeadlineText(null, DNOW, "on"), FLAGGED);
+// Mode off (or no mode) speaks as report does.
 assert.equal(dxDeadlineText(dOpen, DNOW, undefined), dxDeadlineText(dOpen, DNOW, "report"));
 
 // The deadline instant itself has passed.
 const atDeadline = Date.parse(dOpen.deadline);
-assert.equal(dxDeadlineText(dOpen, atDeadline, "on"), "The deadline passed: the factory uses Use SQLite on its next tick.");
-assert.equal(dxDeadlineText(dOpen, atDeadline, "report"), "The deadline passed: the factory would have used Use SQLite.");
+const NEXT = "The time to answer has passed. The factory goes with Use SQLite the next time it runs.";
+assert.equal(dxDeadlineText(dOpen, atDeadline, "on"), NEXT);
+assert.equal(dxDeadlineText(dOpen, atDeadline, "report"), BY_ITSELF + "have gone with Use SQLite by now.");
 assert.equal(dxDeadlineText(dOpen, atDeadline - 1, "on"),
-  "If nobody answers by 2026-12-20 12:00 UTC, the factory uses Use SQLite.");
-// A decision that does not say it is reversible (missing, or not the boolean true) is a one-way door.
+  "If you do not answer by 2026-12-20 12:00 UTC, the factory goes with Use SQLite.");
+// Waits: a passed deadline is then used once the factory runs again, in mode on only.
+assert.equal(dxDeadlineText(dOpen, atDeadline, "on", true),
+  "The time to answer has passed. The factory goes with Use SQLite once it is running again.");
+assert.equal(dxDeadlineText(dOpen, atDeadline, "on", false), NEXT);
+assert.equal(dxDeadlineText(dOpen, atDeadline, "report", true),
+  dxDeadlineText(dOpen, atDeadline, "report", false));
+// A decision that does not say it is reversible (missing, or not the boolean true) is flagged.
 for (const reversible of [undefined, null, "true", 1, false]) {
   const d = Object.assign({}, dOpen);
   if (reversible === undefined) delete d.reversible; else d.reversible = reversible;
-  assert.equal(dxDeadlineText(d, DNOW, "on"), "A one-way door: it waits for you.", String(reversible));
+  assert.equal(dxDeadlineText(d, DNOW, "on"), FLAGGED, String(reversible));
+}
+
+/* ---------- dxAskLines: the decision card as lines ---------- */
+// DecisionLinesTabTest runs it beside factory_asks.decision_lines; here, its shape.
+const askCard = { headline: "One question needs your answer before this can be built",
+  open: [{ id: "Q1", context: "Rows are kept " + IMG, question: "Which store?",
+    options: [{ key: "b", label: "SQLite", leadsTo: "One file.", recommended: true },
+              { key: "a", label: "Postgres", leadsTo: "", recommended: false }],
+    waits: "It waits.", clock: false, detail: "rows.py keeps them" }],
+  goes: "The factory will go ahead on these unless you say otherwise",
+  user: [{ index: 1, text: "Reports are kept.", question: "q", answer: "a", detail: "" }],
+  engineering: [{ index: 0, text: "Which folder? src/db.", question: "q", answer: "a", detail: "src/db" }] };
+assert.deepEqual(dxAskLines(askCard, true), [
+  ["head", "One question needs your answer before this can be built"],
+  ["context", "Rows are kept " + IMG], ["question", "Which store?"],
+  ["option", "b) SQLite  (recommended)"], ["leads", "One file."], ["option", "a) Postgres"],
+  ["waits", "It waits."], ["detail", "rows.py keeps them"],
+  ["head", "The factory will go ahead on these unless you say otherwise"],
+  ["count", "What users will notice (1)"], ["says", "- Reports are kept."],
+  ["count", "Engineering choices (1)"], ["says", "- Which folder? src/db."], ["detail", "src/db"]]);
+assert.deepEqual(dxAskLines(askCard, false), dxAskLines(askCard, true).filter(function (l, i) {
+  return l[0] !== "detail" && i !== 12;           // no detail, and the engineering choices are a count
+}));
+for (const none of [undefined, null, {}, [], "x", { open: "x", user: [null, 7], engineering: {} }]) {
+  assert.deepEqual(dxAskLines(none, true), [], JSON.stringify(none));
 }
 
 /* ---------- dxCards: one card per item that has something for the Decisions tab ---------- */
@@ -1435,136 +1495,148 @@ const dxBoard = {
   build: [building], verify: [verifying],
   questions: [{ id: "BL-026", name: "Asking", stageSince: "2026-12-14T09:00:00Z" }],
 };
-const cards = dxCards(dxBoard, DNOW, "on");
+// questionsAsk as the server sends it (factory_asks.decision_card, whose real texts
+// CardWordsTabTest and DecisionLinesTabTest run through the tab): a line that changes
+// with the time carries clock.
+const asked = (it, clock) => Object.assign({}, it, { questionsAsk: {
+  headline: "Headline of " + it.id,
+  open: (it.decisions || []).filter((d) => d && d.id && !d.answer).map((d) => ({ id: d.id,
+    context: d.context || "", question: d.question, options: [], detail: d.detail || "",
+    waits: "Sent for " + d.id + ".", clock: (clock || []).indexOf(d.id) >= 0 })),
+  goes: "Goes ahead.",
+  user: (it.assumptions || []).map((a, i) => ({ a: a, i: i })).filter((x) => x.a.notice === "user")
+    .map((x) => ({ index: x.i, text: x.a.says, question: x.a.question, answer: x.a.answer, detail: x.a.detail || "" })),
+  engineering: (it.assumptions || []).map((a, i) => ({ a: a, i: i }))
+    .filter((x) => x.a.question && x.a.notice !== "user")
+    .map((x) => ({ index: x.i, text: x.a.question + " " + x.a.answer, question: x.a.question,
+      answer: x.a.answer, detail: x.a.detail || "" })) } });
+const cardsOf = (board, now, mode, waits) => dxCards(board, now, mode, waits, dxDeadlineText, dxAskLines);
+const askedBoard = Object.assign({}, dxBoard, { decide: [asked(deciding, ["Q1"])].concat(dxBoard.decide.slice(1)),
+  build: [building] });
+const cards = cardsOf(askedBoard, DNOW, "on");
 assert.deepEqual(cards.map((c) => c.id), ["BL-021", "BL-020", "BL-024"]);    // oldest stageSince first
 
 assert.deepEqual(cards[0], { id: "BL-021", name: "Only Continue", since: "2026-12-17T09:00:00Z",
-  stage: "decide", open: [], settled: [], assumptions: [], canContinue: true });
+  stage: "decide", headline: "", goes: "", open: [], settled: [], user: [], userHead: "",
+  engineering: [], engineeringHead: "", canContinue: true });
 
 const c20 = cards[1];
 assert.equal(c20.since, "2026-12-18T12:00:00Z");
 assert.equal(c20.stage, "decide");
+assert.equal(c20.headline, "Headline of BL-020");
 assert.equal(c20.canContinue, false);                       // decisions are still open
 assert.deepEqual(c20.open[0], {
   id: "Q1", question: "Which store keeps the rows?", context: "BL-020 keeps rows " + IMG,
-  options: [{ key: "b", label: "Use SQLite", leadsTo: "One file, no server to run.", recommended: true },
-            { key: "a", label: "Use Postgres", leadsTo: "A server to run and back up.", recommended: false }],
-  oneWayDoor: false, door: null,
-  deadlineText: "If nobody answers by 2026-12-20 12:00 UTC, the factory uses Use SQLite.",
+  options: [{ key: "b", label: "Use SQLite", leadsTo: "One file, no server to run.", recommended: true,
+              line: "b) Use SQLite  (recommended)" },
+            { key: "a", label: "Use Postgres", leadsTo: "A server to run and back up.", recommended: false,
+              line: "a) Use Postgres" }],
+  flagged: false, door: null, detail: "",
+  deadlineText: "If you do not answer by 2026-12-20 12:00 UTC, the factory goes with Use SQLite.",
   suggestion: null });
-assert.equal(c20.open[1].oneWayDoor, true);
+assert.equal(c20.open[1].flagged, true);
 assert.equal(c20.open[1].door, "database");
 assert.equal(c20.open[1].context, "");
-assert.equal(c20.open[1].deadlineText, "A one-way door: it waits for you.");
-assert.deepEqual(c20.open[2].suggestion, { precedent: "D-003", option: "b", label: "9090", fits: false,
-  text: "Precedent D-003 suggests: 9090 (the screen doubts it fits)." });
+assert.equal(c20.open[1].deadlineText, "Sent for Q2.");       // its words do not change with the time
+assert.equal(c20.open[2].deadlineText, "Sent for Q3.");
+assert.deepEqual(c20.open[2].suggestion, { precedent: "D-003", option: "b",
+  text: "An earlier answer of yours (D-003) would choose: 9090." });
 assert.deepEqual(c20.settled, [
   { id: "Q4", question: "Which log level?", answerText: "Debug. Loud.", byText: "you (command line)",
     canChange: true, at: "2026-12-18T13:00:00Z", note: "we need traces",
-    options: [{ key: "a", label: "Info", leadsTo: "Quiet.", recommended: true },
-              { key: "b", label: "Debug", leadsTo: "Loud.", recommended: false }] },
+    options: [{ key: "a", label: "Info", leadsTo: "Quiet.", recommended: true, line: "a) Info  (recommended)" },
+              { key: "b", label: "Debug", leadsTo: "Loud.", recommended: false, line: "b) Debug" }] },
   { id: "Q5", question: "Is the cache right?", answerText: "No: keep both caches " + IMG,
     byText: "you (in the editor)", canChange: true, at: "2026-12-18T14:00:00Z", note: "", options: [] }]);
-// Numbered as the server counts them: the dicts only, from 1.
-assert.deepEqual(c20.assumptions, [
-  { index: 1, question: "Which folder?", answer: "src/db. Where the rest lives.", source: "file src/db/__init__.py" },
-  { index: 2, question: "Log in JSON?", answer: "Yes. Machines read it.", source: null }]);
+// Numbered as the server counts them: the objects only, from 1 (the second record is junk).
+assert.deepEqual(c20.engineering, [
+  { index: 1, text: "Which folder? src/db. Where the rest lives.", question: "Which folder?",
+    answer: "src/db. Where the rest lives.", detail: "", source: "file src/db/__init__.py" },
+  { index: 2, text: "Log in JSON? Yes. Machines read it.", question: "Log in JSON?",
+    answer: "Yes. Machines read it.", detail: "", source: null }]);
+assert.equal(c20.engineeringHead, "Engineering choices (2)");
+assert.deepEqual([c20.user, c20.userHead], [[], ""]);
+
+// What a user would notice is its own list; a dispute still names the stored question and number.
+const noticing = asked({ id: "BL-040", name: "n", stageSince: "s", assumptions: [
+  { question: "Which folder?", answer: "src/db.", source: null, detail: "src/db holds the rows" },
+  { question: "Keep warnings?", answer: "Yes.", source: null, says: "Warnings are kept " + IMG, notice: "user",
+    detail: "report.warnings" }] });
+const seen = cardsOf({ build: [noticing] }, DNOW, "on")[0];
+assert.deepEqual(seen.user, [{ index: 2, text: "Warnings are kept " + IMG, question: "Keep warnings?",
+  answer: "Yes.", detail: "report.warnings", source: null }]);
+assert.equal(seen.userHead, "What users will notice (1)");
+assert.equal(seen.engineeringHead, "Engineering choices (1)");
+assert.equal(seen.engineering[0].detail, "src/db holds the rows");
+assert.equal(seen.goes, "Goes ahead.");
+// An index that names nothing stored is left out, never thrown on.
+const lost = Object.assign({}, noticing, { questionsAsk: Object.assign({}, noticing.questionsAsk,
+  { user: [{ index: 9, text: "t" }, { text: "t" }, null] }) });
+assert.deepEqual(cardsOf({ build: [lost] }, DNOW, "on")[0].user, []);
 
 const c24 = cards[2];
 assert.equal(c24.stage, "build");
-assert.deepEqual(c24.open, []);
+assert.deepEqual(c24.open, []);                             // settled only: no questionsAsk, still a card
 assert.equal(c24.canContinue, false);
 assert.deepEqual(c24.settled.map((s) => [s.id, s.answerText, s.byText, s.canChange]), [
   ["Q1", "SQLite. One file.", "precedent D-001", true],
   ["Q2", "Three times. Then give up.", "the default at its deadline", true],
   ["Q3", "zz", "you (Telegram)", true]]);                   // an option that is gone: its key
 
-// The deadline text in a card is dxDeadlineText's, in either mode.
+// A line that changes with the time is dxDeadlineText's, in either mode, running or not.
 for (const mode of ["on", "report"]) {
-  const got = dxCards({ decide: [deciding] }, DNOW, mode)[0].open.map((o) => o.deadlineText);
-  assert.deepEqual(got, [dOpen, dDoor, dSuggested].map((d) => dxDeadlineText(d, DNOW, mode)), mode);
-  const fits = dxCards({ decide: [Object.assign({}, deciding, { decisions: [dFits] })] }, DNOW, mode)[0].open[0];
-  assert.equal(fits.deadlineText, dxDeadlineText(dFits, DNOW, mode), mode);
-  // At build the deadline settles nothing (the server's settles only items at decide).
-  for (const now of [DNOW, atDeadline]) {
-    const atBuild = dxCards({ build: [Object.assign({}, deciding, { decisions: [dOpen, dSuggested, dDoor] })] },
-      now, mode)[0];
-    assert.deepEqual(atBuild.open.map((o) => o.deadlineText), ["Nothing is applied while it is at build.",
-      "Nothing is applied while it is at build.", "Nothing is applied while it is at build."], mode);
-    assert.equal(atBuild.settled.length, 0);
-  }
-  // A factory switched off or stopped (waits): the tie holds, before and after the deadline.
   for (const now of [DNOW, atDeadline]) {
     for (const waits of [true, false]) {
-      const got = dxCards({ decide: [deciding] }, now, mode, waits)[0].open.map((o) => o.deadlineText);
+      const got = cardsOf({ decide: [asked(deciding, ["Q1", "Q2", "Q3"])] }, now, mode, waits)[0].open
+        .map((o) => o.deadlineText);
       assert.deepEqual(got, [dOpen, dDoor, dSuggested].map((d) => dxDeadlineText(d, now, mode, waits)),
         mode + " " + waits);
+      // One that does not is the sent sentence, whatever the clock and the mode say.
+      const still = cardsOf({ decide: [asked(deciding, [])] }, now, mode, waits)[0].open.map((o) => o.deadlineText);
+      assert.deepEqual(still, ["Sent for Q1.", "Sent for Q2.", "Sent for Q3."], mode + " " + waits);
     }
   }
 }
 // A build item keeps its card in "Waiting on you" with its settled answers changeable.
-const buildCard = dxCards({ build: [Object.assign({}, deciding, { decisions: [dOpen, dByCli] })] }, DNOW, "on")[0];
+const buildCard = cardsOf({ build: [asked(Object.assign({}, deciding, { decisions: [dOpen, dByCli] }))] },
+  DNOW, "on")[0];
 assert.equal(buildCard.open.length, 1);
 assert.equal(buildCard.settled[0].canChange, true);
-// Waits: in mode on a passed deadline is used by the first tick after the factory runs again.
-assert.equal(dxDeadlineText(dOpen, atDeadline, "on", true),
-  "The deadline passed: the factory uses Use SQLite on the first tick after it runs again.");
-assert.equal(dxDeadlineText(dOpen, atDeadline, "on", false),
-  "The deadline passed: the factory uses Use SQLite on its next tick.");
-assert.equal(dxDeadlineText(dOpen, atDeadline, "report", true),
-  dxDeadlineText(dOpen, atDeadline, "report", false));
-assert.equal(cards[1].open[2].deadlineText, "The screen doubts the precedent fits: it waits for you.");
-// The suggested option's fit: a fitting suggestion says nothing more.
-assert.equal(dxCards({ decide: [Object.assign({}, deciding, { decisions: [Object.assign({}, dSuggested,
-  { suggested: { precedent: "D-003", option: "b", fits: true } })] })] }, DNOW, "on")[0].open[0].suggestion.text,
-  "Precedent D-003 suggests: 9090.");
-// A suggestion with no fits key fits.
-assert.deepEqual(dxCards({ decide: [Object.assign({}, deciding, { decisions: [Object.assign({}, dSuggested,
-  { suggested: { precedent: "D-003", option: "b" } })] })] }, DNOW, "on")[0].open[0].suggestion,
-  { precedent: "D-003", option: "b", label: "9090", fits: true, text: "Precedent D-003 suggests: 9090." });
-// In a card too: reversible missing or not a boolean makes a one-way door; the deadline instant has passed.
+// Reversible missing or not a boolean is flagged.
 for (const reversible of [undefined, null, "true", 1]) {
   const d = Object.assign({}, dOpen);
   if (reversible === undefined) delete d.reversible; else d.reversible = reversible;
-  const o = dxCards({ decide: [Object.assign({}, deciding, { decisions: [d] })] }, DNOW, "on")[0].open[0];
-  assert.equal(o.oneWayDoor, true, String(reversible));
-  assert.equal(o.deadlineText, "A one-way door: it waits for you.", String(reversible));
+  const o = cardsOf({ decide: [asked(Object.assign({}, deciding, { decisions: [d] }))] }, DNOW, "on")[0].open[0];
+  assert.equal(o.flagged, true, String(reversible));
 }
-assert.equal(dxCards({ decide: [Object.assign({}, deciding, { decisions: [dOpen] })] }, atDeadline, "on")[0]
-  .open[0].deadlineText, "The deadline passed: the factory uses Use SQLite on its next tick.");
-assert.equal(dxCards({ decide: [Object.assign({}, deciding, { decisions: [dOpen] })] }, atDeadline, "on")[0]
-  .open[0].oneWayDoor, false);
 
 // An item with a review card, a confirmed one, an unscreened one, one past build: no card.
-assert.deepEqual(dxCards({ decide: [vagueItem, confirmed, notScreened], verify: [verifying] }, DNOW, "on"), []);
-// An open decision is shown wherever the item stands; it cannot be changed there.
-const strayCards = dxCards({ review: [{ id: "BL-028", name: "Stray", stageSince: "s",
-  decisions: [dOpen, dByCli] }] }, DNOW, "on");
-assert.equal(strayCards.length, 1);
-assert.equal(strayCards[0].settled[0].canChange, false);
-assert.equal(strayCards[0].canContinue, false);
-// Away from decide and build nothing settles it (the server's deadline settles only items at
-// decide): it promises nothing, in either mode, before or after its deadline.
-assert.equal(strayCards[0].open[0].deadlineText, "Nothing is applied while it is at review.");
-for (const stage of ["groom", "parked"]) {
-  for (const mode of ["on", "report"]) {
-    for (const now of [DNOW, atDeadline]) {
-      const board = {};
-      board[stage] = [{ id: "BL-030", name: "Sent back", stageSince: "s", decisions: [dOpen, dSuggested, dDoor] }];
-      const card = dxCards(board, now, mode)[0];
-      assert.deepEqual(card.open.map((o) => o.deadlineText), [
-        "Nothing is applied while it is at " + stage + ".", "Nothing is applied while it is at " + stage + ".",
-        "Nothing is applied while it is at " + stage + "."], stage + " " + mode);
-      assert.equal(card.stage, stage);
-    }
-  }
+assert.deepEqual(cardsOf({ decide: [vagueItem, confirmed, notScreened], verify: [verifying] }, DNOW, "on"), []);
+// An open decision is shown wherever the item stands; it cannot be changed there, and nothing
+// goes ahead on the item's assumptions there, so the lists are not shown; the headline is.
+for (const stage of ["review", "groom", "parked"]) {
+  const board = {};
+  board[stage] = [asked({ id: "BL-028", name: "Stray", stageSince: "s", decisions: [dOpen, dByCli],
+    assumptions: [{ question: "q", answer: "a", source: null }] })];
+  const stray = cardsOf(board, atDeadline, "on");
+  assert.equal(stray.length, 1);
+  assert.equal(stray[0].stage, stage);
+  assert.equal(stray[0].settled[0].canChange, false);
+  assert.equal(stray[0].canContinue, false);
+  assert.equal(stray[0].open[0].deadlineText, "Sent for Q1.");      // it promises nothing there
+  assert.deepEqual([stray[0].headline, stray[0].goes, stray[0].user, stray[0].engineering],
+    ["Headline of " + stray[0].id, "", [], []]);
 }
 // Assumptions alone make a card at decide (after Continue they can still be disputed) and at build.
-assert.equal(dxCards({ build: [{ id: "BL-029", name: "n", stageSince: "s",
-  assumptions: [{ question: "q", answer: "a", source: { kind: "commit", ref: "abc1234" } }] }] }, DNOW, "on")[0]
-  .assumptions[0].source, "commit abc1234");
+assert.equal(cardsOf({ build: [asked({ id: "BL-029", name: "n", stageSince: "s",
+  assumptions: [{ question: "q", answer: "a", source: { kind: "commit", ref: "abc1234" } }] })] }, DNOW, "on")[0]
+  .engineering[0].source, "commit abc1234");
+// A damaged option (a row can arrive with a pull) has no words, and draws no error.
+const bare = Object.assign({}, dOpen, { options: [{ key: "a" }, { label: "No key" }, { key: "b", label: "Fine" }] });
+assert.deepEqual(cardsOf({ decide: [asked({ id: "BL-030", name: "n", stageSince: "s", decisions: [bare] })] }, DNOW, "on")[0]
+  .open[0].options.map((o) => o.line), ["", "", "b) Fine  (recommended)"]);
 for (const none of [undefined, null, {}, { decide: "x" }, { decide: [null, 7] }]) {
-  assert.deepEqual(dxCards(none, DNOW, "on"), [], JSON.stringify(none));
+  assert.deepEqual(cardsOf(none, DNOW, "on"), [], JSON.stringify(none));
 }
 
 /* ---------- dxCount: the tab's badge and the Factory tab's "Needs you" line ---------- */
@@ -1917,7 +1989,7 @@ assert.deepEqual(prRow({ whyWords: ["merge mode is not on"], why: ["mode"], with
   "Changes CLAUDE.md (+3, -1)",
   "To add to CLAUDE.md: The timeout has one owner."]);
 // What the ask's detail counts follows it, as the server sends it.
-const SECTIONS = [{ head: "Choices the build made", lines: ["Where?: " + IMG + ". Why: The convention."] },
+const SECTIONS = [{ head: "Choices the build made", lines: ["Where? " + IMG + ". Why: The convention."] },
   { head: "Assumptions", lines: ["Who reads it?: Everybody.", ""] }];
 assert.deepEqual(prRow({ detailSections: SECTIONS }).sections, SECTIONS);
 assert.deepEqual(prRow({ detailSections: [null, "x", [], { head: 7, lines: [] }, { head: "", lines: ["a"] },
@@ -2021,13 +2093,9 @@ assert.equal(blockedCard.actions.route, false);
 assert.equal(blockedCard.actions.withoutGroom, false);
 assert.equal(blockedCard.actions.sendBack, true);
 assert.equal(blockedCard.actions.remove, true);
-assert.equal(blockedCard.title, "The build stopped on a question: BL-007 Frobnicate the widget");
-assert.match(blockedCard.acceptNote, /stopped on a question/);
-assert.equal(blockedCard.reasons[0], "The build stopped on a question it could not settle.");
-assert.equal(blockedCard.verdictText, null);             // no groom tag on a stopped build
+assert.equal(blockedCard.title, "BL-007 Frobnicate the widget");
 assert.equal(blockedCard.sendBackText, "Send back with a note");
 assert.equal(fxReviewCard(reviewEntry({})).sendBackText, "Send back");
-assert.equal(fxReviewCard(reviewEntry({})).verdictText, "Groom verdict: revise");
 
 /* ---------- fxCountsText: the selection line's two counts ---------- */
 assert.equal(fxCountsText({ waiting: 2, inFlight: 1, limit: 5, inFlightLimit: 3 }),

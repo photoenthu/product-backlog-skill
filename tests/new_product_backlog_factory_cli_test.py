@@ -1764,7 +1764,7 @@ import factory_git  # noqa: E402
 import factory_intake  # noqa: E402
 import factory_merge  # noqa: E402
 from support import (gh_calls, git_project, planned_gh, plumbed_commit,  # noqa: E402
-                     fixture_git, temporary_work_dir)
+                     fixture_git, requires_node, run_tab, temporary_work_dir)
 
 C1, C2, C3 = "1" * 40, "2" * 40, "3" * 40
 PR_BRANCH = "factory/BL-001-add-the-guide"
@@ -2534,6 +2534,224 @@ class AskLinesTabTest(unittest.TestCase):
         self.assertEqual(self.tab(cases), said)
         # The cases show every kind of line, and no other kind exists.
         self.assertEqual({kind for lines in said for kind, _ in lines}, set(backlog.ASK_INDENT))
+
+
+@requires_node
+class DecisionLinesTabTest(unittest.TestCase):
+    """The tab's dxAskLines and factory_asks.decision_lines are two copies of
+    one rule, in two languages. Both run here on the same cards, so the tab
+    and the command line cannot come to say different things."""
+
+    OPEN = {"id": "Q1", "context": "Rows are kept.", "question": "Which store?",
+            "options": [{"key": "a", "label": "Postgres", "leadsTo": "A server.", "recommended": False},
+                        {"key": "b", "label": "SQLite", "leadsTo": "One file.", "recommended": True}],
+            "waits": "This waits for your answer.", "clock": False, "detail": "rows.py keeps them"}
+    TOLD = {"index": 0, "text": "Reports are kept.", "question": "Keep?", "answer": "Yes.",
+            "detail": "report.keep"}
+
+    def cards(self):
+        """Cards as decision_card builds them from rows, then cards with
+        parts missing, empty and of a wrong shape."""
+        asked = {"id": "Q1", "question": "Which store?", "context": "Rows are kept.",
+                 "options": [{"key": "a", "label": "Postgres", "leadsTo": "A server."},
+                             {"key": "b", "label": "SQLite", "leadsTo": "One file."}],
+                 "recommended": "b", "reversible": True, "deadline": "2026-12-20T12:00:00Z"}
+        assumed = [{"question": "Which folder?", "answer": "src/db.", "source": None},
+                   {"question": "Keep?", "answer": "Yes.", "source": None, "says": "Reports are kept.",
+                    "notice": "user", "detail": "report.keep"},
+                   {"question": "Log?", "answer": "JSON.", "source": None, "says": "Logs are JSON.",
+                    "notice": "engineering"}]
+        said = {"Q1": {"text": "If you do not answer, SQLite.", "clock": True}}
+        rows = [{"decisions": [asked], "assumptions": assumed}, {"decisions": [asked]},
+                {"decisions": [asked, dict(asked, id="Q2", detail="rows.py")], "assumptions": assumed[:1]},
+                {"assumptions": assumed}, {"assumptions": assumed[1:2]}, {"decisions": [], "assumptions": []}]
+        cards = [factory_asks.decision_card({"id": "BL-001", "name": "Export", "factory": row}, said)
+                 for row in rows]
+        self.assertEqual(sum(card is None for card in cards), 1)
+        whole = {"headline": "One question.", "open": [self.OPEN], "goes": "Goes ahead.",
+                 "user": [self.TOLD], "engineering": [dict(self.TOLD, detail="")] * 5}
+        broken = [None, "x", 7, [], {}, {"text": 7}, dict(self.TOLD, text=""), dict(self.TOLD, detail=7)]
+        cards += [
+            whole, dict(whole, open=[self.OPEN] * 5), dict(whole, user=[]), dict(whole, engineering=[]),
+            dict(whole, user=[], engineering=[]), dict(whole, headline="", open=[]),
+            dict(whole, headline=7, goes=None), dict(whole, open="x", user=7, engineering={}),
+            dict(whole, open=[None, 7, {}, dict(self.OPEN, options="x", waits=7, detail=[])]),
+            dict(whole, open=[dict(self.OPEN, options=[None, {}, {"key": "a", "label": 7},
+                                                       {"key": "a", "label": "L", "recommended": 1}])]),
+            dict(whole, user=broken, engineering=broken),
+            dict(whole, open=[dict(self.OPEN, question="<b>Which</b> \u201cone\u201d \U0001F680")]),
+            {}, [], "x", 7, True]
+        return cards
+
+    def test_the_tab_and_the_command_line_give_the_same_lines(self):
+        cases = [[card, full] for card in self.cards() for full in (False, True)]
+        said = [factory_asks.decision_lines(card, full) for card, full in cases]
+        said = [[list(pair) for pair in lines] for lines in said]
+        self.assertEqual(run_tab(["dxAskLines"], "dxAskLines(c[0], c[1])", cases), said)
+        self.assertEqual({kind for lines in said for kind, _ in lines},
+                         {"head", "context", "question", "option", "leads", "waits", "count", "says",
+                          "detail"})
+
+
+@requires_node
+class SuggestedLineTabTest(unittest.TestCase):
+    """An earlier answer that a decision was matched with is said in the same
+    words on the tab's card and by `factory decisions`: it is not part of
+    the card the server sends."""
+
+    def test_the_tab_and_the_command_line_say_the_same_sentence(self):
+        base = {"id": "Q1", "question": "Which port?", "recommended": "a", "reversible": True,
+                "options": [{"key": "a", "label": "8080", "leadsTo": "Usual."},
+                            {"key": "b", "label": "9090", "leadsTo": "Free."}]}
+        rows = [dict(base, suggested={"precedent": "D-003", "option": option, "fits": fits})
+                for option in ("a", "b", "gone") for fits in (True, False)]
+        cases = [{"decide": [{"id": "BL-001", "name": "n", "stageSince": "s", "decisions": [d]}]}
+                 for d in rows]
+        got = run_tab(["dxDeadlineText", "dxAskLines", "dxCards"],
+                      'dxCards(c, 0, "on", false, dxDeadlineText, dxAskLines)[0].open[0].suggestion.text',
+                      cases)
+        self.assertEqual(got, [backlog._suggested_line(d) for d in rows])
+        self.assertEqual(got[2], "An earlier answer of yours (D-003) would choose: 9090.")
+
+
+class CardWordsTabTest(unittest.TestCase):
+    """What a review card says is written once, in factory_asks: the page
+    holds none of its sentences, shows the ones it is sent, and offers
+    Accept exactly where they say what Accept does."""
+
+    BRIEF = {"acceptance": ["It works."], "notInScope": [], "paths": [], "check": "Run it.", "size": "small"}
+    TRIAGE = {"route": "operator-merges", "evaluated": True, "door": None}
+    PARTS = [{"name": "One", "description": "First."}, {"name": "Two", "description": "Second."}]
+
+    def entries(self):
+        """A board entry per card, as factory.status sends it."""
+        def groom(verdict, **pending):
+            return {"verdict": verdict, "summary": "A summary.", "evidence": [], "applied": False,
+                    "basis": {"item": "h"}, "pending": dict({"notes": "n"}, **pending),
+                    "ask": {"proposes": "Say it better.", "why": "It is vague."}}
+        revise, split = groom("revise", brief=self.BRIEF), groom("split", parts=self.PARTS)
+        merge = groom("merge", duplicateOf="BL-002")
+        renamed = groom("revise", brief=self.BRIEF, changes={"name": "Export as CSV"})
+        flag = {"door": {"name": "migrations", "matched": 'word "migration" in the description'},
+                "sentences": ["s"], "refusal": None}
+        rows = [(["groom-report", "triage-report"], revise, self.TRIAGE, None, None),
+                (["groom-pending"], revise, self.TRIAGE, None, None),
+                (["groom-done"], groom("done", commit="abc1234"), None, None, None),
+                (["groom-retire"], groom("retire"), None, None, None),
+                (["groom-split"], split, None, None, None),
+                (["groom-split"], split, None, flag, None),
+                (["groom-split"], split, None, dict(flag, refusal="no way"), None),
+                (["groom-split"], split, None, None, "the item changed"),
+                (["groom-split"], split, None, None, "an adjacent item changed"),
+                (["groom-split"], groom("split", parts=self.PARTS[:1]), None, None, None),
+                (["groom-merge"], merge, None, None, None),
+                (["groom-merge"], merge, None, flag, None),
+                (["groom-split"], dict(split, basis=None), None, None, None),
+                (["groom-merge"], groom("merge"), None, None, None),
+                (["groom-merge"], groom("merge", duplicateOf="BL-001"), None, None, None),
+                (["groom-pending"], renamed, self.TRIAGE, None, None),
+                (["groom-pending"], renamed, self.TRIAGE, None, "the item changed"),
+                (["triage-report"], revise, self.TRIAGE, None, None),
+                (["triage-not-evaluated"], revise, dict(self.TRIAGE, route=None), None, None),
+                (["triage-send-back"], revise, dict(self.TRIAGE, route=None), None, None),
+                (["triage-sent-back-again"], revise, dict(self.TRIAGE, route=None), None, None),
+                (["triage-report"], revise, None, None, None),
+                (["triage-report"], None, None, None, None),
+                (["too-many-questions"], revise, self.TRIAGE, None, None),
+                (["build-blocked"], revise, self.TRIAGE, None, None)]
+        out = []
+        for reasons, record, triage, plan, stale in rows:
+            obj = {"stage": "decide", "review": {"since": "s", "reasons": reasons}}
+            if record:
+                obj["groom"] = record
+            if triage:
+                obj["triage"] = triage
+            entry = dict({k: v for k, v in obj.items() if k != "stage"}, id="BL-001", name="Export",
+                         stageSince="s", stale=stale)
+            entry["ask"] = factory_asks.card({"id": "BL-001", "name": "Export", "factory": obj}, plan,
+                                             stale)
+            if plan:
+                entry.update(oneClickDoor=plan["door"], oneClickDoorCarried=plan["refusal"] is None)
+            out.append(entry)
+        self.assertEqual({r for row in rows for r in row[0]}, set(factory_asks.CARDS))
+        # Accept refused for the item as it is: closed in the backlog, a verdict
+        # that ends the item under a reason that is not its own, and a new name
+        # with no record of what the groom read.
+        more = [(["groom-report"], renamed, "shipped"), (["groom-pending"], revise, "discarded"),
+                (["groom-split"], split, "shipped"), (["triage-report"], groom("done"), None),
+                (["groom-report"], groom("retire"), None),
+                (["groom-pending"], dict(renamed, basis=None), None)]
+        for reasons, record, status in more:
+            obj = {"stage": "decide", "review": {"since": "s", "reasons": reasons},
+                   "groom": record, "triage": self.TRIAGE}
+            item = {"id": "BL-001", "name": "Export", "factory": obj}
+            if status:
+                item["status"] = status
+            entry = {"id": "BL-001", "name": "Export", "stageSince": "s", "stale": None,
+                     "review": obj["review"], "groom": record, "triage": self.TRIAGE,
+                     "ask": factory_asks.card(item), "_status": status}
+            self.assertIsNone(entry["ask"]["accept"])
+            out.append(entry)
+        return out
+
+    @requires_node
+    def test_the_card_shows_the_words_it_is_sent(self):
+        entries = self.entries()
+        cards = run_tab(["fxReviewCard"], "fxReviewCard(c, c._status)", entries)
+        for entry, card in zip(entries, cards):
+            sent, reasons = entry["ask"], entry["review"]["reasons"]
+            with self.subTest(reasons=reasons, headline=sent["headline"]):
+                self.assertEqual([card[k] for k in ("headline", "proposes", "why", "acceptLine", "notes")],
+                                 [sent[k] for k in ("headline", "proposes", "why", "accept", "notes")])
+                # "If you accept" stands exactly where there is an Accept, but for a new
+                # name on an item that changed, or with no record of what was read:
+                # Accept still works without the changes. A closed item has none.
+                record = entry.get("groom") or {}
+                without = (not entry.get("_status") and record.get("verdict") == "revise"
+                           and "changes" in record["pending"]
+                           and (entry["stale"] == "the item changed" or not record.get("basis")))
+                self.assertEqual(card["actions"]["accept"], sent["accept"] is not None or without)
+                if without:
+                    self.assertIsNone(sent["accept"])
+                    self.assertTrue(card["actions"]["withoutGroom"])
+
+    @requires_node
+    def test_a_card_without_an_ask_still_has_its_controls(self):
+        for ask in (None, {}, "x", {"headline": 7, "notes": "n"}):
+            entry = dict(self.entries()[0], ask=ask)
+            card = run_tab(["fxReviewCard"], "fxReviewCard(c)", [entry])[0]
+            self.assertEqual([card["headline"], card["acceptLine"], card["notes"]], [None, None, []])
+            self.assertTrue(card["actions"]["accept"])
+
+    def test_the_page_holds_none_of_the_sentences(self):
+        html = re.sub(r'"\s*\+\s*"', "", EDITOR.read_text(encoding="utf-8"))
+        sentences = [s for entry in factory_asks.CARDS.values() for s in entry.values() if s]
+        sentences += list(factory_asks.CARD_NOTES.values())
+        looked = 0
+        for sentence in sentences:
+            for piece in re.split(r"\{[a-z]+\}", sentence):
+                if len(piece.strip()) < 16:
+                    continue
+                looked += 1
+                self.assertNotIn(piece.strip(), html)
+        self.assertGreaterEqual(looked, len(sentences))
+        self.assertNotIn("REASONS", html.split("// <fxReviewCard>")[1].split("// </fxReviewCard>")[0])
+
+    def test_the_selector_says_who_does_what(self):
+        block = EDITOR.read_text(encoding="utf-8").split("// <fxReviewCard>")[1]
+        for value, words in (("hands-off", "The factory merges it"), ("operator-merges", "You merge it"),
+                             ("needs-decisions", "Ask me questions first")):
+            self.assertIn(f'"{value}": "{words}"', block)
+        self.assertEqual(set(core.ROUTES), {"hands-off", "operator-merges", "needs-decisions"})
+
+    def test_the_labels_beside_a_card_are_everyday_words(self):
+        html = EDITOR.read_text(encoding="utf-8")
+        for words, times in (("How the factory rated it (0 to 2)", 1), ("Look at it again\")", 1),
+                             ("What should the factory look at this time? (1 to 500 characters)", 2)):
+            self.assertEqual(html.count(words), times, words)
+        for old in ("Triage scores", "next groom look at", "next groom should look at", '"Groom again")', '"Mode on', '"Mode report',
+                    "no route recorded"):
+            self.assertNotIn(old, html)
 
 
 HOSTILE_HOME = "/Users/somebody/secret/plans"

@@ -35,7 +35,7 @@ import factory_notify as notify  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_telegram as telegram  # noqa: E402
 from fake_telegram import FakeTelegram, TOKEN  # noqa: E402
-from support import temporary_work_dir  # noqa: E402
+from support import requires_node, run_tab, temporary_work_dir  # noqa: E402
 
 NOW = datetime(2026, 12, 19, 15, 0, 0, tzinfo=timezone.utc)   # 10:00 in New York
 RAISED = store.iso(NOW - timedelta(hours=1))
@@ -129,8 +129,8 @@ class DecisionTextTest(unittest.TestCase):
                              "A: Option a. The build does a.",
                              "B: Option b. The build does b.",
                              "Recommended: A.",
-                             "If nobody answers by 2026-12-21 14:00 UTC, the factory uses "
-                             "Option a."]))
+                             "If you do not answer by 2026-12-21 14:00 UTC, the factory goes "
+                             "with Option a."]))
 
     def test_a_decision_with_no_context_has_no_line_for_it(self):
         bare = decision()
@@ -152,37 +152,69 @@ class DecisionTextTest(unittest.TestCase):
 
     def test_the_deadline_in_the_configured_zone_and_each_mode(self):
         self.assertTrue(self.text(tz="America/New_York").endswith(
-            "If nobody answers by 2026-12-21 09:00 EST, the factory uses Option a."))
-        self.assertTrue(self.text(tz="No/Such_Zone").endswith("14:00 UTC, the factory uses "
+            "If you do not answer by 2026-12-21 09:00 EST, the factory goes with Option a."))
+        self.assertTrue(self.text(tz="No/Such_Zone").endswith("14:00 UTC, the factory goes with "
                                                               "Option a."))
         self.assertTrue(self.text(mode="report").endswith(
-            "Waits for your answer. In mode on the factory would use Option a at "
-            "2026-12-21 14:00 UTC."))
+            "\nThis waits for your answer. The factory chooses nothing by itself in this "
+            "project. Left to itself it would go with Option a at 2026-12-21 14:00 UTC."))
         late = DEADLINE + timedelta(seconds=1)
         self.assertTrue(self.text(now=late).endswith(
-            "The deadline passed: the factory uses Option a on its next tick."))
+            "\nThe time to answer has passed. The factory goes with Option a the next time it "
+            "runs."))
         self.assertTrue(self.text(mode="report", now=late).endswith(
-            "The deadline passed: the factory would have used Option a."))
-        self.assertTrue(self.text(decision(recommended="z")).endswith("Waits for your answer."))
+            "Left to itself it would have gone with Option a by now."))
+        self.assertTrue(self.text(decision(recommended="z")).endswith(
+            "\nThis waits for your answer. Nothing is chosen for you."))
 
     def test_a_doubted_precedent_waits_for_the_operator(self):
+        said = ("\nAn earlier answer of yours may fit here, but the factory is not sure it does. "
+                "This waits for your answer.")
         doubted = decision(deadline=None, suggested={"precedent": "D-001", "option": "a",
                                                      "fits": False})
         for mode in ("on", "report"):
             with self.subTest(mode=mode):
-                self.assertTrue(self.text(doubted, mode=mode).endswith(
-                    "\nThe screen doubts the precedent fits: it waits for you."))
+                self.assertTrue(self.text(doubted, mode=mode).endswith(said))
         # A row from before, still holding a deadline, says the same.
         older = dict(doubted, deadline=store.iso(DEADLINE))
-        self.assertTrue(self.text(older, now=DEADLINE + timedelta(seconds=1)).endswith(
-            "\nThe screen doubts the precedent fits: it waits for you."))
+        self.assertTrue(self.text(older, now=DEADLINE + timedelta(seconds=1)).endswith(said))
         fits = decision(suggested={"precedent": "D-001", "option": "a", "fits": True})
-        self.assertTrue(self.text(fits).endswith("the factory uses Option a."))
+        self.assertTrue(self.text(fits).endswith("the factory goes with Option a."))
 
-    def test_a_one_way_door(self):
-        text = self.text(decision(reversible=False))
-        self.assertTrue(text.endswith("\nA one-way door: answer in the Decisions tab."))
-        self.assertNotIn("deadline", text)
+    WAITS = "This one waits for you, with no deadline: "
+
+    def test_a_flagged_decision_says_why_it_waits_and_where_to_answer(self):
+        matched = {"name": "database", "matched": 'word "migration" in the description'}
+        cases = [
+            ({"triage": {"door": matched}}, "database",
+             'it was flagged as possibly hard to undo because of the word "migration" in the '
+             "description."),
+            ({}, decisions.STATED, "the factory judged that it may be hard to undo."),
+            ({}, "money", "it was flagged as possibly hard to undo."),
+            ({"triage": {"door": {"name": "database"}}}, "database",
+             "it was flagged as possibly hard to undo.")]
+        cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+        for obj, door, said in cases:
+            with self.subTest(door=door, obj=obj):
+                self.item = item(**obj)
+                d = decision(reversible=False, door=door)
+                text = self.text(d)
+                self.assertTrue(text.endswith(
+                    "\n" + self.WAITS + said + "\nAnswer in the Decisions tab."), text)
+                # The words of the tab and the command line, by their own function.
+                self.assertIn("\n" + decisions.waits_text(self.item, d, cfg, NOW, "")["text"]
+                              + "\n", text)
+                self.assertNotIn("goes with", text)
+                self.assertIsNone(notify.decision_buttons(KEY, "BL-012", d))
+
+    def test_a_damaged_row_still_says_that_it_waits(self):
+        d = decision(reversible=False)
+        for obj in ({"triage": 7}, {"triage": {"door": "x"}}, {"triage": {"door": {"matched": 7}}}):
+            with self.subTest(obj=obj):
+                self.item = item(**obj)
+                self.assertIn(self.WAITS, self.text(d))
+        self.item = {"id": "BL-012", "name": "Export the report", "factory": None}
+        self.assertIn(self.WAITS, self.text(d))
 
     def test_without_buttons_it_says_where_to_answer(self):
         self.assertTrue(self.text(buttons=False).endswith("\nAnswer in the Decisions tab."))
@@ -249,11 +281,16 @@ class DecisionTextTest(unittest.TestCase):
 
 
 class DeadlineWordingTest(unittest.TestCase):
-    """The deadline sentence has the Decisions tab's words."""
+    """The deadline sentence has the Decisions tab's words: every sentence of
+    DEADLINE_TEXTS, and the two only the tab and the server say. The first
+    two tests read the page, so they hold where node is missing. The others
+    run dxDeadlineText beside Python's own functions on the same decisions."""
 
     def block(self):
+        """dxDeadlineText with its joined strings as one."""
         html = EDITOR.read_text(encoding="utf-8")
-        return html.split("// <dxDeadlineText>")[1].split("// </dxDeadlineText>")[0]
+        block = html.split("// <dxDeadlineText>")[1].split("// </dxDeadlineText>")[0]
+        return re.sub(r'"\s*\+\s*"', "", block)
 
     def in_order(self, sentence, block):
         """Whether the fragments of `sentence` of at least four characters
@@ -270,18 +307,80 @@ class DeadlineWordingTest(unittest.TestCase):
 
     def test_each_sentence_is_in_dxDeadlineText_in_order(self):
         block = self.block()
-        for name, sentence in notify.DEADLINE_TEXTS.items():
+        self.assertEqual(len(notify.DEADLINE_TEXTS), 6)
+        texts = dict(notify.DEADLINE_TEXTS, **{k: asks.WAITS[k] for k in ("on-stopped", "door-plain")})
+        for name, sentence in texts.items():
             with self.subTest(name=name):
                 self.assertIsNone(self.in_order(sentence, block))
-        self.assertIn(notify.DOOR_END.split(":")[0] + ":", block)
 
     def test_the_check_sees_a_changed_or_reordered_sentence(self):
         block = self.block()
-        self.assertEqual(self.in_order("If nobody replies by {when}, the factory uses {label}.",
+        self.assertEqual(self.in_order("If nobody replies by {when}, the factory goes with {label}.",
                                        block), "If nobody replies by ")
-        self.assertEqual(self.in_order("If nobody answers by {when}. The deadline passed: the "
-                                       "factory uses {label}.", block),
-                         ". The deadline passed: the factory uses ")
+        self.assertEqual(self.in_order("If you do not answer by {when}. The time to answer has passed. "
+                                       "The factory goes with {label}.", block),
+                         ". The time to answer has passed. The factory goes with ")
+
+    AT = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    OPTIONS = [{"key": "a", "label": "Use SQLite", "leadsTo": "One file."},
+               {"key": "b", "label": 'Two "rows" <b>', "leadsTo": "Two."}]
+
+    def decision(self, **over):
+        return dict({"id": "Q1", "question": "Which?", "options": self.OPTIONS, "recommended": "a",
+                     "reversible": True, "door": None, "deadline": "2026-12-20T12:00:00Z"}, **over)
+
+    def cases(self):
+        """Every sentence, on both sides of the deadline and at its second."""
+        kinds = [{}, {"recommended": "b"}, {"recommended": "zz"}, {"options": []}, {"deadline": None},
+                 {"suggested": {"precedent": "D-1", "option": "a", "fits": False}},
+                 {"suggested": {"precedent": "D-1", "option": "a", "fits": True}}]
+        return [(self.decision(**over), mode, self.AT + timedelta(seconds=s))
+                for over in kinds for mode in ("on", "report", "off") for s in (-60, -1, 0, 60)]
+
+    def tab(self, decision, mode, now, waits=False):
+        return [decision, int(now.timestamp() * 1000), mode, waits]
+
+    CALL = "dxDeadlineText(c[0], c[1], c[2], c[3])"
+
+    @requires_node
+    def test_the_tab_says_what_telegram_says(self):
+        cases = self.cases()
+        said = [notify.deadline_text(d, mode, "UTC", now) for d, mode, now in cases]
+        self.assertEqual(run_tab(["dxDeadlineText"], self.CALL,
+                                 [self.tab(*case) for case in cases]), said)
+        # Each of the six is among them: fill the marks and look for the rest.
+        for name, sentence in notify.DEADLINE_TEXTS.items():
+            pieces = [p for p in re.split(r"\{[a-z]+\}", sentence) if p]
+            self.assertTrue(any(all(p in text for p in pieces) for text in said), name)
+
+    @requires_node
+    def test_a_line_that_changes_with_the_time_is_the_servers_sentence_at_that_moment(self):
+        """The server words such a line too (questionsAsk's waits, which the
+        command line prints): at the same moment the tab says the same."""
+        cfg = json.loads(json.dumps(store.DEFAULT_CONFIG))
+        cases, said = [], []
+        for d, mode, now in self.cases():
+            if mode == "off":
+                continue
+            cfg["stages"]["questions"]["mode"] = mode
+            item = {"id": "BL-001", "name": "n", "factory": {
+                "stage": "decide", "stageSince": "2026-12-18T12:00:00Z", "attempts": {},
+                "questions": {"screenedAt": "2026-12-18T12:00:00Z"}, "decisions": [d]}}
+            for stopped in (False, True):
+                got = decisions.waits_text(item, d, cfg, now, "2026-12-20 12:00 UTC", stopped)
+                if got["clock"]:
+                    cases.append(self.tab(d, mode, now, stopped))
+                    said.append(got["text"])
+        self.assertGreater(len(said), 20)
+        self.assertIn("The time to answer has passed. The factory goes with Use SQLite once it is "
+                      "running again.", said)
+        self.assertEqual(run_tab(["dxDeadlineText"], self.CALL, cases), said)
+
+    @requires_node
+    def test_a_flagged_decision_is_said_without_a_reason_the_tab_does_not_know(self):
+        flagged = [self.decision(reversible=value) for value in (False, None, "true", 1)]
+        got = run_tab(["dxDeadlineText"], self.CALL, [self.tab(d, "on", self.AT) for d in flagged])
+        self.assertEqual(set(got), {asks.WAITS["door-plain"]})
 
 
 class ButtonsTest(unittest.TestCase):

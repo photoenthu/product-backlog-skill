@@ -72,18 +72,12 @@ QUIET_SEEN_MAX = 200
 MORE = "More in the editor."
 REPLACED = "This question was replaced."
 GONE = "No longer needed."
-DOOR_END = "A one-way door: answer in the Decisions tab."
 NO_BUTTONS_END = "Answer in the Decisions tab."
-# The tab's dxDeadlineText says the same, in the same words (a test ties them).
-DEADLINE_TEXTS = {
-    "on": "If nobody answers by {when}, the factory uses {label}.",
-    "on-passed": "The deadline passed: the factory uses {label} on its next tick.",
-    "report": "Waits for your answer. In mode on the factory would use {label} at {when}.",
-    "report-passed": "The deadline passed: the factory would have used {label}.",
-    "waits": "Waits for your answer.",
-    # A decision whose suggested precedent the screen doubts fits takes no default.
-    "doubted": "The screen doubts the precedent fits: it waits for you.",
-}
+# The words are factory_asks.WAITS'. The tab's dxDeadlineText says the same (a
+# test runs both).
+DEADLINE_TEXTS = {key: asks.WAITS[key] for key in ("on", "on-passed", "report", "report-passed",
+                                                  "waits", "doubted")}
+# A decision whose suggested precedent the screen doubts fits takes no default.
 DOUBTED_TEXT = DEADLINE_TEXTS["doubted"]
 # Format characters (directional marks and overrides, tags, a byte-order
 # mark) can make a line read as something else on a phone, and a lone
@@ -314,10 +308,12 @@ def decision_text(project, item: dict, decision: dict, mode, detail, tz, now=Non
     """The message of an open decision. Full: the project's folder name, the
     item's id and name, the decision's context as one line (when it has
     one), the question, one line per option ("A: <label>. <leadsTo>"), the
-    recommendation and the deadline sentence; a one-way door ends with
-    DOOR_END, and a reversible decision sent with no buttons with
-    NO_BUTTONS_END. Within MESSAGE_MAX: the context goes first, then the
-    options' leadsTo, then the item's name; never the question or a label.
+    recommendation and why it waits: the deadline sentence for a reversible
+    decision, and for one flagged as hard to undo the sentence the tab shows
+    (decisions.waits_text). A message with no buttons ends with
+    NO_BUTTONS_END, and a flagged decision never has any. Within
+    MESSAGE_MAX: the context goes first, then the options' leadsTo, then
+    the item's name; never the question or a label.
     Minimal: "A decision is waiting on <id>."."""
     if detail == "minimal":
         return f"A decision is waiting on {_id(item.get('id'))}."
@@ -338,12 +334,14 @@ def decision_text(project, item: dict, decision: dict, mode, detail, tz, now=Non
         option = _recommended(decision)
         if option is not None:
             lines.append(f"Recommended: {_letter(option)}.")
-        if not reversible:
-            lines.append(DOOR_END)
-        else:
+        if reversible:
             lines.append(deadline_text(decision, mode, tz, now))
-            if not buttons:
-                lines.append(NO_BUTTONS_END)
+        else:
+            # Its sentence is chosen from the row alone: no config and no clock.
+            lines.append(plain(decisions.waits_text(item, decision, {}, now, "")["text"],
+                               asks.WAITS_MAX))
+        if not (reversible and buttons):
+            lines.append(NO_BUTTONS_END)
         return "\n".join(lines)
 
     for parts in ((True, True, True), (False, True, True), (False, False, True),

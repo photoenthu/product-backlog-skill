@@ -5722,7 +5722,7 @@ class TelegramSendTest(Project):
             self.tick()
         self.assertEqual(len(self.fake.sent), 1)
         old = self.fake.sent[0]
-        self.assertIn("the factory would use CSV", old["text"])
+        self.assertIn("it would go with CSV", old["text"])
         pressed = old["reply_markup"]["inline_keyboard"][1][0]["callback_data"]
         cfg = store.load_config(self.path)
         cfg["oneWayDoors"] = [{"name": "reports", "words": ["report"], "paths": []}]
@@ -5738,8 +5738,10 @@ class TelegramSendTest(Project):
         self.assertEqual(len(self.fake.sent), 2)
         new = self.fake.sent[1]
         self.assertNotIn("reply_markup", new)
-        self.assertTrue(new["text"].endswith(factory_notify.DOOR_END), new["text"])
-        self.assertNotIn("would use", new["text"])
+        self.assertTrue(new["text"].endswith(
+            "\nThis one waits for you, with no deadline: it was flagged as possibly hard to undo."
+            "\n" + factory_notify.NO_BUTTONS_END), new["text"])
+        self.assertNotIn("would go with", new["text"])
         self.fake.push_press(4242, 4242, old["message_id"], pressed)
         with self.no_sleep():
             self.tick(now=NOW + timedelta(minutes=10))

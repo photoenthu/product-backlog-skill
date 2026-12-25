@@ -8,7 +8,9 @@ sandbox-exec profile (factory_exec.profile), where two things cannot work:
 A test that needs either one carries the decorator below and is skipped
 there, and run everywhere else."""
 import functools
+import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -262,3 +264,29 @@ def gh_calls(log_path) -> list:
         return []
     with open(log_path) as f:
         return [json.loads(line) for line in f.read().splitlines()]
+
+
+EDITOR_PAGE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skills",
+                           "new-product-backlog", "templates", "editor.html")
+requires_node = unittest.skipUnless(shutil.which("node"), "node is not installed")
+
+
+def run_tab(helpers, call: str, cases: list) -> list:
+    """What the page's own pure helpers give for `cases`, one answer per
+    case: the blocks between `// <name>` and `// </name>` for each name of
+    `helpers`, then `call`, a JavaScript expression in which `c` is the
+    case. A test compares the answers with Python's, so the page and Python
+    cannot come to say different things."""
+    with open(EDITOR_PAGE, encoding="utf-8") as f:
+        html = f.read()
+    blocks = [html.split(f"// <{name}>")[1].split(f"// </{name}>")[0] for name in helpers]
+    script = "\n".join(blocks) + (
+        "\nconst cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));\n"
+        "process.stdout.write(JSON.stringify(cases.map(function (c) {\n"
+        f"  return {call};\n"
+        "})));\n")
+    done = subprocess.run(["node", "-e", script], input=json.dumps(cases),
+                          capture_output=True, text=True, timeout=60)
+    if done.returncode:
+        raise AssertionError(done.stderr)
+    return json.loads(done.stdout)
