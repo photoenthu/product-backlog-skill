@@ -284,16 +284,18 @@ class AlertsTest(unittest.TestCase):
                       parkedReason="triage failed 3 times: see /Users/me/proj/run/result.json")
         found = notify.alerts(board_like([parked]))
         self.assertEqual(found, {f"parked:BL-007:{SINCE}":
-                                 "proj: BL-007 Import is parked (it was at triage): triage "
-                                 "failed 3 times: see \u2026/result.json."})
+                                 "proj: BL-007 Import has stopped: working out how to build it "
+                                 "failed 3 times. Last problem: see \u2026/result.json. Send it back "
+                                 "with a note, or take it out of the factory."})
 
     def test_an_operator_hold_and_not_a_probe_hold(self):
         held = a_state(hold={"kind": "connectors", "since": SINCE,
                              "detail": "the run had an MCP server it was not given"})
         self.assertEqual(notify.alerts(board_like([], held)), {
-            f"hold:connectors:{SINCE}": "proj: the factory is held: connectors. The run had an "
-                                        "MCP server it was not given. Nothing runs until you "
-                                        "fix it and press Resume."})
+            f"hold:connectors:{SINCE}": "proj: The factory has paused itself because a run "
+                                        "loaded tools it was not given: the run had an MCP "
+                                        "server it was not given. Nothing is built until they "
+                                        "are gone. Then run factory resume."})
         probe = a_state(hold={"kind": "limit", "since": SINCE, "detail": "the limit"})
         self.assertEqual(notify.alerts(board_like([], probe)), {})
 
@@ -318,15 +320,44 @@ class AlertsTest(unittest.TestCase):
                 self.assertLessEqual(len(detail), notify.REASON_MAX)
                 held = a_state(hold={"kind": "unverified", "since": SINCE, "detail": detail})
                 self.assertEqual(notify.alerts(board_like([], held)), {
-                    f"hold:unverified:{SINCE}": f"proj: the factory is held: unverified. "
-                                                f"{detail}. Nothing runs until you fix it and "
-                                                "press Resume."})
+                    f"hold:unverified:{SINCE}": "proj: The factory has paused itself because "
+                                                "it could not confirm that its last run kept to "
+                                                f"its rules: {detail}. Nothing is built until "
+                                                "you have checked. Then run factory resume."})
 
     def test_a_failed_commit(self):
         failed = a_state(commitFailed={"at": SINCE, "reason": "hook /repo/.git/hooks/pre-commit "
                                                               "exited 1"})
         self.assertEqual(notify.alerts(board_like([], failed)), {
-            f"commit:{SINCE}": "proj: a commit failed: hook \u2026/pre-commit exited 1."})
+            f"commit:{SINCE}": "proj: The factory could not save its changes to git: hook "
+                               "\u2026/pre-commit exited 1. Nothing is lost; the changes wait "
+                               "until a commit works."})
+
+    def test_every_alert_says_the_sentence_of_the_same_key_as_the_tab(self):
+        # A long text with links in it: it is shortened, and what to do is whole.
+        long = "see https://a.example/b @me " * 60
+        state = a_state(hold={"kind": "model", "since": SINCE, "detail": long},
+                        commitFailed={"at": SINCE, "since": RAISED, "reason": long},
+                        mergeError={"since": RAISED, "reason": long})
+        parked = item("BL-007", "Import", stage="parked", parkedReason=f"build failed 3 times: {long}")
+        like = board_like([parked], state)
+        found = notify.alerts(like)
+        said = {alert["key"]: alert["text"] for alert in notify.asks.standing(like)}
+        self.assertEqual(set(found), set(said))
+        ends = {"hold": "then run factory resume.", "commit": "wait until a commit works.",
+                "merge": "tries again by itself.", "parked": "take it out of the factory."}
+        for key, text in found.items():
+            with self.subTest(key=key):
+                self.assertEqual(text, "proj: " + notify.plain(said[key], 5000))
+                self.assertTrue(text.endswith(ends[key.split(":")[0]]), text)
+                self.assertNotIn("https:/", text)
+                self.assertLessEqual(units(text), notify.MESSAGE_MAX)
+
+    def test_a_record_of_a_wrong_shape_still_says_something(self):
+        # The key is Telegram's; a sentence standing() keys otherwise is not looked for.
+        odd = a_state(mergeError={"since": "", "reason": "r"})
+        self.assertEqual(notify.alerts(board_like([], odd)), {
+            "merge:": "proj: Something about the factory needs a look. Run factory doctor."})
 
     def test_minimal(self):
         parked = item("BL-007", "Import", stage="parked", parkedFrom="triage")
@@ -403,11 +434,13 @@ class DigestTextTest(unittest.TestCase):
         self.assertEqual(text, "\n".join([
             "proj: daily digest.",
             "Needs you:",
-            "- The factory is held: overage.",
+            "- The factory has paused itself because its work started to spend extra-usage "
+            "credits. Nothing is built until you have decided about that. Then run factory "
+            "resume.",
             "- BL-012 Export: 2 open decisions.",
             "- BL-013 Continue me: waiting for Continue.",
             "- BL-014 Review me: a review card waits.",
-            "- BL-015 Stuck: parked.",
+            "- BL-015 Stuck: has stopped.",
             "Done in the last 24 hours:",
             "- Runs: 2.",
             "- BL-020: groom to triage.",
@@ -1045,21 +1078,21 @@ class CommitAlertTest(Sending):
             at = NOW + timedelta(minutes=10 * n)
             self.refuse("lint: refused", at)
             self.step(at, client=client)
-        self.assertEqual(len(client.texts("commit failed")), 1)
+        self.assertEqual(len(client.texts("could not save its changes to git")), 1)
         fact = self.state["commitFailed"]
         self.assertEqual((fact["since"], fact["at"]),
                          (store.iso(NOW), store.iso(NOW + timedelta(minutes=40))))
         later = NOW + timedelta(hours=1)
         self.refuse("hook timed out", later)
         self.step(later, client=client)
-        self.assertEqual(len(client.texts("commit failed")), 2)
+        self.assertEqual(len(client.texts("could not save its changes to git")), 2)
         self.assertEqual(self.state["commitFailed"]["since"], store.iso(later))
         factory._note_commit(self.path, self.state, {"state": "clean"}, later)
         self.step(later + timedelta(minutes=10), client=client)
         self.assertEqual(self.state["notified"]["alerts"], {})
         self.refuse("hook timed out", later + timedelta(minutes=20))
         self.step(later + timedelta(minutes=20), client=client)
-        self.assertEqual(len(client.texts("commit failed")), 3)
+        self.assertEqual(len(client.texts("could not save its changes to git")), 3)
 
     def test_the_key_is_the_failures_since_else_its_at(self):
         old = board_like([], a_state(commitFailed={"at": SINCE, "reason": "r"}))
@@ -1158,7 +1191,7 @@ class PendingBeforeQuietTest(Sending):
         self.assertEqual(self.fake.sent, [])
         self.step(QuietPlanTest.AFTER)
         self.assertEqual(len(self.fake.sent), 1)
-        self.assertIn("is parked", self.fake.sent[0]["text"])
+        self.assertIn("has stopped: failed three times.", self.fake.sent[0]["text"])
         self.assertIn(key, self.state["notified"]["alerts"])
 
 
@@ -1332,7 +1365,9 @@ class PathTest(unittest.TestCase):
         state = a_state(commitFailed={"at": SINCE, "reason": "error: scripts/x.py and "
                                                              "/repo/.git/index.lock"})
         self.assertEqual(list(notify.alerts(board_like([], state)).values()),
-                         [f"proj: a commit failed: error: scripts/x.py and {ELLIPSIS}/index.lock."])
+                         ["proj: The factory could not save its changes to git: error: "
+                          f"scripts/x.py and {ELLIPSIS}/index.lock. Nothing is lost; the changes "
+                          "wait until a commit works."])
 
 
 class ReaderTextTest(Sending):
@@ -1912,8 +1947,9 @@ class MergeErrorAlertTest(unittest.TestCase):
                                                "/Users/someone/proj/x.log", "since": RAISED})
         self.assertEqual({k: v for k, v in notify.alerts(board_like([], failed)).items()
                           if k.startswith("merge:")},
-                         {f"merge:{RAISED}": "proj: the merge step failed: could not reach "
-                                             "GitHub: see …/x.log."})
+                         {f"merge:{RAISED}": "proj: The factory could not finish its work on "
+                                             "pull requests: could not reach GitHub: see "
+                                             "…/x.log. It tries again by itself."})
         minimal = notify.alerts(board_like([], failed, config(detail="minimal")))
         self.assertEqual(minimal, {f"merge:{RAISED}": "The merge step failed."})
         for none in (None, {}, {"reason": "r"}, "x"):
@@ -2477,17 +2513,20 @@ class StandingFaultDigestTest(unittest.TestCase):
         self.assertEqual(alerts_sent(sent, "merge:"), [])
         *before, digest = [a for _, a in sent if a["kind"] == "digest"]
         self.assertEqual([a["day"] for a in before + [digest]], ["2026-12-19", "2026-12-20"])
-        self.assertNotIn("failing", before[0]["text"])
-        self.assertIn("- The merge step is failing: To get started with GitHub CLI, please "
-                      "run: gh auth login.", digest["text"].split("\n"))
+        self.assertNotIn("could not", before[0]["text"])
+        self.assertIn("- The factory could not finish its work on pull requests: To get started "
+                      "with GitHub CLI, please run: gh auth login. It tries again by itself.",
+                      digest["text"].split("\n"))
 
     def test_a_failed_commit_in_quiet_hours_is_in_the_next_digest(self):
         sent = self.night("commit:lint: refused")
         self.assertEqual(alerts_sent(sent, "commit:"), [])
         *before, digest = [a for _, a in sent if a["kind"] == "digest"]
         self.assertEqual([a["day"] for a in before + [digest]], ["2026-12-19", "2026-12-20"])
-        self.assertNotIn("failing", before[0]["text"])
-        self.assertIn("- Commits are failing: lint: refused.", digest["text"].split("\n"))
+        self.assertNotIn("could not", before[0]["text"])
+        self.assertIn("- The factory could not save its changes to git: lint: refused. Nothing "
+                      "is lost; the changes wait until a commit works.",
+                      digest["text"].split("\n"))
 
     def test_both_details(self):
         state = a_state(mergeError={"reason": "gh is not logged in /Users/someone/x",
@@ -2495,8 +2534,11 @@ class StandingFaultDigestTest(unittest.TestCase):
                         commitFailed={"at": RAISED, "since": RAISED, "reason": "hook t.me/x"})
         full = notify.digest_text("proj", board_like([], state), [], "full").split("\n")
         self.assertEqual(full[:4], ["proj: daily digest.", "Needs you:",
-                                    "- The merge step is failing: gh is not logged in \u2026/x.",
-                                    "- Commits are failing: hook t[.]me/x."])
+                                    "- The factory could not finish its work on pull requests: "
+                                    "gh is not logged in \u2026/x. It tries again by itself.",
+                                    "- The factory could not save its changes to git: hook "
+                                    "t[.]me/x. Nothing is lost; the changes wait until a commit "
+                                    "works."])
         minimal = notify.digest_text("proj", board_like([], state, config(detail="minimal")),
                                      [], "minimal").split("\n")
         self.assertEqual(minimal[:3], ["Daily digest.", "The merge step is failing.",
@@ -2522,10 +2564,14 @@ class SetAsideDigestTest(unittest.TestCase):
     def test_full(self):
         lines = notify.digest_text("proj", board_like([], self.state()), [], "full").split("\n")
         self.assertEqual(lines[:5], [
-            "proj: daily digest.", "Needs you:", "- The merge step is failing: gh down.",
-            f"- The build stage is set aside: setup: npm ci failed: see {ELLIPSIS}/log and "
-            "https[:]//evil[.]example/x.",
-            "- Local main is behind the remote: local main has commits of its own."])
+            "proj: daily digest.", "Needs you:",
+            "- The factory could not finish its work on pull requests: gh down. It tries again "
+            "by itself.",
+            f"- Nothing is being built for now: npm ci failed: see {ELLIPSIS}/log and "
+            "https[:]//evil[.]example/x. It starts again by itself once that is gone.",
+            "- Your copy of the main branch is 3 commits behind the remote copy, and the factory "
+            "could not bring it up to date: local main has commits of its own. Building does not "
+            "wait for this: it starts from the remote copy."])
 
     def test_full_says_when_a_set_aside_reason_was_last_checked(self):
         # Re-review C-2: a record no tick asked again for three intervals
@@ -2534,14 +2580,16 @@ class SetAsideDigestTest(unittest.TestCase):
         stale = self.state(lastTick=store.iso(NOW + timedelta(hours=1)))
         lines = notify.digest_text("proj", board_like([], stale), [], "full").split("\n")
         self.assertEqual(lines[3], (
-            f"- The build stage is set aside: setup: npm ci failed: see {ELLIPSIS}/log and "
-            f"https[:]//evil[.]example/x; not checked since {RAISED}."))
+            f"- Nothing is being built for now: npm ci failed: see {ELLIPSIS}/log and "
+            "https[:]//evil[.]example/x. It starts again by itself once that is gone. Not "
+            f"checked since {RAISED}."))
         fresh = self.state(lastTick=store.iso(NOW - timedelta(minutes=50)))
         lines = notify.digest_text("proj", board_like([], fresh), [], "full").split("\n")
-        self.assertNotIn("not checked", lines[3])
+        self.assertIn("Nothing is being built", lines[3])
+        self.assertNotIn("Not checked", lines[3])
         minimal = notify.digest_text("proj", board_like([], stale, config(detail="minimal")),
                                      [], "minimal")
-        self.assertNotIn("not checked", minimal)
+        self.assertNotIn("checked", minimal)
 
     def test_minimal_says_fixed_sentences(self):
         cfg = config(detail="minimal")
@@ -2563,7 +2611,7 @@ class SetAsideDigestTest(unittest.TestCase):
         cfg["git"]["sync"] = "off"
         text = notify.digest_text("proj", board_like([], self.state(), cfg), [], "full")
         self.assertNotIn("behind", text)
-        self.assertIn("set aside", text)
+        self.assertIn("Nothing is being built for now", text)
 
     def test_nothing_new_is_an_alert(self):
         self.assertFalse([k for k in notify.alerts(board_like([], self.state()))
@@ -2609,8 +2657,9 @@ class LinkTest(unittest.TestCase):
         parked = item("BL-007", "Read t.me/joinchat", stage="parked", parkedFrom="triage",
                       parkedReason="see https://x.example/log")
         [text] = notify.alerts(board_like([parked])).values()
-        self.assertEqual(text, "proj: BL-007 Read t[.]me/joinchat is parked (it was at "
-                               "triage): see https[:]//x[.]example/log.")
+        self.assertEqual(text, "proj: BL-007 Read t[.]me/joinchat has stopped: see "
+                               "https[:]//x[.]example/log. Send it back with a note, or take it "
+                               "out of the factory.")
         d = decision(question="Use www.example.com or @ops?",
                      options=[{"key": "a", "label": "https://a.example", "leadsTo": "x"},
                               {"key": "b", "label": "B", "leadsTo": "t.me/b"}])
@@ -2637,21 +2686,26 @@ class DigestOrderTest(unittest.TestCase):
         self.state = a_state(hold={"kind": "api-billing", "since": SINCE, "detail": "x"},
                              mergeError={"reason": "gh is not logged in", "since": RAISED},
                              commitFailed={"at": RAISED, "since": RAISED, "reason": "hook"})
+        self.first = ["- The factory has paused itself because its work would be charged to an "
+                      "API key and not to your plan. Nothing is built until that is fixed. Then "
+                      "run factory resume.",
+                      "- The factory could not finish its work on pull requests: gh is not logged "
+                      "in. It tries again by itself.",
+                      "- The factory could not save its changes to git: hook. Nothing is lost; "
+                      "the changes wait until a commit works."]
 
     def test_fifty_pull_requests(self):
         like = board_like(self.items, self.state)
         lines = notify.digest_text("proj", like, [an_event("closed", item="BL-010",
                                                            status="shipped")], "full").split("\n")
-        self.assertEqual(lines[2:5], ["- The factory is held: api-billing.",
-                                      "- The merge step is failing: gh is not logged in.",
-                                      "- Commits are failing: hook."])
+        self.assertEqual(lines[2:5], self.first)
         pulls = [line for line in lines if "to merge." in line]
         self.assertEqual(len(pulls), 5)
         self.assertEqual(pulls[0], "- BL-100 " + "N" * 80 + ": pull request #101 to merge.")
         self.assertIn("- And 45 more pull requests.", lines)
-        self.assertIn("- BL-200 Stuck: parked.", lines)
+        self.assertIn("- BL-200 Stuck: has stopped.", lines)
         self.assertLess(lines.index("- And 45 more pull requests."),
-                        lines.index("- BL-200 Stuck: parked."))
+                        lines.index("- BL-200 Stuck: has stopped."))
         self.assertIn("- BL-010: shipped.", lines)
         self.assertNotIn("More in the editor.", lines)
         minimal = notify.digest_text("proj", like, [], "minimal")
@@ -2663,10 +2717,22 @@ class DigestOrderTest(unittest.TestCase):
         text = notify.digest_text("proj", board_like(many, self.state), [], "full")
         self.assertLessEqual(units(text), notify.DIGEST_MAX)
         self.assertTrue(text.endswith("\nMore in the editor."))
-        for line in ("- The factory is held: api-billing.",
-                     "- The merge step is failing: gh is not logged in.",
-                     "- Commits are failing: hook."):
+        for line in self.first:
             self.assertIn(line, text.split("\n"))
+
+    def test_every_standing_state_at_its_longest_is_in_the_digest(self):
+        long = "\U0001F680 https://a.example/b " * 60
+        state = a_state(hold={"kind": "model", "since": SINCE, "detail": long, "model": "opus"},
+                        mergeError={"reason": long, "since": RAISED},
+                        commitFailed={"at": RAISED, "since": RAISED, "reason": long},
+                        mainBehind={"by": 3, "since": RAISED, "reason": long},
+                        notNow={stage: {"check": "c", "detail": long, "since": RAISED}
+                                for stage in ("build", "verify", "review")})
+        text = notify.digest_text("proj", board_like(self.items, state), [], "full")
+        self.assertLessEqual(units(text), notify.DIGEST_MAX)
+        lines = text.split("\n")
+        self.assertTrue(lines[2].endswith("then run factory resume."), lines[2])
+        self.assertTrue(lines[8].endswith("it starts from the remote copy."), lines[8])
 
 
 class DoneOnceTest(unittest.TestCase):

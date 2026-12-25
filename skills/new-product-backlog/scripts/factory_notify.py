@@ -57,7 +57,8 @@ ACTIONS_MAX = 10                   # calls to Telegram per send step
 REFUSED_MAX = 2                    # refused sends (400) that end a send step
 NAME_MAX = 80                      # an item's name in a message
 PROJECT_MAX = 80                   # the project's folder name
-REASON_MAX = 200                   # a hold's detail, a parked item's or a commit's reason
+REASON_MAX = 200                   # a failed check's title; why a send or a read failed
+FAULT_MAX = 300                    # characters of a standing state's sentence in the digest
 LEFT_MAX = 600                     # what a pr-left event says, its branch in it
 PR_LINES_MAX = 5                   # pull requests named in the digest; the rest are a count
 INSTRUCTION_FILES_SHOWN = 3        # instruction files named for one item in the digest
@@ -70,7 +71,6 @@ REPLACED = "This question was replaced."
 GONE = "No longer needed."
 DOOR_END = "A one-way door: answer in the Decisions tab."
 NO_BUTTONS_END = "Answer in the Decisions tab."
-HELD_END = "Nothing runs until you fix it and press Resume."
 # The tab's dxDeadlineText says the same, in the same words (a test ties them).
 DEADLINE_TEXTS = {
     "on": "If nobody answers by {when}, the factory uses {label}.",
@@ -548,6 +548,15 @@ def _pr_alert(project, pull: dict, kind: str) -> str:
     return said + (f"\n{address}" if address else "")
 
 
+def _standing(like: dict, most: int = asks.ALERT_MAX) -> dict:
+    """{key: sentence} of every standing state (asks.standing), in the words
+    of the tab and the command line. Each is cleaned here: it holds a text
+    of a file or of a tool. Breaking a link or a mention makes a text
+    longer, so the limit is asks' own (`most`) and never cuts the end of the
+    sentence, which says what to do."""
+    return {alert["key"]: plain(alert["text"], 3 * most) for alert in asks.standing(like, most)}
+
+
 def alerts(like: dict) -> dict:
     """{key: text} of what should be said once: "parked:<item>:<stageSince>"
     for each parked item, "hold:<kind>:<since>" for a hold only the operator
@@ -558,44 +567,31 @@ def alerts(like: dict) -> dict:
     "pr:<item>:<since>:checks-failed" while a check of the open pull
     request reads failed (_pr_key), "merge:<since>" while the
     merge step fails (state["mergeError"], since: when that kind of fault
-    began, factory_merge.note_failure)."""
+    began, factory_merge.note_failure). But for a pull request's, the text
+    is the state's sentence (_standing); minimal has short ones of its own,
+    which repeat nothing of the files."""
     project = plain(like.get("project"), PROJECT_MAX)
     minimal = _detail(like) == "minimal"
     state = like.get("state") or {}
+    said = {} if minimal else _standing(like)
     found = {}
     for entry in (like.get("board") or {}).get("parked") or []:
         key = f"parked:{entry.get('id')}:{entry.get('stageSince')}"
         if minimal:
             found[key] = f"{_id(entry.get('id'))} is parked."
             continue
-        text = f"{_id(entry.get('id'))} {plain(entry.get('name'), NAME_MAX)}".rstrip()
-        text += " is parked"
-        if entry.get("parkedFrom"):
-            text += f" (it was at {plain(entry['parkedFrom'], KIND_MAX)})"
-        reason = _reason(entry.get("parkedReason") or "")
-        found[key] = _prefixed(project, _sentence(f"{text}: {reason}" if reason else text))
+        found[key] = _prefixed(project, said.get(key, asks.ALERT_UNKNOWN))
     hold = _operator_hold(state)
     if hold is not None:
-        kind = plain(hold.get("kind"), KIND_MAX)
-        key = f"hold:{hold.get('kind')}:{hold.get('since')}"
-        if minimal:
-            found[key] = f"The factory is held: {kind}."
-        else:
-            detail = _reason(hold.get("detail") or "")
-            text = f"the factory is held: {kind}."
-            if detail:
-                text += " " + _sentence(detail[:1].upper() + detail[1:])
-            found[key] = _prefixed(project, f"{text} {HELD_END}")
+        key = _hold_key(hold)
+        found[key] = (f"The factory is held: {plain(hold.get('kind'), KIND_MAX)}." if minimal
+                      else _prefixed(project, said.get(key, asks.ALERT_UNKNOWN)))
     failed = state.get("commitFailed")
     if isinstance(failed, dict) and (failed.get("since") or failed.get("at")):
         # When this run of failures began: one alert until the reason changes.
         key = f"commit:{failed.get('since') or failed['at']}"
-        if minimal:
-            found[key] = "A commit failed."
-        else:
-            reason = _reason(failed.get("reason") or "")
-            found[key] = _prefixed(project, _sentence(f"a commit failed: {reason}" if reason
-                                                      else "a commit failed"))
+        found[key] = ("A commit failed." if minimal
+                      else _prefixed(project, said.get(key, asks.ALERT_UNKNOWN)))
     for pull, kind in yours(like):
         key = _pr_key(like, pull, kind)
         if not minimal:
@@ -607,13 +603,13 @@ def alerts(like: dict) -> dict:
     error = state.get("mergeError")
     if isinstance(error, dict) and isinstance(error.get("since"), str):
         key = f"merge:{error['since']}"
-        if minimal:
-            found[key] = "The merge step failed."
-        else:
-            reason = _reason(error.get("reason") or "")
-            found[key] = _prefixed(project, _sentence(f"the merge step failed: {reason}"
-                                                      if reason else "the merge step failed"))
+        found[key] = ("The merge step failed." if minimal
+                      else _prefixed(project, said.get(key, asks.ALERT_UNKNOWN)))
     return found
+
+
+def _hold_key(hold: dict) -> str:
+    return f"hold:{hold.get('kind')}:{hold.get('since')}"
 
 
 def _prefixed(project: str, text: str) -> str:
@@ -712,47 +708,52 @@ def _left(event: dict) -> str:
     return "left the factory. " + _sentence(intake.left_words(gone))
 
 
-def _faults(state: dict, cfg=None) -> list:
-    """[(sentence, reason)] of the standing faults the digest names: the
+def _faults(like: dict, said: dict) -> list:
+    """[(short, full)] of the standing faults the digest names: the
     merge step failing (state["mergeError"]), then launcher commits
-    (state["commitFailed"]), then each stage set aside (state["notNow"],
-    its reason "<check>: <detail>"), then local main behind the remote
+    (state["commitFailed"]), then each stage set aside (state["notNow"]),
+    then local main behind the remote
     (state["mainBehind"], only while git.sync is on). An alert first seen
     in quiet hours is marked as said; this is where the operator hears of
-    it. Every sentence is fixed words: a stage is named only when it is
+    it. `full` is the state's sentence, from `said` (_standing). `short` is
+    minimal's, fixed words: a stage is named only when it is
     one of core.FACTORY_STAGES, so minimal repeats nothing of the files. A
     stage's reason no prepare has given for factory.NOT_NOW_STALE_TICKS
     tick intervals, judged against the state's own lastTick (the digest
-    reads no clock), adds "not checked since <seen>", as status does."""
+    reads no clock), adds "Not checked since <seen>.", as status does."""
     from factory import _unchecked          # here: factory.py imports this module
+    state, cfg = like.get("state") or {}, like.get("config")
     found = []
+
+    def add(key, short, more=""):
+        full = next((text for name, text in said.items()
+                     if name == key or name.startswith(key + ":")), asks.ALERT_UNKNOWN)
+        found.append((short, full + more))
+
     try:
         last = store.parse_iso(state.get("lastTick"))
     except (TypeError, ValueError):
         last = None
-    for key, sentence in (("mergeError", "The merge step is failing"),
-                          ("commitFailed", "Commits are failing")):
-        fault = state.get(key)
+    for name, key, short in (("mergeError", "merge", "The merge step is failing."),
+                             ("commitFailed", "commit", "Commits are failing.")):
+        fault = state.get(name)
         if isinstance(fault, dict) and isinstance(fault.get("reason"), str):
-            found.append((sentence, fault["reason"]))
+            add(key, short)
     aside = state.get("notNow")
     for stage, record in sorted(aside.items() if isinstance(aside, dict) else []):
         if not isinstance(record, dict):
             continue
-        sentence = (f"The {stage} stage is set aside" if stage in core.FACTORY_STAGES
-                    else "A stage is set aside")
-        parts = [record.get(k) for k in ("check", "detail")]
-        reason = ": ".join(p for p in parts if isinstance(p, str) and p)
+        more = ""
         if last is not None and isinstance((cfg or {}).get("tickMinutes"), int) \
                 and _unchecked(record, cfg, last):
             seen = record.get("seen") if isinstance(record.get("seen"), str) else record["since"]
-            reason += f"; not checked since {seen}"
-        found.append((sentence, reason))
+            more = f" Not checked since {plain(seen, KIND_MAX)}."
+        add(f"not-now:{stage}", f"The {stage} stage is set aside."
+            if stage in core.FACTORY_STAGES else "A stage is set aside.", more)
     behind = state.get("mainBehind")
     sync = ((cfg or {}).get("git") or {}).get("sync")
     if isinstance(behind, dict) and sync not in (None, "off"):
-        reason = behind.get("reason")
-        found.append(("Local main is behind the remote", reason if isinstance(reason, str) else ""))
+        add("main-behind", "Local main is behind the remote.")
     return found
 
 
@@ -880,7 +881,8 @@ def digest_text(project, like: dict, found, detail) -> str:
     parked = list(board.get("parked") or [])
     state = like.get("state") or {}
     hold = _operator_hold(state)
-    faults = _faults(state, like.get("config"))
+    said = {} if detail == "minimal" else _standing(like, FAULT_MAX)
+    faults = _faults(like, said)
     found = [e for e in found or [] if isinstance(e, dict)]
     runs = [e for e in found if e.get("type") == "run-finished" and e.get("stage") != "probe"]
     advanced, back = _send_backs(found)
@@ -899,7 +901,7 @@ def digest_text(project, like: dict, found, detail) -> str:
     closed = [e for e in found if e.get("type") == "pr-closed"]
     left = [e for e in found if e.get("type") == "pr-left"]
     if detail == "minimal":
-        return "\n".join(["Daily digest."] + [f"{sentence}." for sentence, _ in faults] + [
+        return "\n".join(["Daily digest."] + [short for short, _ in faults] + [
             "Needs you: " + ", ".join([
                 _plural(sum(n for _, n in open_items), "open decision"),
                 f"{len(waiting)} waiting for Continue",
@@ -921,9 +923,8 @@ def digest_text(project, like: dict, found, detail) -> str:
 
     heading = plain(project, PROJECT_MAX)
     lines = [f"{heading}: daily digest." if heading else "Daily digest.", "Needs you:"]
-    needs = [f"- The factory is held: {plain(hold.get('kind'), KIND_MAX)}."] if hold else []
-    needs += [f"- {sentence}: {_sentence(_reason(reason))}" if _reason(reason)
-              else f"- {sentence}." for sentence, reason in faults]
+    needs = [f"- {said.get(_hold_key(hold), asks.ALERT_UNKNOWN)}"] if hold else []
+    needs += [f"- {full}" for _, full in faults]
     needs += [f"- {named(e)}: {_plural(n, 'open decision')}." for e, n in open_items]
     needs += [f"- {named(e)}: waiting for Continue." for e in waiting]
     needs += [f"- {named(e)}: a review card waits." for e in review]
@@ -939,7 +940,7 @@ def digest_text(project, like: dict, found, detail) -> str:
                          else f"- {named(pull)}: built, waits for you to push it.")
     if len(pulls) > PR_LINES_MAX:
         needs.append(f"- And {_plural(len(pulls) - PR_LINES_MAX, 'more pull request')}.")
-    needs += [f"- {named(e)}: parked." for e in parked]
+    needs += [f"- {named(e)}: has stopped." for e in parked]
     lines += needs or ["- Nothing."]
     lines += ["Done in the last 24 hours:", f"- Runs: {len(runs)}."]
     lines += [f"- {_id(e.get('item'))}: {plain(e.get('stage'), KIND_MAX)} to "
