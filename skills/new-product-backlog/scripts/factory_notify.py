@@ -21,8 +21,11 @@ state["notified"], kept key by key (Task 9 keeps readError in it):
 Every text that came from a file goes through `plain` (one line, no control
 or line-separator character, no code fence, no link or mention, cut to its
 limit). The one link a message carries is a pull request's own address, on
-its own line. No message sets parse_mode. A decision's context is never sent, and no text holds the
-token or a path beyond a file name.
+its own line. No message sets parse_mode. No text holds the token or a path
+beyond a file name. A decision's context is sent at the detail full, as the
+line before its question, and is the first thing left out of a message that
+is too long. It is no part of the decision's digest, so no message is sent
+again because of it.
 
 This module never imports factory.py at load (factory.py imports it), nor
 factory_merge (it imports this module) and factory_intake, which are
@@ -309,20 +312,24 @@ def deadline_text(decision: dict, mode, tz, now=None) -> str:
 def decision_text(project, item: dict, decision: dict, mode, detail, tz, now=None,
                   buttons: bool = True) -> str:
     """The message of an open decision. Full: the project's folder name, the
-    item's id and name, the question, one line per option ("A: <label>.
-    <leadsTo>"), the recommendation and the deadline sentence; a one-way
-    door ends with DOOR_END, and a reversible decision sent with no buttons
-    with NO_BUTTONS_END. Within MESSAGE_MAX: the options' leadsTo go first,
-    then the item's name; never the question or a label. Minimal: "A
-    decision is waiting on <id>." The decision's context is never sent."""
+    item's id and name, the decision's context as one line (when it has
+    one), the question, one line per option ("A: <label>. <leadsTo>"), the
+    recommendation and the deadline sentence; a one-way door ends with
+    DOOR_END, and a reversible decision sent with no buttons with
+    NO_BUTTONS_END. Within MESSAGE_MAX: the context goes first, then the
+    options' leadsTo, then the item's name; never the question or a label.
+    Minimal: "A decision is waiting on <id>."."""
     if detail == "minimal":
         return f"A decision is waiting on {_id(item.get('id'))}."
     reversible = decision.get("reversible") is True
     options = _options(decision)
+    context = plain(decision.get("context"), core.CONTEXT_MAX)
 
-    def build(leads: bool, name: bool) -> str:
-        lines = [_heading(project, item, name),
-                 plain(decision.get("question"), core.QUESTION_MAX)]
+    def build(why: bool, leads: bool, name: bool) -> str:
+        lines = [_heading(project, item, name)]
+        if why and context:
+            lines.append(context)
+        lines.append(plain(decision.get("question"), core.QUESTION_MAX))
         for option in options:
             line = f"{_letter(option)}: {plain(option.get('label'), core.LABEL_MAX)}."
             if leads:
@@ -339,8 +346,9 @@ def decision_text(project, item: dict, decision: dict, mode, detail, tz, now=Non
                 lines.append(NO_BUTTONS_END)
         return "\n".join(lines)
 
-    for leads, name in ((True, True), (False, True), (False, False)):
-        text = build(leads, name)
+    for parts in ((True, True, True), (False, True, True), (False, False, True),
+                  (False, False, False)):
+        text = build(*parts)
         if units(text) <= MESSAGE_MAX:
             return text
     return cut_units(text, MESSAGE_MAX)

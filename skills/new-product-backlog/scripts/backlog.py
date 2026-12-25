@@ -34,7 +34,7 @@ Subcommands:
   factory select <path> --report       (what today's selection would take; writes nothing)
   factory review <path> <id> --accept [--route R] [--no-groom] | --send-back NOTE | --remove
        [--since TIME]                  (the operator's answer to an item waiting at decide)
-  factory decisions <path> [--json]    (the decisions and assumptions waiting on you)
+  factory decisions <path> [<id>] [--full] [--json]   (the decisions and assumptions waiting on you)
   factory decide <path> <id> <Qn> --option KEY | --text TEXT [--note T] [--no-precedent]
   factory decide <path> <id> --assumption N --text TEXT [--note T] [--no-precedent]
   factory decide <path> <id> --continue
@@ -65,7 +65,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import core  # noqa: E402
 
-__version__ = "1.6"
+__version__ = "1.7"
 
 
 def default_backlog_path(root: str | Path | None = None) -> Path:
@@ -441,7 +441,9 @@ def _pull_detail(pull: dict) -> list:
         lines.append("    why the factory does not merge it: " + _shown("; ".join(words)))
     for section in pull.get("detailSections") or []:
         lines.append(f"    {_shown(section['head'])}:")
-        lines += ["      - " + _shown(line) for line in section["lines"]]
+        # Whole: each text in it was bounded when the section was made, and a
+        # decision with a long written answer is longer than SHOWN_MAX.
+        lines += ["      - " + _shown(line, None) for line in section["lines"]]
     return lines
 
 
@@ -553,95 +555,117 @@ def _decision_items(data: dict) -> list:
 SHOWN_MAX = 1000                   # a text from the backlog or a file, as printed
 
 
-def _shown(value) -> str:
+def _shown(value, most=SHOWN_MAX) -> str:
     """A text read from the backlog or the precedents file, as printed: one
     line with no control, format or separator character (store.one_line),
     so nothing in it can move the terminal's cursor or forge a line. The
     name of an item is not checked for those on write, and both files can
-    arrive with a pull. Anything but text is shown as text first."""
+    arrive with a pull. Anything but text is shown as text first. At most
+    `most` characters; None, for what --full prints whole, is no cut: the
+    line is still one plain line."""
     import factory_store
-    return factory_store.one_line(value if isinstance(value, str) else str(value), SHOWN_MAX)
+    return factory_store.one_line(value if isinstance(value, str) else str(value), most)
 
 
-def _deadline_line(d: dict, mode: str, now, waits: bool):
-    """The deadline line of an open, reversible decision for `factory
-    decisions`, or None when it has no deadline. `waits` says the factory is
-    switched off or stopped: in mode on an overdue decision is then settled
-    by the first tick after it runs again."""
-    import factory_store
-    deadline = d.get("deadline")
-    if not isinstance(deadline, str):
-        return None
+# What stands in front of each kind of line factory_asks.decision_lines gives,
+# under an item's first line. A `question` and a `says` line are made in
+# _card_lines: they carry the name `factory decide` takes.
+DECISION_INDENT = {"head": "  ", "context": "  ", "option": "      ", "leads": "         ",
+                   "waits": "      ", "count": "    ", "detail": "      Detail: "}
+
+
+def _decision_card(item: dict, cfg: dict, now, stopped: bool):
+    """The item's decision card as factory.status builds a board entry's
+    `questionsAsk`, with two differences. Each deadline is said as the row
+    stores it: the command line knows no zone of the operator's. And the
+    door check runs (item_door_record), which the status, asked on every
+    refresh of the tab, leaves to the next tick: an item at decide that has
+    a door today takes no default, so no sentence promises one."""
+    import factory_asks
+    import factory_decisions as fd
+    obj, waits = item["factory"], {}
+    door = fd.item_door_record(item, cfg) if obj.get("stage") == "decide" else None
+    for d in fd.open_ones(obj):
+        when = d.get("deadline") if isinstance(d.get("deadline"), str) else ""
+        waits[d.get("id")] = fd.waits_text(item, d, cfg, now, when, stopped)
+        if door is not None and d.get("reversible") is True:
+            waits[d.get("id")] = {"text": factory_asks.waits("door", door=door), "clock": False}
+    return factory_asks.decision_card(item, waits)
+
+
+def _suggested_line(d: dict) -> str:
+    """The earlier answer an open decision was matched with, in the words of
+    the tab's card (dxCards; SuggestedLineTabTest ties them)."""
+    s = d["suggested"]
     label = next((o.get("label") for o in d.get("options") or []
-                  if isinstance(o, dict) and o.get("key") == d.get("recommended")), None)
-    try:
-        passed = now >= factory_store.parse_iso(deadline)
-    except (TypeError, ValueError):
-        passed = False
-    if label is None:
-        then = f"nothing is applied in mode {mode}"
-    elif mode == "on" and passed:
-        then = (f"the factory uses {_shown(label)} "
-                + ("on the first tick after it runs again" if waits else "on its next tick"))
-    elif mode == "on":
-        then = f"the factory uses {_shown(label)}"
-    elif passed:
-        then = f"the factory would have used {_shown(label)}"
-    else:
-        then = f"nothing is applied in mode {mode}"
-    return f"      deadline {_shown(deadline)}{' passed' if passed else ''}: {then}"
+                  if isinstance(o, dict) and o.get("key") == s.get("option")), s.get("option"))
+    return f"An earlier answer of yours ({s.get('precedent')}) would choose: {label}."
 
 
-def _decision_lines(item: dict, mode: str, now=None, waits: bool = False, cfg=None) -> list:
-    """One item for `factory decisions`: its open decisions with their
-    options, door or deadline and suggestion, its settled decisions, its
-    assumptions numbered as --assumption takes them, and the Continue hint.
-    Every text from the backlog is printed through _shown. `now` is the
-    clock (store.now_utc by default); `waits` as _deadline_line takes it.
+def _source_line(assumption: dict) -> str:
+    """Where an assumption comes from, in the words of the tab's card."""
+    import factory_decisions as fd
+    if not isinstance(assumption.get("source"), dict):
+        return "No source: the factory assumed it."
+    return f"Source: {fd.source_words(assumption['source'])}."
 
-    The deadline line is shown only at decide, the one stage whose deadline
-    settles anything; elsewhere a decision says "Nothing is applied while it
-    is at <stage>." An item that has a door under `cfg` today
-    (item_door_record) shows no deadline either: the next tick makes its
-    decisions one-way instead."""
+
+def _card_lines(obj: dict, card, full: bool) -> list:
+    """The item's decision card as `factory decisions` prints it: the lines
+    of factory_asks.decision_lines, which the tab's dxAskLines equals. A
+    question is shown with its id and an assumption with its number, counted
+    from 1 in the stored list: `factory decide` takes those. Two facts of
+    the row that the card does not hold stand beside them: the earlier
+    answer a decision was matched with and, with `full`, where an assumption
+    comes from. Every text through _shown, with `full` whole."""
+    import factory_asks
+    if card is None:
+        return []
+    most = None if full else SHOWN_MAX
+    row = {d["id"]: d for d in obj.get("decisions") or [] if isinstance(d, dict)}
+    asked = iter([row[d["id"]] for d in card["open"]])
+    assumed = iter(card["user"] + (card["engineering"] if full else []))
+    lines, current = [], {}
+    for kind, text in factory_asks.decision_lines(card, full):
+        if kind == "question":
+            current = next(asked)
+            lines.append(f"  {_shown(current['id'])}  {_shown(text, most)}")
+        elif kind == "says":
+            index = next(assumed)["index"]
+            lines.append(f"    {index + 1}. " + _shown(text[2:], most))     # after its "- "
+            if full:
+                lines.append("      " + _shown(_source_line(obj["assumptions"][index]), most))
+        else:
+            lines.append(DECISION_INDENT[kind] + _shown(text, most)
+                         + (":" if kind == "head" else ""))
+        if kind == "waits" and isinstance(current.get("suggested"), dict):
+            lines.append("      " + _shown(_suggested_line(current), most))
+    return lines
+
+
+def _decision_lines(item: dict, cfg: dict, now=None, stopped: bool = False,
+                    full: bool = False, path=None) -> list:
+    """One item for `factory decisions`: its first line, its decision card
+    (_card_lines), its settled decisions, the command that prints the rest
+    (`path` as it was typed; None, or `full`, prints none) and the Continue
+    hint. `now` is the clock (store.now_utc by default); `stopped` says the
+    factory is switched off or stopped. Every text from the backlog is
+    printed through _shown, whole with `full`."""
     import factory_decisions as fd
     import factory_store
+    obj, most = item["factory"], None if full else SHOWN_MAX
     now = now or factory_store.now_utc()
-    obj = item["factory"]
     lines = [f"{_shown(item['id'])}  {_shown(obj['stage'])}  {_shown(item['name'])}"]
-    at_decide = obj.get("stage") == "decide"
-    door = cfg is not None and fd.item_door_record(item, cfg) is not None
-    for d in fd.open_ones(obj):
-        lines.append(f"  {_shown(d['id'])}  {_shown(d['question'])}")
-        for o in d.get("options") or []:
-            mark = " (recommended)" if o.get("key") == d.get("recommended") else ""
-            lines.append(f"      {_shown(o.get('key'))}) {_shown(o.get('label'))}: "
-                         f"{_shown(o.get('leadsTo'))}{mark}")
-        doubted = fd.doubted(d)
-        if d.get("reversible") is not True:
-            lines.append(f"      one-way door ({_shown(d.get('door') or fd.UNNAMED)}): answer "
-                         "here or in the Decisions tab")
-        elif not at_decide:            # only the deadline at decide settles anything
-            lines.append(f"      Nothing is applied while it is at {_shown(obj.get('stage'))}.")
-        elif not doubted and not door:  # a doubted precedent takes no default
-            line = _deadline_line(d, mode, now, waits)
-            if line is not None:
-                lines.append(line)
-        suggested = d.get("suggested")
-        if isinstance(suggested, dict):
-            lines.append(f"      precedent {_shown(suggested.get('precedent'))} suggests "
-                         f"{_shown(suggested.get('option'))}"
-                         + (" (the screen doubts it fits: it waits for you)" if doubted else ""))
+    card = _decision_card(item, cfg, now, stopped)
+    lines += _card_lines(obj, card, full)
     for d in obj.get("decisions") or []:
         if isinstance(d, dict) and "answer" in d:
-            lines.append(f"  {_shown(d['id'])}  {_shown(d['question'])}  ->  "
-                         f"{_shown(fd.answer_text(d))} ({_shown(fd.who(d['answer']))})")
-    assumed = [a for a in obj.get("assumptions") or [] if isinstance(a, dict)]
-    if assumed:
-        lines.append("  assumptions:")
-        lines += [f"    {n}. {_shown(a['question'])}  ->  {_shown(a['answer'])} "
-                  f"({_shown(fd.source_words(a.get('source')))})"
-                  for n, a in enumerate(assumed, 1)]
+            lines.append(f"  {_shown(d['id'])}  {_shown(d['question'], most)}  ->  "
+                         f"{_shown(fd.answer_text(d), most)} ({_shown(fd.who(d['answer']))})")
+    if path is not None and not full and card is not None and (
+            card["user"] or card["engineering"] or any(d["detail"] for d in card["open"])):
+        lines.append(f"  Full detail: factory decisions {shlex.quote(str(path))} "
+                     f"{_shown(item['id'])} --full")
     if _awaits_continue(obj):
         lines.append(f'  nothing to ask: run "factory decide <path> {_shown(item["id"])} '
                      '--continue"')
@@ -788,7 +812,11 @@ def _factory(args, path: Path) -> int:
 
     if action == "decisions":                # reads, writes nothing
         cfg = factory_store.load_config(path)
-        items = _decision_items(core.load(path))
+        data = core.load(path)
+        items = _decision_items(data)
+        if args.id is not None:
+            core.get_item(data, args.id)        # an unknown id is an error, not "nothing waits"
+            items = [item for item in items if item["id"] == args.id]
         if args.json:
             print(json.dumps([{"id": item["id"], "name": item["name"],
                                "stage": item["factory"]["stage"],
@@ -798,11 +826,11 @@ def _factory(args, path: Path) -> int:
                                "confirmedAt": item["factory"].get("confirmedAt")}
                               for item in items], indent=2))
             return 0
-        mode = factory_store.stage_mode(cfg, "questions")
-        waits = not cfg["enabled"] or factory_store.stopped(path) is not None
+        stopped = not cfg["enabled"] or factory_store.stopped(path) is not None
         now = factory_store.now_utc()
+        # The path as it was typed: a command the operator can type again.
         lines = [line for item in items
-                 for line in _decision_lines(item, mode, now, waits, cfg)]
+                 for line in _decision_lines(item, cfg, now, stopped, args.full, path)]
         print("\n".join(lines) if lines else "no decisions are waiting")
         return 0
 
@@ -1060,7 +1088,17 @@ def build_parser() -> argparse.ArgumentParser:
                     help="the item's stageSince as you saw it (factory status --json); the "
                          "action is refused if the item has moved since. Without it the "
                          "review acts on the item as it is now")
-    fp = fsub.add_parser("decisions"); fp.add_argument("path")
+    fp = fsub.add_parser(
+        "decisions", help="list the questions that wait for you and what was assumed",
+        description="List the questions that wait for you, with what each choice leads to and "
+                    "what happens if you do not answer, and what the factory goes ahead on "
+                    "unless you say otherwise.")
+    fp.add_argument("path")
+    fp.add_argument("id", nargs="?", help="only this item")
+    fp.add_argument("--full", action="store_true",
+                    help="also print the exact technical meaning of each question and "
+                         "assumption, every engineering choice with its number, and where each "
+                         "assumption comes from; long lines are printed whole")
     fp.add_argument("--json", action="store_true", help="print the items as JSON")
     fp = fsub.add_parser("decide"); fp.add_argument("path"); fp.add_argument("id")
     fp.add_argument("decision", nargs="?", metavar="Qn",
@@ -1069,7 +1107,7 @@ def build_parser() -> argparse.ArgumentParser:
     fp.add_argument("--text", help="a written answer (one line, at most 1,000 characters); "
                                    "with --assumption, what is right instead")
     fp.add_argument("--assumption", type=int, metavar="N",
-                    help="dispute assumption N, as numbered by factory decisions")
+                    help="dispute assumption N, as numbered by factory decisions --full")
     fp.add_argument("--continue", dest="cont", action="store_true",
                     help="go on to build: for an item with nothing to ask")
     fp.add_argument("--note", help="why (at most 500 characters), kept with the precedent")

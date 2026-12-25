@@ -961,8 +961,15 @@ class _Decisions(_Cli):
         return code, taken, commit
 
 
+MEANING = "The writer flushes after 20 rows or 2 seconds."
+
+
 class FactoryDecisionsCliTest(_Decisions):
-    """`factory decisions <backlog> [--json]`."""
+    """`factory decisions <backlog> [<id>] [--full] [--json]`."""
+
+    def more(self, item_id):
+        """The line that names the command for the rest."""
+        return f"  Full detail: factory decisions {shlex.quote(str(self.path))} {item_id} --full"
 
     def test_nothing_waiting(self):
         self.assertEqual(self.ok("decisions").strip(), "no decisions are waiting")
@@ -977,59 +984,151 @@ class FactoryDecisionsCliTest(_Decisions):
                       a_decision(3, suggested={"precedent": "D-003", "option": "b",
                                                "fits": False}),
                       settled, by_default], [ASSUMED, CITED])
+        why = "  The format decides what the downstream tool can read."
+        options = ["      a) CSV (recommended)", "         Spreadsheets open it.",
+                   "      b) JSON", "         Scripts read it."]
         self.assertEqual(self.ok("decisions").splitlines(), [
             f"{a}  decide  Export",
+            "  3 questions need your answer before this can be built:",
+            why,
             "  Q1  Which format does export 1 use?",
-            "      a) CSV: Spreadsheets open it. (recommended)",
-            "      b) JSON: Scripts read it.",
-            f"      deadline {DEADLINE}: nothing is applied in mode report",
+            *options,
+            "      This waits for your answer. The factory chooses nothing by itself in this "
+            f"project. Left to itself it would go with CSV at {DEADLINE}.",
+            why,
             "  Q2  Which format does export 2 use?",
-            "      a) CSV: Spreadsheets open it. (recommended)",
-            "      b) JSON: Scripts read it.",
-            "      one-way door (money): answer here or in the Decisions tab",
+            *options,
+            "      This one waits for you, with no deadline: it was flagged as possibly hard to "
+            "undo.",
+            why,
             "  Q3  Which format does export 3 use?",
-            "      a) CSV: Spreadsheets open it. (recommended)",
-            "      b) JSON: Scripts read it.",
-            "      precedent D-003 suggests b (the screen doubts it fits: it waits for you)",
+            *options,
+            "      An earlier answer of yours may fit here, but the factory is not sure it does. "
+            "This waits for your answer.",
+            "      An earlier answer of yours (D-003) would choose: JSON.",
+            "  The factory will go ahead on these unless you say otherwise:",
+            "    Engineering choices (2)",
             "  Q4  Which format does export 4 use?  ->  JSON. Scripts read it. (you)",
             "  Q5  Which format does export 5 use?  ->  CSV. Spreadsheets open it. "
             "(the default at the deadline)",
-            "  assumptions:",
-            "    1. Where does the export live?  ->  Beside the report module. (no source)",
-            "    2. Who sees it?  ->  Admins only. (file src/auth.py)",
+            self.more(a),
         ])
+
+    def test_what_users_notice_is_listed_and_the_rest_counted(self):
+        a = self.put([], [ASSUMED,
+                          dict(CITED, notice="user", says="Only admins see the export.",
+                               detail="GET /export answers 403 to every other role."),
+                          dict(ASSUMED, question="Which module owns it?", notice="engineering",
+                               says="The report module owns it.")])
+        self.assertEqual(self.ok("decisions").splitlines(), [
+            f"{a}  decide  Export",
+            "  The factory will go ahead on these unless you say otherwise:",
+            "    What users will notice (1)",
+            "    2. Only admins see the export.",       # its number in the stored list
+            "    Engineering choices (2)",
+            self.more(a),
+            f'  nothing to ask: run "factory decide <path> {a} --continue"'])
+
+    def test_full_lists_every_line_with_its_number_its_source_and_its_detail(self):
+        a = self.put([a_decision(1, detail=MEANING)],
+                     [ASSUMED,
+                      dict(CITED, notice="user", says="Only admins see the export.",
+                           detail="GET /export answers 403 to every other role.")])
+        self.assertNotIn(MEANING, self.ok("decisions"))
+        self.assertEqual(self.ok("decisions", "--full").splitlines(), [
+            f"{a}  decide  Export",
+            "  One question needs your answer before this can be built:",
+            "  The format decides what the downstream tool can read.",
+            "  Q1  Which format does export 1 use?",
+            "      a) CSV (recommended)", "         Spreadsheets open it.",
+            "      b) JSON", "         Scripts read it.",
+            "      This waits for your answer. The factory chooses nothing by itself in this "
+            f"project. Left to itself it would go with CSV at {DEADLINE}.",
+            "      Detail: " + MEANING,
+            "  The factory will go ahead on these unless you say otherwise:",
+            "    What users will notice (1)",
+            "    2. Only admins see the export.",
+            "      Source: file src/auth.py.",
+            "      Detail: GET /export answers 403 to every other role.",
+            "    Engineering choices (1)",
+            "    1. Where does the export live? Beside the report module.",
+            "      No source: the factory assumed it."])
+
+    def test_a_number_that_is_shown_disputes_that_assumption(self):
+        a = self.put([], [ASSUMED, dict(CITED, notice="user", says="Only admins see it.")])
+        number = next(line.split(".")[0].strip() for line in self.ok("decisions").splitlines()
+                      if line.endswith(". Only admins see it."))
+        self.ok("decide", a, "--assumption", number, "--text", "Everyone sees it.")
+        self.assertEqual(self.obj(a)["decisions"][0]["question"], CITED["question"])
+        self.assertEqual([x["question"] for x in self.obj(a)["assumptions"]],
+                         [ASSUMED["question"]])
+
+    def test_one_item_by_its_id(self):
+        a = self.put([a_decision(1)], [])
+        b = self.put([a_decision(1)], [], name="Import")
+        lines = self.ok("decisions", b).splitlines()
+        self.assertEqual([line for line in lines if not line.startswith(" ")],
+                         [f"{b}  decide  Import"])
+        self.assertEqual([x["id"] for x in json.loads(self.ok("decisions", a, "--json"))], [a])
+        c = self.put([], [], stage="build")                    # there, and nothing waits on it
+        self.assertEqual(self.ok("decisions", c).strip(), "no decisions are waiting")
+        gone = self.factory("decisions", "BL-999")
+        self.assertEqual(gone.returncode, 1)
+        self.assertIn("BL-999", gone.stderr)
+
+    def test_full_prints_a_long_line_whole_and_the_short_form_cuts_it(self):
+        long = "x" * (core.WRITTEN_ANSWER_MAX - 5) + " END."
+        a = self.put([a_decision(1, options=[], recommended=None,
+                                 answer={"text": long, "by": "operator", "via": "cli",
+                                         "at": "2026-12-18T11:00:00Z"})], [])
+        data = core.load(self.path)
+        whole = f"  Q1  Which format does export 1 use?  ->  {long} (you)"
+        self.assertIn(whole, self.ok("decisions", "--full").splitlines())
+        # The cut is per text, and None is no cut.
+        self.assertEqual(len(backlog._shown("y" * 5000)), backlog.SHOWN_MAX)
+        self.assertEqual(backlog._shown("y" * 5000, None), "y" * 5000)
+        self.assertEqual(backlog._shown("a\x1b[2J\nb", None), "a [2J b")
+        with mock.patch.object(backlog, "SHOWN_MAX", 40):
+            row = core.get_item(data, a)
+            cfg = factory_store.load_config(self.path)
+            self.assertIn(whole, backlog._decision_lines(row, cfg, full=True))
+            self.assertNotIn(whole, backlog._decision_lines(row, cfg))
 
     def test_in_mode_on_the_deadline_names_the_option_the_factory_uses(self):
         self.set_mode("on")
-        a = self.put([a_decision(1, recommended="b")], [])
-        self.assertIn(f"      deadline {DEADLINE}: the factory uses JSON",
-                      self.ok("decisions").splitlines())
-        self.assertNotIn("assumptions:", self.ok("decisions"))
-        self.assertTrue(a)
+        self.put([a_decision(1, recommended="b")], [])
+        out = self.ok("decisions")
+        self.assertIn(f"      If you do not answer by {DEADLINE}, the factory goes with JSON.",
+                      out.splitlines())
+        self.assertNotIn("unless you say otherwise", out)
 
     PASSED = "2026-12-01T10:00:00Z"
+    WAITS = "      This waits for your answer. Nothing is chosen for you."
 
-    def deadline_line(self):
-        return next(line for line in self.ok("decisions").splitlines()
-                    if line.startswith("      deadline "))
+    def waits_line(self):
+        """The line under the last option: why the first question waits."""
+        lines = self.ok("decisions").splitlines()
+        return lines[lines.index("         Scripts read it.") + 1]
 
     def test_a_passed_deadline_in_mode_report_says_what_would_have_been_used(self):
         self.put([a_decision(1, deadline=self.PASSED)], [])
-        self.assertEqual(self.deadline_line(),
-                         f"      deadline {self.PASSED} passed: the factory would have used CSV")
+        self.assertEqual(self.waits_line(),
+                         "      This waits for your answer. The factory chooses nothing by "
+                         "itself in this project. Left to itself it would have gone with CSV by "
+                         "now.")
 
     def test_a_passed_deadline_in_mode_on_waits_for_a_factory_that_does_not_run(self):
         self.set_mode("on")
         self.put([a_decision(1, deadline=self.PASSED)], [])
-        later = (f"      deadline {self.PASSED} passed: the factory uses CSV on the first tick "
-                 "after it runs again")
-        self.assertEqual(self.deadline_line(), later)              # switched off
+        later = ("      The time to answer has passed. The factory goes with CSV once it is "
+                 "running again.")
+        self.assertEqual(self.waits_line(), later)                 # switched off
         self.ok("enable")                                          # enable only: no tick
-        self.assertEqual(self.deadline_line(),
-                         f"      deadline {self.PASSED} passed: the factory uses CSV on its "
-                         "next tick")
+        self.assertEqual(self.waits_line(),
+                         "      The time to answer has passed. The factory goes with CSV the "
+                         "next time it runs.")
         self.ok("stop")
-        self.assertEqual(self.deadline_line(), later)              # stopped
+        self.assertEqual(self.waits_line(), later)                 # stopped
 
     def test_an_item_at_build_promises_no_default(self):
         # The deadline settles only items at decide: one put at build by
@@ -1041,10 +1140,13 @@ class FactoryDecisionsCliTest(_Decisions):
                 self.set_mode(mode)
                 lines = self.ok("decisions").splitlines()
                 self.assertEqual(lines[0], f"{a}  build  Export")
-                self.assertFalse(any(line.startswith("      deadline ") for line in lines))
-                self.assertEqual(lines.count("      Nothing is applied while it is at build."), 2)
-                self.assertIn("      one-way door (money): answer here or in the Decisions tab",
-                              lines)
+                # A build waits for no answer, so the headline does not say that one does.
+                self.assertEqual(lines[1], "  3 questions on this item are still open:")
+                self.assertEqual(lines.count(self.WAITS), 2)
+                self.assertEqual(sum("goes with" in line or "go with" in line for line in lines),
+                                 0)
+                self.assertIn("      This one waits for you, with no deadline: it was flagged as "
+                              "possibly hard to undo.", lines)
 
     def test_an_item_that_gained_a_door_shows_no_deadline(self):
         # The next tick makes its decisions one-way instead.
@@ -1053,9 +1155,9 @@ class FactoryDecisionsCliTest(_Decisions):
         cfg["oneWayDoors"] = [{"name": "reports", "words": ["report"], "paths": []}]
         factory_store.save_config(self.path, cfg)
         self.put([a_decision(1, deadline=self.PASSED)], [])
-        out = self.ok("decisions")
-        self.assertNotIn("      deadline ", out)
-        self.assertNotIn("the factory uses", out)
+        self.assertEqual(self.waits_line(),
+                         "      This one waits for you, with no deadline: it was flagged as "
+                         "possibly hard to undo because of the word \"report\" in the description.")
 
     def test_an_item_put_at_decide_by_hand_promises_no_default(self):
         # Screened in an earlier stay, its deadline long passed: the tick
@@ -1064,36 +1166,61 @@ class FactoryDecisionsCliTest(_Decisions):
         a = self.put([a_decision(1, deadline=self.PASSED)], [], stage="groom")
         self.ok("set-stage", a, "decide")
         self.ok("enable")
-        out = self.ok("decisions")
-        self.assertIn(f"{a}  decide  Export", out)
-        self.assertNotIn("      deadline ", out)
-        self.assertNotIn("the factory uses", out)
+        self.assertIn(f"{a}  decide  Export", self.ok("decisions"))
+        self.assertEqual(self.waits_line(), self.WAITS)
         self.assertIsNone(self.obj(a)["decisions"][0]["deadline"])
 
     def test_texts_from_the_backlog_are_printed_one_clean_line_each(self):
-        dirty = "Evil\x1b[2K\rname forged"
+        dirty = "Evil\x1b[2K\rname\u2028forged"
         settled = a_decision(2, answer={"text": "Fine\x1b[31m\rred", "by": "operator",
                                         "via": "cli", "at": "2026-12-18T11:00:00Z"},
                              options=[], recommended=None)
-        a = self.put([a_decision(1, question="Which\x1b[2J\rformat now?",
+        a = self.put([a_decision(1, question="Which\x1b[2J\rformat\u2028now?",
+                                 context="Be\x1b[1A\rcause.",
                                  options=[{"key": "a", "label": "C\x1bSV", "leadsTo": "x\ry"},
-                                          {"key": "b", "label": "JSON", "leadsTo": "z w"}]),
+                                          {"key": "b", "label": "JSON", "leadsTo": "z\u2028w"}]),
                       settled],
-                     [{"question": "Where\x1b[1A\r?", "answer": "Here there.",
+                     [{"question": "Where\x1b[1A\r?", "answer": "Here\u2028there.",
                        "source": {"kind": "file", "ref": "src/\x1b[0mapp.py"}}],
                      name=dirty)
-        out = self.ok("decisions")
-        for bad in ("\x1b", "\r", " "):
-            self.assertNotIn(bad, out)
-        self.assertEqual(out.splitlines(), [
+        for args in ((), ("--full",)):
+            with self.subTest(args=args):
+                out = self.ok("decisions", *args)
+                for bad in ("\x1b", "\r", "\u2028"):
+                    self.assertNotIn(bad, out)
+        self.assertEqual(self.ok("decisions", "--full").splitlines(), [
             f"{a}  decide  Evil [2K name forged",
+            "  One question needs your answer before this can be built:",
+            "  Be [1A cause.",
             "  Q1  Which [2J format now?",
-            "      a) C SV: x y (recommended)",
-            "      b) JSON: z w",
-            f"      deadline {DEADLINE}: nothing is applied in mode report",
-            "  Q2  Which format does export 2 use?  ->  Fine [31m red (you)",
-            "  assumptions:",
-            "    1. Where [1A ?  ->  Here there. (file src/ [0mapp.py)"])
+            "      a) C SV (recommended)", "         x y",
+            "      b) JSON", "         z w",
+            "      This waits for your answer. The factory chooses nothing by itself in this "
+            f"project. Left to itself it would go with C SV at {DEADLINE}.",
+            "  The factory will go ahead on these unless you say otherwise:",
+            "    Engineering choices (1)",
+            "    1. Where [1A ? Here there.",
+            "      Source: file src/ [0mapp.py.",
+            "  Q2  Which format does export 2 use?  ->  Fine [31m red (you)"])
+
+    def test_the_lines_are_the_cards_in_the_cards_order(self):
+        # Every pair of factory_asks.decision_lines is one printed line that
+        # holds its text, so this surface can leave none out.
+        self.assertEqual(set(backlog.DECISION_INDENT) | {"question", "says"},
+                         {"head", "context", "question", "option", "leads", "waits", "count",
+                          "says", "detail"})
+        a = self.put([a_decision(1, detail=MEANING), a_decision(2, reversible=False)],
+                     [ASSUMED, dict(CITED, notice="user", says="Only admins see it.")])
+        row = core.get_item(core.load(self.path), a)
+        cfg = factory_store.load_config(self.path)
+        for full in (False, True):
+            with self.subTest(full=full):
+                card = backlog._decision_card(row, cfg, factory_store.now_utc(), False)
+                printed = iter(backlog._decision_lines(row, cfg, full=full))
+                for kind, text in factory_asks.decision_lines(card, full):
+                    # As printed: spaces that follow each other are one.
+                    text = backlog._shown(text[2:] if kind == "says" else text)
+                    self.assertTrue(any(text in line for line in printed), (kind, text))
 
     def test_status_names_the_waiting_decisions_while_the_stage_is_on(self):
         self.put([a_decision(1), a_decision(2, deadline=self.PASSED)], [])
@@ -1837,10 +1964,12 @@ class FactoryPrsCliTest(_Rows):
         self.assertEqual(self.heads(), heads)
         self.assertEqual(self.heads("--full"), heads)
         short = self.ok("prs")
-        for words in ("results:", "to add to", "left out (docs", "unfinished:",
+        full = self.ok("prs", "--full")
+        for words in ("results:", "to add to", "Left out on purpose:", "unfinished:",
                       "why the factory"):
             self.assertNotIn(words, short)
-        lines = self.ok("prs", "--full").splitlines()
+            self.assertIn(words, full)          # a word no form prints would prove nothing
+        lines = full.splitlines()
         at = lines.index("    results: verification passed, the review asked for a person")
         self.assertEqual(lines[at + 1:at + 7], [
             "    to add to CLAUDE.md: The timeout has one owner.",
@@ -1854,6 +1983,19 @@ class FactoryPrsCliTest(_Rows):
         shown = json.loads(self.ok("prs", "--json"))["prs"][0]
         self.assertEqual(shown["docNotes"], self.NOTED["docNotes"])
         self.assertEqual(shown["method"], "full")
+
+    def test_full_prints_a_long_decision_whole(self):
+        # A written answer may hold 1,000 characters, and its line holds the
+        # question too: printed under SHOWN_MAX it lost its end.
+        answer = "x" * (core.WRITTEN_ANSWER_MAX - 5) + " END."
+        self.put("Add the guide", merge_object(
+            pr=open_record(who="operator", why=["mode"]),
+            decisions=[a_decision(1, options=[], recommended=None, answer={
+                "text": answer, "by": "operator", "via": "cli", "at": "2026-12-18T11:00:00Z"})]))
+        line = next(line for line in self.ok("prs", "--full").splitlines()
+                    if "Which format does export 1 use?" in line)
+        self.assertGreater(len(line), backlog.SHOWN_MAX)
+        self.assertIn(answer, line)
 
     ASK = {"changed": "The guide has a new page about exports.",
            "points": [{"about": "own", "level": "look", "title": "The menu changed too.",

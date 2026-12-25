@@ -110,6 +110,8 @@ class PlainTest(unittest.TestCase):
 
 
 class DecisionTextTest(unittest.TestCase):
+    CONTEXT = "SECRET CONTEXT that never leaves the computer."      # decision()'s
+
     def setUp(self):
         self.item = item()
 
@@ -119,16 +121,34 @@ class DecisionTextTest(unittest.TestCase):
                                     now=now, buttons=buttons)
 
     def test_full(self):
-        self.assertEqual(self.text(), "\n".join([
-            "proj: BL-012 Export the report",
-            "Which format does export 1 use?",
-            "A: Option a. The build does a.",
-            "B: Option b. The build does b.",
-            "Recommended: A.",
-            "If nobody answers by 2026-12-21 14:00 UTC, the factory uses Option a."]))
+        self.assertEqual(self.text(decision(context="It decides what can read the file.")),
+                         "\n".join([
+                             "proj: BL-012 Export the report",
+                             "It decides what can read the file.",
+                             "Which format does export 1 use?",
+                             "A: Option a. The build does a.",
+                             "B: Option b. The build does b.",
+                             "Recommended: A.",
+                             "If nobody answers by 2026-12-21 14:00 UTC, the factory uses "
+                             "Option a."]))
 
-    def test_the_context_is_not_sent(self):
-        self.assertNotIn("SECRET", self.text())
+    def test_a_decision_with_no_context_has_no_line_for_it(self):
+        bare = decision()
+        del bare["context"]
+        for d in (bare, decision(context=""), decision(context=None)):
+            with self.subTest(context=d.get("context")):
+                self.assertEqual(self.text(d).split("\n")[:2],
+                                 ["proj: BL-012 Export the report",
+                                  "Which format does export 1 use?"])
+
+    def test_minimal_and_the_digest_hold_no_context(self):
+        # The digest is what says whether a message is sent again: a context
+        # in it would send every open question again after an upgrade.
+        self.assertNotIn(self.CONTEXT, self.text(detail="minimal"))
+        self.assertEqual(decisions.digest(decision()),
+                         decisions.digest(decision(context="Something else.")))
+        self.assertEqual(decisions.digest(decision()),
+                         decisions.digest(decision(detail="The exact meaning.")))
 
     def test_the_deadline_in_the_configured_zone_and_each_mode(self):
         self.assertTrue(self.text(tz="America/New_York").endswith(
@@ -166,6 +186,7 @@ class DecisionTextTest(unittest.TestCase):
 
     def test_without_buttons_it_says_where_to_answer(self):
         self.assertTrue(self.text(buttons=False).endswith("\nAnswer in the Decisions tab."))
+        self.assertNotIn("Answer in the Decisions tab.", self.text())
 
     def test_minimal(self):
         self.assertEqual(self.text(detail="minimal"), "A decision is waiting on BL-012.")
@@ -174,39 +195,57 @@ class DecisionTextTest(unittest.TestCase):
 
     def test_four_options_at_their_limits_fit_and_nothing_is_cut_but_the_name(self):
         self.item = item(name="N" * 200)
-        long = decision(question="Q" * core.QUESTION_MAX, options=[
+        long = decision(question="Q" * core.QUESTION_MAX, context="C" * core.CONTEXT_MAX, options=[
             {"key": k, "label": k.upper() * core.LABEL_MAX, "leadsTo": "L" * core.LEADS_TO_MAX}
             for k in core.OPTION_KEYS])
         text = self.text(long, project="P" * 300)
         self.assertLessEqual(len(text), notify.MESSAGE_MAX)
-        self.assertIn("Q" * core.QUESTION_MAX, text)
+        self.assertIn("\n" + "C" * core.CONTEXT_MAX + "\n" + "Q" * core.QUESTION_MAX + "\n", text)
         for k in core.OPTION_KEYS:
             self.assertIn(f"{k.upper()}: {k.upper() * core.LABEL_MAX}. {'L' * core.LEADS_TO_MAX}",
                           text)
         self.assertIn("N" * 77 + "...", text)
         self.assertNotIn("N" * 78, text)
 
-    def test_over_the_limit_leads_to_goes_first_then_the_name(self):
-        with mock.patch.object(notify, "MESSAGE_MAX", 200):
-            text = self.text()
-        self.assertNotIn("The build does", text)
-        self.assertIn("Export the report", text)
-        with mock.patch.object(notify, "MESSAGE_MAX", 160):
-            text = self.text()
-        self.assertNotIn("Export the report", text)
-        self.assertIn("Which format does export 1 use?", text)
-        self.assertIn("A: Option a.", text)
+    def test_over_the_limit_the_context_goes_first_then_leads_to_then_the_name(self):
+        whole = self.text()
+        parts = (self.CONTEXT, "The build does a.", "Export the report")
+        self.assertTrue(all(part in whole for part in parts))
+        # Each message is made too long for its limit by one unit: one more
+        # part goes, and no other. The question and the labels never go.
+        for kept in (3, 2, 1, 0):
+            with self.subTest(kept=kept):
+                self.assertEqual([part in whole for part in parts],
+                                 [n >= 3 - kept for n in range(3)])
+                self.assertIn("Which format does export 1 use?", whole)
+                self.assertIn("A: Option a.", whole)
+                size = units(whole)
+                with mock.patch.object(notify, "MESSAGE_MAX", size):
+                    self.assertEqual(self.text(), whole)           # at the bound: whole
+                if kept:
+                    with mock.patch.object(notify, "MESSAGE_MAX", size - 1):
+                        whole = self.text()
+
+    def test_the_context_is_counted_in_utf16_units(self):
+        rocket = decision(context="\U0001F680" * 100)
+        size = units(self.text(rocket))
+        with mock.patch.object(notify, "MESSAGE_MAX", size):
+            self.assertIn("\U0001F680", self.text(rocket))
+        with mock.patch.object(notify, "MESSAGE_MAX", size - 1):
+            self.assertNotIn("\U0001F680", self.text(rocket))
 
     def test_text_from_files_is_one_plain_line_and_holds_no_path(self):
         self.item = item(name="Export\nthe ```report```\x1b[2J")
-        d = decision(question="Which\u2028format?")
+        d = decision(question="Which\u2028format?",
+                     context="See ~/notes/plan.txt\nor www.example.com\x1b[1A")
         text = self.text(d, project="my\nproj")
         lines = text.split("\n")
         self.assertEqual(lines[0], "my proj: BL-012 Export the ``report`` [2J")
         self.assertNotIn("```", text)
         self.assertNotRegex(text, "[\x00-\x09\x0b-\x1f\u2028\u2029]")
-        self.assertEqual(lines[1], "Which format?")
-        self.assertNotIn("/", text)
+        self.assertEqual(lines[1], "See \u2026/plan.txt or www[.]example[.]com [1A")
+        self.assertEqual(lines[2], "Which format?")
+        self.assertNotIn("~/", text)
 
 
 class DeadlineWordingTest(unittest.TestCase):
