@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -27,6 +28,7 @@ sys.path.insert(0, str(SCRIPTS))
 import backlog  # noqa: E402
 import core  # noqa: E402
 import factory  # noqa: E402
+import factory_asks  # noqa: E402
 import factory_stages  # noqa: E402
 import factory_events  # noqa: E402
 import factory_machine  # noqa: E402
@@ -2255,6 +2257,85 @@ class PullRequestWordingTest(unittest.TestCase):
         said = self.results(baseTests="fail").split("verification passed ")[1].split(",")[0]
         self.assertEqual(said, "(the tests it changed fail as they were before)")
         self.assertIn(f'" {said}"', self.block())
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class AskLinesTabTest(unittest.TestCase):
+    """The tab's fxAskLines and factory_asks.lines are two copies of one
+    rule, in two languages. Both run here on the same asks, so the tab, the
+    command line and GitHub cannot come to say different things."""
+
+    def tab(self, cases):
+        html = EDITOR.read_text(encoding="utf-8")
+        block = html.split("// <fxAskLines>")[1].split("// </fxAskLines>")[0]
+        script = block + (
+            "\nconst cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));\n"
+            "process.stdout.write(JSON.stringify(cases.map(function (ask) {\n"
+            "  return fxAskLines(ask);\n"
+            "})));\n")
+        done = subprocess.run(["node", "-e", script], input=json.dumps(cases),
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def rows(self):
+        """Rows as the merge stage holds them: with and without a review's
+        ask, open and not pushed, with something to look at and without."""
+        asked = FactoryPrsCliTest.ASK
+        review = {"at": "2026-12-22T09:30:00Z", "run": "r-review", "head": C2, "model": "opus",
+                  "verdict": "pass", "reason": "It does what it asks."}
+        seen = {"mergeable": "MERGEABLE", "checks": "failed", "failed": ["a", "b", "c", "d"]}
+        objects = [
+            merge_object(pr=open_record(who="operator", why=["mode"])),
+            merge_object(pr=open_record(who="operator", why=["base-moved", "checks-failed"],
+                                        seen=seen), reviewed=dict(review, ask=asked)),
+            merge_object(pr={"state": "local", "since": AT_MERGE, "branch": PR_BRANCH,
+                             "who": "operator", "why": ["route"]},
+                         reviewed=dict(review, ask=asked)),
+            merge_object(pr=open_record(),
+                         build=dict(build_record(C1, C2, lines=5000, summary=""),
+                                    **FactoryPrsCliTest.CHOSEN, **{
+                                        k: v for k, v in FactoryPrsCliTest.NOTED.items()})),
+            # The operator's for no setting: with a concern to name, and with none.
+            merge_object(pr=open_record(who="operator", why=["size"]),
+                         build=build_record(C1, C2, lines=5000)),
+            merge_object(pr=open_record(who="operator", why=["size"])),
+        ]
+        return [{"id": "BL-001", "name": "Add the guide", "factory": obj} for obj in objects]
+
+    def test_the_tab_and_the_command_line_give_the_same_lines(self):
+        cfg = json.loads(json.dumps(factory_store.DEFAULT_CONFIG))
+        cases = [factory_asks.pull_ask(row, cfg) for row in self.rows()]
+        full = {"verb": "merge", "changed": "c", "changedBy": "review", "look": [], "know": [],
+                "after": [], "standing": None,
+                "detail": {"choices": 0, "decisions": 0, "assumptions": 0, "leftOut": 0}}
+        point = {"about": "own", "title": "A title.", "text": "", "by": "review"}
+        cases += [
+            full,
+            dict(full, verb="push", look=[point]),
+            dict(full, look=[point, dict(point, text="More.")] * 6),
+            dict(full, know=[point, dict(point, text="<b>More</b> \u201cwords\u201d \U0001F680")]),
+            dict(full, after=["One.", "Two."], standing="A sentence."),
+            dict(full, detail={"choices": 1, "decisions": 1, "assumptions": 1, "leftOut": 1}),
+            dict(full, detail={"choices": 2, "decisions": 2, "assumptions": 2, "leftOut": 2}),
+            {}, None, [], "x", 7, True]
+        # Parts of a wrong shape: both leave out the same ones.
+        broken = [None, "x", 7, [], {}, dict(point, title=""), dict(point, title=7),
+                  dict(point, text=7), point]
+        cases += [
+            dict(full, look=broken, know=broken),
+            dict(full, look=broken[:-2], know=broken[:-2]),
+            dict(full, after=["", 7, None, [], "One."]),
+            dict(full, look="x", know=7, after="One.", detail=[1]),
+            dict(full, look={}, know=None, after={}, detail="x"),
+            dict(full, changed=7, standing=7), dict(full, changed="", standing=""),
+            dict(full, verb=7, look=[point]),
+            dict(full, detail={"choices": True, "decisions": -1, "assumptions": 1.5, "leftOut": "2"}),
+            dict(full, detail={"choices": None, "decisions": [2], "assumptions": 3})]
+        said = [factory_asks.lines(ask) for ask in cases]
+        self.assertEqual(self.tab(cases), said)
+        # The cases show every kind of line, and no other kind exists.
+        self.assertEqual({kind for lines in said for kind, _ in lines}, set(backlog.ASK_INDENT))
 
 
 HOSTILE_HOME = "/Users/somebody/secret/plans"

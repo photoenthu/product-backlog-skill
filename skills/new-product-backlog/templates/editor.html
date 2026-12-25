@@ -685,6 +685,18 @@ table.fx-table { width: 100%; min-width: 0; border-collapse: collapse; font-size
 }
 .fx-pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .fx-summary { margin: 8px 0 4px; }
+/* What a pull request asks of the operator, and its detail one click away. */
+.fx-ask { margin-top: 8px; font-size: 13px; line-height: 1.5; max-width: 80ch; }
+.fx-ask p { margin: 2px 0 0; }
+.fx-ask-head { margin-top: 10px; font-weight: 700; }
+.fx-ask-list { margin: 2px 0 0; padding: 0 0 0 18px; list-style: disc; }
+.fx-ask-points { padding-left: 0; list-style: none; }
+.fx-ask-list li { padding: 2px 0; }
+.fx-ask-list li + li { border-top: 0; }
+.fx-ask-more { color: var(--muted); padding-left: 18px; }
+.fx-pr-detail { margin-top: 10px; }
+.fx-pr-detail summary { cursor: pointer; font-size: 13px; color: var(--muted); }
+.fx-pr-detail summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .fx-subhead {
   margin: 12px 0 4px; font-size: 11.5px; font-weight: 700; text-transform: uppercase;
   letter-spacing: .04em; color: var(--muted);
@@ -2230,6 +2242,59 @@ function fxDailyText(daily, nowIso, stages) {
 }
 // </fxDailyText>
 
+// <fxAskLines>
+/* The ask of one pull request (status.prs[].ask, factory_asks.pull_ask) as
+   [kind, text] pairs in the order they are shown: "changed", "head",
+   "point" (with its number) and its "more", "know", "after", "standing",
+   "detail". The same pairs as factory_asks.lines gives, which the command
+   line and the pull request on GitHub use: AskLinesTabTest runs both on the
+   same asks, so change both. A section with nothing in it has no head.
+   Every string is returned as it is: the DOM code puts it in textContent
+   only. [] for anything but an object. */
+function fxAskLines(ask) {
+  if (!ask || typeof ask !== "object" || Array.isArray(ask)) return [];
+  const isText = function (v) { return typeof v === "string" && v !== ""; };
+  const points = function (v) {
+    return (Array.isArray(v) ? v : []).filter(function (p) {
+      return p && typeof p === "object" && isText(p.title);
+    });
+  };
+  const lines = [];
+  if (isText(ask.changed)) lines.push(["changed", ask.changed]);
+  const look = points(ask.look);
+  if (look.length) {
+    lines.push(["head", "Before you " + (ask.verb === "push" ? "push" : "merge") + ", look at " +
+      look.length + (look.length === 1 ? " thing" : " things")]);
+    look.forEach(function (p, i) {
+      lines.push(["point", (i + 1) + ". " + p.title]);
+      if (isText(p.text)) lines.push(["more", p.text]);
+    });
+  }
+  const know = points(ask.know);
+  if (know.length) {
+    lines.push(["head", "Good to know, no action needed"]);
+    know.forEach(function (p) {
+      lines.push(["know", p.title + (isText(p.text) ? " " + p.text : "")]);
+    });
+  }
+  const after = (Array.isArray(ask.after) ? ask.after : []).filter(isText);
+  if (after.length) {
+    lines.push(["head", "After merging"]);
+    after.forEach(function (text) { lines.push(["after", text]); });
+  }
+  if (isText(ask.standing)) lines.push(["standing", ask.standing]);
+  const counts = ask.detail && typeof ask.detail === "object" ? ask.detail : {};
+  const said = [];
+  [["choices", "choice", "choices"], ["decisions", "decision", "decisions"],
+   ["assumptions", "assumption", "assumptions"], ["leftOut", "left out", "left out"]].forEach(function (c) {
+    const n = counts[c[0]];
+    if (typeof n === "number" && Math.floor(n) === n && n > 0) said.push(n + " " + (n === 1 ? c[1] : c[2]));
+  });
+  if (said.length) lines.push(["detail", "Full detail: " + said.join(", ")]);
+  return lines;
+}
+// </fxAskLines>
+
 // <fxPullRows>
 /* The pull requests, one row per entry of status.prs (factory_merge.pulls),
    oldest first as the server sends them. buildMode is stages.build.mode.
@@ -2250,11 +2315,15 @@ function fxDailyText(daily, nowIso, stages) {
    words (backlog._pull_notes): each instruction file the build edited
    (the server's own sentence, instructionWords), each line the review
    found not plain, each note for an instruction file, each
-   surface the build left out, each thing the review found unfinished. Every string is
+   surface the build left out, each thing the review found unfinished. ask is
+   what askLines (fxAskLines, handed in because this helper calls nothing
+   outside itself) gives for the entry's ask, [] without askLines. detail is
+   one line each for the results, the reasons, what the review could not see
+   and the notes, for the fold under the ask. Every string is
    returned as it is: the DOM code puts it in textContent only. The results'
    words are the command line's (PullRequestWordingTest). [] for anything
    but a list. */
-function fxPullRows(prs, buildMode) {
+function fxPullRows(prs, buildMode, askLines) {
   if (!Array.isArray(prs)) return [];
   const isText = function (v) { return typeof v === "string" && v !== ""; };
   const HELD = ["taken-over", "tip-moved", "branch-exists", "repo-changed"];
@@ -2316,14 +2385,20 @@ function fxPullRows(prs, buildMode) {
     (Array.isArray(p.unfinished) ? p.unfinished : []).forEach(function (u) {
       if (isText(u)) noteLines.push("unfinished: " + u);
     });
+    const unseen = p.withheld === true && Array.isArray(p.withheldWhat) ? p.withheldWhat.filter(isText) : [];
+    const upper = function (text) { return text.charAt(0).toUpperCase() + text.slice(1); };
+    const detail = [upper(result) + "."];
+    if (words.length) detail.push("Why the factory does not merge this itself: " + words.join("; ") + ".");
+    unseen.forEach(function (w) { detail.push("The review could not see: " + w); });
+    noteLines.forEach(function (n) { detail.push(upper(n)); });
     const action = push ? "push" : moves ? "wait" : "merge";
     rows.push({ id: String(p.id), name: typeof p.name === "string" ? p.name : "", since: since,
       state: state, number: number, link: link,
       urlNote: hasUrl && !link ? "(its address is not a GitHub pull request)" : null,
       action: action, needsYou: action !== "wait", whoText: whoText,
       whyText: words.join("; "), pushText: pushText, resultText: result,
-      withheldWhat: p.withheld === true && Array.isArray(p.withheldWhat) ? p.withheldWhat.filter(isText) : [],
-      noteLines: noteLines,
+      withheldWhat: unseen, noteLines: noteLines,
+      ask: typeof askLines === "function" ? askLines(p.ask) : [], detail: detail,
       canSendBack: since !== null && state !== "merged" });
   });
   return rows;
@@ -3984,8 +4059,10 @@ function initTheme() {
 // busy: {id: true} while a review request for the item is out.
 // notes: {id: text}, a note typed into a card, kept across redraws.
 // open: {id: true}, the pull requests whose "Send back with a note" field is open.
+// details: {id: true}, the pull requests whose full detail is open: the tab is
+//   drawn again every 30 seconds, and must not close what is being read.
 const fxUI = { loadError: null, error: null, notice: null, configDraft: null,
-               msgs: {}, busy: {}, notes: {}, open: {} };
+               msgs: {}, busy: {}, notes: {}, open: {}, details: {} };
 let fxTimer = null;
 // Bumped when a review action's status becomes the tab's data: a GET sent
 // before then is older than it and is dropped.
@@ -4164,6 +4241,9 @@ function renderFactory() {
   });
   Object.keys(fxUI.open).forEach(function (id) {
     if (actionIds.indexOf(id) < 0) delete fxUI.open[id];
+  });
+  Object.keys(fxUI.details).forEach(function (id) {
+    if (actionIds.indexOf(id) < 0) delete fxUI.details[id];
   });
   root.append(h("div", { class: "fx" },
     fxHealthPanel(fx), fxNeedsYouPanel(fx), fxReadyPanel(fx), fxBudgetPanel(fx), fxBoardPanel(fx),
@@ -4601,10 +4681,42 @@ function fxOpenInBacklog(id) {
   if (row) row.scrollIntoView({ block: "center" });
 }
 
+/* A pull request's ask (the pairs of fxAskLines) as the page shows it: what
+   changed, a heading per section, the numbered points with what to do under
+   each, the other lines as lists. The detail's counts are the summary of the
+   fold that follows (fxPullRowEl), so they are left out here. null for an
+   empty ask (a server older than 0.20.0). */
+function fxAskEl(lines) {
+  const kids = [];
+  let list = null, last = null;
+  const item = function (text, points) {
+    if (!list) {
+      list = h("ul", { class: "fx-ask-list" + (points ? " fx-ask-points" : "") });
+      kids.push(list);
+    }
+    last = h("li", { class: "fx-pre" }, h("div", null, text));
+    list.append(last);
+  };
+  lines.forEach(function (line) {
+    const kind = line[0], text = line[1];
+    if (kind === "changed") {
+      kids.push(h("div", { class: "fx-ask-head" }, "What changed"), h("p", { class: "fx-pre" }, text));
+    } else if (kind === "head") {
+      kids.push(h("div", { class: "fx-ask-head" }, text));
+      list = null;
+    } else if (kind === "point") item(text, true);
+    else if (kind === "more") last.append(h("div", { class: "fx-ask-more" }, text));
+    else if (kind === "know" || kind === "after") item(text, false);
+    else if (kind === "standing") kids.push(h("p", { class: "fx-pre fx-ask-standing" }, text));
+  });
+  return kids.length ? h("div", { class: "fx-ask" }, kids) : null;
+}
+
 /* One pull request in "Needs you" (fxPullRows): its link, or the push
-   button, or that it is not pushed; who merges it and why; the results; and
-   "Send back with a note", whose first click opens the note field and whose
-   second sends the item back to build. Every action names the row's since. */
+   button, or that it is not pushed; who merges it; its ask (fxAskEl); the
+   full detail, closed until it is opened; and "Send back with a note", whose
+   first click opens the note field and whose second sends the item back to
+   build. Every action names the row's since. */
 function fxPullRowEl(row) {
   const err = fxCardError(row.id);
   const ui = fxActionUI(err.say, []);
@@ -4626,9 +4738,16 @@ function fxPullRowEl(row) {
   } else if (!row.link && !row.number && !row.urlNote) {
     where.push(h("span", { class: "fx-pr-number" }, "Not pushed"));
   }
-  const who = row.whoText + (row.whyText ? " Why: " + row.whyText + "." : "") +
-    (row.pushText ? " " + row.pushText : "");
-  const result = row.resultText.charAt(0).toUpperCase() + row.resultText.slice(1) + ".";
+  const who = row.whoText + (row.pushText ? " " + row.pushText : "");
+  const counts = row.ask.filter(function (line) { return line[0] === "detail"; })[0];
+  const detail = h("details", { class: "fx-pr-detail", open: !!fxUI.details[row.id] },
+    h("summary", null, counts ? counts[1] : "Full detail"),
+    h("ul", { class: "fx-list fx-pre fx-pr-notes" },
+      row.detail.map(function (line) { return h("li", null, line); })));
+  detail.addEventListener("toggle", function () {
+    if (detail.open) fxUI.details[row.id] = true;
+    else delete fxUI.details[row.id];
+  });
   const actions = [];
   if (row.canSendBack) {
     const open = !!fxUI.open[row.id] || !!fxUI.notes[row.id];
@@ -4670,15 +4789,7 @@ function fxPullRowEl(row) {
       // bdi: a direction override in a name stays inside the name.
       h("bdi", { class: "fx-pre fx-pr-name" }, row.name), where),
     h("div", { class: "fx-detail fx-pre fx-pr-who" }, who),
-    h("div", { class: "fx-detail fx-pr-result" }, result),
-    row.withheldWhat.length
-      ? h("ul", { class: "fx-list fx-pre fx-pr-withheld", "aria-label": "What the review could not see" },
-          row.withheldWhat.map(function (w) { return h("li", null, w); }))
-      : null,
-    row.noteLines.length
-      ? h("ul", { class: "fx-list fx-pre fx-pr-notes", "aria-label": "Notes from the build and the review" },
-          row.noteLines.map(function (n) { return h("li", null, n.charAt(0).toUpperCase() + n.slice(1)); }))
-      : null,
+    fxAskEl(row.ask), detail,
     actions.length ? h("div", { class: "fx-card-actions" }, actions) : null, err.box);
   if (fxUI.busy[row.id]) ui.busy(true);      // drawn again while its request is out
   return ui.el;
@@ -4690,7 +4801,8 @@ function fxNeedsYouPanel(fx) {
   const cards = reviewed.map(function (it) { return fxReviewCardEl(fxReviewCard(it), fxBlockedCard(it)); });
   // A pull request the factory takes the rest of the way is not the operator's:
   // the board says so at merge.
-  const pulls = fxPullRows(fx.prs, fxBuildMode(fx)).filter(function (r) { return r.needsYou; });
+  const pulls = fxPullRows(fx.prs, fxBuildMode(fx), function (ask) { return fxAskLines(ask); })
+    .filter(function (r) { return r.needsYou; });
   const stale = fxStaleRows(board);
   const parked = fxParkedRows(board);
   const body = [];

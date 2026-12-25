@@ -50,6 +50,7 @@ const dxDecideBody = extract("dxDecideBody");
 const fxResumeNotice = extract("fxResumeNotice");
 const fxTelegramLines = extract("fxTelegramLines");
 const fxPullRows = extract("fxPullRows");
+const fxAskLines = extract("fxAskLines");
 const fxMainText = extract("fxMainText");
 const fxBlockedCard = extract("fxBlockedCard");
 const fxCountsText = extract("fxCountsText");
@@ -100,7 +101,7 @@ for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBack
                     "fxHoldResumable", "fxReviewCard", "fxReadyRows", "fxStaleRows", "fxShareText",
                     "fxDailyText", "fxParkedRows", "fxEventText", "fxDraftAfterRemove",
                     "dxCards", "dxDeadlineText", "dxCount", "dxShareText", "dxPrecedentRows",
-                    "dxDecideBody", "fxResumeNotice", "fxTelegramLines", "fxPullRows", "fxMainText",
+                    "dxDecideBody", "fxResumeNotice", "fxTelegramLines", "fxPullRows", "fxAskLines", "fxMainText",
                     "fxBlockedCard", "fxCountsText", "fxNotNowLines", "fxMergeErrorText",
                     "fxEditorText", "fxAwayPullText", "fxBuildText", "fxInstructionsText", "deleteNotice", "fxMergeTarget", "fxSettledText"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
@@ -1649,6 +1650,9 @@ assert.deepEqual(prRow({}), {
   whoText: "You merge it.",
   whyText: "merge mode is not on; it has a one-way door; it changes or removes existing tests",
   pushText: null, resultText: "verification passed, review passed", withheldWhat: [], noteLines: [],
+  ask: [], detail: ["Verification passed, review passed.",
+    "Why the factory does not merge this itself: merge mode is not on; it has a one-way door; " +
+      "it changes or removes existing tests."],
   canSendBack: true });
 // Without whyWords (a server not restarted since an upgrade): the reasons themselves.
 assert.equal(prRow({ whyWords: undefined }).whyText, "mode; door; tests-changed");
@@ -1841,6 +1845,73 @@ assert.deepEqual(prRow({ instructionWords: "changes x", notPlain: { file: "x" } 
 assert.deepEqual(prRow({ instructionWords: ["<img src=x onerror=alert(1)>"],
   notPlain: [{ file: "<b>", text: "<script>x</script>", why: "<i>" }] }).noteLines,
   ["<img src=x onerror=alert(1)>", "not plain (<b>): <script>x</script>: <i>"]);
+
+/* ---------- fxAskLines: the ask of a pull request, as factory_asks.lines says it ---------- */
+const askPoint = (title, text, about) => ({ about: about || "own", title: title, text: text || "", by: "review" });
+const anAsk = (over) => Object.assign({ verb: "merge",
+  changed: "The history page has a new Export button.", changedBy: "review",
+  look: [askPoint("GitHub's \"Build\" check failed on this change.", "Open the failed check.", "checks-failed"),
+         askPoint("Main has moved on since this was built.", "", "base-moved")],
+  know: [askPoint("It is a large change: 12 files, 785 lines.", "", "size"),
+         askPoint("The button has a new picture.", "It is small.")],
+  after: ["Add one line to CLAUDE.md."], standing: null,
+  detail: { choices: 4, decisions: 1, assumptions: 3, leftOut: 2 } }, over || {});
+assert.deepEqual(fxAskLines(anAsk()), [
+  ["changed", "The history page has a new Export button."],
+  ["head", "Before you merge, look at 2 things"],
+  ["point", "1. GitHub's \"Build\" check failed on this change."],
+  ["more", "Open the failed check."],
+  ["point", "2. Main has moved on since this was built."],
+  ["head", "Good to know, no action needed"],
+  ["know", "It is a large change: 12 files, 785 lines."],
+  ["know", "The button has a new picture. It is small."],
+  ["head", "After merging"],
+  ["after", "Add one line to CLAUDE.md."],
+  ["detail", "Full detail: 4 choices, 1 decision, 3 assumptions, 2 left out"]]);
+// Not pushed yet: "push". One thing: "1 thing".
+assert.deepEqual(fxAskLines(anAsk({ verb: "push", look: [askPoint("One.", "Look.")], know: [], after: [],
+  detail: { choices: 1, decisions: 0, assumptions: 1, leftOut: 1 } })), [
+  ["changed", "The history page has a new Export button."],
+  ["head", "Before you push, look at 1 thing"], ["point", "1. One."], ["more", "Look."],
+  ["detail", "Full detail: 1 choice, 1 assumption, 1 left out"]]);
+// Nothing to look at: the sentence that says why it is the operator's. No
+// count above 0: no detail line. A section with nothing in it has no head.
+assert.deepEqual(fxAskLines(anAsk({ look: [], know: [], after: [], standing: "Nothing here needs checking.",
+  detail: { choices: 0, decisions: 0, assumptions: 0, leftOut: 0 } })), [
+  ["changed", "The history page has a new Export button."],
+  ["standing", "Nothing here needs checking."]]);
+// Text is as it came: the DOM code puts it in textContent only.
+assert.deepEqual(fxAskLines(anAsk({ changed: IMG, look: [], know: [], after: [], detail: {} })), [["changed", IMG]]);
+// Missing or damaged input: what can be shown, never an exception.
+for (const none of [undefined, null, "x", 7, [], true]) assert.deepEqual(fxAskLines(none), [], String(none));
+assert.deepEqual(fxAskLines({}), []);
+assert.deepEqual(fxAskLines({ look: "x", know: 7, after: {}, standing: 3, detail: "x" }), []);
+// A part of a wrong shape is left out by itself, and the heading counts what is shown.
+assert.deepEqual(fxAskLines(anAsk({ changed: 7, standing: "",
+  look: [null, "x", 7, [], {}, askPoint(""), askPoint(7), askPoint("One.", 7)],
+  know: [null, askPoint(""), askPoint("Two.", 7)], after: ["", 7, null, "Three."],
+  detail: { choices: true, decisions: -1, assumptions: 1.5, leftOut: "2" } })), [
+  ["head", "Before you merge, look at 1 thing"], ["point", "1. One."],
+  ["head", "Good to know, no action needed"], ["know", "Two."],
+  ["head", "After merging"], ["after", "Three."]]);
+
+// The rows carry the pairs the third argument gives for the entry's ask.
+const withAsk = fxPullRows([pull({ ask: anAsk() })], "report", fxAskLines)[0];
+assert.deepEqual(withAsk.ask, fxAskLines(anAsk()));
+assert.deepEqual(fxPullRows([pull({ ask: anAsk() })], "report")[0].ask, []);     // no third argument
+assert.deepEqual(fxPullRows([pull()], "report", fxAskLines)[0].ask, []);          // an older server
+// The detail: what the row showed before it had an ask, in that order.
+assert.deepEqual(prRow({ whyWords: ["merge mode is not on"], why: ["mode"], withheld: true,
+  withheldWhat: ["binary files: 2", IMG], instructionWords: ["changes CLAUDE.md (+3, -1)"],
+  docNotes: [{ file: "CLAUDE.md", text: "The timeout has one owner." }] }).detail, [
+  "Verification passed, the review could not see everything (a person merges it).",
+  "Why the factory does not merge this itself: merge mode is not on.",
+  "The review could not see: binary files: 2",
+  "The review could not see: " + IMG,
+  "Changes CLAUDE.md (+3, -1)",
+  "To add to CLAUDE.md: The timeout has one owner."]);
+// No reason: no such line.
+assert.deepEqual(prRow({ why: [], whyWords: [] }).detail, ["Verification passed, review passed."]);
 
 /* ---------- fxInstructionsText: builds may edit the instruction files ---------- */
 assert.equal(fxInstructionsText({ build: { mode: "report", instructions: "edit" } }),
