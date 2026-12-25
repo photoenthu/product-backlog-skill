@@ -349,6 +349,10 @@ each to the voice's rule 4 (none of the factory words) and to the limits.
 | `unreviewed-end` | know | The build's last changes were not checked inside the build. | The final review read them. |
 | `replayed` | know | This is an earlier build of the item, moved onto a newer main without building again. | |
 
+"Settled while building" overrides this table for `door` otherwise, `tip-moved`,
+`verify`, `review`, `withheld`, `door` in the change and `unreviewed-end`, and the `route`
+sentence below (its items 1, 4, 11, 14, 16 and 19).
+
 `{verb}` is "merge" or "push". The standing sentences:
 
 - `mode`: "Nothing here needs checking. You merge every change in this project yourself."
@@ -623,7 +627,11 @@ building".
 - **A ready-made sentence is general.** It cannot say what a failed check means for this
   change.
 - **The pull request's text on GitHub is as old as its last push.** A concern that came
-  later is in the tab, the command line and Telegram.
+  later is in the tab and the command line. On Telegram a failed check has its own
+  message, and anything else is at most counted.
+- **A reviewer's words can still mislead.** Where code holds a point under "Before you
+  merge" its words are the reviewer's own, except for the two concerns code always says
+  itself (item 13 of "Settled while building").
 - **Nothing checks the voice.** A model may still use a factory word or a code name.
 - **A reviewer's point outlives its facts only until they change:** a point is dropped
   when its concern leaves, but a point's own sentence is not rewritten when a fact
@@ -636,7 +644,8 @@ gets its own list with its own plan.
 
 1. **The ask is built for every pull request at merge**, the ones the factory will merge
    by itself included. Such a one has no `look` (if it had one it would not merge alone)
-   and no `standing`.
+   and no `standing`. Overridden: it can carry a reviewer's `look`, which nobody reads
+   before the merge (item 12 of "Settled while building").
 2. **`standing`** is set only when `look` is empty and the pull-request record's `why`
    holds one of `mode`, `route`, `class`: the sentence of the first of the three, in that
    order.
@@ -762,3 +771,48 @@ Part 1 (0.20.0). These override the text above them.
     order is the concerns it was handed, `escalated`, `unfinished`, `not-plain`. A flag
     that came over in a merge is said as carried over. The voice asks for a headline and one
     or two sentences in all.
+11. **A flag set before the build is a thing to look at, and code claims only what it did.**
+    The point reads "The factory compared only the names of the changed files with that
+    flag, and none matched. It cannot tell whether the change itself does this, so check
+    before you {verb}." Beside an allowed instruction edit it reads "By the names of its
+    files the finished change matched no such flag, and the factory cannot tell more. It
+    does edit {files}, which this project lets a build do. Check before you {verb}." This
+    overrides item 1. Why: the check on the finished change compares paths only, and a flag
+    may watch no path at all, so the earlier sentence reassured about something nobody had
+    checked. The reviewer has read the change, so its own point about such a flag may be
+    good to know (the point in the example near the top of this document is a reviewer's).
+12. **A reviewer's `look` holds nothing back.** With `pass` the factory may merge the change
+    by itself, and then nobody reads the ask first. The prompt says so, and asks for
+    `escalate` when a person must decide before the change goes in. Why no more than that:
+    whether a `look` should hold a merge is a change of the gates, and the ask changes no
+    decision.
+13. **Code always says two concerns itself: `withheld` and `tried-to-push`.** A review's
+    point about either is left out and counted as dropped. This departs from "Settled while
+    planning" item 3 for these two: a kept point covers its concern everywhere else. Why: a
+    build chooses how large its diff is, so it can cause the first and then speak to the
+    reviewer in the part that is shown. And every part of an ask needs a letter or a digit
+    that can be seen, because a title of invisible characters was shown as a blank point.
+14. **The build's unread last changes are a thing to look at when something was withheld.**
+    The point then reads "The final review was not shown the whole change either. Read the
+    build's last changes yourself before you {verb}." Why: "The final review read them." is
+    untrue there.
+15. **The notes a build left are always the first line under "After merging"**, and the
+    review's lines follow, so there can be four. Why: any line of the review's replaced
+    that one, and a note the operator has to add went unsaid.
+16. **The closing line says nothing untrue of an item that was never sorted.** The `route`
+    sentence is "Nothing here needs checking. This item was not cleared for the factory to
+    merge by itself, so the merge is yours." When a flag is the reason and the row has no
+    record of one (an item put at build by hand), the closing line is the last one of item
+    5, whatever setting is among the reasons.
+17. **The detail holds what its line counts, on every surface.** The tab's detail and
+    `factory prs --full` list the choices, the decisions, the assumptions and what was left
+    out, as plain text (`detailSections`), read by the same code as GitHub's sections. And
+    `factory prs` always names `--full`, with "Full detail" alone when nothing is counted.
+    Why: the line counted things only GitHub's text showed, and a row with one note and no
+    count never said where its text was.
+18. **GitHub's text says how old it is.** Its last line ends "This text is from when the pull
+    request was last pushed: GitHub shows what has happened since."
+19. **No code name in a headline, and no commit.** The point about a change that itself
+    matched a flag is titled "It changes something marked as hard to undo.", and its text
+    names the flag. The titles for a branch that moved, a verification that did not pass
+    and a missing review speak of the version of the change.

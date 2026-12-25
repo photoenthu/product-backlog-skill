@@ -1596,17 +1596,31 @@ auditor).
   names the values and limits and a test ties it to `core.ASK_*`. Never put one into the
   schema. Why: a passed review must not be thrown away, and paid for again, over the
   length of a sentence, and the CLI enforces a limit it is given (measured, below).
-- **Every concern in force is named, whatever the review wrote.** `pull_ask` adds a
-  ready-made point for each concern no kept point is about, and for each reason that came
-  after the review (`LATE`). `always_look` holds the ones a model cannot make "good to
-  know". Why: the ask replaced the list of reasons, so a reason the review forgot would be
-  seen by nobody.
-- **A ready-made sentence is true of the row it is said about.** So the `door` facts carry
-  `edited` (a flag from the triage beside an allowed instruction edit does not say that the
-  change touches nothing the flag watches), and a failed check's reassuring text needs a
-  verification that passed. A pull request that is the operator's always says why: with
-  nothing to look at, `standing` is one of `STANDING`'s three sentences, else
-  `STANDING_NOTED`, else (a damaged row) `STANDING_UNNAMED`.
+- **Every concern in force has a point, the review's own or code's ready-made one.**
+  `pull_ask` adds a ready-made point for each concern no kept point is about, and for each
+  reason that came after the review (`LATE`). Why: the ask replaced the list of reasons, so
+  a reason the review forgot would be seen by nobody. `always_look` holds a review's point
+  under "Before you merge" where being wrong is costly, but its words stay the review's.
+- **`withheld` and `tried-to-push` are always code's** (`CODE_SAYS`): `kept` drops a
+  review's point about either and counts it, so a stored row that holds one is cleaned too.
+  Why: a build chooses how large its diff is, so it can bring `withheld` about and then
+  speak to the reviewer in the part that is shown. `unreviewed-end` beside `withheld` is a
+  look for the same reason (its fact `withheld`).
+- **A part of an ask needs a letter or a digit a reader can see** (`_plain`). `isalnum`
+  alone is not enough: the Hangul fillers (`BLANK_LETTERS`) are letters to Python and
+  blank on a page. Core is left as it is: what `kept` keeps still passes it.
+- **The notes a build left are always the first line under "After merging"** (`_after`),
+  then the review's lines, so four lines can stand there.
+- **A ready-made sentence says only what code knows.** The flag set before the build taught
+  it: "touches none of the files that flag watches" reassured about something code had not
+  checked, because the check on the finished change compares paths only and a flag may watch
+  none (the built-in `data-deletion`). So code's point for such a flag is a `look` that says
+  what was compared; the reviewer, who read the change, may make it a `know`. The `door`
+  facts carry `edited` (the allowed instruction edits beside the flag), and a failed check's
+  reassuring text needs a verification that passed. A pull request that is the operator's
+  always says why: with nothing to look at, `standing` is one of `STANDING`'s three
+  sentences, else `STANDING_NOTED`, else `STANDING_UNNAMED`; the last also whenever `door`
+  is a reason and no such concern is in force (an item put at build by hand).
 - **A point is shown only while its concern is in force, and `pull_ask` cleans the stored
   ask again.** A row can arrive with a pull, and a failed check can pass.
 - **One order, one set of words.** `asks.lines` gives `[kind, text]` pairs; the command
@@ -1617,12 +1631,19 @@ auditor).
   hands-off, gate, hold, triage, groom, screen, stage, class). A test holds every ready-made
   sentence to it. Nothing checks a model's sentences: the voice is asked for in the prompt.
   A new sentence goes into `SENTENCES`, not into a surface.
-- **What was shown before is one step away, not gone.** The results, the reasons and the
-  notes are in the fold of GitHub's text, in the tab's closed detail and in `factory prs
-  --full`. The push, the link and the send-back stay outside the fold. `fxUI.details`
-  keeps an open detail open over the 30 second refresh.
+- **What was shown before is one step away, not gone.** GitHub's fold holds the build's
+  summary, its choices, the decisions, the assumptions, the verification, the review, the
+  flags and the notes, and never the reasons as such. The tab's closed detail and `factory
+  prs --full` hold the results, why the factory does not merge it itself, the notes, and
+  the choices, decisions, assumptions and what was left out. Those last four are `pulls`'
+  `detailSections`: plain text, built with GitHub's sections by one helper
+  (`factory_merge._recorded`), as many lines as the ask's `detail` counts.
+  `backlog._ask_lines` always names `--full`, also when nothing is counted. The
+  push, the link and the send-back stay outside the fold. `fxUI.details` keeps an open
+  detail open over the 30 second refresh.
 - **GitHub's text is as old as its last push**, so it leaves out the reasons that come
-  later (`factory_merge._ask`) and says "merge" though it is written before the push.
+  later (`factory_merge._ask`) and says "merge" though it is written before the push. Its
+  last line says how old it is (`BODY_AGE`).
 - **Rows from before have no `ask` and need nothing.** `changed` is then the build's own
   summary and every point is ready-made.
 - **What is measured and what is not.** Seen while building: the page in headless Chrome on
@@ -1639,7 +1660,13 @@ auditor).
   verdicts or the cost); the fold on GitHub; the new Telegram texts on the real service. Stated
   limits: the review can understate a concern outside the always-a-look list; nothing
   checks `changed` against the diff; a ready-made sentence is general; a check that failed
-  in quiet hours is named in the tab and by `factory prs`, and on Telegram only counted.
+  in quiet hours is named in the tab and by `factory prs`, and on Telegram only counted; a
+  reviewer's `look` on a pull request the factory merges alone holds nothing back and is
+  read by nobody first (the prompt says so, and asks for `escalate` when a person must
+  decide); Telegram's "Nothing needs checking." is said once per state of the record, and a
+  concern that comes later is said in the digest (as a count), the tab and `factory prs`; a
+  local record in build mode `on` can read "before you push" for one tick, while the tick
+  pushes it.
 
 ## `gitsync.py`: commit by explicit path, only ever
 
