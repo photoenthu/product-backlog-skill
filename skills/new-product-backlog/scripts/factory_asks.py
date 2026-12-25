@@ -50,6 +50,8 @@ TESTS_SHOWN = 5                 # changed tests named, then how many more
 CHECKS_SHOWN = 3                # failed checks named (factory_merge.FAILED_SHOWN)
 CHECK_SHOWN = 50                # characters of one name (factory_merge.FAILED_NAME_SHOWN)
 CUT = "..."
+COUNT_MAX = 999_999             # a larger count is written "many"
+ORIGIN_SHOWN = 20               # characters of the item a carried flag came from
 
 
 def _obj(item) -> dict:
@@ -107,13 +109,15 @@ def _door(built, triage, cfg):
     finished diff matched) is read before the triage's (a word or a likely
     file matched). An instruction edit made while builds were allowed to,
     after the setting went back, comes before the triage's too: that change
-    must be looked at, and a triage record alone is only good to know."""
+    must be looked at, and a triage record alone is only good to know. Then
+    `edited` names the instruction files the build did edit, so that the
+    sentence does not read as if it had edited none that the flag watches."""
     record = built.get("door")
     if isinstance(record, dict):
         found = {"inChange": True}
     elif built.get("instructions") and store.instruction_mode(cfg) != "edit":
         return {"name": "", "why": ", ".join(e["file"] for e in _edits(built)),
-                "inChange": False, "instructionEdit": True}
+                "inChange": False, "instructionEdit": True, "edited": []}
     else:
         record = triage.get("door")
         if not isinstance(record, dict):
@@ -121,7 +125,9 @@ def _door(built, triage, cfg):
         found = {"inChange": False}
     return {"name": store.one_line(record.get("name"), store.DOOR_TEXT_MAX),
             "why": store.one_line(record.get("matched"), core.PATH_MAX + 100),
-            **found, "instructionEdit": False}
+            **found, "instructionEdit": False,
+            "edited": [] if found["inChange"] else
+            _files(built.get("instructions"))[:core.INSTRUCTION_FILES_MAX]}
 
 
 def _size(built, cfg):
@@ -290,7 +296,7 @@ SENTENCES = {
         "text": "Do not merge it as it is."},
     "withheld": {
         "level": "look", "title": "The reviewer was not shown the whole change.",
-        "text": "Not shown: {what}. Read those parts yourself before you {verb}."},
+        "text": "What it missed: {what}. Read those parts yourself before you {verb}."},
     "escalated": {
         "level": "look", "title": "The reviewer asked for a person to decide.",
         "text": "{reason}"},
@@ -332,6 +338,15 @@ SENTENCES = {
     "door, no reason": {
         "level": "know", "title": "It was flagged as possibly hard to undo.",
         "text": "The finished change touches none of the files that flag watches."},
+    "door, beside an edit": {
+        "level": "know",
+        "title": "It was flagged as possibly hard to undo because of {why}.",
+        "text": "The finished change matched no such flag itself. It does edit {files}, which "
+                "this project lets a build do."},
+    "door, beside an edit, no reason": {
+        "level": "know", "title": "It was flagged as possibly hard to undo.",
+        "text": "The finished change matched no such flag itself. It does edit {files}, which "
+                "this project lets a build do."},
     "tests-changed": {
         "level": "know", "title": "It changed {tests} that already existed.",
         "text": "The tests that were already there still pass unchanged."},
@@ -380,6 +395,14 @@ STANDING = {
 }
 """Why the decision is still the operator's when nothing needs a look: one
 closing line for the first of SETTINGS on the record."""
+STANDING_NOTED = ("Nothing here needs checking. The factory leaves this one to you because of "
+                  "what is noted above.")
+"""The closing line when no setting is among the reasons and something is
+good to know."""
+STANDING_UNNAMED = ("Nothing here needs checking as far as the factory can tell. It still leaves "
+                    "this one to you, so read the change before you {verb}.")
+"""The closing line when nothing at all says why: a damaged row, where a
+gate fails for a missing value and no concern is in force."""
 
 AFTER_NOTES = "Add {notes} to {files} (the text is in the detail)."
 """The line after merging for the notes a build left for the project's
@@ -388,9 +411,15 @@ instruction files (build.docNotes)."""
 _CARRIED = re.compile(r"carried from (\S+) by a merge: (.*)")    # factory_intake._door_onto
 
 
+def _number(n):
+    """A count as a sentence writes it: its digits, or "many" above
+    COUNT_MAX, which no real pull request reaches."""
+    return n if n <= COUNT_MAX else "many"
+
+
 def _count(n, one) -> str:
     """`n` things in words: "1 file", "2 files"."""
-    return f"{n} {one}" if n == 1 else f"{n} {one}s"
+    return f"{n} {one}" if n == 1 else f"{_number(n)} {one}s"
 
 
 def _start(text, room) -> str:
@@ -420,13 +449,13 @@ def _listed(names, room, more=0, between=", ") -> str:
     end when it is too long alone."""
     for shown in range(len(names), 0, -1):
         rest = more + len(names) - shown
-        said = between.join(names[:shown]) + (f" and {rest} more" if rest else "")
+        said = between.join(names[:shown]) + (f" and {_number(rest)} more" if rest else "")
         if len(said) <= room:
             return said
     if not names:
         return ""
     rest = more + len(names) - 1
-    tail = f" and {rest} more" if rest else ""
+    tail = f" and {_number(rest)} more" if rest else ""
     return _end(names[0], room - len(tail)) + tail
 
 
@@ -439,7 +468,8 @@ def _cause(why, room) -> str:
     origin = ""
     found = _CARRIED.fullmatch(why)
     while found:
-        origin, why = f", carried over from {found.group(1)}", found.group(2)
+        origin = f", carried over from {_start(found.group(1), ORIGIN_SHOWN)}"
+        why = found.group(2)
         found = _CARRIED.fullmatch(why)
     if why.startswith("path "):
         lead = "the path "
@@ -488,7 +518,7 @@ def _sentence(key, facts) -> tuple:
         return "escalated", {}, "reason", lambda room: _start(text("reason"), room)
     if key == "not-plain":
         name = "not-plain, several" if whole("count") > 1 else "not-plain"
-        return (name, {"n": whole("count")}, "file",
+        return (name, {"n": _number(whole("count"))}, "file",
                 lambda room: _end(text("file") or "an instruction file", room))
     if key == "unfinished":
         if not text("first"):
@@ -507,6 +537,13 @@ def _sentence(key, facts) -> tuple:
             if not why:
                 return "door, in the change, no reason", marks, None, None
             return "door, in the change", marks, "why", lambda room: _cause(why, room)
+        edited = _lines(facts.get("edited"), core.PATH_MAX)
+        if edited:
+            # Two long marks again: the files are fitted to the text they stand in.
+            name = "door, beside an edit" if why else "door, beside an edit, no reason"
+            room = core.ASK_TEXT_MAX - len(SENTENCES[name]["text"].format(files=""))
+            return (name, {"files": _listed(edited, room)}, "why" if why else None,
+                    lambda room: _cause(why, room))
         if not why:
             return "door, no reason", {}, None, None
         return "door", {}, "why", lambda room: _cause(why, room)
@@ -531,7 +568,7 @@ def _sentence(key, facts) -> tuple:
     if key == "instructions":
         edits = _edits({"instructions": facts.get("files")})
         marks = {"lines": _count(sum(e["added"] for e in edits), "line"),
-                 "deleted": sum(e["deleted"] for e in edits)}
+                 "deleted": _number(sum(e["deleted"] for e in edits))}
         return ("instructions", marks, "files",
                 lambda room: _listed([e["file"] for e in edits], room) or "an instruction file")
     return (key, {}, None, None) if key in SENTENCES and "," not in key else None
@@ -541,7 +578,9 @@ def ready(key, facts, verb) -> dict:
     """The ready-made point for one concern: {"about", "level", "title",
     "text", "by": "code"}, `text` "" where the table has none. `verb` is
     "merge" or "push", what the reader is about to do. A key the table does
-    not know (a reason of a later release) is a general look. Never raises."""
+    not know (a reason of a later release) is a general look. `title` is at
+    most core.ASK_TITLE_MAX characters and `text` core.ASK_TEXT_MAX, for
+    facts of any size. Never raises."""
     facts = facts if isinstance(facts, dict) else {}
     verb = "push" if verb == "push" else "merge"
     found = _sentence(key, facts) if isinstance(key, str) else None
@@ -550,12 +589,17 @@ def ready(key, facts, verb) -> dict:
     name, marks, mark, fit = found
     entry = SENTENCES[name]
     text = entry["text"]
-    if key == "checks-failed" and facts.get("verified") is False:
+    if key == "checks-failed" and facts.get("verified") is not True:
         text = UNVERIFIED
+
+    def said(template, most):
+        # What stands in a mark is fitted first; this cut is the last guard.
+        return _start(_fill(template, most, mark, fit, verb=verb, **marks), most)
+
     return {"about": key,
             "level": "look" if always_look(key, facts) else entry["level"],
-            "title": _fill(entry["title"], core.ASK_TITLE_MAX, mark, fit, verb=verb, **marks),
-            "text": _fill(text, core.ASK_TEXT_MAX, mark, fit, verb=verb, **marks),
+            "title": said(entry["title"], core.ASK_TITLE_MAX),
+            "text": said(text, core.ASK_TEXT_MAX),
             "by": "code"}
 
 
@@ -595,7 +639,8 @@ def kept(ask, keys) -> tuple:
     that is not well-formed is left out by itself and a ready-made one takes
     its place. Nothing is cut to fit, because half a sentence can say the
     opposite of the whole one. A part left out uses up no count: of two
-    points about one concern the first well-formed one stays. Never raises."""
+    points about one concern the first well-formed one stays. An unknown
+    top-level key of `ask` is ignored and not counted. Never raises."""
     if not isinstance(ask, dict):
         return None, 1
     keys = [key for key in keys if isinstance(key, str)]
@@ -694,7 +739,8 @@ def pull_ask(item, cfg) -> dict:
     nothing about. `know`: the review's other points, then a ready-made one
     for each concern left. A review's point is shown only while its concern
     is in force. `standing` says why the decision is still the operator's,
-    and only when nothing needs a look.
+    and only when nothing needs a look; it is None when the record holds no
+    reason.
 
     The stored ask goes through `kept` again, because a row can arrive with
     a pull. Pure and cheap (the tab asks for it on every refresh); never
@@ -719,7 +765,10 @@ def pull_ask(item, cfg) -> dict:
             (look if point["level"] == "look" else know).append(point)
     changed, by = _changed(built, said)
     why = pr.get("why") if isinstance(pr.get("why"), list) else []
+    # A pull request that is the operator's always says why.
     standing = next((STANDING[key] for key in SETTINGS if key in why), None)
+    if why and standing is None:
+        standing = STANDING_NOTED if know else STANDING_UNNAMED.format(verb=verb)
 
     def shown(points):
         return [{"about": p["about"], "title": p["title"], "text": p.get("text", ""),

@@ -6,6 +6,7 @@ import re
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -93,20 +94,21 @@ class ConcernsTest(unittest.TestCase):
     def test_the_door_of_the_triage_record(self):
         item = row(triage={"door": {"name": "deploy", "matched": WHY}})
         self.assertEqual(facts(item, "door"), {"name": "deploy", "why": WHY, "inChange": False,
-                                               "instructionEdit": False})
+                                               "instructionEdit": False, "edited": []})
 
     def test_the_door_of_the_finished_change_is_read_first(self):
         item = row(triage={"door": {"name": "deploy", "matched": WHY}},
                    build={"door": {"name": "schema", "matched": "path db/a.sql"},
                           "instructions": [EDIT]})
         self.assertEqual(facts(item, "door"), {"name": "schema", "why": "path db/a.sql",
-                                               "inChange": True, "instructionEdit": False})
+                                               "inChange": True, "instructionEdit": False,
+                                               "edited": []})
 
     def test_an_instruction_edit_counts_as_the_door_only_in_notes(self):
         item = row(build={"instructions": [EDIT, dict(EDIT, file="docs/AGENTS.md")]})
         self.assertEqual(facts(item, "door"),
                          {"name": "", "why": "CLAUDE.md, docs/AGENTS.md", "inChange": False,
-                          "instructionEdit": True})
+                          "instructionEdit": True, "edited": []})
         self.assertIsNone(facts(item, "instructions"))
         self.assertIsNone(facts(item, "door", config("edit")))
         self.assertEqual(facts(item, "instructions", config("edit"))["files"],
@@ -115,6 +117,18 @@ class ConcernsTest(unittest.TestCase):
         both = row(build={"instructions": [EDIT]},
                    triage={"door": {"name": "deploy", "matched": WHY}})
         self.assertIs(facts(both, "door")["instructionEdit"], True)
+
+    def test_the_door_names_the_instruction_files_the_build_edited(self):
+        flag = {"door": {"name": "agent-settings", "matched": "path CLAUDE.md"}}
+        edits = [EDIT, EDIT, dict(EDIT, file="docs/AGENTS.md")]
+        found = facts(row(triage=flag, build={"instructions": edits}), "door", config("edit"))
+        self.assertEqual(found["edited"], ["CLAUDE.md", "docs/AGENTS.md"])
+        # None where the change itself matched, or where the edit is the thing to look at.
+        inside = row(triage=flag, build={"instructions": edits, "door": flag["door"]})
+        self.assertEqual(facts(inside, "door", config("edit"))["edited"], [])
+        self.assertEqual(facts(row(triage=flag, build={"instructions": edits}), "door")["edited"],
+                         [])
+        self.assertEqual(facts(row(triage=flag), "door", config("edit"))["edited"], [])
 
     def test_a_door_with_no_reason(self):
         self.assertEqual(facts(row(triage={"door": {"name": "deploy", "matched": 5}}),
@@ -266,6 +280,9 @@ OUTSIDE = ("The factory's own checks passed, so the fault may lie outside the co
 READ_LINES = ("An instruction file is read by every later session. Read the lines listed in the "
               "detail before you {verb}.")
 WATCHED = "The finished change touches none of the files that flag watches."
+EDITS = ("The finished change matched no such flag itself. It does edit CLAUDE.md, "
+         "docs/AGENTS.md, which this project lets a build do.")
+EDITED = ["CLAUDE.md", "docs/AGENTS.md"]
 # (the entry of SENTENCES, the concern, its facts, the level, the title, the text)
 SAID = [
     ("checks-failed", "checks-failed", {"names": ["Build"], "more": 0, "verified": True}, "look",
@@ -310,8 +327,8 @@ SAID = [
      "Do not merge it as it is."),
     ("withheld", "withheld", {"what": ["binary: 1 file(s): a.png", "cut: 1 file(s): b.csv"]},
      "look", "The reviewer was not shown the whole change.",
-     "Not shown: binary: 1 file(s): a.png; cut: 1 file(s): b.csv. Read those parts yourself "
-     "before you {verb}."),
+     "What it missed: binary: 1 file(s): a.png; cut: 1 file(s): b.csv. Read those parts "
+     "yourself before you {verb}."),
     ("escalated", "escalated", {"reason": "It changes who can see a report."}, "look",
      "The reviewer asked for a person to decide.", "It changes who can see a report."),
     ("escalated, no reason", "escalated", {"reason": ""}, "look",
@@ -352,6 +369,11 @@ SAID = [
      "carried over from BL-004.", WATCHED),
     ("door, no reason", "door", dict(DOOR, why=""), "know",
      "It was flagged as possibly hard to undo.", WATCHED),
+    ("door, beside an edit", "door", dict(DOOR, edited=EDITED), "know",
+     'It was flagged as possibly hard to undo because of the word "publish" in the notes.',
+     EDITS),
+    ("door, beside an edit, no reason", "door", dict(DOOR, why="", edited=EDITED), "know",
+     "It was flagged as possibly hard to undo.", EDITS),
     ("tests-changed", "tests-changed", TESTS, "know",
      "It changed 2 test files that already existed.",
      "The tests that were already there still pass unchanged."),
@@ -388,6 +410,7 @@ LONG = [
     ("door", dict(DOOR, why=f"carried from BL-004 by a merge: path {P}")),
     ("door", dict(DOOR, inChange=True, name="n" * 200, why="path " + P)),
     ("door", {"why": ", ".join([P] * 10), "instructionEdit": True}),
+    ("door", dict(DOOR, why="path " + P, edited=[P] * 10)),
     ("tests-changed", dict(TESTS, files=[P] * 5, more=45, count=50, baseTests="fail")),
     ("size", dict(SIZE, files=10 ** 9, lines=10 ** 9)),
     ("instructions", {"files": [dict(EDIT, file=P, added=10 ** 6, deleted=10 ** 6)] * 10}),
@@ -435,10 +458,64 @@ class SentencesTest(unittest.TestCase):
                     self.sound(point["title"], core.ASK_TITLE_MAX)
                     if point["text"]:
                         self.sound(point["text"], core.ASK_TEXT_MAX)
-        for text in (*asks.STANDING.values(), asks.UNKNOWN):
+        for text in (*asks.STANDING.values(), asks.UNKNOWN, asks.STANDING_NOTED,
+                     asks.STANDING_UNNAMED.format(verb="merge"),
+                     asks.STANDING_UNNAMED.format(verb="push")):
             self.sound(text, core.ASK_TEXT_MAX)
         self.sound(asks.AFTER_NOTES.format(notes="1 note", files="CLAUDE.md"),
                    core.ASK_AFTER_MAX)
+
+    def test_the_limits_hold_however_long_a_carried_origin_is(self):
+        carried = f"carried from {'n' * 300} by a merge: {WHY}"
+        cases = (dict(DOOR, why=carried), dict(DOOR, why=carried, edited=EDITED),
+                 dict(DOOR, why=carried, inChange=True, name="n" * 200))
+        for given in cases:
+            for verb in ("merge", "push"):
+                point = asks.ready("door", given, verb)
+                self.sound(point["title"], core.ASK_TITLE_MAX)
+                self.sound(point["text"], core.ASK_TEXT_MAX)
+                self.assertIn('word "publish" in the notes, carried over from nnn',
+                              point["title"] + point["text"])
+
+    def test_a_huge_count_is_written_many(self):
+        huge = int("9" * 200)
+        def said(key, given):
+            point = asks.ready(key, given, "merge")
+            self.sound(point["title"], core.ASK_TITLE_MAX)
+            if point["text"]:
+                self.sound(point["text"], core.ASK_TEXT_MAX)
+            self.assertNotRegex(point["title"] + point["text"], r"\d{7}")
+            return point
+        size = dict(SIZE, files=huge, lines=huge)
+        self.assertEqual(said("size", size)["title"],
+                         "It is a large change: many files, many lines.")
+        self.assertIn("many files that cannot",
+                      said("size", dict(SIZE, files=2, lines=9, binary=huge))["title"])
+        self.assertEqual(said("size", dict(SIZE, files=999999, lines=10 ** 6))["title"],
+                         "It is a large change: 999999 files, many lines.")
+        said("tests-changed", dict(TESTS, count=huge, more=huge, baseTests="fail"))
+        said("not-plain", {"file": "CLAUDE.md", "count": huge})
+        said("checks-failed", {"names": ["a", "b"], "more": huge, "verified": True})
+        said("instructions", {"files": [dict(EDIT, added=huge, deleted=huge)]})
+
+    def test_a_filled_sentence_over_its_limit_is_cut_to_whole_words(self):
+        entry = {"level": "know", "title": "word " * 60, "text": "word " * 100}
+        with mock.patch.dict(asks.SENTENCES, {"replayed": entry}):
+            point = asks.ready("replayed", {}, "merge")
+        self.assertEqual(point["title"], "word " * 26 + "word...")
+        self.assertEqual(point["text"], "word " * 58 + "word...")
+
+    def test_a_normal_sentence_is_never_cut(self):
+        for name, key, given, _level, _title, _text in SAID:
+            point = asks.ready(key, given, "merge")
+            self.assertNotIn("...", point["title"] + point["text"], name)
+
+    def test_checks_count_as_passed_only_when_the_facts_say_so(self):
+        for given in ({"names": ["Build"]}, {"names": ["Build"], "verified": None},
+                      {"names": ["Build"], "verified": 1}, {}):
+            with self.subTest(given=given):
+                self.assertEqual(asks.ready("checks-failed", given, "push")["text"],
+                                 "Open what failed before you push.")
 
     def test_a_long_path_keeps_its_file_name(self):
         for key, given in LONG:
@@ -457,6 +534,12 @@ class SentencesTest(unittest.TestCase):
         self.assertEqual(tuple(asks.STANDING), asks.SETTINGS)
         self.assertEqual(asks.AFTER_NOTES,
                          "Add {notes} to {files} (the text is in the detail).")
+        self.assertEqual(asks.STANDING_NOTED,
+                         "Nothing here needs checking. The factory leaves this one to you "
+                         "because of what is noted above.")
+        self.assertEqual(asks.STANDING_UNNAMED,
+                         "Nothing here needs checking as far as the factory can tell. It still "
+                         "leaves this one to you, so read the change before you {verb}.")
 
     def test_a_concern_nobody_knows_is_a_general_look(self):
         for key in ("new-reason", "own", "mode", "size, binary", "", None, 7):
@@ -499,6 +582,10 @@ class KeptTest(unittest.TestCase):
     def test_what_is_not_an_object_is_one_part_left_out(self):
         for ask in (None, [], "text", 5, True):
             self.assertEqual(asks.kept(ask, self.KEYS), (None, 1))
+
+    def test_an_unknown_key_of_the_ask_is_ignored_and_not_counted(self):
+        self.assertEqual(asks.kept({"extra": 1, "changed": "c"}, ()), ({"changed": "c"}, 0))
+        self.assertIn("unknown top-level key", " ".join(asks.kept.__doc__.split()))
 
     def test_an_ask_with_nothing_in_it_stores_nothing(self):
         for ask in ({}, {"points": []}, {"after": []}, {"points": [], "after": []}):
@@ -720,12 +807,44 @@ class PullAskTest(unittest.TestCase):
 
     def test_the_standing_line(self):
         for why, key in ((["mode", "route", "class"], "mode"), (["class", "route"], "route"),
-                         (["class"], "class"), (["door"], None), ([], None)):
+                         (["class"], "class"), (["mode", "door"], "mode"), ([], None)):
             self.assertEqual(self.shown(pr={"why": why})["standing"],
                              asks.STANDING[key] if key else None, why)
         self.assertIsNone(self.shown(pr={"why": ["mode", "refused"]})["standing"])
+        self.assertIsNone(self.shown(pr={"why": None})["standing"])
+        self.assertIsNone(self.shown(pr={"why": "door"})["standing"])
         # Something good to know does not take the line away.
         self.assertEqual(self.shown(build={"replayed": True})["standing"], asks.STANDING["mode"])
+
+    def test_a_pull_request_left_to_the_operator_says_why(self):
+        ask = self.shown(triage={"door": {"name": "deploy", "matched": WHY}},
+                         pr={"why": ["door"]})
+        self.assertEqual((ask["look"], self.abouts(ask["know"])), ([], [("door", "code")]))
+        self.assertEqual(ask["standing"], asks.STANDING_NOTED)
+        # A damaged row: the gates say `door` for a missing key, and no concern is in force.
+        for state, verb in (("open", "merge"), ("local", "push")):
+            ask = self.shown(pr={"why": ["door"], "state": state})
+            self.assertEqual((ask["look"], ask["know"]), ([], []))
+            self.assertEqual(ask["standing"], asks.STANDING_UNNAMED.format(verb=verb))
+            self.assertIn(f"before you {verb}.", ask["standing"])
+        self.assertIsNone(self.shown(build={"triedToPush": True},
+                                     pr={"why": ["door"]})["standing"])
+
+    def test_an_edit_beside_a_flag_is_not_denied(self):
+        item = row(triage={"door": {"name": "agent-settings", "matched": "path CLAUDE.md"}},
+                   build={"instructions": [EDIT]}, pr={"why": ["mode"]})
+        for state, verb in (("open", "merge"), ("local", "push")):
+            item["factory"]["pr"]["state"] = state
+            ask = asks.pull_ask(item, config("edit"))
+            self.assertEqual(ask["verb"], verb)
+            self.assertEqual(self.abouts(ask["know"]),
+                             [("door", "code"), ("instructions", "code")])
+            self.assertEqual(ask["know"][0]["text"],
+                             "The finished change matched no such flag itself. It does edit "
+                             "CLAUDE.md, which this project lets a build do.")
+            self.assertNotIn(WATCHED, [p["text"] for p in ask["know"]])
+        del item["factory"]["build"]["instructions"]
+        self.assertEqual(asks.pull_ask(item, config("edit"))["know"][0]["text"], WATCHED)
 
     def test_the_detail_counts_what_the_pull_requests_text_lists(self):
         left = {"kind": "docs", "name": "the README", "status": "left-out"}
