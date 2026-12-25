@@ -309,9 +309,12 @@ def decision_text(project, item: dict, decision: dict, mode, detail, tz, now=Non
     item's id and name, the decision's context as one line (when it has
     one), the question, one line per option ("A: <label>. <leadsTo>"), the
     recommendation and why it waits: the deadline sentence for a reversible
-    decision, and for one flagged as hard to undo the sentence the tab shows
-    (decisions.waits_text). A message with no buttons ends with
-    NO_BUTTONS_END, and a flagged decision never has any. Within
+    decision, and for one flagged as hard to undo that it was flagged. What
+    flagged it (the sentence `door` of decisions.waits_text, which the tab
+    and the command line show) is never sent: it is a matched word and where
+    it was found, or a path of the project, so `door-plain` is said in its
+    place. A message with no buttons ends with NO_BUTTONS_END, and a flagged
+    decision never has any. Within
     MESSAGE_MAX: the context goes first, then the options' leadsTo, then
     the item's name; never the question or a label.
     Minimal: "A decision is waiting on <id>."."""
@@ -338,8 +341,9 @@ def decision_text(project, item: dict, decision: dict, mode, detail, tz, now=Non
             lines.append(deadline_text(decision, mode, tz, now))
         else:
             # Its sentence is chosen from the row alone: no config and no clock.
-            lines.append(plain(decisions.waits_text(item, decision, {}, now, "")["text"],
-                               asks.WAITS_MAX))
+            waits = decisions.waits_text(item, decision, {}, now, "")
+            said = asks.waits("door-plain") if waits["key"] == "door" else waits["text"]
+            lines.append(plain(said, asks.WAITS_MAX))
         if not (reversible and buttons):
             lines.append(NO_BUTTONS_END)
         return "\n".join(lines)

@@ -51,7 +51,7 @@ def options(n=2):
 
 def decision(n=1, reversible=True, answer=None, **over):
     found = {"id": f"Q{n}", "question": f"Which format does export {n} use?",
-             "context": "SECRET CONTEXT that never leaves the computer.",
+             "context": "CONTEXT LINE of the decision.",
              "options": options(), "recommended": "a", "reversible": reversible,
              "door": None if reversible else "money", "raisedAt": RAISED,
              "raisedBy": "factory", "deadline": store.iso(DEADLINE) if reversible else None}
@@ -110,7 +110,7 @@ class PlainTest(unittest.TestCase):
 
 
 class DecisionTextTest(unittest.TestCase):
-    CONTEXT = "SECRET CONTEXT that never leaves the computer."      # decision()'s
+    CONTEXT = "CONTEXT LINE of the decision."       # decision()'s
 
     def setUp(self):
         self.item = item()
@@ -183,16 +183,11 @@ class DecisionTextTest(unittest.TestCase):
 
     WAITS = "This one waits for you, with no deadline: "
 
-    def test_a_flagged_decision_says_why_it_waits_and_where_to_answer(self):
-        matched = {"name": "database", "matched": 'word "migration" in the description'}
-        cases = [
-            ({"triage": {"door": matched}}, "database",
-             'it was flagged as possibly hard to undo because of the word "migration" in the '
-             "description."),
-            ({}, decisions.STATED, "the factory judged that it may be hard to undo."),
-            ({}, "money", "it was flagged as possibly hard to undo."),
-            ({"triage": {"door": {"name": "database"}}}, "database",
-             "it was flagged as possibly hard to undo.")]
+    def test_a_flagged_decision_says_that_it_waits_and_where_to_answer(self):
+        cases = [({}, decisions.STATED, "the factory judged that it may be hard to undo."),
+                 ({}, "money", "it was flagged as possibly hard to undo."),
+                 ({"triage": {"door": {"name": "database"}}}, "database",
+                  "it was flagged as possibly hard to undo.")]
         cfg = copy.deepcopy(store.DEFAULT_CONFIG)
         for obj, door, said in cases:
             with self.subTest(door=door, obj=obj):
@@ -201,10 +196,28 @@ class DecisionTextTest(unittest.TestCase):
                 text = self.text(d)
                 self.assertTrue(text.endswith(
                     "\n" + self.WAITS + said + "\nAnswer in the Decisions tab."), text)
-                # The words of the tab and the command line, by their own function.
+                # Where no cause is named, the words of the tab and the command line.
                 self.assertIn("\n" + decisions.waits_text(self.item, d, cfg, NOW, "")["text"]
                               + "\n", text)
                 self.assertNotIn("goes with", text)
+                self.assertIsNone(notify.decision_buttons(KEY, "BL-012", d))
+
+    def test_what_flagged_a_decision_never_leaves_the_computer(self):
+        cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+        for matched, cause in (("path db/migrations/0001.sql", "db/migrations/0001.sql"),
+                               ('word "migration" in the description',
+                                'word "migration" in the description')):
+            with self.subTest(matched=matched):
+                self.item = item(triage={"door": {"name": "database", "matched": matched}})
+                d = decision(reversible=False, door="database")
+                # The tab and the command line name the cause.
+                self.assertIn(cause, decisions.waits_text(self.item, d, cfg, NOW, "")["text"])
+                text = self.text(d)
+                self.assertNotIn(cause, text)
+                self.assertNotIn("because of", text)
+                self.assertNotIn("migration", text)
+                self.assertTrue(text.endswith("\n" + asks.WAITS["door-plain"]
+                                              + "\nAnswer in the Decisions tab."), text)
                 self.assertIsNone(notify.decision_buttons(KEY, "BL-012", d))
 
     def test_a_damaged_row_still_says_that_it_waits(self):
