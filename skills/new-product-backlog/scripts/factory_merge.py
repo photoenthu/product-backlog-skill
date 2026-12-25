@@ -77,6 +77,7 @@ from pathlib import Path
 import core
 import factory_store as store
 import factory_stages as stages     # first of the factory's modules: it loads the rest in order
+import factory_asks as asks
 import factory_build as build
 import factory_doors as doors
 import factory_git as fgit
@@ -107,9 +108,14 @@ MERGE_RETRIES = 5               # merge calls GitHub could not answer, then refu
 WORKFLOWS = ".github/workflows"
 TITLE_MAX = 120
 BODY_MAX = 60_000
-# The last line of a body that was cut: the notes may be what was lost.
+# The last line inside the fold of a body that was cut: the notes may be
+# what was lost.
 BODY_CUT = ("- The rest of this description was cut. Run factory prs to see the notes "
             "for you to add.")
+# safe writes some characters as several (a "&" as "&amp;", a "_" with a
+# backslash), so a text of the ask gets this many times its own limit: one
+# within its limit is then cut only when it is mostly such characters.
+SAFE_ROOM = 2
 NAME_MAX = 100                  # a check's or a command's name, a door's name, in the text
 ZWSP = "\u200b"                 # breaks a mention, a reference and a link
 GH_TIMEOUT = 60
@@ -141,10 +147,12 @@ PENDING_STATUSES = ("QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED", 
 PASSED_STATES = ("SUCCESS",)
 FAILED_STATES = ("FAILURE", "ERROR")
 PENDING_STATES = ("PENDING", "EXPECTED")
-# What a body line may start with: everything else would be free text.
+# What a body line may start with: everything else would be free text. A
+# point to look at starts with its number and a bold mark, "1. **".
 LINE_STARTS = ("## ", "- ", "Summary: ", "Verdict: ", "Reason: ", "Verification ",
                "Not shown to the reviewer", "Unfinished, by the review", "None.",
-               "Built by the backlog factory")
+               "Built by the backlog factory", "**What changed:** ",
+               "Nothing here needs checking", "<details>", "<summary>", "</details>")
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 # git's words for a push the remote branch's position refused.
 _NOT_FAST_FORWARD = re.compile(r"\((fetch first|non-fast-forward|stale info)\)")
@@ -471,15 +479,81 @@ def _section(heading, lines) -> list:
     return [f"## {heading}", ""] + (lines or ["None."]) + [""]
 
 
-def body(item) -> str:
-    """The pull request's Markdown, from the row's validated fields only:
-    the build's summary, its choices, the decisions and assumptions, each
-    verification command and whether it passed (never its output), the
-    review, the flags in plain words, what was left out on purpose, and a
-    last line naming the item. Every text anyone but this code wrote goes
-    through safe, and follows a label this code wrote on the same line or
-    sits in a list item it wrote (LINE_STARTS). At most BODY_MAX
-    characters, cut at the end of a line. Also: the notes for the project's
+def _ask(item, cfg) -> dict:
+    """The ask as the pull request's text says it: factory_asks.pull_ask of
+    the row as it stands once the branch is pushed. The row still says
+    `local` while the text is written, but whoever reads the text reads it
+    beside the merge button: so the verb is "merge". And a reason that came
+    from watching GitHub (factory_asks.LATE) is left out. It may be about
+    the push before this one, and nothing takes it out of the text when it
+    is over; GitHub shows a failed check and a conflict by itself."""
+    obj = _obj(item)
+    pr = _rec(obj, "pr")
+    why = pr.get("why") if isinstance(pr.get("why"), list) else []
+    pr = dict(pr, state="open", why=[r for r in why if r not in asks.LATE])
+    return asks.pull_ask(dict(item, factory=dict(obj, pr=pr)), cfg)
+
+
+def _ask_point(point) -> str:
+    """One point of the ask: its title in bold, by this code's own marks
+    around a safe text, then its text when it has one."""
+    text = safe(point["text"], SAFE_ROOM * core.ASK_TEXT_MAX)
+    return f"**{safe(point['title'], SAFE_ROOM * core.ASK_TITLE_MAX)}**" \
+        + (f" {text}" if text else "")
+
+
+def _ask_section(ask) -> list:
+    """The lines the pull request's text opens with, from _ask's answer. The
+    headings are factory_asks.lines' own, taken in its order (a part with
+    nothing in it has none), so GitHub says what the tab and the command
+    line say."""
+    heads = iter([text for kind, text in asks.lines(ask) if kind == "head"])
+    out = ["**What changed:** " + safe(ask["changed"], SAFE_ROOM * core.ASK_CHANGED_MAX), ""]
+    if ask["look"]:
+        out += [f"## {next(heads)}", ""]
+        out += [f"{n}. {_ask_point(p)}" for n, p in enumerate(ask["look"], 1)] + [""]
+    if ask["know"]:
+        out += [f"## {next(heads)}", ""] + [f"- {_ask_point(p)}" for p in ask["know"]] + [""]
+    if ask["after"]:
+        out += [f"## {next(heads)}", ""]
+        out += [f"- {safe(line, SAFE_ROOM * core.ASK_AFTER_MAX)}" for line in ask["after"]] + [""]
+    if ask["standing"]:
+        # Last, as in factory_asks.lines: it may speak of "what is noted
+        # above". Every sentence it can be is code's own.
+        out += [ask["standing"], ""]
+    return out
+
+
+def body(item, cfg) -> str:
+    """The pull request's Markdown, from the row's validated fields and the
+    config only. It opens with the ask (_ask, _ask_section): what changed,
+    what to look at before the merge, what is good to know, what is left to
+    do after it. Everything else is the detail (_detail), closed inside one
+    fold whose summary counts what is there, and a last line names the item.
+
+    Every text anyone but this code wrote goes through safe, and follows a
+    mark this code wrote on the same line (LINE_STARTS, or a number and a
+    bold mark). At most BODY_MAX characters: what is too long is cut inside
+    the fold, at the end of a line, with BODY_CUT; the ask, the fold's end
+    and the last line are always whole."""
+    ask = _ask(item, cfg)
+    counts = next((text for kind, text in asks.lines(ask) if kind == "detail"), "Full detail")
+    top = "\n".join(_ask_section(ask)
+                    + ["<details>", f"<summary>{counts}</summary>", "", ""])
+    end = f"\n</details>\n\nBuilt by the backlog factory from {safe(item.get('id'), 20)}."
+    detail = _detail(item)
+    room = BODY_MAX - len(top) - len(end)
+    if len(detail) > room:
+        kept = detail[:room - len(BODY_CUT) - 3]
+        detail = kept[:max(0, kept.rfind("\n"))] + "\n\n" + BODY_CUT + "\n"    # whole lines only
+    return top + detail + end
+
+
+def _detail(item) -> str:
+    """What stands inside the fold: the build's summary, its choices, the
+    decisions and assumptions, each verification command and whether it
+    passed (never its output), the review, the flags in plain words, and
+    what was left out on purpose. Also: the notes for the project's
     instruction files under "For you to add" (the operator applies them,
     before or after the merge: nothing holds the pull request for them),
     what the review found unfinished, and the surfaces the build left out.
@@ -487,8 +561,8 @@ def body(item) -> str:
     the mode `edit`), a section "Instruction files changed" before "For you
     to add", one line per file with git's two counts, and, when the review
     found lines that are not plain facts, a section "Instruction lines to
-    read" after it. Neither section is written for any other row: its body
-    is as it was before the mode existed."""
+    read" after it. Neither section is written for any other row. Ends with
+    a line end. Until release 0.20.0 this was the whole text."""
     obj = _obj(item)
     mine = notes(item)
     theirs = instruction_notes(item)
@@ -576,13 +650,7 @@ def body(item) -> str:
                     [f"- {safe(f, core.FOLLOW_UP_MAX)}" for f in _texts(built.get("followUps"))]
                     + [f"- {safe(s['kind'], 20)}, {safe(s['name'], core.SURFACE_NAME_MAX)}: "
                        f"{safe(s['why'], core.SURFACE_WHY_ROW_MAX)}" for s in mine["leftOut"]])
-    last = f"Built by the backlog factory from {safe(item.get('id'), 20)}."
-    text = "\n".join(out + [last])      # out ends with an empty line: a paragraph of its own
-    if len(text) > BODY_MAX:
-        kept = text[:BODY_MAX - len(last) - len(BODY_CUT) - 4]
-        text = (kept[:max(0, kept.rfind("\n"))] + "\n\n" + last    # whole lines only
-                + "\n\n" + BODY_CUT)
-    return text
+    return "\n".join(out)               # out ends with an empty line
 
 
 # ------------------------------------------------------------ gh itself ----
@@ -786,7 +854,7 @@ def push_and_open(backlog_path, item, cfg) -> dict:
     head, branch = _pushable(root, item)
     _push(root, cfg["git"]["remote"], branch, _rec(_obj(item), "pr").get("head"), head)
     found = _open_one(repo, branch)
-    text = body(item)
+    text = body(item, cfg)
     if found is not None:
         _gh(["pr", "edit", str(found["number"]), "--repo", repo, "--title", title(item),
              "--body-file", "-"], input=text)
@@ -1071,7 +1139,10 @@ def pulls(data, cfg) -> list:
     "instructionWords" (one sentence per file, "changes CLAUDE.md (+3,
     -1)", so the command line and the tab hold no format of their own) and
     "notPlain" (the lines the review found not plain, each {"file", "text",
-    "why"}): instruction_notes(row), each [] for a row without them}.
+    "why"}): instruction_notes(row), each [] for a row without them, and
+    "ask": what the operator reads first (factory_asks.pull_ask(row, cfg):
+    what changed, what to look at, what is good to know), as data. The
+    command line, the tab and Telegram say it; it decides nothing here}.
     wouldMerge is true only when every gate passes today and nothing on the
     row says a person merges: who is factory, no reason, not taken over.
     canPush is true only for a local record the operator's push would not
@@ -1113,6 +1184,7 @@ def pulls(data, cfg) -> list:
                         and _factory_branch(row))}
         entry.update(notes(row))
         entry.update(instruction_notes(row))
+        entry["ask"] = asks.pull_ask(row, cfg)
         out.append(entry)
     return out
 

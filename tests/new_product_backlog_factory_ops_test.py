@@ -21,6 +21,7 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
 import core  # noqa: E402
 import factory  # noqa: E402
+import factory_asks as asks  # noqa: E402
 import factory_events as events  # noqa: E402
 import factory_machine as machine  # noqa: E402
 import factory_store as store  # noqa: E402
@@ -798,7 +799,9 @@ class ExecutionStatusTest(Project):
             "review": "pass", "withheld": False, "withheldWhat": [],
             "wouldMerge": False, "canPush": False, "method": "direct",
             "docNotes": [], "leftOut": [], "unfinished": [],
-            "instructions": [], "instructionWords": [], "notPlain": []}])
+            "instructions": [], "instructionWords": [], "notPlain": [],
+            "ask": asks.pull_ask(core.get_item(core.load(self.path), a),
+                                 store.load_config(self.path))}])
         # The groom item is in flight; the pull request a person merges and
         # the item at decide wait on the operator.
         # While build is off the in-flight limit does not apply (Settled 9).
