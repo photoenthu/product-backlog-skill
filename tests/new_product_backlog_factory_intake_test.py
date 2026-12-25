@@ -2039,6 +2039,27 @@ class CardWordsTest(Review):
                 self.one_click("split", {"parts": copy.deepcopy(PARTS)},
                                triage=triage_record(door=door)),
                 self.waiting(triage=None, reasons=("groom-report",))]
+        # A rewrite with no record of what the groom read.
+        bare = self.waiting(verdict="revise", reasons=("groom-pending",),
+                            pending={"changes": {"name": "Another name"}})
+        data = self.data()
+        del core.get_item(data, bare)["factory"]["groom"]["basis"]
+        core.save(self.path, data)
+        rows.append(bare)
+        # Closed by hand while its card waited: every action but remove is refused.
+        retired = self.waiting(verdict="retire", reasons=("groom-retire",), triage=None,
+                               pending={"notes": NOTE_LINE, "status": "discarded"})
+        shipped = self.waiting(verdict="revise", reasons=("groom-pending",),
+                               pending={"changes": {"name": "Export it as CSV"}})
+        data = self.data()
+        core.edit_item(data, retired, status="discarded")
+        core.edit_item(data, shipped, status="shipped")
+        core.save(self.path, data)
+        for item_id, status in ((retired, "discarded"), (shipped, "shipped")):
+            self.assertEqual(self.card(item_id)["notes"][-1],
+                             f"{item_id} is already marked {status} in the backlog, so there is "
+                             "nothing to accept. Remove it.")
+        rows += [retired, shipped]
         for item_id in rows:
             with self.subTest(reasons=self.item(item_id)["factory"]["review"]["reasons"]):
                 said = self.card(item_id)

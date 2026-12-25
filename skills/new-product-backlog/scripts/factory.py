@@ -2964,9 +2964,9 @@ def status(backlog_path, now: datetime | None = None) -> dict:
                 entry["oneClickDoorCarried"] = plan["refusal"] is None
                 if plan["refusal"]:
                     entry["oneClickDoorNote"] = plan["refusal"]
-            card = asks.card(item, plan, entry["stale"])
-            if card is not None:
-                entry["ask"] = card
+            review_card = asks.card(item, plan, entry["stale"])
+            if review_card is not None:
+                entry["ask"] = review_card
         card = _questions_ask(item, cfg, now, halted)
         if card:
             entry["questionsAsk"] = card

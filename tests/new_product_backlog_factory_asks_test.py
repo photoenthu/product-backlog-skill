@@ -1622,6 +1622,47 @@ class CardTest(unittest.TestCase):
                              "the item changed")):
             self.assertIsNotNone(asks.card(item, None, stale)["accept"])
 
+    def test_a_closed_item_has_nothing_to_accept(self):
+        for status in ("shipped", "discarded"):
+            for reason in asks.CARD_ORDER:
+                with self.subTest(status=status, reason=reason):
+                    found = asks.card(dict(waiting(reason), status=status), PASSED_ON)
+                    self.assertIsNone(found["accept"])
+                    self.assertEqual(found["notes"][-1],
+                                     f"BL-012 is already marked {status} in the backlog, so there "
+                                     "is nothing to accept. Remove it.")
+                    # Nothing beside it offers a way the closed item does not have.
+                    self.assertEqual(len(found["notes"]), 1)
+
+    def test_accept_is_promised_only_for_a_verdict_that_fits_the_reason(self):
+        fits = {"groom-done": ("done",), "groom-retire": ("retire",), "groom-split": ("split",),
+                "groom-merge": ("merge",), "too-many-questions": (), "build-blocked": ()}
+        for reason in asks.CARD_ORDER:
+            for verdict in ("stands", "revise", "done", "retire", "split", "merge"):
+                with self.subTest(reason=reason, verdict=verdict):
+                    pending = {"split": {"parts": PARTS},
+                               "merge": {"duplicateOf": "BL-004"}}.get(verdict, {})
+                    found = asks.card(waiting(reason, verdict=verdict, pending=pending))
+                    self.assertEqual(found["accept"] is not None,
+                                     verdict in fits.get(reason, ("stands", "revise")))
+
+    def test_names_are_compared_as_accept_compares_them(self):
+        item = dict(waiting("groom-pending", pending={"changes": {"name": " Hand "}}),
+                    name="Hand")
+        self.assertIsNotNone(asks.card(item, None, "the item changed")["accept"])
+
+    def test_a_refused_split_or_repeat_says_nothing_of_passing_a_flag_on(self):
+        for item, stale in ((waiting("groom-split", pending={"parts": PARTS[:1]}), None),
+                            (waiting("groom-split"), "the item changed"),
+                            (waiting("groom-split", groom={"verdict": "split",
+                                                           "pending": {"parts": PARTS}}), None),
+                            (waiting("groom-merge", pending={}), None),
+                            (dict(waiting("groom-merge"), status="shipped"), None)):
+            found = asks.card(item, PASSED_ON, stale)
+            self.assertIsNone(found["accept"])
+            self.assertEqual(len(found["notes"]), 1, found["notes"])
+            self.assertNotIn("note of that flag", found["notes"][0])
+
     def test_headlines_without_the_number_or_the_item(self):
         self.assertEqual(asks.card(waiting("groom-split", pending={}))["headline"],
                          "The factory suggests splitting this into several items")
@@ -1636,11 +1677,12 @@ class CardTest(unittest.TestCase):
                              dict(PASSED_ON, door={"name": "d", "matched": "path " + P}),
                              dict(REFUSED, door={"name": "d", "matched": "x" * 900})):
                     for stale in (None, "the item changed"):
-                        item = dict(waiting(reason), id=item_id)
-                        found = asks.card(item, plan, stale)
-                        for text in [found["headline"], found["accept"], *found["notes"]]:
-                            if text is not None:
-                                self.sound(text)
+                        for status in ("pending", "shipped", "discarded"):
+                            item = dict(waiting(reason), id=item_id, status=status)
+                            found = asks.card(item, plan, stale)
+                            for text in [found["headline"], found["accept"], *found["notes"]]:
+                                if text is not None:
+                                    self.sound(text)
         for text in asks.CARD_NOTES.values():
             self.assertEqual(factory_words(text), [], text)
 
@@ -1662,6 +1704,8 @@ class CardTest(unittest.TestCase):
                             self.assertEqual(set(found), self.KEYS)
                             for text in [found["headline"], *found["notes"]]:
                                 self.sound(text)
+                            if found["accept"] is not None:
+                                self.sound(found["accept"])
 
 
 # ---------------------------------------------------------------- the alerts ----

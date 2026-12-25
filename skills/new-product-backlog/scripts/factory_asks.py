@@ -1198,6 +1198,8 @@ CARD_UNKNOWN = "This item needs your decision before the factory goes on."
 release)."""
 
 CARD_NOTES = {
+    "closed": "{id} is already marked {status} in the backlog, so there is nothing to accept. "
+              "Remove it.",
     "split-flag": "This work was flagged as possibly hard to undo{cause}. Each new item carries a "
                   "note of that flag.",
     "merge-flag": "This work was flagged as possibly hard to undo{cause}. {target} gets a note of "
@@ -1222,6 +1224,10 @@ CARD_NOTES = {
 }
 """What a card says beside its headline: the flag a split or a repeat passes
 on, and each case code can see on the row in which Accept is refused."""
+
+CLOSED = ("shipped", "discarded")
+"""The statuses on which factory_intake.review refuses every action but
+remove."""
 
 _VERDICT_OF = {"groom-done": "done", "groom-retire": "retire", "groom-split": "split",
                "groom-merge": "merge"}
@@ -1262,14 +1268,21 @@ def _usable_parts(parts) -> bool:
 
 def _refused(item, reason, verdict, stale):
     """The key of CARD_NOTES that says why an Accept with the suggested
-    changes is refused now, or None. In the order factory_intake._accept,
-    _split and _merge refuse in."""
+    changes is refused now, or None. In the order factory_intake.review,
+    _accept, _split and _merge refuse in. A reason the card knows that names
+    no verdict of its own goes with `stands` or `revise` only: under another
+    one Accept would end or replace the item, which the sentence of that
+    reason does not say."""
     obj = _obj(item)
     groom, pending = _rec(obj, "groom"), _rec(_rec(obj, "groom"), "pending")
+    if item.get("status") in CLOSED:
+        return "closed"
     if reason in ("too-many-questions", "build-blocked"):
         return reason
     if not groom or verdict not in core.GROOM_VERDICTS \
-            or _VERDICT_OF.get(reason, verdict) != verdict:
+            or _VERDICT_OF.get(reason, verdict) != verdict \
+            or (reason in CARDS and reason not in _VERDICT_OF
+                and verdict not in ("stands", "revise")):
         return "nothing"
     if verdict == "split":
         if not _usable_parts(pending.get("parts")):
@@ -1284,9 +1297,16 @@ def _refused(item, reason, verdict, stale):
     if not isinstance(obj.get("triage"), dict):
         return "no-plan"
     changes = _rec(pending, "changes")
-    rewrites = any(isinstance(changes.get(key), str) and changes[key] != item.get(key)
+    # Stripped, as Accept compares them (factory_stages.effective_changes). The
+    # brief block inside a description is not taken out here: a stated limit.
+    rewrites = any(isinstance(changes.get(key), str)
+                   and changes[key].strip() != str(item.get(key) or "").strip()
                    for key in ("name", "description"))
-    return "changed-text" if rewrites and stale == "the item changed" else None
+    if not rewrites:
+        return None
+    if not isinstance(groom.get("basis"), dict):
+        return "no-basis"
+    return "changed-text" if stale == "the item changed" else None
 
 
 def card(item, plan=None, stale=None):
@@ -1322,8 +1342,12 @@ def card(item, plan=None, stale=None):
              if other != "triage-report"]
     refused = _refused(item, reason, verdict, stale)
     flag = _rec(plan, "door")
-    if flag and verdict in ("split", "merge") and refused not in ("too-many-questions",
-                                                                  "build-blocked", "nothing"):
+    # That a flag is passed on is said only of an Accept that can happen; that
+    # it cannot be, also beside another reason, but not where "Send it back" is
+    # no way out (a closed item) or there is no split or repeat to speak of.
+    if flag and verdict in ("split", "merge") and (refused is None or (
+            plan.get("refusal") and refused not in ("closed", "too-many-questions",
+                                                    "build-blocked", "nothing"))):
         cause = store.one_line(flag.get("matched"), core.PATH_MAX + 100)
         name = "refused-flag" if plan.get("refusal") else f"{verdict}-flag"
         if plan.get("refusal") and plan.get("sentences"):
@@ -1331,6 +1355,8 @@ def card(item, plan=None, stale=None):
             # plan names the first of them: whose cause it is cannot be told.
             cause = ""
         notes.append(_said(CARD_NOTES[name], marks, cause))
+    if refused == "closed":
+        marks = dict(marks, status=item["status"])
     if refused is not None:
         notes.append(_said(CARD_NOTES[refused], marks))
     can = refused is None and not plan.get("refusal")
