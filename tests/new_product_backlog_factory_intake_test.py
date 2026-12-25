@@ -2065,11 +2065,25 @@ class CardWordsTest(Review):
                 said = self.card(item_id)
                 self.assertIsNone(said["accept"])
                 self.assertTrue(said["notes"])
+                self.assertIs(said["offerAccept"], item_id in (rewrite, bare))
+                self.assertIs(said["removeOnly"], item_id in (retired, shipped))
                 with self.assertRaises(core.BacklogError):
                     self.review(item_id, "accept")
-        # The one whose note offers it: accepted without the suggested changes.
+                # No button: the server refuses it without the changes too.
+                if not said["offerAccept"]:
+                    with self.assertRaises(core.BacklogError):
+                        self.review(item_id, "accept", groom=False, route="operator-merges")
+        # The ones with a button: accepted without the suggested changes.
         self.review(rewrite, "accept", groom=False, route="operator-merges")
         self.assertEqual(self.item(rewrite)["description"], "Changed by hand.")
+        self.review(bare, "accept", groom=False, route="operator-merges")
+        self.assertEqual(self.item(bare)["factory"]["stage"], "build")
+        # A closed item: Remove only.
+        for item_id in (retired, shipped):
+            with self.assertRaises(core.BacklogError):
+                self.review(item_id, "send-back", note="Look again.")
+            self.review(item_id, "remove")
+            self.assertIsNone(self.item(item_id).get("factory"))
 
     def test_the_shape_of_a_part_is_the_one_accept_asks_for(self):
         self.assertEqual((asks.PARTS_MIN, asks.PARTS_MAX), (stages.PARTS_MIN, stages.PARTS_MAX))

@@ -797,8 +797,11 @@ const reviewEntry = (over) => Object.assign({
   // What the server says (factory_asks.card). Not its real sentences: the tab
   // holds none of them, so any text must come through as it is.
   ask: { headline: "Headline " + IMG, proposes: "Proposes this.", why: "For that reason.",
-         accept: "What accept does.", notes: ["First note.", "Second note."] },
+         accept: "What accept does.", notes: ["First note.", "Second note."],
+         offerAccept: true, removeOnly: false },
 }, over);
+// The ask of a card the server offers no Accept on.
+const REFUSED_ASK = { headline: "H", accept: null, offerAccept: false, removeOnly: false };
 
 const full = fxReviewCard(reviewEntry({}));
 assert.equal(full.id, "BL-007");
@@ -821,7 +824,8 @@ assert.deepEqual([quietAsk.headline, quietAsk.proposes, quietAsk.why, quietAsk.a
 for (const noAsk of [undefined, null, "x", []]) {
   const c = fxReviewCard(reviewEntry({ ask: noAsk }));
   assert.deepEqual([c.headline, c.acceptLine, c.notes], [null, null, []], String(noAsk));
-  assert.equal(c.actions.accept, true);              // no ask at all takes no control away
+  assert.equal(c.actions.accept, false);             // nothing says there is an Accept
+  assert.deepEqual([c.actions.sendBack, c.actions.remove], [true, true]);
 }
 assert.deepEqual(full.changes, [
   { label: "New name", text: "Frobnicate the widget quickly" },
@@ -897,8 +901,8 @@ for (const notStale of [null, "", 7, { a: 1 }]) {
   assert.equal(c.groomAgainNote, null);
   assert.equal(c.stale, null);
 }
-// A split that is out of date gets it too (its parts cannot be used: no Accept there).
-const staleSplit = fxReviewCard(reviewEntry({ triage: undefined, stale: "the item changed",
+// A split that is out of date gets it too (the server offers no Accept there).
+const staleSplit = fxReviewCard(reviewEntry({ triage: undefined, stale: "the item changed", ask: REFUSED_ASK,
   groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: [] } } }));
 assert.equal(staleSplit.actions.accept, false);
 assert.equal(staleSplit.actions.groomAgain, true);
@@ -928,10 +932,11 @@ const split5 = fxReviewCard(reviewEntry({ triage: undefined,
   groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: five } } }));
 assert.equal(split5.acceptText, "Accept: split into 5 items");
 assert.equal(split5.actions.accept, true);
-// Parts the server would refuse: no Accept (the server's note says why).
+// Parts the server refuses (its offerAccept is false): the card draws what it can and
+// does not throw on the rest.
 for (const parts of [[], [five[0]], five.concat([five[0]]), [five[0], { name: "x" }],
                      [five[0], { name: "", description: "d" }], [five[0], null], "two", undefined]) {
-  const c = fxReviewCard(reviewEntry({ triage: undefined,
+  const c = fxReviewCard(reviewEntry({ triage: undefined, ask: REFUSED_ASK,
     groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: parts } } }));
   assert.equal(c.actions.accept, false, JSON.stringify(parts));
   assert.equal(c.acceptText, "Accept");
@@ -945,9 +950,9 @@ assert.deepEqual(merge.actions, { accept: true, route: false, withoutGroom: fals
 assert.equal(merge.acceptText, "Accept: merge into BL-002");
 assert.deepEqual(merge.changes, [{ label: "Duplicate of", text: "BL-002" }]);
 assert.equal(merge.route, null);
-// A merge that names no duplicate: no Accept.
+// A merge that names no duplicate, which the server refuses.
 for (const dup of [undefined, "", 7, { a: 1 }]) {
-  const c = fxReviewCard(reviewEntry({ triage: undefined,
+  const c = fxReviewCard(reviewEntry({ triage: undefined, ask: REFUSED_ASK,
     groom: { verdict: "merge", summary: "s", evidence: [], pending: { duplicateOf: dup } } }));
   assert.equal(c.actions.accept, false, String(dup));
 }
@@ -964,11 +969,11 @@ for (const over of [{ triage: undefined, oneClickDoor: { name: "schema", matched
     assert.deepEqual(c.notes, ["First note.", "Second note."]);
   }
 }
-// A flag the server says Accept cannot carry: no Accept, and the server's refusal (written
-// for the command line) is not shown.
+// A flag Accept cannot carry (the server's offerAccept is false), and the server's refusal
+// (written for the command line) is not shown.
 for (const groom of [{ verdict: "split", pending: { parts: five.slice(0, 2) } },
                      { verdict: "merge", pending: { duplicateOf: "BL-002" } }]) {
-  const c = fxReviewCard(reviewEntry({ triage: undefined, oneClickDoor: { name: "ledger" },
+  const c = fxReviewCard(reviewEntry({ triage: undefined, ask: REFUSED_ASK, oneClickDoor: { name: "ledger" },
     oneClickDoorCarried: false, oneClickDoorNote: "BL-007 carries the one-way door \"ledger\"",
     groom: Object.assign({ summary: "s", evidence: [] }, groom) }));
   assert.equal(c.actions.accept, false, groom.verdict);
@@ -982,38 +987,47 @@ for (const door of [null, "schema", { matched: "x" }, { name: "" }]) {
 assert.equal(fxReviewCard(reviewEntry({ triage: Object.assign({}, reviewEntry({}).triage,
   { door: { name: "money" } }) })).door,
   "This was flagged as possibly hard to undo, so the factory will not merge it by itself.");
-// A split card marked "the item changed": Accept is withheld, as the server would refuse it.
+// Which buttons a card has is the server's word (factory_asks.card): offerAccept and
+// removeOnly. The helper works out nothing of its own from the row.
+const buttons = (ask, over) => fxReviewCard(reviewEntry(Object.assign({ ask: ask }, over))).actions;
+const ruled = (offerAccept, removeOnly, accept) =>
+  ({ headline: "H", accept: accept === undefined ? null : accept, offerAccept: offerAccept, removeOnly: removeOnly });
+// A closed item, whatever the page's own list still says of it: Remove alone.
+assert.deepEqual(buttons(ruled(false, true), { stale: "the item changed" }),
+  { accept: false, route: false, withoutGroom: false, sendBack: false, remove: true, groomAgain: false });
+// removeOnly wins over an offerAccept that should not stand beside it.
+assert.equal(buttons(ruled(true, true, "A")).accept, false);
+// A revise record under another verdict's reason: the server offers no Accept.
+assert.deepEqual(buttons(ruled(false, false), { review: { since: "x", reasons: ["groom-split"] } }),
+  { accept: false, route: false, withoutGroom: false, sendBack: true, remove: true, groomAgain: false });
+// A stands card with nothing pending under a reason nobody knows: Accept stays.
+const unknown = buttons(ruled(true, false), { review: { since: "x", reasons: ["something-new"] },
+  groom: { verdict: "stands", summary: "s", evidence: [], pending: {} } });
+assert.deepEqual([unknown.accept, unknown.route, unknown.withoutGroom], [true, true, false]);
+// The same with no triage or groom record: a plain Accept, with no choice of how it goes on.
+for (const over of [{ triage: undefined }, { groom: undefined, triage: undefined }]) {
+  assert.deepEqual([buttons(ruled(true, false), over).accept, buttons(ruled(true, false), over).route], [true, false]);
+}
+// A split or merge offered with nothing to name it by says plain Accept and does not throw.
+for (const verdict of ["split", "merge"]) {
+  const c = fxReviewCard(reviewEntry({ ask: ruled(true, false), triage: undefined,
+    groom: { verdict: verdict, summary: "s", evidence: [], pending: {} } }));
+  assert.equal(c.acceptText, "Accept");
+}
+// An ask without offerAccept (an older server): Accept where the card says what it does.
+for (const [accept, offered] of [["A", true], [null, false], ["", false], [7, false]]) {
+  assert.equal(buttons({ headline: "H", accept: accept }).accept, offered, String(accept));
+}
+for (const notBool of [null, "true", 1]) {
+  assert.equal(buttons(ruled(notBool, false)).accept, false, String(notBool));
+  assert.equal(buttons(ruled(notBool, false, "A")).accept, true, String(notBool));
+}
+assert.equal(buttons(ruled(true, "true", "A")).sendBack, true);
+// A changed item's split: the server says so, and "Look at it again" stays.
 const changedSplit = fxReviewCard(reviewEntry({ id: "BL-008", triage: undefined, stale: "the item changed",
-  groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: five.slice(0, 2) } } }));
+  ask: ruled(false, false), groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: five.slice(0, 2) } } }));
 assert.equal(changedSplit.actions.accept, false);
 assert.equal(changedSplit.actions.groomAgain, true);
-// Another stale signal leaves the split's Accept: the server refuses only a changed item.
-assert.equal(fxReviewCard(reviewEntry({ triage: undefined, stale: "an adjacent item changed",
-  groom: { verdict: "split", summary: "s", evidence: [], pending: { parts: five.slice(0, 2) } } })).actions.accept, true);
-// A split or merge whose ask says nothing of Accept has none: the server sees a refusal the
-// page cannot. On any other card the same button also accepts without the changes, and stays.
-for (const groom of [{ verdict: "split", summary: "s", evidence: [], pending: { parts: five.slice(0, 2) } },
-                     { verdict: "merge", summary: "s", evidence: [], pending: { duplicateOf: "BL-002" } }]) {
-  for (const [ask, offered] of [[{ headline: "H", accept: null }, false], [{ headline: "H", accept: "A" }, true]]) {
-    assert.equal(fxReviewCard(reviewEntry({ triage: undefined, groom: groom, ask: ask })).actions.accept, offered);
-  }
-}
-assert.equal(quietAsk.actions.accept, true);
-// An ask that says nothing of Accept leaves a button only where the same button works
-// with "Without the suggested changes": a verdict that ends the item has no such box.
-const silent = { headline: "H", accept: null };
-for (const verdict of ["done", "retire"]) {
-  assert.equal(fxReviewCard(reviewEntry({ ask: silent,
-    groom: { verdict: verdict, summary: "s", evidence: [], pending: { notes: "n" } } })).actions.accept, false, verdict);
-}
-assert.equal(fxReviewCard(reviewEntry({ ask: silent,
-  groom: { verdict: "stands", summary: "s", evidence: [], pending: {} } })).actions.accept, false);
-// An item closed in the backlog (its status is the page's own) has no Accept at all.
-for (const [status, offered] of [["shipped", false], ["discarded", false], ["new", true], ["pending", true]]) {
-  const c = fxReviewCard(reviewEntry({ ask: silent }), status);
-  assert.equal(c.actions.accept, offered, status);
-  assert.equal(c.actions.route, offered, status);
-}
 // The merge card names its target for the DOM code, which looks it up in the page's items.
 assert.equal(merge.mergeTarget, "BL-002");
 assert.equal(split.mergeTarget, null);
@@ -1060,11 +1074,11 @@ const retire = fxReviewCard(reviewEntry({ triage: undefined,
 assert.deepEqual(retire.actions, { accept: true, route: false, withoutGroom: false, sendBack: true, remove: true,
   groomAgain: false });
 assert.deepEqual(retire.changes[0], { label: "Discards it, because", text: "Nobody needs it now." });
-// Stands with no triage record: nothing to route, so no Accept.
-const noTriage = fxReviewCard(reviewEntry({ triage: undefined }));
+// Stands with no triage record: the server offers no Accept.
+const noTriage = fxReviewCard(reviewEntry({ triage: undefined, ask: REFUSED_ASK }));
 assert.equal(noTriage.actions.accept, false);
 // No groom record at all: no Accept either.
-const noGroom = fxReviewCard(reviewEntry({ groom: undefined }));
+const noGroom = fxReviewCard(reviewEntry({ groom: undefined, ask: REFUSED_ASK }));
 assert.equal(noGroom.actions.accept, false);
 assert.equal(noGroom.verdict, null);
 // A reason nothing knows leaves the controls as they are; damaged parts never throw.
@@ -1241,7 +1255,7 @@ assert.deepEqual(fxParkedRows(oldStatus.board), [
   { id: "BL-003", name: "Parked", since: "t", from: null, text: "x" }]);
 
 /* ---------- fxReviewCard: a too-vague item's card offers no Accept ---------- */
-const vague = fxReviewCard(reviewEntry({ review: { since: "x", reasons: ["too-many-questions"] },
+const vague = fxReviewCard(reviewEntry({ review: { since: "x", reasons: ["too-many-questions"] }, ask: REFUSED_ASK,
   questions: { at: "t", screenedAt: "t", tooMany: ["Which widget?", "How fast " + IMG, 7] } }));
 assert.equal(vague.title, "BL-007 Frobnicate the widget");       // the headline says what it is
 assert.deepEqual(vague.tooMany, ["Which widget?", "How fast " + IMG]);     // the model's text, untouched
@@ -1986,7 +2000,7 @@ assert.deepEqual(fxBlockedCard(blockedEntry({ build: { outcome: "blocked", block
   { question: "", tried: "" });
 assert.equal(fxBlockedCard(reviewEntry({})), null);
 for (const none of [undefined, null, {}, "x"]) assert.equal(fxBlockedCard(none), null, String(none));
-const blockedCard = fxReviewCard(blockedEntry());
+const blockedCard = fxReviewCard(blockedEntry({ ask: REFUSED_ASK }));
 assert.equal(blockedCard.actions.accept, false);
 assert.equal(blockedCard.actions.route, false);
 assert.equal(blockedCard.actions.withoutGroom, false);

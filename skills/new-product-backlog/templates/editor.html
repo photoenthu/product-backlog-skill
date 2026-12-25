@@ -1850,23 +1850,18 @@ function fxBudgetRows(budget, nowMs, probe) {
    entry carries no review (an older server sends none). Every string a model
    wrote is returned as it is: the DOM code puts it in textContent only.
    tooMany lists the questions of an item too vague to build (review reason
-   too-many-questions), whose card offers no Accept. What the card says is
-   the server's (entry.ask, factory_asks.card): headline, proposes and why
-   (what a model suggests, null without one), acceptLine ("If you accept",
-   null where Accept is refused) and notes. This helper holds none of those
-   sentences: it decides only which controls the card has. A split or merge
-   card's Accept carries the verdict out (acceptText is its button); its
-   parts or its duplicate, when the server would refuse them, a split of an
-   item that changed since its groom and a door the server says Accept cannot
-   carry (oneClickDoorCarried false) leave no Accept. Such a card has no
-   route. So does a card whose ask says nothing of Accept, unless the same
-   button still works with "Without the suggested changes". itemStatus is the
-   item's status as the page's items hold it: the server takes nothing but
-   Remove for a shipped or discarded one, so it has no Accept either. door
-   says why a routed card does not offer to merge by itself. mergeTarget is
-   the id a merge names, which the DOM code looks up in the page's items
+   too-many-questions). What the card says is the server's (entry.ask,
+   factory_asks.card): headline, proposes and why (what a model suggests,
+   null without one), acceptLine ("If you accept", null where Accept is
+   refused) and notes. So are its buttons: Accept is offered where
+   ask.offerAccept is true (a server that sends none: where ask.accept is a
+   sentence), and ask.removeOnly leaves Remove alone. This helper holds none
+   of those rules or sentences. A split or merge card's Accept carries the
+   verdict out (acceptText is its button) and has no route. door says why a
+   routed card does not offer to merge by itself. mergeTarget is the id a
+   merge names, which the DOM code looks up in the page's items
    (fxMergeTarget). */
-function fxReviewCard(entry, itemStatus) {
+function fxReviewCard(entry) {
   if (!entry || typeof entry !== "object") return null;
   const review = entry.review;
   if (!review || typeof review !== "object" || Array.isArray(review)) return null;
@@ -1963,39 +1958,22 @@ function fxReviewCard(entry, itemStatus) {
         ", so the factory will not merge it by itself.";
     }
   }
-  const target = isText(pending.duplicateOf) ? pending.duplicateOf : null;
   // The flag a split or merge carries is said in the server's notes (ask.notes).
-  const uncarried = oneClick && entry.oneClickDoorCarried === false;
+  const target = isText(pending.duplicateOf) ? pending.duplicateOf : null;
 
-  // The parts the server accepts: 2 to 5, each a one-line name of 1 to 200 characters
-  // and a description of 1 to 2000 (factory_stages._parts_problems).
-  const parts = Array.isArray(pending.parts) && pending.parts.length >= 2 && pending.parts.length <= 5 &&
-    pending.parts.every(function (p) {
-      return isObj(p) && Object.keys(p).length === 2 && isText(p.name) && p.name.trim() !== "" &&
-        p.name.length <= 200 &&
-        p.name.indexOf("\n") < 0 && isText(p.description) && p.description.trim() !== "" &&
-        p.description.length <= 2000;
-    }) ? pending.parts : null;
+  const parts = Array.isArray(pending.parts) && pending.parts.length ? pending.parts : null;
   const noRoute = verdict === "done" || verdict === "retire" || oneClick;
-  // Too vague a second time: the exits are Send back and Remove (the server refuses Accept).
   const tooVague = texts(review.reasons).indexOf("too-many-questions") >= 0;
-  // A build that stopped on a question: the exits are the same two (the server refuses Accept).
   const blocked = texts(review.reasons).indexOf("build-blocked") >= 0;
   const questions = isObj(entry.questions) ? entry.questions : {};
-  const hasPending = Object.keys(pending).length > 0;
-  const closed = itemStatus === "shipped" || itemStatus === "discarded";
-  // The server sees what the page cannot (a split with no record of what was read).
-  // Where the same button also accepts without the changes, it stays.
-  const withoutWorks = (verdict === "revise" || verdict === "stands") && !!triage && hasPending;
-  const refused = sent("headline") !== null && sent("accept") === null && !withoutWorks;
-  // Each case below is one the server's accept refuses; the card's notes say why.
-  const accept = !(closed || tooVague || blocked ||
-    (verdict === "split" && (!parts || entry.stale === "the item changed")) ||
-    (verdict === "merge" && !target) || uncarried || refused || !groom || (!noRoute && !triage));
+  // Which buttons the card has is the server's word (factory_asks.card).
+  const removeOnly = ask.removeOnly === true;
+  const accept = !removeOnly &&
+    (typeof ask.offerAccept === "boolean" ? ask.offerAccept : sent("accept") !== null);
   let acceptText = "Accept";
-  if (accept && verdict === "split") acceptText = "Accept: split into " + parts.length + " items";
-  else if (accept && verdict === "merge") acceptText = "Accept: merge into " + target;
-  const routed = accept && !noRoute;
+  if (accept && verdict === "split" && parts) acceptText = "Accept: split into " + parts.length + " items";
+  else if (accept && verdict === "merge" && target) acceptText = "Accept: merge into " + target;
+  const routed = accept && !noRoute && !!triage;
   let route = null;
   if (routed) {
     const options = ROUTES.filter(function (r) { return !(doorFound && r === "hands-off"); });
@@ -2004,6 +1982,7 @@ function fxReviewCard(entry, itemStatus) {
     if (proposed === "hands-off" && doorFound) selected = "operator-merges";
     route = { proposed: proposed, selected: selected, options: options, words: ROUTE_WORDS };
   }
+  const hasPending = Object.keys(pending).length > 0;
   const stale = isText(entry.stale) ? entry.stale : null;
   return {
     id: id,
@@ -2030,7 +2009,7 @@ function fxReviewCard(entry, itemStatus) {
     mergeTarget: verdict === "merge" ? target : null,
     tooMany: tooVague ? texts(questions.tooMany) : [],
     actions: { accept: accept, route: routed, withoutGroom: routed && hasPending,
-               sendBack: true, remove: true, groomAgain: !!stale },
+               sendBack: !removeOnly, remove: true, groomAgain: !!stale && !removeOnly },
   };
 }
 // </fxReviewCard>
@@ -4513,6 +4492,16 @@ function fxReviewCardEl(card, blocked) {
   if (!card.proposes && !card.why && card.summary) {
     kids.push(h("p", { class: "fx-pre fx-summary" }, card.summary));
   }
+  // A merge's target as the page knows it: the operator's eye is the check that it is
+  // still the same work. One that is gone or closed withholds Accept.
+  const target = card.mergeTarget ? fxMergeTarget(card.mergeTarget, state.items) : null;
+  const offered = card.actions.accept && !(target && !target.open);
+  // What Accept does, in the server's words, above the changes it speaks of.
+  const says = offered ? card.acceptLine : null;
+  if (says) {
+    kids.push(h("div", { class: "fx-ask-head" }, "If you accept"));
+    kids.push(h("p", { class: "fx-pre fx-summary fx-accept-line" }, says));
+  }
   if (blocked) {
     kids.push(h("div", { class: "fx-subhead" }, "What the build asked"));
     kids.push(h("dl", { class: "fx-changes fx-blocked" },
@@ -4525,7 +4514,7 @@ function fxReviewCardEl(card, blocked) {
   }
   if (card.changes.length) {
     kids.push(h("div", { class: "fx-subhead" },
-      card.actions.accept ? "What Accept would write" : "What the factory suggests"));
+      says ? "What Accept would write" : "What the factory suggests"));
     kids.push(h("dl", { class: "fx-changes" }, card.changes.map(function (c) {
       return [h("dt", null, c.label), h("dd", { class: "fx-pre" }, c.text)];
     })));
@@ -4554,17 +4543,9 @@ function fxReviewCardEl(card, blocked) {
       card.tooMany.map(function (q) { return h("li", null, q); })));
   }
 
-  // A merge's target as the page knows it: the operator's eye is the check that it is
-  // still the same work. One that is gone or closed withholds Accept.
-  const target = card.mergeTarget ? fxMergeTarget(card.mergeTarget, state.items) : null;
   if (target) kids.push(h("div", { class: "fx-detail fx-pre fx-merge-target" }, target.text));
-  const offered = card.actions.accept && !(target && !target.open);
 
-  // What Accept does and what else to know, in the server's words, above the controls.
-  if (offered && card.acceptLine) {
-    kids.push(h("div", { class: "fx-ask-head" }, "If you accept"));
-    kids.push(h("p", { class: "fx-pre fx-summary fx-accept-line" }, card.acceptLine));
-  }
+  // What else to know, in the server's words, above the controls.
   card.notes.forEach(function (n) { kids.push(h("div", { class: "fx-detail fx-pre fx-card-note" }, n)); });
 
   // Accept, with the way it goes on and the "without the suggested changes" box.
@@ -4602,8 +4583,8 @@ function fxReviewCardEl(card, blocked) {
     accept.push(acceptBtn);
   }
 
-  const note = fxNoteField(card.id, "Note for sending " + card.id + " back");
-  const sendBack = h("button", { class: "btn small", type: "button", "data-action": "send-back",
+  const note = card.actions.sendBack ? fxNoteField(card.id, "Note for sending " + card.id + " back") : null;
+  const sendBack = !note ? null : h("button", { class: "btn small", type: "button", "data-action": "send-back",
     onClick: function () {
       const text = note.value.trim();
       if (!text || text.length > 500) {
@@ -4613,7 +4594,7 @@ function fxReviewCardEl(card, blocked) {
       }
       fxReview({ id: card.id, action: "send-back", since: card.since, note: text }, ui);
     } }, card.sendBackText);
-  ui.controls.push(note, sendBack);
+  if (note) ui.controls.push(note, sendBack);
 
   kids.push(h("div", { class: "fx-card-actions" }, accept));
   kids.push(h("div", { class: "fx-card-actions" }, note, sendBack, remove.el));
@@ -4798,10 +4779,7 @@ function fxPullRowEl(row) {
 function fxNeedsYouPanel(fx) {
   const board = fx.board || {};
   const reviewed = (board.decide || []).filter(function (it) { return fxReviewCard(it); });
-  const cards = reviewed.map(function (it) {
-    const item = (state.items || []).filter(function (x) { return x && x.id === it.id; })[0];
-    return fxReviewCardEl(fxReviewCard(it, item && item.status), fxBlockedCard(it));
-  });
+  const cards = reviewed.map(function (it) { return fxReviewCardEl(fxReviewCard(it), fxBlockedCard(it)); });
   // A pull request the factory takes the rest of the way is not the operator's:
   // the board says so at merge.
   const pulls = fxPullRows(fx.prs, fxBuildMode(fx), function (ask) { return fxAskLines(ask); })

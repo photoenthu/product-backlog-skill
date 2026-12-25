@@ -1363,7 +1363,8 @@ def _refused(item, reason, verdict, stale):
 
 def card(item, plan=None, stale=None):
     """The words of an item's review card, or None when its row has no
-    review record: {"headline", "proposes", "why", "accept", "notes"}.
+    review record: {"headline", "proposes", "why", "accept", "notes",
+    "offerAccept", "removeOnly"}.
 
     `headline` is code's, from the first of the card's reasons in
     CARD_ORDER. `proposes` and `why` are what the groom wrote, and only
@@ -1372,6 +1373,14 @@ def card(item, plan=None, stale=None):
     why. `notes`: the headlines of the other reasons, the flag a split or a
     repeat passes on (`plan`, what factory_intake.one_click_plan gave), why
     Accept is refused. `stale` is factory_intake.stale's answer for the row.
+
+    `offerAccept` and `removeOnly` are the card's buttons, which the tab only
+    reads. `offerAccept`: whether there is an Accept button, so where
+    `accept` is a sentence; where only the suggested name or description is
+    refused, since Accept without the suggested changes goes through; and
+    where no reason of the card is known to this release, since the server
+    then decides. `removeOnly`: the item is closed, and the server takes no
+    action on it but remove.
 
     Pure and cheap (the tab asks for it on every refresh); never raises,
     because a row can arrive with a pull. A repeat whose target has since
@@ -1413,10 +1422,14 @@ def card(item, plan=None, stale=None):
         notes.append(_said(CARD_NOTES[refused], marks))
     can = refused is None and not plan.get("refusal")
     accept = CARDS[reason]["accept"] if reason else None
+    # A rewrite alone is refused: the same button works without the changes.
+    without = refused == "changed-text" or (refused == "no-basis" and verdict in ("stands", "revise"))
+    offer = (refused != "closed" and not plan.get("refusal")
+             and (reason is None or without or (can and accept is not None)))
     return {"headline": _said(CARDS[reason]["headline"], marks) if reason else CARD_UNKNOWN,
             "proposes": kept.get("proposes"), "why": kept.get("why"),
             "accept": _said(accept, marks) if accept and can else None,
-            "notes": notes}
+            "notes": notes, "offerAccept": offer, "removeOnly": refused == "closed"}
 
 
 # ------------------------------------------------------------ the alerts ----

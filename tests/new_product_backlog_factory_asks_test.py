@@ -1486,7 +1486,11 @@ CARD_SAID = {
 
 
 class CardTest(unittest.TestCase):
-    KEYS = {"headline", "proposes", "why", "accept", "notes"}
+    KEYS = {"headline", "proposes", "why", "accept", "notes", "offerAccept", "removeOnly"}
+
+    def buttons(self, found, offer, only=False):
+        self.assertIs(found["offerAccept"], offer, found)
+        self.assertIs(found["removeOnly"], only, found)
 
     def sound(self, text):
         self.assertTrue(core.is_plain_line(text, asks.CARD_LINE_MAX), (len(text), text))
@@ -1525,6 +1529,11 @@ class CardTest(unittest.TestCase):
             found = asks.card(waiting(*reasons))
             self.assertEqual((found["headline"], found["accept"]),
                              ("This item needs your decision before the factory goes on.", None))
+            # The server decides what a later release's card may do.
+            self.buttons(found, True)
+        self.buttons(asks.card(waiting("new-reason", pending={})), True)
+        self.buttons(asks.card(waiting("new-reason", verdict="split"), REFUSED), False)
+        self.buttons(asks.card(dict(waiting("new-reason"), status="shipped")), False, True)
 
     def test_the_first_reason_in_the_order_is_the_headline_and_the_others_are_notes(self):
         for n, first in enumerate(asks.CARD_ORDER):
@@ -1575,6 +1584,7 @@ class CardTest(unittest.TestCase):
         for reason in ("groom-split", "groom-merge"):
             found = asks.card(waiting(reason), REFUSED)
             self.assertIsNone(found["accept"])
+            self.buttons(found, False)
             self.assertEqual(found["notes"], [
                 "BL-012 cannot be accepted this way: it was flagged as possibly hard to undo (the "
                 'word "publish" in the notes), and a flag on it cannot be passed on here. Send it '
@@ -1614,6 +1624,18 @@ class CardTest(unittest.TestCase):
                 found = asks.card(item, None, stale)
                 self.assertIsNone(found["accept"])
                 self.assertEqual(found["notes"][-1], note)
+                # Only a refused new name or description leaves a button.
+                self.buttons(found, "Accept it without the changes" in note)
+
+    def test_a_rewrite_with_no_record_of_what_was_read_keeps_its_button(self):
+        for verdict in ("stands", "revise"):
+            found = asks.card(waiting("groom-pending", groom={
+                "verdict": verdict, "pending": {"changes": {"name": "Other"}}}))
+            self.assertIsNone(found["accept"])
+            self.buttons(found, True)
+        found = asks.card(waiting("groom-split", groom={"verdict": "split",
+                                                        "pending": {"parts": PARTS}}))
+        self.buttons(found, False)
 
     def test_a_change_elsewhere_or_with_no_rewrite_refuses_nothing(self):
         for item, stale in ((waiting("groom-split"), "an adjacent item changed"),
@@ -1630,6 +1652,7 @@ class CardTest(unittest.TestCase):
                 with self.subTest(status=status, reason=reason):
                     found = asks.card(dict(waiting(reason), status=status), PASSED_ON)
                     self.assertIsNone(found["accept"])
+                    self.buttons(found, False, True)
                     self.assertEqual(found["notes"][-1],
                                      f"BL-012 is already marked {status} in the backlog, so there "
                                      "is nothing to accept. Remove it.")
@@ -1647,6 +1670,7 @@ class CardTest(unittest.TestCase):
                     found = asks.card(waiting(reason, verdict=verdict, pending=pending))
                     self.assertEqual(found["accept"] is not None,
                                      verdict in fits.get(reason, ("stands", "revise")))
+                    self.buttons(found, found["accept"] is not None)
 
     def test_names_are_compared_as_accept_compares_them(self):
         item = dict(waiting("groom-pending", pending={"changes": {"name": " Hand "}}),
@@ -1704,6 +1728,8 @@ class CardTest(unittest.TestCase):
                         found = asks.card(item, plan, value)
                         if found is not None:
                             self.assertEqual(set(found), self.KEYS)
+                            self.assertIs(type(found["offerAccept"]), bool)
+                            self.assertIs(type(found["removeOnly"]), bool)
                             for text in [found["headline"], *found["notes"]]:
                                 self.sound(text)
                             if found["accept"] is not None:

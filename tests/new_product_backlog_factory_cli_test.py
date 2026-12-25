@@ -2689,7 +2689,7 @@ class CardWordsTabTest(unittest.TestCase):
                 item["status"] = status
             entry = {"id": "BL-001", "name": "Export", "stageSince": "s", "stale": None,
                      "review": obj["review"], "groom": record, "triage": self.TRIAGE,
-                     "ask": factory_asks.card(item), "_status": status}
+                     "ask": factory_asks.card(item)}
             self.assertIsNone(entry["ask"]["accept"])
             out.append(entry)
         return out
@@ -2697,31 +2697,32 @@ class CardWordsTabTest(unittest.TestCase):
     @requires_node
     def test_the_card_shows_the_words_it_is_sent(self):
         entries = self.entries()
-        cards = run_tab(["fxReviewCard"], "fxReviewCard(c, c._status)", entries)
+        cards = run_tab(["fxReviewCard"], "fxReviewCard(c)", entries)
         for entry, card in zip(entries, cards):
             sent, reasons = entry["ask"], entry["review"]["reasons"]
             with self.subTest(reasons=reasons, headline=sent["headline"]):
                 self.assertEqual([card[k] for k in ("headline", "proposes", "why", "acceptLine", "notes")],
                                  [sent[k] for k in ("headline", "proposes", "why", "accept", "notes")])
-                # "If you accept" stands exactly where there is an Accept, but for a new
-                # name on an item that changed, or with no record of what was read:
-                # Accept still works without the changes. A closed item has none.
-                record = entry.get("groom") or {}
-                without = (not entry.get("_status") and record.get("verdict") == "revise"
-                           and "changes" in record["pending"]
-                           and (entry["stale"] == "the item changed" or not record.get("basis")))
-                self.assertEqual(card["actions"]["accept"], sent["accept"] is not None or without)
-                if without:
-                    self.assertIsNone(sent["accept"])
+                # The buttons are the server's: offerAccept and removeOnly.
+                self.assertEqual(card["actions"]["accept"], sent["offerAccept"])
+                self.assertEqual([card["actions"][k] for k in ("sendBack", "remove")],
+                                 [not sent["removeOnly"], True])
+                if sent["removeOnly"]:
+                    self.assertEqual([k for k, on in card["actions"].items() if on], ["remove"])
+                # A button with no "If you accept": only the changes cannot be applied.
+                if sent["offerAccept"] and sent["accept"] is None:
                     self.assertTrue(card["actions"]["withoutGroom"])
+        self.assertEqual({(c["ask"]["offerAccept"], c["ask"]["removeOnly"]) for c in entries},
+                         {(True, False), (False, False), (False, True)})
 
     @requires_node
-    def test_a_card_without_an_ask_still_has_its_controls(self):
+    def test_a_card_without_an_ask_offers_no_accept(self):
         for ask in (None, {}, "x", {"headline": 7, "notes": "n"}):
             entry = dict(self.entries()[0], ask=ask)
             card = run_tab(["fxReviewCard"], "fxReviewCard(c)", [entry])[0]
             self.assertEqual([card["headline"], card["acceptLine"], card["notes"]], [None, None, []])
-            self.assertTrue(card["actions"]["accept"])
+            self.assertEqual([card["actions"][k] for k in ("accept", "sendBack", "remove")],
+                             [False, True, True])
 
     def test_the_page_holds_none_of_the_sentences(self):
         html = re.sub(r'"\s*\+\s*"', "", EDITOR.read_text(encoding="utf-8"))
