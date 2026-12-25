@@ -189,7 +189,13 @@ while `stages.build.instructions` is `edit` (spec:
 `docs/superpowers/specs/2026-12-24-factory-instruction-files-design.md`, whose "Settled
 while planning" and "Settled while building" sections override its earlier text).
 It is the first part of sub-project 6 (instruction files a build may edit, in place of a
-docs stage). The rest of sub-project 6 remains, upkeep and oversight (the auditor) among it.
+docs stage). 0.20.0 makes a pull request a person decides open with a short ask (spec:
+`docs/superpowers/specs/2026-12-25-factory-asks-design.md`, Part 1, whose "Settled while
+planning" and "Settled while building" sections override its earlier text). It is the
+first half of sub-project 6's second part; Part 2 of that spec (the question before a
+build, the review card and the alerts) is planned as 0.21.0. Two parts remain after it: a
+wireframe review before a build that changes a screen, and upkeep and oversight (the
+auditor).
 
 - **A model is started in exactly one place:** the one `Popen` of `claude` is in
   `factory_runner.run`, and it has exactly two callers: the tick (`factory._run`) and
@@ -476,7 +482,8 @@ docs stage). The rest of sub-project 6 remains, upkeep and oversight (the audito
   record whose `why` holds `checks-failed` to 7 (`CHECKS_FAILED_SCHEMA_VERSION`), and a
   build record's `instructions` or a reviewed record's `notPlain` to 8
   (`INSTRUCTIONS_SCHEMA_VERSION`; neither is a record key of its own, so neither is in
-  `FACTORY_RECORD_KEYS` or `METHOD_BUILD_KEYS`), so an
+  `FACTORY_RECORD_KEYS` or `METHOD_BUILD_KEYS`), and a reviewed record's `ask` to 9
+  (`ASK_SCHEMA_VERSION`; not a record key of its own either), so an
   older plugin reports an unsupported version, not a damaged file. `validate` cuts
   `SCHEMA_VERSIONS` at each version's own index, never from the end: a new version adds
   its own check and leaves the older ones as they are.
@@ -1011,9 +1018,10 @@ docs stage). The rest of sub-project 6 remains, upkeep and oversight (the audito
   the plugin on a computer is upgraded together. The words name the checks:
   `failed_words` builds "a check failed on GitHub: <names>" from `pr.seen.failed`
   (`FAILED_SHOWN`, 3, names of at most `FAILED_NAME_SHOWN`, 50, characters, each through
-  `store.one_line`, a `;` made a `,`), `pulls` sends it in `whyWords`, and `pull_words`
-  is what `factory prs` and Telegram read, so the tab, the command line and Telegram say
-  one sentence; a test holds the longest to `factory_notify.REASON_MAX`. The operator's
+  `store.one_line`, a `;` made a `,`), and `pulls` sends it in `whyWords`, which the tab's
+  full detail and `factory prs --full` show (`pull_words`). What the operator reads first is
+  the ask's own point about it (`factory_asks`, "The ask" below), in the tab, on the command
+  line and in Telegram's alert for a failed check. The operator's
   send-back (`send_back`) is the way back to build when the code is at fault. Why: on
   2026-12-24 a factory pull request in nibmate (build mode `on`) failed its one check, a
   preview deploy, for a reason outside the code; `decide` answered `back`, a full rebuild
@@ -1099,7 +1107,8 @@ docs stage). The rest of sub-project 6 remains, upkeep and oversight (the audito
   `whyWords` come ready-made from `factory_merge.pulls`, so the tab never shows a button
   that always fails; the tab decides nothing. "Needs you" lists only the operator's pull
   requests. `backlog.REVIEW_WORDS` and the tab's `fxPullRows` say the same words
-  (`PullRequestWordingTest`). `factory leave` drops `pr` and deletes no branch and no pull
+  (`PullRequestWordingTest`), in `factory prs --full` and in the row's full detail.
+  `factory leave` drops `pr` and deletes no branch and no pull
   request (the next tick's sweep removes its work folder; a `pr-left` event names what was
   left on GitHub), and so do a hard delete (`rm`, the tab's delete: `removed_left`) and a
   discard (`close_finished`). The server's hard delete sends that sentence as `left`
@@ -1109,20 +1118,23 @@ docs stage). The rest of sub-project 6 remains, upkeep and oversight (the audito
   (`select.inFlight`) applies only while build is not `off`.
 - **Telegram says a pull request is the operator's once per state of the record**
   (`pr:<item>:<since>`: in build mode `report` once to push, once when open), with no
-  buttons; "is ready to merge" only for the reasons in `READY_REASONS` (mode, route,
-  class, door), else "is open and needs a look: <words>". A check that failed has a key
+  buttons and no reasons: "is ready for you to merge. Nothing needs checking.", or "is
+  waiting for you. N things to look at before you merge.", with N from
+  `asks.look_count` of the entry's ask (`_to_look_at`: at least 1 for a pull request taken
+  over or whose push was refused). One not pushed yet: "is built. N things to look at before
+  you push it.", or "is built and ready for you to push." A check that failed has a key
   of its own (`pr:<item>:<since>:checks-failed`, `_pr_key`, open records only), and its
-  alert names the checks. Why: a `why` that changes keeps the record's `since`, so with
+  alert is the ask's own title for it, which names the check.
+  Why: a `why` that changes keeps the record's `since`, so with
   one key a failed check was never said for a pull request already said to be ready (every
   one, in merge mode `report`). When the check no longer reads failed (a run started
   again and still pending counts) the first key is back, and the record's ordinary
-  message is said once more: "is ready to merge", or "needs a look" with a reason that
-  still stands. Another check's name on the same record is the same key. In the digest an
-  open pull request with any reason outside `READY_REASONS` (one that came later, or one
-  the record had from the start, such as `escalated`) is "pull request #N needs a look:
-  <words>", and the minimal digest counts those with a failed check apart ("N with a
-  failed check", by `_check_failed`, the alert's own test) and not under "to merge",
-  because an alert first seen in quiet hours is told only there. A standing merge fault
+  message is said once more. Another check's name on the same record is the same key. In
+  the digest an open pull request with something to look at is "pull request #N, 2 things
+  to look at", else "pull request #N to merge", and the minimal digest counts those with a
+  failed check apart ("N with a failed check", by `_check_failed`, the alert's own test)
+  and not under "to merge", because an alert first seen in quiet hours is told only there
+  (as a count: the digest names no check). A standing merge fault
   is one alert (`merge:<since>`).
 - **The digest is where a standing fault is told** (`_faults`): the merge step, commits, a
   stage set aside (`state.notNow`) and local `main` behind (while `git.sync` is on), after
@@ -1285,7 +1297,7 @@ docs stage). The rest of sub-project 6 remains, upkeep and oversight (the audito
   a surface is finished is the review's question ("Is it finished?", `unfinished`).
 - **In the mode `notes` a build never edits an instruction file; it leaves a note**
   (`docNotes`: a `CLAUDE.md` or `AGENTS.md` that exists at the base). The note reaches the
-  pull request ("For you to add"), the tab and `factory prs`, and gates nothing. In the
+  pull request ("For you to add"), the tab and `factory prs --full`, and gates nothing. In the
   mode `edit` a build may edit those two files itself (see "Instruction files (notes and
   edit)"), and a note is for what it may not write.
 - **A bad doc note is dropped, never the build** (`kept_doc_notes(result, root, base)`
@@ -1487,12 +1499,12 @@ docs stage). The rest of sub-project 6 remains, upkeep and oversight (the audito
   (`core.INSTRUCTIONS_SCHEMA_VERSION`). So a project in `notes`, and a build in `edit` that
   touched no instruction file, stay at the version they had.
 - **`pulls` sends the words ready-made** (`factory_merge.instruction_notes`: `instructions`,
-  `instructionWords`, `notPlain`, each `[]` for a row without them). `factory prs`, `factory
-  pr --open` and the tab's `fxPullRows` print one string per file and hold no format of
+  `instructionWords`, `notPlain`, each `[]` for a row without them). `factory prs --full`
+  and the tab's `fxPullRows` print one string per file and hold no format of
   their own; "not plain (" is the command line's wording, and a test ties the tab to it. The
   pull request's sections "Instruction files changed" and "Instruction lines to read" are
-  written only for a row that has them, so a body in `notes` equals 0.18.1's (`BODY_0_18_1`
-  in the merge test).
+  written only for a row that has them. They are inside the fold since 0.20.0, and what the
+  fold holds for a row in `notes` equals 0.19.0's text (`DETAIL_0_19_0` in the merge test).
 - **The digest reads the event, never a row.** `pr-merged` carries `instructions` (the
   files) whoever merged. `factory_notify._instructed` names only what the factory merged,
   over every factory merge of the item in the day (a later merge, the operator's too, hides
@@ -1515,9 +1527,12 @@ docs stage). The rest of sub-project 6 remains, upkeep and oversight (the audito
   prompt: `build` and `build_full` two, `review` five, each role one. `stages.filled(name,
   mode)` replaces the marks in order and refuses a count that differs, and
   `build.roles(model, mode)` fills the two role prompts. A test compares every filled
-  `notes` prompt with the copy of 0.18.1's prompt under `tests/fixtures/prompts_0_18_1/`.
-  Change a `notes` section and that test fails: it is the promise that a project in `notes`
-  sees no change.
+  `notes` prompt but the review's with the copy of 0.18.1's prompt under
+  `tests/fixtures/prompts_0_18_1/`. The review prompt gained the ask in 0.20.0, so its copy
+  is `tests/fixtures/prompts_notes/review.md`, written from this release, and a test holds
+  that its `notes` and `edit` fillings differ only at the `{instructions}` lines.
+  Change a `notes` section and those tests fail: they are the promise that a project in
+  `notes` reads nothing of the instruction edit.
 - **Two points the maintainer has not ruled on.** Open, both stated limits of the spec.
   First, an edit can still make an `@` mention live that the base's file already held, by
   changing other lines (a code fence's line, a comment's `<!--` or `-->`, a blank line or a
@@ -1555,9 +1570,76 @@ docs stage). The rest of sub-project 6 remains, upkeep and oversight (the audito
   is a model's judgement, and nothing checks that a line is true; a continued build loads
   its own earlier, unreviewed edit; the bounds are on the diff, so a build can replace 20
   lines with 20 others inside the bound; an unseen character already on a line refuses an
-  edit of that line; a note that holds an `@` is copied from the tab or `factory prs`, never
+  edit of that line; a note that holds an `@` is copied from the tab or `factory prs --full`, never
   from the pull request (`factory_merge.safe` puts a zero-width space after every `@`); an
   edit in a folder whose name is not a plain line cannot be named in `notPlain`.
+
+### The ask (a pull request a person decides from)
+
+- **Where things live.** `factory_asks.py` holds the concerns, the ready-made sentences
+  (`SENTENCES`, `STANDING`), what is kept of a review's ask (`kept`), what is shown
+  (`pull_ask`) and its lines in order (`lines`). It imports `core` and
+  `factory_store` only. The voice every such text is written in is
+  `factory_prompts/voice.md`, put into a prompt at its `{voice}` line by `stages.filled`
+  (`VOICE_MARK`). The review writes the ask (`review_next`, the reviewed record's `ask`);
+  `factory_merge.pulls` sends `pull_ask`'s answer as `ask`; `factory_merge.body`,
+  `backlog._ask_lines`, the tab's `fxAskLines` and `factory_notify` show it.
+- **The ask changes no decision.** `gates`, `would_merge`, `decide`, `_watched`,
+  `person_merges` and the routes do not read it, and nothing may start to. Why: it is a
+  model's words, and a sentence must never merge anything or hold it back.
+- **Kept part by part, never refused.** Whatever a review writes in `ask`,
+  `review_validate` gives no problem. `kept` drops each part that is not well-formed or is
+  about a concern not in force, cuts nothing to fit, and the `reviewed` event counts both
+  (`points`, `dropped`) and carries no word of it. Core is strict about what is stored, and
+  what `kept` returns always passes it. `REVIEW_SCHEMA` gives `ask` its shape and no limit
+  (inside it no `required`, `enum`, length, count or `additionalProperties`); the prompt
+  names the values and limits and a test ties it to `core.ASK_*`. Never put one into the
+  schema. Why: a passed review must not be thrown away, and paid for again, over the
+  length of a sentence, and the CLI enforces a limit it is given (measured, below).
+- **Every concern in force is named, whatever the review wrote.** `pull_ask` adds a
+  ready-made point for each concern no kept point is about, and for each reason that came
+  after the review (`LATE`). `always_look` holds the ones a model cannot make "good to
+  know". Why: the ask replaced the list of reasons, so a reason the review forgot would be
+  seen by nobody.
+- **A ready-made sentence is true of the row it is said about.** So the `door` facts carry
+  `edited` (a flag from the triage beside an allowed instruction edit does not say that the
+  change touches nothing the flag watches), and a failed check's reassuring text needs a
+  verification that passed. A pull request that is the operator's always says why: with
+  nothing to look at, `standing` is one of `STANDING`'s three sentences, else
+  `STANDING_NOTED`, else (a damaged row) `STANDING_UNNAMED`.
+- **A point is shown only while its concern is in force, and `pull_ask` cleans the stored
+  ask again.** A row can arrive with a pull, and a failed check can pass.
+- **One order, one set of words.** `asks.lines` gives `[kind, text]` pairs; the command
+  line indents them and GitHub's text takes its headings from them. `fxAskLines` is the
+  same rule written again for the page, and `AskLinesTabTest` runs both, through node, on
+  the same asks, the damaged ones included. Change both. The test is skipped without node.
+- **No factory word in a sentence the operator reads first** (`FACTORY_WORDS`: door, route,
+  hands-off, gate, hold, triage, groom, screen, stage, class). A test holds every ready-made
+  sentence to it. Nothing checks a model's sentences: the voice is asked for in the prompt.
+  A new sentence goes into `SENTENCES`, not into a surface.
+- **What was shown before is one step away, not gone.** The results, the reasons and the
+  notes are in the fold of GitHub's text, in the tab's closed detail and in `factory prs
+  --full`. The push, the link and the send-back stay outside the fold. `fxUI.details`
+  keeps an open detail open over the 30 second refresh.
+- **GitHub's text is as old as its last push**, so it leaves out the reasons that come
+  later (`factory_merge._ask`) and says "merge" though it is written before the push.
+- **Rows from before have no `ask` and need nothing.** `changed` is then the build's own
+  summary and every point is ready-made.
+- **What is measured and what is not.** Seen while building: the page in headless Chrome on
+  a temporary project (the ask, a closed detail, an open one kept over a refresh, a
+  hostile `<img` shown as text), and the isolation test's third walk, where a fake review's
+  ask with one bad part reaches the row and the text a fake `gh` is given. Measured on
+  2026-12-25 (Claude Code 2.1.327, two real runs on `haiku` in an empty folder): the CLI
+  accepts a result schema whose `ask` object has no `additionalProperties: false`, and an
+  extra key in it comes through; it enforces a `maxLength`: its structured-output tool
+  refused the answer, the model tried again, and the run ended `success` with
+  `structured_output` null, which would have cost the review. Not measured: a
+  real review writing an ask (how well it keeps to the voice, how many points are
+  dropped, whether `changed` is right about the change, whether writing it changes the
+  verdicts or the cost); the fold on GitHub; the new Telegram texts on the real service. Stated
+  limits: the review can understate a concern outside the always-a-look list; nothing
+  checks `changed` against the diff; a ready-made sentence is general; a check that failed
+  in quiet hours is named in the tab and by `factory prs`, and on Telegram only counted.
 
 ## `gitsync.py`: commit by explicit path, only ever
 

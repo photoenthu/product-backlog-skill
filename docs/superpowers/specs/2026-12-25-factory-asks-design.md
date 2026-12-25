@@ -631,8 +631,134 @@ building".
 
 ## Settled while planning
 
-(Written with each part's plan.)
+Part 1, written with its plan (`docs/superpowers/plans/2026-12-25-factory-asks.md`). Part 2
+gets its own list with its own plan.
+
+1. **The ask is built for every pull request at merge**, the ones the factory will merge
+   by itself included. Such a one has no `look` (if it had one it would not merge alone)
+   and no `standing`.
+2. **`standing`** is set only when `look` is empty and the pull-request record's `why`
+   holds one of `mode`, `route`, `class`: the sentence of the first of the three, in that
+   order.
+3. **A reviewer's `know` point about an always-a-look concern is shown under "Before you
+   merge"** as it was written (its `text` may be empty). Nothing rewrites a model's
+   sentence.
+4. **A reviewer's point about a concern that is no longer in force is not shown.** It
+   stays on the row.
+5. **`changed` without a review's:** the build's `summary` as one plain line, cut to whole
+   sentences (a sentence ends at ". ", "! " or "? " or at the end) that fit
+   `ASK_CHANGED_MAX`; when the first sentence alone is longer, its first
+   `ASK_CHANGED_MAX - 3` characters cut back to a whole word, then "...". `changedBy` is
+   `build`. With no summary: "The build gave no summary.", `changedBy` `code`.
+6. **The review prompt's pin moves.** `tests/fixtures/prompts_0_18_1/review.md` is deleted and
+   `tests/fixtures/prompts_notes/review.md` is written from this release's review prompt
+   filled in the mode `notes`. The tests that compared the review prompt with the 0.18.1
+   copy compare with the new file; their promise is what it was for: in `notes` the review
+   prompt holds no text of the instruction edit (the test also checks that the filled
+   `notes` prompt holds none of `instructionEdits`' edit-mode sentences, by comparing with
+   the `edit` filling: the two differ exactly at the `{instructions}` parts). The other
+   four pinned prompts stay in `prompts_0_18_1` and stay equal.
+7. **`detail` counts:** `choices` is the number of `build.choices`, `decisions` of the
+   row's `decisions`, `assumptions` of its `assumptions`, `leftOut` the number of
+   `build.followUps` plus the build's surfaces whose status is `left-out` (what
+   `factory_merge.notes` calls `leftOut`). Each counts only well-formed entries, as
+   `factory_merge.body` reads them.
+8. **A door's `why` in a sentence.** The door check writes `matched` as a short phrase
+   (`word "publish" in the notes`, `path api/shared/auth.js`: read
+   `factory_doors.py` for the exact forms). The ready-made title is "It was flagged as
+   possibly hard to undo because of the {why}." and, with no `why`, "It was flagged as
+   possibly hard to undo." The in-the-change text is "The change touches the {why}."
+   and, with none, "The change itself matched that flag."
+9. **The command line's indent.** Under a pull request's first line: `changed` as
+   `    What changed: <text>`; a `head` as `    <text>:`; a `point` as `      <text>`; a
+   `more` as `         <text>`; a `know` and an `after` as `      - <text>`; `standing`
+   and `detail` as `    <text>`. Without `--full` the detail line ends
+   ` (more: factory prs <path> --full)`, with the path through `shlex.quote`.
+10. **The first line of `factory prs`** keeps the id, the name, the number or "not
+    pushed", and who merges ("you merge it", "the factory merges it", "the factory merges
+    it after you push it (...)"), without the joined reasons and without the results
+    (verification, review): those move to `--full`, on a line `results: <today's words>`.
+    `PullRequestWordingTest` keeps tying those words to the tab's detail.
+11. **Telegram.** `n` things: "1 thing to look at" for one. The four sentences are the
+    spec's. The message's key and when it is said are unchanged; only the text changes.
+    `READY_REASONS` goes: it chose the old words and nothing else. `detail: minimal`
+    texts are unchanged.
+12. **The digest.** A pull request with `look_count` above 0 is "<id>: pull request #N,
+    {n} things to look at" ("1 thing"); with 0, "<id>: pull request #N to merge". The
+    lines for one waiting to be pushed keep their form with the same count wording. The
+    minimal digest's counts are unchanged.
+13. **In the pull request's text** the standing sentence is a paragraph of its own after
+    the "Good to know" and "After merging" sections, directly before the fold (where
+    `asks.lines` puts it); `LINE_STARTS` gains "Nothing here needs checking" (no full stop). The summary of the
+    fold is "Full detail: ..." as `lines` gives it, or "Full detail" when every count is
+    0. The fold is always written.
+14. **The cut.** A text longer than `BODY_MAX` is cut inside the fold, at the end of a
+    line, with `BODY_CUT` (which now names `factory prs` with `--full`), and the closing
+    `</details>` and the last line are always written.
+15. **The tab's detail** holds what the row shows today (the results, the reasons in
+    today's words after "Why the factory does not merge this itself: ", every note
+    line), inside one closed `details` element whose summary is the ask's detail line
+    (or "Full detail"). The push, send-back and link controls stay outside it.
+16. **`factory_asks` checks a plain line itself** (`_plain(text, most) -> bool`: a string,
+    not empty after strip, no line break, no control or format character, no lone
+    surrogate, within `most`), with the same answers as `stages.plain_line_problem` on
+    the cases of a test the two share.
+17. **`reviewed.ask` on a `changes`** is never stored, and core refuses none there (core
+    does not tie `ask` to the verdict: a row can arrive with a pull).
+18. **Nothing is said in an event but the two counts** (`points`, `dropped`). The ask's
+    words are on the row.
+19. **A flag on the item beside an instruction edit nobody cleared is a thing to look
+    at**, though the flag alone would be good to know.
+20. **A pull request that was changed outside the factory, or whose push was refused, says
+    at least "1 thing to look at" on Telegram and in the digest**, whatever its ask counts.
+21. **The digest names no failed check**, only how many things there are to look at. A
+    check that failed in quiet hours is named in the tab and by `factory prs`, and on
+    Telegram only counted.
+22. **An opened detail stays open** when the tab draws itself again (every 30 seconds).
 
 ## Settled while building
 
-(Written as each part is built.)
+Part 1 (0.20.0). These override the text above them.
+
+1. **A flag set earlier never denies an instruction edit.** When the item was flagged
+   before the build and the build then edited an instruction file it was allowed to edit,
+   the point says "The finished change matched no such flag itself. It does edit {files},
+   which this project lets a build do." The table's sentence ("touches none of the files
+   that flag watches") was untrue for such a change. The concern's facts name the files
+   (`edited`).
+2. **A ready-made title or text is within its limit for any row.** What goes into it is
+   bounded, a count above 999,999 is written "many", and a last guard cuts to a whole word
+   and "...". "Nothing is cut to fit" is the rule for a model's text, not for code's own.
+3. **The reassuring text about a failed check** ("The factory's own checks passed ...") is
+   used only when verification is known to have passed.
+4. **What the reviewer missed** reads "What it missed: {what}. Read those parts yourself
+   before you {verb}."
+5. **A pull request that is the operator's always says why.** With nothing to look at and
+   none of the three settings among its reasons, the closing sentence is "Nothing here
+   needs checking. The factory leaves this one to you because of what is noted above."
+   With nothing noted either (a damaged row) it is "Nothing here needs checking as far as
+   the factory can tell. It still leaves this one to you, so read the change before you
+   {verb}."
+6. **The review's result schema gives the ask its shape and no limit:** nothing inside
+   `ask` is required, no value is listed, and no length, count or other key is refused.
+   The prompt names the values and the limits, and code enforces them on the result. Why:
+   a limit in the schema can cost the whole review (item 8), and a long sentence must not.
+7. **On GitHub the ask always says "merge"**, because the text is written while the row
+   still says the branch is not pushed. An ask is not stored on a row with no room for it
+   (4 KiB below the row's limit); its parts count as dropped and the review stands. A text
+   made safe for GitHub may take twice its own limit, because it is cut after it is
+   escaped.
+8. **Measured on 2026-12-25** (Claude Code 2.1.327, two real runs on `haiku` in an empty
+   folder, about half a cent). A result schema whose `ask` object does not forbid other
+   keys is accepted, and an extra key in a point comes through. A `maxLength` is enforced
+   by the CLI: its structured-output tool refused the answer, the model tried again, and
+   the run ended as a success with no structured result.
+9. **On GitHub the closing sentence stands last**, directly before the fold, where the tab
+   and the command line have it too.
+10. **The review prompt says how to write the ask more exactly.** A large change has three
+    cases (over a limit; a binary file within the limits; a number that is not known), and
+    only the first is called large. A point is shown as its two fields, with one worked
+    example. When the points would pass ten, the reviewer's own are left out first; then the
+    order is the concerns it was handed, `escalated`, `unfinished`, `not-plain`. A flag
+    that came over in a merge is said as carried over. The voice asks for a headline and one
+    or two sentences in all.
