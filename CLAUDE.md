@@ -69,8 +69,9 @@ commit goes through. Run the tests, read the result, then commit.
   `#decisions`). The other pure helpers with sentinels (`prioritizePrompt`,
   `proposalDecisions`, `projectedDistribution`, `factoryHealth` and the Factory tab's `fx*`
   helpers, the Decisions tab's `dx*` helpers) follow the same self-contained rule as
-  `applyFilters()` and are extracted by `editor_prompts.test.mjs`. `dxCards` repeats
-  `dxDeadlineText`'s logic on purpose (a test keeps the two equal): change both.
+  `applyFilters()` and are extracted by `editor_prompts.test.mjs`. A helper that
+  needs another is handed it (`dxCards` takes `dxDeadlineText` and `dxAskLines` as
+  arguments), never a copy of it.
 - All DOM is built via `createElement`/`textContent` (the `h()` helper). Never `innerHTML`
   with item text. Style is ES5-flavoured: `function () {}` not arrows, 2-space indent.
 
@@ -191,9 +192,9 @@ while planning" and "Settled while building" sections override its earlier text)
 It is the first part of sub-project 6 (instruction files a build may edit, in place of a
 docs stage). 0.20.0 makes a pull request a person decides open with a short ask (spec:
 `docs/superpowers/specs/2026-12-25-factory-asks-design.md`, Part 1, whose "Settled while
-planning" and "Settled while building" sections override its earlier text). It is the
-first half of sub-project 6's second part; Part 2 of that spec (the question before a
-build, the review card and the alerts) is planned as 0.21.0. Two parts remain after it: a
+planning" and "Settled while building" sections override its earlier text). 0.21.0
+does the same for the question before a build, the review card and the alerts (Part 2 of that
+spec, with its own lists in the same two sections). Two parts of sub-project 6 remain: a
 wireframe review before a build that changes a screen, and upkeep and oversight (the
 auditor).
 
@@ -351,8 +352,8 @@ auditor).
   `factory resume`, which also clears a kind nothing knows (a hand edit nothing else would end)
   and a probe hold raised on a model (`held_model`), whose model may never answer its probe.
   `model` is a model that does not exist (`model_not_found` on the assistant line, or HTTP 404
-  with `not_found_error`): it names the model and the stage that uses it (`hold_summary` says
-  to fix that stage's model, then resume), and it is never an attempt. No probe ends it,
+  with `not_found_error`): it names the model (`hold_summary` says
+  to choose another model in the settings, then resume), and it is never an attempt. No probe ends it,
   because the probe cannot fix a config. `unverified` has a second cause besides the `init`
   line: a full build whose stream shows a task line nobody measured, which the runner also
   ends at once, or whose finished run's totals count a sub-agent no line showed (its detail
@@ -396,11 +397,13 @@ auditor).
   probe (a refused model, an outage on it, its limit) stops the whole factory until that
   model answers or the operator acts. `factory resume` ends any hold on a model and drops
   its item's count, but alone it only retries: the same item raises the same hold again. So
-  status, the tab and `doctor` (`hold_summary`, `factoryHealth`) name the model, the item
-  and its stage, and give the exit as `factory leave <id>` (or a change of the stage's
-  model), then `factory resume`. Nothing is charged to an item for it. Do not charge an item
-  on the strength of a probe on another model: two review rounds showed how that charges an
-  outage or a repaired login to a good item. The remedy is scoping the hold to its model,
+  status, the tab and `doctor` say one sentence (`hold_summary`, which is `asks.alert`)
+  that names the item and the model, says that `factory resume` tries again now, and only
+  then gives the way past an item that alone keeps causing it: `factory leave <id>` first, or
+  another model for it. That order is on purpose: the cause may be the whole account.
+  Nothing is charged to an item for it. Do not charge an item on the strength of a probe on
+  another model: two review rounds showed how that charges an outage or a repaired login to
+  a good item. The remedy is scoping the hold to its model,
   moved to sub-project 6 (front-half decision 10: every stage defaults to `opus`, so
   scoping would change nothing yet).
 - **A probe proves only the model it ran on.** A hold records the item run that raised it
@@ -482,8 +485,10 @@ auditor).
   record whose `why` holds `checks-failed` to 7 (`CHECKS_FAILED_SCHEMA_VERSION`), and a
   build record's `instructions` or a reviewed record's `notPlain` to 8
   (`INSTRUCTIONS_SCHEMA_VERSION`; neither is a record key of its own, so neither is in
-  `FACTORY_RECORD_KEYS` or `METHOD_BUILD_KEYS`), and a reviewed record's `ask` to 9
-  (`ASK_SCHEMA_VERSION`; not a record key of its own either), so an
+  `FACTORY_RECORD_KEYS` or `METHOD_BUILD_KEYS`), a reviewed record's `ask` to 9
+  (`ASK_SCHEMA_VERSION`; not a record key of its own either), and a `detail`, `says` or
+  `notice` on an entry, a decision or an assumption, or a groom record's `ask`, to 10
+  (`PLAIN_SCHEMA_VERSION`; none is a record key of its own), so an
   older plugin reports an unsupported version, not a damaged file. `validate` cuts
   `SCHEMA_VERSIONS` at each version's own index, never from the end: a new version adds
   its own check and leaves the older ones as they are.
@@ -576,7 +581,8 @@ auditor).
   `factory clear-door` only when today's check finds no door (it refuses otherwise). The card,
   the event and the result name one door, the recorded one first; `factory.status` sends it
   with `oneClickDoorCarried` and the refusal as `oneClickDoorNote`, from the accept's own plan,
-  and the tab withholds Accept on it. A merge also writes the door onto a target's triage
+  and the tab withholds Accept on it (the card's own note is `asks.CARD_NOTES`'; the refusal
+  is the command line's). A merge also writes the door onto a target's triage
   record that holds none (`_door_onto`, `matched` saying where it came from), because the
   merge gate reads the records, not the notes: a target at merge gets the `door` reason at the
   next view. Why: the notes are the one text the door check reads on a row with no `factory`
@@ -745,8 +751,8 @@ auditor).
   "replaced". Why: the old message kept its promise of a default that would never come.
 - **A decision whose suggested precedent the screen doubts has no default**
   (`decisions.doubted`, `deadline: null`). The notifier and the tab say
-  `factory_notify.DEADLINE_TEXTS["doubted"]`, and the wording test ties every
-  `DEADLINE_TEXTS` sentence to `dxDeadlineText`. Add a sentence on both sides at once.
+  `factory_notify.DEADLINE_TEXTS["doubted"]` (six of `asks.WAITS`), and the wording test ties
+  every `DEADLINE_TEXTS` sentence to `dxDeadlineText`. Add a sentence on both sides at once.
 - **The sender always plans the settled edit.** `factory_notify.plan` closes an entry
   without an edit only when it has no `messageId`; the reader's own edit is the fast first
   version, and a 400 "not modified" counts as done. Why: when the reader's edit failed the
@@ -767,7 +773,8 @@ auditor).
   machine's: the tab's health detail, `factory status`'s `stop:` line and `fxResumeNotice`
   read it and `resume.everywhere`.
 - **What the command line prints from the backlog or the precedents file goes through
-  `backlog._shown`** (`store.one_line`, 1000 characters). Why: core accepts control
+  `backlog._shown`** (`store.one_line`, 1000 characters, or no cut for the lines of a
+  decision under `--full`). Why: core accepts control
   characters in a name, and both files can arrive with a pull, so a raw print could move the
   cursor or forge a line.
 - **Tried against the real Telegram service in part.** 0.16.0 shipped on facts from
@@ -1141,7 +1148,7 @@ auditor).
   the hold and inside the same cut, fixed sentences only in minimal. An alert first seen in
   quiet hours is marked as said (`MARKED_AFTER_QUIET`), so a new standing fault needs both.
   Doctor notes a stage set aside (`not now`). No alert is added for either. A set-aside
-  reason no prepare gave for `NOT_NOW_STALE_TICKS` intervals adds "not checked since
+  reason no prepare gave for `NOT_NOW_STALE_TICKS` intervals adds "Not checked since
   <seen>" in the full digest, judged by `factory._unchecked` against the state's own
   `lastTick` (the digest reads no clock). Why: a build set aside every tick was silent on
   Telegram and on doctor.
@@ -1244,8 +1251,8 @@ auditor).
   (`claude_code_version`, else "unknown"), and it ends at the remedy (set the build
   levels' `method` to `direct` or upgrade the plugin), because `hold_summary` adds the
   "run factory resume" itself. A type shown in it is cut inside its quotes
-  (`SHOWN_MAX`), and a test holds every such detail to the 200 characters Telegram keeps
-  (`factory_notify.REASON_MAX`). It reaches status, doctor, the tab and Telegram as any
+  (`SHOWN_MAX`), and a test holds every such detail to 200 characters
+  (`factory_notify.REASON_MAX`), which the alert's sentence (`asks.ALERT_MAX`) shows whole. It reaches status, doctor, the tab and Telegram as any
   hold's detail does; no display code knows it. A direct build never gets it. Why: a CLI
   change must not be charged to every item at a full build's price. Stated limit: an
   operator hold is not counted by `HELD_LIMIT`, so `factory resume` without a change
@@ -1581,7 +1588,7 @@ auditor).
   (`pull_ask`) and its lines in order (`lines`). It imports `core` and
   `factory_store` only. The voice every such text is written in is
   `factory_prompts/voice.md`, put into a prompt at its `{voice}` line by `stages.filled`
-  (`VOICE_MARK`). The review writes the ask (`review_next`, the reviewed record's `ask`);
+  or `stages.voiced` (`VOICE_MARK`). The review writes the ask (`review_next`, the reviewed record's `ask`);
   `factory_merge.pulls` sends `pull_ask`'s answer as `ask`; `factory_merge.body`,
   `backlog._ask_lines`, the tab's `fxAskLines` and `factory_notify` show it.
 - **The ask changes no decision.** `gates`, `would_merge`, `decide`, `_watched`,
@@ -1670,6 +1677,137 @@ auditor).
   concern that comes later is said in the digest (as a count), the tab and `factory prs`; a
   local record in build mode `on` can read "before you push" for one tick, while the tick
   pushes it.
+
+### Questions, review cards and alerts in plain words
+
+- **Where things live.** `factory_asks.py` owns these words too: why a decision waits
+  (`WAITS`, `waits`), the decision card and its lines (`decision_card`, `decision_lines`), the
+  review card (`CARDS`, `CARD_ORDER`, `CARD_NOTES`, `card`), the alerts (`ALERTS`,
+  `STAGE_WORDS`, `alert`, `standing`) and what a review was not shown (`WITHHELD_WORDS`). It
+  still imports `core` and `factory_store` only, runs no git, opens no file and never raises on
+  a row. The questions run and the groom write in the voice (`{voice}`, `stages.voiced`); the
+  screen does not, and still writes nothing an operator reads.
+- **The words change no decision.** No gate, route, stage, deadline rule, cap or Accept reads
+  `detail`, `says`, `notice` or `groom.ask`, with one exception, the next bullet.
+- **The door check reads `detail` beside the question** (`factory_decisions._door`). A
+  `detail` that is left out is matched against the door words first, and a match makes its
+  entry `irreversible` (`_stored_entries`): its decision is one-way, and an entry the screen
+  would have assumed becomes a question. It can only find more doors. Why: a question without
+  code names no longer holds the word that would have flagged it, and no plainer wording may
+  take a door away.
+- **Kept part by part, never refused.** `questions_validate` and `groom_validate` report no
+  problem for the new fields, whatever they hold. `asks.kept_entry` and `asks.kept_groom` leave
+  out what is not well-formed before the row is written, cut nothing, and the
+  `questions-listed` and `groomed` events count it (`dropped`). The result schemas give the
+  fields a type and no limit (see "The ask" for what the CLI does with a limit). Core is strict
+  about what is stored. A row too full for them loses every `detail`, and if that is not
+  enough every `says` and `notice`: `_fits` keeps `DETAIL_ROOM` (4 KiB) free for what the
+  screen adds, and `_kept_ask` leaves out a groom's `ask` that would leave less than
+  `ASK_ROOM` (4 KiB) of the row's bound. Why: a run that
+  passes without the three must not fail for them.
+- **`detail` travels with the answer.** It is on the decision or the assumption, at the end of
+  its line in the brief (` Detail: ...`, inside the factory block, so no hash moves), in the
+  build's and the review's input (`decisions.given`, which never holds `says` or `notice`),
+  and on a line `Detail: ...` of its own in the pull request's fold, so a section there can
+  hold more lines than the ask counts. A question and its answer are joined by
+  `asks.joined` (no colon after a question mark). When the screen answered with another
+  option than the recommended one, the assumption keeps its `detail` and not its `says` and
+  `notice`: they describe the option that was not taken. A disputed
+  assumption's `detail` goes onto the decision it becomes; `says` and `notice` do not.
+  `factory_precedents` keeps the question and the answer only.
+- **An assumption nobody sorted is with the engineering choices, never hidden.** Only one with
+  `notice` `user` and a `says` is in "What users will notice". The count is always shown, and
+  the tab's fold and `--full` list every one with the number `--assumption` takes.
+- **A review card's headline is code's.** The groom's `proposes` and `why` stand under it, and
+  only when the headline's reason is the groom's. Why: Accept acts on the verdict, not on a
+  model's sentence. Each "If you accept" sentence is what `intake._accept` does for that card:
+  change one and read the other. A reason that is not a verdict's own (`groom-report`,
+  `groom-pending`, every `triage-` one) goes with `stands` and `revise` only; under another
+  verdict there is nothing to accept, because Accept would end the item its sentence says
+  goes on.
+- **The server says which buttons a review card has.** `asks.card` sends two bools beside
+  the words. `offerAccept` is true when `accept` is a sentence; when Accept goes through only
+  "Without the suggested changes" (a new name or description on an item that changed since,
+  or on a groom record with no basis), where `accept` is null and a note says why; and when
+  none of the card's reasons is known to this release, since the server then decides. It is
+  false in every case for a closed item and for a split or repeat whose flag cannot be
+  passed on.
+  `removeOnly` is true for an item already shipped or discarded: no Accept, no "Send back",
+  no "Look at it again". `fxReviewCard` reads only those two for a card's buttons and holds
+  no list of its own (`CardWordsTabTest`); without a boolean `offerAccept` (an older server)
+  it falls back to `accept` being a sentence. The one check the page adds is about another
+  item: a repeat whose target is gone or closed has no Accept (`fxMergeTarget`). Why: the
+  page's item list is not reloaded by the 30 second refresh, so an item shipped from the
+  command line kept a live Accept beside "there is nothing to accept".
+- **"If you accept" and its sentence stand above the changes**, right after the headline and
+  the groom's two sentences, before the evidence and the scores: the sentence says "The
+  changes below". The list of changes is headed "What the factory suggests" when no such
+  sentence is shown.
+- **One function picks why a decision waits** (`decisions.waits_text`), by the rules of the
+  step that settles it at its deadline, and `asks.WAITS` holds the sentences: Telegram's
+  `DEADLINE_TEXTS` is six of them. A cause is named only when the row's flag is the one the
+  decision names. It runs no door check on the item's text, because the status asks it on
+  every refresh of the tab; `factory decisions` runs that check itself (`_decision_card`), as
+  it did before. Never promise a default there that `_default_due` or `_takes_defaults` refuses.
+  Stated limit: Telegram's `deadline_text` sees the decision and not the row, so after a merge
+  gave an item a flag its message names the old deadline until the next tick closes the
+  decision and replaces the message. No default is applied meanwhile.
+- **The card is on every board entry with an open decision or an assumption
+  (`questionsAsk`), but it is shown whole only at decide and build.** Elsewhere the tab shows
+  the headline and the open decisions, and no assumptions, since nothing goes ahead on them
+  there. The headline is sent and has two forms (`asks._open_headline`): "... needs your
+  answer before this can be built" at decide only, since a build waits for no answer, and
+  "... on this item is still open" anywhere else. An assumption's `index` counts from 0 in
+  the stored list; the command line prints and `--assumption` takes `index + 1`.
+- **An alert is a sentence and a key, and only the sentence is new.** `asks.standing` lists
+  every standing state of a status, and `factory.status` sends it as `alerts`; Telegram's keys,
+  what it sends and when are as before. A state of the moment (idle, running, a blackout
+  window, waiting for budget, a launcher that is not ticking) is not in `ALERTS`: it depends on
+  a clock and keeps its own line. A new standing state goes into `ALERTS`, not into a surface.
+  A time in a sentence is in UTC and says so. `hold_facts` is how a hold becomes the facts of
+  its sentence. No surface shows the detail of a `limit`, `api-billing` or `overage` hold or the
+  `check` of a stage set aside any more (the state and the events hold them), and
+  `hold_summary` takes `cfg` only because its callers pass it. The digest has one short line
+  per parked item, not the sentence. A pause's clauses (`ALERT_CLAUSES`) say how to try again
+  before how to leave an item or a job out. `main-behind` says "may be behind" when nothing
+  was counted (the record's `by` is None: another branch is checked out).
+- **A sentence that says a time has passed is never sent as true.** Such a line of the card
+  carries `clock`, and the tab words it itself (`dxDeadlineText`) and again as time goes by;
+  every other line is shown as sent. Why: the page stays open after the deadline.
+- **Some facts of the row stand beside the card's lines.** `factory decisions` adds a
+  decision's id and an assumption's number, because `factory decide` takes them. It and
+  the tab both add the earlier answer that would settle a decision and where an assumption
+  comes from, in the same words (`SuggestedLineTabTest`).
+- **`backlog._shown(value, None)` is no cut, not no cleaning.** `--full` prints the lines of
+  decisions and assumptions so. Every other text keeps `SHOWN_MAX`.
+- **Telegram sends a decision's context at the detail `full` only**, before the question, and
+  leaves it out first when the message is too long. It never sends `detail`.
+  `decisions.digest` holds neither, so an upgrade sends nothing again. Keep it so.
+- **The tests that tie the surfaces run the page's code** through node (`support.run_tab`,
+  skipped without node): `DecisionLinesTabTest` (`dxAskLines` and `decision_lines`),
+  `SuggestedLineTabTest`, `DeadlineWordingTest` (`dxDeadlineText`, `deadline_text` and
+  `waits_text`), `CardWordsTabTest` (the page holds no sentence of `CARDS` and shows what it is
+  sent) and `AlertsTabTest`. Change both sides in one commit; never loosen the test.
+- **No factory word in a template** (`FACTORY_WORDS`, one tuple, one test). What a record fills
+  in (a hold's detail, a parked reason, a door's `matched`) is shown as it is, bounded. Stated
+  limit: such a text can hold a factory word or a tool's own error text. A few labels of the
+  tab keep theirs too (the stage names on the board, the settled lines "accepted, route ...").
+  The note the button "Look at it again" sends still starts "Groom again: ", because it is
+  the next groom's input and not an operator's text. The three choices of a card and the Ready
+  table's words are the same (a node test).
+- **What is measured and what is not.** Seen while building: the Decisions tab, review
+  cards (one whose item was shipped while the tab was open) and the health area in headless Chrome on a temporary project (closed parts, one kept
+  open over a redraw, a hostile `<img` shown as text), and the isolation test's walk, where a
+  fake groom's and a fake questions run's words, one bad part in each, reach the row, the
+  brief, the cards and the build's input. Not measured: a real run writing them (how well it
+  keeps to the voice, how much is dropped, whether `notice` is right), whether a plainer
+  question changes how often a decision gets a door or how well a build follows the answer,
+  and the new texts on the real Telegram service. Stated limits: nothing checks that a question
+  and its `detail` say the same. The review card cannot see a suggested dependency that now
+  makes a cycle or names an item since removed, a `done` commit no longer on the branch, a
+  split part that is empty outside a planted brief, or a suggestion equal to the row's text
+  only once the factory's brief block is left out. Accept refuses the first three clearly and
+  writes nothing; in the last the card says the item changed although Accept would go through.
 
 ## `gitsync.py`: commit by explicit path, only ever
 

@@ -639,8 +639,8 @@ building".
 
 ## Settled while planning
 
-Part 1, written with its plan (`docs/superpowers/plans/2026-12-25-factory-asks.md`). Part 2
-gets its own list with its own plan.
+Part 1, written with its plan (`docs/superpowers/plans/2026-12-25-factory-asks.md`). Part 2's
+list follows it.
 
 1. **The ask is built for every pull request at merge**, the ones the factory will merge
    by itself included. Such a one has no `look` (if it had one it would not merge alone)
@@ -724,6 +724,376 @@ gets its own list with its own plan.
     check that failed in quiet hours is named in the tab and by `factory prs`, and on
     Telegram only counted.
 22. **An opened detail stays open** when the tab draws itself again (every 30 seconds).
+
+### Part 2 (0.21.0)
+
+Part 2, written with its plan (`docs/superpowers/plans/2026-12-25-factory-asks-part-2.md`).
+These decide what the spec's Part 2 leaves open, and override it where they differ.
+
+1. **No validator requires a new field.** `detail`, `says`, `notice` and the groom's `ask`
+   are in the result schemas as bare types. `questions_validate` and `groom_validate`
+   report no problem for them, whatever they hold. `asks.kept_entry` and `asks.kept_groom`
+   leave out what is not well-formed before the row is written, and core stays strict
+   about what is stored. The `questions-listed` and `groomed` events count what was left
+   out (`dropped`, only when it is above 0). Why: a questions run or a groom that passes
+   today must still pass, and the CLI enforces a limit it is given (measured on
+   2026-12-25).
+2. **A `detail` that is left out is still read for a door word.** `questions_next`
+   matches the raw string against the door list first, and a match sets the stored
+   entry's `irreversible` to true. That also turns an entry the screen would have assumed
+   into a question. It is stricter, never looser, and happens only when a `detail` is left
+   out. Why: nothing a model wrote may take a door away, and leaving out the one text that
+   named it would.
+3. **The run is asked for `says` and `notice` on every entry**, since code or the screen
+   can turn any entry into an assumption. They are read wherever an assumption is made.
+   The prompt asks for the voice in `answer` too. Why: the operator reads the `answer` in
+   every assumption that has no `says`.
+4. **An assumption without a `notice`, or with `notice` `user` and no `says`, is counted
+   with the engineering choices.** Nothing is hidden: the count is shown, and the tab's
+   fold and `--full` list every one. One with no `says` is shown as its question and its
+   answer (`asks.joined`). The two lists are headed "What users will notice ({n})" and
+   "Engineering choices ({n})".
+5. **The screen changes in its prompt only.** `screen.md` names the three fields as data
+   and says to read `detail` for the exact meaning when it compares a question with a
+   precedent. It gets no `{voice}` line and writes nothing an operator reads.
+6. **`detail` in the brief** is the end of the record's own line: ` Detail: <detail>`.
+   A record without one gives today's line exactly, and no hash moves.
+7. **The build's prompts do not change.** `build.md`, `build_full.md` and the build
+   agents' prompts stay pinned to `tests/fixtures/prompts_0_18_1/`. The build gets
+   `detail` as a key of its input and in the brief's lines. `review.md` names it. One
+   function (`decisions.given`) makes what the build and the review are given, and it never
+   holds `says` or `notice`.
+8. **In the pull request's detail** a decision or an assumption with a `detail` has one
+   more line under it, `Detail: <detail>`. Each line there is a bullet, and a bare text
+   would read as one more decision. The ask's counts count records, so a section can hold
+   more lines than its count. A question that ends with a question mark is joined to its
+   answer by one space and no colon (`asks.joined`), on GitHub, in the tab's detail and in
+   `--full`. The choices the build made are joined the same way.
+9. **Why a decision waits** is one of these sentences (`asks.WAITS`), chosen by one
+   function in Python (`decisions.waits_text`), with the tab's `dxDeadlineText` beside it
+   under the wording test:
+
+   | Key | Sentence |
+   |---|---|
+   | `on` | If you do not answer by {when}, the factory goes with {label}. |
+   | `on-passed` | The time to answer has passed. The factory goes with {label} the next time it runs. |
+   | `on-stopped` | The time to answer has passed. The factory goes with {label} once it is running again. |
+   | `report` | This waits for your answer. The factory chooses nothing by itself in this project. Left to itself it would go with {label} at {when}. |
+   | `report-passed` | This waits for your answer. The factory chooses nothing by itself in this project. Left to itself it would have gone with {label} by now. |
+   | `waits` | This waits for your answer. Nothing is chosen for you. |
+   | `doubted` | An earlier answer of yours may fit here, but the factory is not sure it does. This waits for your answer. |
+   | `door` | This one waits for you, with no deadline: it was flagged as possibly hard to undo because of {cause}. |
+   | `door-stated` | This one waits for you, with no deadline: the factory judged that it may be hard to undo. |
+   | `door-plain` | This one waits for you, with no deadline: it was flagged as possibly hard to undo. |
+
+   `{cause}` is the row's flag record said as Part 1 says it (`asks._cause`). No sentence
+   says that something cannot be undone: code knows only that a flag matched. A decision
+   on an item that is not waiting at its questions (put there by hand, or being worked
+   on) takes the `waits` sentence. On Telegram a decision with no buttons, and a flagged
+   one never has any, ends with "Answer in the Decisions tab." after its sentence. Items
+   25 and 26 say more about which sentence is chosen.
+10. **A review card's headline is always code's.** The groom's `proposes` and `why` stand
+    under it, and only on a card whose headline reason is a groom's. Why: Accept acts on
+    the verdict, not on a model's sentence. A card with several reasons takes its headline
+    from the first of them in `CARD_ORDER`; the others' headlines are notes. The order is
+    `too-many-questions`, `build-blocked`, `groom-done`, `groom-retire`, `groom-split`,
+    `groom-merge`, `groom-report`, `groom-pending`, `triage-not-evaluated`,
+    `triage-sent-back-again`, `triage-send-back`, `triage-report`.
+    The two that cannot be accepted come first, then the verdicts that end the item, then
+    the suggested changes. `triage-report` is last and never a note, because it says no
+    more than that the card waits. A card none of whose reasons is known is headed
+    "This item needs your decision before the factory goes on."
+11. **The cards' sentences** (`asks.CARDS`; `{id}`, `{n}` and `{target}` are code's):
+
+    | Reason | Headline | If you accept |
+    |---|---|---|
+    | `groom-report` | The factory suggests changes to this item and has not made them | The changes below are made to {id}, and it goes on to be built the way you choose. |
+    | `groom-pending` | The factory suggests changes to this item that need your go-ahead | The changes below are made to {id}, and it goes on to be built the way you choose. |
+    | `groom-done` | The factory thinks this is already built | {id} is closed as already done. Nothing is built. |
+    | `groom-retire` | The factory suggests dropping this item | {id} is closed. Nothing is built. |
+    | `groom-split` | The factory suggests splitting this into {n} items | {id} is closed and {n} new items take its place, with its priority and what it depends on. |
+    | `groom-merge` | The factory thinks this repeats {target} | {id} is closed and noted on {target}. Items that depend on {id} will depend on {target}. |
+    | `triage-report` | The factory has looked at this item and waits for your go-ahead | {id} goes on to be built the way you choose below. |
+    | `triage-not-evaluated` | The factory could not work out how to handle this item | {id} goes on to be built the way you choose below. |
+    | `triage-send-back` | The factory thinks this item is not ready to be built yet | {id} goes on to be built anyway, the way you choose below. |
+    | `triage-sent-back-again` | The factory still thinks this item is not ready to be built | {id} goes on to be built anyway, the way you choose below. |
+    | `too-many-questions` | This item is too open to build: it would need more than five answers from you | (none: it cannot be accepted) |
+    | `build-blocked` | Building this stopped on a question the factory could not settle | (none: it cannot be accepted) |
+
+    `{n}` is "several" when the parts cannot be used, and `{target}` is "another item" when
+    none is named. Each "If you accept" sentence is true of `intake._accept`'s own branch
+    for that card. Accept makes the pending changes itself, so `groom-pending` says what
+    `groom-report` says. `triage-report` does not say that the item is ready to be built,
+    because its route may ask for answers first. A reason that is not a verdict's own
+    (`groom-report`, `groom-pending`, every `triage-` one) goes with the verdicts `stands`
+    and `revise` only; under another verdict there is nothing to accept. Where Accept is
+    refused for the item as it is now, the sentence is left out and the last note says why.
+12. **The cards' notes** (`asks.CARD_NOTES`):
+
+    | Key | Case | Sentence |
+    |---|---|---|
+    | `closed` | an item already shipped or discarded | {id} is already marked {status} in the backlog, so there is nothing to accept. Remove it. |
+    | `split-flag` | a flag passed on by a split | This work was flagged as possibly hard to undo{cause}. Each new item carries a note of that flag. |
+    | `merge-flag` | a flag passed on by a merge | This work was flagged as possibly hard to undo{cause}. {target} gets a note of that flag. |
+    | `refused-flag` | a flag that refuses the accept | {id} cannot be accepted this way: it was flagged as possibly hard to undo{cause}, and a flag on it cannot be passed on here. Send it back or remove it. |
+    | `too-many-questions` | too many questions | Send it back with a note that makes it specific, or remove it. |
+    | `build-blocked` | a build that stopped on a question | Send it back with a note that answers the question, or remove it. |
+    | `parts` | a split whose parts cannot be used | The suggested items cannot be used as they are. Send it back or remove it. |
+    | `changed` | a split of an item that changed since | {id} has changed since the factory looked at it. Have it looked at again, or remove it. |
+    | `changed-text` | a new name or description for an item that changed since | {id} has changed since the factory looked at it, so the suggested name or description cannot replace what is there now. Accept it without the changes, have it looked at again, or remove it. |
+    | `no-basis` | a split, or a new name or description, with no record of what the groom read | The factory kept no record of what {id} said when it looked at it. Send it back or remove it. |
+    | `no-target` | a repeat with no other item named | The factory did not say which other item this repeats. Send it back or remove it. |
+    | `nothing` | nothing to accept yet | There is nothing to accept for {id} yet. Send it back or remove it. |
+    | `no-plan` | no plan for building it yet | The factory has not yet worked out how to build {id}. Send it back or remove it. |
+
+    `{cause}` brings its own space and brackets, " (<the cause>)", and is left out when no
+    cause is on record. In `refused-flag` it is also left out when the item has two flags
+    and one of them can be passed on, because the plan names only the first. That a flag is
+    passed on is said only where Accept is offered. The flag notes
+    speak of a note and not of a flag that is kept: a flag found only by a path is written
+    down on a part or a target, but is not always found there again. `no-target` covers an
+    item that names itself.
+
+    `intake.door_sentence` and the refusals `_accept` raises keep their texts: the first is
+    what the flag check reads in the notes, the second is the command line's.
+13. **The card's selector and tag.** The selector shows "The factory merges it", "You
+    merge it" and "Ask me questions first" for `hands-off`, `operator-merges` and
+    `needs-decisions`; the values sent do not change. The Ready table uses the same three,
+    under the heading "How it goes on", and "not chosen yet" for an item with no route on
+    record. The tag that names the groom's verdict goes. The form that disputes an
+    assumption shows its stored question ("You are answering: <question>") and its `detail`
+    before it is sent.
+14. **The alerts** (`asks.ALERTS`). Nineteen kinds, everything the status record holds as
+    a standing state:
+
+    | Kind | Sentence |
+    |---|---|
+    | `hold-login` | The factory has paused itself because it could not use its Claude login ({detail}). Nothing is built until it can. If you are logged out, run claude and type /login. |
+    | `hold-limit` | The factory has paused itself because the plan's usage limit was reached. |
+    | `hold-start` | The factory has paused itself because it could not start Claude on this computer ({detail}). If it keeps happening, run factory doctor. |
+    | `hold-service` | The factory has paused itself because it could not get an answer from Claude's service ({detail}). |
+    | `hold-model` | The factory has paused itself because the model it is set to use{model} cannot be used: {detail}. Choose another model in the settings, then run factory resume. |
+    | `hold-api-billing` | The factory has paused itself because its work would be charged to an API key and not to your plan. Nothing is built until that is fixed. Then run factory resume. |
+    | `hold-overage` | The factory has paused itself because its work started to spend extra-usage credits. Nothing is built until you have decided about that. Then run factory resume. |
+    | `hold-connectors` | The factory has paused itself because a run loaded tools it was not given: {detail}. Nothing is built until they are gone. Then run factory resume. |
+    | `hold-unverified` | The factory has paused itself because it could not confirm that its last run kept to its rules: {detail}. Nothing is built until you have checked. Then run factory resume. |
+    | `hold-other` | The factory has paused itself: {detail}. Nothing is built until it is fixed. Then run factory resume. |
+    | `parked` | {id}{name} has stopped: {doing} failed {times}. Last problem: {reason}. Send it back with a note, or take it out of the factory. |
+    | `parked-other` | {id}{name} has stopped: {reason}. Send it back with a note, or take it out of the factory. |
+    | `commit` | The factory could not save its changes to git: {reason}. Nothing is lost; the changes wait until a commit works. |
+    | `merge` | The factory could not finish its work on pull requests: {reason}. It tries again by itself. |
+    | `not-now` | {opening} for now: {detail}. It starts again by itself once that is gone. |
+    | `main-behind` | Your copy of the main branch {behind} the remote copy, and the factory could not bring it up to date: {reason}. Building does not wait for this: it starts from the remote copy. |
+    | `stopped` | The factory is stopped: {by} stopped it. Nothing runs until you resume it. |
+    | `stopped-everywhere` | Every factory on this computer is stopped: {by} stopped them. Nothing runs until you resume them. |
+    | `off` | The factory is switched off for this project. Nothing runs until it is switched on. |
+
+    Some marks are optional. `{model}` in `hold-model` is " (<model>)", or nothing when no
+    known model is named. `{name}` is a space and the item's name, at most 80 characters
+    (`asks.NAME_SHOWN`), or nothing, so a stopped item is named as "BL-012 Export the
+    history has stopped". `{times}` is "once" or "<n> times". `{behind}` is "is
+    1 commit behind" or "is <n> commits behind", or "may be behind" when nothing was
+    counted (another branch is checked out, say). `{by}` is "a command", "the
+    Factory tab", "a Telegram message" or "a stop file". A missing reason or detail reads
+    "no reason was recorded", also after "Last problem: " of an item that stopped. A kind nobody knows reads "Something about the factory needs a look. Run factory doctor."
+
+    The four pauses the factory ends by itself (`hold-login`, `hold-limit`, `hold-start`,
+    `hold-service`) add clauses (`asks.ALERT_CLAUSES`): `again` first, when the time of the
+    next try is known, then at most one of the others:
+
+    | Clause | When | Text |
+    |---|---|---|
+    | `again` | the time of the next try is known | It tries again by itself after {next}. |
+    | `item` | an item's run raised it on a known model | It happened while working on {item} with the model {model}. To try again now, run factory resume. If only that item keeps causing it, run factory leave {item} first, or choose another model for it. |
+    | `item, no model` | an item is named and no known model | It happened while working on {item}. |
+    | `job` | the daily job's run raised it on a known model | It happened while {job} with the model {model}. To try again now, run factory resume. If only that keeps causing it, first set stages.{name}.mode to "off" in factory/config.json or change its model. |
+    | `model` | it was raised on a known model, by neither | It happened with the model {model}. To try again now, run factory resume. |
+    | `login` | `hold-login` with no known model | To check now, run factory doctor with --probe. |
+
+    `{doing}`, and `{job}` in the clause for the daily job, are the stage in everyday
+    words (`asks.STAGE_WORDS`): groom "checking it against the code", triage "working out
+    how to build it", questions "listing what needs an answer", screen "sorting its
+    questions", decide "waiting for your answers", build "building it", verify "testing
+    it", review "reviewing it", merge "merging it", docs "writing its documents",
+    prioritize "putting the backlog in order"; any other is "working on it". `{opening}`
+    is "Nothing is being built", "Nothing is being tested", "Nothing is being reviewed"
+    for build, verify and review, and "Nothing new is being started" for any other stage.
+
+    Each sentence is true of the code that raises the state. `hold-login` says that the
+    login could not be used, not that it has expired: code sees a refusal, not its cause.
+    The limit's pause does not simply end at a time: the factory tries first. `factory
+    leave` alone ends no pause, and the cause may be the whole account, so the clauses for
+    an item and for the daily job say `factory resume` first. A pull
+    request fault of one item does not stop the others, so `merge` does not say that they
+    wait, and it differs from the spec's sentence on purpose: such a fault is not always
+    GitHub's. `main-behind` says "the remote copy", because the remote may be another than
+    GitHub, and that building does not wait for it.
+15. **What an alert fills in is shown as it is.** A hold's `detail`, a parked row's reason
+    and a set-aside stage's `detail` are texts code or a tool wrote; they stand inside the
+    ready-made sentence, bounded, and are not rewritten in this release. The words test
+    covers the templates.
+16. **The states that stay as they are:** the launcher not running, a failed last tick, a
+    failed login check, a blackout window, waiting for its turn or for budget, idle,
+    running, Telegram's own troubles, unpushed commits, an editor's port. They depend on
+    the clock or are states of the moment, and are not in `ALERTS`.
+17. **Telegram's alert for a hold is the sentence alone.** The sentence says what to do,
+    so `HELD_END` is gone. Which holds are sent, each key, the texts at the detail
+    `minimal` and the rule for quiet hours do not change. Doctor says the same sentences,
+    and what only doctor knows (since when, its own advice, the name of the remote) stands
+    beside them. In the digest a sentence is held to 300 characters
+    (`factory_notify.FAULT_MAX`), so that a cut never takes one.
+18. **Telegram's decision message** gains the decision's context as one line before the
+    question, at the detail `full` only, and it is the first thing left out when the
+    message is too long (then each `leadsTo`, then the item's name, as today). The detail
+    `minimal` is unchanged. This reverses decision 11 of the decisions spec for `full`,
+    as Part 2 of this spec says. `detail` is never sent. The digest of a decision gains no
+    field, so no message is sent again because of the upgrade.
+19. **What a review was not shown, in everyday words** (`asks.WITHHELD_WORDS`, a follow-up
+    of 0.20.0). The stored texts stay; the ask's point says:
+
+    | Stored form | In the ask |
+    |---|---|
+    | `binary: N file(s) git counts as binary, not shown: <names>` | {n} that cannot be read as text ({names}) |
+    | `cut: N file(s) with lines cut at 2000 characters: <names>` | the ends of very long lines in {names} |
+    | `left out: N file(s) whose diff did not fit in the budget: <names>` | all of {names}: the change was too large to show whole |
+    | `left out: N file(s) git took longer than its time limit on: <names>` | all of {names}: {they} took too long to prepare |
+    | `left out: N file(s) not diffed within N seconds: <names>` | all of {names}: {they} took too long to prepare |
+    | `left out: N file(s) whose name git cannot be given: <names>` | {n} whose {name} could not be read |
+    | `left out: N file(s) git gave no diff for that shows the change: <names>` | all of {names}: {their} change could not be shown |
+    | `not listed: N more changed file(s), neither listed nor shown` | {more} that {are} not even listed |
+
+    `{n}` is the count with its noun ("1 file", "3 files") and `{more}` the same for "more
+    file". The other marks are the singular or the plural by that count: "it" or "they",
+    "its" or "their", "name" or "names", "is" or "are". The point's text stays "What it
+    missed: {what}. Read those parts yourself before you {verb}." with the parts joined by
+    "; ". A stored text is cut at 200 characters, so at that length the last name may be
+    half a name: it is left out for "and others", or, when it is the only one, shown with
+    "...". A stored text in no known form, or cut before its names, is shown as it is.
+20. **A row that would not fit.** When the row with every `detail` would leave less than
+    4 KiB free (`questions.DETAIL_ROOM`, for what the screen adds), `questions_next` stores
+    it without the details, each read for a door word first. When that is not enough, every
+    `says` and `notice` goes too. What is left out is counted in the event's `dropped`. Why:
+    with every entry at its limits those two can be what makes the row too large, and a run
+    that passes today would then fail. A test builds a result with every text at its limit.
+21. **Names and forms.** A board entry's review card is `ask`, its decision card
+    `questionsAsk`; the status's list is `alerts`. An option is printed with its stored
+    key and `)`: `a) CSV`. Each surface keeps its own form for a decision's deadline (the
+    tab UTC, Telegram the configured zone, the command line the stored time). A time inside
+    an alert's sentence is in UTC on every surface, with "UTC" written.
+22. **Three small follow-ups of 0.20.0 are in this plan** beside item 19:
+    `factory prs --full` and `factory decisions --full` print a decision's or an
+    assumption's line whole; the test word no code prints is replaced;
+    the joint after a question mark (item 8).
+23. **The decision card's headline follows the item's stage** (`asks._open_headline`). At
+    `decide` it is "One question needs your answer before this can be built" or "{n}
+    questions need your answer before this can be built". At any other stage, or with none
+    that can be read, it is "One question on this item is still open" or "{n} questions on
+    this item are still open". Why: only at `decide` does an item wait for its answers. One
+    moved on by hand is built with its question open. The line above the assumptions is
+    "The factory will go ahead on these unless you say otherwise".
+24. **`says` and `notice` are not copied when the screen chose another option than the
+    recommended one.** `detail` is copied always. Why: `says` describes the option that was
+    not taken, and would tell the operator something the factory will not do. A disputed
+    assumption's `detail` goes onto the decision it becomes; its `says` and `notice` do not.
+25. **What a flag on the row changes in the sentence.** A reversible decision at `decide`
+    on a row with a recorded flag gets a door sentence at once. Why: no default is taken
+    there, so "the factory goes with" would be untrue until the next tick closes the
+    decision. A cause is named only when the row's flag is the one the decision names;
+    otherwise the sentence is `door-plain`. Why: a decision can be flagged through a word of
+    its own while the row's record speaks of another flag, or of none.
+26. **Who says a sentence that depends on the time.** Each sentence comes with `clock`.
+    When it is true the tab words the line itself (`dxDeadlineText`) and again as time goes
+    by; when it is false the tab shows the sent text, because only Python knows a flag's
+    cause. Before the deadline the `on` sentence is also used while the factory is stopped
+    or switched off; once the time has passed it is `on-stopped`. `asks.waits` says the
+    `waits` sentence for a key nobody knows and for a sentence whose option or time is
+    missing.
+27. **Shapes the code needed.** `asks.card(item, plan=None, stale=None)`: `stale` is what
+    `intake.stale` answered, because Accept refuses a split, or a new name or description,
+    on an item that changed since. Beside its words it returns `offerAccept` and
+    `removeOnly` (item 34). `asks.alert` and `asks.standing` take an optional last
+    argument `most`, the limit of one sentence. `asks.hold_facts(hold)` turns a hold into
+    the facts of its sentence. A board entry has `ask` only at `decide`, the only stage at
+    which a row keeps a review record. `hold_summary` keeps its argument `cfg` for its
+    callers and no longer reads it.
+28. **A groom's `ask` that would crowd the row is left out** (`stages._kept_ask`): the row
+    must keep 4 KiB free with it (`stages.ASK_ROOM`). Its parts are counted in `dropped`.
+    Why: a groom that fits without the ask must not fail because of it.
+29. **What is no longer shown:** the stage a parked item was at, in Telegram's alert, when
+    its reason does not name it; the details of the `limit`, `api-billing` and `overage`
+    pauses; the `check` of a stage set aside. The state and the events still hold them.
+30. **Parked items in the digest and in `factory status`.** The digest keeps one short line
+    for each ("BL-015 Stuck: has stopped."), because its own alert told the reason.
+    `factory status` prints no line for them, as today; `--json` has them in `alerts`.
+31. **The switch of the deadline sentences is one commit, the tab's.** `asks.WAITS` comes
+    first, and `factory_notify.DEADLINE_TEXTS` becomes six of its sentences only
+    together with the page's `dxDeadlineText`; `DOOR_END` goes in the same commit. Why: the
+    wording test ties the two sides.
+32. **What `factory decisions` adds to the card.** It keeps its own door check: at `decide`
+    a reversible decision of an item that has a door today gets the door sentence, which
+    `waits_text` does not see from the item's text (the status asks it on every refresh of
+    the tab). It prints a decision's id, and an assumption's number as `index` + 1, because
+    `factory decide` takes those. It says the earlier answer a decision was matched with
+    ("An earlier answer of yours (D-003) would choose: <label>.") and, with `--full`, where
+    an assumption comes from ("Source: <source>." or "No source: the factory assumed it.").
+    The tab says the same words. Without `--full` it ends with the command that prints the
+    rest ("Full detail: factory decisions <path> <id> --full") when there is more.
+33. **Where the decision card is shown.** `questionsAsk` is on every board entry with an
+    open decision or an assumption. `factory decisions` lists the items at `decide` and
+    `build`, as today. The tab shows the whole card at those two stages. Anywhere else it
+    shows the headline and the open decisions, without the "go ahead" line and the
+    assumptions, since nothing goes ahead on them there.
+34. **When the tab offers Accept.** The server says it: `asks.card` returns two bools.
+    `offerAccept` is true when `accept` is a sentence; when Accept goes through only with
+    "Without the suggested changes" ticked (`changed-text`, or `no-basis` on a new name or
+    description), where `accept` is `None` and a note says why; and when none of the card's
+    reasons is known to this release. It is never true for a closed item, or for a split
+    or a repeat whose flag cannot be passed on. `removeOnly` is true for an item already shipped or
+    discarded, whose card offers Remove alone. The page reads those two and holds no list
+    of its own; without a boolean `offerAccept` (an older server) it goes by `accept` being
+    a sentence. It adds one check, about another item: a repeat whose target is gone or
+    closed has no Accept (item 36).
+35. **The page's words around a card** are everyday words too. On a review card: "If you
+    accept" (right after the card's opening, above the changes), "What Accept would write"
+    (over the changes, or "What the factory suggests" when no "If you accept" is shown), "How the factory rated it (0 to 2)", "Look at it
+    again", "What should the factory look at this time? (1 to 500 characters)", "How it goes
+    on", "Choose one", "Choose how it goes on first.", "(suggested)" and "Without the
+    suggested changes". On a decision: "Exact meaning" (the closed part) and "What flagged
+    it: <name>.". Under "Waiting on you" stands one line by the questions mode:
+
+    | Mode | Line |
+    |---|---|
+    | `on` | When a question has a time to answer by and you do not answer by then, the factory goes with the answer it suggested. |
+    | `report` | The factory chooses nothing by itself in this project. An item goes on only when you have answered its questions or pressed Continue. |
+    | `off` | The factory asks no new questions in this project. What is here was asked before. |
+
+    The health area is labelled "Paused" for a hold and "Changes are not saved to git" for
+    a refused commit, and the parked items stand under "Stopped".
+36. **Sentences the page adds by itself**, beside the server's:
+    - a repeat whose target was closed or deleted since: "<id> is not in the backlog: send
+      this item back to be looked at again, or remove it.", or "<id> <name> is <status>: it
+      is no longer open. Send this item back to be looked at again, or remove it.";
+    - a flag on a card with a choice of how it goes on: "This was flagged as possibly hard
+      to undo (<cause>), so the factory will not merge it by itself.";
+    - both stops at once: "Every factory on this computer is stopped too (by <who>). Resume
+      ends both.";
+    - a set-aside stage not looked at lately: "Not checked since <time>.", or "Not checked
+      for a while.";
+    - above the stopped items: "A stopped item still counts towards the number of items the
+      factory takes on, until you send it back (with a note that says what to change) or
+      remove it."
+37. **Factory words that remain, as records and not as asks:** the line after a review card
+    is settled ("accepted, route hands-off, now at build"), the two shares ("Groom verdicts
+    accepted unchanged", "Routes accepted unchanged") and the stage names on the board. The
+    note the button "Look at it again" sends still starts "Groom again: ", because it is the
+    next groom's input.
+38. **Stated limits.** Accept refuses a split with a part that says nothing outside a
+    planted brief, and the card does not see that (item 4 of Part 2's "Settled while
+    building" has the others). After a merge gave an item a flag,
+    Telegram's message names the old deadline until the next tick closes the decision and
+    replaces the message. An item that gained a flag through an edit of its text is in the
+    same case, and there the tab names the old deadline too. No default is applied in
+    between.
 
 ## Settled while building
 
@@ -825,3 +1195,54 @@ Part 1 (0.20.0). These override the text above them.
     touches {why}, which the project flags as hard to undo. Read that part before you
     {verb}." The titles for a branch that moved, a verification that did not pass
     and a missing review speak of the version of the change.
+
+### Part 2 (0.21.0)
+
+These override the text above them.
+
+1. **A review card on an item already shipped or discarded offers no Accept.** Its note is
+   the one named `closed`: "{id} is already marked {status} in the backlog, so there is
+   nothing to accept. Remove it." It is checked before every other refusal. Why: for such
+   an item the review refuses every action but remove, and the card promised an Accept.
+2. **A reason that is not a verdict's own goes with two verdicts only.** Under
+   `groom-report`, `groom-pending` and every `triage-` reason a card offers Accept only when
+   the groom's verdict is `stands` or `revise`; with any other there is nothing to accept.
+   Why: a row that arrived with a pull could hold the verdict `retire` under
+   `triage-report`. Its card read "goes on to be built", and Accept discarded the item.
+3. **The card refuses what Accept would refuse about a rewrite.** A new name or description
+   on a groom record that kept no basis gets the note `no-basis`, and a suggested text is
+   compared with its outer spaces removed, as Accept compares it. That a flag is passed on
+   is said only when Accept is offered. Why: the card promised an Accept that was then
+   refused, and spoke of new items that no click could make.
+4. **What the review card cannot see** (stated limits). A suggested dependency that now
+   makes a cycle or names an item since removed; a `done` commit that is no longer on the
+   branch; a part of a split that is empty outside a planted brief. Accept refuses these
+   clearly and writes nothing. And a suggested description that equals the item's text only
+   once the factory's brief block is left out: on an item that changed since, the card then
+   says the changes cannot be made although Accept would go through. Why they stay: seeing
+   them needs the whole backlog, git or another module, and the tab asks for the card on
+   every refresh.
+5. **A pause's alert says how to try again before how to leave an item out.** For an item:
+   "It happened while working on {item} with the model {model}. To try again now, run
+   factory resume. If only that item keeps causing it, run factory leave {item} first, or
+   choose another model for it." For the daily job: "It happened while {job} with the model
+   {model}. To try again now, run factory resume. If only that keeps causing it, first set
+   stages.{name}.mode to "off" in factory/config.json or change its model." Why: leaving
+   the item out does not help when the cause is the whole account (the plan's limit, the
+   login, the service), and the first text never said that `factory resume` alone tries
+   again.
+6. **An alert does not claim what was not counted or recorded.** `main-behind` says "may be
+   behind" when nothing was counted, because another branch was checked out. An item that
+   stopped with nothing after the colon of its reason says "no reason was recorded".
+7. **The alert for the plan's limit leaves out the pause's detail.** The detail is the names
+   of the windows that were used up, such as `five_hour`, which mean nothing to a reader.
+   `factory status --json` keeps it.
+8. **The server says which buttons a review card offers.** `asks.card` returns `offerAccept`
+   and `removeOnly`, always bools, by the rule in item 34 of "Settled while planning". The
+   page reads them and consults no list of its own. Why: the page's list of items is not
+   loaded again by the 30 second refresh, so an item shipped from the command line kept a
+   live Accept beside "there is nothing to accept".
+9. **"If you accept" and its sentence stand right after the card's opening**, above the
+   changes, the evidence and the scores. Why: the sentence says "The changes below", and it
+   was drawn under them. The list of changes is headed "What the factory suggests" when
+   they cannot be applied.
