@@ -65,9 +65,28 @@ same subject. When in doubt, the question is `open` or an `assumption`, not `ans
 
 ## Writing the texts
 
+The operator reads your questions before anything is built, and answers them. This is how
+to write to them, in every `question`, `why`, `label`, `leadsTo`, `answer` and `says`:
+
+{voice}
+
+For a question that means:
+
+- `why` is the situation in everyday words, so that the question reads on its own.
+- `question` is the question a product manager would be asked.
+- A `label` and a `leadsTo` say what somebody who uses the product gets.
+- `says` is one sentence of what the factory will do when nobody says otherwise: what the
+  recommended option means, or the `answer` of an entry that has one.
+
+None of these names a file, a function, a field or any other name from the code. The exact
+names go in `detail`: what the question and its options mean technically. The build and
+the review read it beside the answer, and the operator only on asking for it. Code reads it
+too, to see whether a choice may be hard to undo, so say there in the exact words what the
+choice touches.
+
 Every text is a single line: no line break, no control character. Write no code and no
-file contents in any text, and never three backquotes in a row. Name a file by its path instead. These texts
-may be shown to the operator outside the repository.
+file contents in any text, and never three backquotes in a row. In `detail`, name a file by
+its path instead. These texts may be shown to the operator outside the repository.
 
 ## What to return
 
@@ -96,8 +115,18 @@ Return one JSON object, and nothing else, with one field:
       id.
   - `irreversible`: optional. True when a wrong choice would be hard to undo once built
     (data written, a public interface published, a deploy). Code may also decide it.
+  - `detail`: optional, 400 characters at most: the exact technical meaning, with the
+    names. Give it whenever the everyday words leave out a name the builder needs.
+  - `says`: 160 characters at most. Give it for every entry, whatever its `kind`: any of
+    them can end as something the factory does without asking.
+  - `notice`: `user` when somebody who uses the product would notice what `says` says,
+    else `engineering`. Give it for every entry.
 
-No other field is allowed. Code checks that every file, commit, item and precedent you
+A `detail` or a `says` that is too long or not a single line, and a `notice` with another
+value, is left out by itself: the operator is then shown the question and the answer
+alone. Nothing is cut to fit.
+
+No other field is allowed. For the other fields, code checks that every file, commit, item and precedent you
 cite exists (a precedent must still be in force), that each text is within its limit and
 on one line, and that each kind carries what it must. A result that fails a check is
 thrown away.

@@ -4,10 +4,10 @@
 The questions run lists entries; the screen run gives one verdict per entry
 that needs one. Code alone turns them into the row's records:
 
-  factory.decisions    [{id, question, context?, options, recommended,
-                         reversible, door, raisedAt, raisedBy, deadline,
-                         suggested?, answer?}]
-  factory.assumptions  [{question, answer, source}]
+  factory.decisions    [{id, question, context?, detail?, options,
+                         recommended, reversible, door, raisedAt, raisedBy,
+                         deadline, suggested?, answer?}]
+  factory.assumptions  [{question, answer, source, detail?, says?, notice?}]
 
 Every text of a decision comes from the first run's entry, never from the
 screen. The screen decides only which entries reach the operator, and code
@@ -122,7 +122,9 @@ def _door(entry: dict, verdict: dict, recorded, door_list: list):
     decision's own texts, else STATED when either run said irreversible."""
     if recorded is not None:
         return recorded.get("name") or UNNAMED
-    texts = [entry["question"], entry.get("why") or ""]
+    # The detail is read too: plain words match fewer door words, and it
+    # holds the names the question no longer says.
+    texts = [entry["question"], entry.get("why") or "", entry.get("detail") or ""]
     for option in entry.get("options") or []:
         texts += [option["label"], option["leadsTo"]]
     found = doors.word_match("\n".join(texts), door_list)
@@ -141,12 +143,28 @@ def _decision(entry: dict, verdict: dict, recorded, door_list: list, now, hours)
     decision = {"id": None, "question": entry["question"]}
     if "why" in entry:
         decision["context"] = entry["why"]
+    if "detail" in entry:
+        decision["detail"] = entry["detail"]
     decision.update(
         options=sorted(copy.deepcopy(entry["options"]), key=lambda o: o["key"] != rec),
         recommended=rec, reversible=door is None, door=door, raisedAt=store.iso(now),
         raisedBy="factory",
         deadline=store.iso(now + timedelta(hours=hours)) if door is None else None)
     return decision
+
+
+def _assumption(entry: dict, answer: str, source, own=True) -> dict:
+    """An assumption from the first run's entry, with its `detail`, `says` and
+    `notice` when it has them. `own` is whether `answer` is the entry's own
+    (its answer, or its recommended option). When it is not, because the
+    screen found another option already chosen, `says` and `notice` are left
+    out: they describe the option the first run recommended, and would tell
+    the operator something the factory will not do."""
+    made = {"question": entry["question"], "answer": answer, "source": source}
+    for part in ("detail", "says", "notice") if own else ("detail",):
+        if part in entry:
+            made[part] = entry[part]
+    return made
 
 
 def _verdict_for(entry: dict, by_id: dict):
@@ -203,8 +221,7 @@ def build(entries, verdicts, item, cfg, doc, now) -> dict:
             # An entry answered by a file, a commit or an item has no options,
             # so there is nothing to ask with: it stays an assumption, even
             # when the first run called it irreversible.
-            assumptions.append({"question": entry["question"], "answer": entry["answer"],
-                                "source": _source(entry["source"])})
+            assumptions.append(_assumption(entry, entry["answer"], _source(entry["source"])))
             continue
         kind = verdict.get("verdict")
         if cites_precedent(entry):
@@ -221,18 +238,16 @@ def build(entries, verdicts, item, cfg, doc, now) -> dict:
             # as a one-way door, and it does not count toward the asks' cap.
             made.append(_decision(entry, verdict, recorded, door_list, now, hours))
         elif kind == "assume":
-            assumptions.append({"question": entry["question"],
-                                "answer": option_answer(_option(entry, entry["recommended"])),
-                                "source": None})
+            assumptions.append(_assumption(
+                entry, option_answer(_option(entry, entry["recommended"])), None))
         elif kind == "answered":
             source = verdict["source"]
             option = _option(entry, verdict["option"])
             if source["kind"] == "precedent":
                 from_precedent(entry, verdict, source["ref"], option["key"], True)
             else:
-                assumptions.append({"question": entry["question"],
-                                    "answer": option_answer(option),
-                                    "source": _source(source)})
+                assumptions.append(_assumption(entry, option_answer(option), _source(source),
+                                               own=option["key"] == entry["recommended"]))
         elif kind == "ask":
             asks.append(entry["question"])
             made.append(_decision(entry, verdict, recorded, door_list, now, hours))
@@ -800,8 +815,9 @@ def dispute(backlog_path, item_id, index, text, now, via, note=None, precedent=T
     """"That is wrong": the operator disputes assumption `index` (0-based)
     of an item at decide or build. The assumption is removed and becomes a
     decision raised by the operator, with no options, settled at once by
-    the operator's written `text` (so only in the tab or the CLI). On an
-    item with a door (item_door_record) it is a one-way door naming it. Precedent, events and the brief as for
+    the operator's written `text` (so only in the tab or the CLI). It keeps the
+    assumption's `detail`, not its `says` and `notice`, which say what the
+    factory would have done. On an item with a door (item_door_record) it is a one-way door naming it. Precedent, events and the brief as for
     answer. `question`, when given, is the question of the assumption as the
     operator saw it: it must equal the one at `index` (both on one line), or
     Changed is raised and nothing is written. Returns {item, decision, stage,
@@ -840,6 +856,8 @@ def dispute(backlog_path, item_id, index, text, now, via, note=None, precedent=T
     if door is not None:
         # Every decision on an item with a door is a one-way door, this one too.
         decision["door"] = door.get("name") or UNNAMED
+    if "detail" in disputed:
+        decision["detail"] = disputed["detail"]
     obj["assumptions"] = assumptions
     obj["decisions"] = list(obj.get("decisions") or []) + [decision]
     new = {"text": text, "by": "operator", "via": via, "at": store.iso(now)}

@@ -210,6 +210,39 @@ class BuildTest(unittest.TestCase):
         built = build([entry], [verdict(1, "ask")])
         self.assertEqual(built["decisions"], [opened(entry)])
 
+    PARTS = {"detail": "`csv.writer` or `json.dump`?", "says": "The export opens in a "
+             "spreadsheet.", "notice": "user"}
+
+    def test_a_decision_takes_the_detail_and_not_what_an_assumption_would_say(self):
+        entry = open_entry(1, **self.PARTS)
+        [decision] = build([entry], [verdict(1, "ask")])["decisions"]
+        self.assertEqual(decision, opened(open_entry(1), detail=self.PARTS["detail"]))
+
+    def test_an_assumption_takes_the_three_parts_at_each_place_one_is_made(self):
+        source = {"kind": "file", "ref": "src/report.py"}
+        for name, entry, verdicts, answer, source in (
+                ("answered from a file", answered_entry(1), [], "Beside the report module.",
+                 source),
+                ("assumed", open_entry(1), [verdict(1, "assume")],
+                 "Option a. The build does a.", None),
+                ("answered by the screen", open_entry(1),
+                 [verdict(1, "answered", option="a", source=source)],
+                 "Option a. The build does a.", source)):
+            with self.subTest(name=name):
+                bare = {"question": entry["question"], "answer": answer, "source": source}
+                self.assertEqual(build([entry], verdicts)["assumptions"], [bare])
+                self.assertEqual(build([dict(entry, **self.PARTS)], verdicts)["assumptions"],
+                                 [dict(bare, **self.PARTS)])
+
+    def test_what_the_first_run_would_do_is_not_said_of_another_option(self):
+        # The entry recommends option a; the screen found that b is what the
+        # project does. `says` speaks of a, so it would be untrue here.
+        [assumed] = build([open_entry(1, **self.PARTS)], [verdict(
+            1, "answered", option="b", source={"kind": "item", "ref": "BL-002"})])["assumptions"]
+        self.assertEqual(assumed, {
+            "question": "Which format does export 1 use?", "answer": "Option b. The build does b.",
+            "source": {"kind": "item", "ref": "BL-002"}, "detail": self.PARTS["detail"]})
+
     def test_the_deadline_follows_the_config(self):
         built = build([open_entry(1)], [verdict(1, "ask")], hours=6)
         self.assertEqual(built["decisions"][0]["deadline"], store.iso(NOW + timedelta(hours=6)))
@@ -265,6 +298,7 @@ class BuildTest(unittest.TestCase):
         worded = options(2)
         worded[1]["label"] = "Add a migration"
         cases = [open_entry(1, options=worded),
+                 open_entry(1, detail="It needs a migration of the reports table."),
                  open_entry(1, question="Should we drop the column?",
                             why="A migration rewrites the report table."),
                  open_entry(1, question="Which migration runs first?")]
@@ -1310,6 +1344,15 @@ class DisputeTest(Disk):
         self.assertEqual(result["line"],
                          f"factory: {a} assumption 1 is now Q2, answered, now at decide")
         self.assertEqual(result["summary"], "assumption 1 is now Q2, answered, now at decide")
+
+    def test_a_disputed_assumption_keeps_its_detail_and_loses_what_it_said(self):
+        a = self.put([], assumed=[dict(ASSUMED, detail="In `src/report.py`?",
+                                       says="The export sits beside the report.",
+                                       notice="engineering")])
+        self.dispute(a, 0, precedent=False)
+        decision = self.decision(a, "Q1")
+        self.assertEqual(decision["detail"], "In `src/report.py`?")
+        self.assertEqual({"says", "notice"} & set(decision), set())
 
     def test_a_dispute_with_nothing_open_moves_the_item_on(self):
         a = self.put([], assumed=[ASSUMED])

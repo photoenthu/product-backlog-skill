@@ -3035,6 +3035,16 @@ class FilledTest(unittest.TestCase):
         self.assertEqual(str(caught.exception),
                          "the prompt p holds 2 {voice} lines: at most one")
 
+    def test_voiced_fills_the_voice_alone(self):
+        self.write("voice", "V\n")
+        self.write("p", f"one\n{VOICE}\ntwo\n")
+        self.write("q", "one\ntwo")
+        self.assertEqual(stages.voiced("p"), "one\nV\ntwo\n")
+        self.assertEqual(stages.voiced("q"), "one\ntwo")      # as it is; no other file is read
+        self.write("p", f"{VOICE}\n{VOICE}\n")
+        with self.assertRaises(ValueError):
+            stages.voiced("p")
+
     def test_an_unknown_mode_is_refused(self):
         self.write("p", "one\n")
         for mode in ("", "off", "Edit", None):
@@ -3128,7 +3138,9 @@ class InstructionTextsTest(unittest.TestCase):
             for mode in store.INSTRUCTION_MODES:
                 with self.subTest(prompt=name, mode=mode):
                     self.assertNotIn(MARK, stages.prompt(name))
-                    self.assertEqual(stages.filled(name, mode), stages.prompt(name))
+                    self.assertEqual(stages.filled(name, mode), stages.voiced(name))
+                    if VOICE not in stages.prompt(name).split("\n"):
+                        self.assertEqual(stages.voiced(name), stages.prompt(name))
 
     def test_a_direct_and_a_full_build_are_told_the_same_about_an_edit(self):
         edit, notes = stages.instruction_parts("edit"), stages.instruction_parts("notes")
@@ -3160,7 +3172,7 @@ class VoiceTest(unittest.TestCase):
             p.relative_to(stages.PROMPTS_DIR).as_posix()[:-len(".md")]
             for p in stages.PROMPTS_DIR.rglob("*.md"))
             if VOICE in stages.prompt(name).split("\n")]
-        self.assertEqual(carriers, ["review"])
+        self.assertEqual(carriers, ["questions", "review"])
         for name in carriers:
             for mode in store.INSTRUCTION_MODES:
                 with self.subTest(prompt=name, mode=mode):

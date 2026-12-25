@@ -125,7 +125,12 @@ class SchemaTest(unittest.TestCase):
         self.assertEqual(entry["required"], ["id", "question", "kind"])
         p = entry["properties"]
         self.assertEqual(set(p), {"id", "question", "kind", "why", "options", "recommended",
-                                  "answer", "source", "irreversible"})
+                                  "answer", "source", "irreversible", "detail", "says",
+                                  "notice"})
+        # A type and nothing else: the CLI refuses a result that breaks a
+        # limit of the schema, and these three never cost a run.
+        for name in ("detail", "says", "notice"):
+            self.assertEqual(p[name], {"type": "string"})
         self.assertEqual(p["question"]["maxLength"], core.QUESTION_MAX)
         self.assertEqual(p["why"]["maxLength"], core.CONTEXT_MAX)
         self.assertEqual(p["answer"]["maxLength"], core.ENTRY_ANSWER_MAX)
@@ -150,7 +155,7 @@ class SchemaTest(unittest.TestCase):
         walk(questions.QUESTIONS_SCHEMA, names, enums)
         self.assertEqual(names, {"entries", "id", "question", "kind", "why", "options", "key",
                                  "label", "leadsTo", "recommended", "answer", "source", "ref",
-                                 "irreversible"})
+                                 "irreversible", "detail", "says", "notice"})
         self.assertEqual(enums, set(core.ENTRY_KINDS + core.SOURCE_KINDS + core.OPTION_KEYS))
         for name in names | enums:
             self.assertIn(f"`{name}`", text)
@@ -168,6 +173,28 @@ class SchemaTest(unittest.TestCase):
         for words in ("twelve", "same question in substance", "no code",
                       "single line", "no control character", "Change nothing."):
             self.assertIn(words, text)
+
+    def test_the_prompt_asks_for_everyday_words_and_the_exact_ones_apart(self):
+        raw = stages.prompt("questions")
+        self.assertEqual(raw.split("\n").count(stages.VOICE_MARK), 1)
+        text = " ".join(raw.split())
+        for words in ("the situation in everyday words, so that the question reads on its own",
+                      "the question a product manager would be asked",
+                      "what somebody who uses the product gets",
+                      "None of these names a file, a function",
+                      f"`detail`: optional, {core.DETAIL_MAX} characters at most",
+                      f"`says`: {core.SAYS_MAX} characters at most. Give it for every entry",
+                      "Give it for every entry.", "is left out by itself"):
+            self.assertIn(words, text)
+        self.assertEqual(core.NOTICES, ("user", "engineering"))
+        for value in core.NOTICES:
+            self.assertIn(f"`{value}`", text)
+
+    def test_the_run_is_sent_the_voice(self):
+        spec = stages.STAGES["questions"]["spec"]({"id": "BL-001"}, config(questions="on"),
+                                                  Path("/x/runs/r-1/result.json"), {})
+        self.assertIn(stages.prompt("voice").strip(), spec["prompt"])
+        self.assertNotIn(stages.VOICE_MARK, spec["prompt"])
 
     def test_the_handler_is_a_read_only_structured_run_that_names_its_input(self):
         h = stages.STAGES["questions"]
@@ -526,6 +553,20 @@ class ValidateTest(Backlog):
 
 # ------------------------------------------------------------------ input ----
 
+class PlainPartsTest(Backlog):
+    """detail, says and notice never cost a run."""
+
+    def test_whatever_they_hold_is_no_problem(self):
+        self.repo()
+        self.at_questions()
+        for value in ("x" * 5000, "", "two\nlines", "```", "a\u202eb", None, 5, True, [], {},
+                      "user", ["x"]):
+            for part in ("detail", "says", "notice"):
+                for entry in (open_entry(1), answered_entry(1)):
+                    with self.subTest(part=part, value=ascii(value)[:20], kind=entry["kind"]):
+                        self.assertEqual(self.problems_of(dict(entry, **{part: value})), [])
+
+
 class InputTest(Backlog):
     def test_the_input_holds_the_item_triage_precedents_and_paths(self):
         self.at_questions()
@@ -686,6 +727,123 @@ class NextTest(Backlog):
                          ("build", 0))
         self.assertNotIn("edits", placed)
 
+    PARTS = {"detail": "Is it `csv.writer` or `json.dump` in src/report.py?",
+             "says": "The export is a file any spreadsheet opens.", "notice": "user"}
+
+    def entries_of(self, *entries, mode="on"):
+        placed = stages.STAGES["questions"]["next"](
+            self.item(), {"entries": copy.deepcopy(list(entries))}, self.ctx(mode))
+        self.assertEqual(placed["stage"], "screen")
+        self.assertEqual(self.apply(placed)["factory"]["questions"],
+                         placed["factory"]["questions"])        # core takes what is stored
+        return placed["factory"]["questions"]["entries"], placed["event"][1]
+
+    def test_the_three_parts_are_stored_with_the_entry(self):
+        self.at_questions()
+        entry = open_entry(1, **self.PARTS)
+        stored, event = self.entries_of(entry)
+        self.assertEqual(stored, [entry])
+        self.assertNotIn("dropped", event)
+        self.assertEqual(self.data()["schemaVersion"], core.PLAIN_SCHEMA_VERSION)
+
+    def test_a_part_over_its_limit_is_left_out_and_counted(self):
+        self.at_questions()
+        most = open_entry(1, detail="d" * 400, says="s" * 160, notice="engineering")
+        stored, event = self.entries_of(most)
+        self.assertEqual((stored, event.get("dropped")), ([most], None))
+        self.at_questions()
+        past = open_entry(1, detail="d" * 401, says="s" * 161, notice="nobody")
+        stored, event = self.entries_of(past, open_entry(2, detail="two\nlines"))
+        self.assertEqual(stored, [open_entry(1), open_entry(2)])
+        self.assertEqual(event["dropped"], 4)
+
+    def test_a_detail_that_is_left_out_is_read_for_a_door_word_first(self):
+        self.at_questions()
+        long = "It needs a migration of the saved reports. " + "x" * 400
+        stored, event = self.entries_of(open_entry(1, detail=long),
+                                        open_entry(2, detail="A migration.\nTwo lines."),
+                                        open_entry(3, detail="No such word. " + "x" * 400),
+                                        open_entry(4, detail=["migration"]))
+        self.assertEqual(stored, [open_entry(1, irreversible=True),
+                                  open_entry(2, irreversible=True), open_entry(3),
+                                  open_entry(4)])
+        self.assertEqual(event["dropped"], 4)
+        # One that is kept is the door check's to read, not a run's word.
+        self.at_questions()
+        self.assertEqual(self.entries_of(open_entry(1, detail="A migration.")),
+                         ([open_entry(1, detail="A migration.")],
+                          {"run": self.RUN, "entries": 1, "open": 1, "assumed": 0,
+                           "answered": 0}))
+
+    def full(self, letter, choices=len(core.OPTION_KEYS)):
+        """Twelve entries of `choices` options with every text at its limit."""
+        opts = [{"key": key, "label": letter * core.LABEL_MAX,
+                 "leadsTo": letter * core.LEADS_TO_MAX} for key in core.OPTION_KEYS[:choices]]
+        return [open_entry(n, question=letter * core.QUESTION_MAX, why=letter * core.CONTEXT_MAX,
+                           options=opts, detail=letter * core.DETAIL_MAX,
+                           says=letter * core.SAYS_MAX, notice="user")
+                for n in range(1, core.ENTRIES_MAX + 1)]
+
+    def test_a_row_with_every_text_at_its_limit_is_stored_whole(self):
+        self.at_questions()
+        entries = self.full("x")
+        stored, event = self.entries_of(*entries)
+        self.assertEqual(stored, entries)
+        self.assertNotIn("dropped", event)
+
+    def test_a_row_that_would_not_fit_is_stored_without_the_details(self):
+        self.at_questions()
+        entries = self.full("\u65e5", choices=3)        # three bytes a character
+        entries[4]["detail"] = "migration " + "\u65e5" * 390
+        stored, event = self.entries_of(*entries)
+        self.assertEqual(event["dropped"], 12)
+        wanted = [{k: v for k, v in e.items() if k != "detail"} for e in entries]
+        wanted[4]["irreversible"] = True                # read for a door word before it went
+        self.assertEqual(stored, wanted)
+
+    def test_a_row_that_still_would_not_fit_loses_every_part_and_never_the_run(self):
+        self.at_questions()
+        entries = self.full("\u65e5")
+        stored, event = self.entries_of(*entries)
+        self.assertEqual(event["dropped"], 36)
+        self.assertEqual(stored, [{k: v for k, v in e.items() if k not in self.PARTS}
+                                  for e in entries])
+
+    def test_the_room_left_free_is_exact_and_enough_for_what_the_screen_writes(self):
+        entries = [{k: v for k, v in e.items() if k != "detail"}
+                   for e in self.full("\u65e5", choices=3)]
+
+        def filled(more):
+            """At questions, on a row that leaves DETAIL_ROOM less `more` bytes free."""
+            groom = dict(groom_record(), evidence=[{"kind": "file", "ref": "a", "note": ""}])
+            self.at_questions(groom=groom)
+            record = {"at": at(NOW), "run": self.RUN, "entries": entries}
+            size = len(json.dumps(dict(self.item()["factory"], questions=record),
+                                  separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+            groom["evidence"][0]["note"] = "n" * (core.FACTORY_MAX_BYTES - questions.DETAIL_ROOM
+                                                  - size + more)
+            self.at_questions(groom=groom)
+            return self.entries_of(*entries)
+
+        self.assertEqual(filled(1)[1]["dropped"], 24)       # one byte past: no says, no notice
+        stored, event = filled(0)
+        self.assertEqual((stored, event.get("dropped")), (entries, None))
+        # The largest row stored with a part in it is screened, and the row still fits.
+        verdicts = [{"id": e["id"], "verdict": "assume" if n > core.ASK_MAX else "ask",
+                     "reason": "It matters."} for n, e in enumerate(stored, 1)]
+        placed = stages.STAGES["screen"]["next"](self.item(), {"verdicts": verdicts},
+                                                 self.ctx("report"))
+        self.assertEqual(self.apply(placed)["factory"]["stage"], "decide")
+
+    def test_nothing_to_screen_keeps_the_parts_on_the_assumption(self):
+        self.at_questions()
+        placed = self.next({"entries": [answered_entry(1, **self.PARTS)]})
+        self.assertEqual(placed["stage"], "build")
+        self.assertEqual(placed["factory"]["assumptions"], [dict({
+            "question": "Where does the export live?", "answer": "Beside the report module.",
+            "source": {"kind": "file", "ref": "src/report.py"}}, **self.PARTS)])
+        self.apply(placed)
+
     def test_nothing_to_screen_survives_an_unreadable_precedents_file(self):
         self.at_questions()
         store.ensure_dir(self.path)
@@ -818,6 +976,10 @@ class ScreenSchemaTest(unittest.TestCase):
 
     def test_the_prompt_names_every_field_and_every_enum_value(self):
         text = stages.prompt("screen")
+        self.assertNotIn(stages.VOICE_MARK, text)       # it writes nothing the operator reads
+        for name in ("detail", "says", "notice"):       # what an entry may bring with it
+            self.assertIn(f"`{name}`", text)
+        self.assertIn("read `detail` for the exact meaning", " ".join(text.split()))
         names, enums = set(), set()
         walk(questions.SCREEN_SCHEMA, names, enums)
         self.assertEqual(names, {"verdicts", "id", "verdict", "option", "source", "kind", "ref",

@@ -18,6 +18,11 @@ nothing.
      `question`, its `kind` (`open`, `assumption` or `answered`), and as the kind needs:
      `why` the choice matters, two to four `options` (each a `key`, a `label` and what it
      `leadsTo`), the `recommended` option, an `answer` and its `source`, and `irreversible`.
+     An entry may also have three texts about it: `detail`, its exact technical meaning
+     with the names, `says`, what the factory would do in everyday words, and `notice`,
+     who would notice that (`user` or `engineering`). The questions are written in everyday
+     words and older precedents are not: read `detail` for the exact meaning when you
+     compare a question with a precedent, with the code or with the item.
    - `door`: the one-way door code found for this item (a schema change, deleting data,
      credentials, money, a public interface, a deploy, dependencies, the agent's
      settings), or null. Code acts on it whatever you answer.

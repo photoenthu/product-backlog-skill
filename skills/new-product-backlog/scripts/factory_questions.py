@@ -9,6 +9,13 @@ precedent). Code checks every entry and every source; nothing the run says
 is trusted. The entries go on the row as factory.questions, and the item
 moves on to screen, the second run.
 
+The operator reads the entries' texts, so the run writes them in everyday
+words (factory_prompts/voice.md) and puts the exact names in `detail`. It
+also writes `says` and `notice`, for the entries that become assumptions.
+These three are words, never a reason to refuse a run: questions_validate is
+silent about them and questions_next leaves out what is not well-formed,
+after reading a detail it leaves out for a door word.
+
 The screen run sees the item and the entries, and nothing of how they were
 arrived at. It gives one verdict per open entry, per assumption and per
 entry answered by a precedent: ask, assume, answered (with one of the
@@ -26,10 +33,13 @@ included, is used at call time.
 from __future__ import annotations
 
 import copy
+import json
 from pathlib import Path
 
 import core
+import factory_asks as asks
 import factory_decisions as decisions
+import factory_doors as doors
 import factory_precedents as precedents
 import factory_stages as stages
 import factory_store as store
@@ -40,6 +50,11 @@ PRECEDENTS_MAX = 200            # precedents given to the run, newest first
 TRIAGE_KEYS = ("scores", "reasons", "questions", "couldNotCheck", "taskType", "complexity")
 PRECEDENT_KEYS = ("id", "question", "answer", "note", "item")
 CHOICE_KINDS = ("open", "assumption")      # carry options, a recommendation and a why
+DETAIL_ROOM = 4 * 1024
+"""Bytes of the row's bound (core.FACTORY_MAX_BYTES) the questions record must
+leave free while it holds a `detail`, `says` or `notice`: the screen turns
+the entries into decisions, which hold a door, two times and a precedent
+more. A run that fits the row without those three must not fail for them."""
 
 
 def _text(most: int) -> dict:
@@ -92,13 +107,20 @@ QUESTIONS_SCHEMA = {
                         },
                     },
                     "irreversible": {"type": "boolean"},
+                    "detail": {"type": "string"},
+                    "says": {"type": "string"},
+                    "notice": {"type": "string"},
                 },
             },
         },
     },
 }
 """The questions result, as the run's --json-schema. Every limit, and every
-rule a schema cannot say, is checked again in questions_validate."""
+rule a schema cannot say, is checked again in questions_validate. The last
+three fields hold a type and no limit: the CLI refuses a result that breaks
+a limit of its schema, and a run that was paid for is not lost over a
+sentence. The prompt names their limits and factory_asks.kept_entry holds
+them."""
 
 ENTRY_FIELDS = tuple(QUESTIONS_SCHEMA["properties"]["entries"]["items"]["properties"])
 
@@ -302,7 +324,9 @@ def questions_validate(result, item, data, root, backlog_path) -> list:
     no unknown key, at most core.ENTRIES_MAX entries with ids E1, E2, ... in
     order, every text within its limit, on one line and without a code
     fence, the options and the source each kind requires, and every source
-    real. A git that fails makes a problem, never a raise."""
+    real. `detail`, `says` and `notice` are never a problem, whatever they
+    hold: questions_next leaves out what is not well-formed. A git that fails
+    makes a problem, never a raise."""
     if not isinstance(result, dict):
         return ["the result must be an object"]
     problems = []
@@ -325,10 +349,50 @@ def questions_validate(result, item, data, root, backlog_path) -> list:
 
 # ---- the handler
 
+def _fits(item, record) -> bool:
+    """Whether the item's factory object with this questions `record` stays
+    DETAIL_ROOM below core.FACTORY_MAX_BYTES, measured as core measures it."""
+    obj = dict(item.get("factory") or {}, questions=record)
+    text = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+    return len(store.plain_text(text).encode("utf-8")) <= core.FACTORY_MAX_BYTES - DETAIL_ROOM
+
+
+def _stored_entries(item, record, cfg) -> tuple:
+    """(the entries of `record` as they are stored, how many parts were left
+    out). First each `detail`, `says` and `notice` that is not well-formed
+    (factory_asks.kept_entry). Then, when the row would not fit with them,
+    every `detail`, and when that is not enough every `says` and `notice`.
+
+    A `detail` that is left out is read for a door word first, and a match
+    makes the entry irreversible (its decision is then a one-way door):
+    leaving out the one text that names the door must not take it away."""
+    door_list = doors.active(cfg)
+
+    def without(entry, parts):
+        left = {key: value for key, value in entry.items() if key not in parts}
+        if "detail" in parts and doors.word_match(entry.get("detail"), door_list):
+            left["irreversible"] = True
+        return left
+
+    entries, dropped = [], 0
+    for entry in record["entries"]:
+        parts = asks.kept_entry(entry)[1]
+        entries.append(without(entry, parts))
+        dropped += len(parts)
+    for parts in (("detail",), asks.ENTRY_PARTS):
+        if _fits(item, dict(record, entries=entries)):
+            break
+        dropped += sum(1 for entry in entries for part in parts if part in entry)
+        entries = [without(entry, parts) for entry in entries]
+    return entries, dropped
+
+
 def questions_next(item, result, ctx) -> dict:
     """The questions record and the move to screen, from a result that
     passed questions_validate. A file source is stored as the path the
-    validator checked. When no entry needs a verdict there is nothing to
+    validator checked, and of `detail`, `says` and `notice` what is well-formed
+    and fits the row (_stored_entries); the event's "dropped" says how many of
+    them were left out, when any was. When no entry needs a verdict there is nothing to
     screen: the item is placed at once, as after a screen with no verdicts.
     Runs inside core.write_lock: no git, no lock, no slow work (the
     precedents file is read when the item is placed at once)."""
@@ -342,6 +406,10 @@ def questions_next(item, result, ctx) -> dict:
     listed = ["questions-listed", {"run": ctx["run"], "entries": len(entries),
                                    "open": counts["open"], "assumed": counts["assumption"],
                                    "answered": counts["answered"]}]
+    entries, dropped = _stored_entries(item, record, ctx["cfg"])
+    record["entries"] = entries
+    if dropped:
+        listed[1]["dropped"] = dropped
     if any(map(decisions.needs_verdict, entries)):
         return {"stage": "screen", "factory": {"questions": record}, "event": listed}
     view = dict(item, factory=dict(item.get("factory") or {}, questions=record))
@@ -353,7 +421,7 @@ def questions_next(item, result, ctx) -> dict:
 
 
 def _questions_spec(item, cfg, result_path, ctx) -> dict:
-    text = stages.prompt("questions").replace("{input}",
+    text = stages.voiced("questions").replace("{input}",
                                               str(Path(result_path).parent / "input.json"))
     return stages.stage_spec(cfg, "questions", text, jsonSchema=QUESTIONS_SCHEMA)
 

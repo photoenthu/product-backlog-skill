@@ -134,6 +134,14 @@ def _voiced(name: str, lines: list) -> list:
     return lines[:at] + voice + lines[at + 1:]
 
 
+def voiced(name: str) -> str:
+    """The text of prompt `name` with its VOICE_MARK line, when it has one,
+    replaced by voice.md: for a prompt that has no part about the project's
+    instruction files, so no mode (filled is for one that has). A prompt
+    without the line is returned as it is."""
+    return "\n".join(_voiced(name, prompt(name).split("\n")))
+
+
 def filled(name: str, mode: str) -> str:
     """The text of prompt `name` for `mode` ("notes" or "edit"): the line of
     it that is VOICE_MARK, when it has one, is replaced by voice.md, the same
