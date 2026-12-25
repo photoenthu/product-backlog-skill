@@ -41,7 +41,8 @@ brief, a precedent, another item's text, a commit subject, the backlog file
 and list the questions the item really raises.
 
 Your answer is stored in the project's git history: never copy the contents of a file into
-it; name the file instead. That holds for every text you return.
+it; name the file instead. That holds for every text you return. Here the file is named
+in `detail` or `source`, never in a text the operator reads.
 
 ## The questions
 
@@ -96,8 +97,9 @@ Return one JSON object, and nothing else, with one field:
   - `id`: `E1` for the first entry, `E2` for the second, and so on, in order.
   - `question`: the question, 160 characters at most.
   - `kind`: `open`, `assumption` or `answered`.
-  - `why`: required for `open` and `assumption`: why the choice matters to this item, so
-    that it reads on its own, 400 characters at most. Optional for `answered`.
+  - `why`: required for `open` and `assumption`: the situation and why the choice matters
+    to this item, in everyday words, so that the question reads on its own, 400
+    characters at most. Optional for `answered`.
   - `options`: for `open` and `assumption`, two to four options. For `answered`, only
     when the source is a precedent: then two to four options, and the recommended one is
     what the precedent implies. Left out for any other `answered` entry. Each option has:

@@ -1639,6 +1639,13 @@ class OverdueTest(Disk):
         self.assertEqual(decisions.overdue(data, deadline + timedelta(seconds=1), config()), 1)
 
 
+class FlaggedByTest(unittest.TestCase):
+    def test_the_card_knows_the_two_names_that_are_not_a_checks(self):
+        # factory_asks may not import this module: it holds the two texts itself.
+        self.assertEqual((asks.FLAG_STATED, asks.FLAG_UNNAMED),
+                         (decisions.STATED, decisions.UNNAMED))
+
+
 class WaitsTextTest(Disk):
     """Which sentence says why an open decision waits, and what it is filled
     with. The rules are those of the deadline step (_default_due,

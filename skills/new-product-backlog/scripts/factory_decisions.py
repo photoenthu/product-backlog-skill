@@ -198,7 +198,7 @@ def build(entries, verdicts, item, cfg, doc, now) -> dict:
     door_list = doors.active(cfg)
     recorded = item_door_record(item, cfg)
     live = {p["id"] for p in precedents.in_force(doc)}
-    made, assumptions, asks = [], [], []
+    made, assumptions, asked = [], [], []
     dropped = 0
 
     def from_precedent(entry, verdict, pid, option, fits):
@@ -250,7 +250,7 @@ def build(entries, verdicts, item, cfg, doc, now) -> dict:
                 assumptions.append(_assumption(entry, option_answer(option), _source(source),
                                                own=option["key"] == entry["recommended"]))
         elif kind == "ask":
-            asks.append(entry["question"])
+            asked.append(entry["question"])
             made.append(_decision(entry, verdict, recorded, door_list, now, hours))
         else:
             raise core.BacklogError(f"{entry['id']} has an unknown verdict {kind!r}")
@@ -264,9 +264,9 @@ def build(entries, verdicts, item, cfg, doc, now) -> dict:
               "assumed": sum(1 for a in assumptions if a["source"] is None),
               "answered": sum(1 for a in assumptions if a["source"] is not None) + len(settled),
               "dropped": dropped}
-    if len(asks) > core.ASK_MAX:
+    if len(asked) > core.ASK_MAX:
         return {"decisions": [], "assumptions": assumptions, "counts": counts,
-                "tooMany": asks[:core.ENTRIES_MAX], "events": []}
+                "tooMany": asked[:core.ENTRIES_MAX], "events": []}
     events = []
     for decision in made:
         if "answer" in decision:

@@ -2740,6 +2740,7 @@ class CardWordsTabTest(unittest.TestCase):
         html = re.sub(r'"\s*\+\s*"', "", EDITOR.read_text(encoding="utf-8"))
         sentences = [s for entry in factory_asks.CARDS.values() for s in entry.values() if s]
         sentences += list(factory_asks.CARD_NOTES.values())
+        sentences += list(factory_asks.FLAGGED_BY.values())
         # The target's sentence has no piece long enough for the check below.
         self.assertTrue(factory_asks.CARD_TARGET.startswith("Merges into "))
         self.assertNotIn("Merges into", html)
@@ -2875,13 +2876,14 @@ class AlertsTabTest(_Rows):
     def test_the_page_holds_none_of_the_sentences(self):
         html = re.sub(r'"\s*\+\s*"', "", EDITOR.read_text(encoding="utf-8"))
         looked = 0
-        for kind, sentence in factory_asks.ALERTS.items():
-            for piece in re.split(r"\{[a-z]+\}", sentence):
-                if len(piece.strip()) < 24:
-                    continue
-                looked += 1
-                self.assertNotIn(piece.strip(), html, kind)
-        self.assertGreaterEqual(looked, len(factory_asks.ALERTS))
+        for table in (factory_asks.ALERTS, factory_asks.ALERT_CLAUSES):
+            for kind, sentence in table.items():
+                for piece in re.split(r"\{[a-z]+\}", sentence):
+                    if len(piece.strip()) < 24:
+                        continue
+                    looked += 1
+                    self.assertNotIn(piece.strip(), html, kind)
+        self.assertGreaterEqual(looked, len(factory_asks.ALERTS) + len(factory_asks.ALERT_CLAUSES))
 
 
 HOSTILE_HOME = "/Users/somebody/secret/plans"

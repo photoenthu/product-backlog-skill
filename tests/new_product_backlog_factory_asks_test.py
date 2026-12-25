@@ -501,6 +501,7 @@ class SentencesTest(unittest.TestCase):
                     if point["text"]:
                         self.sound(point["text"], core.ASK_TEXT_MAX)
         for text in (*asks.STANDING.values(), asks.UNKNOWN, asks.STANDING_NOTED,
+                     *(said.format(door="money") for said in asks.FLAGGED_BY.values()),
                      asks.STANDING_UNNAMED.format(verb="merge"),
                      asks.STANDING_UNNAMED.format(verb="push")):
             self.sound(text, core.ASK_TEXT_MAX)
@@ -1201,6 +1202,16 @@ class WaitsTest(unittest.TestCase):
                     self.assertNotRegex(text, r"[{}]|\s\s|None")
             self.assertEqual(factory_words(asks.WAITS[key]), [], key)
 
+    def test_a_label_that_ends_with_full_stops_gets_the_sentences_alone(self):
+        for label in ("Keep it.", "Keep it...", "Keep it. "):
+            for key, sentence in WAITS_SAID.items():
+                with self.subTest(key=key, label=label):
+                    self.assertEqual(self.said(key, label=label), sentence)
+        self.assertEqual(self.said("on", label="Use v1.2"),
+                         "If you do not answer by 2026-12-22 15:00 UTC, the factory goes with "
+                         "Use v1.2.")
+        self.assertEqual(self.said("on", label="..."), WAITS_SAID["waits"])     # no word left
+
     def test_a_flag_with_no_cause_on_record_names_none(self):
         for door in (None, {}, {"name": "publish"}, {"name": "publish", "matched": "  "},
                      {"matched": 5}, "publish"):
@@ -1262,8 +1273,23 @@ class DecisionCardTest(unittest.TestCase):
                                   {"key": "a", "label": "Option a", "leadsTo": "It does a.",
                                    "recommended": False}],
                       "waits": "It waits until noon.", "clock": True,
-                      "detail": "`csv.writer` or `json.dump`?"}],
+                      "detail": "`csv.writer` or `json.dump`?", "flaggedBy": None}],
             "goes": "", "user": [], "engineering": []})
+
+    def test_what_flagged_a_question_is_said_in_a_line_of_its_own(self):
+        cases = [
+            ("stated by the run", "No check flagged this. The factory itself judged that it may "
+                                  "be hard to undo."),
+            ("a recorded door", "A check flagged this item, and its name was not kept."),
+            ("money", "The check that flagged it is called money."),
+            (None, None), ("", None), (7, None)]
+        for door, said in cases:
+            with self.subTest(door=door):
+                [shown] = asks.decision_card(asked([question(reversible=False, door=door)]),
+                                             {})["open"]
+                self.assertEqual(shown["flaggedBy"], said)
+        [shown] = asks.decision_card(asked([question(door="d" * 900)]), {})["open"]
+        self.assertTrue(core.is_plain_line(shown["flaggedBy"], asks.CARD_LINE_MAX))
 
     def test_a_question_nothing_is_said_of_has_no_reason_to_wait(self):
         for said in ({}, None, [], {"Q1": None}, {"Q1": {"text": 5, "clock": 1}}):
@@ -1665,6 +1691,19 @@ class CardTest(unittest.TestCase):
                      waiting("groom-merge", pending={})):
             self.assertIsNone(asks.card(item, None, None, self.TARGET)["target"])
 
+    def test_a_card_that_refuses_the_accept_does_not_say_where_it_merges(self):
+        refused = (waiting("too-many-questions", verdict="merge"),
+                   waiting("triage-report", verdict="merge"))       # nothing to accept
+        for item in refused:
+            with self.subTest(reasons=item["factory"]["review"]["reasons"]):
+                found = asks.card(item, None, None, self.TARGET)
+                self.assertEqual((found["accept"], found["target"]), (None, None))
+        self.assertIn("There is nothing to accept for BL-012 yet.", found["notes"][-1])
+        # A flag that cannot be passed on is the plan's own refusal: the line is still true.
+        found = asks.card(waiting("groom-merge"), REFUSED, None, self.TARGET)
+        self.assertIsNone(found["accept"])
+        self.assertEqual(found["target"], "Merges into BL-004 Export every report (pending).")
+
     def test_a_target_of_a_wrong_shape_raises_nothing(self):
         for target in [*WRONG, ["BL-004"], {"id": "BL-004", "name": "x"}, {"status": 7},
                        dict(self.TARGET, name="a\nb"), dict(self.TARGET, status="a\nb"),
@@ -1856,6 +1895,10 @@ class WithheldWordsTest(unittest.TestCase):
         # One name alone that did not fit is shown as far as it goes.
         self.assertEqual(asks.withheld_words((form + "a" * 500)[:most]),
                          "all of " + "a" * room + "..." + end)
+        # The cut fell right after the first name's comma: that comma goes too.
+        comma = form + "a" * (room - 1) + ","
+        self.assertEqual(len(comma), most)
+        self.assertEqual(asks.withheld_words(comma), "all of " + "a" * (room - 1) + "..." + end)
         # Two under the limit nothing was cut.
         self.assertEqual(asks.withheld_words(form + "a" * (room - 7) + ", b.p"),
                          "all of " + "a" * (room - 7) + ", b.p" + end)
@@ -1877,6 +1920,25 @@ class WithheldWordsTest(unittest.TestCase):
                          "What it missed: all of a.py: the change was too large to show whole; "
                          "the ends of very long lines in b.csv. Read those parts yourself before "
                          "you merge.")
+
+    def test_what_does_not_fit_in_the_point_is_other_parts_with_no_number(self):
+        # The entries left out are kinds of part, and a number would be read as files.
+        def text(*stored):
+            return asks.ready("withheld", {"what": list(stored)}, "merge")["text"]
+        end = " Read those parts yourself before you merge."
+        long = self.FORMS[2][0].format(9, "a.tsx, b.tsx, " + "c" * 200)[:core.WITHHELD_TEXT_MAX]
+        cut = self.FORMS[1][0].format(1, "src/" + "d" * 120 + ".csv")
+        for stored in ((long, cut, cut), (long, cut, cut, cut)):
+            self.assertEqual(text(*stored),
+                             "What it missed: all of a.tsx, b.tsx and others: the change was too "
+                             "large to show whole; and other parts." + end)
+        # The first entry alone is over its room: its end is kept, then the same words.
+        name = "x" * (core.WITHHELD_TEXT_MAX - 70) + ".py"
+        said = text(self.FORMS[2][0].format(1, name)[:core.WITHHELD_TEXT_MAX - 2], *[long] * 3)
+        self.assertRegex(said, r"; and other parts\. Read those parts yourself")
+        self.assertNotRegex(said, r"and \d+ more")
+        self.assertTrue(core.is_plain_line(said, core.ASK_TEXT_MAX), len(said))
+        self.assertEqual(asks._listed(["a", "b"], 12, 3), "a and 4 more")      # every other caller
 
 
 # ---------------------------------------------------------------- the alerts ----

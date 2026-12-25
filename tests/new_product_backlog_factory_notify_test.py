@@ -132,6 +132,15 @@ class DecisionTextTest(unittest.TestCase):
                              "If you do not answer by 2026-12-21 14:00 UTC, the factory goes "
                              "with Option a."]))
 
+    def test_a_label_that_ends_with_a_full_stop_prints_one(self):
+        for label in ("Keep it.", "Keep it..."):
+            d = decision(options=[{"key": "a", "label": label, "leadsTo": "Nothing changes."},
+                                  {"key": "b", "label": "Drop it", "leadsTo": "It goes."}])
+            with self.subTest(label=label):
+                text = self.text(d)
+                self.assertIn("\nA: Keep it. Nothing changes.\nB: Drop it. It goes.\n", text)
+                self.assertTrue(text.endswith("the factory goes with Keep it."), text)
+
     def test_a_decision_with_no_context_has_no_line_for_it(self):
         bare = decision()
         del bare["context"]
@@ -338,6 +347,9 @@ class DeadlineWordingTest(unittest.TestCase):
     OPTIONS = [{"key": "a", "label": "Use SQLite", "leadsTo": "One file."},
                {"key": "b", "label": 'Two "rows" <b>', "leadsTo": "Two."}]
 
+    def ending(self, label):
+        return {"options": [dict(self.OPTIONS[0], label=label), self.OPTIONS[1]]}
+
     def decision(self, **over):
         return dict({"id": "Q1", "question": "Which?", "options": self.OPTIONS, "recommended": "a",
                      "reversible": True, "door": None, "deadline": "2026-12-20T12:00:00Z"}, **over)
@@ -346,7 +358,8 @@ class DeadlineWordingTest(unittest.TestCase):
         """Every sentence, on both sides of the deadline and at its second."""
         kinds = [{}, {"recommended": "b"}, {"recommended": "zz"}, {"options": []}, {"deadline": None},
                  {"suggested": {"precedent": "D-1", "option": "a", "fits": False}},
-                 {"suggested": {"precedent": "D-1", "option": "a", "fits": True}}]
+                 {"suggested": {"precedent": "D-1", "option": "a", "fits": True}},
+                 self.ending("Keep it."), self.ending("Wait and see..."), self.ending("...")]
         return [(self.decision(**over), mode, self.AT + timedelta(seconds=s))
                 for over in kinds for mode in ("on", "report", "off") for s in (-60, -1, 0, 60)]
 
@@ -361,6 +374,10 @@ class DeadlineWordingTest(unittest.TestCase):
         said = [notify.deadline_text(d, mode, "UTC", now) for d, mode, now in cases]
         self.assertEqual(run_tab(["dxDeadlineText"], self.CALL,
                                  [self.tab(*case) for case in cases]), said)
+        self.assertIn("If you do not answer by 2026-12-20 12:00 UTC, the factory goes with Keep "
+                      "it.", said)
+        self.assertIn("The time to answer has passed. The factory goes with Wait and see the next "
+                      "time it runs.", said)
         # Each of the six is among them: fill the marks and look for the rest.
         for name, sentence in notify.DEADLINE_TEXTS.items():
             pieces = [p for p in re.split(r"\{[a-z]+\}", sentence) if p]

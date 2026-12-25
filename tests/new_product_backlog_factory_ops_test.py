@@ -677,6 +677,36 @@ class StatusTest(Project):
         self.assertNotIn(cwd, json.dumps(status))
         self.assertEqual(store.load_state(self.path)["run"]["cwd"], cwd)    # kept for recovery
 
+    def test_a_stop_that_changes_during_the_status_leaves_its_fields_agreeing(self):
+        cfg = store.load_config(self.path)
+        cfg["enabled"] = True
+        store.save_config(self.path, cfg)
+        factory.set_stage(self.path, self.add("A"), "decide", NOW)
+        own = {"at": None, "by": "editor"}
+        machines = {"at": None, "by": "telegram"}
+        every = dict(machines, everywhere=True)
+        # (the first answer of each reader, what every later call says, the two fields)
+        cases = [((None, None), (own, machines), (None, None)),
+                 ((None, machines), (every, machines), (None, None)),
+                 ((every, None), (None, None), (every, machines)),
+                 ((own, None), (None, None), (own, None)),
+                 ((own, machines), (None, None), (own, machines))]
+        for first, later, shown in cases:
+            with self.subTest(first=first, later=later):
+                readers = [mock.Mock(side_effect=[one] + [then] * 9)
+                           for one, then in zip(first, later)]
+                with mock.patch.object(store, "stopped", readers[0]), \
+                        mock.patch.object(store, "machine_stopped", readers[1]), \
+                        mock.patch.object(factory, "_questions_ask", return_value=None) as asked:
+                    status = factory.status(self.path, NOW)
+                self.assertEqual((status["stopped"], status["stoppedEverywhere"]), shown)
+                self.assertIs(asked.call_args.args[3], shown[0] is not None)        # halted
+                self.assertEqual(readers[0].call_count, 1)
+                self.assertLessEqual(readers[1].call_count, 1)
+                self.assertEqual([a["kind"] for a in status["alerts"]],
+                                 (["stopped"] if shown[0] == own else [])
+                                 + (["stopped-everywhere"] if shown[1] else []))
+
     def test_everything_the_tab_shows(self):
         cfg = store.load_config(self.path)
         cfg.update(enabled=True, blackout=MARKET)

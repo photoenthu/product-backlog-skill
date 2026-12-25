@@ -993,6 +993,9 @@ def _instructions_check(add, cfg) -> None:
         INSTRUCTIONS_EDIT + (INSTRUCTIONS_OWN_DOOR if own else INSTRUCTIONS_BUILT_IN), note=True)
 
 
+NOT_NOW_MAX = 280        # a sentence of this note: three stages fit the 1,000 doctor prints
+
+
 def _not_now_check(add, state) -> None:
     """A note per stage the tick sets aside (state["notNow"]: a prepare's
     not-now reason, factory.NotNow), whatever build's mode: the factory
@@ -1006,8 +1009,8 @@ def _not_now_check(add, state) -> None:
             continue
         since = record.get("since")
         notes.append(fgit.clean(asks.alert("not-now", {"stage": stage,
-                                                       "detail": record.get("detail")}),
-                                asks.ALERT_MAX)
+                                                       "detail": record.get("detail")},
+                                           NOT_NOW_MAX), NOT_NOW_MAX)
                      + (f" (since {fgit.clean(since, 40)})" if isinstance(since, str) else ""))
     if notes:
         add("not now", True, " ".join(notes), note=True)
@@ -1579,13 +1582,15 @@ def doctor(backlog_path, probe: bool = False, runner=None, home=None,
     state = store.load_state(path)
     hold = state.get("hold")
     if hold:
-        ok, detail = False, factory.hold_summary(hold, cfg) + " " + detail
+        ok = False
+        detail = (fgit.clean(factory.hold_summary(hold, cfg), asks.ALERT_MAX) + " "
+                  + fgit.clean(detail, asks.ALERT_MAX))
     add("login", ok, detail)
 
     failed = state.get("commitFailed")
     if failed:
         add("commit", False,
-            asks.alert("commit", {"reason": failed.get("reason")})
+            fgit.clean(asks.alert("commit", {"reason": failed.get("reason")}), asks.ALERT_MAX)
             + f" Last refused at {failed.get('at')}. Check the project's git hooks and commit "
               "signing under launchd")
 

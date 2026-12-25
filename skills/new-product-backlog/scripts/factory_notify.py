@@ -293,9 +293,9 @@ def deadline_text(decision: dict, mode, tz, now=None) -> str:
         at = store.parse_iso(decision.get("deadline"))
     except (TypeError, ValueError):
         at = None
-    if option is None or at is None:
+    label = asks.bare_label(plain(option.get("label"), core.LABEL_MAX)) if option else ""
+    if not label or at is None:
         return DEADLINE_TEXTS["waits"]
-    label = plain(option.get("label"), core.LABEL_MAX)
     local = at.astimezone(_zone(tz))
     when = local.strftime("%Y-%m-%d %H:%M ") + (local.tzname() or "UTC")
     passed = now is not None and now >= at
@@ -330,7 +330,8 @@ def decision_text(project, item: dict, decision: dict, mode, detail, tz, now=Non
             lines.append(context)
         lines.append(plain(decision.get("question"), core.QUESTION_MAX))
         for option in options:
-            line = f"{_letter(option)}: {plain(option.get('label'), core.LABEL_MAX)}."
+            label = asks.bare_label(plain(option.get("label"), core.LABEL_MAX))
+            line = f"{_letter(option)}: {label}."
             if leads:
                 line = f"{line} {plain(option.get('leadsTo'), core.LEADS_TO_MAX)}".rstrip()
             lines.append(line)

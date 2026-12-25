@@ -2961,7 +2961,15 @@ def status(backlog_path, now: datetime | None = None) -> dict:
     git = intake.StaleGit(root)
     on = factory_stages.switched_on(cfg, factory_stages.STAGES)
     board: dict = {}
-    halted = not cfg["enabled"] or store.stopped(path) is not None
+    # Read once: a stop set or cleared meanwhile must not leave `stopped`,
+    # `stoppedEverywhere` and the cards' sentences saying different things.
+    # store.stopped reads the computer's stop too, unless the project has its own.
+    stopped = store.stopped(path)
+    if stopped is not None and stopped.get("everywhere") is True:
+        everywhere = {k: v for k, v in stopped.items() if k != "everywhere"}
+    else:
+        everywhere = store.machine_stopped() if stopped is not None else None
+    halted = not cfg["enabled"] or stopped is not None
     for item in data["items"]:
         state = item.get("factory")
         if not state:
@@ -3013,8 +3021,8 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         "notNow": {stage: dict(record, unchecked=_unchecked(record, cfg, now))
                    for stage, record in (state["notNow"] or {}).items()
                    if isinstance(record, dict)},
-        "stopped": store.stopped(path),
-        "stoppedEverywhere": store.machine_stopped(),
+        "stopped": stopped,
+        "stoppedEverywhere": everywhere,
         "blackout": {"active": hit is not None,
                      "until": store.iso(hit[1]) if hit else None,
                      "next": store.iso(upcoming) if upcoming else None},

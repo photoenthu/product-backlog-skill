@@ -2383,7 +2383,10 @@ function fxNotNowLines(notNow, alerts) {
   }).map(function (a) {
     const r = records[String(a.key).slice("not-now:".length)];
     if (!r || typeof r !== "object" || r.unchecked !== true) return a.text;
-    const seen = [r.seen, r.since].filter(function (v) { return typeof v === "string" && v; })[0];
+    let seen = [r.seen, r.since].filter(function (v) { return typeof v === "string" && v; })[0];
+    // As the server's sentences write a time; a text that is no time as it is.
+    const at = /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d)$/.test(seen || "") ? Date.parse(seen) : NaN;
+    if (!isNaN(at)) seen = new Date(at).toISOString().slice(0, 16).replace("T", " ") + " UTC";
     return a.text + (seen ? " Not checked since " + seen + "." : " Not checked for a while.");
   });
 }
@@ -2520,10 +2523,10 @@ function dxDeadlineText(decision, nowMs, mode, waits) {
   let label = null;
   (Array.isArray(d.options) ? d.options : []).forEach(function (o) {
     if (label === null && o && typeof o === "object" && o.key === d.recommended &&
-        typeof o.label === "string") label = o.label;
+        typeof o.label === "string") label = o.label.replace(/[. ]+$/, "");    // the sentence has its own full stop
   });
   const at = typeof d.deadline === "string" ? Date.parse(d.deadline) : NaN;
-  if (label === null || isNaN(at)) return "This waits for your answer. Nothing is chosen for you.";
+  if (!label || isNaN(at)) return "This waits for your answer. Nothing is chosen for you.";
   const pad = function (n) { return (n < 10 ? "0" : "") + n; };
   const t = new Date(at);
   const when = t.getUTCFullYear() + "-" + pad(t.getUTCMonth() + 1) + "-" + pad(t.getUTCDate()) + " " +
@@ -2558,7 +2561,9 @@ function dxDeadlineText(decision, nowMs, mode, waits) {
    Away from decide and build an item shows its headline and its open
    decisions, and no assumptions, since nothing goes ahead on them there.
    An assumption's index is its number for a dispute: from 1 among the
-   records that are objects, as the server counts them.
+   stored records that are objects, which is how factory_decisions.dispute
+   and "factory decide --assumption N" count them. The card sent by the
+   server names each by its place in the stored list, from 0.
    Every string a model or the operator wrote is returned as it is. */
 function dxCards(board, nowMs, mode, waits, deadlineText, askLines) {
   const isObj = function (v) { return !!v && typeof v === "object" && !Array.isArray(v); };
@@ -2632,7 +2637,8 @@ function dxCards(board, nowMs, mode, waits, deadlineText, askLines) {
               text: "An earlier answer of yours (" + text(s.precedent) + ") would choose: " + label + "." };
           }
           return { id: d.id, question: text(d.question), context: text(d.context), options: options(d),
-            flagged: d.reversible !== true, door: isText(d.door) ? d.door : null, detail: text(d.detail),
+            flagged: d.reversible !== true, flaggedBy: isText(say.flaggedBy) ? say.flaggedBy : null,
+            detail: text(d.detail),
             deadlineText: say.clock === true ? deadlineText(d, nowMs, mode, waits) : text(say.waits),
             suggestion: suggestion };
         }),
@@ -5253,13 +5259,13 @@ function dxAnswerControls(card, d, ui, change) {
 }
 
 /* One open decision: the situation, the question, the options, why it waits.
-   Its exact technical meaning and the name of what flagged it are in the
-   fold. */
+   Its exact technical meaning and what flagged it (the server's own line)
+   are in the fold. */
 function dxOpenEl(card, d, ui) {
   const settling = card.stage === "decide" || card.stage === "build";
   const controls = settling ? dxAnswerControls(card, d, ui, false) : [];
   const exact = [d.detail ? h("div", { class: "fx-pre dx-detail" }, d.detail) : null,
-    d.door ? h("div", { class: "fx-detail fx-pre" }, "What flagged it: " + d.door + ".") : null];
+    d.flaggedBy ? h("div", { class: "fx-detail fx-pre" }, d.flaggedBy) : null];
   return h("div", { class: "dx-decision", "data-decision": d.id },
     d.context ? h("p", { class: "fx-pre dx-context" }, d.context) : null,
     h("strong", { class: "fx-pre dx-question" }, d.question),
@@ -5270,7 +5276,7 @@ function dxOpenEl(card, d, ui) {
     settling ? controls.slice(1)
       : h("div", { class: "fx-detail dx-readonly" }, "It can be answered when " + card.id +
           " is at decide or build. It is at " + card.stage + " now."),
-    d.detail || d.door ? dxFold("decision:" + card.id + ":" + d.id, "Exact meaning", exact) : null);
+    d.detail || d.flaggedBy ? dxFold("decision:" + card.id + ":" + d.id, "Exact meaning", exact) : null);
 }
 
 /* What the factory goes ahead on: what someone using the product would

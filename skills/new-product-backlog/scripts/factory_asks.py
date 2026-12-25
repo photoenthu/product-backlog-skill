@@ -486,6 +486,16 @@ is true is factory_decisions.waits_text's to say: it reads the record as the
 step does that settles a question at its deadline. None says that something
 cannot be undone: code knows only that a flag matched."""
 
+FLAG_STATED = "stated by the run"       # factory_decisions.STATED (a test keeps them equal)
+FLAG_UNNAMED = "a recorded door"        # factory_decisions.UNNAMED, likewise
+FLAGGED_BY = {
+    FLAG_STATED: "No check flagged this. The factory itself judged that it may be hard to undo.",
+    FLAG_UNNAMED: "A check flagged this item, and its name was not kept.",
+    "named": "The check that flagged it is called {door}.",
+}
+"""What flagged an open question, by the `door` stored on it: the two stored
+texts that are not a check's name, then every other one."""
+
 GOES = "The factory will go ahead on these unless you say otherwise"
 
 _CARRIED = re.compile(r"carried from (\S+) by a merge: (.*)")    # factory_intake._door_onto
@@ -523,19 +533,21 @@ def _end(path, room) -> str:
     return CUT + path[len(path) - max(0, room - len(CUT)):] if room > len(CUT) else CUT[:room]
 
 
-def _listed(names, room, more=0, between=", ") -> str:
+def _listed(names, room, more=0, between=", ", others=None) -> str:
     """`names` in a row, then "and N more" for the `more` not among them:
     as many as fit in `room` characters, the first one always, cut to its
-    end when it is too long alone."""
+    end when it is too long alone. `others` is said in place of "and N
+    more" where a number would be read as a count of something else."""
+    def ending(rest):
+        return "" if not rest else others or f" and {_number(rest)} more"
+
     for shown in range(len(names), 0, -1):
-        rest = more + len(names) - shown
-        said = between.join(names[:shown]) + (f" and {_number(rest)} more" if rest else "")
+        said = between.join(names[:shown]) + ending(more + len(names) - shown)
         if len(said) <= room:
             return said
     if not names:
         return ""
-    rest = more + len(names) - 1
-    tail = f" and {_number(rest)} more" if rest else ""
+    tail = ending(more + len(names) - 1)
     return _end(names[0], room - len(tail)) + tail
 
 
@@ -611,7 +623,7 @@ def withheld_words(text) -> str:
         names = found.groupdict().get("names") or ""
         if len(said) >= core.WITHHELD_TEXT_MAX - 1:
             whole = names.rpartition(", ")[0]
-            names = f"{whole} and others" if whole else names.rstrip(".") + CUT
+            names = f"{whole} and others" if whole else names.rstrip(".,") + CUT
         return words.format(n=_count(count, "file"), more=_count(count, "more file"), names=names,
                             they="it" if one else "they", their="its" if one else "their",
                             name="name" if one else "names", are="is" if one else "are")
@@ -642,8 +654,10 @@ def _sentence(key, facts) -> tuple:
                                                             core.WITHHELD_TEXT_MAX)]
         # The sentence has its own full stop; a text that was cut keeps its mark.
         what = [said if said.endswith(CUT) else said.rstrip(".") for said in what]
+        # Each entry is a kind of part, so a number after them would be read as files.
         return ("withheld", {}, "what",
-                lambda room: _listed(what, room, between="; ") or "parts of it")
+                lambda room: _listed(what, room, between="; ", others="; and other parts")
+                or "parts of it")
     if key == "escalated":
         if not text("reason"):
             return "escalated, no reason", {}, None, None
@@ -1037,15 +1051,23 @@ def lines(ask) -> list:
 
 # ------------------------------------------------ the questions of an item ----
 
+def bare_label(label) -> str:
+    """An option's label as a sentence of code's own holds it: without the
+    full stops at its end, because the sentence puts its own after it (the
+    page's dxDeadlineText does the same)."""
+    return label.rstrip(". ")
+
+
 def waits(key, label="", when="", door=None) -> str:
     """The sentence of WAITS that `key` names, filled, of at most WAITS_MAX
-    characters. `label` is the option the factory would go with, `when` the
+    characters. `label` is the option the factory would go with (said as
+    bare_label gives it), `when` the
     deadline as the caller shows a time, `door` the row's record of the flag
     ({"name", "matched"}) or None. The key `door` without a cause on record
     is said as `door-plain`: no cause is made up. An unknown key, or a
     sentence whose option or time is missing, is said as `waits`. Never
     raises."""
-    label = store.one_line(label, core.LABEL_MAX)
+    label = bare_label(store.one_line(label, core.LABEL_MAX))
     when = store.one_line(when, WHEN_MAX)
     cause = store.one_line(_rec({"door": door}, "door").get("matched"), core.REVIEWED_REASON_MAX)
     if key == "door" and not cause:
@@ -1056,6 +1078,16 @@ def waits(key, label="", when="", door=None) -> str:
         template = WAITS["waits"]
     return _fill(template, WAITS_MAX, "cause", lambda room: _cause(cause, room),
                  label=label, when=when)
+
+
+def _flagged_by(door):
+    """What flagged a question, in one line, from the `door` stored on it;
+    None for a question with none."""
+    door = store.one_line(door, 1000)
+    if not door:
+        return None
+    template = FLAGGED_BY[door if door in (FLAG_STATED, FLAG_UNNAMED) else "named"]
+    return _fill(template, CARD_LINE_MAX, "door", lambda room: _start(door, room))
 
 
 def _open(decision, said) -> dict:
@@ -1072,7 +1104,8 @@ def _open(decision, said) -> dict:
             "question": store.one_line(decision.get("question"), core.QUESTION_MAX),
             "options": options, "waits": store.one_line(said.get("text"), WAITS_MAX),
             "clock": said.get("clock") is True,
-            "detail": store.one_line(decision.get("detail"), core.DETAIL_MAX)}
+            "detail": store.one_line(decision.get("detail"), core.DETAIL_MAX),
+            "flaggedBy": _flagged_by(decision.get("door"))}
 
 
 def _assumption(place, record) -> dict:
@@ -1107,8 +1140,9 @@ def decision_card(item, waits) -> dict:
 
       headline     how many questions are open, and that the build waits for
                    them where it does (_open_headline); "" with none
-      open         [{id, context, question, options, waits, clock, detail}],
-                   each option {key, label, leadsTo, recommended}
+      open         [{id, context, question, options, waits, clock, detail,
+                   flaggedBy}], each option {key, label, leadsTo,
+                   recommended}; `flaggedBy` (_flagged_by) a line or None
       goes         the line above the assumptions; "" with none
       user         the assumptions a user would notice, [{index, text,
                    question, answer, detail}]
@@ -1410,7 +1444,9 @@ def card(item, plan=None, stale=None, target=None):
     names: {"id", "name", "status"}, False when the backlog holds no such
     item, or None when nobody looked, and then nothing is said or decided of
     it. A target that is gone or not open refuses the Accept, as
-    factory_intake._merge does. The key `target` names an open one.
+    factory_intake._merge does. The key `target` names an open one, and only
+    where nothing on the row refuses the Accept (a flag that the plan cannot
+    pass on is no such thing: the item would still merge into it).
 
     Pure and cheap (the tab asks for it on every refresh); never raises,
     because a row can arrive with a pull."""
@@ -1460,8 +1496,7 @@ def card(item, plan=None, stale=None, target=None):
     without = refused == "changed-text" or (refused == "no-basis" and verdict in ("stands", "revise"))
     offer = not plan.get("refusal") and (without or (can and (reason is None or accept is not None)))
     merges = None
-    if target and verdict == "merge" and refused != "closed" and target["status"] in OPEN_STATUSES \
-            and marks["target"] != "another item":
+    if target and verdict == "merge" and refused is None:       # so it is open, and named
         merges = _said(CARD_TARGET, _target_marks(marks, target))
     return {"headline": _said(CARDS[reason]["headline"], marks) if reason else CARD_UNKNOWN,
             "proposes": kept.get("proposes"), "why": kept.get("why"),

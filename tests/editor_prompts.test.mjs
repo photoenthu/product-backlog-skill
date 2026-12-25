@@ -1414,7 +1414,8 @@ const asked = (it, clock) => Object.assign({}, it, { questionsAsk: {
   headline: "Headline of " + it.id,
   open: (it.decisions || []).filter((d) => d && d.id && !d.answer).map((d) => ({ id: d.id,
     context: d.context || "", question: d.question, options: [], detail: d.detail || "",
-    waits: "Sent for " + d.id + ".", clock: (clock || []).indexOf(d.id) >= 0 })),
+    waits: "Sent for " + d.id + ".", clock: (clock || []).indexOf(d.id) >= 0,
+    flaggedBy: d.door ? "Sent of the flag on " + d.id + "." : null })),
   goes: "Goes ahead.",
   user: (it.assumptions || []).map((a, i) => ({ a: a, i: i })).filter((x) => x.a.notice === "user")
     .map((x) => ({ index: x.i, text: x.a.says, question: x.a.question, answer: x.a.answer, detail: x.a.detail || "" })),
@@ -1443,11 +1444,11 @@ assert.deepEqual(c20.open[0], {
               line: "b) Use SQLite  (recommended)" },
             { key: "a", label: "Use Postgres", leadsTo: "A server to run and back up.", recommended: false,
               line: "a) Use Postgres" }],
-  flagged: false, door: null, detail: "",
+  flagged: false, flaggedBy: null, detail: "",
   deadlineText: "If you do not answer by 2026-12-20 12:00 UTC, the factory goes with Use SQLite.",
   suggestion: null });
 assert.equal(c20.open[1].flagged, true);
-assert.equal(c20.open[1].door, "database");
+assert.equal(c20.open[1].flaggedBy, "Sent of the flag on Q2.");    // the server's line, as it is
 assert.equal(c20.open[1].context, "");
 assert.equal(c20.open[1].deadlineText, "Sent for Q2.");       // its words do not change with the time
 assert.equal(c20.open[2].deadlineText, "Sent for Q3.");
@@ -2019,9 +2020,16 @@ assert.deepEqual(fxNotNowLines({ build: aside(), verify: aside() }, sent("merge"
   ["Sent for build.", "Sent for verify."]);
 // A reason nothing has looked at for a while says so: the sentence may be out of date.
 assert.deepEqual(fxNotNowLines({ build: aside({ unchecked: true }) }, setAside("build")),
-  ["Sent for build. Not checked since 2026-12-21T10:00:00Z."]);
+  ["Sent for build. Not checked since 2026-12-21 10:00 UTC."]);
 assert.deepEqual(fxNotNowLines({ build: aside({ unchecked: true, seen: undefined }) }, setAside("build")),
-  ["Sent for build. Not checked since 2026-12-20T10:00:00Z."]);
+  ["Sent for build. Not checked since 2026-12-20 10:00 UTC."]);
+// A time with an offset is said in UTC; a text that is no time is shown as it is.
+assert.deepEqual(fxNotNowLines({ build: aside({ unchecked: true, seen: "2026-12-21T05:03:09-05:00" }) }, setAside("build")),
+  ["Sent for build. Not checked since 2026-12-21 10:03 UTC."]);
+for (const odd of ["yesterday", "tick 5", "2026-12-21", "2026-99-99T10:00:00Z"]) {
+  assert.deepEqual(fxNotNowLines({ build: aside({ unchecked: true, seen: odd }) }, setAside("build")),
+    ["Sent for build. Not checked since " + odd + "."]);
+}
 assert.deepEqual(fxNotNowLines({ build: aside({ unchecked: true, seen: 7, since: null }) }, setAside("build")),
   ["Sent for build. Not checked for a while."]);
 for (const records of [undefined, null, "x", {}, { build: null }]) {

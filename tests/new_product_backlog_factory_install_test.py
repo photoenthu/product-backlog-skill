@@ -246,6 +246,24 @@ class DoctorTest(DoctorBase):
                          "2026-12-14T15:00:00Z. Check the project's git hooks and commit signing "
                          "under launchd")
 
+    def test_a_path_in_the_commit_and_login_lines_is_cut_to_its_file(self):
+        where = "/Users/someone/work/hooks/pre-commit"
+        state = store.load_state(self.path)
+        state["commitFailed"] = {"at": "2026-12-14T15:00:00Z", "reason": f"{where} refused it"}
+        state["hold"] = {"kind": "login", "since": "2026-12-14T15:00:00Z", "until": None,
+                         "nextProbeAt": None, "tries": 1, "detail": f"no login in {where}"}
+        state["probe"] = {"at": "2026-12-14T15:00:00Z", "ok": False,
+                          "error": f"no login in {where}"}
+        store.save_state(self.path, state)
+        checks = self.doctor()
+        self.assertIn("git: \u2026/pre-commit refused it. Nothing", checks["commit"]["detail"])
+        self.assertTrue(checks["commit"]["detail"].endswith("under launchd"))
+        self.assertIn("(no login in \u2026/pre-commit)", checks["login"]["detail"])
+        self.assertTrue(checks["login"]["detail"].endswith(
+            "last probe at 2026-12-14T15:00:00Z: no login in \u2026/pre-commit"), checks["login"])
+        for name in ("commit", "login"):
+            self.assertNotIn("/Users/", checks[name]["detail"])
+
     def test_installed_and_loaded(self):
         self.installed()
         check = self.doctor()["launchd"]
@@ -2535,6 +2553,17 @@ class BuildDoctorTest(unittest.TestCase):
         self.assertEqual(check["detail"],
                          "Nothing is being built for now: npm ci failed in \u2026/x. It starts "
                          "again by itself once that is gone. (since 2026-12-22T08:00:00Z)")
+
+    def test_three_stages_set_aside_for_long_reasons_are_all_shown(self):
+        record = {"check": "setup", "detail": "the set-up failed " * 40,
+                  "since": "2026-12-22T08:00:00Z", "seen": "2026-12-22T09:00:00Z", "item": "BL-001"}
+        self.set_state(notNow={stage: record for stage in ("build", "review", "verify")})
+        shown = self.line("not now")["detail"]
+        self.assertLessEqual(len(shown), 1000)      # what doctor prints of a line (backlog.SHOWN_MAX)
+        for opening in ("Nothing is being built", "Nothing is being reviewed",
+                        "Nothing is being tested"):
+            self.assertIn(opening + " for now: the set-up failed", shown)
+        self.assertEqual(shown.count("It starts again by itself once that is gone. (since "), 3)
 
     def test_long_texts_keep_their_end(self):
         # Review D M1: git's file names fell past 64 characters.
