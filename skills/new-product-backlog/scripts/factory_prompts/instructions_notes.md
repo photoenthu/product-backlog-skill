@@ -15,8 +15,9 @@ text, a blank line too, so no blank line stands before a section's heading. A pa
 no line removes the prompt's line.
 
 These parts are the sentences the prompts held in release 0.18.1, word for word. A test
-compares every prompt filled from this file with its 0.18.1 text, byte for byte. Change
-nothing here unless that test's fixtures change with it.
+compares every prompt filled from this file with a kept copy, byte for byte: `review.md`
+with its text of release 0.20.0, which brought the ask, and the other four with their
+0.18.1 text. Change nothing here unless that test's fixtures change with it.
 ## build
 {instructions}
 - `docNotes`: at most 3 things the project's instruction files should say after this

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,7 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
 import core  # noqa: E402
 import factory  # noqa: E402
+import factory_asks as asks  # noqa: E402
 import factory_events as events  # noqa: E402
 import factory_jobs as jobs  # noqa: E402
 import factory_machine as machine  # noqa: E402
@@ -2912,10 +2914,18 @@ class BacklogOnlyCommitInASubfolderTest(unittest.TestCase):
 
 # ------------------------------------------- the instruction files' texts ----
 
-PROMPTS_0_18_1 = Path(__file__).resolve().parent / "fixtures" / "prompts_0_18_1"
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+PROMPTS_0_18_1 = FIXTURES / "prompts_0_18_1"
+PROMPTS_NOTES = FIXTURES / "prompts_notes"      # a prompt whose text moved on since 0.18.1
 FILLED = ("build", "build_full", "review", "build_agents/implementer",
           "build_agents/reviewer")
 MARK = stages.INSTRUCTIONS_MARK
+VOICE = stages.VOICE_MARK
+MOVED = ("review",)         # its copy is in prompts_notes; the others' in prompts_0_18_1
+
+
+def kept_prompt(name) -> Path:
+    return (PROMPTS_NOTES if name in MOVED else PROMPTS_0_18_1) / f"{name}.md"
 
 
 class FilledTest(unittest.TestCase):
@@ -2993,6 +3003,38 @@ class FilledTest(unittest.TestCase):
                                  f"the prompt {name} holds {marks} {MARK} line(s) and "
                                  f"instructions_notes.md has {parts} part(s) for it")
 
+    def test_the_voice_mark_line_gets_the_whole_voice_file_in_both_modes(self):
+        self.assertEqual(stages.VOICE_MARK, "{voice}")
+        self.write("voice", "Say it plainly.\n\n- One thing.\n")
+        self.write("p", f"one\n\n{VOICE}\n\ntwo\n")
+        self.write("instructions_notes", "")
+        self.write("instructions_edit", "")
+        for mode in store.INSTRUCTION_MODES:
+            with self.subTest(mode=mode):
+                self.assertEqual(stages.filled("p", mode),
+                                 "one\n\nSay it plainly.\n\n- One thing.\n\ntwo\n")
+
+    def test_the_voice_disturbs_neither_the_parts_nor_their_order(self):
+        self.write("voice", "V\n")
+        self.write("p", f"{MARK}\none\n{VOICE}\n{MARK}\n")
+        self.write("instructions_notes", f"## p\nA\n{MARK}\nB\n")
+        self.assertEqual(stages.filled("p", "notes"), "A\none\nV\nB\n")
+
+    def test_a_prompt_without_the_voice_mark_does_not_read_the_voice(self):
+        # No voice.md in the folder: reading it would raise.
+        self.write("p", f"see {VOICE} here\n {VOICE}\n{VOICE} \n")
+        self.write("instructions_notes", "")
+        self.assertEqual(stages.filled("p", "notes"), f"see {VOICE} here\n {VOICE}\n{VOICE} \n")
+
+    def test_a_prompt_with_two_voice_marks_is_refused(self):
+        self.write("voice", "V\n")
+        self.write("p", f"{VOICE}\none\n{VOICE}\n")
+        self.write("instructions_notes", "")
+        with self.assertRaises(ValueError) as caught:
+            stages.filled("p", "notes")
+        self.assertEqual(str(caught.exception),
+                         "the prompt p holds 2 {voice} lines: at most one")
+
     def test_an_unknown_mode_is_refused(self):
         self.write("p", "one\n")
         for mode in ("", "off", "Edit", None):
@@ -3012,16 +3054,50 @@ class InstructionTextsTest(unittest.TestCase):
     PARTS = {"build": 2, "build_full": 2, "review": 5, "build_agents/implementer": 1,
              "build_agents/reviewer": 1}
 
-    def test_in_notes_every_prompt_is_release_0_18_1_byte_for_byte(self):
+    def test_in_notes_every_prompt_is_its_kept_copy_byte_for_byte(self):
+        # Four are release 0.18.1's text. The review's moved on in 0.20.0,
+        # which brought the ask, and is compared with the copy kept then.
         for name in FILLED:
             with self.subTest(prompt=name):
-                wanted = (PROMPTS_0_18_1 / f"{name}.md").read_bytes()
-                self.assertEqual(stages.filled(name, "notes").encode("utf-8"), wanted)
+                self.assertEqual(stages.filled(name, "notes").encode("utf-8"),
+                                 kept_prompt(name).read_bytes())
 
     def test_the_kept_prompts_are_the_five_and_no_other(self):
-        found = sorted(p.relative_to(PROMPTS_0_18_1).as_posix()[:-len(".md")]
-                       for p in PROMPTS_0_18_1.rglob("*") if p.is_file())
-        self.assertEqual(found, sorted(FILLED))
+        def held(folder):
+            return sorted(p.relative_to(folder).as_posix()[:-len(".md")]
+                          for p in folder.rglob("*") if p.is_file())
+
+        self.assertEqual(held(PROMPTS_NOTES), sorted(MOVED))
+        self.assertEqual(held(PROMPTS_0_18_1), sorted(set(FILLED) - set(MOVED)))
+
+    def test_the_two_modes_differ_exactly_at_the_parts(self):
+        # What the 0.18.1 copy of the review prompt was for: in `notes` a
+        # prompt holds nothing of the instruction edit. Each filling is the
+        # same common text with that mode's parts between, and no line only
+        # `edit` has is in the `notes` one.
+        for name in FILLED:
+            common = [[]]
+            for line in stages.prompt(name).split("\n"):
+                if line == MARK:
+                    common.append([])
+                elif line == VOICE:
+                    common[-1].extend(stages.prompt("voice").rstrip("\n").split("\n"))
+                else:
+                    common[-1].append(line)
+            parts = {mode: stages.instruction_parts(mode)[name]
+                     for mode in store.INSTRUCTION_MODES}
+            for mode, own in parts.items():
+                with self.subTest(prompt=name, mode=mode):
+                    wanted = list(common[0])
+                    for part, after in zip(own, common[1:]):
+                        wanted += part + after
+                    self.assertEqual(stages.filled(name, mode).split("\n"), wanted)
+            lines = {mode: {line for part in own for line in part if line.strip()}
+                     for mode, own in parts.items()}
+            only_edit = lines["edit"] - lines["notes"]
+            self.assertTrue(only_edit, name)
+            self.assertEqual(only_edit & set(stages.filled(name, "notes").split("\n")), set(),
+                             name)
 
     def test_both_files_hold_the_same_sections_with_the_same_number_of_parts(self):
         for mode in store.INSTRUCTION_MODES:
@@ -3036,8 +3112,9 @@ class InstructionTextsTest(unittest.TestCase):
             with self.subTest(prompt=name):
                 notes, edit = stages.filled(name, "notes"), stages.filled(name, "edit")
                 self.assertEqual(stages.prompt(name).split("\n").count(MARK), self.PARTS[name])
-                self.assertNotIn(MARK, notes)
-                self.assertNotIn(MARK, edit)
+                for mark in (MARK, VOICE):
+                    self.assertNotIn(mark, notes)
+                    self.assertNotIn(mark, edit)
                 self.assertNotEqual(notes, edit)
 
     def test_every_other_prompt_holds_no_mark_and_is_left_as_it_is(self):
@@ -3066,6 +3143,54 @@ class InstructionTextsTest(unittest.TestCase):
             raw = stages.prompt(f"instructions_{mode}")
             self.assertNotIn("\u2014", raw)
             self.assertNotIn("\u2013", raw)
+
+
+class VoiceTest(unittest.TestCase):
+    """factory_prompts/voice.md: how every run writes to the operator. One
+    file, carried whole by each prompt that carries it."""
+
+    def blocks(self):
+        """The file's paragraphs and list entries, each on one line."""
+        raw = stages.prompt("voice")
+        return [" ".join(block.split()) for block in re.split(r"\n\n|\n(?=- )", raw)]
+
+    def test_the_prompts_that_carry_it_carry_it_whole_and_once(self):
+        voice = stages.prompt("voice").rstrip("\n")
+        carriers = [name for name in sorted(
+            p.relative_to(stages.PROMPTS_DIR).as_posix()[:-len(".md")]
+            for p in stages.PROMPTS_DIR.rglob("*.md"))
+            if VOICE in stages.prompt(name).split("\n")]
+        self.assertEqual(carriers, ["review"])
+        for name in carriers:
+            for mode in store.INSTRUCTION_MODES:
+                with self.subTest(prompt=name, mode=mode):
+                    self.assertEqual(stages.filled(name, mode).count("\n" + voice + "\n"), 1)
+
+    def test_it_says_each_rule_and_shows_one_example_of_each_kind(self):
+        text = " ".join(self.blocks())
+        for words in ("talking to a product manager", "They do not know this factory",
+                      "Sort by what the reader must do",
+                      "what the concern is, what is already known about it, and what to do",
+                      "Never use the factory's own words", "A setting of the project is not a "
+                      "reason", "whether the finished work bears that out",
+                      "No code names in a headline or in a question", "Be short"):
+            self.assertIn(words, text)
+        for start in ("Good: ", "Bad: "):
+            self.assertEqual(sum(1 for b in self.blocks() if b.startswith(start)), 1, start)
+
+    def test_a_factory_word_stands_only_where_it_is_forbidden(self):
+        rule = [b for b in self.blocks() if b.startswith("- Never use the factory's own words")]
+        self.assertEqual(len(rule), 1)
+        rest = " ".join(b for b in self.blocks() if b != rule[0] and not b.startswith("Bad: "))
+        for word in asks.FACTORY_WORDS:
+            with self.subTest(word=word):
+                self.assertIn(f'"{word.strip()}"', rule[0])
+                self.assertIsNone(re.search(rf"\b{re.escape(word.strip())}\b", rest, re.I), rest)
+
+    def test_it_holds_no_mark_and_no_long_dash(self):
+        raw = stages.prompt("voice")
+        for mark in (MARK, VOICE, "{input}", "{diff}", "\u2014", "\u2013"):
+            self.assertNotIn(mark, raw)
 
 
 if __name__ == "__main__":

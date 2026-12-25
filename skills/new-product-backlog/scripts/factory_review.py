@@ -69,7 +69,10 @@ and decides the next stage.
   next      (inside the write lock: no git, no slow work) the reviewed
             record, with the model the run used, what it was not shown
             (`withheld`) and `notPlain` when it has entries (a person then
-            merges: person_merges); `pass` and `escalate` go to merge with a
+            merges: person_merges), and, for `pass` and `escalate`, what is
+            well formed of the `ask` the run wrote for the person who
+            decides (factory_asks.kept: a bad part is left out, and never
+            costs the review); `pass` and `escalate` go to merge with a
             pull-request record (factory_merge.first_record), `changes` back to build with the findings
             as evidence (factory_build.back), or parks a return past the
             rework limit.
@@ -106,6 +109,7 @@ from pathlib import Path
 import core
 import factory_store as store
 import factory_stages as stages     # first of the factory's modules: it loads the rest in order
+import factory_asks as asks
 import factory_build as build
 import factory_events as events
 import factory_exec as fexec
@@ -194,9 +198,25 @@ REVIEW_SCHEMA = _object({
         {"file": _text(core.PATH_MAX), "text": _text(core.NOT_PLAIN_TEXT_MAX),
          "why": _text(core.NOT_PLAIN_WHY_MAX)}, ["file", "text", "why"])},
     "reason": _text(core.REVIEWED_REASON_MAX),
+    "ask": {"type": "object", "properties": {
+        "changed": {"type": "string"},
+        "points": {"type": "array", "items": {"type": "object", "properties": {
+            "about": {"type": "string"}, "level": {"type": "string"},
+            "title": {"type": "string"}, "text": {"type": "string"}}}},
+        "after": {"type": "array", "items": {"type": "string"}}}},
 }, ["verdict", "reason"])
 """The review result, as the run's --json-schema. Every rule, and every rule
-a schema cannot say, is checked again in review_validate."""
+a schema cannot say, is checked again in review_validate, but for `ask`:
+that is words for the operator. Its schema gives the shape and no limit,
+because the CLI is handed this schema and nobody has measured what it does
+with a result that breaks a limit: a sentence that is too long must never
+cost a paid review. The prompt says every limit, and factory_asks.kept
+bounds and filters what comes back."""
+
+ASK_ROOM = 4 * 1024
+"""Bytes of the row's bound (core.FACTORY_MAX_BYTES) an ask must leave free
+for what the merge step writes later. An ask that would not is not stored:
+a review that fits the row without one must not fail for one."""
 
 CRITERION_KEYS = ("criterion", "status", "where")
 FINDING_KEYS = ("severity", "file", "text")
@@ -246,7 +266,7 @@ def review_spec(item, cfg, result_path, ctx) -> dict:
 
     The prompt is filled for the instruction files' mode (stages.filled,
     store.instruction_mode): in `edit` the text asks for `notPlain` and says
-    what the working folder holds; in `notes` it is release 0.18.1's text.
+    what the working folder holds; in `notes` it says nothing of either.
     The schema is one for both modes: review_validate refuses a `notPlain`
     with entries where no instruction file was edited."""
     checkout = os.path.realpath(
@@ -840,7 +860,9 @@ def review_input(item, cfg, data, ctx) -> dict:
     described as the row records it: its method, the sub-agents code saw,
     whether a reviewer came last, whether the commit was replayed, its doc
     notes, and its surfaces (_surfaces). The build's spec and plan are never
-    given."""
+    given. `concerns` is what code says a person deciding may need to know
+    (factory_asks.concerns), which the run writes its `ask` about; what was
+    withheld is taken from the facts, since the row does not hold it yet."""
     import factory_decisions as decisions
     record, head, base = _records(item)
     facts = _facts(ctx, head)
@@ -859,6 +881,7 @@ def review_input(item, cfg, data, ctx) -> dict:
         "verify": {"commands": [{"name": c.get("name"), "exit": c.get("exit")}
                                 for c in checked.get("commands") or [] if isinstance(c, dict)],
                    "baseTests": checked.get("baseTests")},
+        "concerns": asks.concerns(item, cfg, withheld=facts["withheld"]),
         "files": copy.deepcopy(facts["files"]),
         "instructionEdits": copy.deepcopy(facts["instructionEdits"]),
         "diffFile": DIFF_FILE,
@@ -1018,6 +1041,9 @@ def review_validate(result, item, ctx) -> list:
     required: whether an added instruction line is a plain fact is the one
     question code cannot answer, so the review may not skip it.
 
+    `ask` is a field of the result and nothing in it is a problem, whatever
+    its shape: review_next keeps what is well formed (factory_asks.kept).
+
     A git that fails, and facts that cannot be read, make a problem, never
     a raise."""
     if not isinstance(result, dict):
@@ -1119,6 +1145,34 @@ def evidence(findings, unfinished=(), not_plain=()) -> str:
                      + [_finding_line(f) for f in ordered if f["severity"] != "blocker"])
 
 
+def _ask_fits(item, record, pr, ask) -> bool:
+    """Whether the item's factory object, with this reviewed record, this
+    pull-request record and `ask` on the first, stays ASK_ROOM below
+    core.FACTORY_MAX_BYTES, measured as core measures it."""
+    obj = dict(item.get("factory") or {}, reviewed=dict(record, ask=ask), pr=pr)
+    size = len(store.plain_text(json.dumps(obj, separators=(",", ":"), ensure_ascii=False))
+               .encode("utf-8"))
+    return size <= core.FACTORY_MAX_BYTES - ASK_ROOM
+
+
+def _kept_ask(item, cfg, result, record, pr) -> tuple:
+    """(the ask to store or None, the event's {"points", "dropped"} or None)
+    for a review that passed or escalated. `item` carries the new reviewed
+    `record` already, so what was withheld is among its concerns. A point
+    may be about a concern in force (factory_asks.concerns), about an
+    outcome this review's own record shows (factory_asks.outcomes), or
+    `own`. The event's part is None when the result held no `ask`; it holds
+    two counts and no word of the ask, which is on the row."""
+    if "ask" not in result:
+        return None, None
+    keys = [entry["key"] for entry in asks.concerns(item, cfg)] + asks.outcomes(record)
+    ask, dropped = asks.kept(result["ask"], keys)
+    if ask is not None and not _ask_fits(item, record, pr, ask):
+        dropped += ("changed" in ask) + len(ask.get("points", [])) + len(ask.get("after", []))
+        ask = None
+    return ask, {"points": len((ask or {}).get("points", [])), "dropped": dropped}
+
+
 def review_next(item, result, ctx) -> dict:
     """The answer for a result that passed review_validate. Runs inside
     core.write_lock: no git, no slow work (it reads the small facts file
@@ -1129,7 +1183,11 @@ def review_next(item, result, ctx) -> dict:
     the result has any; the `reviewed` event comes first, with "unfinished"
     and "notPlain" (how many), "withheld" (how many reasons) and, for a
     pass, "escalated": a person merges it (person_merges). A `changes`
-    sends all three back to the build as evidence."""
+    sends all three back to the build as evidence. A `pass` and an
+    `escalate` also keep what is well formed of the result's `ask`, as
+    record["ask"], and the event says how many points were kept and how many
+    parts left out (_kept_ask). It changes neither the stage nor the
+    pull-request record. A `changes` keeps none: nobody is asked."""
     now, cfg, run = ctx["now"], ctx["cfg"], ctx["run"]
     _build_record, head, _base = _records(item)
     facts = _facts(ctx, head)
@@ -1167,8 +1225,13 @@ def review_next(item, result, ctx) -> dict:
     if result["verdict"] in ("pass", "escalate"):
         import factory_merge as merge   # here: factory_merge imports this module
         view = dict(item, factory=dict(item.get("factory") or {}, reviewed=record))
-        return {"stage": "merge",
-                "factory": {"reviewed": record, "pr": merge.first_record(view, cfg, now)},
+        pr = merge.first_record(view, cfg, now)
+        ask, counts = _kept_ask(view, cfg, result, record, pr)
+        if ask is not None:
+            record["ask"] = ask
+        if counts is not None:
+            said["ask"] = counts
+        return {"stage": "merge", "factory": {"reviewed": record, "pr": pr},
                 "events": [seen]}
     answer = build.back(item, cfg, "review", evidence(findings, unfinished, not_plain), now)
     answer["factory"] = dict(answer.get("factory") or {}, reviewed=record)

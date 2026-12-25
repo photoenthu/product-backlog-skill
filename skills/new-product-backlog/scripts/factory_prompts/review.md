@@ -44,6 +44,10 @@ findings. With `escalate`, a person merges: the factory never merges it by itsel
      and its `exit` code (0 passed), and `baseTests`: null, or, when existing tests were
      changed, `pass` or `fail` for the changed tests as they were at the base, run on the
      new code.
+   - `concerns`: what code found that a person who decides about this change may need to
+     know. A list, empty when there is nothing: each entry has a `key` and its `facts`.
+     Only what is true of this change is listed. Code found it, not the build. "Write the
+     ask" below says what each `key` means and what you do with it.
    - `files`: the changed paths, at most 500, each with its `path`, its `status` (`A`
      added, `M` modified, `D` deleted, `R` renamed, `C` copied, `T` type changed), its
      `old` path for a rename or a copy, else null, and `shown`, how its change is shown
@@ -132,6 +136,71 @@ it; name the file instead. That holds for every text you return.
      involved in a way you cannot judge, or the change is bigger than the item. With
      `escalate`, a person merges.
 
+## Write the ask
+
+With `pass` and `escalate` the change becomes a pull request, and a person may have to
+decide whether it goes in. Your `ask` is what they read first, and often all they read.
+Write it last, from what you read in the diff and in the tree. It changes nothing about
+your verdict, your findings or who merges. With `changes`, leave `ask` out: nobody is
+asked anything.
+
+This is how to write it, every text of it:
+
+{voice}
+
+This is what to write:
+
+1. `changed`: what is different now, in two or three sentences. No file name. When a
+   reader could fear that something else changed too, say that it did not. Describe the
+   change you read, not what the build's `summary` says of it.
+2. `points`: one point for each entry of `concerns`, and one for each of these three that
+   your own answer makes true:
+   - `escalated`: your verdict is `escalate`. Say what the person has to decide.
+   - `unfinished`: you list something in `unfinished`. Say what is missing for somebody
+     who uses the product.
+   - `not-plain`: you list a line of an instruction file that is not a plain fact, where
+     "What to return" asks you for such lines. Say what the line would make later work do.
+
+   A point's `about` is the entry's `key`, or one of these three names. Write one point
+   for each, not two.
+3. Then at most three points of your own, with `own` in `about`: what a person deciding
+   would want to know and no other point says. Behaviour that goes beyond the brief is the
+   usual one. With nothing of that kind, write none.
+4. Give every point its `level`. `look`: the person must read, decide or do something
+   before the change goes in. `know`: good to know, and nothing to do. Code shows some
+   points as `look` whatever you say, so write these as `look`: `withheld`,
+   `tried-to-push`, `escalated`, `unfinished`, `not-plain`, `door` when `inChange` or
+   `instructionEdit` is true, and `tests-changed` when `baseTests` is not `pass`.
+5. `after`: what is left for the person to do once the change is in, one line for each
+   thing: a note the build left for them to add (`docNotes`), a setting to switch on. Leave
+   it out when nothing is left.
+
+What each `key` of `concerns` means, and what its `facts` hold:
+
+- `door`: the change was flagged as possibly hard to undo. `name` is the flag's name and
+  `why` is what set it off: a word in the item, or a path. `inChange` is true when the
+  finished change itself set it off. `instructionEdit` is true when the build edited the
+  project's instruction files and the project no longer lets a build do that: `why` then
+  names those files, and the point is about that edit. When both are false, the item's own
+  words or its likely files set it off, and the finished change did not: say so. `edited`
+  then lists the project's instruction files the build changed, as this project lets it.
+  When it names any, say that the change does edit them; when it is empty, say that the
+  change touches none of the files the flag watches.
+- `tests-changed`: tests that were there before were changed. `count` is how many files,
+  `files` the first five of them, `more` how many others there are. `baseTests` is `pass`
+  when those tests, as they were before, still pass on the new code, `fail` when they do
+  not, and null when they were not run.
+- `size`: the change is larger than this project lets the factory merge by itself.
+  `files`, `lines` and `binary` (files that are not text) are its size, null for a number
+  code does not have; `maxFiles` and `maxLines` are the project's two limits.
+- `tried-to-push`: the build tried to send its work out by itself and was stopped.
+- `withheld`: you were not shown the whole change. `what` says what was left out.
+- `instructions`: the build edited the project's instruction files. `files` holds each
+  one's `file` and how many lines were `added` and `deleted`.
+- `unreviewed-end`: nobody inside the build read its last changes. You have read them now.
+- `replayed`: this is an earlier build of the item, put onto a newer main without building
+  again.
+
 ## What to return
 
 Return one JSON object, and nothing else, with these fields:
@@ -152,5 +221,21 @@ Return one JSON object, and nothing else, with these fields:
   one plain line of 300 characters at most. Leave it out when there are none.
 {instructions}
 - `reason`: one paragraph on why you gave this verdict, 1,000 characters at most.
+- `ask`: what the person who decides reads first, as "Write the ask" says. Give it with
+  `pass` and with `escalate`, and leave it out with `changes`. It has:
+  - `changed`: 400 characters at most.
+  - `points`: up to ten entries, at most three of them with `own` in `about`, each with:
+    - `about`: a `key` of `concerns`, `escalated`, `unfinished`, `not-plain` or `own`.
+    - `level`: `look` or `know`.
+    - `title`: the point's headline, 140 characters at most.
+    - `text`: one or two sentences more, 300 characters at most. A `look` always has one; a
+      `know` may go without.
+  - `after`: up to three lines of 200 characters at most each.
+
+  Code keeps every part of `ask` that is one plain line within its limit and is about
+  something true of this change. It leaves out any other part, and a general sentence of
+  its own stands there instead of yours. Nothing is cut to fit: a text over its limit is
+  left out whole, so stay inside the limits.
+  What the last paragraph says of a check that fails is about the other fields.
 
 {instructions}

@@ -74,6 +74,10 @@ INSTRUCTIONS_MARK = "{instructions}"
 project's instruction files. A prompt holds it once for each part of its
 section in instructions_<mode>.md, as a whole line."""
 SECTION_START = "## "       # a section of instructions_<mode>.md: "## <prompt name>"
+VOICE_MARK = "{voice}"
+"""The line of a prompt that stands for factory_prompts/voice.md: how to
+write to the operator. A prompt whose run writes something the operator
+reads holds it, at most once, as a whole line."""
 
 
 def instruction_parts(mode: str) -> dict:
@@ -112,9 +116,29 @@ def instruction_parts(mode: str) -> dict:
     return sections
 
 
+def _voiced(name: str, lines: list) -> list:
+    """`lines` of prompt `name` with the line that is VOICE_MARK and nothing
+    else replaced by the lines of voice.md. Without such a line they are
+    returned as they are and voice.md is not read. Two such lines are a
+    ValueError: the same page twice in one prompt is a mistake in the
+    prompt, and nothing later would notice it."""
+    marks = lines.count(VOICE_MARK)
+    if not marks:
+        return lines
+    if marks > 1:
+        raise ValueError(f"the prompt {name} holds {marks} {VOICE_MARK} lines: at most one")
+    voice = prompt("voice").split("\n")
+    if voice[-1] == "":
+        voice.pop()                 # the file's last line end starts no line
+    at = lines.index(VOICE_MARK)
+    return lines[:at] + voice + lines[at + 1:]
+
+
 def filled(name: str, mode: str) -> str:
-    """The text of prompt `name` for `mode` ("notes" or "edit"): each line of
-    it that is INSTRUCTIONS_MARK and nothing else is replaced by the lines of
+    """The text of prompt `name` for `mode` ("notes" or "edit"): the line of
+    it that is VOICE_MARK, when it has one, is replaced by voice.md, the same
+    in both modes (_voiced), and each line that is INSTRUCTIONS_MARK and
+    nothing else is replaced by the lines of
     one part of the prompt's section in instructions_<mode>.md, the first such
     line by the first part, the second by the second. A part with no line
     removes the line.
@@ -123,16 +147,13 @@ def filled(name: str, mode: str) -> str:
     not the same number, a missing section included: a prompt sent with a mark
     left in it, or with a part left out, would tell a build the wrong thing
     about what it may write, and no later check reads a prompt. A prompt with
-    no mark line and no section is returned as it is."""
-    text = prompt(name)
+    neither mark and no section is returned as it is."""
+    lines = _voiced(name, prompt(name).split("\n"))
     parts = instruction_parts(mode).get(name, [])
-    lines = text.split("\n")
-    marks = sum(1 for line in lines if line == INSTRUCTIONS_MARK)
+    marks = lines.count(INSTRUCTIONS_MARK)
     if marks != len(parts):
         raise ValueError(f"the prompt {name} holds {marks} {INSTRUCTIONS_MARK} line(s) and "
                          f"instructions_{mode}.md has {len(parts)} part(s) for it")
-    if not marks:
-        return text
     out, rest = [], iter(parts)
     for line in lines:
         if line == INSTRUCTIONS_MARK:
