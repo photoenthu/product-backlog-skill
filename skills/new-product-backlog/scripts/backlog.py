@@ -220,18 +220,25 @@ def _decisions_line(status: dict, path) -> list:
 def _factory_lines(status: dict, path=None) -> list:
     """`factory status` for a person: the head, the last tick, the day's
     jobs, the probe, the account's windows, this week's spend, Telegram and
-    the items."""
+    the items. A standing state (off, stopped, paused, a refused commit, a
+    stage set aside, the work on pull requests, main behind) is said in the
+    ready-made sentence the tab shows too (status()'s `alerts`)."""
     import factory
     cfg, state = status["config"], status["state"]
     run = state.get("run")
+    said = {alert["key"]: _shown(alert["text"]) for alert in status["alerts"]}
+
+    def sentence(kind):     # the one state of a kind: "" when there is none
+        return next((text for key, text in said.items() if key.split(":")[0] == kind), "")
+
     if not cfg["enabled"]:
-        head = "off"
+        head = sentence("off")
     elif status["stopped"]:
-        head = factory.stop_summary(status["stopped"])
+        head = sentence("stopped") or sentence("stopped-everywhere")
     elif run and not factory.failed_past_a_run(state):
         head = f"running {run['stage']}" + (f" for {run['item']}" if run.get("item") else "")
     elif state.get("hold"):
-        head = factory.hold_summary(state["hold"], cfg)
+        head = sentence("hold")
     elif state.get("lastOutcome") == "error":
         head = "error, the last tick failed (see factory/launchd.log)"
     elif status["blackout"]["active"]:
@@ -244,12 +251,9 @@ def _factory_lines(status: dict, path=None) -> list:
     else:
         head = "idle"
     lines = [f"factory: {head}"]
-    if status["stopped"] and head != factory.stop_summary(status["stopped"]):
-        lines.append("stop: " + factory.stop_summary(status["stopped"]))
-    machine = status.get("stoppedEverywhere")
-    if machine and not status["stopped"].get("everywhere"):
-        # The project's own stop is named first: the machine's is said here.
-        lines.append("stop: " + factory.stop_summary(dict(machine, everywhere=True)))
+    for text in (sentence("stopped"), sentence("stopped-everywhere")):
+        if text and text != head:       # each stop the head does not name, the project's first
+            lines.append(f"stop: {text}")
     lines.append(f"last tick: {state.get('lastTick') or 'never'}")
     lines += _daily_lines(status)
     probe = state.get("probe")
@@ -282,13 +286,11 @@ def _factory_lines(status: dict, path=None) -> list:
                 line += (f", about {model['usedPercent']}% of the week "
                          f"(share {model['sharePercent']}%)")
             lines.append(line)
-    failed = state.get("commitFailed")
-    if failed:
-        lines.append(f"commit: FAILED at {failed.get('at')}: {failed['reason']} (the backlog's "
-                     "changes stay uncommitted until a launcher commit succeeds)")
+    if sentence("commit"):
+        lines.append(f"commit: {sentence('commit')} (last refused at "
+                     f"{_shown(state['commitFailed'].get('at'))})")
     for stage, record in sorted((status.get("notNow") or {}).items()):
-        lines.append(f"not now: {_shown(stage)}: {_shown(record.get('check'))}: "
-                     f"{_shown(record.get('detail'))}" + _not_now_times(record))
+        lines.append(f"not now: {said.get(f'not-now:{stage}', '')}" + _not_now_times(record))
     lines += _telegram_line(status, path)
     lines += _decisions_line(status, path)
     prs = status.get("prs") or []
@@ -299,9 +301,8 @@ def _factory_lines(status: dict, path=None) -> list:
         mine = sum(1 for pull in prs if factory_intake.factory_moves(pull, build_mode))
         lines.append(f"prs: {len(prs) - mine} waiting on you, {mine} the factory will merge")
     lines += _main_line(status)
-    error = status.get("mergeError")
-    if isinstance(error, dict) and error.get("reason"):
-        lines.append(f"merge: {_shown(error['reason'])}")
+    if sentence("merge"):
+        lines.append(f"merge: {sentence('merge')}")
     counts = ", ".join(f"{stage} {len(items)}" for stage, items in status["board"].items())
     lines.append("items: " + (counts or "none in the factory"))
     # An open pull request of an item sent back or parked: `factory prs`
@@ -445,17 +446,16 @@ def _pull_detail(pull: dict) -> list:
 
 
 def _main_line(status: dict) -> list:
-    """`main: behind <remote>/<branch> by <n> commits (<reason>)` while
-    local main is marked behind (status' main.behind; None while git.sync is
-    off), without the count when git could not count."""
+    """The `main:` line while local main is marked behind (status'
+    main.behind; None while git.sync is off): the sentence `alerts` holds
+    for it. Built here from the record, because `factory prs` prints this
+    line too and computes no whole status."""
+    import factory_asks
     behind = (status.get("main") or {}).get("behind")
     if not isinstance(behind, dict):
         return []
-    git = status["config"]["git"]
-    by = behind.get("by")
-    count = f" by {by} commit{'' if by == 1 else 's'}" if type(by) is int else ""
-    return [f"main: behind {_shown(git['remote'])}/{_shown(git['branch'])}{count} "
-            f"({_shown(behind.get('reason'))})"]
+    return ["main: " + _shown(factory_asks.alert("main-behind", {
+        "count": behind.get("by"), "reason": behind.get("reason")}))]
 
 
 def _stage_since(path: Path, item_id: str):

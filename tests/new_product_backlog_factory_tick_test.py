@@ -978,8 +978,12 @@ class CommitFailedTest(Project):
         import backlog
         self.move("triage")
         lines = backlog._factory_lines(factory.status(self.path, now=NOW))
-        self.assertTrue(any(line.startswith("commit: FAILED") and "lint: refused" in line
-                            for line in lines), lines)
+        [line] = [line for line in lines if line.startswith("commit: ")]
+        self.assertTrue(line.startswith("commit: The factory could not save its changes to git: "),
+                        line)
+        self.assertIn("lint: refused", line)
+        self.assertTrue(line.endswith("Nothing is lost; the changes wait until a commit works. "
+                                      f"(last refused at {store.iso(NOW)})"), line)
 
     def put_failed(self):
         state = self.state()

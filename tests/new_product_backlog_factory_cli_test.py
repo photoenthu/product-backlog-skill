@@ -68,11 +68,18 @@ class _Cli(unittest.TestCase):
         return json.loads(self.ok("status", "--json"))
 
 
+OFF_LINE = ("factory: The factory is switched off for this project. Nothing runs until it is "
+            "switched on.")
+STOPPED = "The factory is stopped: a command stopped it. Nothing runs until you resume it."
+ALL_STOPPED = ("Every factory on this computer is stopped: a Telegram message stopped them. "
+               "Nothing runs until you resume them.")
+
+
 class FactoryCliTest(_Cli):
 
     def test_status_on_a_fresh_project(self):
         self.assertEqual(self.ok("status").splitlines(), [
-            "factory: off", "last tick: never", "login probe: not run yet",
+            OFF_LINE, "last tick: never", "login probe: not run yet",
             "account: no reading yet", "items: none in the factory"])
         self.assertIs(self.status()["config"]["enabled"], False)
 
@@ -176,14 +183,12 @@ class FactoryCliTest(_Cli):
         machine.mkdir(parents=True, exist_ok=True)
         (machine / "stop").write_text(json.dumps({"at": "2026-12-19T10:00:00Z",
                                                   "by": "telegram"}))
-        everywhere = ("stop: stopped by telegram (the stop applies to every factory on this "
-                      "computer)")
+        everywhere = "stop: " + ALL_STOPPED
         lines = self.ok("status").splitlines()
-        self.assertEqual(lines[0], "factory: stopped by cli")
-        self.assertIn(everywhere, lines)
+        self.assertEqual(lines[:2], ["factory: " + STOPPED, everywhere])
         self.ok("disable")                                  # switched off: both are said
         lines = self.ok("status").splitlines()
-        self.assertEqual(lines[:3], ["factory: off", "stop: stopped by cli", everywhere])
+        self.assertEqual(lines[:3], [OFF_LINE, "stop: " + STOPPED, everywhere])
         self.assertEqual(self.ok("resume").strip(),
                          "resumed (the stop applied to every factory on this computer)")
         self.assertNotIn("stop:", self.ok("status"))
@@ -244,11 +249,14 @@ class FactoryCliTest(_Cli):
         self.assertEqual(lines[0], "factory: idle")
         shown = [line for line in lines if line.startswith("not now: ")]
         self.assertEqual(shown, [
-            f"not now: build: fetch: the remote could not be reached (since {began})",
-            "not now: docs: x: no time",
-            f"not now: merge: gh: no login (since {began}; not checked since {began})",
-            f"not now: verify: setup: npm ci failed: [2Jgone (since {began}; not checked "
-            f"since {long_ago})"])
+            "not now: Nothing is being built for now: the remote could not be reached. It starts "
+            f"again by itself once that is gone. (since {began})",
+            "not now: Nothing new is being started for now: no time. It starts again by itself "
+            "once that is gone.",
+            "not now: Nothing new is being started for now: no login. It starts again by itself "
+            f"once that is gone. (since {began}; not checked since {began})",
+            "not now: Nothing is being tested for now: npm ci failed: [2Jgone. It starts again by "
+            f"itself once that is gone. (since {began}; not checked since {long_ago})"])
         self.assertEqual(self.status()["notNow"], {
             "build": dict(aside["build"], unchecked=False),
             "docs": dict(aside["docs"], unchecked=False),
@@ -520,7 +528,7 @@ class FactoryCliTest(_Cli):
     def test_stop_and_resume(self):
         self.ok("enable")
         self.assertEqual(self.ok("stop").strip(), "stopped")
-        self.assertEqual(self.ok("status").splitlines()[0], "factory: stopped by cli")
+        self.assertEqual(self.ok("status").splitlines()[0], "factory: " + STOPPED)
         self.assertEqual(self.ok("resume").strip(), "resumed")
         self.assertEqual(self.ok("resume").strip(), "was not stopped")
         self.assertEqual(self.ok("status").splitlines()[0], "factory: idle")
@@ -530,9 +538,7 @@ class FactoryCliTest(_Cli):
         machine = self.root / "machine"
         machine.mkdir()
         (machine / "stop").write_text('{"at": "2026-12-14T15:00:00Z", "by": "telegram"}')
-        self.assertEqual(self.ok("status").splitlines()[0],
-                         "factory: stopped by telegram (the stop applies to every factory on "
-                         "this computer)")
+        self.assertEqual(self.ok("status").splitlines()[0], "factory: " + ALL_STOPPED)
         self.assertIs(self.status()["stopped"]["everywhere"], True)
         self.assertEqual(self.ok("resume").strip(),
                          "resumed (the stop applied to every factory on this computer)")
@@ -1601,25 +1607,22 @@ class FactoryTelegramCliTest(_Cli):
         self.machine.mkdir(exist_ok=True)
         (self.machine / "stop").write_text(json.dumps({"at": "x", "by": "tele\x1b[31mgram"}))
         head = self.ok("status").splitlines()[0]
-        self.assertEqual(head, "factory: stopped by tele [31mgram (the stop applies to every "
-                               "factory on this computer)")
+        self.assertEqual(head, "factory: Every factory on this computer is stopped: tele "
+                               "[31mgram stopped them. Nothing runs until you resume them.")
 
     def test_factory_status_names_only_the_machine_stop_once_while_enabled(self):
         self.ok("enable")                                   # enable and status only: no tick
         self.machine.mkdir(exist_ok=True)
         (self.machine / "stop").write_text('{"at": "2026-12-19T09:00:00Z", "by": "telegram"}')
         lines = self.ok("status").splitlines()
-        self.assertEqual(lines[0], "factory: stopped by telegram (the stop applies to every "
-                                   "factory on this computer)")
+        self.assertEqual(lines[0], "factory: " + ALL_STOPPED)
         self.assertEqual([line for line in lines if line.startswith("stop:")], [])
 
     def test_factory_status_names_a_stop_for_every_factory_while_switched_off(self):
         self.machine.mkdir(exist_ok=True)
         (self.machine / "stop").write_text('{"at": "2026-12-19T09:00:00Z", "by": "telegram"}')
         lines = self.ok("status").splitlines()
-        self.assertEqual(lines[:2], ["factory: off",
-                                     "stop: stopped by telegram (the stop applies to every "
-                                     "factory on this computer)"])
+        self.assertEqual(lines[:2], [OFF_LINE, "stop: " + ALL_STOPPED])
 
 
 # ------------------------------------------------------ pull requests ----
@@ -2119,13 +2122,15 @@ class FactoryPrsCliTest(_Rows):
         self.assertEqual(shown["main"], {"sync": "merge", "behind": None, "unpushed": None})
 
     def test_the_main_line_when_main_is_behind(self):
-        for by, words in ((3, " by 3 commits"), (1, " by 1 commit"), (None, "")):
+        for by, words in ((3, "3 commits"), (1, "1 commit"), (None, "some way")):
             with self.subTest(by=by):
                 self.state(mainBehind={"by": by, "since": "2026-12-22T09:00:00Z",
                                        "reason": "a merge is in progress here"})
                 self.assertEqual(self.ok("prs").splitlines(), [
                     "no pull requests",
-                    f"main: behind origin/main{words} (a merge is in progress here)"])
+                    f"main: Your copy of the main branch is {words} behind the remote copy, and "
+                    "the factory could not bring it up to date: a merge is in progress here. "
+                    "Building does not wait for this: it starts from the remote copy."])
 
     def test_no_main_line_while_sync_is_off(self):
         self.state(mainBehind={"by": 3, "since": "2026-12-22T09:00:00Z",
@@ -2420,9 +2425,13 @@ class HostileTextTest(_Rows):
         prs = self.ok("prs").splitlines()
         self.assertEqual(prs[0], "BL-001  Fix …/a.md [2J forged: line  #5  you merge it")
         self.assertEqual(prs[-1],
-                         "main: behind origin/main by 2 commits (could not merge …/index)")
+                         "main: Your copy of the main branch is 2 commits behind the remote copy, "
+                         "and the factory could not bring it up to date: could not merge "
+                         "…/index. Building does not wait for this: it starts from the remote "
+                         "copy.")
         status = self.ok("status").splitlines()
-        self.assertIn("merge: gh failed: …/x.log [31m", status)
+        self.assertIn("merge: The factory could not finish its work on pull requests: gh failed: "
+                      "…/x.log [31m. It tries again by itself.", status)
 
 
 class FactoryStatusPullRequestLinesTest(_Rows):
@@ -2457,22 +2466,30 @@ class FactoryStatusPullRequestLinesTest(_Rows):
         self.state(mainBehind={"by": 4, "since": "2026-12-22T09:00:00Z",
                                "reason": "the merge stopped on a conflict"})
         self.assertEqual(self.lines("main:"),
-                         ["main: behind origin/main by 4 commits (the merge stopped on a "
-                          "conflict)"])
+                         ["main: Your copy of the main branch is 4 commits behind the remote "
+                          "copy, and the factory could not bring it up to date: the merge "
+                          "stopped on a conflict. Building does not wait for this: it starts "
+                          "from the remote copy."])
+        [alert] = self.status()["alerts"][1:]           # the same words, after `off`
+        self.assertEqual(self.lines("main:"), ["main: " + alert["text"]])
         self.set_config(lambda cfg: cfg["git"].update(sync="off"))
         self.assertEqual(self.lines("main:"), [])
 
     def test_the_merge_line(self):
         self.state(mergeError={"reason": "BL-001: HTTP 502: Bad Gateway",
                                "since": "2026-12-22T09:00:00Z"})
-        self.assertEqual(self.lines("merge:"), ["merge: BL-001: HTTP 502: Bad Gateway"])
+        self.assertEqual(self.lines("merge:"), [
+            "merge: The factory could not finish its work on pull requests: BL-001: HTTP 502: Bad "
+            "Gateway. It tries again by itself."])
 
     def test_the_lines_come_before_the_items_line(self):
         self.put("Add the guide", merge_object(pr=open_record()))
         self.state(mergeError={"reason": "down", "since": "2026-12-22T09:00:00Z"})
         lines = self.ok("status").splitlines()
         self.assertEqual(lines[-3:], ["prs: 0 waiting on you, 1 the factory will merge",
-                                      "merge: down", "items: merge 1"])
+                                      "merge: The factory could not finish its work on pull "
+                                      "requests: down. It tries again by itself.",
+                                      "items: merge 1"])
 
 
 class FactoryPrSendBackCliTest(_Rows):
