@@ -278,8 +278,8 @@ class FactoryCliTest(_Cli):
         hold = {"kind": "limit", "since": "2026-12-14T15:00:00Z", "detail": "the plan's limit",
                 "until": None, "nextProbeAt": "2026-12-14T16:00:00Z", "tries": 1}
         self.assertEqual(self.lines(state={"hold": hold})[0],
-                         "factory: on hold (limit): the plan's limit; "
-                         "next check at 2026-12-14T16:00:00Z")
+                         "factory: The factory has paused itself because the plan's usage limit "
+                         "was reached. It tries again by itself after 2026-12-14 16:00 UTC.")
 
     def test_status_head_on_hold_with_the_probe_switched_off(self):
         cfg = json.loads(self.ok("config"))
@@ -290,26 +290,30 @@ class FactoryCliTest(_Cli):
         hold = {"kind": "login", "since": "2026-12-14T15:00:00Z", "detail": "refused",
                 "until": None, "nextProbeAt": "2026-12-14T16:00:00Z", "tries": 1}
         self.assertEqual(self.lines(state={"hold": hold})[0],
-                         "factory: on hold (login): refused; "
-                         "an item run will test it after 2026-12-14T16:00:00Z")
+                         "factory: The factory has paused itself because it could not use its "
+                         "Claude login (refused). Nothing is built until it can. If you are "
+                         "logged out, run claude and type /login. It tries again by itself after "
+                         "2026-12-14 16:00 UTC. To check now, run factory doctor with --probe.")
 
     def test_status_head_names_the_model_of_a_hold_and_how_it_ends(self):
         hold = {"kind": "login", "since": "2026-12-14T15:00:00Z", "detail": "refused",
                 "until": None, "nextProbeAt": "2026-12-14T16:00:00Z", "tries": 1,
                 "model": "claude-fable-5-2", "item": "BL-001", "stage": "groom"}
-        self.assertEqual(self.lines(state={"hold": hold})[0],
-                         'factory: on hold (login, model claude-fable-5-2): refused; '
-                         'raised by BL-001 at groom; next check at 2026-12-14T16:00:00Z; '
-                         'to end it, take BL-001 out ("factory leave BL-001") or change the '
-                         'model its stage uses, then run "factory resume"')
+        start = ("factory: The factory has paused itself because it could not use its Claude "
+                 "login (refused). Nothing is built until it can. If you are logged out, run "
+                 "claude and type /login. It tries again by itself after 2026-12-14 16:00 UTC. ")
+        self.assertEqual(self.lines(state={"hold": hold})[0], start +
+                         "It happened while working on BL-001 with the model claude-fable-5-2. "
+                         "To go on without that item, run factory leave BL-001, then factory "
+                         "resume. Choosing another model for it and then factory resume works "
+                         "too.")
         del hold["item"]                                 # raised by a probe: no item
-        self.assertEqual(self.lines(state={"hold": hold})[0],
-                         'factory: on hold (login, model claude-fable-5-2): refused; '
-                         'next check at 2026-12-14T16:00:00Z; "factory resume" ends it')
+        self.assertEqual(self.lines(state={"hold": hold})[0], start +
+                         "It happened with the model claude-fable-5-2. To try again now, run "
+                         "factory resume.")
         hold["model"] = "--no-such-flag"                 # a hand edit names no model
-        self.assertEqual(self.lines(state={"hold": hold})[0],
-                         "factory: on hold (login): refused; "
-                         "next check at 2026-12-14T16:00:00Z")
+        self.assertEqual(self.lines(state={"hold": hold})[0], start +
+                         "To check now, run factory doctor with --probe.")
 
     def test_status_says_when_the_last_probe_brought_no_reading(self):
         probe = {"at": "2026-12-14T15:00:00Z", "ok": True, "error": None,
@@ -331,21 +335,25 @@ class FactoryCliTest(_Cli):
                 "until": None, "nextProbeAt": "2026-12-14T16:00:00Z", "tries": 1,
                 "model": "opus"}
         self.assertEqual(self.lines(state={"hold": hold})[0],
-                         'factory: on hold (service, model opus): HTTP 529; an item run will '
-                         'test it after 2026-12-14T16:00:00Z; "factory resume" ends it')
+                         "factory: The factory has paused itself because it could not get an "
+                         "answer from Claude's service (HTTP 529). It tries again by itself after "
+                         "2026-12-14 16:00 UTC. It happened with the model opus. To try again "
+                         "now, run factory resume.")
 
     def test_status_head_on_hold_by_an_operator_kind(self):
         hold = {"kind": "overage", "since": "2026-12-14T15:00:00Z", "detail": "overage is on",
                 "until": None, "nextProbeAt": None, "tries": 1}
         self.assertEqual(self.lines(state={"hold": hold})[0],
-                         'factory: on hold (overage): overage is on; '
-                         'run "factory resume" when it is fixed')
+                         "factory: The factory has paused itself because its work started to "
+                         "spend extra-usage credits. Nothing is built until you have decided "
+                         "about that. Then run factory resume.")
 
     def test_status_head_ranks_a_hold_below_running_and_above_an_error(self):
         hold = {"kind": "login", "since": "x", "detail": "d", "until": None,
                 "nextProbeAt": "t", "tries": 1}
         head = self.lines(state={"hold": hold, "lastOutcome": "error"})[0]
-        self.assertTrue(head.startswith("factory: on hold (login)"), head)
+        self.assertTrue(head.startswith("factory: The factory has paused itself because it could "
+                                        "not use its Claude login (d)."), head)
         run = {"id": "r", "stage": "groom", "item": "BL-001"}
         head = self.lines(state={"hold": hold, "run": run})[0]
         self.assertEqual(head, "factory: running groom for BL-001")

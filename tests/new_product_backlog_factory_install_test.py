@@ -450,8 +450,9 @@ class DoctorTest(DoctorBase):
         store.save_state(self.path, state)
         check = self.doctor()["login"]
         self.assertFalse(check["ok"])
-        self.assertTrue(check["detail"].startswith("on hold (connectors): the run loaded gmail"),
-                        check["detail"])
+        self.assertTrue(check["detail"].startswith(
+            "The factory has paused itself because a run loaded tools it was not given: the run "
+            "loaded gmail. Nothing is built until they are gone."), check["detail"])
         self.assertIn("last probe at 2026-12-14T15:00:00Z: ok", check["detail"])
 
     def test_probe_now(self):
@@ -1456,8 +1457,11 @@ class ProbeRecordingTest(DoctorBase):
         check = self.doctor()["login"]
         self.assertFalse(check["ok"])
         self.assertTrue(check["detail"].startswith(
-            'on hold (login, model claude-fable-5-2): x; next check at 2026-12-16T01:00:00Z; '
-            '"factory resume" ends it; '), check["detail"])
+            "The factory has paused itself because it could not use its Claude login (x). "),
+            check["detail"])
+        self.assertIn("It tries again by itself after 2026-12-16 01:00 UTC. It happened with the "
+                      "model claude-fable-5-2. To try again now, run factory resume.",
+                      check["detail"])
 
     def test_a_failing_probe_keeps_the_holds_model(self):
         # The scenario of exp_doctor.py: an opus hold, and the doctor's probe on
@@ -1586,7 +1590,9 @@ class ProbeRecordingTest(DoctorBase):
         self.assertEqual((hold["detail"], hold["stage"]),
                          ("the probe's model haiku does not exist, or this account cannot use "
                           "it", None))
-        self.assertIn("fix the probe's model in the settings", self.doctor()["login"]["detail"])
+        self.assertIn("(haiku) cannot be used: the probe's model haiku does not exist, or this "
+                      "account cannot use it. Choose another model in the settings, then run "
+                      "factory resume.", self.doctor()["login"]["detail"])
 
     def test_a_config_that_cannot_be_loaded_skips_recording(self):
         store.ensure_dir(self.path)

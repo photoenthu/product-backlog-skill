@@ -499,39 +499,16 @@ def held_model(hold):
 
 
 def hold_summary(hold: dict, cfg: dict) -> str:
-    """One line for `factory status` and `doctor`: the hold, the model it was
-    raised on and the item run that raised it, and how it ends. For a hold an
-    item run raised on a model, `resume` alone only retries: the same item
-    raises it again if its model never answers, so the exit names the item.
-    For one a job's run raised, the exit is switching the job off."""
-    item, stage = hold.get("item"), hold.get("stage")
-    if hold.get("kind") == "model":     # the operator fixes the config, then resumes
-        where = (f"the model of the {stage} stage" if isinstance(stage, str) and stage
-                 else "the probe's model")
-        return (f"on hold (model): {hold.get('detail')}; fix {where} in the settings, "
-                'then run "factory resume"')
-    model = held_model(hold)
-    by_item = bool(model) and isinstance(item, str) and bool(item)
-    job = _hold_job(hold) if model else None
-    text = f"on hold ({hold.get('kind')}" + (f", model {model}" if model else "") + \
-        f"): {hold.get('detail')}"
-    if hold.get("kind") not in governor.PROBE_HOLDS:
-        return text + '; run "factory resume" when it is fixed'
-    if by_item:
-        text += f"; raised by {item} at {stage}"
-    elif job:
-        text += f"; raised by the {job} job"
-    if cfg["probe"]["enabled"]:
-        text += f"; next check at {hold.get('nextProbeAt')}"
-    else:                           # nothing probes: an item run tests it
-        text += f"; an item run will test it after {hold.get('nextProbeAt')}"
-    if by_item:
-        return text + (f'; to end it, take {item} out ("factory leave {item}") or change the '
-                       'model its stage uses, then run "factory resume"')
-    if job:
-        return text + (f'; to end it, switch the {job} job off (stages.{job}.mode "off" in '
-                       'factory/config.json) or change its model, then run "factory resume"')
-    return text + ('; "factory resume" ends it' if model else "")
+    """The sentence for a hold (asks.ALERTS), for `factory status` and
+    `doctor`: why the factory paused itself, when it tries again and how the
+    pause ends. For a hold an item's run raised on a model, `resume` alone
+    only retries: the same item raises it again if its model never answers,
+    so the sentence names the item. For one a job's run raised, the way out
+    is switching the job off. (`cfg` is not read today: with the probe
+    switched off an item's run makes the next try, at the same time.)"""
+    kind = hold.get("kind") if isinstance(hold, dict) else None
+    known = isinstance(kind, str) and f"hold-{kind}" in asks.ALERTS
+    return asks.alert(f"hold-{kind}" if known else "hold-other", asks.hold_facts(hold))
 
 
 def _probe_model(cfg, state):
@@ -620,12 +597,6 @@ def _held_key(item, stage):
             and stage not in core.FACTORY_STAGES):
         return JOB_KEY + stage
     return None
-
-
-def _hold_job(hold):
-    """The job whose own run raised this hold, else None."""
-    key = _held_key(hold.get("item"), hold.get("stage"))
-    return key[len(JOB_KEY):] if key is not None and key.startswith(JOB_KEY) else None
 
 
 def _held_again(state, item: str, kind: str) -> int:
@@ -2955,7 +2926,9 @@ def status(backlog_path, now: datetime | None = None) -> dict:
     the temporary root, a home folder): every text of the state, the day's
     jobs, the not-now records, the events, Telegram, the pull requests,
     main and the board's lastError, parkedReason and execution records
-    passes through factory_git.cut_paths. The config is returned as it is:
+    passes through factory_git.cut_paths. `alerts` is asks.standing of all
+    this: every standing state in ready-made words, for the tab and the
+    command line alike. The config is returned as it is:
     it is the operator's own, and the tab saves it back."""
     path = Path(backlog_path).resolve()
     now = now or store.now_utc()
@@ -3054,6 +3027,8 @@ def status(backlog_path, now: datetime | None = None) -> dict:
     for key in SHOWN_WITHOUT_PATHS:
         if key in out:
             out[key] = _no_paths(out[key])
+    # Last: the texts it reads have their paths cut, but for a parked item's name.
+    out["alerts"] = _no_paths(asks.standing(out))
     return out
 
 

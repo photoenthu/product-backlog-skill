@@ -1664,5 +1664,289 @@ class CardTest(unittest.TestCase):
                                 self.sound(text)
 
 
+# ---------------------------------------------------------------- the alerts ----
+
+PAUSE = {"since": "2026-12-14T15:00:00Z", "detail": "the reason", "until": None, "tries": 1,
+         "nextProbeAt": "2026-12-14T16:00:00Z"}
+AGAIN = " It tries again by itself after 2026-12-14 16:00 UTC."
+LOGIN = ("The factory has paused itself because it could not use its Claude login (the reason). "
+         "Nothing is built until it can. If you are logged out, run claude and type /login.")
+ALERT_SAID = [
+    ("hold-login", asks.hold_facts(dict(PAUSE, kind="login")),
+     LOGIN + AGAIN + " To check now, run factory doctor with --probe."),
+    ("hold-limit", asks.hold_facts(dict(PAUSE, kind="limit")),
+     "The factory has paused itself because the plan's usage limit was reached." + AGAIN),
+    ("hold-start", asks.hold_facts(dict(PAUSE, kind="start")),
+     "The factory has paused itself because it could not start Claude on this computer (the "
+     "reason). If it keeps happening, run factory doctor." + AGAIN),
+    ("hold-service", asks.hold_facts(dict(PAUSE, kind="service")),
+     "The factory has paused itself because it could not get an answer from Claude's service (the "
+     "reason)." + AGAIN),
+    ("hold-model", asks.hold_facts(dict(PAUSE, kind="model", model="opus", nextProbeAt=None)),
+     "The factory has paused itself because the model it is set to use (opus) cannot be used: the "
+     "reason. Choose another model in the settings, then run factory resume."),
+    ("hold-api-billing", {}, "The factory has paused itself because its work would be charged to "
+     "an API key and not to your plan. Nothing is built until that is fixed. Then run factory "
+     "resume."),
+    ("hold-overage", {}, "The factory has paused itself because its work started to spend "
+     "extra-usage credits. Nothing is built until you have decided about that. Then run factory "
+     "resume."),
+    ("hold-connectors", {"detail": "gmail"}, "The factory has paused itself because a run loaded "
+     "tools it was not given: gmail. Nothing is built until they are gone. Then run factory "
+     "resume."),
+    ("hold-unverified", {"detail": "no start line"}, "The factory has paused itself because it "
+     "could not confirm that its last run kept to its rules: no start line. Nothing is built until "
+     "you have checked. Then run factory resume."),
+    ("hold-other", {"detail": "by hand"}, "The factory has paused itself: by hand. Nothing is "
+     "built until it is fixed. Then run factory resume."),
+    ("parked", {"id": "BL-012", "name": "Export the report",
+                "reason": "build failed 3 times: npm ci failed"},
+     "BL-012 Export the report has stopped: building it failed 3 times. Last problem: npm ci "
+     "failed. Send it back with a note, or take it out of the factory."),
+    ("parked-other", {"id": "BL-012", "name": "Export the report",
+                      "reason": "the pull request was closed without merging"},
+     "BL-012 Export the report has stopped: the pull request was closed without merging. Send it "
+     "back with a note, or take it out of the factory."),
+    ("commit", {"reason": "lint: refused"}, "The factory could not save its changes to git: lint: "
+     "refused. Nothing is lost; the changes wait until a commit works."),
+    ("merge", {"reason": "HTTP 502"}, "The factory could not finish its work on pull requests: "
+     "HTTP 502. It tries again by itself."),
+    ("not-now", {"stage": "verify", "detail": "npm ci failed"}, "Nothing is being tested for now: "
+     "npm ci failed. It starts again by itself once that is gone."),
+    ("main-behind", {"count": 4, "reason": "the merge would conflict"}, "Your copy of the main "
+     "branch is 4 commits behind the remote copy, and the factory could not bring it up to date: "
+     "the merge would conflict. Building does not wait for this: it starts from the remote copy."),
+    ("stopped", {"by": "editor"}, "The factory is stopped: the Factory tab stopped it. Nothing "
+     "runs until you resume it."),
+    ("stopped-everywhere", {"by": "telegram"}, "Every factory on this computer is stopped: a "
+     "Telegram message stopped them. Nothing runs until you resume them."),
+    ("off", {}, "The factory is switched off for this project. Nothing runs until it is switched "
+     "on."),
+]
+
+
+class AlertTest(unittest.TestCase):
+    def sound(self, text, most=asks.ALERT_MAX):
+        self.assertTrue(core.is_plain_line(text, most), (len(text), text))
+        self.assertEqual(factory_words(text), [], text)
+        self.assertNotRegex(text, r"[{}]|\s\s|\.\.\.\.|None|^[a-z]")
+
+    def test_every_alert_word_for_word(self):
+        self.assertEqual([said[0] for said in ALERT_SAID], list(asks.ALERTS))
+        for kind, given, text in ALERT_SAID:
+            with self.subTest(kind=kind):
+                self.assertEqual(asks.alert(kind, given), text)
+                self.sound(text)
+
+    def test_what_is_repeated_here_is_what_the_governor_holds(self):
+        import factory
+        import factory_governor as governor
+        self.assertEqual(asks.PROBE_HOLDS, governor.PROBE_HOLDS)
+        self.assertEqual(asks.FAMILIES, governor.FAMILIES)
+        for kind in governor.PROBE_HOLDS + governor.OPERATOR_HOLDS:
+            self.assertIn(f"hold-{kind}", asks.ALERTS)
+        for value in ("opus", "claude-fable-5-2", "Sonnet", "--no-such-flag", "", " ", None, 5):
+            self.assertEqual(bool(asks._model(value)), factory._known_model(value) is not None,
+                             value)
+        self.assertEqual(set(asks.STAGE_WORDS),
+                         (set(core.FACTORY_STAGES) - {"done", "parked"}) | {"prioritize"})
+
+    def test_a_pause_an_items_run_raised_names_the_item_and_the_way_out(self):
+        hold = dict(PAUSE, kind="login", model="opus", item="BL-007", stage="review")
+        self.assertEqual(asks.alert("hold-login", asks.hold_facts(hold)), LOGIN + AGAIN +
+                         " It happened while working on BL-007 with the model opus. To go on "
+                         "without that item, run factory leave BL-007, then factory resume. "
+                         "Choosing another model for it and then factory resume works too.")
+
+    def test_a_pause_the_daily_job_raised_says_how_to_switch_the_job_off(self):
+        hold = dict(PAUSE, kind="service", model="opus", item=None, stage="prioritize")
+        said = asks.alert("hold-service", asks.hold_facts(hold))
+        self.assertTrue(said.endswith(
+            AGAIN + " It happened while putting the backlog in order with the model opus. To go on "
+            'without that, set stages.prioritize.mode to "off" in factory/config.json or choose '
+            "another model for it, then run factory resume."), said)
+
+    def test_a_pause_on_a_model_alone_ends_by_resume(self):
+        hold = dict(PAUSE, kind="limit", model="opus", item=None, stage=None)
+        self.assertTrue(asks.alert("hold-limit", asks.hold_facts(hold)).endswith(
+            AGAIN + " It happened with the model opus. To try again now, run factory resume."))
+        # Without a model resume does not end it, so it is not offered.
+        for model in (None, "--no-such-flag"):
+            self.assertNotIn("resume", asks.alert("hold-limit",
+                                                  asks.hold_facts(dict(hold, model=model))))
+
+    def test_who_raised_it_is_not_said_of_a_pause_only_the_operator_ends(self):
+        hold = dict(PAUSE, kind="overage", model="opus", item="BL-007", stage="build")
+        self.assertEqual(asks.alert("hold-overage", asks.hold_facts(hold)),
+                         dict((s[0], s[2]) for s in ALERT_SAID)["hold-overage"])
+
+    def test_a_missing_fact_leaves_its_clause_out(self):
+        self.assertNotIn("again by itself", asks.alert("hold-limit", {}))
+        self.assertIn("(no reason was recorded)", asks.alert("hold-service", {}))
+        self.assertIn("is set to use cannot be used", asks.alert("hold-model", {}))
+        self.assertIn("is some way behind the remote copy", asks.alert("main-behind", {}))
+        self.assertIn("working on BL-007.",
+                      asks.alert("hold-service", {"item": "BL-007", "leave": False}))
+
+    def test_a_time_that_is_none_is_shown_as_it_is(self):
+        self.assertIn("after tomorrow.", asks.alert("hold-limit", {"next": "tomorrow"}))
+
+    def test_an_item_that_stopped(self):
+        def said(reason):
+            return asks.alert("parked", {"id": "BL-012", "reason": reason})
+        self.assertIn("working out how to build it failed once. Last problem: x.",
+                      said("triage failed 1 times: x"))
+        self.assertIn("failed 2 times. Last problem: a b.", said("review failed 2 times: a\nb"))
+        self.assertIn("working on it failed 2 times", said("elsewhere failed 2 times: x"))
+        self.assertIn("BL-012 has stopped: verify: the tests failed. Send",
+                      said("verify: the tests failed"))
+        # A text cut before it was stored keeps its mark, and gets no fourth dot.
+        self.assertIn("Last problem: the end was cut... Send",
+                      said("build failed 3 times: the end was cut..."))
+        self.assertIn("no reason was recorded", said(None))
+
+    def test_an_item_that_stopped_is_named_by_its_id_and_its_name(self):
+        def said(name, reason="build failed 2 times: x"):
+            return asks.alert("parked", {"id": "BL-012", "name": name, "reason": reason})
+        most = "n" * asks.NAME_SHOWN
+        self.assertTrue(said(most).startswith(f"BL-012 {most} has stopped: building it"))
+        self.assertTrue(said(most + "n").startswith(f"BL-012 {most[:-3]}... has stopped: "))
+        self.assertTrue(said("Two\nlines").startswith("BL-012 Two lines has stopped: "))
+        for missing in (None, "", " \n", 7, ["x"]):
+            for reason in ("build failed 2 times: x", "it was closed"):
+                self.assertTrue(said(missing, reason).startswith("BL-012 has stopped: "), missing)
+
+    def test_every_alert_holds_its_limit_and_its_way_out_however_long_its_texts_are(self):
+        long = "word " * 400
+        for kind, _given, text in ALERT_SAID:
+            for most in (asks.ALERT_MAX, 300):
+                for hold in ({}, {"model": "opus" * 50, "item": "BL-" + "9" * 90, "leave": True},
+                             {"model": "opus", "job": "prioritize"}):
+                    given = {"detail": long, "reason": long, "id": "BL-" + "9" * 90,
+                             "name": long, "count": 10 ** 9, "by": long, "stage": "build",
+                             "next": long if hold else PAUSE["nextProbeAt"], **hold}
+                    said = asks.alert(kind, given, most)
+                    with self.subTest(kind=kind, most=most, hold=hold):
+                        self.sound(said, most)
+                        if not hold:
+                            self.assertTrue(said.endswith(text[-25:]), said)
+        # The longest: a login that failed on an item's run, or on the daily job's.
+        for hold, end in (({"item": "BL-007", "leave": True}, "works too."),
+                          ({"job": "prioritize"}, "then run factory resume.")):
+            said = asks.alert("hold-login", dict(hold, detail=long, model="opus",
+                                                 next=PAUSE["nextProbeAt"]))
+            self.sound(said)
+            self.assertTrue(said.endswith(end), said)
+
+    def test_a_kind_nobody_knows_sends_the_reader_to_doctor(self):
+        for kind in ("hold-new", "", None, 7, [], "blackout"):
+            self.assertEqual(asks.alert(kind, {}),
+                             "Something about the factory needs a look. Run factory doctor.")
+
+    def test_facts_of_wrong_shapes_raise_nothing(self):
+        names = ("detail", "reason", "id", "name", "count", "by", "stage", "next", "model", "item",
+                 "job", "leave")
+        for kind in asks.ALERTS:
+            for value in WRONG:
+                for given in (value, dict.fromkeys(names, value)):
+                    with self.subTest(kind=kind, given=repr(given)[:60]):
+                        self.sound(asks.alert(kind, given))
+        for value in WRONG:
+            facts = asks.hold_facts(value)
+            self.assertEqual(set(facts), {"detail", "model", "item", "job", "next", "leave"})
+            asks.hold_facts(dict.fromkeys(("kind", "model", "item", "stage"), value))
+
+
+class StandingTest(unittest.TestCase):
+    AT = "2026-12-22T09:00:00Z"
+
+    def like(self, **more):
+        cfg = config()
+        cfg["enabled"] = True
+        return {"config": cfg, "state": {}, "board": {}, **more}
+
+    def full(self):
+        state = {"hold": dict(PAUSE, kind="overage"),
+                 "commitFailed": {"at": "2026-12-22T09:30:00Z", "since": self.AT, "reason": "lint"},
+                 "mergeError": {"reason": "HTTP 502", "since": self.AT},
+                 "mainBehind": {"by": 2, "reason": "a conflict", "since": self.AT},
+                 "notNow": {"verify": {"check": "setup", "detail": "npm", "since": self.AT},
+                            "build": {"check": "fetch", "detail": "no answer", "since": self.AT}}}
+        parked = [{"id": "BL-002", "name": "Export", "stageSince": self.AT,
+                   "parkedReason": "build failed 3 times: x"},
+                  {"id": "BL-003", "stageSince": self.AT, "parkedReason": "it was closed"}]
+        like = self.like(state=state, board={"parked": parked},
+                         stopped={"at": self.AT, "by": "cli"},
+                         stoppedEverywhere={"at": self.AT, "by": "telegram"})
+        like["config"]["enabled"] = False
+        return like
+
+    def test_a_quiet_factory_has_none(self):
+        self.assertEqual(asks.standing(self.like()), [])
+        self.assertEqual(asks.standing(self.like(stopped=None, stoppedEverywhere=None)), [])
+
+    def test_all_of_them_in_order_with_their_keys(self):
+        found = asks.standing(self.full())
+        self.assertEqual([(a["kind"], a["key"], a["item"]) for a in found], [
+            ("off", "off", None), ("stopped", "stopped", None),
+            ("stopped-everywhere", "stopped-everywhere", None),
+            ("hold-overage", "hold:overage:2026-12-14T15:00:00Z", None),
+            ("commit", f"commit:{self.AT}", None), ("merge", f"merge:{self.AT}", None),
+            ("main-behind", "main-behind", None), ("not-now", "not-now:build", None),
+            ("not-now", "not-now:verify", None), ("parked", f"parked:BL-002:{self.AT}", "BL-002"),
+            ("parked-other", f"parked:BL-003:{self.AT}", "BL-003")])
+        self.assertEqual({a["key"]: a["text"] for a in found}["not-now:build"],
+                         "Nothing is being built for now: no answer. It starts again by itself "
+                         "once that is gone.")
+        self.assertTrue(found[-2]["text"].startswith("BL-002 Export has stopped: building it"))
+        self.assertTrue(found[-1]["text"].startswith("BL-003 has stopped: it was closed."))
+        for alert in found:
+            self.assertEqual(set(alert), {"kind", "key", "text", "item"})
+
+    def test_a_shorter_limit_reaches_every_text(self):
+        like = self.full()
+        like["state"]["commitFailed"]["reason"] = "word " * 200
+        said = {a["key"]: a["text"] for a in asks.standing(like, 200)}
+        self.assertTrue(all(len(text) <= 200 for text in said.values()))
+        self.assertTrue(said[f"commit:{self.AT}"].endswith("until a commit works."))
+
+    def test_a_stop_for_every_factory_is_said_once(self):
+        both = {"at": self.AT, "by": "telegram"}
+        found = asks.standing(self.like(stopped=dict(both, everywhere=True),
+                                        stoppedEverywhere=both))
+        self.assertEqual([a["kind"] for a in found], ["stopped-everywhere"])
+
+    def test_main_behind_is_no_fault_while_nothing_brings_it_up(self):
+        like = self.like(state={"mainBehind": {"by": 2, "reason": "r"}})
+        self.assertEqual([a["kind"] for a in asks.standing(like)], ["main-behind"])
+        like["config"]["git"]["sync"] = "off"
+        self.assertEqual(asks.standing(like), [])
+
+    def test_an_older_commit_record_is_keyed_by_its_last_time(self):
+        found = asks.standing(self.like(state={"commitFailed": {"at": "T1", "reason": "x"}}))
+        self.assertEqual(found[0]["key"], "commit:T1")
+        self.assertEqual(asks.standing(self.like(state={"mergeError": {"reason": "x"}}))[0]["key"],
+                         "merge")
+
+    def test_records_of_wrong_shapes_raise_nothing(self):
+        for value in WRONG:
+            state = dict.fromkeys(("hold", "commitFailed", "mergeError", "mainBehind", "notNow"),
+                                  value)
+            inner = {"hold": {"kind": value, "model": value, "item": value, "stage": value},
+                     "commitFailed": {"reason": value, "since": value},
+                     "mergeError": {"reason": value, "since": value},
+                     "mainBehind": {"by": value, "reason": value}, "notNow": {"build": value}}
+            for like in (value, self.like(state=value), self.like(state=state),
+                         self.like(state=inner), self.like(board=value),
+                         self.like(board={"parked": value}), {"config": value},
+                         self.like(board={"parked": [{"id": value, "name": value,
+                                                "parkedReason": value}]}),
+                         self.like(stopped=value, stoppedEverywhere=value),
+                         self.like(stopped={"by": value})):
+                with self.subTest(like=repr(like)[-90:]):
+                    for alert in asks.standing(like):
+                        self.assertTrue(core.is_plain_line(alert["text"], asks.ALERT_MAX))
+
+
 if __name__ == "__main__":
     unittest.main()

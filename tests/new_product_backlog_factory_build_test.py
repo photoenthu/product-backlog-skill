@@ -6563,7 +6563,9 @@ class TickTest(Project):
         # What the operator is shown names the cause and the exit, not the init line.
         cfg = store.load_config(self.backlog)
         self.assertEqual(factory.hold_summary(hold, cfg),
-                         f'on hold (unverified): {detail}; run "factory resume" when it is fixed')
+                         "The factory has paused itself because it could not confirm that its "
+                         f"last run kept to its rules: {detail}. Nothing is built until you have "
+                         "checked. Then run factory resume.")
         self.assertEqual(factory.status(self.backlog, now=NOW)["state"]["hold"]["detail"], detail)
         seen = events.recent(self.backlog, 100)
         finished = [e for e in seen if e["type"] == "run-finished"][-1]

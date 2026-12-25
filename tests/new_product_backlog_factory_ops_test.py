@@ -622,12 +622,16 @@ class StageTest(Project):
 class StatusTest(Project):
     def test_a_fresh_project(self):
         status = factory.status(self.path, NOW)
-        self.assertEqual(sorted(status), ["blackout", "board", "budget", "config", "counts",
+        self.assertEqual(sorted(status), ["alerts", "blackout", "board", "budget", "config", "counts",
                                           "daily", "days", "decisions", "main", "mergeError",
                                           "notNow", "now", "precedents", "prs", "recent",
                                           "review", "state", "stopped", "stoppedEverywhere",
                                           "telegram"])
         self.assertIsNone(status["stoppedEverywhere"])
+        self.assertEqual(status["alerts"], [{
+            "kind": "off", "key": "off", "item": None,
+            "text": "The factory is switched off for this project. Nothing runs until it is "
+                    "switched on."}])
         self.assertEqual(status["notNow"], {})
         self.assertEqual(status["prs"], [])
         self.assertEqual(status["main"], {"sync": "merge", "behind": None, "unpushed": None})
@@ -910,8 +914,23 @@ class ExecutionStatusTest(Project):
         self.assertEqual(entry["verify"]["commands"][0]["output"], "FAILED …/app.py\nsee …/run.log")
         self.assertEqual(status["board"]["parked"][0]["parkedReason"],
                          "build failed 2 times: …/notes.txt")
+        # The ready-made sentences are built from the texts as they are shown.
+        said = {alert["kind"]: alert["text"] for alert in status["alerts"]}
+        self.assertEqual(list(said), ["off", "hold-login", "commit", "merge", "not-now", "parked"])
+        self.assertIn("could not use its Claude login (refused: …/notes.txt).", said["hold-login"])
+        self.assertEqual(said["parked"], f"{b} B has stopped: building it failed 2 times. Last "
+                                         "problem: …/notes.txt. Send it back with a note, or "
+                                         "take it out of the factory.")
         # The row on disk is as it was: only what is shown is cut.
         self.assertIn(work, core.get_item(core.load(self.path), a)["factory"]["lastError"])
+
+    def test_a_path_in_a_parked_items_name_is_cut_in_its_alert(self):
+        a = self.add("Fix " + os.path.join(os.path.expanduser("~"), "secret", "notes.txt"))
+        self.put(a, {"stage": "parked", "stageSince": "s", "attempts": {},
+                     "parkedFrom": "build", "parkedReason": "it was closed"})
+        [alert] = [x for x in factory.status(self.path, NOW)["alerts"] if x["item"] == a]
+        self.assertEqual(alert["text"], f"{a} Fix …/notes.txt has stopped: it was closed. Send it "
+                                        "back with a note, or take it out of the factory.")
 
 
 class GitStatusTest(unittest.TestCase):

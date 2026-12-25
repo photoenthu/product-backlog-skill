@@ -1339,3 +1339,261 @@ def card(item, plan=None, stale=None):
             "proposes": kept.get("proposes"), "why": kept.get("why"),
             "accept": _said(accept, marks) if accept and can else None,
             "notes": notes}
+
+
+# ------------------------------------------------------------ the alerts ----
+
+ALERT_MAX = 500                 # characters of one alert
+PROBE_HOLDS = ("limit", "login", "start", "service")
+"""The holds the factory ends by itself (factory_governor.PROBE_HOLDS; a test
+keeps the two equal, because this module imports no other)."""
+NAME_SHOWN = 80                 # characters of an item's name in an alert, as on Telegram
+FAMILIES = ("fable", "opus", "sonnet", "haiku")     # factory_governor.FAMILIES, likewise
+REASONLESS = "no reason was recorded"
+"""What stands where a record holds no reason."""
+
+STAGE_WORDS = {
+    "groom": "checking it against the code", "triage": "working out how to build it",
+    "questions": "listing what needs an answer", "screen": "sorting its questions",
+    "decide": "waiting for your answers", "build": "building it", "verify": "testing it",
+    "review": "reviewing it", "merge": "merging it", "docs": "writing its documents",
+    "prioritize": "putting the backlog in order",
+}
+"""A stage, or the daily job, as a person says it. A stage that is not here is
+"working on it"."""
+NOT_NOW_WORDS = {"build": "Nothing is being built", "verify": "Nothing is being tested",
+                 "review": "Nothing is being reviewed"}
+BY_WORDS = {"cli": "a command", "editor": "the Factory tab", "telegram": "a Telegram message",
+            "file": "a stop file"}
+"""Who set a stop, by the word the stop file holds (factory_store.stopped)."""
+
+ALERTS = {
+    "hold-login": "The factory has paused itself because it could not use its Claude login "
+                  "({detail}). Nothing is built until it can. If you are logged out, run claude "
+                  "and type /login.",
+    "hold-limit": "The factory has paused itself because the plan's usage limit was reached.",
+    "hold-start": "The factory has paused itself because it could not start Claude on this "
+                  "computer ({detail}). If it keeps happening, run factory doctor.",
+    "hold-service": "The factory has paused itself because it could not get an answer from "
+                    "Claude's service ({detail}).",
+    "hold-model": "The factory has paused itself because the model it is set to use{model} "
+                  "cannot be used: {detail}. Choose another model in the settings, then run "
+                  "factory resume.",
+    "hold-api-billing": "The factory has paused itself because its work would be charged to an "
+                        "API key and not to your plan. Nothing is built until that is fixed. "
+                        "Then run factory resume.",
+    "hold-overage": "The factory has paused itself because its work started to spend "
+                    "extra-usage credits. Nothing is built until you have decided about that. "
+                    "Then run factory resume.",
+    "hold-connectors": "The factory has paused itself because a run loaded tools it was not "
+                       "given: {detail}. Nothing is built until they are gone. Then run factory "
+                       "resume.",
+    "hold-unverified": "The factory has paused itself because it could not confirm that its last "
+                       "run kept to its rules: {detail}. Nothing is built until you have "
+                       "checked. Then run factory resume.",
+    "hold-other": "The factory has paused itself: {detail}. Nothing is built until it is fixed. "
+                  "Then run factory resume.",
+    "parked": "{id}{name} has stopped: {doing} failed {times}. Last problem: {reason}. Send it "
+              "back with a note, or take it out of the factory.",
+    "parked-other": "{id}{name} has stopped: {reason}. Send it back with a note, or take it out of "
+                    "the factory.",
+    "commit": "The factory could not save its changes to git: {reason}. Nothing is lost; the "
+              "changes wait until a commit works.",
+    "merge": "The factory could not finish its work on pull requests: {reason}. It tries again "
+             "by itself.",
+    "not-now": "{opening} for now: {detail}. It starts again by itself once that is gone.",
+    "main-behind": "Your copy of the main branch is {count} behind the remote copy, and the "
+                   "factory could not bring it up to date: {reason}. Building does not wait for "
+                   "this: it starts from the remote copy.",
+    "stopped": "The factory is stopped: {by} stopped it. Nothing runs until you resume it.",
+    "stopped-everywhere": "Every factory on this computer is stopped: {by} stopped them. Nothing "
+                          "runs until you resume them.",
+    "off": "The factory is switched off for this project. Nothing runs until it is switched on.",
+}
+"""Every standing state of the factory as one sentence or two: what is wrong,
+and what the reader can do. What stands in a mark is a text code or a tool
+wrote for another reader; it is shown as it is and shortened to fit."""
+
+ALERT_CLAUSES = {
+    "again": " It tries again by itself after {next}.",
+    "item": " It happened while working on {item} with the model {model}. To go on without that "
+            "item, run factory leave {item}, then factory resume. Choosing another model for it "
+            "and then factory resume works too.",
+    "item, no model": " It happened while working on {item}.",
+    "job": " It happened while {job} with the model {model}. To go on without that, set "
+           "stages.{name}.mode to \"off\" in factory/config.json or choose another model for it, "
+           "then run factory resume.",
+    "model": " It happened with the model {model}. To try again now, run factory resume.",
+    "login": " To check now, run factory doctor with --probe.",
+}
+"""What an alert for a pause the factory ends by itself adds, in this order:
+when it tries again, then the way out that is true for what raised it. A
+pause raised on a model may never end by itself, because only that model's
+answer ends it."""
+
+ALERT_UNKNOWN = "Something about the factory needs a look. Run factory doctor."
+
+_FAILED = re.compile(r"([a-z]+) failed (\d+) times: (.+)", re.S)    # factory.py, a parked row
+
+
+def _model(value) -> str:
+    """The model a pause names when it is one that could be asked (its name
+    holds a known family), else "": what factory._known_model accepts."""
+    known = isinstance(value, str) and any(name in value.lower() for name in FAMILIES)
+    return _start(store.one_line(value, 1000), 60) if known else ""
+
+
+def _when(value) -> str:
+    """A stored time as a reader takes it in, in UTC as the Factory tab
+    shows one; a text that is no time is shown as it is, "" for no text."""
+    try:
+        return store.parse_iso(value).strftime("%Y-%m-%d %H:%M UTC")
+    except (TypeError, ValueError):
+        return _start(store.one_line(value, 1000), 40)
+
+
+def hold_facts(hold) -> dict:
+    """The facts of a pause for `alert`, from its record in the state:
+    {"detail", "model", "item", "job", "next", "leave"}. What raised it is
+    said only for one the factory ends by itself and that names a model: the
+    only one that taking the item out, or switching the job off, lets it get
+    past. `job` is the daily job whose own run raised it."""
+    hold = hold if isinstance(hold, dict) else {}
+    ends = isinstance(hold.get("kind"), str) and hold["kind"] in PROBE_HOLDS
+    model = _model(hold.get("model")) if ends or hold.get("kind") == "model" else ""
+    item, stage = hold.get("item"), hold.get("stage")
+    by_item = ends and bool(model) and isinstance(item, str) and bool(item)
+    by_job = (ends and bool(model) and item is None and isinstance(stage, str) and bool(stage)
+              and stage != "probe" and stage not in core.FACTORY_STAGES)
+    return {"detail": hold.get("detail"), "model": model, "item": item if by_item else None,
+            "job": stage if by_job else None, "next": hold.get("nextProbeAt") if ends else None,
+            "leave": by_item}
+
+
+def _hold_end(kind, facts) -> str:
+    """The clauses of ALERT_CLAUSES a pause's alert ends with: none for one
+    only the operator ends, whose own sentence says how."""
+    if kind[len("hold-"):] not in PROBE_HOLDS:
+        return ""
+    model = _model(facts.get("model"))
+    item = _start(store.one_line(facts.get("item"), core.PATH_MAX), ID_SHOWN)
+    job = _start(store.one_line(facts.get("job"), core.PATH_MAX), ID_SHOWN)
+    when, said = _when(facts.get("next")), ""
+    if when:
+        said += ALERT_CLAUSES["again"].format(next=when)
+    if item and model and facts.get("leave") is True:
+        said += ALERT_CLAUSES["item"].format(item=item, model=model)
+    elif item:
+        said += ALERT_CLAUSES["item, no model"].format(item=item)
+    elif job and model:
+        said += ALERT_CLAUSES["job"].format(job=STAGE_WORDS.get(job, "working on it"), name=job,
+                                            model=model)
+    elif model:
+        said += ALERT_CLAUSES["model"].format(model=model)
+    elif kind == "hold-login":
+        said += ALERT_CLAUSES["login"]
+    return said
+
+
+def alert(kind, facts, most=ALERT_MAX) -> str:
+    """One standing state in ready-made words, at most `most` characters.
+    `kind` is a key of ALERTS, `facts` what its marks need; for `parked` and
+    `parked-other` alike the reason decides which of the two is said. The
+    text in a mark is what is shortened; at ALERT_MAX the way out that stands
+    after it is always whole. A kind nobody knows (a state of a later
+    release) sends the reader to doctor. Never raises."""
+    facts = facts if isinstance(facts, dict) else {}
+    found = None
+    if kind == "parked" or kind == "parked-other":
+        reason = facts.get("reason")
+        found = _FAILED.fullmatch(reason) if isinstance(reason, str) else None
+        kind = "parked" if found else "parked-other"
+    if not (isinstance(kind, str) and kind in ALERTS):
+        return ALERT_UNKNOWN
+    marks = {}
+    text = store.one_line(facts.get("detail") if kind.startswith("hold-") or kind == "not-now"
+                          else facts.get("reason"), 1000).strip()
+    if kind.startswith("parked"):
+        marks["id"] = _start(store.one_line(facts.get("id"), core.PATH_MAX), ID_SHOWN) or "An item"
+        name = _start(store.one_line(facts.get("name"), 1000), NAME_SHOWN)
+        marks["name"] = f" {name}" if name else ""      # as a person knows it: id and name
+    if kind == "parked":
+        times = int(found.group(2)[:9])
+        marks["doing"] = STAGE_WORDS.get(found.group(1), "working on it")
+        marks["times"] = "once" if times == 1 else f"{_number(times)} times"
+        text = store.one_line(found.group(3), 1000).strip()
+    if kind == "not-now":
+        stage = facts.get("stage")
+        marks["opening"] = NOT_NOW_WORDS.get(stage if isinstance(stage, str) else None,
+                                             "Nothing new is being started")
+    if kind == "main-behind":
+        count = facts.get("count")
+        marks["count"] = _count(count, "commit") if _whole(count) and count else "some way"
+    if kind.startswith("stopped"):
+        by = _start(store.one_line(facts.get("by"), 1000), 40)
+        marks["by"] = BY_WORDS.get(by, by) or "a stop file"
+    template = ALERTS[kind]
+    if kind.startswith("hold-"):
+        model = _model(facts.get("model"))
+        marks["model"] = f" ({model})" if model else ""
+        marks["end"] = _hold_end(kind, facts)
+        template += "{end}"
+    mark = next((name for name in ("detail", "reason") if "{" + name + "}" in template), None)
+    if text.endswith(".") and not text.endswith(CUT):
+        text = text.rstrip(".")     # the sentence has its own full stop
+    text = text or REASONLESS
+    said = _start(_fill(template, most, mark, lambda room: _start(text, room), **marks), most)
+    return said[:1].upper() + said[1:]
+
+
+def standing(like, most=ALERT_MAX) -> list:
+    """Every standing state of a status, as [{"kind", "key", "text", "item"}],
+    in the order they are worth reading: switched off, stopped, paused, a
+    commit that git refuses, the work on pull requests, main behind, what is
+    set aside, and each item that has stopped.
+
+    `like` is what factory.status returns, or the smaller record the notifier
+    builds (factory_notify.status_like): only config, state, board and the
+    two stops are read. `key` is Telegram's own for a state it sends, so its
+    form never changes with the words. Never raises: what has a wrong shape
+    is left out."""
+    like = like if isinstance(like, dict) else {}
+    cfg, state = _rec(like, "config"), _rec(like, "state")
+    found = []
+
+    def add(kind, key, facts, item=None):
+        found.append({"kind": kind, "key": key, "text": alert(kind, facts, most), "item": item})
+
+    if cfg.get("enabled") is False:
+        add("off", "off", {})
+    own, machine = _rec(like, "stopped"), _rec(like, "stoppedEverywhere")
+    if own and own.get("everywhere") is not True:
+        add("stopped", "stopped", own)
+    if machine or own.get("everywhere") is True:
+        add("stopped-everywhere", "stopped-everywhere", machine or own)
+    hold = _rec(state, "hold")
+    if hold:
+        kind = hold.get("kind")
+        name = f"hold-{kind}" if isinstance(kind, str) and f"hold-{kind}" in ALERTS else "hold-other"
+        add(name, f"hold:{kind}:{hold.get('since')}", hold_facts(hold))
+    for kind, name in (("commit", "commitFailed"), ("merge", "mergeError")):
+        fault = _rec(state, name)
+        if fault:
+            since = fault.get("since") or (fault.get("at") if kind == "commit" else None)
+            add(kind, f"{kind}:{since}" if since else kind, fault)
+    behind = _rec(state, "mainBehind")
+    if behind and _rec(cfg, "git").get("sync") not in (None, "off"):
+        add("main-behind", "main-behind", {"count": behind.get("by"),
+                                           "reason": behind.get("reason")})
+    aside = _rec(state, "notNow")
+    for stage in sorted(name for name in aside if isinstance(name, str)):
+        if isinstance(aside[stage], dict):
+            add("not-now", f"not-now:{stage}", {"stage": stage,
+                                                "detail": aside[stage].get("detail")})
+    for entry in _dicts(_rec(like, "board").get("parked")):
+        item = entry.get("id") if isinstance(entry.get("id"), str) else None
+        reason = entry.get("parkedReason")
+        kind = "parked" if isinstance(reason, str) and _FAILED.fullmatch(reason) else "parked-other"
+        add(kind, f"parked:{entry.get('id')}:{entry.get('stageSince')}",
+            {"id": item, "name": entry.get("name"), "reason": reason}, item)
+    return found

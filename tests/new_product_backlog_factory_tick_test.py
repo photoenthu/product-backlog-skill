@@ -3317,11 +3317,12 @@ class HoldOnModelTest(Governed):
         hold = self.state()["hold"]
         self.assertEqual((hold["kind"], hold["model"], hold["item"]), ("login", "fable", self.a))
         status = factory.hold_summary(hold, store.load_config(self.path))
-        self.assertTrue(status.startswith("on hold (login, model fable): "), status)
-        self.assertIn(f"raised by {self.a} at groom", status)
-        self.assertTrue(status.endswith(f'to end it, take {self.a} out ("factory leave {self.a}") '
-                                        'or change the model its stage uses, then run '
-                                        '"factory resume"'), status)
+        self.assertTrue(status.startswith("The factory has paused itself because it could not "
+                                          "use its Claude login ("), status)
+        self.assertTrue(status.endswith(
+            f"It happened while working on {self.a} with the model fable. To go on without that "
+            f"item, run factory leave {self.a}, then factory resume. Choosing another model for "
+            "it and then factory resume works too."), status)
         # The operator takes A out and resumes: the hold ends, and B runs.
         later = NOW + timedelta(days=1)
         factory.leave(self.path, self.a, now=later)
@@ -3471,8 +3472,9 @@ class MeasuredSignalsTest(Governed):
         self.assertEqual(self.of_type("run-finished")[-1]["hold"], "model")
         cfg = store.load_config(self.path)
         self.assertEqual(factory.hold_summary(hold, cfg),
-                         "on hold (model): " + hold["detail"] + "; fix the model of the groom "
-                         'stage in the settings, then run "factory resume"')
+                         "The factory has paused itself because the model it is set to use "
+                         "(opus) cannot be used: " + hold["detail"] + ". Choose another model in "
+                         "the settings, then run factory resume.")
         # Neither the next tick nor the next day's probe runs under it.
         for minutes in (10, 60, 24 * 60 + 10):
             self.assertEqual(self.go(now=NOW + timedelta(minutes=minutes))["outcome"], "hold")
@@ -3499,9 +3501,10 @@ class MeasuredSignalsTest(Governed):
         self.assertEqual((hold["kind"], hold["item"], hold["stage"], hold["model"]),
                          ("model", None, None, "haiku-0"))
         self.assertEqual(factory.hold_summary(hold, store.load_config(self.path)),
-                         "on hold (model): the probe's model haiku-0 does not exist, or this "
-                         "account cannot use it; fix the probe's model in the settings, then "
-                         'run "factory resume"')
+                         "The factory has paused itself because the model it is set to use "
+                         "(haiku-0) cannot be used: the probe's model haiku-0 does not exist, or "
+                         "this account cannot use it. Choose another model in the settings, then "
+                         "run factory resume.")
         self.assertEqual(self.go(now=NOW + timedelta(hours=1))["outcome"], "hold")
 
     def test_a_probe_on_a_holds_model_names_the_stage_that_uses_it(self):
@@ -3525,7 +3528,7 @@ class MeasuredSignalsTest(Governed):
                          ("model", None, "prioritize", "opus"))
         self.assertIn("that the prioritize stage uses", hold["detail"])
         self.assertTrue(factory.hold_summary(hold, cfg).endswith(
-            'fix the model of the prioritize stage in the settings, then run "factory resume"'))
+            hold["detail"] + ". Choose another model in the settings, then run factory resume."))
         state = self.state()
         hold = factory.absorb(self.path, cfg, state, no_network(), "opus", NOW,
                               False, item=None, stage="prioritize")
@@ -5379,10 +5382,12 @@ class JobHoldBoundTest(Engine):
         self.ticks(self.route(overloaded), 1)
         hold = self.state()["hold"]
         self.assertEqual(factory.hold_summary(hold, store.load_config(self.path)),
-                         'on hold (service, model opus): the service returned HTTP 503; raised '
-                         'by the prioritize job; next check at 2026-12-14T01:10:00Z; to end it, '
-                         'switch the prioritize job off (stages.prioritize.mode "off" in '
-                         'factory/config.json) or change its model, then run "factory resume"')
+                         "The factory has paused itself because it could not get an answer from "
+                         "Claude's service (the service returned HTTP 503). It tries again by "
+                         "itself after 2026-12-14 01:10 UTC. It happened while putting the "
+                         "backlog in order with the model opus. To go on without that, set "
+                         'stages.prioritize.mode to "off" in factory/config.json or choose '
+                         "another model for it, then run factory resume.")
 
     def test_the_days_upkeep_keeps_a_jobs_count(self):
         state = self.state()
