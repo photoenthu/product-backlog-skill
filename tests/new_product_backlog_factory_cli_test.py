@@ -1884,7 +1884,7 @@ class FactoryPrsCliTest(_Rows):
             "    results: verification passed, review passed",
             "    why the factory does not merge it: merge mode is not on",
             "    Choices the build made:",
-            "      - Where?: docs/guide.md. Why: The convention.",
+            "      - Where? docs/guide.md. Why: The convention.",
             "    Left out on purpose:",
             "      - Add a search box.",
             "      - Add a second page."])

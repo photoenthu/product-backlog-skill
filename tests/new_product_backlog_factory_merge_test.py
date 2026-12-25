@@ -161,6 +161,9 @@ DETAIL_0_19_0 = (
     "Reason: It does what the item asks.\n\n## Flags\n\nNone.\n\n"
     "## For you to add\n\nNone.\n\n## Left out on purpose\n\n"
     "- Link it from the README.\n")
+# What stands there now. One thing moved in 0.21.0: a question that ends with
+# "?" is joined to what follows by a space, where 0.19.0 wrote "Where?: ".
+DETAIL_NOW = DETAIL_0_19_0.replace("- Where?: docs/", "- Where? docs/")
 FOLD = "<details>\n<summary>"
 LAST = ("\n</details>\n\nBuilt by the backlog factory from BL-001. This text is from when the pull "
         "request was last pushed. The checks and comments on this page are newer.")
@@ -718,7 +721,14 @@ class SafeTest(unittest.TestCase):
     def test_the_detail_is_the_text_of_0_19_0(self):
         # Inside the fold not one character moved. No instruction edit (the
         # mode notes, a row built before the mode existed): no section.
-        self.assertEqual(detail_of(body_of(item())), DETAIL_0_19_0)
+        # The one thing that did is how a question that ends with "?" is
+        # joined, so a row without one gives 0.19.0's text to the letter.
+        self.assertNotEqual(DETAIL_NOW, DETAIL_0_19_0)
+        self.assertEqual(detail_of(body_of(item())), DETAIL_NOW)
+        plain = item()
+        plain["factory"]["build"]["choices"][0]["question"] = "The folder"
+        self.assertEqual(detail_of(body_of(plain)),
+                         DETAIL_0_19_0.replace("- Where?: ", "- The folder: "))
         empty = item()
         empty["factory"]["build"]["instructions"] = []
         empty["factory"]["reviewed"]["notPlain"] = []
@@ -730,7 +740,7 @@ class SafeTest(unittest.TestCase):
         self.assertEqual(body_of(item()),
                          "**What changed:** Added the guide.\n\n<details>\n"
                          "<summary>Full detail: 1 choice, 1 left out</summary>\n\n"
-                         + DETAIL_0_19_0 + LAST)
+                         + DETAIL_NOW + LAST)
 
     def test_the_text_opens_with_the_reviews_ask(self):
         it = asked_item()
@@ -842,7 +852,7 @@ class SafeTest(unittest.TestCase):
         for line in ask_of(got).split("\n"):
             if re.match(r"\d+\. |- ", line):
                 self.assertEqual(len(re.findall(r"(?<!\\)\*\*", line)) in (0, 2), True, line)
-        self.assertEqual(detail_of(got), DETAIL_0_19_0)
+        self.assertEqual(detail_of(got), DETAIL_NOW)
 
     def test_hostile_facts_in_the_ready_made_points_hold_nothing_raw(self):
         # The review wrote no ask, so every sentence is code's, filled from
@@ -1067,13 +1077,35 @@ class SafeTest(unittest.TestCase):
         self.assertIn("## After merging", ask_of(text))
         self.assertTrue(text.endswith(LAST))
 
+    def test_a_detail_stands_on_a_line_of_its_own_under_its_record(self):
+        it = item(decisions=[{"id": "Q1", "question": "Which one?", "options": [],
+                              "detail": "`a.py` or `b.py`, see #7?",
+                              "answer": {"by": "operator", "text": "The first"}}],
+                  assumptions=[{"question": "Who reads it", "answer": "Everybody.",
+                                "detail": "d" * core.DETAIL_MAX},
+                               {"question": "When?", "answer": "Weekly."}])
+        zwsp = merge.ZWSP
+        self.assertIn("## Decisions\n\n"
+                      "- Which one? The first (answered by the operator)\n"
+                      f"- Detail: \\`a.py\\` or \\`b.py\\`, see #{zwsp}7?\n\n"
+                      "## Assumptions\n\n"
+                      "- Who reads it: Everybody.\n"
+                      "- Detail: " + "d" * core.DETAIL_MAX + "\n"
+                      "- When? Weekly.\n", body_of(it))
+        self.assertEqual([s for s in merge.detail_sections(it) if s["head"] == "Decisions"],
+                         [{"head": "Decisions", "lines": [
+                             "Which one? The first (answered by the operator)",
+                             "Detail: `a.py` or `b.py`, see #7?"]}])
+        # The count in the fold's title is of the records.
+        self.assertIn("1 decision, 2 assumptions", body_of(it))
+
     def test_the_fold_without_a_count_says_full_detail(self):
         it = item(build=build_record(C1, C2, choices=[], followUps=[]))
         self.assertIn("<details>\n<summary>Full detail</summary>\n\nSummary: ", body_of(it))
 
     def test_a_plain_body(self):
         text = body_of(item())
-        self.assertIn("- Where?: docs/. Why: The convention.", text)
+        self.assertIn("- Where? docs/. Why: The convention.", text)
         self.assertIn("- tests: passed", text)
         self.assertIn("Verdict: pass.", text)
         self.assertIn("Reason: It does what the item asks.", text)
@@ -3791,12 +3823,13 @@ class PullsTest(unittest.TestCase):
                 "detail": {"choices": 1, "decisions": 0, "assumptions": 0, "leftOut": 1}},
             "detailSections": [
                 {"head": "Choices the build made",
-                 "lines": ["Where?: docs/. Why: The convention."]},
+                 "lines": ["Where? docs/. Why: The convention."]},
                 {"head": "Left out on purpose", "lines": ["Link it from the README."]}]})
 
     def test_the_sections_hold_what_the_ask_counts(self):
-        # On rows of any shape, the lines of each section are as many as the
-        # ask's detail says, and the same as in the pull request's text.
+        # On rows of any shape, the records of each section are as many as the
+        # ask's detail says (a record's own detail is one line more under it),
+        # and the lines the same as in the pull request's text.
         rng = random.Random(20)
         texts = ["One.", "", " two\nlines ", "@me #7 <b>", 5, None, [], "x" * 900]
         said = lambda *names: {name: rng.choice(texts) for name in names if rng.random() < .9}
@@ -3815,17 +3848,20 @@ class PullsTest(unittest.TestCase):
                 surfaces=some(lambda: dict(said("kind", "name", "why"),
                                            status=rng.choice(["left-out", "changed"]))))
             row["factory"].update(
-                decisions=some(lambda: dict(said("question"), answer=rng.choice(
+                decisions=some(lambda: dict(said("question", "detail"), answer=rng.choice(
                     [None, "x", {"text": rng.choice(texts), "by": rng.choice(["operator", []])},
                      {"option": rng.choice(["a", []]), "by": "default"}]),
                     options=rng.choice([None, [{"key": "a", "label": rng.choice(texts)}]]))),
-                assumptions=some(lambda: said("question", "answer")))
+                assumptions=some(lambda: said("question", "answer", "detail")))
             with self.subTest(n=n):
                 [entry] = merge.pulls(self.data(row), config())
                 sections = {s["head"]: s["lines"] for s in entry["detailSections"]}
                 counts = entry["ask"]["detail"]
-                self.assertEqual({key: len(sections.get(head, [])) for key, head in heads},
-                                 counts)
+                more = {key: sum(1 for r in row["factory"][key] if isinstance(r, dict)
+                                 and isinstance(r.get("detail"), str) and r["detail"])
+                        for key in ("decisions", "assumptions")}
+                self.assertEqual({key: len(sections.get(head, [])) - more.get(key, 0)
+                                  for key, head in heads}, counts)
                 self.assertEqual(list(sections), [head for key, head in heads if counts[key]])
                 body = "\n" + merge._detail(row) + "\n"
                 for head, lines in sections.items():
@@ -3842,10 +3878,10 @@ class PullsTest(unittest.TestCase):
         self.assertNotIn("ask", row["factory"]["reviewed"])
         [entry] = merge.pulls(self.data(row), config())
         self.assertEqual(entry["detailSections"], [
-            {"head": "Choices the build made", "lines": ["Where?: docs/. Why: The convention."]},
+            {"head": "Choices the build made", "lines": ["Where? docs/. Why: The convention."]},
             {"head": "Decisions",
-             "lines": ["Which?: option b, The blue one (answered by the operator)"]},
-            {"head": "Assumptions", "lines": ["Who reads it?: Mail @team, see #7."]},
+             "lines": ["Which? option b, The blue one (answered by the operator)"]},
+            {"head": "Assumptions", "lines": ["Who reads it? Mail @team, see #7."]},
             {"head": "Left out on purpose", "lines": ["Link it from the README."]}])
         # Nothing to list: no section, not an empty one.
         bare = self.row()

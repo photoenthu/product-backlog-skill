@@ -789,6 +789,12 @@ def _first_sentences(text, most) -> str:
     return text[:ends[-1]] if ends else _start(text, most)
 
 
+def joined(question, answer) -> str:
+    """A question and what was answered, on one line: "Which name: x", and
+    after a question mark no colon, "Which name? x"."""
+    return f"{question} {answer}" if question.endswith("?") else f"{question}: {answer}"
+
+
 def _changed(built, said) -> tuple:
     """(what changed, who says so)."""
     if "changed" in said:
@@ -816,7 +822,8 @@ def _after(built, said) -> list:
 
 def _detail(obj) -> dict:
     """How much stands in the detail, each counted as
-    factory_merge._recorded lists it."""
+    factory_merge._recorded lists it (a record's own `detail` is a line
+    there and no record)."""
     built = _rec(obj, "build")
     ups = built.get("followUps")
     left = [s for s in _dicts(built.get("surfaces"))

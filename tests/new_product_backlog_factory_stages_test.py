@@ -25,6 +25,7 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 import core  # noqa: E402
 import factory  # noqa: E402
 import factory_asks as asks  # noqa: E402
+import factory_decisions as decisions  # noqa: E402
 import factory_events as events  # noqa: E402
 import factory_jobs as jobs  # noqa: E402
 import factory_machine as machine  # noqa: E402
@@ -1512,6 +1513,23 @@ class SectionsHashTest(Backlog):
                 self.assertEqual(self.hashes(), before)
                 text = core.get_item(self.data(), item_id)["description"]
                 self.edit(item_id, description=stages.without_sections(text))
+                self.assertEqual(self.hashes(), before)
+
+    def test_no_hash_moves_with_a_detail_in_the_lines(self):
+        before = self.hashes()
+        decided, assumed = decisions.sections({
+            "decisions": [{"question": "Which format?", "detail": "`csv.writer`, RFC 4180.",
+                           "answer": {"text": "CSV", "by": "operator"}}],
+            "assumptions": [{"question": "Who?", "answer": "Admins.", "source": None,
+                             "detail": "d" * core.DETAIL_MAX}]})
+        self.assertTrue(decided[0].endswith(" Detail: `csv.writer`, RFC 4180."))
+        for item_id in (self.a, self.b):
+            with self.subTest(item_id):
+                text = core.get_item(self.data(), item_id)["description"]
+                self.edit(item_id, description=stages.with_sections(text, decided, assumed, DAY))
+                written = core.get_item(self.data(), item_id)["description"]
+                self.assertIn("Detail: `csv.writer`", written)
+                self.assertIn("Detail: " + "d" * core.DETAIL_MAX, written)      # whole
                 self.assertEqual(self.hashes(), before)
 
 

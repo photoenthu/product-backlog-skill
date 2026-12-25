@@ -3648,6 +3648,14 @@ class InputTest(Project):
         self.assertEqual(payload["decisions"], [{"question": "Which format?",
                                                  "answer": "JSON. An object."}])
         self.assertEqual(payload["assumptions"], [{"question": "Who?", "answer": "Admins."}])
+        # A record with a detail brings it, and nothing written for the operator.
+        decisions[0]["detail"] = "`json.dump`."
+        assumptions[0].update(detail="`require_admin`.", says="Only admins.", notice="user")
+        payload = build.build_input(item, self.cfg, core.load(self.backlog), self.ctx())
+        self.assertEqual(payload["decisions"], [{"question": "Which format?", "answer":
+                                                 "JSON. An object.", "detail": "`json.dump`."}])
+        self.assertEqual(payload["assumptions"], [{"question": "Who?", "answer": "Admins.",
+                                                   "detail": "`require_admin`."}])
         self.assertEqual(payload["triage"], {"taskType": "feature", "complexity": "moderate",
                                              "door": None})
         self.assertEqual(payload["verify"], [{"name": "tests", "run": "true"}])

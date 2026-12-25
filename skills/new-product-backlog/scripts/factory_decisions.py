@@ -316,15 +316,45 @@ def source_words(source) -> str:
     return f"{SOURCE_WORDS.get(source.get('kind'), source.get('kind'))} {source.get('ref')}"
 
 
+def detail_of(record: dict) -> str:
+    """The `detail` of a decision or an assumption: the exact technical
+    meaning of its question, or "" when it has none. What is not a text, on
+    a row that arrived with a pull, is none."""
+    detail = record.get("detail")
+    return detail if isinstance(detail, str) and detail.strip() else ""
+
+
 def sections(obj: dict) -> tuple:
     """(decisions lines, assumptions lines) for the brief: one line per
     settled decision, "<question> Answer: <answer> (<who settled it>)", and
-    one per assumption, "<question> Assumed: <answer> (<source>)"."""
-    decided = [f"{d['question']} Answer: {answer_text(d)} ({who(d['answer'])})"
+    one per assumption, "<question> Assumed: <answer> (<source>)", each with
+    " Detail: <detail>" at its end when the record has one. The lines stand
+    inside the factory block (brief_edit), so no hash moves with a detail."""
+    def ending(record):
+        return f" Detail: {detail_of(record)}" if detail_of(record) else ""
+
+    decided = [f"{d['question']} Answer: {answer_text(d)} ({who(d['answer'])}){ending(d)}"
                for d in obj.get("decisions") or [] if isinstance(d, dict) and "answer" in d]
     assumed = [f"{a['question']} Assumed: {a['answer']} ({source_words(a.get('source'))})"
-               for a in obj.get("assumptions") or [] if isinstance(a, dict)]
+               f"{ending(a)}" for a in obj.get("assumptions") or [] if isinstance(a, dict)]
     return decided, assumed
+
+
+def given(obj: dict) -> dict:
+    """{"decisions", "assumptions"}: what a build and a review are given of
+    the factory object `obj`: the question and the answer of each settled
+    decision and of each assumption, and its `detail` when it has one. Not
+    `says` or `notice`: they are written for the operator."""
+    def told(record, answer):
+        found = {"question": record.get("question"), "answer": answer}
+        if detail_of(record):
+            found["detail"] = detail_of(record)
+        return found
+
+    return {"decisions": [told(d, answer_text(d)) for d in obj.get("decisions") or []
+                          if isinstance(d, dict) and "answer" in d],
+            "assumptions": [told(a, a.get("answer")) for a in obj.get("assumptions") or []
+                            if isinstance(a, dict)]}
 
 
 def _record_day(obj: dict):

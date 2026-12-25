@@ -2407,11 +2407,7 @@ def build_input(item, cfg, data, ctx) -> dict:
     conflicts = meta.get("conflicts") if patch and isinstance(meta.get("conflicts"), list) else []
     payload = {
         "item": {key: item.get(key) for key in ("id", "name", "description")},
-        "decisions": [{"question": d["question"], "answer": decisions.answer_text(d)}
-                      for d in obj.get("decisions") or []
-                      if isinstance(d, dict) and "answer" in d],
-        "assumptions": [{"question": a.get("question"), "answer": a.get("answer")}
-                        for a in obj.get("assumptions") or [] if isinstance(a, dict)],
+        **decisions.given(obj),
         "triage": {key: triage.get(key) for key in ("taskType", "complexity", "door")},
         "verify": [{"name": c["name"], "run": c["run"]}
                    for c in cfg["stages"]["verify"]["commands"]],

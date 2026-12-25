@@ -871,11 +871,7 @@ def review_input(item, cfg, data, ctx) -> dict:
     checked = obj.get("verify") if isinstance(obj.get("verify"), dict) else {}
     payload = {
         "item": {key: item.get(key) for key in ("id", "name", "description")},
-        "decisions": [{"question": d["question"], "answer": decisions.answer_text(d)}
-                      for d in obj.get("decisions") or []
-                      if isinstance(d, dict) and "answer" in d],
-        "assumptions": [{"question": a.get("question"), "answer": a.get("answer")}
-                        for a in obj.get("assumptions") or [] if isinstance(a, dict)],
+        **decisions.given(obj),
         "build": {key: copy.deepcopy(record.get(key))
                   for key in ("summary", "choices", "followUps", "door", "testsChanged",
                               "triedToPush", "files", "lines")},

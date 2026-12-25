@@ -545,6 +545,35 @@ class SectionsTest(unittest.TestCase):
             "Which separator? Assumed: Comma. (no source)",
         ])
 
+    def test_a_line_ends_with_the_detail_when_the_record_has_one(self):
+        obj = {"decisions": [dict(self.OBJ["decisions"][1], detail="`report.csv` or by week?")],
+               "assumptions": [dict(self.OBJ["assumptions"][0], detail="`require_admin`.",
+                                    says="Only admins see it.", notice="user")]}
+        self.assertEqual(decisions.sections(obj), (
+            ["Which name? Answer: report-<week>.csv (you) Detail: `report.csv` or by week?"],
+            ["Who sees it? Assumed: Admins only. (file src/auth.py) Detail: `require_admin`."]))
+        # A row can arrive with a pull: what is not a text adds nothing.
+        for bad in (None, "", "  ", 5, ["x"], {}):
+            with self.subTest(bad=bad):
+                odd = {key: [dict(record, detail=bad) for record in records]
+                       for key, records in self.OBJ.items()}
+                self.assertEqual(decisions.sections(odd), decisions.sections(self.OBJ))
+
+    def test_what_a_run_is_given_is_the_question_the_answer_and_the_detail(self):
+        obj = {"decisions": [dict(self.OBJ["decisions"][0], detail="CSV as RFC 4180."),
+                             self.OBJ["decisions"][1], self.OBJ["decisions"][4], "x"],
+               "assumptions": [dict(self.OBJ["assumptions"][0], detail="`require_admin`.",
+                                    says="Only admins see it.", notice="user"),
+                               self.OBJ["assumptions"][1], None]}
+        self.assertEqual(decisions.given(obj), {
+            "decisions": [{"question": "Which format?", "answer": "Option b. The build does b.",
+                           "detail": "CSV as RFC 4180."},
+                          {"question": "Which name?", "answer": "report-<week>.csv"}],
+            "assumptions": [{"question": "Who sees it?", "answer": "Admins only.",
+                             "detail": "`require_admin`."},
+                            {"question": "When?", "answer": "Weekly."}]})
+        self.assertEqual(decisions.given({}), {"decisions": [], "assumptions": []})
+
     def test_no_records_no_lines(self):
         self.assertEqual(decisions.sections({}), ([], []))
         self.assertEqual(decisions.open_ones({}), [])

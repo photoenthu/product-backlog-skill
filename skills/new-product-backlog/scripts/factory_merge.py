@@ -563,26 +563,35 @@ def _recorded(item, say) -> list:
     """[(heading, lines)]: the choices the build made, the decisions, the
     assumptions and what was left out on purpose (the follow-ups, then the
     surfaces), in the order they are shown and as many of each as
-    factory_asks._detail counts. The one reading of them: the pull request's
-    text takes it with `say` = safe, detail_sections with plain lines.
+    factory_asks._detail counts. A decision or an assumption with a `detail`
+    (the exact technical meaning of its question) has one line more under
+    it, "Detail: <detail>", which counts as no record. The one reading of
+    them: the pull request's text takes it with `say` = safe,
+    detail_sections with plain lines.
     `say(text, limit)` bounds every text anyone but this code wrote."""
     obj = _obj(item)
     built = _rec(obj, "build")
-    decided = []
+    decided, assumed = [], []
+
+    def add(lines, record, answer, by=None):
+        lines.append(asks.joined(say(record.get("question"), core.QUESTION_MAX), answer)
+                     + (f" (answered by {by})" if by else ""))
+        detail = record.get("detail")
+        if isinstance(detail, str) and store.one_line(detail):
+            lines.append("Detail: " + say(detail, core.DETAIL_MAX))
+
     for decision in _list(obj.get("decisions")):
         said, by = _answered(decision)
-        decided.append(f"{say(decision.get('question'), core.QUESTION_MAX)}: "
-                       f"{say(said, core.WRITTEN_ANSWER_MAX)}"
-                       + (f" (answered by {by})" if by else ""))
+        add(decided, decision, say(said, core.WRITTEN_ANSWER_MAX), by)
+    for assumption in _list(obj.get("assumptions")):
+        add(assumed, assumption, say(assumption.get("answer"), core.ENTRY_ANSWER_MAX))
     return [
         ("Choices the build made", [
-            f"{say(c.get('question'), core.QUESTION_MAX)}: {say(c.get('choice'), core.CHOICE_MAX)}"
-            f". Why: {say(c.get('why'), core.WHY_MAX)}" for c in _list(built.get("choices"))]),
+            asks.joined(say(c.get("question"), core.QUESTION_MAX),
+                        say(c.get("choice"), core.CHOICE_MAX))
+            + f". Why: {say(c.get('why'), core.WHY_MAX)}" for c in _list(built.get("choices"))]),
         ("Decisions", decided),
-        ("Assumptions", [
-            f"{say(a.get('question'), core.QUESTION_MAX)}: "
-            f"{say(a.get('answer'), core.ENTRY_ANSWER_MAX)}"
-            for a in _list(obj.get("assumptions"))]),
+        ("Assumptions", assumed),
         ("Left out on purpose",
          [say(f, core.FOLLOW_UP_MAX) for f in _texts(built.get("followUps"))]
          + [f"{say(s['kind'], 20)}, {say(s['name'], core.SURFACE_NAME_MAX)}: "

@@ -1137,6 +1137,10 @@ class LinesTest(unittest.TestCase):
         self.assertEqual(asks.look_count(ask), 1)
         self.assertIn(["head", "Before you merge, look at 1 thing"], asks.lines(ask))
 
+    def test_a_question_and_its_answer_on_one_line(self):
+        self.assertEqual(asks.joined("Which name?", "x"), "Which name? x")
+        self.assertEqual(asks.joined("Which name", "x"), "Which name: x")
+
     def test_an_ask_of_a_wrong_shape_raises_nothing(self):
         for value in WRONG:
             self.assertEqual(asks.look_count(value), 0)

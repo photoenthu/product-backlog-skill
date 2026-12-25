@@ -17,9 +17,11 @@ findings. With `escalate`, a person merges: the factory never merges it by itsel
      line `--- end of factory brief ---`. That is the brief: the acceptance criteria,
      what is not in scope, the likely files, how to check, the size.
    - `decisions`: the questions the operator, a precedent or a default settled, each with
-     its `question` and `answer`. The change must follow them.
+     its `question`, its `answer` and, when it has one, its `detail`: the exact technical
+     meaning. The change must follow them.
    - `assumptions`: the questions answered by what the project plainly does, each with
-     its `question` and `answer`. The change must follow them too.
+     its `question`, its `answer` and, when it has one, its `detail`: the exact technical
+     meaning. The change must follow them too.
    - `build`: what the build said and what code found: its `summary`, the `choices` it
      made by itself, the `followUps` it left out on purpose, the count of changed `files`
      and `lines`, three flags, `door`, `testsChanged` and `triedToPush` (below), and how

@@ -386,6 +386,10 @@ class PromptTest(unittest.TestCase):
                       "in parts", "starts with `#`"):
             self.assertIn(words, text)
 
+    def test_it_names_the_detail_of_a_decision_and_of_an_assumption(self):
+        self.assertEqual(self.text().count("its `question`, its `answer` and, when it has one, "
+                                           "its `detail`: the exact technical meaning"), 2)
+
     def test_the_prompt_names_every_key_of_the_input(self):
         text = self.text()
         keys = {"item", "decisions", "assumptions", "build", "verify", "concerns", "files",
@@ -1146,6 +1150,14 @@ class InputTest(Project):
         self.assertEqual(payload["decisions"], [{"question": "Which format?",
                                                  "answer": "JSON. A JSON file."}])
         self.assertEqual(payload["assumptions"], [{"question": "Where?", "answer": "In src/."}])
+        decided[0]["detail"] = "`json.dump`."
+        assumed[0].update(detail="Beside src/thing.py.", says="It sits with the rest.",
+                          notice="engineering")
+        payload = self.payload(item)
+        self.assertEqual(payload["decisions"], [{"question": "Which format?", "answer":
+                                                 "JSON. A JSON file.", "detail": "`json.dump`."}])
+        self.assertEqual(payload["assumptions"], [{"question": "Where?", "answer": "In src/.",
+                                                   "detail": "Beside src/thing.py."}])
 
 
 # ----------------------------------------------- the base's instruction files ----
