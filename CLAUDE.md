@@ -1604,8 +1604,9 @@ auditor).
 - **`withheld` and `tried-to-push` are always code's** (`CODE_SAYS`): `kept` drops a
   review's point about either and counts it, so a stored row that holds one is cleaned too.
   Why: a build chooses how large its diff is, so it can bring `withheld` about and then
-  speak to the reviewer in the part that is shown. `unreviewed-end` beside `withheld` is a
-  look for the same reason (its fact `withheld`).
+  speak to the reviewer in the part that is shown. Beside `withheld`, `unreviewed-end` is
+  code's own too (`_kept_point`, from the keys), and a review's point about a flag is always
+  a look (`always_look`, from the `door` fact `withheld`): it has not read the whole change.
 - **A part of an ask needs a letter or a digit a reader can see** (`_plain`). `isalnum`
   alone is not enough: the Hangul fillers (`BLANK_LETTERS`) are letters to Python and
   blank on a page. Core is left as it is: what `kept` keeps still passes it.
@@ -1615,12 +1616,14 @@ auditor).
   it: "touches none of the files that flag watches" reassured about something code had not
   checked, because the check on the finished change compares paths only and a flag may watch
   none (the built-in `data-deletion`). So code's point for such a flag is a `look` that says
-  what was compared; the reviewer, who read the change, may make it a `know`. The `door`
-  facts carry `edited` (the allowed instruction edits beside the flag), and a failed check's
-  reassuring text needs a verification that passed. A pull request that is the operator's
+  what was compared; the reviewer, who read the change, may make it a `know` (not beside
+  `withheld`). The `door` facts carry `edited` (the allowed instruction edits beside the
+  flag), and a failed check's reassuring text needs a verification that passed. A pull request that is the operator's
   always says why: with nothing to look at, `standing` is one of `STANDING`'s three
   sentences, else `STANDING_NOTED`, else `STANDING_UNNAMED`; the last also whenever `door`
-  is a reason and no such concern is in force (an item put at build by hand).
+  is a reason and no such concern is in force (an item put at build by hand). Stated limit:
+  for such an item Telegram says "Nothing needs checking." while the ask's closing line says
+  only "as far as the factory can tell" and to read the change.
 - **A point is shown only while its concern is in force, and `pull_ask` cleans the stored
   ask again.** A row can arrive with a pull, and a failed check can pass.
 - **One order, one set of words.** `asks.lines` gives `[kind, text]` pairs; the command

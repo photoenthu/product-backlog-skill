@@ -773,14 +773,17 @@ Part 1 (0.20.0). These override the text above them.
     or two sentences in all.
 11. **A flag set before the build is a thing to look at, and code claims only what it did.**
     The point reads "The factory compared only the names of the changed files with that
-    flag, and none matched. It cannot tell whether the change itself does this, so check
-    before you {verb}." Beside an allowed instruction edit it reads "By the names of its
-    files the finished change matched no such flag, and the factory cannot tell more. It
-    does edit {files}, which this project lets a build do. Check before you {verb}." This
-    overrides item 1. Why: the check on the finished change compares paths only, and a flag
+    flag, and none matched. It cannot tell whether the change itself is hard to undo, so
+    read it with that in mind before you {verb}." Beside an allowed instruction edit it
+    reads "By the names of its files the finished change did not match that flag, and the
+    factory cannot tell more. It does edit {files}, which this project lets a build do. Read
+    it with that in mind before you {verb}." This overrides item 1. Why: the check on the finished change compares paths only, and a flag
     may watch no path at all, so the earlier sentence reassured about something nobody had
     checked. The reviewer has read the change, so its own point about such a flag may be
     good to know (the point in the example near the top of this document is a reviewer's).
+    When something was withheld from the review, its point about any flag is a thing to look
+    at, whatever level it gave (the fact `withheld` of `door`), because it has not read the
+    whole change.
 12. **A reviewer's `look` holds nothing back.** With `pass` the factory may merge the change
     by itself, and then nobody reads the ask first. The prompt says so, and asks for
     `escalate` when a person must decide before the change goes in. Why no more than that:
@@ -794,8 +797,10 @@ Part 1 (0.20.0). These override the text above them.
     that can be seen, because a title of invisible characters was shown as a blank point.
 14. **The build's unread last changes are a thing to look at when something was withheld.**
     The point then reads "The final review was not shown the whole change either. Read the
-    build's last changes yourself before you {verb}." Why: "The final review read them." is
-    untrue there.
+    whole change yourself before you {verb}." It is always code's: a review's point about
+    them is left out and counted as dropped while `withheld` is in force. Why: "The final
+    review read them." is untrue there, in the review's words as much as in code's. And a
+    build is one commit on the branch, so nobody can find "its last changes".
 15. **The notes a build left are always the first line under "After merging"**, and the
     review's lines follow, so there can be four. Why: any line of the review's replaced
     that one, and a note the operator has to add went unsaid.
@@ -806,13 +811,17 @@ Part 1 (0.20.0). These override the text above them.
     5, whatever setting is among the reasons.
 17. **The detail holds what its line counts, on every surface.** The tab's detail and
     `factory prs --full` list the choices, the decisions, the assumptions and what was left
-    out, as plain text (`detailSections`), read by the same code as GitHub's sections. And
+    out, as plain text (`detailSections`), read by the same code as GitHub's sections. What
+    was left out stands there only: the older "left out (" note is gone from `factory prs
+    --full`, and the tab keeps it only for a server that sends no `detailSections`. And
     `factory prs` always names `--full`, with "Full detail" alone when nothing is counted.
     Why: the line counted things only GitHub's text showed, and a row with one note and no
     count never said where its text was.
 18. **GitHub's text says how old it is.** Its last line ends "This text is from when the pull
-    request was last pushed: GitHub shows what has happened since."
+    request was last pushed. The checks and comments on this page are newer."
 19. **No code name in a headline, and no commit.** The point about a change that itself
     matched a flag is titled "It changes something marked as hard to undo.", and its text
-    names the flag. The titles for a branch that moved, a verification that did not pass
+    names the flag. When the record holds no name, the text names no flag: "The change
+    touches {why}, which the project flags as hard to undo. Read that part before you
+    {verb}." The titles for a branch that moved, a verification that did not pass
     and a missing review speak of the version of the change.
