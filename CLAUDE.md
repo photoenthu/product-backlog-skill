@@ -136,7 +136,7 @@ The dependency flag is `--depends`, **not** `--deps`. `add` auto-creates the fil
 **Python is the only writer** for `product-backlog.json`. Never hand-edit it with sed,
 Edit, or Write — that bypasses the schema validator and atomic write.
 
-`backlog.py`'s `__version__` is the CLI's own interface version (`1.5`), separate from the
+`backlog.py`'s `__version__` is the CLI's own interface version (`1.6`), separate from the
 plugin version. Bump it when a subcommand or flag is added; `SKILL.md`, `README.md` and
 `test_version_flag` all quote it.
 

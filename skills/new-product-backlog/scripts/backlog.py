@@ -40,7 +40,8 @@ Subcommands:
   factory decide <path> <id> --continue
        [--since TIME]                  (answer a decision, dispute an assumption, or go on)
   factory precedents <path> [--retire D-NNN] [--json]
-  factory prs <path> [--json]          (the pull requests at merge, and who merges each)
+  factory prs <path> [--full] [--json] (the pull requests at merge, who merges each and what to
+                                       look at; --full adds the results, the notes, the reasons)
   factory pr <path> <id> --open | --send-back NOTE [--since TIME]
                                        (push and open its pull request, or send it back to build)
   factory clear-door <path> <id> [--since TIME]
@@ -55,6 +56,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import signal
 import subprocess
 import sys
@@ -63,7 +65,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import core  # noqa: E402
 
-__version__ = "1.5"
+__version__ = "1.6"
 
 
 def default_backlog_path(root: str | Path | None = None) -> Path:
@@ -313,15 +315,15 @@ def _factory_lines(status: dict, path=None) -> list:
     return lines
 
 
-# A review's verdict in a pull request's line: the Factory tab's fxPullRows
+# A review's verdict in a pull request's results: the Factory tab's fxPullRows
 # says the same words (PullRequestWordingTest ties them).
 REVIEW_WORDS = {"pass": "review passed", "changes": "the review asked for changes",
                 "escalate": "the review asked for a person"}
 
 
 def _pull_notes(pull: dict) -> list:
-    """The lines under one pull request of `factory prs` and `factory pr
-    --open`: each instruction file the build edited (the sentence pulls
+    """The notes of one pull request, for `factory prs --full`: each
+    instruction file the build edited (the sentence pulls
     sends, instructionWords), each line the review found not plain, each
     note for an instruction file, each surface the build left out, each
     thing the review found unfinished. Every text through _shown."""
@@ -350,14 +352,38 @@ def _pull_notes(pull: dict) -> list:
     return lines
 
 
+# What stands in front of each kind of line factory_asks.lines gives, under a
+# pull request's first line. A heading also ends with a colon.
+ASK_INDENT = {"changed": "    What changed: ", "head": "    ", "point": "      ",
+              "more": "         ", "know": "      - ", "after": "      - ",
+              "standing": "    ", "detail": "    "}
+
+
+def _ask_lines(pull: dict, more=None) -> list:
+    """The ask of one pull request (pulls' `ask`: what changed, what to look
+    at, what is good to know, what is left to do) as `factory prs` and
+    `factory pr --open` print it. The lines are factory_asks.lines', which
+    the tab's fxAskLines equals. `more` is the command that prints the
+    detail, named after the detail's counts; None when the detail follows.
+    Every text goes through _shown, after a mark code wrote."""
+    import factory_asks
+    lines = []
+    for kind, text in factory_asks.lines(pull.get("ask")):
+        line = ASK_INDENT[kind] + _shown(text)
+        if kind == "head":
+            line += ":"
+        elif kind == "detail" and more:
+            line += f" (more: {_shown(more)})"
+        lines.append(line)
+    return lines
+
+
 def _pull_line(pull: dict, cfg: dict) -> str:
-    """One pull request for `factory prs`: its id, name, number (or that it
-    is not pushed), who merges it and why in words (factory_merge.pull_words:
-    the sentences the tab is sent, so a failed check comes with its checks'
-    names), and the results of the verification and the review. Every text
-    through _shown."""
+    """One pull request's first line for `factory prs`: its id, its name, its
+    number (or that it is not pushed) and who merges it. What there is to
+    look at is the ask's, printed under it (_ask_lines). Every text through
+    _shown."""
     import factory_intake
-    import factory_merge
     import factory_store
     number = pull.get("number")
     number = f"#{number}" if type(number) is int else None
@@ -369,13 +395,20 @@ def _pull_line(pull: dict, cfg: dict) -> str:
     else:
         where = " ".join(x for x in (number, str(state)) if x)
     if pull.get("who") != "factory":
-        words = [words for _, words in factory_merge.pull_words(pull)]
-        who = "you merge it" + (": " + "; ".join(words) if words else "")
+        who = "you merge it"
     elif factory_intake.factory_moves(pull, factory_store.stage_mode(cfg, "build")):
         who = "the factory merges it"
     else:
         who = (f"the factory merges it after you push it (factory pr <path> "
                f"{_shown(pull.get('id'))} --open)")
+    return "  ".join(_shown(text) for text in (pull.get("id"), pull.get("name") or "", where,
+                                               who))
+
+
+def _pull_results(pull: dict) -> str:
+    """The results of the verification and the review in words, for `factory
+    prs --full`. The tab's detail says the same words
+    (PullRequestWordingTest)."""
     checked = "verification passed" if pull.get("verify") == "passed" else "verification failed"
     if pull.get("baseTests") == "fail":
         checked += " (the tests it changed fail as they were before)"
@@ -390,8 +423,20 @@ def _pull_line(pull: dict, cfg: dict) -> str:
         checked += f", review {review}"
     else:
         checked += ", no review"
-    return "  ".join(_shown(text) for text in (pull.get("id"), pull.get("name") or "", where,
-                                               who, checked))
+    return checked
+
+
+def _pull_detail(pull: dict) -> list:
+    """What `factory prs --full` prints after the ask: the results, the notes
+    (_pull_notes) and, when there is a reason, why the factory does not merge
+    it by itself, in the words the tab is sent (factory_merge.pull_words).
+    Every text through _shown."""
+    import factory_merge
+    lines = ["    results: " + _shown(_pull_results(pull))] + _pull_notes(pull)
+    words = [words for _, words in factory_merge.pull_words(pull)]
+    if words:
+        lines.append("    why the factory does not merge it: " + _shown("; ".join(words)))
+    return lines
 
 
 def _main_line(status: dict) -> list:
@@ -813,10 +858,14 @@ def _factory(args, path: Path) -> int:
         if args.json:
             print(json.dumps({"prs": prs, "main": main}, indent=2))
             return 0
+        # The path as it was typed: a command the operator can type again.
+        more = None if args.full else f"factory prs {shlex.quote(str(path))} --full"
         lines = []
         for pull in prs:
             lines.append(_pull_line(pull, cfg))
-            lines += _pull_notes(pull)
+            lines += _ask_lines(pull, more)
+            if args.full:
+                lines += _pull_detail(pull)
         print("\n".join((lines or ["no pull requests"]) + _main_line({"main": main,
                                                                       "config": cfg})))
         return 0
@@ -845,15 +894,15 @@ def _factory(args, path: Path) -> int:
         if result["moved"] is not None:         # recorded where the item is now
             raise factory_intake.Changed(_shown(result["moved"]))
         print(_shown(f"{args.id}: pull request #{facts['number']} opened: {facts['url']}"))
-        try:                                    # the notes, as `factory prs` lists them
-            noted = [p for p in factory._no_paths(factory_merge.pulls(core.load(path), cfg))
-                     if p.get("id") == args.id]
+        try:                                    # the ask, as `factory prs` prints it
+            opened = [p for p in factory._no_paths(factory_merge.pulls(core.load(path), cfg))
+                      if p.get("id") == args.id]
         except (core.BacklogError, OSError) as e:   # the opening stands: one line, the same exit
-            noted = []
+            opened = []
             why = e.strerror or type(e).__name__ if isinstance(e, OSError) else str(e)
-            print(_shown(f"{args.id}: its notes could not be listed ({why})"), file=sys.stderr)
-        for pull in noted:
-            for line in _pull_notes(pull):
+            print(_shown(f"{args.id}: its summary could not be shown ({why})"), file=sys.stderr)
+        for pull in opened:
+            for line in _ask_lines(pull, f"factory prs {shlex.quote(str(path))} --full"):
                 print(line)
         return 0
 
@@ -1030,17 +1079,20 @@ def build_parser() -> argparse.ArgumentParser:
     fp.add_argument("--json", action="store_true", help="print the precedents as JSON")
     fp = fsub.add_parser(
         "prs", help="list the pull requests",
-        description="List the pull requests. Under each one: the instruction files the "
-                    "build changed and the lines the review found not plain, the notes "
-                    "for the project's instruction files, what the build left out and "
-                    "what the review found unfinished.")
+        description="List the pull requests. Under each one: what changed, what to look at "
+                    "before you merge, what is good to know, and what is left to do after "
+                    "merging.")
     fp.add_argument("path")
+    fp.add_argument("--full", action="store_true",
+                    help="also print the results of the verification and the review, the "
+                         "instruction files the build changed, the notes for you to add, what "
+                         "was left out or unfinished, and why the factory does not merge it")
     fp.add_argument("--json", action="store_true",
                     help="print the pull requests and main's state as JSON")
     fp = fsub.add_parser("pr"); fp.add_argument("path"); fp.add_argument("id")
     fp.add_argument("--open", action="store_true",
                     help="push the reviewed commit and open its pull request. "
-                         "Then lists the build's notes for you to add.")
+                         "Then says what to look at before you merge it.")
     fp.add_argument("--send-back", dest="send_back", metavar="NOTE",
                     help="send it back to build with this note (at most 1,000 characters)")
     fp.add_argument("--since", metavar="TIME",

@@ -110,8 +110,8 @@ TITLE_MAX = 120
 BODY_MAX = 60_000
 # The last line inside the fold of a body that was cut: the notes may be
 # what was lost.
-BODY_CUT = ("- The rest of this description was cut. Run factory prs to see the notes "
-            "for you to add.")
+BODY_CUT = ("- The rest of this description was cut. Run factory prs with --full to see "
+            "the notes for you to add.")
 # safe writes some characters as several (a "&" as "&amp;", a "_" with a
 # backslash), so a text of the ask gets this many times its own limit: one
 # within its limit is then cut only when it is mostly such characters.
