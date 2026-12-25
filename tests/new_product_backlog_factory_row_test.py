@@ -32,10 +32,10 @@ class FactoryRowTest(unittest.TestCase):
         self.assertEqual(core.validate({"schemaVersion": 2, "items": []}), [])
 
     def test_unknown_version_is_a_problem(self):
-        for version in (0, 10, "5", None):
+        for version in (0, 11, "5", None):
             problems = core.validate({"schemaVersion": version, "items": []})
-            self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8 or 9", problems)
-        for version in (3, 4, 5, 6, 7, 8, 9):
+            self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9 or 10", problems)
+        for version in (3, 4, 5, 6, 7, 8, 9, 10):
             self.assertEqual(core.validate({"schemaVersion": version, "items": []}), [])
 
     def test_a_factory_object_needs_version_2(self):
@@ -124,7 +124,7 @@ class FrontHalfRecordsTest(unittest.TestCase):
         self.assertEqual(core.TASK_TYPES, ("docs", "test", "chore", "bugfix", "feature",
                                            "refactor", "performance", "ui"))
         self.assertEqual(core.COMPLEXITIES, ("simple", "moderate", "complex"))
-        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7, 8, 9))
+        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
         self.assertEqual(core.FRONT_HALF_SCHEMA_VERSION, 3)
         for k in core.FACTORY_RECORD_KEYS:
             self.assertIn(k, core.FACTORY_OPTIONAL)
@@ -862,7 +862,7 @@ class MethodRecordsTest(unittest.TestCase):
 
     def test_vocabulary_and_limits(self):
         self.assertEqual(core.METHOD_SCHEMA_VERSION, 6)
-        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7, 8, 9))
+        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
         self.assertEqual(core.BUILD_METHODS, ("direct", "full"))
         self.assertEqual(core.BUILD_ROLES, ("explorer", "architect", "implementer", "reviewer"))
         self.assertEqual(core.SURFACE_KINDS,
@@ -1054,7 +1054,7 @@ class InstructionRecordsTest(unittest.TestCase):
 
     def test_the_version_and_the_limits(self):
         self.assertEqual(core.INSTRUCTIONS_SCHEMA_VERSION, 8)
-        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7, 8, 9))
+        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
         self.assertEqual(core.CHECKS_FAILED_SCHEMA_VERSION, 7)      # 0.18.1's stays
         self.assertEqual((core.INSTRUCTION_FILES_MAX, core.INSTRUCTION_CHARS_MAX,
                           core.NOT_PLAIN_MAX, core.NOT_PLAIN_TEXT_MAX, core.NOT_PLAIN_WHY_MAX),
@@ -1200,12 +1200,12 @@ class InstructionRecordsTest(unittest.TestCase):
         # version it does not know: the version's sentence comes first, so
         # the operator reads "upgrade", not "damaged".
         data = self.set(build=dict(BUILD, instructions=INSTRUCTIONS))
-        data["schemaVersion"] = 10
+        data["schemaVersion"] = 11
         self.assertEqual(core.validate(data),
-                         ["schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8 or 9"])
+                         ["schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9 or 10"])
         with self.assertRaises(core.BacklogError) as caught:
             core.set_factory(data, "BL-001", dict(F))
-        self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8 or 9", str(caught.exception))
+        self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9 or 10", str(caught.exception))
 
 
 ASK = {"changed": "The history page has an Export button.",
@@ -1230,7 +1230,7 @@ class AskRecordTest(unittest.TestCase):
 
     def test_the_version_and_the_limits(self):
         self.assertEqual(core.ASK_SCHEMA_VERSION, 9)
-        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7, 8, 9))
+        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
         self.assertEqual(core.INSTRUCTIONS_SCHEMA_VERSION, 8)       # 0.19.0's stays
         self.assertEqual((core.ASK_CHANGED_MAX, core.ASK_TITLE_MAX, core.ASK_TEXT_MAX,
                           core.ASK_AFTER_MAX, core.ASK_POINTS_MAX, core.ASK_OWN_MAX,
@@ -1343,6 +1343,139 @@ class AskRecordTest(unittest.TestCase):
         for bad in ("", "   ", "x" * 10, "a\nb", "a\tb", "a\x1bb", "a\x85b", "a\u2028b",
                     "a\u2029b", "a\ufeffb", "a\u202eb", "a\ud800b", "a```b", None, 5, ["a"]):
             self.assertFalse(core.is_plain_line(bad, 9), repr(bad))
+
+
+
+DETAIL = "Which hook runs `python3 app.py build` after a sync: post-commit or the timer?"
+SAYS = "The dashboard refreshes right after a sync."
+PARTS = {"detail": DETAIL, "says": SAYS, "notice": "user"}
+GROOM_ASK = {"proposes": "Close it: the export button is already there.",
+             "why": "It came in with the history page last month."}
+NEEDS_10 = ("schemaVersion: must be 10 when a question, a decision or an assumption has detail, "
+            "says or notice, or a groom record has ask")
+
+
+class PlainRecordsTest(unittest.TestCase):
+    """The words of 0.21.0 (detail, says and notice on a question, a decision
+    or an assumption, and groom.ask) need schema version 10: a plugin older
+    than that knows none of the keys, and must report an unsupported version,
+    not a damaged file."""
+    set = DecisionRecordsTest.set
+    refused = DecisionRecordsTest.refused
+
+    def entries(self, **parts):
+        return {"questions": _with(QUESTIONS, entries=[dict(ENTRY, **parts)])}
+
+    def carriers(self):
+        """(what, a record that needs version 10 for one key alone)."""
+        for key, value in PARTS.items():
+            yield f"entry {key}", self.entries(**{key: value})
+            yield f"assumption {key}", {"assumptions": [ASSUMPTIONS[0],
+                                                        dict(ASSUMPTIONS[1], **{key: value})]}
+        yield "decision detail", {"decisions": [dict(DECISIONS[0], detail=DETAIL), DECISIONS[1]]}
+        for key, value in GROOM_ASK.items():
+            yield f"groom ask {key}", {"groom": dict(G, ask={key: value})}
+
+    def test_the_version_and_the_limits(self):
+        self.assertEqual(core.PLAIN_SCHEMA_VERSION, 10)
+        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
+        self.assertEqual(core.ASK_SCHEMA_VERSION, 9)        # 0.20.0's stays
+        self.assertEqual((core.DETAIL_MAX, core.SAYS_MAX, core.GROOM_PROPOSES_MAX,
+                          core.GROOM_WHY_MAX), (400, 160, 160, 300))
+        self.assertEqual(core.NOTICES, ("user", "engineering"))
+
+    def test_each_new_key_moves_the_file_to_version_10(self):
+        for what, records in self.carriers():
+            with self.subTest(what=what):
+                data = self.set(**records)
+                self.assertEqual(data["schemaVersion"], 10)
+                self.assertEqual(core.validate(data), [])
+                for older in range(1, 10):
+                    data["schemaVersion"] = older
+                    self.assertEqual(core.validate(data).count(NEEDS_10), 1, older)
+
+    def test_without_a_new_key_nothing_moves(self):
+        self.assertEqual(self.set(**DECISION_RECORDS, **GOOD_RECORDS)["schemaVersion"], 4)
+        self.assertEqual(self.set(reviewed=dict(REVIEWED, ask=ASK))["schemaVersion"], 9)
+
+    def test_a_version_is_never_lowered(self):
+        data = self.set(groom=dict(G, ask=GROOM_ASK))
+        core.set_factory(data, "BL-001", dict(F, groom=dict(G)))
+        self.assertEqual(data["schemaVersion"], 10)
+        core.set_factory(data, "BL-001", None)
+        self.assertEqual(data["schemaVersion"], 10)
+        self.assertEqual(core.validate(data), [])
+
+    def test_the_older_versions_ask_for_what_they_asked_before(self):
+        asked = self.set(reviewed=dict(REVIEWED, ask=ASK))          # needs 9, no more
+        for version, wanted in ((8, [NEEDS_9]), (9, []), (10, [])):
+            with self.subTest(needs=9, version=version):
+                asked["schemaVersion"] = version
+                self.assertEqual(core.validate(asked), wanted)
+        plain = self.set(reviewed=dict(REVIEWED, ask=ASK), groom=dict(G, ask=GROOM_ASK))
+        for version, wanted in ((4, [NEEDS_5, NEEDS_9, NEEDS_10]), (8, [NEEDS_9, NEEDS_10]),
+                                (9, [NEEDS_10]), (10, [])):
+            with self.subTest(needs=10, version=version):
+                plain["schemaVersion"] = version
+                self.assertEqual(core.validate(plain), wanted)
+
+    def test_a_damaged_row_never_raises_in_the_version_check(self):
+        for damaged in (None, [], "x", 5, {}, {"questions": None}, {"questions": []},
+                        {"questions": {"entries": None}}, {"questions": {"entries": ["x", None]}},
+                        {"decisions": "detail"}, {"decisions": [None, 5]}, {"decisions": 5},
+                        {"assumptions": {"detail": 1}}, {"assumptions": ["says"]},
+                        {"groom": "ask"}, {"groom": None}):
+            with self.subTest(damaged=damaged):
+                self.assertIs(core._needs_version_10(damaged), False)
+
+    def test_limits_are_inclusive(self):
+        most = {"detail": "d" * 400, "says": "s" * 160, "notice": "engineering"}
+        data = self.set(questions=self.entries(**most)["questions"],
+                        decisions=[dict(DECISION, detail="d" * 400)],
+                        assumptions=[dict(ASSUMPTIONS[0], **most)],
+                        groom=dict(G, ask={"proposes": "p" * 160, "why": "w" * 300}))
+        self.assertEqual(core.validate(data), [])
+
+    def test_a_text_one_past_its_limit_or_not_plain_is_refused(self):
+        entry, decision, assumption = (
+            lambda key, value: ("questions", self.entries(**{key: value})["questions"]),
+            lambda key, value: ("decisions", [dict(DECISION, **{key: value})]),
+            lambda key, value: ("assumptions", [dict(ASSUMPTIONS[0], **{key: value})]))
+        for record, key, most in ((entry, "detail", 400), (decision, "detail", 400),
+                                  (assumption, "detail", 400), (entry, "says", 160),
+                                  (assumption, "says", 160)):
+            for bad in ("x" * (most + 1), "", "  ", "two\nlines", "a\u202eb", "a\ud800b", "```",
+                        None, 5, ["x"]):
+                with self.subTest(key=key, bad=repr(bad)[:20]):
+                    self.assertIn(f"[0].{key}: must be a plain line of 1 to {most} characters",
+                                  self.refused(*record(key, bad)))
+        for bad in ("", "User", "operator", None, 5, ["user"], True):
+            for record in (entry, assumption):
+                with self.subTest(notice=bad):
+                    self.assertIn("[0].notice: must be one of user, engineering",
+                                  self.refused(*record("notice", bad)))
+        for key, most in (("proposes", 160), ("why", 300)):
+            for bad in ("x" * (most + 1), "", "a\tb", None, 5):
+                with self.subTest(key=key, bad=repr(bad)[:20]):
+                    self.assertIn(f"groom.ask.{key}: must be a plain line of 1 to {most} "
+                                  "characters", self.refused("groom", dict(G, ask={key: bad})))
+
+    def test_a_shape_that_is_not_the_records_is_refused(self):
+        self.assertIn("unknown field(s): says",
+                      self.refused("decisions", [dict(DECISION, says=SAYS)]))
+        self.assertIn("unknown field(s): notice",
+                      self.refused("decisions", [dict(DECISION, notice="user")]))
+        self.assertIn("assumptions[0]: must have question, answer and source, and may have "
+                      "detail, says and notice",
+                      self.refused("assumptions", [dict(ASSUMPTIONS[0], extra=1)]))
+        self.assertIn("groom.ask: must have at least one of proposes, why",
+                      self.refused("groom", dict(G, ask={})))
+        self.assertIn("groom.ask: unknown field(s): extra",
+                      self.refused("groom", dict(G, ask=dict(GROOM_ASK, extra=1))))
+        for bad in (None, [], "x", 5):
+            with self.subTest(ask=bad):
+                self.assertIn("groom.ask: must be an object",
+                              self.refused("groom", dict(G, ask=bad)))
 
 
 if __name__ == "__main__":

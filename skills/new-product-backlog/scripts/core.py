@@ -36,10 +36,13 @@ INSTRUCTIONS_SCHEMA_VERSION = 8    # required once a build record carries `instr
                                    # a reviewed record `notPlain`, keys 0.18.1 does not know
 ASK_SCHEMA_VERSION = 9         # required once a reviewed record carries `ask`, a key 0.19.0
                                # does not know
+PLAIN_SCHEMA_VERSION = 10      # required once a question, a decision or an assumption carries
+                               # `detail`, `says` or `notice`, or a groom record `ask`, keys
+                               # 0.20.0 does not know
 SCHEMA_VERSIONS = (SCHEMA_VERSION, FACTORY_SCHEMA_VERSION, FRONT_HALF_SCHEMA_VERSION,
                    DECISIONS_SCHEMA_VERSION, EXECUTION_SCHEMA_VERSION, METHOD_SCHEMA_VERSION,
                    CHECKS_FAILED_SCHEMA_VERSION, INSTRUCTIONS_SCHEMA_VERSION,
-                   ASK_SCHEMA_VERSION)
+                   ASK_SCHEMA_VERSION, PLAIN_SCHEMA_VERSION)
 STATUSES = ("new", "pending", "shipped", "discarded")
 PRIORITIES = ("critical", "high", "medium", "low")
 DEFAULT_STATUS = "new"
@@ -210,6 +213,16 @@ ASK_OWN = "own"
 # three outcomes, and `own` (factory_asks.GIVEN and OUTCOMES; a test ties them).
 ASK_ABOUT = ("door", "tests-changed", "size", "tried-to-push", "withheld", "instructions",
              "unreviewed-end", "replayed", "escalated", "not-plain", "unfinished", ASK_OWN)
+# What the questions run and the groom write for the operator (0.21.0).
+# `detail` is the exact technical meaning of a question, kept apart from its
+# everyday words; `says` and `notice` are what an assumption says and who
+# would notice it. factory_asks keeps only what fits these limits; nothing is
+# cut to fit.
+DETAIL_MAX = 400               # detail, on an entry, a decision or an assumption
+SAYS_MAX = 160                 # says, on an entry or an assumption
+NOTICES = ("user", "engineering")
+GROOM_PROPOSES_MAX = 160       # groom.ask.proposes: what the groom suggests
+GROOM_WHY_MAX = 300            # groom.ask.why
 
 
 class BacklogError(Exception):
@@ -480,7 +493,7 @@ def _validate_factory_records(factory: dict, p: str) -> list[str]:
 
 def _validate_groom(groom: object, p: str) -> list[str]:
     problems = _object_problems(groom, p, ("at", "run", "verdict", "summary"),
-                                ("evidence", "applied", "pending", "basis"))
+                                ("evidence", "applied", "pending", "basis", "ask"))
     if problems or not isinstance(groom, dict):
         return problems
     for k in ("at", "run"):
@@ -512,7 +525,21 @@ def _validate_groom(groom: object, p: str) -> list[str]:
         if not ok:
             problems.append(f"{p}.basis: must be {{item, neighbours, head, paths}}: "
                             "two strings, a string or null, a list of strings")
+    if "ask" in groom:
+        problems.extend(_validate_groom_ask(groom["ask"], f"{p}.ask"))
     return problems
+
+
+def _validate_groom_ask(ask, p: str) -> list[str]:
+    """What the groom wrote for the operator: `proposes` and `why`, at least
+    one of them. Strict: factory_asks.kept_groom leaves out what is not
+    well-formed before the row is written."""
+    problems = _object_problems(ask, p, (), ("proposes", "why"))
+    if problems:
+        return problems
+    if not ask:
+        return [f"{p}: must have at least one of proposes, why"]
+    return _line_problems(ask, p, {"proposes": GROOM_PROPOSES_MAX, "why": GROOM_WHY_MAX})
 
 
 def _validate_triage(triage: object, p: str) -> list[str]:
@@ -659,10 +686,27 @@ def _validate_questions(questions, p: str) -> list[str]:
     return problems
 
 
+def _line_problems(record: dict, p: str, limits: dict) -> list[str]:
+    """Each key of `limits` that `record` has must be one plain line
+    (is_plain_line) of at most that many characters."""
+    return [f"{p}.{k}: must be a plain line of 1 to {most} characters"
+            for k, most in limits.items() if k in record and not is_plain_line(record[k], most)]
+
+
+def _part_problems(record: dict, p: str) -> list[str]:
+    """`detail`, `says` and `notice` of an entry or an assumption, each
+    optional. factory_asks.kept_entry leaves out what is refused here."""
+    problems = _line_problems(record, p, {"detail": DETAIL_MAX, "says": SAYS_MAX})
+    if "notice" in record and record["notice"] not in NOTICES:
+        problems.append(f"{p}.notice: must be one of {', '.join(NOTICES)}")
+    return problems
+
+
 def _validate_entry(entry, p: str) -> list[str]:
     problems = _object_problems(
         entry, p, ("id", "question", "kind"),
-        ("why", "options", "recommended", "answer", "source", "irreversible"))
+        ("why", "options", "recommended", "answer", "source", "irreversible",
+         "detail", "says", "notice"))
     if problems:
         return problems
     if not (_is_str(entry["id"]) and ENTRY_ID_RE.match(entry["id"])):
@@ -676,6 +720,7 @@ def _validate_entry(entry, p: str) -> list[str]:
         problems.extend(_validate_source(entry["source"], f"{p}.source"))
     if "irreversible" in entry and not isinstance(entry["irreversible"], bool):
         problems.append(f"{p}.irreversible: must be true or false")
+    problems.extend(_part_problems(entry, p))
     return problems
 
 
@@ -698,13 +743,14 @@ def _validate_decisions(decisions, p: str) -> list[str]:
 def _validate_decision(decision, p: str) -> list[str]:
     problems = _object_problems(
         decision, p, ("id", "question", "options", "reversible", "raisedAt", "raisedBy"),
-        ("context", "recommended", "door", "deadline", "suggested", "answer"))
+        ("context", "recommended", "door", "deadline", "suggested", "answer", "detail"))
     if problems:
         return problems
     if not (_is_str(decision["id"]) and DECISION_ID_RE.match(decision["id"])):
         problems.append(f"{p}.id: must be Q1 to Q{DECISIONS_MAX}")
     problems.extend(_text_problems(decision, p, {"question": QUESTION_MAX,
                                                  "context": CONTEXT_MAX}))
+    problems.extend(_line_problems(decision, p, {"detail": DETAIL_MAX}))
     problems.extend(_validate_options(decision, p))
     if not isinstance(decision["reversible"], bool):
         problems.append(f"{p}.reversible: must be true or false")
@@ -765,11 +811,14 @@ def _validate_assumptions(assumptions, p: str) -> list[str]:
     for n, assumption in enumerate(assumptions):
         q = f"{p}[{n}]"
         if not (isinstance(assumption, dict)
-                and set(assumption) == {"question", "answer", "source"}):
-            problems.append(f"{q}: must have exactly question, answer and source")
+                and set(assumption) - {"detail", "says", "notice"}
+                == {"question", "answer", "source"}):
+            problems.append(f"{q}: must have question, answer and source, and may have "
+                            "detail, says and notice")
             continue
         problems.extend(_text_problems(assumption, q, {"question": QUESTION_MAX,
                                                        "answer": ENTRY_ANSWER_MAX}))
+        problems.extend(_part_problems(assumption, q))
         if assumption["source"] is not None:
             problems.extend(_validate_source(assumption["source"], f"{q}.source"))
     return problems
@@ -1226,6 +1275,26 @@ def _needs_version_9(factory) -> bool:
     return isinstance(reviewed, dict) and "ask" in reviewed
 
 
+def _needs_version_10(factory) -> bool:
+    """A factory object that only schema version 10 can hold: an entry of its
+    questions record or an assumption with `detail`, `says` or `notice`, a
+    decision with `detail`, or a groom record with `ask`. A plugin older than
+    0.21.0 knows none of them. Asked of a row in any shape: what is not an
+    object or a list holds none."""
+    if not isinstance(factory, dict):
+        return False
+    questions, groom = factory.get("questions"), factory.get("groom")
+    entries = questions.get("entries") if isinstance(questions, dict) else None
+    parts = ("detail", "says", "notice")
+    for records, keys in ((entries, parts), (factory.get("assumptions"), parts),
+                          (factory.get("decisions"), ("detail",))):
+        if isinstance(records, list) and any(
+                isinstance(record, dict) and any(k in record for k in keys)
+                for record in records):
+            return True
+    return isinstance(groom, dict) and "ask" in groom
+
+
 def validate(data: object) -> list[str]:
     """Return a list of human-readable problems. Empty list == valid.
 
@@ -1237,7 +1306,7 @@ def validate(data: object) -> list[str]:
         return ["top level: must be an object"]
     version = data.get("schemaVersion")
     if version not in SCHEMA_VERSIONS:
-        problems.append("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8 or 9")
+        problems.append("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9 or 10")
     items = data.get("items")
     if not isinstance(items, list):
         return problems + ["items: must be an array"]
@@ -1278,6 +1347,10 @@ def validate(data: object) -> list[str]:
     if version in SCHEMA_VERSIONS[:SCHEMA_VERSIONS.index(ASK_SCHEMA_VERSION)] and any(
             isinstance(it, dict) and _needs_version_9(it.get("factory")) for it in items):
         problems.append("schemaVersion: must be 9 when a reviewed record has ask")
+    if version in SCHEMA_VERSIONS[:SCHEMA_VERSIONS.index(PLAIN_SCHEMA_VERSION)] and any(
+            isinstance(it, dict) and _needs_version_10(it.get("factory")) for it in items):
+        problems.append("schemaVersion: must be 10 when a question, a decision or an "
+                        "assumption has detail, says or notice, or a groom record has ask")
     problems.extend(_validate_integrity(items))
     return problems
 
@@ -1454,9 +1527,10 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
     of the build method, its reviewed record `unfinished` or its rework record
     `conflicts`, 7 if its pull request record's `why` holds checks-failed, 8
     if its build record carries `instructions` or its reviewed record
-    `notPlain`, or 9 if its reviewed record carries `ask`. A version is never
-    lowered. Raises (leaving `data` untouched) if the result would be
-    invalid. Returns the item."""
+    `notPlain`, 9 if its reviewed record carries `ask`, or 10 if a question,
+    a decision or an assumption carries `detail`, `says` or `notice` or its
+    groom record `ask`. A version is never lowered. Raises (leaving `data`
+    untouched) if the result would be invalid. Returns the item."""
     idx = _find_index(data, item_id)
     current = dict(data["items"][idx])
     version = data.get("schemaVersion", SCHEMA_VERSION)
@@ -1464,7 +1538,9 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
         current.pop("factory", None)
     else:
         current["factory"] = factory
-        if _needs_version_9(factory):
+        if _needs_version_10(factory):
+            wanted = PLAIN_SCHEMA_VERSION
+        elif _needs_version_9(factory):
             wanted = ASK_SCHEMA_VERSION
         elif _needs_version_8(factory):
             wanted = INSTRUCTIONS_SCHEMA_VERSION

@@ -57,7 +57,7 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         self.assertEqual(set(groom["required"]), {"at", "run", "verdict", "summary"})
         self.assertEqual(set(groom["properties"]),
                          {"at", "run", "verdict", "summary", "evidence", "applied",
-                          "pending", "basis"})
+                          "pending", "basis", "ask"})
         self.assertEqual(groom["properties"]["summary"]["maxLength"], core.GROOM_SUMMARY_MAX)
         self.assertEqual(groom["properties"]["evidence"]["maxItems"], core.GROOM_EVIDENCE_MAX)
         self.assertEqual(groom["properties"]["evidence"]["items"]["properties"]["kind"]["enum"],
@@ -165,8 +165,31 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
                 "after": {"type": "array", "minItems": 1, "maxItems": core.ASK_AFTERS_MAX,
                           "items": line(core.ASK_AFTER_MAX)}}})
         self.assertNotIn("ask", reviewed["required"])
+        self.assertIn(core.ASK_SCHEMA_VERSION, SCHEMA["properties"]["schemaVersion"]["enum"])
+
+    def test_the_plain_words_match_core(self):
+        # What 0.21.0 added: detail, says and notice, and the groom's ask.
+        props = ITEM["properties"]["factory"]["properties"]
+        line = lambda most: {"type": "string", "minLength": 1, "maxLength": most}  # noqa: E731
+        entry = resolve(props["questions"]["properties"]["entries"]["items"])
+        decision = resolve(props["decisions"]["items"])
+        assumption = resolve(props["assumptions"]["items"])
+        for name, record, keys in (("entry", entry, ("detail", "says", "notice")),
+                                   ("decision", decision, ("detail",)),
+                                   ("assumption", assumption, ("detail", "says", "notice"))):
+            shapes = {"detail": line(core.DETAIL_MAX), "says": line(core.SAYS_MAX),
+                      "notice": {"type": "string", "enum": list(core.NOTICES)}}
+            for key in keys:
+                with self.subTest(record=name, key=key):
+                    self.assertEqual(record["properties"][key], shapes[key])
+                    self.assertNotIn(key, record["required"])
+        self.assertEqual(props["groom"]["properties"]["ask"], {
+            "type": "object", "additionalProperties": False, "minProperties": 1,
+            "properties": {"proposes": line(core.GROOM_PROPOSES_MAX),
+                           "why": line(core.GROOM_WHY_MAX)}})
+        self.assertNotIn("ask", props["groom"]["required"])
         self.assertEqual(SCHEMA["properties"]["schemaVersion"]["enum"][-1],
-                         core.ASK_SCHEMA_VERSION)
+                         core.PLAIN_SCHEMA_VERSION)
 
     def test_decision_records_match_core(self):
         props = ITEM["properties"]["factory"]["properties"]
@@ -188,7 +211,7 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         self.assertEqual(set(entry["required"]), {"id", "question", "kind"})
         self.assertEqual(set(entry["properties"]),
                          {"id", "question", "kind", "why", "options", "recommended", "answer",
-                          "source", "irreversible"})
+                          "source", "irreversible", "detail", "says", "notice"})
         self.assertEqual(entry["properties"]["kind"]["enum"], list(core.ENTRY_KINDS))
         self.assertEqual(entry["properties"]["question"]["maxLength"], core.QUESTION_MAX)
         self.assertEqual(entry["properties"]["why"]["maxLength"], core.CONTEXT_MAX)
@@ -206,7 +229,8 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
                          {"id", "question", "options", "reversible", "raisedAt", "raisedBy"})
         self.assertEqual(set(decision["properties"]),
                          {"id", "question", "options", "reversible", "raisedAt", "raisedBy",
-                          "context", "recommended", "door", "deadline", "suggested", "answer"})
+                          "context", "recommended", "door", "deadline", "suggested", "answer",
+                          "detail"})
         self.assertEqual(decision["properties"]["question"]["maxLength"], core.QUESTION_MAX)
         self.assertEqual(decision["properties"]["context"]["maxLength"], core.CONTEXT_MAX)
         self.assertEqual(decision["properties"]["raisedBy"]["enum"], list(core.RAISED_BY))
@@ -238,7 +262,8 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         assumption = resolve(assumptions["items"])
         self.assertIs(assumption["additionalProperties"], False)
         self.assertEqual(set(assumption["required"]), {"question", "answer", "source"})
-        self.assertEqual(set(assumption["properties"]), {"question", "answer", "source"})
+        self.assertEqual(set(assumption["properties"]),
+                         {"question", "answer", "source", "detail", "says", "notice"})
         self.assertEqual(assumption["properties"]["question"]["maxLength"], core.QUESTION_MAX)
         self.assertEqual(assumption["properties"]["answer"]["maxLength"], core.ENTRY_ANSWER_MAX)
 

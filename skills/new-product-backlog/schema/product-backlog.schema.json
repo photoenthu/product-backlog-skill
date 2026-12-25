@@ -6,7 +6,7 @@
   "additionalProperties": false,
   "required": ["schemaVersion", "items"],
   "properties": {
-    "schemaVersion": { "type": "integer", "enum": [1, 2, 3, 4, 5, 6, 7, 8, 9] },
+    "schemaVersion": { "type": "integer", "enum": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
     "items": {
       "type": "array",
       "items": { "$ref": "#/$defs/item" }
@@ -121,6 +121,15 @@
                     "neighbours": { "type": "string" },
                     "head": { "type": ["string", "null"] },
                     "paths": { "type": "array", "items": { "type": "string" } }
+                  }
+                },
+                "ask": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "minProperties": 1,
+                  "properties": {
+                    "proposes": { "type": "string", "minLength": 1, "maxLength": 160 },
+                    "why": { "type": "string", "minLength": 1, "maxLength": 300 }
                   }
                 }
               }
@@ -556,7 +565,10 @@
         "recommended": { "enum": ["a", "b", "c", "d", null] },
         "answer": { "type": "string", "maxLength": 400 },
         "source": { "$ref": "#/$defs/source" },
-        "irreversible": { "type": "boolean" }
+        "irreversible": { "type": "boolean" },
+        "detail": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "says": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "notice": { "type": "string", "enum": ["user", "engineering"] }
       }
     },
     "decision": {
@@ -585,7 +597,8 @@
             "fits": { "type": "boolean" }
           }
         },
-        "answer": { "$ref": "#/$defs/answer" }
+        "answer": { "$ref": "#/$defs/answer" },
+        "detail": { "type": "string", "minLength": 1, "maxLength": 400 }
       }
     },
     "answer": {
@@ -614,7 +627,10 @@
       "properties": {
         "question": { "type": "string", "maxLength": 160 },
         "answer": { "type": "string", "maxLength": 400 },
-        "source": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/source" }] }
+        "source": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/source" }] },
+        "detail": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "says": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "notice": { "type": "string", "enum": ["user", "engineering"] }
       }
     }
   }
