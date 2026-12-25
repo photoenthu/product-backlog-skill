@@ -30,6 +30,7 @@ from pathlib import Path
 
 import core
 import factory
+import factory_asks as asks
 import factory_build
 import factory_doors as doors
 import factory_events as events
@@ -996,20 +997,20 @@ def _not_now_check(add, state) -> None:
     """A note per stage the tick sets aside (state["notNow"]: a prepare's
     not-now reason, factory.NotNow), whatever build's mode: the factory
     runs nothing at that stage while the reason stands, and every other
-    line can be ok. No line when nothing is set aside."""
+    line can be ok. The sentence is the tab's and the command line's
+    (asks.alert). No line when nothing is set aside."""
     aside = state.get("notNow") if isinstance(state, dict) else None
     notes = []
     for stage, record in sorted(aside.items() if isinstance(aside, dict) else []):
         if not isinstance(record, dict):
             continue
         since = record.get("since")
-        notes.append(f"{fgit.clean(stage, 40)} is set aside"
-                     + (f" since {fgit.clean(since, 40)}" if isinstance(since, str) else "")
-                     + f" ({fgit.clean(record.get('check'), 40)}): "
-                     + fgit.clean(record.get("detail") or "no reason was given", 200)
-                     + ": nothing runs at that stage until the reason is gone")
+        notes.append(fgit.clean(asks.alert("not-now", {"stage": stage,
+                                                       "detail": record.get("detail")}),
+                                asks.ALERT_MAX)
+                     + (f" (since {fgit.clean(since, 40)})" if isinstance(since, str) else ""))
     if notes:
-        add("not now", True, "; ".join(notes), note=True)
+        add("not now", True, " ".join(notes), note=True)
 
 
 TMP_UNREAD = "the temporary folders could not be read: "
@@ -1106,17 +1107,17 @@ def _gh_accounts(text) -> list:
 
 
 def _merge_fault(state):
-    """The merge step's standing fault as (text, its own item's) or None.
-    factory_merge names a fault that is one item's "<id>: ..." (settled item
-    30); any other (GitHub, the network, the login, the remote) stops the
-    step for every item."""
+    """The merge step's standing fault as (its sentence and since when, its
+    own item's) or None. factory_merge names a fault that is one item's
+    "<id>: ..." (settled item 30); any other (GitHub, the network, the login,
+    the remote) stops the step for every item."""
     error = state.get("mergeError") if isinstance(state, dict) else None
     if not isinstance(error, dict) or not error.get("reason"):
         return None
-    reason = store.one_line(error["reason"], TEXT_SHOWN)
-    head = re.match(r"(BL-\d{3,}): ", reason)
-    return (f"the merge step's fault since {store.one_line(error.get('since'), 32)}: "
-            f"{fgit.clean(reason)}", bool(head and core.ID_RE.fullmatch(head.group(1))))
+    head = re.match(r"(BL-\d{3,}): ", store.one_line(error["reason"], TEXT_SHOWN))
+    said = fgit.clean(asks.alert("merge", {"reason": error["reason"]}), asks.ALERT_MAX)
+    return (f"{said} (since {store.one_line(error.get('since'), 32)})",
+            bool(head and core.ID_RE.fullmatch(head.group(1))))
 
 
 def _gh_check(add, root, cfg, state, run, env) -> None:
@@ -1354,13 +1355,9 @@ def _main_check(add, path, root, cfg, state) -> None:
     if git["sync"] == "off":
         notes.append("git.sync is off: the launcher does not bring local main up to date")
     elif isinstance(behind, dict):
-        by = behind.get("by")
-        count = (f"by {_plural(by, 'commit', 'commits')}"
-                 if isinstance(by, int) and not isinstance(by, bool)
-                 else "by an unknown number of commits")
-        reason = fgit.clean(store.one_line(behind.get("reason"), TEXT_SHOWN)
-                            or "git did not say why")
-        problems.append(f"main is behind {where} {count}: {reason}")
+        problems.append(fgit.clean(asks.alert("main-behind", {
+            "count": behind.get("by"), "reason": behind.get("reason")}), asks.ALERT_MAX)
+            + f" The remote copy is {where}")
     try:
         folder = Path(path).parent.relative_to(root).as_posix()
     except ValueError:
@@ -1582,15 +1579,15 @@ def doctor(backlog_path, probe: bool = False, runner=None, home=None,
     state = store.load_state(path)
     hold = state.get("hold")
     if hold:
-        ok, detail = False, factory.hold_summary(hold, cfg) + "; " + detail
+        ok, detail = False, factory.hold_summary(hold, cfg) + " " + detail
     add("login", ok, detail)
 
     failed = state.get("commitFailed")
     if failed:
         add("commit", False,
-            f"the launcher's last commit was refused at {failed.get('at')}: {failed['reason']}; "
-            "the backlog's changes stay uncommitted until one succeeds (check the project's "
-            "git hooks and commit signing under launchd)")
+            asks.alert("commit", {"reason": failed.get("reason")})
+            + f" Last refused at {failed.get('at')}. Check the project's git hooks and commit "
+              "signing under launchd")
 
     _guarded(add, "usage", _usage_check, state.get("probe"))
     _guarded(add, "telegram", _telegram_checks, path, cfg, config_ok, state, run, home)

@@ -240,8 +240,11 @@ class DoctorTest(DoctorBase):
         store.save_state(self.path, state)
         check = self.doctor()["commit"]
         self.assertFalse(check["ok"])
-        self.assertIn("lint: refused", check["detail"])
-        self.assertIn("2026-12-14T15:00:00Z", check["detail"])
+        self.assertEqual(check["detail"],
+                         "The factory could not save its changes to git: lint: refused. Nothing "
+                         "is lost; the changes wait until a commit works. Last refused at "
+                         "2026-12-14T15:00:00Z. Check the project's git hooks and commit signing "
+                         "under launchd")
 
     def test_installed_and_loaded(self):
         self.installed()
@@ -2181,8 +2184,9 @@ class BuildDoctorTest(unittest.TestCase):
                                    "clean": 0})
         check = self.line("gh")
         self.assertFalse(check["ok"])
-        self.assertEqual(check["detail"], "gh is logged in and sees owner/repo; the merge "
-                         "step's fault since 2026-12-22T08:00:00Z: gh: HTTP 502")
+        self.assertEqual(check["detail"], "gh is logged in and sees owner/repo; The factory "
+                         "could not finish its work on pull requests: gh: HTTP 502. It tries "
+                         "again by itself. (since 2026-12-22T08:00:00Z)")
 
     def test_one_pull_requests_fault_is_a_note(self):
         # factory_merge names an item's own fault "<id>: ..." (settled item 30).
@@ -2190,13 +2194,14 @@ class BuildDoctorTest(unittest.TestCase):
                                    "since": "2026-12-22T08:00:00Z", "clean": 0})
         check = self.line("gh")
         self.assertNote(check)
-        self.assertEqual(check["detail"], "gh is logged in and sees owner/repo; the merge "
-                         "step's fault since 2026-12-22T08:00:00Z: BL-004: the pull request "
-                         "is not mergeable")
+        self.assertEqual(check["detail"], "gh is logged in and sees owner/repo; The factory "
+                         "could not finish its work on pull requests: BL-004: the pull request "
+                         "is not mergeable. It tries again by itself. (since "
+                         "2026-12-22T08:00:00Z)")
         self.run.gh_auth = (1, "", "You are not logged into any GitHub hosts.\n")
         check = self.line("gh")
         self.assertFalse(check["ok"])               # the login fails it, not the note
-        self.assertTrue(check["detail"].endswith("BL-004: the pull request is not mergeable"))
+        self.assertIn("BL-004: the pull request is not mergeable. It tries", check["detail"])
 
     def test_the_real_gh_is_never_run_by_a_test(self):
         os.environ.pop("BACKLOG_FACTORY_GH_BINARY")
@@ -2379,12 +2384,15 @@ class BuildDoctorTest(unittest.TestCase):
                                    "reason": "the merge would conflict"})
         check = self.line("main")
         self.assertFalse(check["ok"])
-        self.assertEqual(check["detail"], "main is behind origin/main by 3 commits: the merge "
-                                          "would conflict")
+        self.assertEqual(check["detail"],
+                         "Your copy of the main branch is 3 commits behind the remote copy, and "
+                         "the factory could not bring it up to date: the merge would conflict. "
+                         "Building does not wait for this: it starts from the remote copy. The "
+                         "remote copy is origin/main")
         self.set_state(mainBehind={"by": 1, "since": "x", "reason": "r"})
-        self.assertIn("by 1 commit: r", self.line("main")["detail"])
+        self.assertIn("is 1 commit behind the remote copy", self.line("main")["detail"])
         self.set_state(mainBehind={"by": None, "since": "x", "reason": "r"})
-        self.assertIn("by an unknown number of commits: r", self.line("main")["detail"])
+        self.assertIn("is some way behind the remote copy", self.line("main")["detail"])
 
     # --------------------------------------------------------- editors ----
 
@@ -2524,16 +2532,16 @@ class BuildDoctorTest(unittest.TestCase):
                                          "seen": "2026-12-22T09:00:00Z", "item": "BL-001"}})
         check = self.line("not now")
         self.assertNote(check)
-        self.assertEqual(check["detail"], "build is set aside since 2026-12-22T08:00:00Z "
-                                          "(setup): npm ci failed in \u2026/x: nothing runs "
-                                          "at that stage until the reason is gone")
+        self.assertEqual(check["detail"],
+                         "Nothing is being built for now: npm ci failed in \u2026/x. It starts "
+                         "again by itself once that is gone. (since 2026-12-22T08:00:00Z)")
 
     def test_long_texts_keep_their_end(self):
         # Review D M1: git's file names fell past 64 characters.
         reason = ("error: Your local changes to the following files would be overwritten by "
                   "merge: docs/guide.md")
         self.set_state(mainBehind={"by": 3, "since": "x", "reason": reason})
-        self.assertTrue(self.line("main")["detail"].endswith("docs/guide.md"))
+        self.assertIn("docs/guide.md. Building does not wait", self.line("main")["detail"])
         self.set_state(mainBehind=None, mergeError={
             "reason": "BL-004: GraphQL: Pull request is not mergeable: the base branch policy "
                       "prohibits the merge", "since": "2026-12-22T19:49:10Z"})
