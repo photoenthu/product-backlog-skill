@@ -2,7 +2,10 @@
 triage, the operator's review, the questions and screen runs, one decision
 answered through each surface (the CLI, the editor's server, a Telegram
 press) and every commit they make never touch another session's staged,
-unstaged or untracked files. Then the same item goes on through build (the
+unstaged or untracked files. The groom's and the questions run's plain words
+go with it: what is well-formed reaches the row, the brief, the cards the
+status sends and the build's input, and one part that is not is left out by
+itself. Then the same item goes on through build (the
 fake runner commits in the build's copy), verify (real commands, in the
 sandbox), review, the push to a local bare remote, the pull request (a fake
 gh), a merge the fake reports, the item shipped, and local main brought up
@@ -51,6 +54,7 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 import backlog  # noqa: E402
 import core  # noqa: E402
 import factory  # noqa: E402
+import factory_asks as asks  # noqa: E402
 import factory_build as build  # noqa: E402
 import factory_decisions as decisions  # noqa: E402
 import factory_events as events  # noqa: E402
@@ -83,7 +87,9 @@ def good(structured):
 GROOM = {"verdict": "stands", "summary": "Still needed.",
          "evidence": [{"kind": "file", "ref": "src/app.py", "note": "nothing here yet"}],
          "brief": {"acceptance": ["It works."], "notInScope": ["Other things."],
-                   "paths": ["src/app.py"], "check": "Run it.", "size": "small"}}
+                   "paths": ["src/app.py"], "check": "Run it.", "size": "small"},
+         # Its reason is two lines, so it is not well-formed: it is left out by itself.
+         "ask": {"proposes": "Give the chart its own colours.", "why": "Two\nlines."}}
 # unambiguous 1: the route is needs-decisions, so an accepted card goes to questions.
 TRIAGE = {"scores": dict({k: 2 for k in SCORES}, unambiguous=1),
           "reasons": {k: f"{k} holds." for k in SCORES},
@@ -96,11 +102,14 @@ def entry(n, kind="open"):
             "kind": kind, "why": f"Part {n} decides what the chart shows.",
             "options": [{"key": "a", "label": f"Way {n}a", "leadsTo": "The build does a."},
                         {"key": "b", "label": f"Way {n}b", "leadsTo": "The build does b."}],
-            "recommended": "a"}
+            "recommended": "a", "detail": f"chart.part_{n}()",
+            "says": f"Part {n} of the chart works way {n}a.", "notice": "user"}
 
 
-# Three questions for the operator, one assumption, one answered from a file.
-QUESTIONS = {"entries": [entry(1), entry(2), entry(3), entry(4, "assumption"),
+# Three questions for the operator, one assumption, one answered from a file. The
+# second's exact meaning is one character too long: it is left out by itself.
+QUESTIONS = {"entries": [entry(1), dict(entry(2), detail="x" * (core.DETAIL_MAX + 1)), entry(3),
+                         entry(4, "assumption"),
                          {"id": "E5", "question": "Where does the chart live?",
                           "kind": "answered", "answer": "In the app module.",
                           "source": {"kind": "file", "ref": "src/app.py"}}]}
@@ -180,6 +189,7 @@ class FullDayIsolationTest(unittest.TestCase):
         self.runs = []
         self.edit_instructions = False      # the third walk: the build edits CLAUDE.md too
         self.review_saw = None              # what that walk's review run found in its checkout
+        self.build_saw = None               # the last build run's input
         core.init(self.path)
         data = core.load(self.path)
         for name, priority in (("Export the report", "high"), ("Fix the chart colours", "critical")):
@@ -248,6 +258,7 @@ class FullDayIsolationTest(unittest.TestCase):
         repo = Path(spec["cwd"])
         self.assertFalse(str(repo).startswith(str(self.root)), repo)
         env = dict(os.environ, **spec["extraEnv"])
+        self.build_saw = json.loads(Path(spec["inputCopy"]).read_text(encoding="utf-8"))
         (repo / "src" / "chart.py").write_text("COLOURS = ('red', 'blue')\n")
         paths = ["src/chart.py"]
         if self.edit_instructions:
@@ -312,6 +323,17 @@ class FullDayIsolationTest(unittest.TestCase):
 
     def row(self, item_id):
         return core.get_item(core.load(self.path), item_id)["factory"]
+
+    def entry(self, item_id, now):
+        """The item's entry on the board, and the status it is in, as the
+        editor's server sends them at `now`."""
+        status = json.loads(json.dumps(factory.status(self.path, now=now)))
+        found = [e for stage in status["board"].values() for e in stage if e["id"] == item_id]
+        self.assertEqual(len(found), 1)
+        return found[0], status
+
+    def last_event(self, kind):
+        return [e for e in events.recent(self.path, 200) if e["type"] == kind][-1]
 
     def decision(self, item_id, qn):
         return next(d for d in self.row(item_id)["decisions"] if d["id"] == qn)
@@ -476,7 +498,17 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertIn("triage", seen)                             # groomed, then triaged
         self.assertEqual(seen[-1], "decide")                      # triage report: a card
 
+        # The groom's words: the good one is on the row, the other was left out and
+        # counted. The card is triage's, so its headline is code's and stands alone.
         entry = core.get_item(core.load(self.path), "BL-002")["factory"]
+        self.assertEqual(entry["groom"]["ask"], {"proposes": GROOM["ask"]["proposes"]})
+        self.assertEqual(self.last_event("groomed")["dropped"], 1)
+        shown, status = self.entry("BL-002", now)
+        self.assertEqual(shown["ask"]["headline"], asks.CARDS["triage-report"]["headline"])
+        self.assertEqual(shown["ask"]["accept"],
+                         "BL-002 goes on to be built the way you choose below.")
+        self.assertIsNone(shown["ask"]["proposes"])
+        self.assertEqual(status["alerts"], [])                    # nothing stands in the way
         with core.write_lock(self.path):
             done = intake.review(self.path, "BL-002", "accept", now, "cli",
                                  since=entry["stageSince"])
@@ -503,6 +535,22 @@ class FullDayIsolationTest(unittest.TestCase):
                          ["Q1", "Q2", "Q3"])
         self.assert_owned(mark, "after the questions and screen runs")
 
+        # The run's plain words, on the row and on the card the status sends.
+        row = self.row("BL-002")
+        self.assertEqual([d.get("detail") for d in row["decisions"]],
+                         ["chart.part_1()", None, "chart.part_3()"])
+        self.assertEqual(self.last_event("questions-listed")["dropped"], 1)
+        self.assertEqual(json.loads(self.path.read_text())["schemaVersion"],
+                         core.PLAIN_SCHEMA_VERSION)
+        card = self.entry("BL-002", now)[0]["questionsAsk"]
+        self.assertEqual(card["headline"], "3 questions need your answer before this can be built")
+        self.assertEqual([d["id"] for d in card["open"]], ["Q1", "Q2", "Q3"])
+        self.assertTrue(all(d["clock"] and d["waits"].startswith("If you do not answer by ")
+                            for d in card["open"]), card["open"])
+        self.assertEqual([a["text"] for a in card["user"]], ["Part 4 of the chart works way 4a."])
+        self.assertEqual([a["text"] for a in card["engineering"]],
+                         ["Where does the chart live? In the app module."])
+
         # One answer through each surface, each checked on its own commits.
         for qn, option, via, surface in (("Q1", "b", "cli", self.answer_by_cli),
                                          ("Q2", "a", "tab", self.answer_by_server),
@@ -518,6 +566,18 @@ class FullDayIsolationTest(unittest.TestCase):
                              f"{qn}: the answer was committed")
 
         self.assertEqual(self.stage_of("BL-002"), "build")         # mode on: nothing open
+        # The brief holds the exact meaning after each answer, inside the factory's block.
+        text = core.get_item(core.load(self.path), "BL-002")["description"]
+        lines = [line for line in text.splitlines() if "part" in line and line.startswith("- ")]
+        self.assertEqual([line.rpartition(" Detail: ")[2] for line in lines if " Detail: " in line],
+                         ["chart.part_1()", "chart.part_3()", "chart.part_4()"])
+        self.assertEqual(len(lines), 4)                            # the second has none
+        self.assertNotIn("chart.part_", stages.without_brief(text))
+        # A stop is one standing state, in the words every surface shows.
+        store.set_stop(self.path, "cli")
+        self.assertEqual([(a["kind"], a["text"]) for a in self.entry("BL-002", now)[1]["alerts"]],
+                         [("stopped", asks.alert("stopped", {"by": "cli"}))])
+        store.clear_stop(self.path)
         touched = self.touched(base)
         self.assertIn("docs/backlog/factory/precedents.json", touched)
         self.assert_owned(base, "at the end of the day")
@@ -601,6 +661,13 @@ class FullDayIsolationTest(unittest.TestCase):
         now += timedelta(minutes=10)
         self.assertEqual(self.exec_tick(now, "after the build")["result"], "ok")
         record = self.row("BL-002")["build"]
+        # The build was given the exact meanings beside the questions and answers.
+        self.assertEqual([d.get("detail") for d in self.build_saw["decisions"]],
+                         ["chart.part_1()", None, "chart.part_3()"])
+        self.assertEqual(sorted(a.get("detail", "") for a in self.build_saw["assumptions"]),
+                         ["", "chart.part_4()"])
+        self.assertFalse({"says", "notice"} & {k for part in ("decisions", "assumptions")
+                                               for d in self.build_saw[part] for k in d})
         self.assertEqual(self.stage_of("BL-002"), "verify")
         branch = record["branch"]
         self.assertTrue(branch.startswith("factory/BL-002-"), branch)
@@ -745,7 +812,9 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertEqual(record["docNotes"], [NOTE])
         self.assertEqual([(s["kind"], s["status"]) for s in record["surfaces"]],
                          [(s["kind"], s["status"]) for s in full_surfaces()])
-        self.assertEqual(json.loads(self.path.read_text())["schemaVersion"], 6)
+        self.assertTrue(core._needs_version_6(self.row("BL-002")))
+        self.assertEqual(json.loads(self.path.read_text())["schemaVersion"],
+                         core.PLAIN_SCHEMA_VERSION)        # never back from the questions run's
         branch = record["branch"]
         self.assertEqual(self.git("diff", "--name-only", base, record["head"]).split(),
                          ["src/chart.py"])
@@ -829,8 +898,9 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertIsNone(record["door"])
         self.assertEqual(record["classes"], build.change_classes(
             [{"path": "src/chart.py", "status": "A", "old": None}], cfg))
+        self.assertTrue(core._needs_version_8(self.row("BL-002")))
         self.assertEqual(json.loads(self.path.read_text())["schemaVersion"],
-                         core.INSTRUCTIONS_SCHEMA_VERSION)
+                         core.PLAIN_SCHEMA_VERSION)        # never back from the questions run's
         built = [e for e in events.recent(self.path, 200) if e["type"] == "built"]
         self.assertEqual(built[-1]["instructions"], edits)
         branch = record["branch"]
@@ -865,8 +935,9 @@ class FullDayIsolationTest(unittest.TestCase):
         # the part that was not well-formed, and the event counts both.
         self.assertEqual([c["key"] for c in saw["input"]["concerns"]], ["instructions"])
         self.assertEqual(reviewed["ask"], dict(ASK, points=ASK["points"][:2]))
+        self.assertTrue(core._needs_version_9(self.row("BL-002")))
         self.assertEqual(json.loads(self.path.read_text())["schemaVersion"],
-                         core.ASK_SCHEMA_VERSION)
+                         core.PLAIN_SCHEMA_VERSION)        # never back from the questions run's
         said = [e for e in events.recent(self.path, 200) if e["type"] == "reviewed"]
         self.assertEqual(said[-1]["ask"], {"points": 2, "dropped": 1})
         self.assertEqual(self.pushed_refs(), [])
