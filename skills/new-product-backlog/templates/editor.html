@@ -694,6 +694,7 @@ table.fx-table { width: 100%; min-width: 0; border-collapse: collapse; font-size
 .fx-ask-list li { padding: 2px 0; }
 .fx-ask-list li + li { border-top: 0; }
 .fx-ask-more { color: var(--muted); padding-left: 18px; }
+.fx-pr-link { color: var(--accent); }
 .fx-pr-detail { margin-top: 10px; }
 .fx-pr-detail summary { cursor: pointer; font-size: 13px; color: var(--muted); }
 .fx-pr-detail summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
@@ -2319,7 +2320,10 @@ function fxAskLines(ask) {
    what askLines (fxAskLines, handed in because this helper calls nothing
    outside itself) gives for the entry's ask, [] without askLines. detail is
    one line each for the results, the reasons, what the review could not see
-   and the notes, for the fold under the ask. Every string is
+   and the notes, for the fold under the ask. sections is what stands there
+   after them, as the server sends it (detailSections: each {head, lines},
+   the choices, decisions, assumptions and what was left out, which the
+   ask's detail counts); [] for an older server. Every string is
    returned as it is: the DOM code puts it in textContent only. The results'
    words are the command line's (PullRequestWordingTest). [] for anything
    but a list. */
@@ -2391,6 +2395,11 @@ function fxPullRows(prs, buildMode, askLines) {
     if (words.length) detail.push("Why the factory does not merge this itself: " + words.join("; ") + ".");
     unseen.forEach(function (w) { detail.push("The review could not see: " + w); });
     noteLines.forEach(function (n) { detail.push(upper(n)); });
+    const sections = (Array.isArray(p.detailSections) ? p.detailSections : []).filter(function (s) {
+      return s && typeof s === "object" && isText(s.head) && Array.isArray(s.lines);
+    }).map(function (s) {
+      return { head: s.head, lines: s.lines.filter(function (l) { return typeof l === "string"; }) };
+    });
     const action = push ? "push" : moves ? "wait" : "merge";
     rows.push({ id: String(p.id), name: typeof p.name === "string" ? p.name : "", since: since,
       state: state, number: number, link: link,
@@ -2399,6 +2408,7 @@ function fxPullRows(prs, buildMode, askLines) {
       whyText: words.join("; "), pushText: pushText, resultText: result,
       withheldWhat: unseen, noteLines: noteLines,
       ask: typeof askLines === "function" ? askLines(p.ask) : [], detail: detail,
+      sections: sections,
       canSendBack: since !== null && state !== "merged" });
   });
   return rows;
@@ -4743,7 +4753,12 @@ function fxPullRowEl(row) {
   const detail = h("details", { class: "fx-pr-detail", open: !!fxUI.details[row.id] },
     h("summary", null, counts ? counts[1] : "Full detail"),
     h("ul", { class: "fx-list fx-pre fx-pr-notes" },
-      row.detail.map(function (line) { return h("li", null, line); })));
+      row.detail.map(function (line) { return h("li", null, line); })),
+    row.sections.map(function (s) {
+      return [h("div", { class: "fx-subhead" }, s.head),
+        h("ul", { class: "fx-list fx-pre fx-pr-section" },
+          s.lines.map(function (line) { return h("li", null, line); }))];
+    }));
   detail.addEventListener("toggle", function () {
     if (detail.open) fxUI.details[row.id] = true;
     else delete fxUI.details[row.id];

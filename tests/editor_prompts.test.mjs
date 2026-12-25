@@ -1653,7 +1653,7 @@ assert.deepEqual(prRow({}), {
   ask: [], detail: ["Verification passed, review passed.",
     "Why the factory does not merge this itself: merge mode is not on; it has a one-way door; " +
       "it changes or removes existing tests."],
-  canSendBack: true });
+  sections: [], canSendBack: true });
 // Without whyWords (a server not restarted since an upgrade): the reasons themselves.
 assert.equal(prRow({ whyWords: undefined }).whyText, "mode; door; tests-changed");
 assert.equal(prRow({ whyWords: "x" }).whyText, "mode; door; tests-changed");
@@ -1910,6 +1910,16 @@ assert.deepEqual(prRow({ whyWords: ["merge mode is not on"], why: ["mode"], with
   "The review could not see: " + IMG,
   "Changes CLAUDE.md (+3, -1)",
   "To add to CLAUDE.md: The timeout has one owner."]);
+// What the ask's detail counts follows it, as the server sends it.
+const SECTIONS = [{ head: "Choices the build made", lines: ["Where?: " + IMG + ". Why: The convention."] },
+  { head: "Assumptions", lines: ["Who reads it?: Everybody.", ""] }];
+assert.deepEqual(prRow({ detailSections: SECTIONS }).sections, SECTIONS);
+assert.deepEqual(prRow({ detailSections: [null, "x", [], { head: 7, lines: [] }, { head: "", lines: ["a"] },
+  { head: "A" }, { head: "B", lines: "x" }, { head: "C", lines: [7, null, "One."] }] }).sections,
+  [{ head: "C", lines: ["One."] }]);
+for (const none of [undefined, null, "x", 7, {}]) {
+  assert.deepEqual(prRow({ detailSections: none }).sections, [], String(none));
+}
 // No reason: no such line.
 assert.deepEqual(prRow({ why: [], whyWords: [] }).detail, ["Verification passed, review passed."]);
 
