@@ -21,8 +21,12 @@ state["notified"], kept key by key (Task 9 keeps readError in it):
 Every text that came from a file goes through `plain` (one line, no control
 or line-separator character, no code fence, no link or mention, cut to its
 limit). The one link a message carries is a pull request's own address, on
-its own line. No message sets parse_mode. No text holds the token or a path
-beyond a file name. A decision's context is sent at the detail full, as the
+its own line. No message sets parse_mode. No text holds the token. An
+absolute path is cut to its last part (_short_paths; one with a space in a
+folder's name keeps what follows the space). A path inside the project that
+a model wrote into a sentence is sent as written, and git's or GitHub's
+words on a fault can name the remote. What flagged a decision is never sent
+(decision_text). A decision's context is sent at the detail full, as the
 line before its question, and is the first thing left out of a message that
 is too long. It is no part of the decision's digest, so no message is sent
 again because of it.
