@@ -13,6 +13,9 @@ The voice (docs/superpowers/specs/2026-12-25-factory-asks-design.md, "The
 voice") binds every sentence here: everyday words, none of FACTORY_WORDS, a
 file name only where the reader must open that file.
 
+`waits`, `decision_card` and `decision_lines` do the same for what an item
+is asked before it is built: the open questions, and what is assumed.
+
 Nothing here decides anything. Who merges is factory_merge's, from the same
 records; this module only says it. It runs no git, opens no file and takes
 no lock, because the tab asks for every pull request on each refresh and
@@ -454,6 +457,36 @@ row)."""
 AFTER_NOTES = "Add {notes} to {files} (the text is in the detail)."
 """The line after merging for the notes a build left for the project's
 instruction files (build.docNotes)."""
+
+WAITS_MAX = 300                 # a sentence of WAITS, filled
+CARD_LINE_MAX = 300             # a sentence of code's own on a card
+WHEN_MAX = 40                   # a time as a surface shows it
+WAITS = {
+    "on": "If you do not answer by {when}, the factory goes with {label}.",
+    "on-passed": ("The time to answer has passed. The factory goes with {label} the next time it "
+                  "runs."),
+    "on-stopped": ("The time to answer has passed. The factory goes with {label} once it is "
+                   "running again."),
+    "report": ("This waits for your answer. The factory chooses nothing by itself in this "
+               "project. Left to itself it would go with {label} at {when}."),
+    "report-passed": ("This waits for your answer. The factory chooses nothing by itself in this "
+                      "project. Left to itself it would have gone with {label} by now."),
+    "waits": "This waits for your answer. Nothing is chosen for you.",
+    "doubted": ("An earlier answer of yours may fit here, but the factory is not sure it does. "
+                "This waits for your answer."),
+    "door": ("This one waits for you, with no deadline: it was flagged as possibly hard to undo "
+             "because of {cause}."),
+    "door-stated": ("This one waits for you, with no deadline: the factory judged that it may be "
+                    "hard to undo."),
+    "door-plain": ("This one waits for you, with no deadline: it was flagged as possibly hard to "
+                   "undo."),
+}
+"""Why an open question waits, one sentence for each way it can. Which one
+is true is factory_decisions.waits_text's to say: it reads the record as the
+step does that settles a question at its deadline. None says that something
+cannot be undone: code knows only that a flag matched."""
+
+GOES = "The factory will go ahead on these unless you say otherwise"
 
 _CARRIED = re.compile(r"carried from (\S+) by a merge: (.*)")    # factory_intake._door_onto
 
@@ -947,4 +980,150 @@ def lines(ask) -> list:
               for key, one, many in DETAIL_WORDS if _whole(detail.get(key)) and detail[key]]
     if counts:
         out.append(["detail", "Full detail: " + ", ".join(counts)])
+    return out
+
+
+# ------------------------------------------------ the questions of an item ----
+
+def waits(key, label="", when="", door=None) -> str:
+    """The sentence of WAITS that `key` names, filled, of at most WAITS_MAX
+    characters. `label` is the option the factory would go with, `when` the
+    deadline as the caller shows a time, `door` the row's record of the flag
+    ({"name", "matched"}) or None. The key `door` without a cause on record
+    is said as `door-plain`: no cause is made up. An unknown key, or a
+    sentence whose option or time is missing, is said as `waits`. Never
+    raises."""
+    label = store.one_line(label, core.LABEL_MAX)
+    when = store.one_line(when, WHEN_MAX)
+    cause = store.one_line(_rec({"door": door}, "door").get("matched"), core.REVIEWED_REASON_MAX)
+    if key == "door" and not cause:
+        key = "door-plain"
+    template = WAITS.get(key) if isinstance(key, str) else None
+    if template is None or ("{label}" in template and not label) \
+            or ("{when}" in template and not when):
+        template = WAITS["waits"]
+    return _fill(template, WAITS_MAX, "cause", lambda room: _cause(cause, room),
+                 label=label, when=when)
+
+
+def _open(decision, said) -> dict:
+    """An open question as the card shows it. `said` is what
+    factory_decisions.waits_text gave for it."""
+    options = [{"key": store.one_line(option.get("key"), 1),
+                "label": store.one_line(option.get("label"), core.LABEL_MAX),
+                "leadsTo": store.one_line(option.get("leadsTo"), core.LEADS_TO_MAX),
+                "recommended": option.get("key") == decision.get("recommended")}
+               for option in _dicts(decision.get("options"))
+               if _text(option.get("key")) and _text(option.get("label"))]
+    return {"id": _text(decision.get("id")),
+            "context": store.one_line(decision.get("context"), core.CONTEXT_MAX),
+            "question": store.one_line(decision.get("question"), core.QUESTION_MAX),
+            "options": options, "waits": store.one_line(said.get("text"), WAITS_MAX),
+            "clock": said.get("clock") is True,
+            "detail": store.one_line(decision.get("detail"), core.DETAIL_MAX)}
+
+
+def _assumption(place, record) -> dict:
+    """An assumption as the card shows it. `index` and `question` are as
+    stored: a dispute sends both, and is refused when they no longer fit."""
+    question = record["question"]
+    answer = store.one_line(record["answer"], core.ENTRY_ANSWER_MAX)
+    says = store.one_line(record.get("says"), core.SAYS_MAX)
+    return {"index": place,
+            "text": says or joined(store.one_line(question, core.QUESTION_MAX), answer),
+            "question": question, "answer": answer,
+            "detail": store.one_line(record.get("detail"), core.DETAIL_MAX)}
+
+
+def _open_headline(count, stage) -> str:
+    """How many questions of an item are open; "" with none. Only an item at
+    `decide` waits there for its answers. One moved on by hand can be built
+    with a question open, so at any other stage, or with none that can be
+    read, the line says only that they are open."""
+    if not count:
+        return ""
+    if stage == "decide":
+        return ("One question needs" if count == 1 else f"{_number(count)} questions need") \
+            + " your answer before this can be built"
+    return ("One question on this item is" if count == 1
+            else f"{_number(count)} questions on this item are") + " still open"
+
+
+def decision_card(item, waits) -> dict:
+    """What the operator is asked and told before an item is built, or None
+    for a row with no open question and no assumption:
+
+      headline     how many questions are open, and that the build waits for
+                   them where it does (_open_headline); "" with none
+      open         [{id, context, question, options, waits, clock, detail}],
+                   each option {key, label, leadsTo, recommended}
+      goes         the line above the assumptions; "" with none
+      user         the assumptions a user would notice, [{index, text,
+                   question, answer, detail}]
+      engineering  every other one, in the same form
+
+    `waits` is {decision id: factory_decisions.waits_text's answer}: which
+    sentence is true needs the config and the clock, and this module has
+    neither. An assumption counts as one a user would notice only when the
+    run said so (`notice`) and said what (`says`); any other is counted with
+    the engineering choices, so none is hidden. A record that holds no
+    question is left out. Never raises."""
+    obj = _obj(item)
+    waits = waits if isinstance(waits, dict) else {}
+    shown = [_open(d, _rec(waits, _text(d.get("id")))) for d in _dicts(obj.get("decisions"))
+             if "answer" not in d and store.one_line(d.get("question"))]
+    user, engineering = [], []
+    held = obj.get("assumptions")
+    for place, record in enumerate(held if isinstance(held, list) else []):
+        if not (isinstance(record, dict) and store.one_line(record.get("question"))
+                and store.one_line(record.get("answer"))):
+            continue
+        noticed = record.get("notice") == "user" and store.one_line(record.get("says"))
+        (user if noticed else engineering).append(_assumption(place, record))
+    if not (shown or user or engineering):
+        return None
+    return {"headline": _open_headline(len(shown), obj.get("stage")), "open": shown,
+            "goes": GOES if user or engineering else "",
+            "user": user, "engineering": engineering}
+
+
+def decision_lines(card, full=False) -> list:
+    """The card of decision_card as [kind, text] pairs in the order they are
+    shown, for the command line and the tab: `head`, then per open question
+    `context`, `question`, `option` and `leads` for each option, `waits`;
+    then `head` (what the factory goes ahead on), and per list `count` and
+    `says`. The engineering choices are the `count` alone. With `full`, they
+    are listed too, and a `detail` follows whatever has one. A part with
+    nothing in it has no line. Never raises: what has a wrong shape is left
+    out."""
+    if not isinstance(card, dict):
+        return []
+    out = []
+
+    def add(kind, text, before="", after=""):
+        if _text(text):
+            out.append([kind, before + text + after])
+
+    add("head", card.get("headline"))
+    for asked in _dicts(card.get("open")):
+        add("context", asked.get("context"))
+        add("question", asked.get("question"))
+        for option in _dicts(asked.get("options")):
+            if _text(option.get("key")):
+                add("option", option.get("label"), option["key"] + ") ",
+                    "  (recommended)" if option.get("recommended") is True else "")
+                add("leads", option.get("leadsTo"))
+        add("waits", asked.get("waits"))
+        if full:
+            add("detail", asked.get("detail"))
+    add("head", card.get("goes"))
+    for name, heading in (("user", "What users will notice"),
+                          ("engineering", "Engineering choices")):
+        held = [record for record in _dicts(card.get(name)) if _text(record.get("text"))]
+        if held:
+            out.append(["count", f"{heading} ({_number(len(held))})"])
+        for record in held if full or name == "user" else []:
+            add("says", record["text"], "- ")
+            if full:
+                add("detail", record.get("detail"))
     return out

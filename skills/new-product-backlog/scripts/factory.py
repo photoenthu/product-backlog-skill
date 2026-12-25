@@ -73,6 +73,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import core
+import factory_asks as asks
 import factory_decisions as decisions
 import factory_events as events
 import factory_exec
@@ -2914,6 +2915,8 @@ def status(backlog_path, now: datetime | None = None) -> dict:
     A board entry at decide, questions, screen or build carries `stale`: the reason
     its groom may be out of date (intake.stale), or None. The git this needs
     is at most one HEAD read for the whole board, under one short deadline.
+    An entry with an open decision or an assumption carries `questionsAsk`:
+    what the operator is asked and told, in words (asks.decision_card).
     `review` is the two shares of settled reviews (intake.shares).
     `decisions` is {mode, open, overdue, shares}: the questions mode, the
     open decisions and those past their deadline on items at decide, and
@@ -2966,6 +2969,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
     git = intake.StaleGit(root)
     on = factory_stages.switched_on(cfg, factory_stages.STAGES)
     board: dict = {}
+    halted = not cfg["enabled"] or store.stopped(path) is not None
     for item in data["items"]:
         state = item.get("factory")
         if not state:
@@ -2985,6 +2989,9 @@ def status(backlog_path, now: datetime | None = None) -> dict:
                 entry["oneClickDoorCarried"] = plan["refusal"] is None
                 if plan["refusal"]:
                     entry["oneClickDoorNote"] = plan["refusal"]
+        card = _questions_ask(item, cfg, now, halted)
+        if card:
+            entry["questionsAsk"] = card
         board.setdefault(state["stage"], []).append(entry)
     try:
         found = events.span(path, STATUS_LOG_START, STATUS_LOG_END)
@@ -3064,6 +3071,18 @@ def _no_paths(value):
     if isinstance(value, dict):
         return {k: _no_paths(v) for k, v in value.items()}
     return value
+
+
+def _questions_ask(item: dict, cfg: dict, now, halted: bool):
+    """The card of an item's open decisions and assumptions
+    (asks.decision_card), or None. Neither function raises on a row of any
+    shape; should one, the status is for looking and goes on without it."""
+    try:
+        said = {d["id"]: decisions.waits_text(item, d, cfg, now, "", halted)
+                for d in decisions.open_ones(item["factory"]) if isinstance(d.get("id"), str)}
+        return asks.decision_card(item, said)
+    except (TypeError, ValueError, AttributeError, KeyError):
+        return None
 
 
 def _shown_entry(entry: dict) -> dict:

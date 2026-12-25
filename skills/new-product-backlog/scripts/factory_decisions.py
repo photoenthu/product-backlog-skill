@@ -50,6 +50,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import core
+import factory_asks as asks
 import factory_doors as doors
 import factory_events as events
 import factory_precedents as precedents
@@ -945,6 +946,58 @@ def _takes_defaults(item: dict, cfg) -> bool:
     stay (_screened_here). An item put at decide by hand waits for the
     operator, whatever deadline an earlier stay left on its decisions."""
     return item_door_record(item, cfg) is None and _screened_here(item["factory"])
+
+
+def waits_text(item: dict, decision: dict, cfg: dict, now, when, stopped=False) -> dict:
+    """Why the open `decision` of `item` waits, in the words of asks.WAITS:
+    {"key", "text", "clock"}. `when` is its deadline as the caller shows a
+    time ("" for UTC, as the tab shows one); `stopped` says the factory is
+    switched off or stopped. `clock` is true for a sentence the clock alone
+    can make untrue, so that a page may say it again by its own.
+
+    The key follows the step that settles a decision at its deadline
+    (_default_due, _takes_defaults), so nothing is promised that the step
+    would not do. One thing it does not repeat is the door check of the
+    item's text: the status asks this for every open decision on each
+    refresh, and an item that gained a door is closed by the next tick
+    (_close_doors). The flag's cause is the row's own record, and only when
+    that is the flag the decision names. Never raises."""
+    obj = item.get("factory") if isinstance(item, dict) else None
+    obj = obj if isinstance(obj, dict) else {}
+    decision = decision if isinstance(decision, dict) else {}
+    recorded = triage._recorded_door(obj)
+    here = obj.get("stage") == "decide" and _screened_here(obj)
+
+    def said(key, label="", at="", door=None, clock=False):
+        return {"key": key, "text": asks.waits(key, label, at, door), "clock": clock}
+
+    if decision.get("reversible") is not True or (here and recorded):
+        if decision.get("reversible") is not True:
+            if decision.get("door") == STATED:
+                return said("door-stated")
+            if recorded and decision.get("door") != (recorded["name"] or UNNAMED):
+                recorded = None
+        if recorded and store.one_line(recorded["matched"]):
+            return said("door", door=recorded)
+        return said("door-plain")
+    if not here:
+        return said("waits")
+    if doubted(decision):
+        return said("doubted")
+    options = decision.get("options")
+    label = next((o.get("label") for o in options if isinstance(o, dict)
+                  and o.get("key") == decision.get("recommended")), None) \
+        if isinstance(options, list) else None
+    try:
+        at = store.parse_iso(decision.get("deadline"))
+    except (TypeError, ValueError):
+        at = None
+    if at is None or not store.one_line(label):
+        return said("waits")
+    key = "on" if store.stage_mode(cfg, "questions") == "on" else "report"
+    if now >= at:
+        key += "-stopped" if stopped and key == "on" else "-passed"
+    return said(key, label, when or at.strftime("%Y-%m-%d %H:%M UTC"), clock=True)
 
 
 def _due(data: dict, now, cfg) -> list:

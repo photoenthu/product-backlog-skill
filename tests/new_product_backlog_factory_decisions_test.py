@@ -23,6 +23,7 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
 import core  # noqa: E402
 import factory  # noqa: E402
+import factory_asks as asks  # noqa: E402
 import factory_decisions as decisions  # noqa: E402
 import factory_events as events  # noqa: E402
 import factory_intake as intake  # noqa: E402
@@ -1638,6 +1639,103 @@ class OverdueTest(Disk):
         self.assertEqual(decisions.overdue(data, deadline + timedelta(seconds=1), config()), 1)
 
 
+class WaitsTextTest(Disk):
+    """Which sentence says why an open decision waits, and what it is filled
+    with. The rules are those of the deadline step (_default_due,
+    _takes_defaults), but for the door check, which is the tick's."""
+    AT = NOW + timedelta(hours=48)
+    BEFORE = AT - timedelta(seconds=1)
+
+    def said(self, decision, now=BEFORE, mode="on", stopped=False, when="", **put):
+        """(key, text, clock) for the open decision `decision` on an item."""
+        item = self.item(self.put([decision], **put))
+        found = decisions.waits_text(item, item["factory"]["decisions"][0], config(mode), now,
+                                     when, stopped)
+        self.assertEqual(set(found), {"key", "text", "clock"})
+        return found["key"], found["text"], found["clock"]
+
+    def test_the_deadline_in_each_mode_before_and_at_it(self):
+        label = "Option a"
+        when = "2026-12-22 15:00 UTC"
+        for mode, stopped, now, key in (
+                ("on", False, self.BEFORE, "on"), ("on", True, self.BEFORE, "on"),
+                ("on", False, self.AT, "on-passed"), ("on", True, self.AT, "on-stopped"),
+                ("report", False, self.BEFORE, "report"), ("report", True, self.AT,
+                                                           "report-passed"),
+                ("off", False, self.BEFORE, "report"), ("off", False, self.AT, "report-passed")):
+            with self.subTest(mode=mode, stopped=stopped, key=key):
+                self.assertEqual(self.said(waiting_decision(1), now, mode, stopped),
+                                 (key, asks.waits(key, label, when), True))
+
+    def test_the_time_is_said_as_the_caller_shows_one(self):
+        _key, text, _clock = self.said(waiting_decision(1), when="2026-12-22 10:00 EST")
+        self.assertIn("by 2026-12-22 10:00 EST,", text)
+
+    def test_what_takes_no_default_waits(self):
+        cases = {
+            "no deadline": (waiting_decision(1, deadline=None), {}),
+            "put there by hand": (waiting_decision(1), {"screened": False}),
+            "being worked on": (waiting_decision(1), {"stage": "build"})}
+        for name, (decision, put) in cases.items():
+            for mode in ("on", "report"):
+                with self.subTest(name=name, mode=mode):
+                    self.assertEqual(self.said(decision, self.AT, mode, **put),
+                                     ("waits", asks.waits("waits"), False))
+        # Exactly what the deadline step would settle, no more and no less.
+        a = self.put([waiting_decision(1)])
+        factory.set_stage(self.path, a, "decide", now=NOW + timedelta(hours=1))
+        item = self.item(a)
+        self.assertEqual(decisions.waits_text(item, item["factory"]["decisions"][0], config(),
+                                              self.AT, "")["key"], "waits")
+
+    def test_a_doubted_precedent(self):
+        d = waiting_decision(1, suggested={"precedent": "D-001", "option": "b", "fits": False})
+        self.assertEqual(self.said(d), ("doubted", asks.waits("doubted"), False))
+        d["suggested"]["fits"] = True
+        self.assertEqual(self.said(d)[0], "on")
+
+    def test_a_door_says_why_when_the_row_says_why(self):
+        one_way = waiting_decision(1, reversible=False)
+        self.assertEqual(self.said(one_way, door=DOOR), (
+            "door", 'This one waits for you, with no deadline: it was flagged as possibly hard '
+            'to undo because of the word "invoice" in the name.', False))
+        # Without a record, or with another flag's record, no cause is named.
+        plain = ("door-plain", asks.waits("door-plain"), False)
+        self.assertEqual(self.said(one_way), plain)
+        self.assertEqual(self.said(one_way, door=dict(DOOR, name="schema")), plain)
+        self.assertEqual(self.said(one_way, door=dict(DOOR, matched="")), plain)
+        # A flag with no name is stored on the decision as UNNAMED.
+        self.assertEqual(self.said(waiting_decision(1, reversible=False, door=decisions.UNNAMED),
+                                   door=dict(DOOR, name=""))[0], "door")
+        self.assertEqual(self.said(waiting_decision(1, reversible=False, door=decisions.STATED),
+                                   door=DOOR),
+                         ("door-stated", asks.waits("door-stated"), False))
+
+    def test_a_door_comes_before_everything_else(self):
+        for put in ({"stage": "build"}, {"screened": False}):
+            self.assertEqual(self.said(waiting_decision(1, reversible=False), **put)[0],
+                             "door-plain")
+
+    def test_a_flag_on_the_row_promises_no_default(self):
+        # The deadline step takes none here, and the next tick closes the
+        # decision (_close_doors): saying "the factory goes with" is untrue.
+        self.assertEqual(self.said(waiting_decision(1), door=DOOR)[0], "door")
+
+    def test_a_damaged_row_raises_nothing(self):
+        for value in (None, True, 0, "text", "\ud800", [], {}, [None], {"door": 5}):
+            good = waiting_decision(1)
+            for d in (value, dict.fromkeys(good, value), dict(good, options=value),
+                      dict(good, reversible=True, deadline=value), dict(good, door=value,
+                                                                       reversible=False)):
+                for item in (value, {"factory": value},
+                             {"factory": {"stage": "decide", "stageSince": SINCE,
+                                          "questions": {"screenedAt": RAISED}, "triage": value}},
+                             {"factory": {"stage": "decide", "questions": value}}):
+                    with self.subTest(d=str(d)[:50], item=str(item)[:50]):
+                        found = decisions.waits_text(item, d, config(), NOW, "")
+                        self.assertIn(found["key"], asks.WAITS)
+
+
 class TickStepTest(Disk):
     DUE = NOW + timedelta(hours=48, seconds=1)
 
@@ -2075,6 +2173,54 @@ class StatusTest(Disk):
                 status = factory.status(self.path, NOW + timedelta(days=3))
                 self.assertEqual((status["decisions"]["mode"], status["decisions"]["overdue"]),
                                  (mode, 1))
+
+    def shown(self, item_id, now=NOW) -> dict:
+        """The board entry of an item."""
+        board = factory.status(self.path, now)["board"]
+        return next(e for entries in board.values() for e in entries if e["id"] == item_id)
+
+    def test_a_board_entry_carries_the_card_of_its_questions(self):
+        a = self.put([waiting_decision(1), waiting_decision(2, reversible=False)], door=DOOR)
+        b = self.put([waiting_decision(1)], assumed=())
+        c = self.put([], stage="build")
+        none = self.put([], assumed=())
+        card = self.shown(a)["questionsAsk"]
+        self.assertEqual(card["headline"],
+                         "2 questions need your answer before this can be built")
+        self.assertEqual([(d["id"], d["clock"]) for d in card["open"]],
+                         [("Q1", False), ("Q2", False)])
+        self.assertIn('because of the word "invoice" in the name.', card["open"][1]["waits"])
+        [q] = self.shown(b)["questionsAsk"]["open"]
+        self.assertEqual((q["waits"], q["clock"]), (
+            "This waits for your answer. The factory chooses nothing by itself in this project. "
+            "Left to itself it would go with Option a at 2026-12-22 15:00 UTC.", True))
+        moved = self.put([waiting_decision(1)], stage="build")
+        self.assertEqual(self.shown(moved)["questionsAsk"]["headline"],
+                         "One question on this item is still open")
+        # Assumed and nothing asked, at any stage: the assumptions alone.
+        card = self.shown(c)["questionsAsk"]
+        self.assertEqual((card["headline"], card["open"], len(card["engineering"])), ("", [], 1))
+        self.assertNotIn("questionsAsk", self.shown(none))
+
+    def test_a_passed_deadline_says_what_the_factory_does_next(self):
+        self.set_mode("on")
+        a = self.put([waiting_decision(1)])
+        late = NOW + timedelta(days=3)
+
+        def waits():
+            return self.shown(a, late)["questionsAsk"]["open"][0]["waits"]
+        again = asks.waits("on-stopped", "Option a")
+        self.assertEqual(waits(), again)                        # switched off, as a new config is
+        cfg = store.load_config(self.path)
+        store.save_config(self.path, dict(cfg, enabled=True))
+        self.assertEqual(waits(), asks.waits("on-passed", "Option a"))
+        store.set_stop(self.path, "tab", NOW)
+        self.assertEqual(waits(), again)
+
+    def test_a_card_that_cannot_be_made_is_left_out(self):
+        a = self.put([waiting_decision(1)])
+        with mock.patch.object(asks, "decision_card", side_effect=TypeError("x")):
+            self.assertNotIn("questionsAsk", self.shown(a))
 
     def test_a_precedents_file_that_cannot_be_read_is_reported(self):
         self.precedent_file().parent.mkdir(parents=True, exist_ok=True)

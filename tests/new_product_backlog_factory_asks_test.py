@@ -1153,5 +1153,276 @@ class LinesTest(unittest.TestCase):
             self.assertEqual(asks.lines(ask), [])
 
 
+# ------------------------------------------------ the questions of an item ----
+
+FLAG = {"name": "publish", "matched": WHY}
+WAITS_SAID = {
+    "on": "If you do not answer by 2026-12-22 15:00 UTC, the factory goes with Keep it.",
+    "on-passed": "The time to answer has passed. The factory goes with Keep it the next time "
+                 "it runs.",
+    "on-stopped": "The time to answer has passed. The factory goes with Keep it once it is "
+                  "running again.",
+    "report": "This waits for your answer. The factory chooses nothing by itself in this "
+              "project. Left to itself it would go with Keep it at 2026-12-22 15:00 UTC.",
+    "report-passed": "This waits for your answer. The factory chooses nothing by itself in this "
+                     "project. Left to itself it would have gone with Keep it by now.",
+    "waits": "This waits for your answer. Nothing is chosen for you.",
+    "doubted": "An earlier answer of yours may fit here, but the factory is not sure it does. "
+               "This waits for your answer.",
+    "door": "This one waits for you, with no deadline: it was flagged as possibly hard to undo "
+            'because of the word "publish" in the notes.',
+    "door-stated": "This one waits for you, with no deadline: the factory judged that it may be "
+                   "hard to undo.",
+    "door-plain": "This one waits for you, with no deadline: it was flagged as possibly hard to "
+                  "undo.",
+}
+
+
+class WaitsTest(unittest.TestCase):
+    def said(self, key, label="Keep it", when="2026-12-22 15:00 UTC", door=FLAG):
+        return asks.waits(key, label, when, door)
+
+    def test_every_sentence_word_for_word(self):
+        self.assertEqual(set(asks.WAITS), set(WAITS_SAID))
+        for key, sentence in WAITS_SAID.items():
+            with self.subTest(key=key):
+                self.assertEqual(self.said(key), sentence)
+
+    def test_every_sentence_is_in_the_voice_and_within_its_limit(self):
+        # The longest label, and a cause far over the room it has.
+        for key in asks.WAITS:
+            for door in (FLAG, {"name": "deploy", "matched": "path " + "folder/" * 80 + "ci.yml"},
+                         {"name": "x", "matched": f"carried from {'n' * 300} by a merge: {WHY}"}):
+                with self.subTest(key=key, door=door["name"]):
+                    text = self.said(key, label="w" * core.LABEL_MAX, door=door)
+                    self.assertTrue(core.is_plain_line(text, asks.WAITS_MAX), (len(text), text))
+                    self.assertNotRegex(text, r"[{}]|\s\s|None")
+            self.assertEqual(factory_words(asks.WAITS[key]), [], key)
+
+    def test_a_flag_with_no_cause_on_record_names_none(self):
+        for door in (None, {}, {"name": "publish"}, {"name": "publish", "matched": "  "},
+                     {"matched": 5}, "publish"):
+            with self.subTest(door=door):
+                self.assertEqual(self.said("door", door=door), WAITS_SAID["door-plain"])
+
+    def test_what_cannot_be_said_whole_says_that_it_waits(self):
+        for key in (None, 5, [], {}, "nothing"):
+            self.assertEqual(self.said(key), WAITS_SAID["waits"])
+        self.assertEqual(self.said("on", label=""), WAITS_SAID["waits"])
+        self.assertEqual(self.said("report", when=""), WAITS_SAID["waits"])
+        # The sentences that hold no time need none.
+        self.assertEqual(self.said("on-passed", when=""), WAITS_SAID["on-passed"])
+
+    def test_values_of_every_wrong_kind_raise_nothing(self):
+        for key in asks.WAITS:
+            for value in WRONG:
+                with self.subTest(key=key, value=repr(value)):
+                    text = asks.waits(key, value, value, value)
+                    self.assertTrue(core.is_plain_line(text, asks.WAITS_MAX), text)
+
+
+def choice(key, label=None, leads=None) -> dict:
+    return {"key": key, "label": label or f"Option {key}", "leadsTo": leads or f"It does {key}."}
+
+
+def question(n=1, **over) -> dict:
+    """An open decision, as decisions.build stores one."""
+    return {"id": f"Q{n}", "question": f"Which format does export {n} use?",
+            "context": "The format decides what the reader can open.",
+            "options": [choice("b"), choice("a")], "recommended": "b", "reversible": True,
+            "door": None, "raisedAt": "2026-12-20T15:00:00Z", "raisedBy": "factory",
+            "deadline": "2026-12-22T15:00:00Z", **over}
+
+
+def assumed(n=1, **over) -> dict:
+    return {"question": f"Where does part {n} live?", "answer": f"In place {n}.",
+            "source": None, **over}
+
+
+def asked(decided=(), assumed_=()) -> dict:
+    return {"id": "BL-012", "name": "Export", "factory": {
+        "stage": "decide", "decisions": copy.deepcopy(list(decided)),
+        "assumptions": copy.deepcopy(list(assumed_))}}
+
+
+class DecisionCardTest(unittest.TestCase):
+    SAID = {"Q1": {"key": "on", "text": "It waits until noon.", "clock": True}}
+
+    def test_an_open_question(self):
+        card = asks.decision_card(asked([question(detail="`csv.writer` or `json.dump`?")]),
+                                  self.SAID)
+        self.assertEqual(card, {
+            "headline": "One question needs your answer before this can be built",
+            "open": [{"id": "Q1", "context": "The format decides what the reader can open.",
+                      "question": "Which format does export 1 use?",
+                      "options": [{"key": "b", "label": "Option b", "leadsTo": "It does b.",
+                                   "recommended": True},
+                                  {"key": "a", "label": "Option a", "leadsTo": "It does a.",
+                                   "recommended": False}],
+                      "waits": "It waits until noon.", "clock": True,
+                      "detail": "`csv.writer` or `json.dump`?"}],
+            "goes": "", "user": [], "engineering": []})
+
+    def test_a_question_nothing_is_said_of_has_no_reason_to_wait(self):
+        for said in ({}, None, [], {"Q1": None}, {"Q1": {"text": 5, "clock": 1}}):
+            with self.subTest(said=said):
+                [shown] = asks.decision_card(asked([question()]), said)["open"]
+                self.assertEqual((shown["waits"], shown["clock"], shown["detail"]),
+                                 ("", False, ""))
+
+    def test_the_headline_counts_the_open_ones_alone(self):
+        settled = question(3, answer={"option": "a", "by": "operator", "at": "x"})
+        card = asks.decision_card(asked([question(1), settled, question(2)]), {})
+        self.assertEqual(card["headline"],
+                         "2 questions need your answer before this can be built")
+        self.assertEqual([d["id"] for d in card["open"]], ["Q1", "Q2"])
+        self.assertIsNone(asks.decision_card(asked([settled]), {}))
+
+    def test_only_where_the_item_waits_does_the_headline_say_the_build_waits(self):
+        # Moved on by hand, an item is built with its question still open.
+        forms = {1: ("One question needs your answer before this can be built",
+                     "One question on this item is still open"),
+                 2: ("2 questions need your answer before this can be built",
+                     "2 questions on this item are still open")}
+        for count, (waiting, elsewhere) in forms.items():
+            item = asked([question(n + 1) for n in range(count)])
+            self.assertEqual(asks.decision_card(item, {})["headline"], waiting)
+            for stage in ("groom", "questions", "build", "merge", "parked"):
+                with self.subTest(count=count, stage=stage):
+                    item["factory"]["stage"] = stage
+                    self.assertEqual(asks.decision_card(item, {})["headline"], elsewhere)
+        for text in (*forms[1], *forms[2]):
+            self.assertTrue(core.is_plain_line(text, asks.CARD_LINE_MAX), text)
+            self.assertEqual(factory_words(text), [], text)
+
+    def test_a_row_with_no_readable_stage_claims_less(self):
+        item = asked([question()])
+        del item["factory"]["stage"]
+        self.assertEqual(asks.decision_card(item, {})["headline"],
+                         "One question on this item is still open")
+        for value in WRONG:
+            with self.subTest(stage=repr(value)):
+                item["factory"]["stage"] = value
+                self.assertEqual(asks.decision_card(item, {})["headline"],
+                                 "One question on this item is still open")
+
+    def test_the_assumptions_are_told_apart_by_who_would_notice(self):
+        card = asks.decision_card(asked((), [
+            assumed(1),                                                 # stored before 0.21.0
+            assumed(2, says="The export opens in a spreadsheet.", notice="user", detail="CSV."),
+            assumed(3, says="It is kept beside the report.", notice="engineering"),
+            assumed(4, notice="user"),                                  # nothing to say of it
+            assumed(5, says="It keeps the old name."),                  # nobody said who notices
+            assumed(6, question="Its name")]), {})
+        self.assertEqual((card["headline"], card["open"]), ("", []))
+        self.assertEqual(card["goes"],
+                         "The factory will go ahead on these unless you say otherwise")
+        self.assertEqual(card["user"], [{
+            "index": 1, "text": "The export opens in a spreadsheet.",
+            "question": "Where does part 2 live?", "answer": "In place 2.", "detail": "CSV."}])
+        self.assertEqual([(a["index"], a["text"]) for a in card["engineering"]], [
+            (0, "Where does part 1 live? In place 1."), (2, "It is kept beside the report."),
+            (3, "Where does part 4 live? In place 4."), (4, "It keeps the old name."),
+            (5, "Its name: In place 6.")])
+        self.assertEqual(card["engineering"][0], {
+            "index": 0, "text": "Where does part 1 live? In place 1.",
+            "question": "Where does part 1 live?", "answer": "In place 1.", "detail": ""})
+
+    def test_an_index_is_the_place_in_the_stored_list(self):
+        # A dispute names the assumption by it, so what is left out still counts.
+        card = asks.decision_card(asked((), [assumed(1), assumed(2)]), {})
+        self.assertEqual([a["index"] for a in card["engineering"]], [0, 1])
+        broken = asked()
+        broken["factory"]["assumptions"] = [None, {"question": 5}, assumed(3)]
+        self.assertEqual([a["index"] for a in
+                          asks.decision_card(broken, {})["engineering"]], [2])
+
+    def test_a_row_with_neither_has_no_card(self):
+        for item in (asked(), {"id": "BL-1"}, {"factory": None}, None, [], "x"):
+            self.assertIsNone(asks.decision_card(item, {}))
+
+    def test_a_damaged_row_raises_nothing(self):
+        for value in WRONG:
+            damaged = [
+                {"factory": value}, {"factory": {"decisions": value, "assumptions": value}},
+                asked([dict.fromkeys(question(), value)], [dict.fromkeys(assumed(), value)]),
+                asked([{"id": value, "question": "Which one?", "options": value,
+                        "recommended": value}],
+                      [{"question": "Where?", "answer": "Here.", "says": value, "notice": value,
+                        "detail": value}]),
+                asked([question(options=[{"key": value, "label": value, "leadsTo": value}])])]
+            for item in damaged:
+                for said in (value, {"Q1": value}):
+                    with self.subTest(item=str(item)[:70], said=str(said)[:20]):
+                        card = asks.decision_card(item, said)
+                        json.dumps(card)
+                        for full in (False, True):
+                            asks.decision_lines(card, full)
+
+
+class DecisionLinesTest(unittest.TestCase):
+    def card(self) -> dict:
+        return asks.decision_card(
+            asked([question(1, detail="`csv` or `json`?"), question(2)],
+                  [assumed(1, says="The page keeps its name.", notice="user", detail="`title`."),
+                   assumed(2, detail="`src/report.py`."), assumed(3)]),
+            {"Q1": {"text": "It waits.", "clock": False}})
+
+    FIRST = [["head", "2 questions need your answer before this can be built"],
+             ["context", "The format decides what the reader can open."],
+             ["question", "Which format does export 1 use?"],
+             ["option", "b) Option b  (recommended)"], ["leads", "It does b."],
+             ["option", "a) Option a"], ["leads", "It does a."],
+             ["waits", "It waits."]]
+    SECOND = [["context", "The format decides what the reader can open."],
+              ["question", "Which format does export 2 use?"],
+              ["option", "b) Option b  (recommended)"], ["leads", "It does b."],
+              ["option", "a) Option a"], ["leads", "It does a."]]
+
+    def test_the_card_in_order(self):
+        self.assertEqual(asks.decision_lines(self.card()), self.FIRST + self.SECOND + [
+            ["head", "The factory will go ahead on these unless you say otherwise"],
+            ["count", "What users will notice (1)"], ["says", "- The page keeps its name."],
+            ["count", "Engineering choices (2)"]])
+
+    def test_in_full_every_detail_and_every_engineering_choice(self):
+        self.assertEqual(asks.decision_lines(self.card(), full=True),
+                         self.FIRST + [["detail", "`csv` or `json`?"]] + self.SECOND + [
+            ["head", "The factory will go ahead on these unless you say otherwise"],
+            ["count", "What users will notice (1)"], ["says", "- The page keeps its name."],
+            ["detail", "`title`."],
+            ["count", "Engineering choices (2)"],
+            ["says", "- Where does part 2 live? In place 2."], ["detail", "`src/report.py`."],
+            ["says", "- Where does part 3 live? In place 3."]])
+
+    def test_a_section_with_nothing_in_it_has_no_line(self):
+        only = asks.decision_card(asked([question(1)]), {})
+        self.assertEqual([kind for kind, _ in asks.decision_lines(only)],
+                         ["head", "context", "question", "option", "leads", "option", "leads"])
+        only = asks.decision_card(asked((), [assumed(1)]), {})
+        self.assertEqual(asks.decision_lines(only), [
+            ["head", "The factory will go ahead on these unless you say otherwise"],
+            ["count", "Engineering choices (1)"]])
+
+    def test_the_fixed_words_are_in_the_voice(self):
+        for kind, text in asks.decision_lines(self.card(), full=True):
+            if kind in ("head", "count"):
+                self.assertEqual(factory_words(text), [], text)
+                self.assertTrue(core.is_plain_line(text, asks.CARD_LINE_MAX), text)
+
+    def test_a_card_of_a_wrong_shape_raises_nothing(self):
+        for value in WRONG:
+            for card in (value, dict.fromkeys(self.card(), value),
+                         dict(self.card(), open=[dict.fromkeys(self.card()["open"][0], value)],
+                              user=[{"text": value, "detail": value}], engineering=value)):
+                for full in (False, True):
+                    with self.subTest(card=repr(card)[:60], full=full):
+                        for pair in asks.decision_lines(card, full):
+                            self.assertTrue(isinstance(pair, list) and len(pair) == 2
+                                            and all(isinstance(t, str) for t in pair), pair)
+        for card in (None, [], "x", 5):
+            self.assertEqual(asks.decision_lines(card), [])
+
+
 if __name__ == "__main__":
     unittest.main()
