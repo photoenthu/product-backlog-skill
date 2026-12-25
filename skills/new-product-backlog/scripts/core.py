@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import unicodedata
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
@@ -33,9 +34,12 @@ CHECKS_FAILED_SCHEMA_VERSION = 7   # required once a pull request record's why h
                                    # checks-failed, a reason 0.18.0 and older do not know
 INSTRUCTIONS_SCHEMA_VERSION = 8    # required once a build record carries `instructions` or
                                    # a reviewed record `notPlain`, keys 0.18.1 does not know
+ASK_SCHEMA_VERSION = 9         # required once a reviewed record carries `ask`, a key 0.19.0
+                               # does not know
 SCHEMA_VERSIONS = (SCHEMA_VERSION, FACTORY_SCHEMA_VERSION, FRONT_HALF_SCHEMA_VERSION,
                    DECISIONS_SCHEMA_VERSION, EXECUTION_SCHEMA_VERSION, METHOD_SCHEMA_VERSION,
-                   CHECKS_FAILED_SCHEMA_VERSION, INSTRUCTIONS_SCHEMA_VERSION)
+                   CHECKS_FAILED_SCHEMA_VERSION, INSTRUCTIONS_SCHEMA_VERSION,
+                   ASK_SCHEMA_VERSION)
 STATUSES = ("new", "pending", "shipped", "discarded")
 PRIORITIES = ("critical", "high", "medium", "low")
 DEFAULT_STATUS = "new"
@@ -189,6 +193,23 @@ INSTRUCTION_CHARS_MAX = 4000   # the added lines of those files a review is show
 NOT_PLAIN_MAX = 10             # reviewed.notPlain
 NOT_PLAIN_TEXT_MAX = 200       # the line itself, as the review quotes it
 NOT_PLAIN_WHY_MAX = 300
+# What a review writes for the person who merges its pull request (0.20.0):
+# reviewed.ask, {changed, points, after}, each optional and at least one
+# there. factory_asks owns the words and keeps only what fits these limits;
+# nothing is cut to fit.
+ASK_CHANGED_MAX = 400          # ask.changed: what the change does
+ASK_TITLE_MAX = 140            # a point's title
+ASK_TEXT_MAX = 300             # a point's text
+ASK_AFTER_MAX = 200            # one line of ask.after: what is left to do after merging
+ASK_POINTS_MAX = 10
+ASK_OWN_MAX = 3                # points about `own`: what no concern covers
+ASK_AFTERS_MAX = 3
+ASK_LEVELS = ("look", "know")
+ASK_OWN = "own"
+# What a point may be about: the concerns the review is told of, its own
+# three outcomes, and `own` (factory_asks.GIVEN and OUTCOMES; a test ties them).
+ASK_ABOUT = ("door", "tests-changed", "size", "tried-to-push", "withheld", "instructions",
+             "unreviewed-end", "replayed", "escalated", "not-plain", "unfinished", ASK_OWN)
 
 
 class BacklogError(Exception):
@@ -978,10 +999,70 @@ def _validate_finding(finding, p: str) -> list[str]:
     return problems
 
 
+def is_plain_line(text, most: int) -> bool:
+    """Whether `text` is one plain line of 1 to `most` characters, blank not
+    counted as one: no control character or line break, no format character
+    but the two joiners real scripts need, no lone surrogate, no code fence.
+    What factory_stages.plain_line_problem accepts, written here because
+    core imports no factory module; a test keeps the two equal."""
+    if not (isinstance(text, str) and text.strip() and len(text) <= most) or "```" in text:
+        return False
+    return not any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp", "Cs")
+                   and c not in ("\u200c", "\u200d") for c in text)
+
+
+def _validate_point(point, p: str) -> list[str]:
+    """One point of a review's ask: what it is about, whether it needs a look
+    or is only good to know, a title, and a text a `look` must have."""
+    problems = _object_problems(point, p, ("about", "level", "title"), ("text",))
+    if problems:
+        return problems
+    if point["about"] not in ASK_ABOUT:
+        problems.append(f"{p}.about: must be one of {', '.join(ASK_ABOUT)}")
+    if point["level"] not in ASK_LEVELS:
+        problems.append(f"{p}.level: must be one of {', '.join(ASK_LEVELS)}")
+    for key, most in (("title", ASK_TITLE_MAX), ("text", ASK_TEXT_MAX)):
+        if key in point and not is_plain_line(point[key], most):
+            problems.append(f"{p}.{key}: must be a plain line of 1 to {most} characters")
+    if point["level"] == "look" and "text" not in point:
+        problems.append(f"{p}.text: is required when the level is look")
+    return problems
+
+
+def _validate_ask(ask, p: str) -> list[str]:
+    """What the review wrote for the person who merges: `changed`, `points`
+    and `after`, at least one of them. Strict: factory_asks.kept leaves out
+    what is not well-formed before the row is written."""
+    problems = _object_problems(ask, p, (), ("changed", "points", "after"))
+    if problems:
+        return problems
+    if not ask:
+        return [f"{p}: must have at least one of changed, points, after"]
+    if "changed" in ask and not is_plain_line(ask["changed"], ASK_CHANGED_MAX):
+        problems.append(f"{p}.changed: must be a plain line of 1 to {ASK_CHANGED_MAX} "
+                        "characters")
+    if "points" in ask:
+        q = f"{p}.points"
+        found = _some(ask["points"], q, ASK_POINTS_MAX, _validate_point)
+        if not found:
+            abouts = [point["about"] for point in ask["points"]]
+            named = [about for about in abouts if about != ASK_OWN]
+            if len(set(named)) != len(named):
+                found.append(f"{q}: must not hold two points about one concern")
+            if len(abouts) - len(named) > ASK_OWN_MAX:
+                found.append(f"{q}: must hold at most {ASK_OWN_MAX} points about {ASK_OWN}")
+        problems.extend(found)
+    if "after" in ask:
+        problems.extend(_some(ask["after"], f"{p}.after", ASK_AFTERS_MAX, lambda line, q: (
+            [] if is_plain_line(line, ASK_AFTER_MAX)
+            else [f"{q}: must be a plain line of 1 to {ASK_AFTER_MAX} characters"])))
+    return problems
+
+
 def _validate_reviewed(reviewed, p: str) -> list[str]:
     problems = _object_problems(reviewed, p, ("at", "run", "head", "verdict", "model"),
                                 ("reason", "acceptance", "findings", "withheld", "unfinished",
-                                 "notPlain"))
+                                 "notPlain", "ask"))
     if problems:
         return problems
     problems.extend(_strings(reviewed, p, ("at", "run", "model")))
@@ -1006,6 +1087,8 @@ def _validate_reviewed(reviewed, p: str) -> list[str]:
     if "notPlain" in reviewed:
         problems.extend(_some(reviewed["notPlain"], f"{p}.notPlain", NOT_PLAIN_MAX,
                               _not_plain_entry))
+    if "ask" in reviewed:
+        problems.extend(_validate_ask(reviewed["ask"], f"{p}.ask"))
     return problems
 
 
@@ -1134,6 +1217,15 @@ def _needs_version_8(factory) -> bool:
             or (isinstance(reviewed, dict) and "notPlain" in reviewed))
 
 
+def _needs_version_9(factory) -> bool:
+    """A factory object that only schema version 9 can hold: its reviewed
+    record carries `ask`. A plugin older than 0.20.0 does not know the key,
+    so it must be told the version is one it does not support, not that the
+    file is damaged."""
+    reviewed = factory.get("reviewed") if isinstance(factory, dict) else None
+    return isinstance(reviewed, dict) and "ask" in reviewed
+
+
 def validate(data: object) -> list[str]:
     """Return a list of human-readable problems. Empty list == valid.
 
@@ -1145,7 +1237,7 @@ def validate(data: object) -> list[str]:
         return ["top level: must be an object"]
     version = data.get("schemaVersion")
     if version not in SCHEMA_VERSIONS:
-        problems.append("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7 or 8")
+        problems.append("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8 or 9")
     items = data.get("items")
     if not isinstance(items, list):
         return problems + ["items: must be an array"]
@@ -1183,6 +1275,9 @@ def validate(data: object) -> list[str]:
             isinstance(it, dict) and _needs_version_8(it.get("factory")) for it in items):
         problems.append("schemaVersion: must be 8 when a build record has instructions or a "
                         "reviewed record has notPlain")
+    if version in SCHEMA_VERSIONS[:SCHEMA_VERSIONS.index(ASK_SCHEMA_VERSION)] and any(
+            isinstance(it, dict) and _needs_version_9(it.get("factory")) for it in items):
+        problems.append("schemaVersion: must be 9 when a reviewed record has ask")
     problems.extend(_validate_integrity(items))
     return problems
 
@@ -1357,10 +1452,11 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
     4 if it carries a decision record key or is at the stage screen, 5 if
     it carries an execution record key, 6 if its build record carries a key
     of the build method, its reviewed record `unfinished` or its rework record
-    `conflicts`, 7 if its pull request record's `why` holds checks-failed, or
-    8 if its build record carries `instructions` or its reviewed record
-    `notPlain`. A version is never lowered. Raises (leaving `data` untouched)
-    if the result would be invalid. Returns the item."""
+    `conflicts`, 7 if its pull request record's `why` holds checks-failed, 8
+    if its build record carries `instructions` or its reviewed record
+    `notPlain`, or 9 if its reviewed record carries `ask`. A version is never
+    lowered. Raises (leaving `data` untouched) if the result would be
+    invalid. Returns the item."""
     idx = _find_index(data, item_id)
     current = dict(data["items"][idx])
     version = data.get("schemaVersion", SCHEMA_VERSION)
@@ -1368,7 +1464,9 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
         current.pop("factory", None)
     else:
         current["factory"] = factory
-        if _needs_version_8(factory):
+        if _needs_version_9(factory):
+            wanted = ASK_SCHEMA_VERSION
+        elif _needs_version_8(factory):
             wanted = INSTRUCTIONS_SCHEMA_VERSION
         elif _needs_version_7(factory):
             wanted = CHECKS_FAILED_SCHEMA_VERSION

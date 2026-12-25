@@ -32,10 +32,10 @@ class FactoryRowTest(unittest.TestCase):
         self.assertEqual(core.validate({"schemaVersion": 2, "items": []}), [])
 
     def test_unknown_version_is_a_problem(self):
-        for version in (0, 9, "5", None):
+        for version in (0, 10, "5", None):
             problems = core.validate({"schemaVersion": version, "items": []})
-            self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7 or 8", problems)
-        for version in (3, 4, 5, 6, 7, 8):
+            self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8 or 9", problems)
+        for version in (3, 4, 5, 6, 7, 8, 9):
             self.assertEqual(core.validate({"schemaVersion": version, "items": []}), [])
 
     def test_a_factory_object_needs_version_2(self):
@@ -124,7 +124,7 @@ class FrontHalfRecordsTest(unittest.TestCase):
         self.assertEqual(core.TASK_TYPES, ("docs", "test", "chore", "bugfix", "feature",
                                            "refactor", "performance", "ui"))
         self.assertEqual(core.COMPLEXITIES, ("simple", "moderate", "complex"))
-        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7, 8))
+        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7, 8, 9))
         self.assertEqual(core.FRONT_HALF_SCHEMA_VERSION, 3)
         for k in core.FACTORY_RECORD_KEYS:
             self.assertIn(k, core.FACTORY_OPTIONAL)
@@ -862,7 +862,7 @@ class MethodRecordsTest(unittest.TestCase):
 
     def test_vocabulary_and_limits(self):
         self.assertEqual(core.METHOD_SCHEMA_VERSION, 6)
-        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7, 8))
+        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7, 8, 9))
         self.assertEqual(core.BUILD_METHODS, ("direct", "full"))
         self.assertEqual(core.BUILD_ROLES, ("explorer", "architect", "implementer", "reviewer"))
         self.assertEqual(core.SURFACE_KINDS,
@@ -1054,7 +1054,7 @@ class InstructionRecordsTest(unittest.TestCase):
 
     def test_the_version_and_the_limits(self):
         self.assertEqual(core.INSTRUCTIONS_SCHEMA_VERSION, 8)
-        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7, 8))
+        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7, 8, 9))
         self.assertEqual(core.CHECKS_FAILED_SCHEMA_VERSION, 7)      # 0.18.1's stays
         self.assertEqual((core.INSTRUCTION_FILES_MAX, core.INSTRUCTION_CHARS_MAX,
                           core.NOT_PLAIN_MAX, core.NOT_PLAIN_TEXT_MAX, core.NOT_PLAIN_WHY_MAX),
@@ -1200,12 +1200,149 @@ class InstructionRecordsTest(unittest.TestCase):
         # version it does not know: the version's sentence comes first, so
         # the operator reads "upgrade", not "damaged".
         data = self.set(build=dict(BUILD, instructions=INSTRUCTIONS))
-        data["schemaVersion"] = 9
+        data["schemaVersion"] = 10
         self.assertEqual(core.validate(data),
-                         ["schemaVersion: must be 1, 2, 3, 4, 5, 6, 7 or 8"])
+                         ["schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8 or 9"])
         with self.assertRaises(core.BacklogError) as caught:
             core.set_factory(data, "BL-001", dict(F))
-        self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7 or 8", str(caught.exception))
+        self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8 or 9", str(caught.exception))
+
+
+ASK = {"changed": "The history page has an Export button.",
+       "points": [{"about": "door", "level": "look", "title": "It changes a saved format.",
+                   "text": "Old files still open. Try one before you merge."},
+                  {"about": "size", "level": "know", "title": "It is a large change."},
+                  {"about": "own", "level": "know", "title": "The button is also on the phone.",
+                   "text": "Nobody asked for that."}],
+       "after": ["Tell the two users who asked for it."]}
+NEEDS_9 = "schemaVersion: must be 9 when a reviewed record has ask"
+
+
+class AskRecordTest(unittest.TestCase):
+    """reviewed.ask, what the review wrote for the person who merges, needs
+    schema version 9: a plugin older than 0.20.0 does not know the key, and
+    must report an unsupported version, not a damaged file."""
+    set = DecisionRecordsTest.set
+    refused = DecisionRecordsTest.refused
+
+    def said(self, ask):
+        return self.refused("reviewed", dict(REVIEWED, ask=ask))
+
+    def test_the_version_and_the_limits(self):
+        self.assertEqual(core.ASK_SCHEMA_VERSION, 9)
+        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7, 8, 9))
+        self.assertEqual(core.INSTRUCTIONS_SCHEMA_VERSION, 8)       # 0.19.0's stays
+        self.assertEqual((core.ASK_CHANGED_MAX, core.ASK_TITLE_MAX, core.ASK_TEXT_MAX,
+                          core.ASK_AFTER_MAX, core.ASK_POINTS_MAX, core.ASK_OWN_MAX,
+                          core.ASK_AFTERS_MAX), (400, 140, 300, 200, 10, 3, 3))
+        self.assertEqual(core.ASK_LEVELS, ("look", "know"))
+        self.assertEqual(core.ASK_OWN, "own")
+        self.assertEqual(core.ASK_ABOUT,
+                         ("door", "tests-changed", "size", "tried-to-push", "withheld",
+                          "instructions", "unreviewed-end", "replayed", "escalated",
+                          "not-plain", "unfinished", "own"))
+        self.assertNotIn("ask", core.FACTORY_RECORD_KEYS)   # not a record of its own
+
+    def test_an_ask_moves_the_file_to_version_9(self):
+        for ask in (ASK, *({key: value} for key, value in ASK.items())):
+            with self.subTest(keys=sorted(ask)):
+                data = self.set(reviewed=dict(REVIEWED, ask=ask))
+                self.assertEqual(data["schemaVersion"], 9)
+                self.assertEqual(core.validate(data), [])
+                for older in (1, 2, 3, 4, 5, 6, 7, 8):
+                    data["schemaVersion"] = older
+                    self.assertEqual(core.validate(data).count(NEEDS_9), 1, older)
+        # Beside everything the older versions ask for: 9, the highest.
+        data = self.set(build=dict(BUILD, instructions=INSTRUCTIONS, **METHOD),
+                        reviewed=dict(REVIEWED, notPlain=NOT_PLAIN, ask=ASK),
+                        pr=dict(PR, why=["checks-failed"]))
+        self.assertEqual(data["schemaVersion"], 9)
+        self.assertEqual(core.validate(data), [])
+
+    def test_without_an_ask_nothing_moves(self):
+        self.assertEqual(self.set(reviewed=dict(REVIEWED))["schemaVersion"], 5)
+        self.assertEqual(self.set(reviewed=dict(REVIEWED, notPlain=NOT_PLAIN))["schemaVersion"],
+                         8)
+
+    def test_a_version_is_never_lowered(self):
+        data = self.set(reviewed=dict(REVIEWED, ask=ASK))
+        core.set_factory(data, "BL-001", dict(F, reviewed=dict(REVIEWED)))
+        self.assertEqual(data["schemaVersion"], 9)
+        core.set_factory(data, "BL-001", None)
+        self.assertEqual(data["schemaVersion"], 9)
+        self.assertEqual(core.validate(data), [])
+
+    def test_the_older_versions_ask_for_what_they_asked_before(self):
+        edited = self.set(build=dict(BUILD, instructions=INSTRUCTIONS))     # needs 8, no more
+        for version, wanted in ((7, [NEEDS_8]), (8, []), (9, [])):
+            with self.subTest(needs=8, version=version):
+                edited["schemaVersion"] = version
+                self.assertEqual(core.validate(edited), wanted)
+        asked = self.set(reviewed=dict(REVIEWED, ask=ASK))                  # needs 9
+        for version, wanted in ((4, [NEEDS_5, NEEDS_9]), (5, [NEEDS_9]), (8, [NEEDS_9]),
+                                (9, [])):
+            with self.subTest(needs=9, version=version):
+                asked["schemaVersion"] = version
+                self.assertEqual(core.validate(asked), wanted)
+
+    def test_an_ask_beside_changes_is_accepted(self):
+        # The review stage stores none there; core does not tie the two (a row can be pulled).
+        self.assertEqual(REVIEWED["verdict"], "changes")
+        self.assertEqual(core.validate(self.set(reviewed=dict(REVIEWED, ask=ASK))), [])
+
+    def test_limits_are_inclusive(self):
+        points = [{"about": about, "level": "look", "title": "t" * 140, "text": "x" * 300}
+                  for about in core.ASK_ABOUT[:7] + ("own",) * 3]
+        most = {"changed": "c" * 400, "points": points, "after": ["a" * 200] * 3}
+        self.assertEqual(len(points), 10)
+        self.assertEqual(core.validate(self.set(reviewed=dict(REVIEWED, ask=most))), [])
+
+    def test_bad_asks_are_refused(self):
+        look, know, own = ASK["points"]
+        bad = [None, [], "x", {}, dict(ASK, extra=1),
+               {"changed": ""}, {"changed": "  "}, {"changed": "c" * 401}, {"changed": 5},
+               {"changed": "two\nlines"}, {"changed": "a\u202eb"}, {"changed": "a\ud800b"},
+               {"changed": "```"}, {"changed": None},
+               {"points": []}, {"points": {}}, {"points": ["x"]}, {"points": [look, look]},
+               {"points": [own] * 4}, {"points": [dict(look, extra=1)]},
+               {"points": [dict(look, about=a) for a in core.ASK_ABOUT[:8]] + [own] * 3},
+               {"points": [dict(look, about="mode")]}, {"points": [dict(look, about=["door"])]},
+               {"points": [dict(look, about="base-moved")]},
+               {"points": [dict(look, level="blocker")]}, {"points": [dict(look, level=None)]},
+               {"points": [dict(look, title="")]}, {"points": [dict(look, title="t" * 141)]},
+               {"points": [dict(look, text="")]}, {"points": [dict(look, text="x" * 301)]},
+               {"points": [{k: v for k, v in look.items() if k != "text"}]},
+               {"points": [{k: v for k, v in know.items() if k != "title"}]},
+               {"after": []}, {"after": "x"}, {"after": ["a"] * 4}, {"after": ["a" * 201]},
+               {"after": [""]}, {"after": [7]}]
+        for ask in bad:
+            with self.subTest(ask=repr(ask)[:70]):
+                text = self.said(ask)
+                self.assertIn("factory.reviewed.ask", text)
+                self.assertNotIn(NEEDS_9, text)     # refused for itself, at the version asked
+
+    def test_the_exact_sentences(self):
+        look, _know, own = ASK["points"]
+        self.assertIn("reviewed.ask: must have at least one of changed, points, after",
+                      self.said({}))
+        self.assertIn("reviewed.ask.changed: must be a plain line of 1 to 400 characters",
+                      self.said({"changed": "a\tb"}))
+        self.assertIn("reviewed.ask.points: must be a list of 1 to 10", self.said({"points": []}))
+        self.assertIn("reviewed.ask.points: must not hold two points about one concern",
+                      self.said({"points": [look, look]}))
+        self.assertIn("reviewed.ask.points: must hold at most 3 points about own",
+                      self.said({"points": [own] * 4}))
+        self.assertIn("reviewed.ask.points[0].text: is required when the level is look",
+                      self.said({"points": [{"about": "own", "level": "look", "title": "T."}]}))
+        self.assertIn("reviewed.ask.after[1]: must be a plain line of 1 to 200 characters",
+                      self.said({"after": ["a", ""]}))
+
+    def test_a_plain_line(self):
+        for good in ("a", "x" * 9, "caf\u00e9", "a\u200db", " a "):
+            self.assertTrue(core.is_plain_line(good, 9), repr(good))
+        for bad in ("", "   ", "x" * 10, "a\nb", "a\tb", "a\x1bb", "a\x85b", "a\u2028b",
+                    "a\u2029b", "a\ufeffb", "a\u202eb", "a\ud800b", "a```b", None, 5, ["a"]):
+            self.assertFalse(core.is_plain_line(bad, 9), repr(bad))
 
 
 if __name__ == "__main__":

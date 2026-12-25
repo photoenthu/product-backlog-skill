@@ -135,13 +135,38 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
                       "properties": {"file": filled(core.PATH_MAX),
                                      "text": filled(core.NOT_PLAIN_TEXT_MAX),
                                      "why": filled(core.NOT_PLAIN_WHY_MAX)}}})
-        self.assertEqual(SCHEMA["properties"]["schemaVersion"]["enum"][-1],
-                         core.INSTRUCTIONS_SCHEMA_VERSION)
+        self.assertIn(core.INSTRUCTIONS_SCHEMA_VERSION,
+                      SCHEMA["properties"]["schemaVersion"]["enum"])
         # Neither key is required, and neither is a record of its own.
         self.assertNotIn("instructions", props["build"]["required"])
         self.assertNotIn("notPlain", props["reviewed"]["required"])
         self.assertNotIn("instructions", props)
         self.assertNotIn("notPlain", props)
+
+    def test_the_ask_matches_core(self):
+        reviewed = ITEM["properties"]["factory"]["properties"]["reviewed"]
+        line = lambda most: {"type": "string", "minLength": 1, "maxLength": most}  # noqa: E731
+        self.assertEqual(reviewed["properties"]["ask"], {
+            "type": "object", "additionalProperties": False, "minProperties": 1,
+            "properties": {
+                "changed": line(core.ASK_CHANGED_MAX),
+                "points": {
+                    "type": "array", "minItems": 1, "maxItems": core.ASK_POINTS_MAX,
+                    "items": {
+                        "type": "object", "additionalProperties": False,
+                        "required": ["about", "level", "title"],
+                        "if": {"properties": {"level": {"const": "look"}}},
+                        "then": {"required": ["text"]},
+                        "properties": {
+                            "about": {"type": "string", "enum": list(core.ASK_ABOUT)},
+                            "level": {"type": "string", "enum": list(core.ASK_LEVELS)},
+                            "title": line(core.ASK_TITLE_MAX),
+                            "text": line(core.ASK_TEXT_MAX)}}},
+                "after": {"type": "array", "minItems": 1, "maxItems": core.ASK_AFTERS_MAX,
+                          "items": line(core.ASK_AFTER_MAX)}}})
+        self.assertNotIn("ask", reviewed["required"])
+        self.assertEqual(SCHEMA["properties"]["schemaVersion"]["enum"][-1],
+                         core.ASK_SCHEMA_VERSION)
 
     def test_decision_records_match_core(self):
         props = ITEM["properties"]["factory"]["properties"]
@@ -295,7 +320,7 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         self.assertEqual(set(reviewed["required"]), {"at", "run", "head", "verdict", "model"})
         self.assertEqual(set(reviewed["properties"]),
                          {"at", "run", "head", "verdict", "model", "reason", "acceptance",
-                          "findings", "withheld", "unfinished", "notPlain"})
+                          "findings", "withheld", "unfinished", "notPlain", "ask"})
         rp = reviewed["properties"]
         self.assertEqual(rp["head"], commit)
         self.assertEqual(rp["verdict"]["enum"], list(core.REVIEW_VERDICTS))
