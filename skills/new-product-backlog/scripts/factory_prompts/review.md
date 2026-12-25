@@ -148,6 +148,13 @@ This is how to write it, every text of it:
 
 {voice}
 
+The "Good" example above is a whole point, its title and its text together, never a title
+alone. As the two fields, a `title` of 140 characters at most and a `text` of 300 at most,
+it is:
+
+- `title`: It was flagged as possibly hard to undo only because the item's notes use the word "publish".
+- `text`: The finished change publishes nothing, so there is nothing to do here.
+
 This is what to write:
 
 1. `changed`: what is different now, in two or three sentences. No file name. When a
@@ -166,6 +173,11 @@ This is what to write:
 3. Then at most three points of your own, with `own` in `about`: what a person deciding
    would want to know and no other point says. Behaviour that goes beyond the brief is the
    usual one. With nothing of that kind, write none.
+
+   `points` holds ten at most. When there would be more, leave out your own points first,
+   and nothing else: a point about a concern code handed over is never left out for room.
+   If the others alone pass ten, write the first ten: those of `concerns` in their order,
+   then `escalated`, `unfinished`, `not-plain`.
 4. Give every point its `level`. `look`: the person must read, decide or do something
    before the change goes in. `know`: good to know, and nothing to do. Code shows some
    points as `look` whatever you say, so write these as `look`: `withheld`,
@@ -181,7 +193,10 @@ What each `key` of `concerns` means, and what its `facts` hold:
   `why` is what set it off: a word in the item, or a path. `inChange` is true when the
   finished change itself set it off. `instructionEdit` is true when the build edited the
   project's instruction files and the project no longer lets a build do that: `why` then
-  names those files, and the point is about that edit. When both are false, the item's own
+  names those files, and the point is about that edit. A `why` that starts
+  `carried from <id> by a merge:` means that item was merged into this one and brought the
+  flag with it: say it was carried over from that item, and do not say that this item's own
+  words or files set it off. Otherwise, when both are false, the item's own
   words or its likely files set it off, and the finished change did not: say so. `edited`
   then lists the project's instruction files the build changed, as this project lets it.
   When it names any, say that the change does edit them; when it is empty, say that the
@@ -190,14 +205,22 @@ What each `key` of `concerns` means, and what its `facts` hold:
   `files` the first five of them, `more` how many others there are. `baseTests` is `pass`
   when those tests, as they were before, still pass on the new code, `fail` when they do
   not, and null when they were not run.
-- `size`: the change is larger than this project lets the factory merge by itself.
-  `files`, `lines` and `binary` (files that are not text) are its size, null for a number
-  code does not have; `maxFiles` and `maxLines` are the project's two limits.
+- `size`: the factory may not merge this change by itself on account of its size. `files`,
+  `lines` and `binary` (files that are not text) are its size, null for a number code does
+  not have; `maxFiles` and `maxLines` are the project's two limits. Say only what is so:
+  - Over a limit (`files` above `maxFiles`, or `lines` above `maxLines`): it is a large
+    change. Give the two numbers, its files and its lines.
+  - With `binary` above 0 and the numbers within the limits: the change holds files that
+    cannot be read as text, an image for example. Say that, and do not call the change
+    large.
+  - With a number that is null and none over its limit: that number is not known. Say so,
+    and do not call the change large.
 - `tried-to-push`: the build tried to send its work out by itself and was stopped.
 - `withheld`: you were not shown the whole change. `what` says what was left out.
 - `instructions`: the build edited the project's instruction files. `files` holds each
   one's `file` and how many lines were `added` and `deleted`.
-- `unreviewed-end`: nobody inside the build read its last changes. You have read them now.
+- `unreviewed-end`: nobody inside the build read its last changes. You have read them now,
+  unless `withheld` is listed too.
 - `replayed`: this is an earlier build of the item, put onto a newer main without building
   again.
 
@@ -236,6 +259,6 @@ Return one JSON object, and nothing else, with these fields:
   something true of this change. It leaves out any other part, and a general sentence of
   its own stands there instead of yours. Nothing is cut to fit: a text over its limit is
   left out whole, so stay inside the limits.
-  What the last paragraph says of a check that fails is about the other fields.
+  A part of `ask` that is left out never makes your answer fail.
 
 {instructions}

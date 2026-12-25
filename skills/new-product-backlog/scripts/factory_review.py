@@ -208,10 +208,11 @@ REVIEW_SCHEMA = _object({
 """The review result, as the run's --json-schema. Every rule, and every rule
 a schema cannot say, is checked again in review_validate, but for `ask`:
 that is words for the operator. Its schema gives the shape and no limit,
-because the CLI is handed this schema and nobody has measured what it does
-with a result that breaks a limit: a sentence that is too long must never
-cost a paid review. The prompt says every limit, and factory_asks.kept
-bounds and filters what comes back."""
+because the CLI is handed this schema and its structured-output tool refuses
+a result that breaks a limit of it (measured on 2026-12-25, Claude Code
+2.1.327): the model tries again, and the run can end with no result. A
+sentence that is too long must never cost a paid review. The prompt says
+every limit, and factory_asks.kept bounds and filters what comes back."""
 
 ASK_ROOM = 4 * 1024
 """Bytes of the row's bound (core.FACTORY_MAX_BYTES) an ask must leave free

@@ -422,6 +422,14 @@ class PromptTest(unittest.TestCase):
         for name in ("key", "facts"):
             self.assertIn(f"`{name}`", self.text())
 
+    def test_the_size_entry_speaks_of_a_binary_file_and_of_an_unknown_number(self):
+        # The concern is raised in three cases, and a change is large in one.
+        said = " ".join(self.raw().split("- `size`: ")[1].split("- `tried-to-push`: ")[0].split())
+        for words in ("it is a large change", "cannot be read as text",
+                      "do not call the change large", "that number is not known"):
+            self.assertIn(words, said)
+        self.assertEqual(said.count("do not call the change large"), 2)
+
     def test_it_asks_for_an_ask_beside_a_pass_or_an_escalate_and_none_beside_changes(self):
         text = self.text()
         for words in ("With `pass` and `escalate` the change becomes a pull request",
@@ -459,11 +467,12 @@ class PromptTest(unittest.TestCase):
         self.assertIn(f"at most {own} points of your own", self.text())
 
     def test_the_schema_gives_the_ask_a_shape_and_no_limit(self):
-        """The CLI is given this schema, and what it does with a result that
-        breaks a limit is unmeasured: it may ask the model again, or end the
-        run with no result. A sentence that is too long must never cost a
-        review that was paid for. So the prompt says the limits, and
-        factory_asks.kept bounds and filters what comes back."""
+        """The CLI is given this schema, and its structured-output tool
+        refuses a result that breaks a limit of it (measured on 2026-12-25,
+        Claude Code 2.1.327): the model tries again, and the run can end with
+        no result. A sentence that is too long must never cost a review that
+        was paid for. So the prompt says the limits, and factory_asks.kept
+        bounds and filters what comes back."""
         ask = review.REVIEW_SCHEMA["properties"]["ask"]
         text = {"type": "string"}
         self.assertEqual(ask, {"type": "object", "properties": {

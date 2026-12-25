@@ -4,8 +4,8 @@ and what it is for. They do not know this factory, and they have not read the co
 - Use everyday words. Say what somebody can now do, or what is different for them.
 - Sort by what the reader must do. What needs them to read, decide or do something is one
   kind of point. What is only information is the other kind, and it asks nothing of them.
-- A point says three things, in one or two short sentences each: what the concern is, what
-  is already known about it, and what to do.
+- A point says three things: what the concern is, what is already known about it, and what
+  to do. All three together take a short headline and one or two sentences.
 - Never use the factory's own words: "one-way door", "door", "route", "hands-off", "gate",
   "hold", "triage", "groom", "screen", "stage", "class", or the name of a field or of a
   record. Say what the thing means: "it was flagged as possibly hard to undo", "you decide
