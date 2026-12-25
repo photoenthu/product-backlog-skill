@@ -737,8 +737,10 @@ auditor).
   `screenedAt` not before `stageSince`); `factory._staged` drops `confirmedAt`. Why: an
   item the operator put at decide by hand, or one confirmed in an earlier stay, was moved
   to `build` by the next tick. Such an item takes no deadline default either
-  (`_takes_defaults`), and `_staged` sets `deadline` to None on every open decision, so
-  Telegram, `factory decisions` and the tab, which read only `deadline`, say it waits.
+  (`_takes_defaults`), and `_staged` sets `deadline` to None on every open decision.
+  Telegram reads only `deadline`; `factory decisions` and the tab use
+  `decisions.waits_text`, which also reads the stage, `screenedAt` and the row's door, and
+  say it waits.
   Continue needs only `screenedAt` (`decisions.screened`); its refusal for an item never
   screened names `factory set-stage <path> <id> questions` (the path `shlex.quote`d), and
   the digest and the tab's `dxCount` do not list such an item as waiting for Continue.
@@ -1754,6 +1756,11 @@ auditor).
   decision names. It runs no door check on the item's text, because the status asks it on
   every refresh of the tab; `factory decisions` runs that check itself (`_decision_card`), as
   it did before. Never promise a default there that `_default_due` or `_takes_defaults` refuses.
+  Telegram says `door-plain` where the key is `door` (`factory_notify.decision_text`), so what
+  flagged a decision never leaves the computer: it is a matched word and where it was found,
+  or a path of the project. Never send `waits_text`'s text there without looking at its key.
+  An option's label loses the full stops at its end wherever a sentence puts its own after it
+  (`asks.bare_label`, and `dxDeadlineText` likewise).
   Stated limit: Telegram's `deadline_text` sees the decision and not the row, so after a merge
   gave an item a flag its message names the old deadline until the next tick closes the
   decision and replaces the message. No default is applied meanwhile.
@@ -1770,12 +1777,20 @@ auditor).
   window, waiting for budget, a launcher that is not ticking) is not in `ALERTS`: it depends on
   a clock and keeps its own line. A new standing state goes into `ALERTS`, not into a surface.
   A time in a sentence is in UTC and says so. `hold_facts` is how a hold becomes the facts of
-  its sentence. No surface shows the detail of a `limit`, `api-billing` or `overage` hold or the
-  `check` of a stage set aside any more (the state and the events hold them), and
-  `hold_summary` takes `cfg` only because its callers pass it. The digest has one short line
-  per parked item, not the sentence. A pause's clauses (`ALERT_CLAUSES`) say how to try again
+  its sentence. No alert's sentence shows the detail of a `limit`, `api-billing` or `overage`
+  hold (`factory resume`, the events and `--json` still do) or the `check` of a stage set
+  aside (the state and the events hold it), and `hold_summary` takes `cfg` only because its
+  callers pass it. The digest has one short line per parked item, not the sentence. A pause's clauses (`ALERT_CLAUSES`) say how to try again
   before how to leave an item or a job out. `main-behind` says "may be behind" when nothing
-  was counted (the record's `by` is None: another branch is checked out).
+  was counted (the record's `by` is None: another branch or a detached HEAD is checked out, a
+  fetch failed after a merge, or git could not count).
+- **`factory.status` reads the stop once** and takes `stopped`, `stoppedEverywhere` and the
+  cards' "once it is running again" from that one reading. Why: a stop set or cleared between
+  two readings gave the page "Stopped" with nothing under it, or "Idle" while stopped.
+- **What flagged a question is the server's line** (`flaggedBy` on each open question of
+  `questionsAsk`, from `asks.FLAGGED_BY`), under "Exact meaning" in the tab. The stored `door`
+  can be one of two texts that are no check's name (`decisions.STATED`, `decisions.UNNAMED`);
+  `factory_asks` holds them again, because it may not import that module, and a test ties them.
 - **A sentence that says a time has passed is never sent as true.** Such a line of the card
   carries `clock`, and the tab words it itself (`dxDeadlineText`) and again as time goes by;
   every other line is shown as sent. Why: the page stays open after the deadline.
@@ -1800,9 +1815,10 @@ auditor).
   The note the button "Look at it again" sends still starts "Groom again: ", because it is
   the next groom's input and not an operator's text. The three choices of a card and the Ready
   table's words are the same (a node test).
-- **What is measured and what is not.** Seen while building: the Decisions tab, review
-  cards (one whose item was shipped while the tab was open) and the health area in headless Chrome on a temporary project (closed parts, one kept
-  open over a redraw, a hostile `<img` shown as text), and the isolation test's walk, where a
+- **What is measured and what is not.** Seen in headless Chrome on a temporary project
+  (2026-12-25): the Decisions tab with open questions, both lists of assumptions and one closed
+  part opened, an ordinary review card, one for a repeat of an open item, and a stage set aside
+  in the health area. Seen while building: the isolation test's walk, where a
   fake groom's and a fake questions run's words, one bad part in each, reach the row, the
   brief, the cards and the build's input. Not measured: a real run writing them (how well it
   keeps to the voice, how much is dropped, whether `notice` is right), whether a plainer
@@ -1813,6 +1829,18 @@ auditor).
   split part that is empty outside a planted brief, or a suggestion equal to the row's text
   only once the factory's brief block is left out. Accept refuses the first three clearly and
   writes nothing; in the last the card says the item changed although Accept would go through.
+  Nor does it see a brief that names a file since gone (refused with the changes, accepted
+  without them), an explicit "The factory merges it" on a flagged item (refused), or an item
+  with no route on record ("no route to accept: choose one"). On a row edited by hand or
+  arrived with a pull: where the reason and the verdict disagree the card says there is nothing
+  to accept although `factory review --accept` can go through, and a `done` or `retire` card
+  whose `pending` record lost its status promises a close that does not happen. The last
+  fallback of a questions row that is full can be up to 240 bytes larger than the row 0.20.0
+  stored (each dropped `detail` that names a flag adds the flag to its entry); the flag is never
+  dropped to make it fit. The new texts stay on the row for the item's life, and room is kept
+  only when they are written (`DETAIL_ROOM`, `ASK_ROOM`). An assumed entry whose kept `detail`
+  names a flag word stays an assumption, while an entry whose `detail` was dropped and named one
+  becomes a question only the operator settles: both are intended, so do not "fix" one side.
 
 ## `gitsync.py`: commit by explicit path, only ever
 

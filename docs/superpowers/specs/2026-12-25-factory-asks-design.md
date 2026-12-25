@@ -970,7 +970,9 @@ These decide what the spec's Part 2 leaves open, and override it where they diff
     missed: {what}. Read those parts yourself before you {verb}." with the parts joined by
     "; ". A stored text is cut at 200 characters, so at that length the last name may be
     half a name: it is left out for "and others", or, when it is the only one, shown with
-    "...". A stored text in no known form, or cut before its names, is shown as it is.
+    "..." (without the comma, when the cut fell right after it). Parts that do not fit in the
+    point are said as "; and other parts", with no number, because a number there would be
+    read as files. A stored text in no known form, or cut before its names, is shown as it is.
 20. **A row that would not fit.** When the row with every `detail` would leave less than
     4 KiB free (`questions.DETAIL_ROOM`, for what the screen adds), `questions_next` stores
     it without the details, each read for a door word first. When that is not enough, every
@@ -1010,7 +1012,8 @@ These decide what the spec's Part 2 leaves open, and override it where they diff
     or switched off; once the time has passed it is `on-stopped`. `asks.waits` says the
     `waits` sentence for a key nobody knows and for a sentence whose option or time is
     missing.
-27. **Shapes the code needed.** `asks.card(item, plan=None, stale=None)`: `stale` is what
+27. **Shapes the code needed.** `asks.card(item, plan=None, stale=None, target=None)`: `target`
+    is a repeat's target (item 10 of Part 2's "Settled while building"), and `stale` is what
     `intake.stale` answered, because Accept refuses a split, or a new name or description,
     on an item that changed since. Beside its words it returns `offerAccept` and
     `removeOnly` (item 34). `asks.alert` and `asks.standing` take an optional last
@@ -1022,15 +1025,18 @@ These decide what the spec's Part 2 leaves open, and override it where they diff
     must keep 4 KiB free with it (`stages.ASK_ROOM`). Its parts are counted in `dropped`.
     Why: a groom that fits without the ask must not fail because of it.
 29. **What is no longer shown:** the stage a parked item was at, in Telegram's alert, when
-    its reason does not name it; the details of the `limit`, `api-billing` and `overage`
-    pauses; the `check` of a stage set aside. The state and the events still hold them.
+    its reason does not name it; the `check` of a stage set aside. The state and the events
+    still hold them. No alert's sentence shows the detail of a `limit`, `api-billing` or
+    `overage` pause (`factory resume`, the events and `--json` still do).
 30. **Parked items in the digest and in `factory status`.** The digest keeps one short line
     for each ("BL-015 Stuck: has stopped."), because its own alert told the reason.
     `factory status` prints no line for them, as today; `--json` has them in `alerts`.
 31. **The switch of the deadline sentences is one commit, the tab's.** `asks.WAITS` comes
     first, and `factory_notify.DEADLINE_TEXTS` becomes six of its sentences only
     together with the page's `dxDeadlineText`; `DOOR_END` goes in the same commit. Why: the
-    wording test ties the two sides.
+    wording test ties the two sides. For a flagged decision Telegram says the sentence of
+    `decisions.waits_text`, but `door-plain` where the key is `door` (item 11 of Part 2's
+    "Settled while building").
 32. **What `factory decisions` adds to the card.** It keeps its own door check: at `decide`
     a reversible decision of an item that has a door today gets the door sentence, which
     `waits_text` does not see from the item's text (the status asks it on every refresh of
@@ -1062,8 +1068,8 @@ These decide what the spec's Part 2 leaves open, and override it where they diff
     (over the changes, or "What the factory suggests" when no "If you accept" is shown), "How the factory rated it (0 to 2)", "Look at it
     again", "What should the factory look at this time? (1 to 500 characters)", "How it goes
     on", "Choose one", "Choose how it goes on first.", "(suggested)" and "Without the
-    suggested changes". On a decision: "Exact meaning" (the closed part) and "What flagged
-    it: <name>.". Under "Waiting on you" stands one line by the questions mode:
+    suggested changes". On a decision: "Exact meaning" (the closed part), with the server's
+    line on what flagged it (item 12 of Part 2's "Settled while building"). Under "Waiting on you" stands one line by the questions mode:
 
     | Mode | Line |
     |---|---|
@@ -1078,8 +1084,8 @@ These decide what the spec's Part 2 leaves open, and override it where they diff
       to undo (<cause>), so the factory will not merge it by itself.";
     - both stops at once: "Every factory on this computer is stopped too (by <who>). Resume
       ends both.";
-    - a set-aside stage not looked at lately: "Not checked since <time>.", or "Not checked
-      for a while.";
+    - a set-aside stage not looked at lately: "Not checked since <time>." (the time as the
+      server's sentences write one, "2026-12-21 10:00 UTC"), or "Not checked for a while.";
     - above the stopped items: "A stopped item still counts towards the number of items the
       factory takes on, until you send it back (with a note that says what to change) or
       remove it."
@@ -1095,6 +1101,17 @@ These decide what the spec's Part 2 leaves open, and override it where they diff
     replaces the message. An item that gained a flag through an edit of its text is in the
     same case, and there the tab names the old deadline too. No default is applied in
     between.
+    The last fallback of a questions row that is full can be up to 240 bytes larger than the
+    row 0.20.0 stored, since each dropped `detail` that names a flag adds the flag to its
+    entry; the flag is never dropped to make it fit.
+    The new texts stay on the row for the item's life, and room is kept only when they are
+    written (`DETAIL_ROOM`, `ASK_ROOM`).
+    An assumed entry whose kept `detail` names a flag word stays an assumption, while an entry
+    whose `detail` was dropped and named one becomes a question only the operator settles; both
+    are intended.
+    A page of this release served by an editor process started before it shows no
+    assumptions, an empty health area and no Accept: every editor is restarted when the
+    release arrives.
 
 ## Settled while building
 
@@ -1220,7 +1237,13 @@ These override the text above them.
    branch; a part of a split that is empty outside a planted brief. Accept refuses these
    clearly and writes nothing. And a suggested description that equals the item's text only
    once the factory's brief block is left out: on an item that changed since, the card then
-   says the changes cannot be made although Accept would go through. Why they stay: seeing
+   says the changes cannot be made although Accept would go through. Nor does the card see a
+   brief that names a file since gone (refused with the changes, accepted without), an
+   explicit "The factory merges it" on a flagged item (refused), or an item with no route on
+   record ("no route to accept: choose one"). On a row edited by hand or arrived with a pull:
+   where the reason and the verdict disagree, the card says there is nothing to accept although
+   the command line's accept can go through; and a `done` or `retire` card whose `pending`
+   record lost its status promises a close that does not happen. Why they stay: seeing
    them needs the whole backlog, git or another module, and the tab asks for the card on
    every refresh.
 5. **A pause's alert says how to try again before how to leave an item out.** For an item:
@@ -1233,8 +1256,9 @@ These override the text above them.
    login, the service), and the first text never said that `factory resume` alone tries
    again.
 6. **An alert does not claim what was not counted or recorded.** `main-behind` says "may be
-   behind" when nothing was counted, because another branch was checked out. An item that
-   stopped with nothing after the colon of its reason says "no reason was recorded".
+   behind" when nothing was counted: another branch or a detached HEAD was checked out, a
+   fetch failed after a merge, or git could not count. An item that stopped with nothing
+   after the colon of its reason says "no reason was recorded".
 7. **The alert for the plan's limit leaves out the pause's detail.** The detail is the names
    of the windows that were used up, such as `five_hour`, which mean nothing to a reader.
    `factory status --json` keeps it.
@@ -1255,3 +1279,30 @@ These override the text above them.
     nothing of its own list of items for a card. Why: that list is not loaded again by the
     30 second refresh, so a target added or shipped from the command line gave a false
     sentence and a wrong button.
+11. **Telegram says that a question was flagged as possibly hard to undo, never why.**
+    `factory_notify.decision_text` says the sentence of `door-plain` where the key of
+    `decisions.waits_text` is `door`; `door-stated` and `door-plain` are said as they are. The
+    tab and the command line keep the cause. Why: the cause is the check's own text, a matched
+    word and where it was found or a path of the project in full, and it has no place outside
+    the computer; the operator reads it at the desk. The question itself is sent, and it can
+    hold the same word.
+12. **What flagged a question is said by the server.** Each open question of
+    `asks.decision_card` has `flaggedBy`, a line or None, by the `door` stored on it
+    (`asks.FLAGGED_BY`), and the page prints it under "Exact meaning" as it is:
+
+    | Stored `door` | Line |
+    |---|---|
+    | "stated by the run" | No check flagged this. The factory itself judged that it may be hard to undo. |
+    | "a recorded door" | A check flagged this item, and its name was not kept. |
+    | any other | The check that flagged it is called {door}. |
+    | none | (no line) |
+
+    The stored values do not change. Why: the page printed them, and the first two hold words
+    the voice rules out.
+13. **An option's label loses the full stops at its end** where a sentence puts its own after
+    it: in the sentences of `asks.WAITS`, in the page's `dxDeadlineText`, and in Telegram's
+    deadline sentence and option lines. The label shown as an option's own text is unchanged.
+    Why: "the factory goes with Keep it.." had two.
+14. **A card says "Merges into ..." only where nothing on it refuses the Accept.** A flag that
+    cannot be passed on, which only the plan refuses, leaves the line. Why: it stood under
+    "There is nothing to accept".
