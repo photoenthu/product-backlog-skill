@@ -569,6 +569,55 @@ def _fill(template, most, mark=None, fit=None, **marks) -> str:
     return template.format(**marks).replace(CUT + ".", CUT)
 
 
+WITHHELD_WORDS = (
+    (r"binary: (?P<n>\d+) file\(s\) git counts as binary, not shown: (?P<names>.+)",
+     "{n} that cannot be read as text ({names})"),
+    (r"cut: (?P<n>\d+) file\(s\) with lines cut at \d+ characters: (?P<names>.+)",
+     "the ends of very long lines in {names}"),
+    (r"left out: (?P<n>\d+) file\(s\) whose diff did not fit in the budget: (?P<names>.+)",
+     "all of {names}: the change was too large to show whole"),
+    (r"left out: (?P<n>\d+) file\(s\) git took longer than its time limit on: (?P<names>.+)",
+     "all of {names}: {they} took too long to prepare"),
+    (r"left out: (?P<n>\d+) file\(s\) not diffed within \d+ seconds: (?P<names>.+)",
+     "all of {names}: {they} took too long to prepare"),
+    (r"left out: (?P<n>\d+) file\(s\) whose name git cannot be given: (?P<names>.+)",
+     "{n} whose {name} could not be read"),
+    (r"left out: (?P<n>\d+) file\(s\) git gave no diff for that shows the change: "
+     r"(?P<names>.+)",
+     "all of {names}: {their} change could not be shown"),
+    (r"not listed: (?P<n>\d+) more changed file\(s\), neither listed nor shown",
+     "{more} that {are} not even listed"),
+)
+"""What a review was not shown, said to a person: each form
+factory_review.change_view writes (a test there runs every one of them
+through here), and its everyday words. The stored texts are for the
+reviewer's log and stay as they are on the row; only the pull request's own
+point says these."""
+
+
+def withheld_words(text) -> str:
+    """One stored text of reviewed.withheld in everyday words; a text of no
+    known form as it is, on one line. The count is the stored one. A stored
+    text is cut at core.WITHHELD_TEXT_MAX (and one_line drops a space the
+    cut left at its end), so at that length the last name may be half a
+    name: it is left out for "and others" or, alone, shown with CUT. Never
+    raises."""
+    said = store.one_line(text, core.WITHHELD_TEXT_MAX)
+    for form, words in WITHHELD_WORDS:
+        found = re.fullmatch(form, said)
+        if not found:
+            continue
+        count, one = int(found["n"]), int(found["n"]) == 1
+        names = found.groupdict().get("names") or ""
+        if len(said) >= core.WITHHELD_TEXT_MAX - 1:
+            whole = names.rpartition(", ")[0]
+            names = f"{whole} and others" if whole else names.rstrip(".") + CUT
+        return words.format(n=_count(count, "file"), more=_count(count, "more file"), names=names,
+                            they="it" if one else "they", their="its" if one else "their",
+                            name="name" if one else "names", are="is" if one else "are")
+    return said
+
+
 def _sentence(key, facts) -> tuple:
     """(the name of the entry in SENTENCES that says this concern, the marks
     that are short, the one that can be long, how it is fitted), or None for
@@ -589,7 +638,10 @@ def _sentence(key, facts) -> tuple:
         return ("checks-failed, several", {}, "names",
                 lambda room: _listed(names, room, whole("more")))
     if key == "withheld":
-        what = [said.rstrip(".") for said in _lines(facts.get("what"), core.WITHHELD_TEXT_MAX)]
+        what = [withheld_words(stored) for stored in _lines(facts.get("what"),
+                                                            core.WITHHELD_TEXT_MAX)]
+        # The sentence has its own full stop; a text that was cut keeps its mark.
+        what = [said if said.endswith(CUT) else said.rstrip(".") for said in what]
         return ("withheld", {}, "what",
                 lambda room: _listed(what, room, between="; ") or "parts of it")
     if key == "escalated":

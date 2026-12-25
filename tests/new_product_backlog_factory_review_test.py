@@ -1853,6 +1853,37 @@ class WithheldTest(Project):
         self.assertLessEqual(len(patch), review.DIFF_BUDGET)
         self.assertIn(review.MARK + "5 more", patch)
 
+    def test_every_text_it_writes_has_everyday_words(self):
+        # factory_asks says these to the operator, by the form they have here.
+        files = {f"{name}.txt": "x\n" for name in "bcdefgh"}
+        files["a.bin"] = "\x00"
+        self.make_branch(files, remove=())
+        answers = {"b.txt": ("+x\n", True), "c.txt": (None, False), "e.txt": ("", False),
+                   "d.txt": fgit.GitError("timeout", "too slow"), "f.txt": ValueError("a name")}
+
+        def diff_file(root, base, head, paths, *args):
+            found = answers[paths[-1]]
+            if isinstance(found, Exception):
+                raise found
+            return found
+
+        # Read once for the deadline and once for each file that is not binary.
+        clock = mock.Mock(side_effect=[0.0] * 6 + [review.DIFF_SECONDS + 1.0])
+        with mock.patch.object(fgit, "diff_file", diff_file), \
+                mock.patch.object(review, "_shown_whole", lambda text, *args: bool(text)), \
+                mock.patch.object(review, "FILES_MAX", 7):
+            stored = review.change_view(self.root, self.base, self.head, clock=clock)["withheld"]
+        self.assertEqual([asks.withheld_words(text) for text in stored], [
+            "1 file that cannot be read as text (a.bin)",
+            "the ends of very long lines in b.txt",
+            "all of c.txt: the change was too large to show whole",
+            "all of d.txt: it took too long to prepare",
+            "all of g.txt: it took too long to prepare",
+            "1 file whose name could not be read",
+            "all of e.txt: its change could not be shown",
+            "1 more file that is not even listed"])
+        self.assertEqual(len(stored), len(asks.WITHHELD_WORDS))
+
     def test_control_and_format_characters_from_git_are_cleaned(self):
         self.make_branch({"src/thing.py": "A = '\x1b[2J'\nB = 'a‮b'\n"}, remove=())
         _payload, patch, _answer = self.run_review()

@@ -350,10 +350,12 @@ SAID = [
      "Do not merge it as it is."),
     ("review", "review", {}, "look", "This version of the change has no passing review.",
      "Do not merge it as it is."),
-    ("withheld", "withheld", {"what": ["binary: 1 file(s): a.png", "cut: 1 file(s): b.csv"]},
+    ("withheld", "withheld", {"what": [
+        "binary: 1 file(s) git counts as binary, not shown: a.png",
+        "cut: 1 file(s) with lines cut at 2000 characters: b.csv"]},
      "look", "The reviewer was not shown the whole change.",
-     "What it missed: binary: 1 file(s): a.png; cut: 1 file(s): b.csv. Read those parts "
-     "yourself before you {verb}."),
+     "What it missed: 1 file that cannot be read as text (a.png); the ends of very long lines in "
+     "b.csv. Read those parts yourself before you {verb}."),
     ("escalated", "escalated", {"reason": "It changes who can see a report."}, "look",
      "The reviewer asked for a person to decide.", "It changes who can see a report."),
     ("escalated, no reason", "escalated", {"reason": ""}, "look",
@@ -1706,6 +1708,82 @@ class CardTest(unittest.TestCase):
                                 self.sound(text)
                             if found["accept"] is not None:
                                 self.sound(found["accept"])
+
+
+class WithheldWordsTest(unittest.TestCase):
+    """The stored texts themselves come from factory_review.change_view: a
+    test beside it runs every form it writes through withheld_words."""
+    FORMS = (
+        ("binary: {} file(s) git counts as binary, not shown: {}",
+         "1 file that cannot be read as text (a.py)",
+         "2 files that cannot be read as text (a.py, b.py)"),
+        ("cut: {} file(s) with lines cut at 2000 characters: {}",
+         "the ends of very long lines in a.py", "the ends of very long lines in a.py, b.py"),
+        ("left out: {} file(s) whose diff did not fit in the budget: {}",
+         "all of a.py: the change was too large to show whole",
+         "all of a.py, b.py: the change was too large to show whole"),
+        ("left out: {} file(s) git took longer than its time limit on: {}",
+         "all of a.py: it took too long to prepare",
+         "all of a.py, b.py: they took too long to prepare"),
+        ("left out: {} file(s) not diffed within 600 seconds: {}",
+         "all of a.py: it took too long to prepare",
+         "all of a.py, b.py: they took too long to prepare"),
+        ("left out: {} file(s) whose name git cannot be given: {}",
+         "1 file whose name could not be read", "2 files whose names could not be read"),
+        ("left out: {} file(s) git gave no diff for that shows the change: {}",
+         "all of a.py: its change could not be shown",
+         "all of a.py, b.py: their change could not be shown"),
+    )
+
+    def test_each_form_for_one_file_and_for_several(self):
+        self.assertEqual(len(self.FORMS) + 1, len(asks.WITHHELD_WORDS))
+        for form, one, two in self.FORMS:
+            with self.subTest(form=form):
+                self.assertEqual(asks.withheld_words(form.format(1, "a.py")), one)
+                self.assertEqual(asks.withheld_words(form.format(2, "a.py, b.py")), two)
+                self.assertEqual(factory_words(one + " " + two), [])
+        rest = "not listed: {} more changed file(s), neither listed nor shown"
+        self.assertEqual(asks.withheld_words(rest.format(1)), "1 more file that is not even listed")
+        self.assertEqual(asks.withheld_words(rest.format(5)),
+                         "5 more files that are not even listed")
+
+    def test_a_text_cut_when_it_was_stored_names_only_whole_names(self):
+        most = core.WITHHELD_TEXT_MAX
+        form = "left out: 9 file(s) whose diff did not fit in the budget: "
+        room = most - len(form)
+        whole = form + "a" * (room - 5) + ", b.p"       # exactly at the limit
+        self.assertEqual(len(whole), most)
+        end = ": the change was too large to show whole"
+        self.assertEqual(asks.withheld_words(whole),
+                         "all of " + "a" * (room - 5) + " and others" + end)
+        # The cut fell on the space between two names: the last one is left out too.
+        between = (form + "a.py, " + "b" * (room - 8) + ", c.py")[:most]
+        self.assertTrue(between.endswith(", "))
+        self.assertEqual(asks.withheld_words(between), "all of a.py and others" + end)
+        # One name alone that did not fit is shown as far as it goes.
+        self.assertEqual(asks.withheld_words((form + "a" * 500)[:most]),
+                         "all of " + "a" * room + "..." + end)
+        # Two under the limit nothing was cut.
+        self.assertEqual(asks.withheld_words(form + "a" * (room - 7) + ", b.p"),
+                         "all of " + "a" * (room - 7) + ", b.p" + end)
+
+    def test_a_text_of_no_known_form_is_shown_as_it_is(self):
+        for text in ("binary: 1 file(s): a.png", "binary: 2 file(s) git counts as binary, not sho",
+                     "a.png", ""):
+            self.assertEqual(asks.withheld_words(text), text)
+        self.assertEqual(asks.withheld_words("two\nlines\x1b[2J"), "two lines [2J")
+        for value in WRONG:
+            self.assertIsInstance(asks.withheld_words(value), str)
+
+    def test_the_point_lists_them_and_the_facts_stay_as_stored(self):
+        stored = [self.FORMS[2][0].format(1, "a.py"), self.FORMS[1][0].format(1, "b.csv")]
+        item = row(reviewed={"withheld": stored})
+        found = [c for c in asks.concerns(item, config()) if c["key"] == "withheld"]
+        self.assertEqual(found[0]["facts"], {"what": stored})
+        self.assertEqual(asks.ready("withheld", found[0]["facts"], "merge")["text"],
+                         "What it missed: all of a.py: the change was too large to show whole; "
+                         "the ends of very long lines in b.csv. Read those parts yourself before "
+                         "you merge.")
 
 
 # ---------------------------------------------------------------- the alerts ----
