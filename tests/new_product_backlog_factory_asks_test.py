@@ -1,0 +1,482 @@
+"""factory_asks: the concerns of a pull request, the ready-made sentences,
+what is kept of the ask a review wrote, and the ask as it is shown."""
+import copy
+import os
+import re
+import sys
+import unittest
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
+
+import core  # noqa: E402
+import factory_asks as asks  # noqa: E402
+import factory_merge as merge  # noqa: E402  (only to hold a repeated rule equal)
+import factory_store as store  # noqa: E402
+
+HEAD = "a" * 40
+WHY = 'word "publish" in the notes'
+EDIT = {"file": "CLAUDE.md", "added": 3, "deleted": 1}
+# Values of every wrong kind: a row can arrive with a pull, edited by hand.
+WRONG = (None, True, 0, -1, 2.5, "text", "\ud800", [], {}, [None], [[]], [{}], ["\ud800", 7],
+         [{"file": 5}], {"x": 1}, [{"about": []}], {"changed": [], "points": 5, "after": {}})
+
+
+def config(instructions="notes", **limits) -> dict:
+    cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+    cfg["stages"]["build"]["instructions"] = instructions
+    cfg["merge"].update(limits)
+    return cfg
+
+
+def row(build=None, reviewed=None, triage=None, verify=None, pr=None, **more) -> dict:
+    """An item at merge whose records raise no concern, changed by what each
+    argument holds (a value of None removes the key)."""
+    records = {
+        "build": {"outcome": "built", "head": HEAD, "files": 3, "lines": 40, "binary": 0,
+                  "summary": "Added an Export button.", "door": None, "testsChanged": [],
+                  "triedToPush": False, "method": "direct"},
+        "triage": {"route": "hands-off", "door": None},
+        "verify": {"head": HEAD, "passed": True},
+        "reviewed": {"head": HEAD, "verdict": "pass", "reason": "It does what was asked."},
+        "pr": {"state": "open", "who": "operator", "why": ["mode"]}}
+    for key, change in (("build", build), ("triage", triage), ("verify", verify),
+                        ("reviewed", reviewed), ("pr", pr)):
+        records[key].update(change or {})
+        records[key] = {k: v for k, v in records[key].items()
+                        if v is not None or k == "door"}
+    return {"id": "BL-012", "name": "Export", "factory": {"stage": "merge", **records, **more}}
+
+
+def keys(found) -> list:
+    return [entry["key"] for entry in found]
+
+
+def facts(item, key, cfg=None, **kw):
+    """The facts of one concern in force, or None."""
+    return next((c["facts"] for c in asks.concerns(item, cfg or config(), **kw)
+                 if c["key"] == key), None)
+
+
+class VocabularyTest(unittest.TestCase):
+    def test_the_tuples(self):
+        self.assertEqual(asks.GIVEN + asks.OUTCOMES + (core.ASK_OWN,), core.ASK_ABOUT)
+        self.assertEqual(asks.LATE, tuple(r for r in core.PR_REASONS if r in asks.LATE))
+        self.assertEqual(asks.SETTINGS, ("mode", "route", "class"))
+        # Every reason a pull request can carry is said somewhere.
+        self.assertEqual(set(core.PR_REASONS),
+                         set(asks.LATE) | set(asks.SETTINGS)
+                         | {"door", "tests-changed", "size", "tried-to-push", "escalated"})
+        self.assertEqual((asks.CHECKS_SHOWN, asks.CHECK_SHOWN),
+                         (merge.FAILED_SHOWN, merge.FAILED_NAME_SHOWN))
+
+    def test_the_module_imports_no_other_factory_module(self):
+        text = (SCRIPTS / "factory_asks.py").read_text(encoding="utf-8")
+        found = re.findall(r"^\s*(?:import|from) (\w+)", text, re.M)
+        self.assertEqual(set(found), {"__future__", "re", "core", "factory_store"})
+
+
+class ConcernsTest(unittest.TestCase):
+    def test_a_quiet_row_has_none(self):
+        self.assertEqual(asks.concerns(row(), config()), [])
+
+    def test_all_of_them_in_order(self):
+        item = row(build={"door": {"name": "deploy", "matched": "path ci.yml"},
+                          "testsChanged": ["tests/a_test.py"], "files": 11, "triedToPush": True,
+                          "instructions": [EDIT], "method": "full", "reviewedLast": False,
+                          "replayed": True},
+                   reviewed={"withheld": ["binary: 1 file(s)"]})
+        self.assertEqual(keys(asks.concerns(item, config("edit"))), list(asks.GIVEN))
+
+    def test_the_door_of_the_triage_record(self):
+        item = row(triage={"door": {"name": "deploy", "matched": WHY}})
+        self.assertEqual(facts(item, "door"), {"name": "deploy", "why": WHY, "inChange": False,
+                                               "instructionEdit": False})
+
+    def test_the_door_of_the_finished_change_is_read_first(self):
+        item = row(triage={"door": {"name": "deploy", "matched": WHY}},
+                   build={"door": {"name": "schema", "matched": "path db/a.sql"},
+                          "instructions": [EDIT]})
+        self.assertEqual(facts(item, "door"), {"name": "schema", "why": "path db/a.sql",
+                                               "inChange": True, "instructionEdit": False})
+
+    def test_an_instruction_edit_counts_as_the_door_only_in_notes(self):
+        item = row(build={"instructions": [EDIT, dict(EDIT, file="docs/AGENTS.md")]})
+        self.assertEqual(facts(item, "door"),
+                         {"name": "", "why": "CLAUDE.md, docs/AGENTS.md", "inChange": False,
+                          "instructionEdit": True})
+        self.assertIsNone(facts(item, "instructions"))
+        self.assertIsNone(facts(item, "door", config("edit")))
+        self.assertEqual(facts(item, "instructions", config("edit"))["files"],
+                         [EDIT, dict(EDIT, file="docs/AGENTS.md")])
+        # Beside a flag from the triage it still stands: only the edit must be looked at.
+        both = row(build={"instructions": [EDIT]},
+                   triage={"door": {"name": "deploy", "matched": WHY}})
+        self.assertIs(facts(both, "door")["instructionEdit"], True)
+
+    def test_a_door_with_no_reason(self):
+        self.assertEqual(facts(row(triage={"door": {"name": "deploy", "matched": 5}}),
+                               "door")["why"], "")
+
+    def test_changed_tests(self):
+        five = [f"tests/{n}_test.py" for n in range(5)]
+        item = row(build={"testsChanged": five}, verify={"baseTests": "pass"})
+        self.assertEqual(facts(item, "tests-changed"),
+                         {"files": five, "more": 0, "count": 5, "baseTests": "pass"})
+        item = row(build={"testsChanged": five + ["tests/x_test.py"]},
+                   verify={"baseTests": "fail"})
+        self.assertEqual(facts(item, "tests-changed"),
+                         {"files": five, "more": 1, "count": 6, "baseTests": "fail"})
+        self.assertIsNone(facts(row(build={"testsChanged": five}), "tests-changed")["baseTests"])
+
+    def test_the_size_at_its_limits_and_one_past(self):
+        cfg = config(maxFiles=10, maxLines=300)
+        self.assertIsNone(facts(row(build={"files": 10, "lines": 300}), "size", cfg))
+        self.assertEqual(facts(row(build={"files": 11, "lines": 300}), "size", cfg),
+                         {"files": 11, "lines": 300, "binary": 0, "maxFiles": 10,
+                          "maxLines": 300})
+        for change in ({"lines": 301}, {"binary": 1}, {"binary": None}, {"files": None},
+                       {"lines": True}, {"binary": False}, {"lines": -1}, {"files": "3"}):
+            with self.subTest(change=change):
+                item = row(build=change)
+                self.assertIsNotNone(facts(item, "size", cfg))
+                self.assertIn("size", merge.gates(item, cfg))
+        self.assertIsNone(facts(row(build={"files": None}), "size", cfg)["files"])
+
+    def test_the_flags_of_the_build(self):
+        self.assertEqual(facts(row(build={"triedToPush": True}), "tried-to-push"), {})
+        self.assertEqual(facts(row(build={"triedToPush": None}), "tried-to-push"), {})
+        self.assertEqual(facts(row(build={"replayed": True}), "replayed"), {})
+        self.assertIsNone(facts(row(build={"replayed": False}), "replayed"))
+        full = {"method": "full", "reviewedLast": False}
+        self.assertEqual(facts(row(build=full), "unreviewed-end"), {})
+        for quiet in (dict(full, reviewedLast=True), dict(full, method="direct"),
+                      {"method": "full"}):
+            self.assertIsNone(facts(row(build=quiet), "unreviewed-end"))
+
+    def test_what_the_reviewer_was_not_shown(self):
+        item = row(reviewed={"withheld": ["from the row"]})
+        self.assertEqual(facts(item, "withheld"), {"what": ["from the row"]})
+        self.assertEqual(facts(item, "withheld", withheld=["from the caller"]),
+                         {"what": ["from the caller"]})
+        self.assertIsNone(facts(item, "withheld", withheld=[]))
+        most = [str(n) for n in range(core.WITHHELD_MAX + 1)]
+        self.assertEqual(facts(row(), "withheld", withheld=most)["what"], most[:-1])
+
+    def test_the_outcomes_of_a_review(self):
+        self.assertEqual(asks.outcomes({"verdict": "pass", "notPlain": [], "unfinished": []}), [])
+        self.assertEqual(asks.outcomes({"unfinished": ["x"], "notPlain": [{}],
+                                        "verdict": "escalate"}), list(asks.OUTCOMES))
+        for value in WRONG:
+            self.assertEqual(asks.outcomes(value), [])
+
+    def test_the_late_ones_in_their_order(self):
+        self.assertEqual(asks.late({"why": list(reversed(core.PR_REASONS))}), list(asks.LATE))
+        self.assertEqual(asks.late({"why": ["mode", "door", "size"]}), [])
+        for value in WRONG:
+            self.assertEqual(asks.late(value), [])
+            self.assertEqual(asks.late({"why": value}), [])
+
+    def test_what_always_needs_a_look(self):
+        for key in asks.LATE + asks.OUTCOMES + ("withheld", "tried-to-push"):
+            self.assertIs(asks.always_look(key, {}), True, key)
+        for key in ("size", "instructions", "unreviewed-end", "replayed", "own", "mode"):
+            self.assertIs(asks.always_look(key, {}), False, key)
+        self.assertIs(asks.always_look("door", {"inChange": True}), True)
+        self.assertIs(asks.always_look("door", {"instructionEdit": True}), True)
+        self.assertIs(asks.always_look("door", {"inChange": False}), False)
+        self.assertIs(asks.always_look("tests-changed", {"baseTests": "pass"}), False)
+        self.assertIs(asks.always_look("tests-changed", {"baseTests": "fail"}), True)
+        self.assertIs(asks.always_look("tests-changed", {"baseTests": None}), True)
+
+    def test_rows_of_wrong_shapes_raise_nothing(self):
+        for value in WRONG:
+            items = [value, {"factory": value}]
+            for record in ("build", "reviewed", "triage", "verify", "pr"):
+                items.append({"factory": {record: value}})
+                for key in ("door", "testsChanged", "files", "lines", "binary", "triedToPush",
+                            "instructions", "method", "reviewedLast", "withheld", "notPlain",
+                            "unfinished", "reason", "verdict", "baseTests", "head", "seen", "why"):
+                    items.append(row(**{record: {key: value}}))
+            items.append(row(pr={"seen": {"failed": value}}))
+            for item in items:
+                with self.subTest(item=repr(item)[:90]):
+                    for cfg in (config(), config("edit"), None, {"merge": value, "stages": value}):
+                        for found in asks.concerns(item, cfg, withheld=value):
+                            asks.ready(found["key"], found["facts"], "merge")
+                        for found in asks.concerns(item, cfg):
+                            asks.ready(found["key"], found["facts"], "push")
+                    for key in asks.OUTCOMES + asks.LATE:
+                        asks.ready(key, asks.facts_for(key, item, config()), "merge")
+
+
+class FactsForTest(unittest.TestCase):
+    def failed(self, *names, **verify):
+        return asks.facts_for("checks-failed", row(pr={"seen": {"failed": list(names)}},
+                                                   verify=verify), config())
+
+    def test_failed_checks(self):
+        self.assertEqual(self.failed("Build"), {"names": ["Build"], "more": 0, "verified": True})
+        self.assertEqual(self.failed(*"abc")["more"], 0)
+        self.assertEqual(self.failed(*"abcd"), {"names": ["a", "b", "c"], "more": 1,
+                                                "verified": True})
+        self.assertIs(self.failed("a", passed=False)["verified"], False)
+        self.assertIs(self.failed("a", head="b" * 40)["verified"], False)
+
+    def test_check_names_are_cleaned_as_the_merge_step_cleans_them(self):
+        for name in ("n" * 50, "n" * 51, "a;b", "a\nb", "\x1b[31mred", "x" * 46 + " yyyyyy"):
+            with self.subTest(name=name):
+                found = self.failed(name)["names"]
+                self.assertLessEqual(len(found[0]), 50)
+                self.assertEqual(merge.failed_words({"seen": {"failed": [name]}}),
+                                 merge.REASON_WORDS["checks-failed"] + ": " + found[0])
+
+    def test_the_reviews_reason_is_cut_to_whole_words(self):
+        def reason(text):
+            return asks.facts_for("escalated", row(reviewed={"reason": text}), config())["reason"]
+        self.assertEqual(reason("r" * 300), "r" * 300)
+        self.assertEqual(reason("word " * 60 + "end"), "word " * 58 + "word...")
+        self.assertLessEqual(len(reason("r" * 301)), 300)
+        self.assertEqual(reason(None), "")
+
+    def test_the_other_two_outcomes_and_the_rest(self):
+        one = {"file": "CLAUDE.md", "text": "t", "why": "w"}
+        item = row(reviewed={"notPlain": [one, one, dict(one, file="docs/AGENTS.md")],
+                             "unfinished": ["No page shows it.", "More."]})
+        self.assertEqual(asks.facts_for("not-plain", item, config()),
+                         {"file": "CLAUDE.md and 1 other file", "count": 3})
+        self.assertEqual(asks.facts_for("unfinished", item, config()),
+                         {"first": "No page shows it."})
+        item = row(reviewed={"notPlain": [one]})
+        self.assertEqual(asks.facts_for("not-plain", item, config()),
+                         {"file": "CLAUDE.md", "count": 1})
+        for key in asks.LATE:
+            if key != "checks-failed":
+                self.assertEqual(asks.facts_for(key, item, config()), {})
+
+
+DOOR = {"name": "deploy", "why": WHY, "inChange": False, "instructionEdit": False}
+TESTS = {"files": ["tests/a_test.py", "tests/b_test.py"], "more": 0, "count": 2,
+         "baseTests": "pass"}
+SIZE = {"files": 12, "lines": 785, "binary": 0, "maxFiles": 10, "maxLines": 300}
+OUTSIDE = ("The factory's own checks passed, so the fault may lie outside the code. Open the "
+           "failed check before you {verb}.")
+READ_LINES = ("An instruction file is read by every later session. Read the lines listed in the "
+              "detail before you {verb}.")
+WATCHED = "The finished change touches none of the files that flag watches."
+# (the entry of SENTENCES, the concern, its facts, the level, the title, the text)
+SAID = [
+    ("checks-failed", "checks-failed", {"names": ["Build"], "more": 0, "verified": True}, "look",
+     'GitHub\'s "Build" check failed on this change.', OUTSIDE),
+    ("checks-failed, several", "checks-failed",
+     {"names": ["Build", "Lint", "Types"], "more": 2, "verified": True}, "look",
+     "These checks failed on GitHub: Build, Lint, Types and 2 more.",
+     OUTSIDE.replace("check before", "checks before")),
+    ("checks-failed, no name", "checks-failed", {"names": [], "more": 0, "verified": True},
+     "look", "A check failed on GitHub on this change.", OUTSIDE),
+    ("checks-failed", "checks-failed", {"names": ["Build"], "more": 0, "verified": False}, "look",
+     'GitHub\'s "Build" check failed on this change.', "Open what failed before you {verb}."),
+    ("base-moved", "base-moved", {}, "look", "Main has moved on since this was built.",
+     "The change was tested against an older main. The two together have not been tested."),
+    ("checks-missing", "checks-missing", {}, "look",
+     "No check on GitHub has reported on this change.",
+     "The project runs checks there, and none has answered. Look at the pull request's checks "
+     "before you merge."),
+    ("checks-unknown", "checks-unknown", {}, "look",
+     "A check on GitHub gave a result the factory cannot read.",
+     "Look at the pull request's checks before you merge."),
+    ("checks-timeout", "checks-timeout", {}, "look", "The checks on GitHub have not finished.",
+     "They have run longer than the factory waits. Look at them before you merge."),
+    ("taken-over", "taken-over", {}, "look",
+     "Someone changed this pull request outside the factory.",
+     "The factory no longer acts on it. Read what changed; merging or closing it is yours."),
+    ("tip-moved", "tip-moved", {}, "look",
+     "The branch no longer holds the commit that was reviewed.",
+     "Something else was pushed to it. Compare the branch with what was reviewed before you do "
+     "anything with it."),
+    ("branch-exists", "branch-exists", {}, "look", "A branch with this name is already on GitHub.",
+     "The factory will not push over it. Remove or rename that branch, then push again."),
+    ("repo-changed", "repo-changed", {}, "look",
+     "This pull request was opened in another repository than the project points at now.",
+     "Nothing is pushed or merged for it until the project points back."),
+    ("refused", "refused", {}, "look", "GitHub refused the merge.",
+     "Usually a rule on the repository, such as a required review. Open the pull request to see "
+     "what GitHub asks for."),
+    ("verify", "verify", {}, "look", "The factory's own checks did not pass on this commit.",
+     "Do not merge it as it is."),
+    ("review", "review", {}, "look", "This commit has no passing review.",
+     "Do not merge it as it is."),
+    ("withheld", "withheld", {"what": ["binary: 1 file(s): a.png", "cut: 1 file(s): b.csv"]},
+     "look", "The reviewer was not shown the whole change.",
+     "Not shown: binary: 1 file(s): a.png; cut: 1 file(s): b.csv. Read those parts yourself "
+     "before you {verb}."),
+    ("escalated", "escalated", {"reason": "It changes who can see a report."}, "look",
+     "The reviewer asked for a person to decide.", "It changes who can see a report."),
+    ("escalated, no reason", "escalated", {"reason": ""}, "look",
+     "The reviewer asked for a person to decide.",
+     "It gave no reason. Read the change before you {verb}."),
+    ("not-plain", "not-plain", {"file": "CLAUDE.md", "count": 1}, "look",
+     "A line added to CLAUDE.md may not be a plain fact.", READ_LINES),
+    ("not-plain, several", "not-plain", {"file": "CLAUDE.md", "count": 2}, "look",
+     "2 lines added to CLAUDE.md may not be plain facts.", READ_LINES),
+    ("unfinished", "unfinished", {"first": "No page shows the new value."}, "look",
+     "The reviewer found the change unfinished.", "No page shows the new value."),
+    ("unfinished, no text", "unfinished", {"first": ""}, "look",
+     "The reviewer found the change unfinished.",
+     "It did not say what is missing. Read the change before you {verb}."),
+    ("tried-to-push", "tried-to-push", {}, "look",
+     "The build tried to push its work by itself and was stopped.",
+     "A build should never do that. Read the change with extra care."),
+    ("door, in the change", "door",
+     dict(DOOR, inChange=True, name="public-interface", why="path api/shared/auth.js"), "look",
+     "It changes something marked as hard to undo: public-interface.",
+     "The change touches the path api/shared/auth.js. Read that part before you {verb}."),
+    ("door, in the change, no reason", "door", dict(DOOR, inChange=True, why=""), "look",
+     "It changes something marked as hard to undo: deploy.",
+     "The change itself matched that flag. Read it before you {verb}."),
+    ("door, an instruction edit", "door",
+     {"name": "", "why": "CLAUDE.md, docs/AGENTS.md", "inChange": False, "instructionEdit": True},
+     "look", "It edits CLAUDE.md, docs/AGENTS.md, and builds are no longer allowed to.",
+     "The project's setting changed after this was built. Read the added lines before you "
+     "{verb}."),
+    ("door", "door", DOOR, "know",
+     'It was flagged as possibly hard to undo because of the word "publish" in the notes.',
+     WATCHED),
+    ("door", "door", dict(DOOR, why='word "publish" in the groomed notes'), "know",
+     'It was flagged as possibly hard to undo because of the word "publish" in the suggested '
+     "notes.", WATCHED),
+    ("door", "door", dict(DOOR, why=f"carried from BL-004 by a merge: {WHY}"), "know",
+     'It was flagged as possibly hard to undo because of the word "publish" in the notes, '
+     "carried over from BL-004.", WATCHED),
+    ("door, no reason", "door", dict(DOOR, why=""), "know",
+     "It was flagged as possibly hard to undo.", WATCHED),
+    ("tests-changed", "tests-changed", TESTS, "know",
+     "It changed 2 test files that already existed.",
+     "The tests that were already there still pass unchanged."),
+    ("tests-changed, not passed", "tests-changed",
+     dict(TESTS, files=["tests/a_test.py"], count=1, baseTests=None), "look",
+     "It changed 1 test file that already existed.",
+     "The tests as they were before fail on the new code, or could not be run. Read what "
+     "changed in tests/a_test.py."),
+    ("size", "size", SIZE, "know", "It is a large change: 12 files, 785 lines.", ""),
+    ("size, binary", "size", dict(SIZE, files=2, lines=9, binary=1), "know",
+     "It changes 1 file that cannot be read as text, such as an image.", ""),
+    ("size, unknown", "size", dict(SIZE, lines=None), "know",
+     "The size of this change is not known.", ""),
+    ("instructions", "instructions", {"files": [EDIT]}, "know",
+     "It edited CLAUDE.md: 3 lines added, 1 removed.", ""),
+    ("instructions", "instructions",
+     {"files": [dict(EDIT, added=1, deleted=0), dict(EDIT, file="docs/AGENTS.md", added=0)]},
+     "know", "It edited CLAUDE.md, docs/AGENTS.md: 1 line added, 1 removed.", ""),
+    ("unreviewed-end", "unreviewed-end", {}, "know",
+     "The build's last changes were not checked inside the build.",
+     "The final review read them."),
+    ("replayed", "replayed", {}, "know",
+     "This is an earlier build of the item, moved onto a newer main without building again.",
+     ""),
+]
+P = "folder/" * 42 + "name.md"              # 301 characters: cut to core.PATH_MAX, then to fit
+LONG = [
+    ("checks-failed", {"names": ["n" * 50] * 3, "more": 7, "verified": True}),
+    ("withheld", {"what": ["w" * 200] * 10}), ("escalated", {"reason": "r" * 1000}),
+    ("escalated", {"reason": "word " * 200}), ("not-plain", {"file": P, "count": 1}),
+    ("not-plain", {"file": P, "count": 10}), ("unfinished", {"first": "f" * 400}),
+    ("door", dict(DOOR, why='word "' + "w" * 200 + '" in the description')),
+    ("door", dict(DOOR, why="path " + P)), ("door", dict(DOOR, why="x" * 400)),
+    ("door", dict(DOOR, why=f"carried from BL-004 by a merge: path {P}")),
+    ("door", dict(DOOR, inChange=True, name="n" * 200, why="path " + P)),
+    ("door", {"why": ", ".join([P] * 10), "instructionEdit": True}),
+    ("tests-changed", dict(TESTS, files=[P] * 5, more=45, count=50, baseTests="fail")),
+    ("size", dict(SIZE, files=10 ** 9, lines=10 ** 9)),
+    ("instructions", {"files": [dict(EDIT, file=P, added=10 ** 6, deleted=10 ** 6)] * 10}),
+]
+
+
+def factory_words(text) -> list:
+    """The words of FACTORY_WORDS in `text`: as whole words, or as written
+    for an entry with a space at its end."""
+    said = text.casefold()
+    return [word for word in asks.FACTORY_WORDS
+            if (word in said if word.endswith(" ")
+                else re.search(rf"(?<!\w){re.escape(word)}(?!\w)", said))]
+
+
+class SentencesTest(unittest.TestCase):
+    def sound(self, text, most):
+        """One plain line within its limit, in the voice, with no mark left."""
+        self.assertTrue(core.is_plain_line(text, most), (len(text), text))
+        self.assertEqual(factory_words(text), [], text)
+        self.assertNotRegex(text, r"[{}]|\s\s|\.\.\.\.|None")
+
+    def test_every_sentence_word_for_word(self):
+        for name, key, given, level, title, text in SAID:
+            for verb in ("merge", "push"):
+                with self.subTest(name=name, verb=verb):
+                    self.assertEqual(asks.ready(key, given, verb),
+                                     {"about": key, "level": level, "title": title,
+                                      "text": text.replace("{verb}", verb), "by": "code"})
+
+    def test_every_entry_of_the_table_is_said(self):
+        self.assertEqual({said[0] for said in SAID}, set(asks.SENTENCES))
+        self.assertEqual({said[1] for said in SAID},
+                         set(asks.GIVEN + asks.OUTCOMES + asks.LATE))
+        for name, entry in asks.SENTENCES.items():
+            self.assertEqual(set(entry), {"level", "title", "text"}, name)
+            self.assertIn(entry["level"], core.ASK_LEVELS, name)
+
+    def test_every_sentence_is_in_the_voice_and_within_its_limits(self):
+        cases = [(key, given) for _name, key, given, *_rest in SAID] + LONG
+        for key, given in cases:
+            for verb in ("merge", "push"):
+                with self.subTest(key=key, given=str(given)[:60], verb=verb):
+                    point = asks.ready(key, given, verb)
+                    self.sound(point["title"], core.ASK_TITLE_MAX)
+                    if point["text"]:
+                        self.sound(point["text"], core.ASK_TEXT_MAX)
+        for text in (*asks.STANDING.values(), asks.UNKNOWN):
+            self.sound(text, core.ASK_TEXT_MAX)
+        self.sound(asks.AFTER_NOTES.format(notes="1 note", files="CLAUDE.md"),
+                   core.ASK_AFTER_MAX)
+
+    def test_a_long_path_keeps_its_file_name(self):
+        for key, given in LONG:
+            if P in str(given):
+                point = asks.ready(key, given, "merge")
+                self.assertRegex(point["title"] + point["text"], r"\.\.\.[a-z/]*name\.m", key)
+
+    def test_the_standing_sentences(self):
+        self.assertEqual(asks.STANDING, {
+            "mode": "Nothing here needs checking. You merge every change in this project "
+                    "yourself.",
+            "route": "Nothing here needs checking. This item was set aside for you to merge "
+                     "when it was sorted.",
+            "class": "Nothing here needs checking. It changes kinds of file you have not "
+                     "cleared the factory to merge alone."})
+        self.assertEqual(tuple(asks.STANDING), asks.SETTINGS)
+        self.assertEqual(asks.AFTER_NOTES,
+                         "Add {notes} to {files} (the text is in the detail).")
+
+    def test_a_concern_nobody_knows_is_a_general_look(self):
+        for key in ("new-reason", "own", "mode", "size, binary", "", None, 7):
+            with self.subTest(key=key):
+                self.assertEqual(asks.ready(key, {}, "merge"),
+                                 {"about": key, "level": "look", "by": "code", "text": "",
+                                  "title": "Something about this pull request needs a look."})
+
+    def test_facts_of_wrong_shapes_raise_nothing(self):
+        for key in asks.GIVEN + asks.OUTCOMES + asks.LATE:
+            for value in WRONG:
+                names = ("names", "more", "what", "reason", "file", "count", "first", "name",
+                         "why", "files", "lines", "binary", "maxFiles", "baseTests")
+                for given in (value, dict.fromkeys(names, value),
+                              dict.fromkeys(names, value) | {"inChange": True},
+                              dict.fromkeys(names, value) | {"instructionEdit": True}):
+                    with self.subTest(key=key, given=repr(given)[:60]):
+                        point = asks.ready(key, given, value)
+                        self.assertTrue(core.is_plain_line(point["title"], core.ASK_TITLE_MAX))
+
+
+if __name__ == "__main__":
+    unittest.main()

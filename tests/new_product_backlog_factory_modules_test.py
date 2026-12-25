@@ -19,8 +19,8 @@ SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backl
 # no real machine folder); nothing here imports a factory module itself.
 os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
-NAMED = ("factory", "factory_build", "factory_verify", "factory_review", "factory_merge",
-         "factory_stages", "factory_workspace", "factory_exec", "factory_git")
+NAMED = ("factory", "factory_asks", "factory_build", "factory_verify", "factory_review",
+         "factory_merge", "factory_stages", "factory_workspace", "factory_exec", "factory_git")
 LOAD = "import importlib, sys; sys.path.insert(0, sys.argv[1]); importlib.import_module(sys.argv[2])"
 
 
