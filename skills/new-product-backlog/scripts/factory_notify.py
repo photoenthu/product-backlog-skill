@@ -44,6 +44,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import core
+import factory_asks as asks
 import factory_decisions as decisions
 import factory_events as events
 import factory_stages as stages
@@ -419,16 +420,12 @@ def _operator_hold(state: dict):
 
 def yours(like: dict) -> list:
     """The pull requests at merge that are the operator's now, as
-    [(pulls entry, kind, words)], in the order of like["prs"]. None is one
-    the factory takes the rest of the way by itself
-    (factory_intake.factory_moves). kind is "merge" for an open one, with
-    `words` the check that failed when one did (checks-failed, with the
-    checks' names: it is what alerts keys the record on), else its first
-    reason outside READY_REASONS in words (else None); for a
+    [(pulls entry, kind)], in the order of like["prs"]. None is one the
+    factory takes the rest of the way by itself
+    (factory_intake.factory_moves). kind is "merge" for an open one; for a
     local record (not pushed) "look" when the push would be refused (a
-    reason of factory_merge.HELD_LOCAL, or taken over), with `words` the
-    first such reason in factory_merge.REASON_WORDS' words; else "push"
-    when the operator may push it (canPush) and the tick will not
+    reason of factory_merge.HELD_LOCAL, or taken over), else "push" when
+    the operator may push it (canPush) and the tick will not
     (factory_merge.tick_pushes). Any other record is left out: nothing is
     said that would be wrong."""
     import factory_intake as intake         # here, with factory_merge
@@ -440,31 +437,31 @@ def yours(like: dict) -> list:
         if not isinstance(pull, dict) or intake.factory_moves(pull, build_mode):
             continue
         if pull.get("state") == "open":
-            # A reason that is not the item's standing policy came later
-            # than the body that states verification and review: say it.
-            said = merge.pull_words(pull)       # with the failed checks' names
-            later = ([words for r, words in said if r == CHECK_FAILED]
-                     + [words for r, words in said if r not in READY_REASONS])
-            if pull.get("takenOver") is True and not later:
-                later = [merge.reason_words("taken-over")]
-            found.append((pull, "merge", later[0] if later else None))
+            found.append((pull, "merge"))
+        elif pull.get("state") != "local":
             continue
-        if pull.get("state") != "local":
-            continue
-        held = [merge.reason_words(r) for r in pull.get("why") or [] if r in merge.HELD_LOCAL]
-        if pull.get("takenOver") is True and not held:
-            held = [merge.reason_words("taken-over")]
-        if held:
-            found.append((pull, "look", held[0]))
+        elif pull.get("takenOver") is True \
+                or any(r in merge.HELD_LOCAL for r in pull.get("why") or []):
+            found.append((pull, "look"))
         elif pull.get("canPush") is True and not merge.tick_pushes(pull, cfg):
-            found.append((pull, "push", None))
+            found.append((pull, "push"))
     return found
 
 
-# The reasons an open pull request is the operator's by the item's own
-# policy, which its body states: "is ready to merge". Any other (refused,
-# checks-*, escalated, taken-over...) is said: "is open and needs a look".
-READY_REASONS = ("mode", "route", "class", "door")
+def _to_look_at(pull: dict, kind: str) -> int:
+    """How many things the pull request's ask names under "Before you merge"
+    or "Before you push" (factory_asks.look_count). At least 1 for one whose
+    push would be refused and for one taken over: a row that arrived with a
+    pull can say either without the reason the ask is built from, and such a
+    one is never said to be ready."""
+    count = asks.look_count(pull.get("ask"))
+    return max(count, 1) if kind == "look" or pull.get("takenOver") is True else count
+
+
+def _things(count: int) -> str:
+    return _plural(count, "thing") + " to look at"
+
+
 # A check that failed comes, and can go again, on an open record that keeps
 # its `since`. So it gets an alert key of its own (_pr_key).
 CHECK_FAILED = "checks-failed"
@@ -499,8 +496,8 @@ def _pr_key(like: dict, pull: dict, kind: str) -> str:
     merge" (every pull request, in merge mode report) was never said. With
     two, the failed check is said once, and when the check no longer
     reads failed (a run started again and still pending counts) the first
-    key is back, so the record's ordinary message is said once more: "is
-    ready to merge", or "needs a look" with a reason that still stands.
+    key is back, so the record's ordinary message is said once more: that
+    it is ready to merge, or how many things there still are to look at.
     Another check's name on the same record is the same key: said once."""
     key = f"pr:{pull.get('id')}:{_pr_since(like, pull)}"
     return f"{key}:{CHECK_FAILED}" if _check_failed(pull, kind) else key
@@ -517,16 +514,38 @@ def _address(pull: dict):
     return plain(pull["url"], core.URL_MAX, keep_links=True)
 
 
-def _pr_alert(project, pull: dict, kind: str, words) -> str:
+def _failed_title(pull: dict) -> str:
+    """What the ask says of a failed check: the title of its first point
+    about it, which names the checks. The ready-made title without names
+    when the entry has no such point."""
+    ask = pull.get("ask")
+    points = ask.get("look") if isinstance(ask, dict) else None
+    for point in points if isinstance(points, list) else []:
+        if isinstance(point, dict) and point.get("about") == CHECK_FAILED \
+                and isinstance(point.get("title"), str):
+            return point["title"]
+    return asks.ready(CHECK_FAILED, {"names": [], "more": 0, "verified": False},
+                      "merge")["title"]
+
+
+def _pr_alert(project, pull: dict, kind: str) -> str:
+    """What is said once when a pull request becomes the operator's: that it
+    waits, and how many things there are to look at. What they are is in the
+    tab, in `factory prs` and on GitHub. A failed check is the one thing
+    said here in words, because it has an alert of its own (_pr_key)."""
     heading = _heading(project, pull)
-    if kind == "merge":
-        address = _address(pull)
-        said = (f"{heading} is open and needs a look: {_sentence(_reason(words))}" if words
-                else f"{heading} is ready to merge")
-        return said + (f"\n{address}" if address else "")
-    if kind == "push":
-        return f"{heading} is built and waits for you to push it"
-    return f"{heading} is built and needs a look: {_reason(words)}"
+    count = _to_look_at(pull, kind)
+    if kind != "merge":
+        return (f"{heading} is built. {_things(count)} before you push it." if count
+                else f"{heading} is built and ready for you to push.")
+    if _check_failed(pull, kind):
+        said = f"{heading}: {_sentence(_reason(_failed_title(pull)))}"
+    elif count:
+        said = f"{heading} is waiting for you. {_things(count)} before you merge."
+    else:
+        said = f"{heading} is ready for you to merge. Nothing needs checking."
+    address = _address(pull)
+    return said + (f"\n{address}" if address else "")
 
 
 def alerts(like: dict) -> dict:
@@ -577,10 +596,10 @@ def alerts(like: dict) -> dict:
             reason = _reason(failed.get("reason") or "")
             found[key] = _prefixed(project, _sentence(f"a commit failed: {reason}" if reason
                                                       else "a commit failed"))
-    for pull, kind, words in yours(like):
+    for pull, kind in yours(like):
         key = _pr_key(like, pull, kind)
         if not minimal:
-            found[key] = _pr_alert(project, pull, kind, words)
+            found[key] = _pr_alert(project, pull, kind)
         elif _check_failed(pull, kind):
             found[key] = f"A check failed on the pull request of {_id(pull.get('id'))}."
         else:
@@ -828,10 +847,9 @@ def digest_text(project, like: dict, found, detail) -> str:
     """The daily digest. First what needs you: an operator hold, the
     standing faults (_faults: the merge step, commits, a stage set aside,
     main behind), open decisions per item, items waiting for
-    Continue, review cards, pull requests to merge (or, with a reason
-    outside READY_REASONS, open and needing a look), to push
-    or to look at
-    (yours; PR_LINES_MAX of them, the rest a count), parked items. The hold
+    Continue, review cards, pull requests to merge or to push, each with how
+    many things there are to look at first when there are any (yours,
+    _to_look_at; PR_LINES_MAX of them, the rest a count), parked items. The hold
     and the faults come first, so a cut never takes them. Then what was
     done in the last 24 hours: runs, items that advanced, what shipped
     (_shipped: a merge names who merged), sent back to build (once each,
@@ -876,7 +894,7 @@ def digest_text(project, like: dict, found, detail) -> str:
     defaulted = [e for e in found if e.get("type") == "decision-settled"
                  and e.get("by") in ("default", "precedent")]
     pulls = yours(like)
-    to = {kind: [p for p, k, _ in pulls if k == kind] for kind in ("merge", "push", "look")}
+    to = {kind: [p for p, k in pulls if k == kind] for kind in ("merge", "push", "look")}
     failed_check = [p for p in to["merge"] if _check_failed(p, "merge")]
     closed = [e for e in found if e.get("type") == "pr-closed"]
     left = [e for e in found if e.get("type") == "pr-left"]
@@ -909,21 +927,16 @@ def digest_text(project, like: dict, found, detail) -> str:
     needs += [f"- {named(e)}: {_plural(n, 'open decision')}." for e, n in open_items]
     needs += [f"- {named(e)}: waiting for Continue." for e in waiting]
     needs += [f"- {named(e)}: a review card waits." for e in review]
-    for pull, kind, words in pulls[:PR_LINES_MAX]:
+    for pull, kind in pulls[:PR_LINES_MAX]:
+        count = _to_look_at(pull, kind)         # the number the alert says
         if kind == "merge":
             number = _number(pull.get("number"))
             what = f"pull request #{number}" if number is not None else "a pull request"
-            # Any reason outside READY_REASONS (mode, route, class, door) is
-            # said as the alert says it: one that came later (a failed
-            # check, a refused merge) and one the record had from the start
-            # (tests-changed, escalated, size, tried-to-push, verify, review,
-            # base-moved). A check that failed in quiet hours is told only here.
-            needs.append(f"- {named(pull)}: {what} needs a look: {_sentence(_reason(words))}"
-                         if words else f"- {named(pull)}: {what} to merge.")
-        elif kind == "push":
-            needs.append(f"- {named(pull)}: built, waits for you to push it.")
+            needs.append(f"- {named(pull)}: {what}, {_things(count)}." if count
+                         else f"- {named(pull)}: {what} to merge.")
         else:
-            needs.append(f"- {named(pull)}: built, needs a look: {_sentence(_reason(words))}")
+            needs.append(f"- {named(pull)}: built, {_things(count)} before you push it." if count
+                         else f"- {named(pull)}: built, waits for you to push it.")
     if len(pulls) > PR_LINES_MAX:
         needs.append(f"- And {_plural(len(pulls) - PR_LINES_MAX, 'more pull request')}.")
     needs += [f"- {named(e)}: parked." for e in parked]

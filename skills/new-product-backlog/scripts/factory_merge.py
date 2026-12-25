@@ -1213,8 +1213,8 @@ def _factory_branch(item) -> bool:
 
 
 # Each reason a pull request can carry (core.PR_REASONS), in the words the
-# operator reads: `factory prs` says these, and the tab and Telegram are to
-# say the same. A test keeps one entry per reason, and none for a reason
+# operator reads in a pull request's detail: `factory prs --full` and the tab
+# say these. A test keeps one entry per reason, and none for a reason
 # that is gone.
 REASON_WORDS = {
     "mode": "merge mode is not on",
@@ -1291,8 +1291,8 @@ def pull_words(pull) -> list:
     """[(reason, words)] for one entry of pulls, in the entry's order: the
     words pulls sent (whyWords), which name the failed checks. An entry
     without one text per reason (made by hand, or by another release) gets
-    each reason's own words. The command line and Telegram read this, so
-    they say what the tab says."""
+    each reason's own words. `factory prs --full` reads this, so it says
+    what the tab's detail says."""
     why = pull.get("why") if isinstance(pull, dict) else None
     if not isinstance(why, list):
         return []
