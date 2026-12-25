@@ -411,6 +411,9 @@ const fx = (over) => Object.assign({
   blackout: { active: false, until: null, next: null },
 }, over);
 const never = { lastTick: null, run: null };
+// What the server sends for the standing states (factory_asks.standing). Not its real
+// sentences: AlertsTabTest runs those through the page. Any text must come through whole.
+const sent = (...kinds) => kinds.map((k) => ({ kind: k, key: k, text: "Sent <b>" + k + "</b>.", item: null }));
 
 assert.equal(factoryHealth(fx({}), T).state, "idle");
 assert.equal(factoryHealth(fx({ config: { enabled: false, tickMinutes: 10 } }), T).state, "off");
@@ -448,35 +451,41 @@ const liveAfterError = fx({ state: { lastTick: "2026-12-14T14:50:00Z", lastOutco
 assert.equal(factoryHealth(liveAfterError, T).state, "running");
 
 assert.equal(factoryHealth(fx({ stopped: { by: "editor", at: null } }), T).state, "stopped");
-assert.match(factoryHealth(fx({ stopped: { by: "editor", at: null } }), T).detail, /editor/);
-assert.doesNotMatch(factoryHealth(fx({ stopped: { by: "editor", at: null } }), T).detail, /every factory/);
-// The machine's stop (Telegram's /stop) says it holds every factory, and that Resume ends it for all.
-const everywhere = factoryHealth(fx({ stopped: { by: "telegram", at: null, everywhere: true } }), T);
+assert.equal(factoryHealth(fx({ stopped: { by: "editor", at: null }, alerts: sent("stopped") }), T).detail,
+  "Sent <b>stopped</b>.");
+// The machine's stop (Telegram's /stop): the server's sentence, and that Resume ends it for all.
+const machineStop = { by: "telegram", at: null };
+const everywhere = factoryHealth(fx({ stopped: { by: "telegram", at: null, everywhere: true },
+  stoppedEverywhere: machineStop, alerts: sent("stopped-everywhere") }), T);
 assert.equal(everywhere.state, "stopped");
-assert.equal(everywhere.detail, "Stopped by telegram. The stop applies to every factory on this " +
-  "computer. Nothing runs until you resume, and Resume ends it for all of them.");
+assert.equal(everywhere.detail, "Sent <b>stopped-everywhere</b>. Resume ends it for all of them.");
 // The project's own stop hides the machine's in status.stopped: stoppedEverywhere names it.
-const both = factoryHealth(fx({ stopped: { by: "cli", at: null },
-  stoppedEverywhere: { by: "telegram", at: null } }), T);
+const both = factoryHealth(fx({ stopped: { by: "cli", at: null }, stoppedEverywhere: machineStop,
+  alerts: sent("stopped") }), T);
 assert.equal(both.state, "stopped");
-assert.equal(both.detail, "Stopped by cli. Nothing runs until you resume. Every factory on this " +
-  "computer is stopped too (by telegram). Resume ends both.");
+assert.equal(both.detail, "Sent <b>stopped</b>. Every factory on this computer is stopped too " +
+  "(by telegram). Resume ends both.");
 // The same everywhere it can be: switched off, and not ticking.
-assert.match(factoryHealth(fx({ config: { enabled: false, tickMinutes: 10 }, stopped: { by: "cli" },
-  stoppedEverywhere: { by: "telegram" } }), T).detail,
-  / Every factory on this computer is stopped too \(by telegram\)\. Resume ends both\.$/);
+const offConfig = { enabled: false, tickMinutes: 10 };
+assert.equal(factoryHealth(fx({ config: offConfig, stopped: { by: "cli" }, stoppedEverywhere: machineStop,
+  alerts: sent("off", "stopped") }), T).detail, "Sent <b>off</b>. The launcher is ticking. Every factory " +
+  "on this computer is stopped too (by telegram). Resume ends both.");
 assert.match(factoryHealth(fx({ state: never, stopped: { by: "cli" },
-  stoppedEverywhere: { by: "telegram" } }), T).detail, /stopped too \(by telegram\)\. Resume ends both\.$/);
+  stoppedEverywhere: machineStop, alerts: sent("stopped") }), T).detail, /stopped too \(by telegram\)\. Resume ends both\.$/);
 // Only the machine's stop, while switched off: it is said, without "both".
-assert.match(factoryHealth(fx({ config: { enabled: false, tickMinutes: 10 },
-  stopped: { by: "telegram", everywhere: true }, stoppedEverywhere: { by: "telegram" } }), T).detail,
-  / Every factory on this computer is stopped \(by telegram\)\. Resume ends it for all of them\.$/);
-// Stopped by the machine alone: said once.
-assert.equal(factoryHealth(fx({ stopped: { by: "telegram", at: null, everywhere: true },
-  stoppedEverywhere: { by: "telegram", at: null } }), T).detail, everywhere.detail);
-// No machine stop (null, or an older server that sends none): nothing more.
-assert.equal(factoryHealth(fx({ stopped: { by: "cli" }, stoppedEverywhere: null }), T).detail,
-  "Stopped by cli. Nothing runs until you resume.");
+assert.equal(factoryHealth(fx({ config: offConfig, stopped: { by: "telegram", everywhere: true },
+  stoppedEverywhere: machineStop, alerts: sent("off", "stopped-everywhere") }), T).detail,
+  "Sent <b>off</b>. The launcher is ticking. Sent <b>stopped-everywhere</b>. Resume ends it for all of them.");
+// Switched off and not ticking: both are said, the page's own words for its clock.
+assert.equal(factoryHealth(fx({ config: offConfig, state: never, alerts: sent("off") }), T).detail,
+  "Sent <b>off</b>. The launcher is not running here either. Install the launchd job before you switch on.");
+// No machine stop (null, or none sent): nothing more.
+assert.equal(factoryHealth(fx({ stopped: { by: "cli" }, stoppedEverywhere: null, alerts: sent("stopped") }), T)
+  .detail, "Sent <b>stopped</b>.");
+// Alerts of a wrong shape never throw, and are not shown.
+for (const alerts of [undefined, null, "x", [null, 7, {}, { kind: 7, text: "t" }, { kind: "stopped", text: 7 }]]) {
+  assert.equal(factoryHealth(fx({ stopped: { by: "cli" }, alerts: alerts }), T).detail, "", String(alerts));
+}
 
 /* ---------- fxResumeNotice: what Resume says it ended ---------- */
 assert.equal(fxResumeNotice({ cleared: true, everywhere: true }),
@@ -579,19 +588,17 @@ assert.equal(refusedIdle.detail, "Not starting work: a blackout window opens at 
 /* ---------- factoryHealth: a launcher commit that git refused ---------- */
 const refusedCommit = { lastTick: "2026-12-14T14:55:00Z", run: null,
   commitFailed: { at: "2026-12-14T14:50:00Z", reason: "lint: refused" } };
-const h3 = factoryHealth(fx({ state: refusedCommit }), T);
+const h3 = factoryHealth(fx({ state: refusedCommit, alerts: sent("commit") }), T);
 assert.equal(h3.state, "error");
-assert.equal(h3.label, "The launcher could not commit");
-assert.match(h3.detail, /lint: refused/);
-assert.match(h3.detail, /2026-12-14T14:50:00Z/);
-assert.match(h3.detail, /uncommitted/);
+assert.equal(h3.label, "Changes are not saved to git");
+assert.equal(h3.detail, "Sent <b>commit</b>.");
 // A failed tick and a failed login come first; it outranks a blackout window.
 assert.equal(factoryHealth(fx({ state: Object.assign({}, refusedCommit, { lastOutcome: "error" }) }), T).label,
   "The last tick failed");
 assert.equal(factoryHealth(fx({ state: Object.assign({}, refusedCommit, badLogin) }), T).label,
   "The login check failed");
 assert.equal(factoryHealth(fx({ state: refusedCommit,
-  blackout: { active: true, until: "u", next: null } }), T).label, "The launcher could not commit");
+  blackout: { active: true, until: "u", next: null } }), T).label, "Changes are not saved to git");
 assert.equal(factoryHealth(fx({ state: Object.assign({}, refusedCommit, { commitFailed: null }) }), T).state, "idle");
 
 /* ---------- factoryHealth: a switched-off login check is not an error ---------- */
@@ -651,19 +658,12 @@ const TICK = "2026-12-14T14:55:00Z";
 const withHold = (kind, detail, extra) => fx({ state: Object.assign({ lastTick: TICK, run: null,
   hold: { kind: kind, since: TICK, detail: detail, until: null, nextProbeAt: "2026-12-14T15:30:00Z", tries: 1 } },
   extra || {}) });
-const holdLimit = factoryHealth(withHold("limit", "x"), T);
-assert.equal(holdLimit.state, "hold");
-assert.equal(holdLimit.label, "On hold");
-assert.equal(holdLimit.detail, "The plan's usage limit was reached. The factory checks again at 2026-12-14T15:30:00Z.");
-assert.equal(factoryHealth(withHold("login", "not logged in"), T).detail,
-  "Unattended runs cannot log in: not logged in. The factory checks again at 2026-12-14T15:30:00Z.");
-assert.equal(factoryHealth(withHold("start", "no binary"), T).detail,
-  "A run could not be started: no binary. The factory checks again at 2026-12-14T15:30:00Z.");
-assert.equal(factoryHealth(withHold("service", "HTTP 529"), T).detail,
-  "The service is failing: HTTP 529. The factory checks again at 2026-12-14T15:30:00Z.");
-for (const kind of ["api-billing", "overage", "connectors"]) {
-  assert.equal(factoryHealth(withHold(kind, "the run used API billing"), T).detail,
-    "The run used API billing. Nothing runs until you fix it and press Resume.");
+for (const kind of ["login", "limit", "start", "service", "model", "api-billing", "overage", "connectors",
+                    "unverified", "other"]) {
+  const held = factoryHealth(Object.assign(withHold(kind, "x"), { alerts: sent("off-ish", "hold-" + kind, "commit") }), T);
+  assert.equal(held.state, "hold");
+  assert.equal(held.label, "Paused");
+  assert.equal(held.detail, "Sent <b>hold-" + kind + "</b>.");      // the server's sentence, whole
 }
 // A hold outranks a failed tick and suppresses the login-check error; running outranks a hold.
 assert.equal(factoryHealth(withHold("limit", "x", { lastOutcome: "error" }), T).state, "hold");
@@ -671,68 +671,6 @@ assert.equal(factoryHealth(withHold("limit", "x", { probe: { at: "x", ok: false,
 assert.equal(factoryHealth(withHold("limit", "x", { run: runningNow }), T).state, "running");
 assert.equal(factoryHealth(fx({ stopped: { by: "editor" }, state: withHold("limit", "x").state }), T).state, "stopped");
 assert.equal(factoryHealth(fx({ state: Object.assign({}, withHold("limit", "x").state, { hold: null }) }), T).state, "idle");
-// With the login check switched off nothing checks at that time: an item run tests it after it.
-const probeOff = withHold("login", "not logged in");
-probeOff.config = { enabled: true, tickMinutes: 10, probe: { enabled: false } };
-assert.equal(factoryHealth(probeOff, T).detail,
-  "Unattended runs cannot log in: not logged in. An item run will test it after 2026-12-14T15:30:00Z.");
-assert.equal(factoryHealth(withHold("unverified", "the run did not say how it is billed"), T).detail,
-  "The run did not say how it is billed. Nothing runs until you fix it and press Resume.");
-// The hold's second cause (a full build's stream in a shape nobody measured): the
-// runner's detail names the Claude Code version and the exit, and the tab shows it whole.
-assert.equal(factoryHealth(withHold("unverified",
-  "Claude Code 2.1.999 printed a task line this plugin did not measure ('remote_agent'): " +
-  "set the build levels' method to direct or upgrade the plugin"), T).detail,
-  "Claude Code 2.1.999 printed a task line this plugin did not measure ('remote_agent'): " +
-  "set the build levels' method to direct or upgrade the plugin. " +
-  "Nothing runs until you fix it and press Resume.");
-// A hold raised on a model (by a probe: no item) names it and says that Resume ends it.
-const onModel = (kind, model, probeOn, item) => {
-  const status = withHold(kind, "the login was refused (HTTP 403)");
-  status.state.hold.model = model;
-  if (item) { status.state.hold.item = item; status.state.hold.stage = "groom"; }
-  if (probeOn === false) status.config = { enabled: true, tickMinutes: 10, probe: { enabled: false } };
-  return factoryHealth(status, T).detail;
-};
-assert.equal(onModel("login", "claude-fable-5-2"),
-  "Unattended runs cannot log in: the login was refused (HTTP 403). It was raised on model " +
-  "claude-fable-5-2. The factory checks again at 2026-12-14T15:30:00Z. Press Resume to end it.");
-assert.equal(onModel("service", "opus", false),
-  "The service is failing: the login was refused (HTTP 403). It was raised on model opus. " +
-  "An item run will test it after 2026-12-14T15:30:00Z. Press Resume to end it.");
-// Raised by an item run: it names the item and its stage, and the real exit.
-assert.equal(onModel("login", "claude-fable-5-2", true, "BL-007"),
-  "Unattended runs cannot log in: the login was refused (HTTP 403). It was raised by BL-007 " +
-  "at groom on model claude-fable-5-2. The factory checks again at 2026-12-14T15:30:00Z. To end " +
-  "it, take BL-007 out of the factory or change the model its stage uses, then press Resume.");
-// A model that names no family (a hand edit) is not a model.
-assert.equal(onModel("login", "--no-such-flag"),
-  "Unattended runs cannot log in: the login was refused (HTTP 403). The factory checks again at 2026-12-14T15:30:00Z.");
-
-// A model that does not exist waits for the operator: fix the stage's model, then Resume.
-const missingModel = withHold("model",
-  "the model opus-9 that the groom stage uses does not exist, or this account cannot use it");
-missingModel.state.hold.nextProbeAt = null;
-missingModel.state.hold.model = "opus-9";
-missingModel.state.hold.item = "BL-007";
-missingModel.state.hold.stage = "groom";
-assert.equal(factoryHealth(missingModel, T).detail,
-  "The model opus-9 that the groom stage uses does not exist, or this account cannot use it. " +
-  "Fix the model of the groom stage in the settings, then press Resume.");
-missingModel.state.hold.item = null;
-missingModel.state.hold.stage = "prioritize";
-assert.match(factoryHealth(missingModel, T).detail,
-  /Fix the model of the prioritize stage in the settings, then press Resume\.$/);
-// Raised by a probe on the configured model: the probe's model is the one to fix.
-const missingProbeModel = withHold("model",
-  "the probe's model haiku-0 does not exist, or this account cannot use it");
-missingProbeModel.state.hold.nextProbeAt = null;
-missingProbeModel.state.hold.stage = null;
-assert.equal(factoryHealth(missingProbeModel, T).detail,
-  "The probe's model haiku-0 does not exist, or this account cannot use it. " +
-  "Fix the probe's model in the settings, then press Resume.");
-assert.equal(factoryHealth(missingProbeModel, T).state, "hold");
-
 /* ---------- fxHoldResumable: when the tab offers Resume for a hold ---------- */
 assert.equal(fxHoldResumable({ kind: "model" }), true);
 assert.equal(fxHoldResumable({ kind: "model", model: "opus-9", stage: "groom" }), true);
@@ -814,55 +752,17 @@ for (const probe of [undefined, null, { at: TICK, ok: true, meter: true }, { at:
     ["No usage reading yet. The next probe takes one."]);
 }
 
-/* ---------- factoryHealth: a hold raised by a job's run ---------- */
-// A job (no item, a stage that is not an item's) raised it: Resume alone only
-// retries, so the exit is switching the job off, as factory.hold_summary says.
-// The item stages come from the tab's one list, FX_STAGES, which must be core.FACTORY_STAGES.
+/* ---------- the stage list ---------- */
+// The tab's one list, FX_STAGES, must be core.FACTORY_STAGES.
 const FX_STAGES = eval(html.match(/const FX_STAGES = (\[[\s\S]*?\]);/)[1]);
 const coreStages = [...readFileSync(
   new URL("../skills/new-product-backlog/scripts/core.py", import.meta.url), "utf8",
 ).match(/^FACTORY_STAGES = \(([\s\S]*?)\)/m)[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
 assert.ok(coreStages.length > 5, "core.FACTORY_STAGES not found");
 assert.deepEqual(FX_STAGES, coreStages);
-// No second copy of the list in the script: a pure helper is given it.
+// No second copy of the list in the script.
 assert.equal(scriptSource.split('"groom", "triage", "questions"').length - 1, 1,
   "the stage list is written more than once in editor.html");
-const holdWith = (model, stage, item, probeOn) => {
-  const status = withHold("login", "the login was refused (HTTP 403)");
-  status.state.hold.model = model;
-  status.state.hold.item = item === undefined ? null : item;
-  status.state.hold.stage = stage;
-  if (probeOn === false) status.config = { enabled: true, tickMinutes: 10, probe: { enabled: false } };
-  return status;
-};
-const jobHold = (model, stage, item, probeOn) =>
-  factoryHealth(holdWith(model, stage, item, probeOn), T, FX_STAGES).detail;
-assert.equal(jobHold("opus", "prioritize"),
-  "Unattended runs cannot log in: the login was refused (HTTP 403). It was raised by the " +
-  "prioritize job on model opus. The factory checks again at 2026-12-14T15:30:00Z. To end it, " +
-  "switch the prioritize job off (stages.prioritize.mode \"off\" in factory/config.json) or " +
-  "change its model, then press Resume.");
-assert.equal(jobHold("opus", "prioritize", null, false),
-  "Unattended runs cannot log in: the login was refused (HTTP 403). It was raised by the " +
-  "prioritize job on model opus. An item run will test it after 2026-12-14T15:30:00Z. To end it, " +
-  "switch the prioritize job off (stages.prioritize.mode \"off\" in factory/config.json) or " +
-  "change its model, then press Resume.");
-// The probe, or an item's stage with no item (a hand edit), is no job: Resume ends it.
-for (const stage of ["probe", "groom", "build", "", null]) {
-  assert.equal(jobHold("opus", stage),
-    "Unattended runs cannot log in: the login was refused (HTTP 403). It was raised on model opus. " +
-    "The factory checks again at 2026-12-14T15:30:00Z. Press Resume to end it.", String(stage));
-}
-// No known model: no job is named, as hold_summary does.
-assert.equal(jobHold("--no-such-flag", "prioritize"),
-  "Unattended runs cannot log in: the login was refused (HTTP 403). The factory checks again at 2026-12-14T15:30:00Z.");
-// An item run still wins over the stage name.
-assert.match(jobHold("opus", "groom", "BL-007"), /It was raised by BL-007 at groom on model opus\./);
-// The stage list is the caller's: a stage in it is no job, and with no list no job is named.
-const notAJob = "Unattended runs cannot log in: the login was refused (HTTP 403). It was raised on model opus. " +
-  "The factory checks again at 2026-12-14T15:30:00Z. Press Resume to end it.";
-assert.equal(factoryHealth(holdWith("opus", "prioritize"), T, ["prioritize"]).detail, notAJob);
-assert.equal(factoryHealth(holdWith("opus", "prioritize"), T).detail, notAJob);
 
 /* ---------- fxReviewCard: one review in the "Needs you" panel ---------- */
 const IMG = "<img src=x onerror=alert(1)>";
@@ -1319,18 +1219,26 @@ assert.deepEqual(fxShareText(oldStatus.review), []);
 assert.equal(fxDailyText(oldStatus.daily, oldStatus.now, oldStatus.config.stages), null);
 
 /* ---------- fxParkedRows: what a parked row shows and what its actions send ---------- */
-assert.deepEqual(fxParkedRows({ parked: [
+const parkedBoard = { parked: [
   { id: "BL-007", name: "Weekly digest", stageSince: "2026-12-12T10:00:00Z", parkedFrom: "groom",
     parkedReason: "groom failed 2 times: evidence[0].ref: src/x.py does not exist" },
-  { id: "BL-008", name: "No reason", stageSince: "2026-12-13T10:00:00Z" }] }), [
-  { id: "BL-007", name: "Weekly digest", since: "2026-12-12T10:00:00Z", from: "groom",
-    reason: "groom failed 2 times: evidence[0].ref: src/x.py does not exist" },
-  { id: "BL-008", name: "No reason", since: "2026-12-13T10:00:00Z", from: null, reason: "parked" }]);
+  { id: "BL-008", name: "No reason", stageSince: "2026-12-13T10:00:00Z" }] };
+assert.deepEqual(fxParkedRows(parkedBoard, [
+  { kind: "parked", key: "k", text: "Sent for 7 " + IMG, item: "BL-007" },
+  { kind: "parked-other", key: "k", text: "Sent for 8.", item: "BL-008" },
+  { kind: "not-now", key: "not-now:build", text: "Not a parked one.", item: "BL-007" }]), [
+  { id: "BL-007", name: "Weekly digest", since: "2026-12-12T10:00:00Z", from: "groom", text: "Sent for 7 " + IMG },
+  { id: "BL-008", name: "No reason", since: "2026-12-13T10:00:00Z", from: null, text: "Sent for 8." }]);
+// Without its sentence a row is still there, with the stored reason.
+for (const alerts of [undefined, null, "x", [null, 7, { kind: "parked", item: "BL-007", text: 7 }]]) {
+  assert.deepEqual(fxParkedRows(parkedBoard, alerts).map((r) => r.text),
+    ["groom failed 2 times: evidence[0].ref: src/x.py does not exist", "parked"]);
+}
 for (const none of [undefined, null, {}, { parked: "x" }, { parked: [null] }]) {
-  assert.deepEqual(fxParkedRows(none), [], JSON.stringify(none));
+  assert.deepEqual(fxParkedRows(none, []), [], JSON.stringify(none));
 }
 assert.deepEqual(fxParkedRows(oldStatus.board), [
-  { id: "BL-003", name: "Parked", since: "t", from: null, reason: "x" }]);
+  { id: "BL-003", name: "Parked", since: "t", from: null, text: "x" }]);
 
 /* ---------- fxReviewCard: a too-vague item's card offers no Accept ---------- */
 const vague = fxReviewCard(reviewEntry({ review: { since: "x", reasons: ["too-many-questions"] },
@@ -2048,29 +1956,20 @@ for (const quiet of [null, undefined, "x", {}, { build: null }, { build: [] },
 
 /* ---------- fxMainText: local main in the health area ---------- */
 for (const none of [undefined, null, {}, "x", { sync: "off", behind: null, unpushed: null },
-                    { sync: "merge", behind: null, unpushed: 0 }]) {
-  assert.deepEqual(fxMainText(none), [], JSON.stringify(none));
+                    { sync: "merge", behind: null, unpushed: 0 }, { unpushed: -1 }, { unpushed: 1.5 },
+                    { unpushed: "2" }]) {
+  assert.deepEqual(fxMainText(none, sent("merge", "off")), [], JSON.stringify(none));
 }
-const behind = (by, reason) => ({ sync: "merge", unpushed: null,
-  behind: { by: by, since: "2026-12-21T10:00:00Z", reason: reason } });
-assert.deepEqual(fxMainText(behind(3, "your local changes would be overwritten")),
-  ["main is behind by 3 commits: your local changes would be overwritten"]);
-assert.deepEqual(fxMainText(behind(1, "x.")), ["main is behind by 1 commit: x"]);
-assert.deepEqual(fxMainText(behind(null, "another branch is checked out")),
-  ["main is behind: another branch is checked out"]);
-assert.deepEqual(fxMainText(behind(3, undefined)), ["main is behind by 3 commits"]);
-assert.deepEqual(fxMainText({ sync: "merge", behind: null, unpushed: 2 }),
-  ["2 local commits are not on the remote: a build does not include them"]);
-assert.deepEqual(fxMainText({ sync: "merge", behind: null, unpushed: 1 }),
-  ["1 local commit is not on the remote: a build does not include it"]);
-assert.deepEqual(fxMainText(Object.assign(behind(3, "r"), { unpushed: 2 })),
-  ["main is behind by 3 commits: r", "2 local commits are not on the remote: a build does not include them"]);
+const TWO = "2 local commits are not on the remote: a build does not include them.";
+assert.deepEqual(fxMainText({ sync: "merge", unpushed: 2 }, []), [TWO]);
+assert.deepEqual(fxMainText({ sync: "merge", unpushed: 1 }, undefined),
+  ["1 local commit is not on the remote: a build does not include it."]);
+assert.deepEqual(fxMainText({ sync: "merge", unpushed: 2 }, sent("main-behind")), ["Sent <b>main-behind</b>.", TWO]);
+assert.deepEqual(fxMainText(null, sent("main-behind")), ["Sent <b>main-behind</b>."]);
 
-/* ---------- fxMergeErrorText: the merge step's last failure ---------- */
-assert.equal(fxMergeErrorText({ reason: "gh: HTTP 502: Bad Gateway", since: "2026-12-21T10:00:00Z" }),
-  "The merge step failed: gh: HTTP 502: Bad Gateway (since 2026-12-21T10:00:00Z).");
-assert.equal(fxMergeErrorText({ reason: "the network is down." }), "The merge step failed: the network is down.");
-for (const none of [undefined, null, {}, "x", { reason: "" }, { reason: 7 }]) {
+/* ---------- fxMergeErrorText: what stops the work on pull requests ---------- */
+assert.equal(fxMergeErrorText(sent("off", "merge")), "Sent <b>merge</b>.");
+for (const none of [undefined, null, {}, "x", [], sent("commit"), [null, 7, { kind: "merge", text: 7 }]]) {
   assert.equal(fxMergeErrorText(none), null, JSON.stringify(none));
 }
 
@@ -2110,21 +2009,22 @@ for (const none of [undefined, null, {}, "x", { waiting: "2", limit: 5 }]) {
 /* ---------- fxNotNowLines: the stages set aside ---------- */
 const aside = (over) => Object.assign({ check: "sandbox", detail: "sandbox-exec is missing.",
   since: "2026-12-20T10:00:00Z", seen: "2026-12-21T10:00:00Z", item: "BL-001", unchecked: false }, over || {});
-assert.deepEqual(fxNotNowLines({ build: aside() }),
-  ["Not now: build is set aside (sandbox): sandbox-exec is missing, since 2026-12-20T10:00:00Z."]);
-assert.deepEqual(fxNotNowLines({ build: aside({ unchecked: true }) }),
-  ["Not now: build is set aside (sandbox): sandbox-exec is missing, since 2026-12-20T10:00:00Z; " +
-   "not checked since 2026-12-21T10:00:00Z."]);
-assert.deepEqual(fxNotNowLines({ build: aside({ unchecked: true, seen: undefined }) }),
-  ["Not now: build is set aside (sandbox): sandbox-exec is missing, since 2026-12-20T10:00:00Z; " +
-   "not checked since 2026-12-20T10:00:00Z."]);
-assert.deepEqual(fxNotNowLines({ verify: aside({ since: undefined, check: "work", detail: "the disk is full" }) }),
-  ["Not now: verify is set aside (work): the disk is full."]);
-assert.deepEqual(fxNotNowLines({ verify: aside({ check: "work" }), build: aside() }).map(function (l) {
-  return l.split(" ")[2];
-}), ["build", "verify"]);
-for (const none of [undefined, null, {}, [], "x", { build: null }, { build: "x" }]) {
-  assert.deepEqual(fxNotNowLines(none), [], JSON.stringify(none));
+const setAside = (...stages) => stages.map((s) => ({ kind: "not-now", key: "not-now:" + s,
+  text: "Sent for " + s + ".", item: null }));
+assert.deepEqual(fxNotNowLines({ build: aside(), verify: aside() }, sent("merge").concat(setAside("build", "verify"))),
+  ["Sent for build.", "Sent for verify."]);
+// A reason nothing has looked at for a while says so: the sentence may be out of date.
+assert.deepEqual(fxNotNowLines({ build: aside({ unchecked: true }) }, setAside("build")),
+  ["Sent for build. Not checked since 2026-12-21T10:00:00Z."]);
+assert.deepEqual(fxNotNowLines({ build: aside({ unchecked: true, seen: undefined }) }, setAside("build")),
+  ["Sent for build. Not checked since 2026-12-20T10:00:00Z."]);
+assert.deepEqual(fxNotNowLines({ build: aside({ unchecked: true, seen: 7, since: null }) }, setAside("build")),
+  ["Sent for build. Not checked for a while."]);
+for (const records of [undefined, null, "x", {}, { build: null }]) {
+  assert.deepEqual(fxNotNowLines(records, setAside("build")), ["Sent for build."], JSON.stringify(records));
+}
+for (const none of [undefined, null, {}, [], "x", [null, 7, { kind: "not-now", text: 7 }]]) {
+  assert.deepEqual(fxNotNowLines({ build: aside() }, none), [], JSON.stringify(none));
 }
 
 /* ---------- fxEventText: the execution stages' events ---------- */

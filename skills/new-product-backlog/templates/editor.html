@@ -1656,12 +1656,23 @@ function projectedDistribution(before, changes, acceptedIds) {
 // </projectedDistribution>
 
 // <factoryHealth>
-/* itemStages is the list of an item's stages (the tab's FX_STAGES). Without it
-   no hold is put down to a job. */
-function factoryHealth(status, nowMs, itemStages) {
+/* The Factory tab's verdict: a state, its label and what it means. What a
+   standing state means and how it ends is the server's sentence
+   (status.alerts, factory_asks.standing), the same one the command line,
+   doctor and Telegram say. The page keeps words only for what depends on its
+   own clock (is the launcher running) and for states of the moment. */
+function factoryHealth(status, nowMs) {
   const cfg = status.config || {};
   const st = status.state || {};
   const run = st.run || null;
+  // The sentence of the first alert whose kind the test accepts, "" without one.
+  const said = function (test) {
+    const found = (Array.isArray(status.alerts) ? status.alerts : []).filter(function (a) {
+      return a && typeof a === "object" && typeof a.kind === "string" && typeof a.text === "string" && test(a.kind);
+    })[0];
+    return found ? found.text : "";
+  };
+  const only = function (kind) { return said(function (k) { return k === kind; }); };
   const lastTick = Date.parse(st.lastTick || "") || 0;
   const heartbeat = run ? (Date.parse(run.heartbeat || "") || 0) : 0;
   const last = Math.max(lastTick, heartbeat);
@@ -1675,11 +1686,11 @@ function factoryHealth(status, nowMs, itemStages) {
   const ownStop = !!status.stopped && status.stopped.everywhere !== true;
   const machineText = !machine ? "" : ownStop
     ? " Every factory on this computer is stopped too (by " + (machine.by || "a stop file") + "). Resume ends both."
-    : " Every factory on this computer is stopped (by " + (machine.by || "a stop file") + "). Resume ends it for all of them.";
+    : " " + only("stopped-everywhere") + " Resume ends it for all of them.";
   if (!cfg.enabled) {
-    return { state: "off", label: "Switched off", detail: (stale
-      ? "The launcher is not running here either. Install the launchd job before you switch on."
-      : "The launcher is ticking. It will start work when you switch the factory on.") + machineText };
+    return { state: "off", label: "Switched off", detail: only("off") + (stale
+      ? " The launcher is not running here either. Install the launchd job before you switch on."
+      : " The launcher is ticking.") + machineText };
   }
   if (stale) {
     return { state: "stale", label: "The factory is not running", detail: (last
@@ -1687,13 +1698,8 @@ function factoryHealth(status, nowMs, itemStages) {
       : "The launcher has never run here. Install the launchd job.") + machineText };
   }
   if (status.stopped) {
-    // The machine's stop (Telegram's /stop) holds every factory on this computer.
-    if (status.stopped.everywhere === true) {
-      return { state: "stopped", label: "Stopped",
-        detail: "Stopped by " + (status.stopped.by || "a stop file") + ". The stop applies to every factory on this computer. Nothing runs until you resume, and Resume ends it for all of them." };
-    }
     return { state: "stopped", label: "Stopped",
-      detail: "Stopped by " + (status.stopped.by || "a stop file") + ". Nothing runs until you resume." + machineText };
+      detail: ((ownStop ? only("stopped") : "") + machineText).trim() };
   }
   // A heartbeat before the last tick's start belongs to a run no tick is
   // waiting on: a tick that failed in recovery left its record. Its failure is
@@ -1705,46 +1711,7 @@ function factoryHealth(status, nowMs, itemStages) {
       detail: "Started " + minutes(Date.parse(run.startedAt || "") || nowMs) + " minutes ago." };
   }
   if (st.hold && typeof st.hold === "object") {
-    const hold = st.hold;
-    const probeOn = !(cfg.probe && cfg.probe.enabled === false);
-    const again = probeOn
-      ? " The factory checks again at " + hold.nextProbeAt + "."
-      : " An item run will test it after " + hold.nextProbeAt + ".";
-    const why = hold.detail || "";
-    // A hold raised on a model (one naming a known family) may never answer
-    // its probe there: Resume ends it.
-    const model = typeof hold.model === "string" && hold.model.trim() &&
-      /fable|opus|sonnet|haiku/.test(hold.model.toLowerCase()) ? hold.model : null;
-    // Raised by an item run, Resume alone only retries: the same item raises it
-    // again if its model never answers, so name the item and the real exit.
-    const item = model && typeof hold.item === "string" && hold.item ? hold.item : null;
-    // Raised by a job's run (no item, a stage that is neither the probe nor an
-    // item's stage): Resume alone only retries too, so the exit is the job's.
-    const job = model && !item && (hold.item === null || hold.item === undefined) &&
-      Array.isArray(itemStages) && typeof hold.stage === "string" && hold.stage &&
-      hold.stage !== "probe" && itemStages.indexOf(hold.stage) < 0 ? hold.stage : null;
-    const on = item
-      ? " It was raised by " + item + " at " + hold.stage + " on model " + model + "."
-      : job ? " It was raised by the " + job + " job on model " + model + "."
-      : model ? " It was raised on model " + model + "." : "";
-    const ends = item
-      ? " To end it, take " + item + " out of the factory or change the model its stage uses, then press Resume."
-      : job ? " To end it, switch the " + job + " job off (stages." + job + ".mode \"off\" in " +
-        "factory/config.json) or change its model, then press Resume."
-      : model ? " Press Resume to end it." : "";
-    let text;
-    if (hold.kind === "limit") text = "The plan's usage limit was reached." + on + again + ends;
-    else if (hold.kind === "login") text = "Unattended runs cannot log in: " + why + "." + on + again + ends;
-    else if (hold.kind === "start") text = "A run could not be started: " + why + "." + on + again + ends;
-    else if (hold.kind === "service") text = "The service is failing: " + why + "." + on + again + ends;
-    else if (hold.kind === "model") {
-      // A model that does not exist: the stage's (or the probe's) model is fixed in the settings.
-      const where = typeof hold.stage === "string" && hold.stage
-        ? "the model of the " + hold.stage + " stage" : "the probe's model";
-      text = why.charAt(0).toUpperCase() + why.slice(1) + ". Fix " + where + " in the settings, then press Resume.";
-    }
-    else text = why.charAt(0).toUpperCase() + why.slice(1) + ". Nothing runs until you fix it and press Resume.";
-    return { state: "hold", label: "On hold", detail: text };
+    return { state: "hold", label: "Paused", detail: said(function (k) { return k.indexOf("hold-") === 0; }) };
   }
   if (st.lastOutcome === "error") {
     return { state: "error", label: "The last tick failed",
@@ -1755,9 +1722,7 @@ function factoryHealth(status, nowMs, itemStages) {
       detail: (st.probe.error || "No detail was recorded") + ". Unattended runs cannot log in until this is fixed." };
   }
   if (st.commitFailed && typeof st.commitFailed === "object") {
-    return { state: "error", label: "The launcher could not commit",
-      detail: "Git refused its last commit at " + st.commitFailed.at + ": " + st.commitFailed.reason +
-        ". The backlog's changes stay uncommitted until a commit succeeds. Check the project's git hooks and commit signing under launchd." };
+    return { state: "error", label: "Changes are not saved to git", detail: only("commit") };
   }
   if (status.blackout && status.blackout.active) {
     return { state: "blackout", label: "In a blackout window",
@@ -2139,17 +2104,25 @@ function fxStaleRows(board) {
 // </fxStaleRows>
 
 // <fxParkedRows>
-/* Items parked after failing a stage maxAttempts times. since is what their
-   Send back and Remove name (the board entry's stageSince); from is the stage
-   they failed at. A board without them gives []. */
-function fxParkedRows(board) {
+/* Items that stopped after failing a stage maxAttempts times. since is what
+   their Send back and Remove name (the board entry's stageSince); from is the
+   stage they failed at. text is the server's sentence for the item
+   (status.alerts, kind parked or parked-other), else the stored reason. A
+   board without them gives []. */
+function fxParkedRows(board, alerts) {
+  const said = {};
+  (Array.isArray(alerts) ? alerts : []).forEach(function (a) {
+    if (a && typeof a === "object" && (a.kind === "parked" || a.kind === "parked-other") &&
+        typeof a.text === "string") said[a.item] = a.text;
+  });
   const list = board && Array.isArray(board.parked) ? board.parked : [];
   const rows = [];
   list.forEach(function (it) {
     if (!it || typeof it !== "object") return;
+    const reason = typeof it.parkedReason === "string" && it.parkedReason ? it.parkedReason : "parked";
     rows.push({ id: it.id, name: it.name, since: it.stageSince,
       from: typeof it.parkedFrom === "string" && it.parkedFrom ? it.parkedFrom : null,
-      reason: typeof it.parkedReason === "string" && it.parkedReason ? it.parkedReason : "parked" });
+      text: Object.prototype.hasOwnProperty.call(said, it.id) ? said[it.id] : reason });
   });
   return rows;
 }
@@ -2380,37 +2353,30 @@ function fxPullRows(prs, buildMode, askLines) {
 // </fxPullRows>
 
 // <fxMainText>
-/* Local main in the health area, from status.main ({sync, behind, unpushed}):
-   a line while it is marked behind (behind: {by, since, reason}; by is null
-   when git could not count), and a line while local commits outside the
-   backlog folder are not on the remote. A null says nothing. */
-function fxMainText(main) {
-  if (!main || typeof main !== "object") return [];
-  const lines = [];
-  const count = function (v) { return typeof v === "number" && Math.floor(v) === v && v > 0 ? v : null; };
-  const b = main.behind;
-  if (b && typeof b === "object" && !Array.isArray(b)) {
-    const by = count(b.by);
-    const reason = typeof b.reason === "string" ? b.reason.trim().replace(/[.]+$/, "") : "";
-    lines.push("main is behind" + (by ? " by " + by + (by === 1 ? " commit" : " commits") : "") +
-      (reason ? ": " + reason : ""));
+/* Local main in the health area: the server's sentence while main is behind
+   (status.alerts, kind main-behind), and, from status.main, a line while
+   local commits outside the backlog folder are not on the remote. */
+function fxMainText(main, alerts) {
+  const lines = (Array.isArray(alerts) ? alerts : []).filter(function (a) {
+    return a && typeof a === "object" && a.kind === "main-behind" && typeof a.text === "string";
+  }).map(function (a) { return a.text; });
+  const u = main && typeof main === "object" ? main.unpushed : null;
+  if (u === 1) lines.push("1 local commit is not on the remote: a build does not include it.");
+  else if (typeof u === "number" && Math.floor(u) === u && u > 1) {
+    lines.push(u + " local commits are not on the remote: a build does not include them.");
   }
-  const u = count(main.unpushed);
-  if (u === 1) lines.push("1 local commit is not on the remote: a build does not include it");
-  else if (u) lines.push(u + " local commits are not on the remote: a build does not include them");
   return lines;
 }
 // </fxMainText>
 
 // <fxMergeErrorText>
-/* The merge step's last failure, from status.mergeError ({reason, since}),
-   one line already cleaned by the server. null when there is none. */
-function fxMergeErrorText(error) {
-  if (!error || typeof error !== "object" || typeof error.reason !== "string" || !error.reason.trim()) {
-    return null;
-  }
-  return "The merge step failed: " + error.reason.trim().replace(/[.]+$/, "") +
-    (typeof error.since === "string" && error.since ? " (since " + error.since + ")" : "") + ".";
+/* What stops the factory's work on pull requests: the server's sentence
+   (status.alerts, kind merge). null when nothing does. */
+function fxMergeErrorText(alerts) {
+  const found = (Array.isArray(alerts) ? alerts : []).filter(function (a) {
+    return a && typeof a === "object" && a.kind === "merge" && typeof a.text === "string";
+  })[0];
+  return found ? found.text : null;
 }
 // </fxMergeErrorText>
 
@@ -2447,21 +2413,20 @@ function fxCountsText(counts) {
 // </fxCountsText>
 
 // <fxNotNowLines>
-/* The stages set aside ("not now"), from status.notNow ({stage: {check,
-   detail, since, seen, item, unchecked}}), one line each by stage name.
-   unchecked (the server's judgement) adds when the reason was last seen. */
-function fxNotNowLines(notNow) {
-  if (!notNow || typeof notNow !== "object" || Array.isArray(notNow)) return [];
-  const text = function (v) { return typeof v === "string" ? v.trim().replace(/[.]+$/, "") : ""; };
-  return Object.keys(notNow).sort().filter(function (stage) {
-    const r = notNow[stage];
-    return !!r && typeof r === "object" && !Array.isArray(r);
-  }).map(function (stage) {
-    const r = notNow[stage];
-    const since = typeof r.since === "string" && r.since ? r.since : null;
-    const seen = typeof r.seen === "string" && r.seen ? r.seen : since;
-    return "Not now: " + stage + " is set aside (" + text(r.check) + "): " + text(r.detail) +
-      (since ? ", since " + since + (r.unchecked === true ? "; not checked since " + seen : "") : "") + ".";
+/* What is not being started for now: the server's sentences (status.alerts,
+   kind not-now, key "not-now:<stage>"), in the order they are sent. notNow is
+   status.notNow: a record the server marks unchecked has not been looked at
+   for a while, so its sentence may be out of date and the line says since
+   when. */
+function fxNotNowLines(notNow, alerts) {
+  const records = notNow && typeof notNow === "object" ? notNow : {};
+  return (Array.isArray(alerts) ? alerts : []).filter(function (a) {
+    return a && typeof a === "object" && a.kind === "not-now" && typeof a.text === "string";
+  }).map(function (a) {
+    const r = records[String(a.key).slice("not-now:".length)];
+    if (!r || typeof r !== "object" || r.unchecked !== true) return a.text;
+    const seen = [r.seen, r.since].filter(function (v) { return typeof v === "string" && v; })[0];
+    return a.text + (seen ? " Not checked since " + seen + "." : " Not checked for a while.");
   });
 }
 // </fxNotNowLines>
@@ -4278,7 +4243,7 @@ function renderFactory() {
 }
 
 function fxHealthPanel(fx) {
-  const health = factoryHealth(fx, Date.now(), FX_STAGES);
+  const health = factoryHealth(fx, Date.now());
   const cfg = fx.config;
   const st = fx.state;
   const probe = st.probe;
@@ -4299,12 +4264,12 @@ function fxHealthPanel(fx) {
   else if (countsEl) lines.push(h("div", { class: "fx-detail" }, countsEl));
   const instructions = fxInstructionsText(cfg.stages);
   if (instructions) lines.push(h("div", { class: "fx-detail", id: "fx-instructions" }, instructions));
-  fxMainText(fx.main).forEach(function (t) {
-    lines.push(h("div", { class: "fx-detail fx-tone-warn fx-main" }, t + "."));
+  fxMainText(fx.main, fx.alerts).forEach(function (t) {
+    lines.push(h("div", { class: "fx-detail fx-tone-warn fx-main" }, t));
   });
-  const mergeError = fxMergeErrorText(fx.mergeError);
+  const mergeError = fxMergeErrorText(fx.alerts);
   if (mergeError) lines.push(h("div", { class: "fx-detail fx-tone-warn", id: "fx-merge-error" }, mergeError));
-  fxNotNowLines(fx.notNow).forEach(function (t) {
+  fxNotNowLines(fx.notNow, fx.alerts).forEach(function (t) {
     lines.push(h("div", { class: "fx-detail fx-tone-warn fx-not-now" }, t));
   });
   if (fx.blackout.next) {
@@ -4366,7 +4331,7 @@ function fxActionIds(fx) {
     if (fxReviewCard(it)) ids.push(String(it.id));
   });
   fxStaleRows(fx.board).forEach(function (r) { ids.push(String(r.id)); });
-  fxParkedRows(fx.board).forEach(function (r) { ids.push(String(r.id)); });
+  fxParkedRows(fx.board, fx.alerts).forEach(function (r) { ids.push(String(r.id)); });
   fxPullRows(fx.prs, fxBuildMode(fx)).forEach(function (r) { if (r.needsYou) ids.push(r.id); });
   return ids;
 }
@@ -4694,7 +4659,8 @@ function fxParkedRowEl(row) {
     h("button", { class: "link-btn ts", type: "button", "data-action": "open-item",
       title: "Open " + row.id + " in the Backlog tab",
       onClick: function () { fxOpenInBacklog(row.id); } }, row.id),
-    row.name + ": " + row.reason,
+    h("span", { class: "fx-pre" }, row.name),
+    h("div", { class: "fx-detail fx-pre fx-parked-text" }, row.text),
     h("div", { class: "fx-card-actions" }, note, sendBack, remove.el), err.box);
   if (fxUI.busy[String(row.id)]) ui.busy(true);
   return ui.el;
@@ -4841,7 +4807,7 @@ function fxNeedsYouPanel(fx) {
   const pulls = fxPullRows(fx.prs, fxBuildMode(fx), function (ask) { return fxAskLines(ask); })
     .filter(function (r) { return r.needsYou; });
   const stale = fxStaleRows(board);
-  const parked = fxParkedRows(board);
+  const parked = fxParkedRows(board, fx.alerts);
   const body = [];
   const waiting = dxCount(board);
   if (waiting) {
@@ -4863,9 +4829,9 @@ function fxNeedsYouPanel(fx) {
     body.push(h("ul", { class: "fx-list", id: "fx-stale" }, stale.map(fxStaleRowEl)));
   }
   if (parked.length) {
-    if (pulls.length || cards.length || stale.length) body.push(h("div", { class: "fx-subhead" }, "Parked"));
-    body.push(h("div", { class: "fx-detail" }, "A parked item keeps its place against the " +
-      "selection limit until you send it back to groom (with a note for the next groom) or remove it."));
+    if (pulls.length || cards.length || stale.length) body.push(h("div", { class: "fx-subhead" }, "Stopped"));
+    body.push(h("div", { class: "fx-detail" }, "A stopped item still counts towards the number of " +
+      "items the factory takes on, until you send it back (with a note that says what to change) or remove it."));
     body.push(h("ul", { class: "fx-list", id: "fx-parked" }, parked.map(fxParkedRowEl)));
   }
   if (!body.length) body.push(h("div", { class: "fx-detail" }, "Nothing is waiting on you."));

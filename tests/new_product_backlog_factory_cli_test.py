@@ -2754,6 +2754,119 @@ class CardWordsTabTest(unittest.TestCase):
             self.assertNotIn(old, html)
 
 
+class AlertsTabTest(_Rows):
+    """What a standing state means is written once, in factory_asks: the
+    health panel, the parked rows and the lines beside them show the
+    sentence factory.status sends, for each kind of alert."""
+
+    HELPERS = ["factoryHealth", "fxParkedRows", "fxNotNowLines", "fxMergeErrorText", "fxMainText"]
+    CALL = ("{health: factoryHealth(c, Date.parse(c.now)), parked: fxParkedRows(c.board, c.alerts), "
+            "notNow: fxNotNowLines(c.notNow, c.alerts), merge: fxMergeErrorText(c.alerts), "
+            "main: fxMainText(c.main, c.alerts)}")
+    NOW = "2026-12-24T10:00:00Z"
+
+    def status(self, state=None, **over):
+        """A status of a switched-on factory that ticked just now, its
+        alerts as factory.status adds them."""
+        cfg = json.loads(json.dumps(factory_store.DEFAULT_CONFIG))
+        cfg["enabled"] = True
+        out = {"now": self.NOW, "config": cfg, "stopped": None, "stoppedEverywhere": None, "board": {},
+               "blackout": {"active": False, "until": None, "next": None}, "main": None,
+               "state": dict({"lastTick": self.NOW, "run": None}, **(state or {}))}
+        out["notNow"] = out["state"].get("notNow", {})
+        out.update(over)
+        if out["config"] is None:
+            out["config"] = dict(cfg, enabled=False)
+        out["alerts"] = factory_asks.standing(out)
+        return out
+
+    def hold(self, kind, **over):
+        return {"hold": dict({"kind": kind, "since": self.NOW, "detail": "the reason", "until": None,
+                              "nextProbeAt": "2026-12-24T10:30:00Z", "tries": 1, "model": None,
+                              "item": None, "stage": None}, **over)}
+
+    def cases(self):
+        """(the alert's kind, the status, where the page shows it)."""
+        board = {"parked": [
+            {"id": "BL-007", "name": "Digest", "stageSince": self.NOW, "parkedFrom": "build",
+             "parkedReason": "build failed 3 times: the tests fail"},
+            {"id": "BL-008", "name": "Guide", "stageSince": self.NOW, "parkedReason": "it needs a person"}]}
+        aside = {"check": "workspace", "detail": "the disk is full", "since": self.NOW, "seen": self.NOW,
+                 "item": "BL-001", "unchecked": False}
+        stop = {"by": "telegram", "at": None, "everywhere": True}
+        cases = [("hold-" + kind, self.status(self.hold(kind)), "health") for kind in (
+            "login", "limit", "start", "service", "api-billing", "overage", "connectors", "unverified")]
+        return cases + [
+            ("hold-model", self.status(self.hold("model", model="opus-9", item="BL-007", stage="build")),
+             "health"),
+            ("hold-other", self.status(self.hold("something-new")), "health"),
+            ("off", self.status(config=None), "health"),
+            ("stopped", self.status(stopped={"by": "editor", "at": None}), "health"),
+            ("stopped-everywhere", self.status(stopped=stop, stoppedEverywhere=stop), "health"),
+            ("commit", self.status({"commitFailed": {"at": self.NOW, "since": self.NOW,
+                                                     "reason": "a hook refused it"}}), "health"),
+            ("merge", self.status({"mergeError": {"reason": "HTTP 502", "since": self.NOW}}), "merge"),
+            ("main-behind", self.status({"mainBehind": {"by": 3, "since": self.NOW,
+                                                        "reason": "a file is staged"}}), "main"),
+            ("not-now", self.status({"notNow": {
+                "build": aside, "verify": dict(aside, detail="no sandbox")}}), "notNow"),
+            ("parked", self.status(board=board), "parked"),
+            ("parked-other", self.status(board=board), "parked")]
+
+    @requires_node
+    def test_each_standing_state_is_said_in_the_servers_words(self):
+        cases = self.cases()
+        self.assertEqual({kind for kind, _, _ in cases}, set(factory_asks.ALERTS))
+        shown = run_tab(self.HELPERS, self.CALL, [status for _, status, _ in cases])
+        for (kind, status, where), page in zip(cases, shown):
+            with self.subTest(kind=kind):
+                texts = [a["text"] for a in status["alerts"] if a["kind"] == kind]
+                self.assertTrue(texts)
+                got = page[where]
+                if where == "health":
+                    # A stop and a switch-off are followed by what the page's own clock
+                    # and its Resume button add; every other state is the sentence alone.
+                    said = got["detail"]
+                    if kind in ("off", "stopped-everywhere"):
+                        said = said[:len(texts[0])]
+                    self.assertEqual([said], texts)
+                elif where == "merge":
+                    self.assertEqual([got], texts)
+                elif where == "parked":
+                    self.assertLessEqual(set(texts), {row["text"] for row in got})
+                else:
+                    self.assertEqual(got, texts)
+
+    @requires_node
+    def test_the_status_of_a_real_project_reaches_the_page_in_the_same_words(self):
+        """factory.status itself, with an item that stopped and the factory
+        switched off: the list it sends is the one the page reads."""
+        data = core.load(self.path)
+        item = core.add_item(data, name="Digest", description="A weekly digest.")
+        core.set_factory(data, item["id"], {
+            "stage": "parked", "stageSince": self.NOW, "attempts": {"build": 3}, "parkedFrom": "build",
+            "parkedReason": "build failed 3 times: the tests fail"})
+        core.save(self.path, data)
+        with mock.patch.dict(os.environ, self.env):
+            status = json.loads(json.dumps(factory.status(self.path)))
+        page = run_tab(self.HELPERS, self.CALL, [status])[0]
+        said = {a["kind"]: a["text"] for a in status["alerts"]}
+        self.assertEqual(set(said), {"off", "parked"})
+        self.assertEqual([row["text"] for row in page["parked"]], [said["parked"]])
+        self.assertTrue(page["health"]["detail"].startswith(said["off"]))
+
+    def test_the_page_holds_none_of_the_sentences(self):
+        html = re.sub(r'"\s*\+\s*"', "", EDITOR.read_text(encoding="utf-8"))
+        looked = 0
+        for kind, sentence in factory_asks.ALERTS.items():
+            for piece in re.split(r"\{[a-z]+\}", sentence):
+                if len(piece.strip()) < 24:
+                    continue
+                looked += 1
+                self.assertNotIn(piece.strip(), html, kind)
+        self.assertGreaterEqual(looked, len(factory_asks.ALERTS))
+
+
 HOSTILE_HOME = "/Users/somebody/secret/plans"
 
 
