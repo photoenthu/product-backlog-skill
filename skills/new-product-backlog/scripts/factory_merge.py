@@ -112,6 +112,9 @@ BODY_MAX = 60_000
 # what was lost.
 BODY_CUT = ("- The rest of this description was cut. Run factory prs with --full to see "
             "the notes for you to add.")
+# The end of the last line: nothing rewrites the text after its push.
+BODY_AGE = ("This text is from when the pull request was last pushed: GitHub shows what has "
+            "happened since.")
 # safe writes some characters as several (a "&" as "&amp;", a "_" with a
 # backslash), so a text of the ask gets this many times its own limit: one
 # within its limit is then cut only when it is mostly such characters.
@@ -412,7 +415,7 @@ def _answered(decision) -> tuple:
     else:
         said = answer.get("text") or ""
     by = {"operator": "the operator", "default": "its default, at the deadline",
-          "precedent": "a precedent"}.get(answer.get("by"))
+          "precedent": "a precedent"}.get(str(answer.get("by")))
     return said, by
 
 
@@ -483,10 +486,13 @@ def _ask(item, cfg) -> dict:
     """The ask as the pull request's text says it: factory_asks.pull_ask of
     the row as it stands once the branch is pushed. The row still says
     `local` while the text is written, but whoever reads the text reads it
-    beside the merge button: so the verb is "merge". And a reason that came
-    from watching GitHub (factory_asks.LATE) is left out. It may be about
-    the push before this one, and nothing takes it out of the text when it
-    is over; GitHub shows a failed check and a conflict by itself."""
+    beside the merge button: so the verb is "merge". And the reasons of
+    factory_asks.LATE are left out. Most come from watching GitHub: such a
+    one may be about the push before this one, and nothing takes it out of
+    the text when it is over; GitHub shows a failed check and a conflict by
+    itself. `verify` and `review` are in LATE too, and come from the gates:
+    a row with either is never pushed (_rows_agree), so no text is written
+    for it."""
     obj = _obj(item)
     pr = _rec(obj, "pr")
     why = pr.get("why") if isinstance(pr.get("why"), list) else []
@@ -506,16 +512,18 @@ def _ask_section(ask) -> list:
     """The lines the pull request's text opens with, from _ask's answer. The
     headings are factory_asks.lines' own, taken in its order (a part with
     nothing in it has none), so GitHub says what the tab and the command
-    line say."""
+    line say. Each has a plain one to fall back on: the branch is pushed by
+    now, and nothing here may raise."""
     heads = iter([text for kind, text in asks.lines(ask) if kind == "head"])
     out = ["**What changed:** " + safe(ask["changed"], SAFE_ROOM * core.ASK_CHANGED_MAX), ""]
     if ask["look"]:
-        out += [f"## {next(heads)}", ""]
+        out += [f"## {next(heads, 'Before you merge')}", ""]
         out += [f"{n}. {_ask_point(p)}" for n, p in enumerate(ask["look"], 1)] + [""]
     if ask["know"]:
-        out += [f"## {next(heads)}", ""] + [f"- {_ask_point(p)}" for p in ask["know"]] + [""]
+        out += [f"## {next(heads, 'Good to know')}", ""]
+        out += [f"- {_ask_point(p)}" for p in ask["know"]] + [""]
     if ask["after"]:
-        out += [f"## {next(heads)}", ""]
+        out += [f"## {next(heads, 'After merging')}", ""]
         out += [f"- {safe(line, SAFE_ROOM * core.ASK_AFTER_MAX)}" for line in ask["after"]] + [""]
     if ask["standing"]:
         # Last, as in factory_asks.lines: it may speak of "what is noted
@@ -529,7 +537,8 @@ def body(item, cfg) -> str:
     config only. It opens with the ask (_ask, _ask_section): what changed,
     what to look at before the merge, what is good to know, what is left to
     do after it. Everything else is the detail (_detail), closed inside one
-    fold whose summary counts what is there, and a last line names the item.
+    fold whose summary counts what is there, and a last line names the item
+    and says how old the text is.
 
     Every text anyone but this code wrote goes through safe, and follows a
     mark this code wrote on the same line (LINE_STARTS, or a number and a
@@ -540,13 +549,54 @@ def body(item, cfg) -> str:
     counts = next((text for kind, text in asks.lines(ask) if kind == "detail"), "Full detail")
     top = "\n".join(_ask_section(ask)
                     + ["<details>", f"<summary>{counts}</summary>", "", ""])
-    end = f"\n</details>\n\nBuilt by the backlog factory from {safe(item.get('id'), 20)}."
+    end = (f"\n</details>\n\nBuilt by the backlog factory from {safe(item.get('id'), 20)}. "
+           + BODY_AGE)
     detail = _detail(item)
     room = BODY_MAX - len(top) - len(end)
     if len(detail) > room:
         kept = detail[:room - len(BODY_CUT) - 3]
         detail = kept[:max(0, kept.rfind("\n"))] + "\n\n" + BODY_CUT + "\n"    # whole lines only
     return top + detail + end
+
+
+def _recorded(item, say) -> list:
+    """[(heading, lines)]: the choices the build made, the decisions, the
+    assumptions and what was left out on purpose (the follow-ups, then the
+    surfaces), in the order they are shown and as many of each as
+    factory_asks._detail counts. The one reading of them: the pull request's
+    text takes it with `say` = safe, detail_sections with plain lines.
+    `say(text, limit)` bounds every text anyone but this code wrote."""
+    obj = _obj(item)
+    built = _rec(obj, "build")
+    decided = []
+    for decision in _list(obj.get("decisions")):
+        said, by = _answered(decision)
+        decided.append(f"{say(decision.get('question'), core.QUESTION_MAX)}: "
+                       f"{say(said, core.WRITTEN_ANSWER_MAX)}"
+                       + (f" (answered by {by})" if by else ""))
+    return [
+        ("Choices the build made", [
+            f"{say(c.get('question'), core.QUESTION_MAX)}: {say(c.get('choice'), core.CHOICE_MAX)}"
+            f". Why: {say(c.get('why'), core.WHY_MAX)}" for c in _list(built.get("choices"))]),
+        ("Decisions", decided),
+        ("Assumptions", [
+            f"{say(a.get('question'), core.QUESTION_MAX)}: "
+            f"{say(a.get('answer'), core.ENTRY_ANSWER_MAX)}"
+            for a in _list(obj.get("assumptions"))]),
+        ("Left out on purpose",
+         [say(f, core.FOLLOW_UP_MAX) for f in _texts(built.get("followUps"))]
+         + [f"{say(s['kind'], 20)}, {say(s['name'], core.SURFACE_NAME_MAX)}: "
+            f"{say(s['why'], core.SURFACE_WHY_ROW_MAX)}" for s in notes(item)["leftOut"]])]
+
+
+def detail_sections(item) -> list:
+    """[{"head", "lines"}]: what _recorded reads, as plain text for the
+    command line and the tab, a section with nothing in it left out. Each
+    text is one bounded line (store.one_line) and not safe's: the zero-width
+    spaces safe adds even without Markdown are for GitHub, and would be
+    copied out of a terminal unseen. Never raises on a row of any shape."""
+    return [{"head": head, "lines": lines}
+            for head, lines in _recorded(item, store.one_line) if lines]
 
 
 def _detail(item) -> str:
@@ -570,19 +620,10 @@ def _detail(item) -> str:
     verified, reviewed = _rec(obj, "verify"), _rec(obj, "reviewed")
     out = ["Summary: " + safe(built.get("summary") or "The build gave no summary.",
                               core.SUMMARY_MAX), ""]
-    out += _section("Choices the build made", [
-        f"- {safe(c.get('question'), core.QUESTION_MAX)}: {safe(c.get('choice'), core.CHOICE_MAX)}"
-        f". Why: {safe(c.get('why'), core.WHY_MAX)}" for c in _list(built.get("choices"))])
-    decided = []
-    for decision in _list(obj.get("decisions")):
-        said, by = _answered(decision)
-        decided.append(f"- {safe(decision.get('question'), core.QUESTION_MAX)}: "
-                       f"{safe(said, core.WRITTEN_ANSWER_MAX)}"
-                       + (f" (answered by {by})" if by else ""))
-    out += _section("Decisions", decided)
-    out += _section("Assumptions", [
-        f"- {safe(a.get('question'), core.QUESTION_MAX)}: {safe(a.get('answer'), core.ENTRY_ANSWER_MAX)}"
-        for a in _list(obj.get("assumptions"))])
+    *recorded, left_out = [(head, [f"- {line}" for line in lines])
+                           for head, lines in _recorded(item, safe)]
+    for head, lines in recorded:
+        out += _section(head, lines)
     checked = ["Verification passed." if verified.get("passed") is True
                else "Verification did not pass."]
     commands = _list(verified.get("commands"))
@@ -646,10 +687,7 @@ def _detail(item) -> str:
     out += _section("For you to add", [
         f"- {safe(note['file'], core.PATH_MAX)}: {safe(note['text'], core.DOC_NOTE_MAX)}"
         for note in mine["docNotes"]])
-    out += _section("Left out on purpose",
-                    [f"- {safe(f, core.FOLLOW_UP_MAX)}" for f in _texts(built.get("followUps"))]
-                    + [f"- {safe(s['kind'], 20)}, {safe(s['name'], core.SURFACE_NAME_MAX)}: "
-                       f"{safe(s['why'], core.SURFACE_WHY_ROW_MAX)}" for s in mine["leftOut"]])
+    out += _section(*left_out)
     return "\n".join(out)               # out ends with an empty line
 
 
@@ -1142,7 +1180,8 @@ def pulls(data, cfg) -> list:
     "why"}): instruction_notes(row), each [] for a row without them, and
     "ask": what the operator reads first (factory_asks.pull_ask(row, cfg):
     what changed, what to look at, what is good to know), as data. The
-    command line, the tab and Telegram say it; it decides nothing here}.
+    command line, the tab and Telegram say it; it decides nothing here, and
+    "detailSections": what that ask's `detail` counts (detail_sections)}.
     wouldMerge is true only when every gate passes today and nothing on the
     row says a person merges: who is factory, no reason, not taken over.
     canPush is true only for a local record the operator's push would not
@@ -1185,6 +1224,7 @@ def pulls(data, cfg) -> list:
         entry.update(notes(row))
         entry.update(instruction_notes(row))
         entry["ask"] = asks.pull_ask(row, cfg)
+        entry["detailSections"] = detail_sections(row)
         out.append(entry)
     return out
 

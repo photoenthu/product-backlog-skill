@@ -496,12 +496,38 @@ class PromptTest(unittest.TestCase):
     def test_it_names_what_code_shows_as_a_look_whatever_the_review_says(self):
         said = " ".join(self.raw().split("4. Give every point its `level`.")[1]
                         .split("5. `after`")[0].split())
-        always = [key for key in asks.GIVEN + asks.OUTCOMES if asks.always_look(key, {})]
+        always = [key for key in asks.GIVEN + asks.OUTCOMES
+                  if asks.always_look(key, {}) and key not in asks.CODE_SAYS]
         for key in always + ["door"]:
             with self.subTest(key=key):
                 self.assertIn(f"`{key}`", said)
-        for key in ("size", "instructions", "unreviewed-end", "replayed"):
+        self.assertIn("`unreviewed-end` when `withheld` is listed too", said)
+        for key in ("size", "instructions", "tried-to-push", "replayed"):
             self.assertNotIn(f"`{key}`", said)
+
+    def test_it_says_that_a_look_holds_nothing_back(self):
+        self.assertIn("A `look` holds nothing back: with `pass` the factory may merge the change "
+                      "by itself, and then nobody reads the ask first. When a person must decide "
+                      "before the change goes in, your verdict is `escalate`.", self.text())
+
+    def test_it_says_what_the_factory_writes_itself(self):
+        text = self.text()
+        self.assertIn("Write no point for `withheld` or `tried-to-push`: the factory says those "
+                      "two itself.", text)
+        self.assertEqual(text.count("(the factory writes this point itself)"),
+                         len(asks.CODE_SAYS))
+        self.assertIn("Write no line for the notes the build left (`docNotes`): the factory adds "
+                      "that line itself.", text)
+
+    def test_a_flag_of_the_item_is_judged_by_the_reviewer(self):
+        said = " ".join(self.raw().split("- `door`: the change was")[1]
+                        .split("- `tests-changed`: ")[0].split())
+        for words in ("Code then compared only the names of the changed files with the flag",
+                      "a flag may watch no file at all",
+                      "say whether it does what the flag is about",
+                      "the point is a `know`", "the point is a `look` and says what to read"):
+            self.assertIn(words, said)
+        self.assertNotIn("touches none", said)
 
     def test_the_schema_holds_the_limits_and_allows_no_other_keys(self):
         # `ask` is the one field with neither: the test above.
@@ -2256,14 +2282,18 @@ class AskTest(Project):
         got = self.answer(passed(ask={"points": points}))
         self.assertNotIn("ask", got["factory"]["reviewed"])
 
-    def test_a_point_about_what_was_withheld_is_kept_from_the_runs_facts(self):
+    def test_a_point_about_what_was_withheld_is_never_kept(self):
         path = store.runs_dir(self.backlog) / "run-1" / review.FACTS_FILE
         ask = {"points": [point("withheld", "look", "Part of it was not read.", "Read it.")]}
-        self.assertNotIn("ask", self.answer(passed(ask=ask))["factory"]["reviewed"])
-        facts = dict(json.loads(path.read_text()), withheld=["a.bin: a binary file"])
-        path.write_text(json.dumps(facts))
-        got = self.answer(passed(ask=ask))
-        self.assertEqual(got["factory"]["reviewed"]["ask"], ask)
+        for withheld in ([], ["a.bin: a binary file"]):
+            path.write_text(json.dumps(dict(json.loads(path.read_text()), withheld=withheld)))
+            got = self.answer(passed(ask=copy.deepcopy(ask)))
+            self.assertNotIn("ask", got["factory"]["reviewed"])
+            self.assertEqual(got["events"][0][1]["ask"], {"points": 0, "dropped": 1})
+        # What the operator sees is the ready-made point.
+        shown = asks.pull_ask({"id": "BL-001", "factory": dict(
+            self.item()["factory"], **got["factory"])}, config())
+        self.assertIn(("withheld", "code"), [(p["about"], p["by"]) for p in shown["look"]])
 
     def test_changes_keep_no_ask_and_say_nothing_of_one(self):
         got = self.answer(changes(ask=copy.deepcopy(ASK)))
@@ -2289,12 +2319,13 @@ class PlainLineTest(unittest.TestCase):
     """factory_asks may not import factory_stages, so it holds its own check
     of a plain line (core.is_plain_line). This keeps its answers those of
     the one every other text of a result is held to. The two part on a blank
-    text alone: stages.plain_line_problem has nothing against one (its
-    callers ask for that apart), and a blank part of an ask is no part."""
+    text alone, and on one with no letter or digit in it: the other check has
+    nothing against either (its callers ask for that apart), and a part of
+    an ask that shows nothing is no part."""
 
     def test_the_two_checks_give_the_same_answers(self):
         cases = ["One plain line.", " spaces around ", "caf\u00e9 \u65e5\u672c \U0001f3f3",
-                 "\U0001f468\u200d\U0001f469", "a\u200cb", "a `b` c", "a ``b`` c",
+                 "x \U0001f468\u200d\U0001f469", "a\u200cb", "a `b` c", "a ``b`` c",
                  "one\ntwo", "one\rtwo", "a\tb", "nul\x00", "\x1b[2J", "a\x85b", "a\u2028b",
                  "a\u2029b", "a\ud800b", "a\u202eb", "\ufeffa", "a\u200bb", "a\u00adb",
                  "a\U000e0041b", "```", "a ``` b"]
@@ -2302,7 +2333,7 @@ class PlainLineTest(unittest.TestCase):
             with self.subTest(text=ascii(text)):
                 self.assertTrue(text.strip())
                 self.assertIs(asks._plain(text, 100), stages.plain_line_problem(text) is None)
-        for blank in ("", "   "):
+        for blank in ("", "   ", "\u3164", "\U0001f468\u200d\U0001f469"):
             self.assertFalse(asks._plain(blank, 100))
             self.assertIsNone(stages.plain_line_problem(blank))
         self.assertTrue(asks._plain("x" * 100, 100))

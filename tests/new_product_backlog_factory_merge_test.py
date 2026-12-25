@@ -10,6 +10,7 @@ roots and the machine folder are temporary folders in every test."""
 import copy
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -161,7 +162,8 @@ DETAIL_0_19_0 = (
     "## For you to add\n\nNone.\n\n## Left out on purpose\n\n"
     "- Link it from the README.\n")
 FOLD = "<details>\n<summary>"
-LAST = "\n</details>\n\nBuilt by the backlog factory from BL-001."
+LAST = ("\n</details>\n\nBuilt by the backlog factory from BL-001. This text is from when the pull "
+        "request was last pushed: GitHub shows what has happened since.")
 
 
 def body_of(it, cfg=None):
@@ -665,7 +667,7 @@ class SafeTest(unittest.TestCase):
                         "## Left out on purpose"):
             self.assertIn(heading, text)
         self.assertTrue(detail_of(text).startswith("Summary: Added the guide.\n"))
-        self.assertTrue(text.endswith("Built by the backlog factory from BL-001."))
+        self.assertTrue(text.endswith(LAST))
         self.assertIn("passed", text)
         self.assertIn("failed", text)
         self.assertIn("lint", text)
@@ -754,6 +756,8 @@ class SafeTest(unittest.TestCase):
         # settings; a concern that is only good to know; a reason that no
         # concern in force stands for. It may speak of what is noted above.
         large = build_record(C1, C2, lines=900)
+        self.assertIn("This item was not cleared for the factory to merge by itself",
+                      asks.STANDING["route"])
         rows = [(asks.STANDING[why], [why], None) for why in asks.SETTINGS]
         rows += [(asks.STANDING_NOTED, ["size"], large),
                  (asks.STANDING_UNNAMED.format(verb="merge"), ["door"], None)]
@@ -839,6 +843,64 @@ class SafeTest(unittest.TestCase):
             if re.match(r"\d+\. |- ", line):
                 self.assertEqual(len(re.findall(r"(?<!\\)\*\*", line)) in (0, 2), True, line)
         self.assertEqual(detail_of(got), DETAIL_0_19_0)
+
+    def test_hostile_facts_in_the_ready_made_points_hold_nothing_raw(self):
+        # The review wrote no ask, so every sentence is code's, filled from
+        # what a model, a file name or GitHub brought into the row.
+        def rows():
+            path = HOSTILE[:300]
+            it = hostile_item()
+            it["factory"]["build"].update(
+                door={"name": HOSTILE[:100], "matched": "path " + path},
+                testsChanged=[path, HOSTILE[20:220]], lines=900, method="full",
+                reviewedLast=False, replayed=True, docNotes=[{"file": path, "text": HOSTILE}],
+                instructions=[{"file": path, "added": 2, "deleted": 1}])
+            it["factory"]["reviewed"].update(
+                verdict="escalate", withheld=[HOSTILE[:150], HOSTILE[30:180]],
+                unfinished=[path], notPlain=[{"file": path, "text": "t", "why": "w"}])
+            yield it, ["door", "tests-changed", "tried-to-push", "withheld", "unreviewed-end",
+                       "escalated", "not-plain", "unfinished"]
+            it = copy.deepcopy(it)              # the flag of the item, beside the edit
+            it["factory"]["build"]["door"] = None
+            it["factory"]["triage"]["door"] = {"name": HOSTILE[:100],
+                                               "matched": f'word "{HOSTILE[:80]}" in the notes'}
+            yield it, ["door"]
+            it = copy.deepcopy(it)              # and alone
+            del it["factory"]["build"]["instructions"]
+            yield it, ["door"]
+
+        for mode in ("notes", "edit"):
+            cfg = config()
+            cfg["stages"]["build"]["instructions"] = mode
+            for it, abouts in rows():
+                it["factory"]["build"]["triedToPush"] = True
+                # A check's name is GitHub's: its point is not in this text, but
+                # the sentence is held to the same rule.
+                it["factory"]["pr"].update(why=["checks-failed"], state="open",
+                                           seen={"failed": [HOSTILE[:100], "@b #2 <i>"]})
+                ask = asks.pull_ask(it, cfg)
+                self.assertTrue(set(abouts) <= {p["about"] for p in ask["look"]}, ask["look"])
+                self.assertEqual({p["by"] for p in ask["look"] + ask["know"]}, {"code"})
+                self.assertEqual(ask["look"][0]["about"], "checks-failed")
+                self.assert_written_by_code("1. " + merge._ask_point(ask["look"][0]))
+                text = body_of(it, cfg)
+                self.assert_written_by_code(text)
+                self.assertEqual((text.count("<details>"), text.count("</details>")), (1, 1))
+                self.assertLessEqual(len(text), merge.BODY_MAX)
+
+    def test_a_heading_the_lines_do_not_give_never_raises(self):
+        # The branch is pushed by the time the text is written.
+        it = asked_item()
+        with mock.patch.object(asks, "lines", return_value=[]):
+            text = body_of(it)
+        for head in ("## Before you merge\n", "## Good to know\n", "## After merging\n"):
+            self.assertIn(head, text)
+
+    def test_the_notes_and_three_lines_of_the_review_all_stand_after_merging(self):
+        it = noted_item()
+        it["factory"]["reviewed"]["ask"] = {"after": ["One.", "Two.", "Three."]}
+        self.assertIn("## After merging\n\n- Add 2 notes to CLAUDE.md, docs/AGENTS.md (the text "
+                      "is in the detail).\n- One.\n- Two.\n- Three.\n\n", ask_of(body_of(it)))
 
     def test_a_texts_own_limit_leaves_room_for_what_safe_adds(self):
         # At its limit, with characters safe writes as two: nothing is cut.
@@ -982,7 +1044,7 @@ class SafeTest(unittest.TestCase):
         self.assertNotIn(merge.BODY_CUT, body_of(item()))
 
     def test_the_longest_ask_is_never_cut(self):
-        full = "&" * 400
+        full = "a" + "&" * 399
         it = asked_item()
         it["factory"]["build"].update(
             triedToPush=True, replayed=True, method="full", reviewedLast=False,
@@ -3726,7 +3788,69 @@ class PullsTest(unittest.TestCase):
             "notPlain": [], "ask": {
                 "verb": "push", "changed": "Added the guide.", "changedBy": "build",
                 "look": [], "know": [], "after": [], "standing": asks.STANDING["mode"],
-                "detail": {"choices": 1, "decisions": 0, "assumptions": 0, "leftOut": 1}}})
+                "detail": {"choices": 1, "decisions": 0, "assumptions": 0, "leftOut": 1}},
+            "detailSections": [
+                {"head": "Choices the build made",
+                 "lines": ["Where?: docs/. Why: The convention."]},
+                {"head": "Left out on purpose", "lines": ["Link it from the README."]}]})
+
+    def test_the_sections_hold_what_the_ask_counts(self):
+        # On rows of any shape, the lines of each section are as many as the
+        # ask's detail says, and the same as in the pull request's text.
+        rng = random.Random(20)
+        texts = ["One.", "", " two\nlines ", "@me #7 <b>", 5, None, [], "x" * 900]
+        said = lambda *names: {name: rng.choice(texts) for name in names if rng.random() < .9}
+
+        def some(make):
+            return [rng.choice([make(), make(), make(), "x", None])
+                    for _ in range(rng.randrange(5))]
+
+        heads = (("choices", "Choices the build made"), ("decisions", "Decisions"),
+                 ("assumptions", "Assumptions"), ("leftOut", "Left out on purpose"))
+        for n in range(300):
+            row = self.row()
+            row["factory"]["build"].update(
+                choices=some(lambda: said("question", "choice", "why")),
+                followUps=some(lambda: rng.choice(texts)),
+                surfaces=some(lambda: dict(said("kind", "name", "why"),
+                                           status=rng.choice(["left-out", "changed"]))))
+            row["factory"].update(
+                decisions=some(lambda: dict(said("question"), answer=rng.choice(
+                    [None, "x", {"text": rng.choice(texts), "by": rng.choice(["operator", []])},
+                     {"option": rng.choice(["a", []]), "by": "default"}]),
+                    options=rng.choice([None, [{"key": "a", "label": rng.choice(texts)}]]))),
+                assumptions=some(lambda: said("question", "answer")))
+            with self.subTest(n=n):
+                [entry] = merge.pulls(self.data(row), config())
+                sections = {s["head"]: s["lines"] for s in entry["detailSections"]}
+                counts = entry["ask"]["detail"]
+                self.assertEqual({key: len(sections.get(head, [])) for key, head in heads},
+                                 counts)
+                self.assertEqual(list(sections), [head for key, head in heads if counts[key]])
+                body = "\n" + merge._detail(row) + "\n"
+                for head, lines in sections.items():
+                    written = body.split(f"\n## {head}\n\n")[1].split("\n\n")[0].split("\n")
+                    self.assertEqual(len(written), len(lines))
+                    for line in lines:
+                        self.assertNotIn("\n", line)
+                        self.assertNotIn(merge.ZWSP, line)
+
+    def test_a_row_from_before_the_ask_has_its_sections(self):
+        row = self.row(decisions=[{"id": "Q1", "question": "Which?", "options": [
+            {"key": "b", "label": "The blue one"}], "answer": {"by": "operator", "option": "b"}}],
+            assumptions=[{"question": "Who reads it?", "answer": "Mail @team, see #7."}])
+        self.assertNotIn("ask", row["factory"]["reviewed"])
+        [entry] = merge.pulls(self.data(row), config())
+        self.assertEqual(entry["detailSections"], [
+            {"head": "Choices the build made", "lines": ["Where?: docs/. Why: The convention."]},
+            {"head": "Decisions",
+             "lines": ["Which?: option b, The blue one (answered by the operator)"]},
+            {"head": "Assumptions", "lines": ["Who reads it?: Mail @team, see #7."]},
+            {"head": "Left out on purpose", "lines": ["Link it from the README."]}])
+        # Nothing to list: no section, not an empty one.
+        bare = self.row()
+        bare["factory"]["build"].update(choices=[], followUps=[])
+        self.assertEqual(merge.pulls(self.data(bare), config())[0]["detailSections"], [])
 
     def test_an_entry_carries_the_ask_and_nothing_else_moves_for_it(self):
         cfg = config()

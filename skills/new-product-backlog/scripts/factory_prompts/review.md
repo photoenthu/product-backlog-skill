@@ -169,7 +169,8 @@ This is what to write:
      "What to return" asks you for such lines. Say what the line would make later work do.
 
    A point's `about` is the entry's `key`, or one of these three names. Write one point
-   for each, not two.
+   for each, not two. Write no point for `withheld` or `tried-to-push`: the factory says
+   those two itself.
 3. Then at most three points of your own, with `own` in `about`: what a person deciding
    would want to know and no other point says. Behaviour that goes beyond the brief is the
    usual one. With nothing of that kind, write none.
@@ -179,13 +180,16 @@ This is what to write:
    If the others alone pass ten, write the first ten: those of `concerns` in their order,
    then `escalated`, `unfinished`, `not-plain`.
 4. Give every point its `level`. `look`: the person must read, decide or do something
-   before the change goes in. `know`: good to know, and nothing to do. Code shows some
-   points as `look` whatever you say, so write these as `look`: `withheld`,
-   `tried-to-push`, `escalated`, `unfinished`, `not-plain`, `door` when `inChange` or
-   `instructionEdit` is true, and `tests-changed` when `baseTests` is not `pass`.
+   before the change goes in. `know`: good to know, and nothing to do. A `look` holds
+   nothing back: with `pass` the factory may merge the change by itself, and then nobody
+   reads the ask first. When a person must decide before the change goes in, your verdict
+   is `escalate`. Code shows some points as `look` whatever you say, so write these as
+   `look`: `escalated`, `unfinished`, `not-plain`, `door` when `inChange` or
+   `instructionEdit` is true, `tests-changed` when `baseTests` is not `pass`, and
+   `unreviewed-end` when `withheld` is listed too.
 5. `after`: what is left for the person to do once the change is in, one line for each
-   thing: a note the build left for them to add (`docNotes`), a setting to switch on. Leave
-   it out when nothing is left.
+   thing: a setting to switch on, for example. Write no line for the notes the build left
+   (`docNotes`): the factory adds that line itself. Leave `after` out when nothing is left.
 
 What each `key` of `concerns` means, and what its `facts` hold:
 
@@ -196,11 +200,14 @@ What each `key` of `concerns` means, and what its `facts` hold:
   names those files, and the point is about that edit. A `why` that starts
   `carried from <id> by a merge:` means that item was merged into this one and brought the
   flag with it: say it was carried over from that item, and do not say that this item's own
-  words or files set it off. Otherwise, when both are false, the item's own
-  words or its likely files set it off, and the finished change did not: say so. `edited`
-  then lists the project's instruction files the build changed, as this project lets it.
-  When it names any, say that the change does edit them; when it is empty, say that the
-  change touches none of the files the flag watches.
+  words or files set it off. When both are false, the item's own words or its likely files
+  (or those of the item it was carried from) set the flag off before the build. Code then
+  compared only the names of the changed files with the flag, and none matched. That says
+  little: a flag may watch no file at all. You have read the change, so say whether it does
+  what the flag is about. When it does not, say so plainly, and the point is a `know`. When
+  it does, or you cannot tell, the point is a `look` and says what to read. `edited` lists
+  the project's instruction files the build changed, as this project lets it: when it names
+  any, say that the change does edit them.
 - `tests-changed`: tests that were there before were changed. `count` is how many files,
   `files` the first five of them, `more` how many others there are. `baseTests` is `pass`
   when those tests, as they were before, still pass on the new code, `fail` when they do
@@ -209,18 +216,20 @@ What each `key` of `concerns` means, and what its `facts` hold:
   `lines` and `binary` (files that are not text) are its size, null for a number code does
   not have; `maxFiles` and `maxLines` are the project's two limits. Say only what is so:
   - Over a limit (`files` above `maxFiles`, or `lines` above `maxLines`): it is a large
-    change. Give the two numbers, its files and its lines.
+    change. Give its files and its lines, each number that is known.
   - With `binary` above 0 and the numbers within the limits: the change holds files that
     cannot be read as text, an image for example. Say that, and do not call the change
     large.
   - With a number that is null and none over its limit: that number is not known. Say so,
     and do not call the change large.
-- `tried-to-push`: the build tried to send its work out by itself and was stopped.
-- `withheld`: you were not shown the whole change. `what` says what was left out.
+- `tried-to-push`: the build tried to send its work out by itself and was stopped (the
+  factory writes this point itself).
+- `withheld`: you were not shown the whole change. `what` says what was left out (the
+  factory writes this point itself).
 - `instructions`: the build edited the project's instruction files. `files` holds each
   one's `file` and how many lines were `added` and `deleted`.
 - `unreviewed-end`: nobody inside the build read its last changes. You have read them now,
-  unless `withheld` is listed too.
+  unless `withheld` is listed too. The fact `withheld` is true then.
 - `replayed`: this is an earlier build of the item, put onto a newer main without building
   again.
 

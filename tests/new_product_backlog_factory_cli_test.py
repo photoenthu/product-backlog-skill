@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -1831,11 +1832,13 @@ class FactoryPrsCliTest(_Rows):
             self.assertNotIn(words, short)
         lines = self.ok("prs", "--full").splitlines()
         at = lines.index("    results: verification passed, the review asked for a person")
-        self.assertEqual(lines[at + 1:at + 6], [
+        self.assertEqual(lines[at + 1:at + 8], [
             "    to add to CLAUDE.md: The timeout has one owner.",
             "    left out (docs, the README): No page describes it yet.",
             "    unfinished: The value is shown on no screen.",
             "    why the factory does not merge it: the review of the built commit did not pass",
+            "    Left out on purpose:",
+            "      - docs, the README: No page describes it yet.",
             heads[1]])
         # One the factory merges has no reason, so no such line.
         self.assertEqual(lines[-1], "    results: verification passed, review passed")
@@ -1880,17 +1883,55 @@ class FactoryPrsCliTest(_Rows):
         self.assertEqual(self.ok("prs").splitlines(), said[:-1] + [said[-1] + more])
         self.assertEqual(self.ok("prs", "--full").splitlines(), said + [
             "    results: verification passed, review passed",
-            "    why the factory does not merge it: merge mode is not on"])
+            "    why the factory does not merge it: merge mode is not on",
+            "    Choices the build made:",
+            "      - Where?: docs/guide.md. Why: The convention.",
+            "    Left out on purpose:",
+            "      - Add a search box.",
+            "      - Add a second page."])
         ask = json.loads(self.ok("prs", "--json"))["prs"][0]["ask"]
         self.assertEqual((ask["verb"], ask["changedBy"], len(ask["look"]), len(ask["know"])),
                          ("merge", "review", 1, 2))
+
+    def more(self):
+        """The line that names the command for the rest when nothing is counted."""
+        return f"    Full detail (more: factory prs {shlex.quote(str(self.path))} --full)"
+
+    def test_a_note_alone_still_names_the_command_that_shows_it(self):
+        self.put("Add the guide", merge_object(
+            pr=open_record(who="operator", why=["mode"]),
+            build=dict(build_record(C1, C2), docNotes=self.NOTED["docNotes"])))
+        lines = self.ok("prs").splitlines()
+        self.assertIn("      - Add 1 note to CLAUDE.md (the text is in the detail).", lines)
+        self.assertEqual(lines[-1], self.more())
+        full = self.ok("prs", "--full")
+        self.assertIn("    to add to CLAUDE.md: The timeout has one owner.", full)
+        self.assertNotIn("(more:", full)
+
+    def test_hostile_text_in_a_section_is_one_plain_line(self):
+        bad = "a\x1b[2J\nBL-999  forged\u202e"
+        build = dict(build_record(C1, C2), choices=[{"question": bad, "choice": bad, "why": bad}],
+                     followUps=[bad])
+        item = {"id": "BL-001", "name": "Sample", "status": "in-progress", "factory": merge_object(
+            pr=open_record(who="operator", why=["mode"]), build=build,
+            assumptions=[{"question": bad, "answer": bad}])}
+        [pull] = factory_merge.pulls({"items": [item]}, factory_store.DEFAULT_CONFIG)
+        # As pulls sends it, and as a text no reading cleaned.
+        raw = dict(pull, detailSections=[{"head": bad, "lines": [bad]}])
+        for given, count in ((pull, 6), (raw, 2)):
+            lines = backlog._pull_detail(given)[2:]
+            self.assertEqual(len(lines), count)
+            for line in lines:
+                self.assertTrue(line.startswith("    "), line)
+                self.assertFalse(any(unicodedata.category(c).startswith("C") for c in line), line)
 
     def test_with_nothing_to_look_at_one_sentence_says_why_it_is_yours(self):
         self.put("Add the guide", merge_object(pr=open_record(who="operator", why=["mode"])))
         self.assertEqual(self.ok("prs").splitlines(), [
             "BL-001  Add the guide  #5  you merge it",
             "    What changed: Added the guide.",
-            "    Nothing here needs checking. You merge every change in this project yourself."])
+            "    Nothing here needs checking. You merge every change in this project yourself.",
+            self.more()])
 
     def test_the_command_for_more_quotes_a_path_with_a_space(self):
         self.path = self.root / "my project" / "backlog.json"
@@ -1954,7 +1995,9 @@ class FactoryPrsCliTest(_Rows):
             "    to add to CLAUDE.md: The timeout has one owner.",
             "    left out (docs, the README): No page describes it yet.",
             "    why the factory does not merge it: the review asked for a person, or could "
-            "not see all of the change"])
+            "not see all of the change",
+            "    Left out on purpose:",
+            "      - docs, the README: No page describes it yet."])
         shown = json.loads(self.ok("prs", "--json"))["prs"][0]
         self.assertEqual(shown["instructions"], self.EDITS)
         self.assertEqual(shown["instructionWords"], ["changes CLAUDE.md (+3, -1)",
@@ -2055,7 +2098,7 @@ class FactoryPrsCliTest(_Rows):
         self.assertEqual(self.ok("prs").splitlines(), [
             "BL-001  Add the guide  not pushed  the factory merges it after you push it "
             "(factory pr <path> BL-001 --open)",
-            "    What changed: Added the guide."])
+            "    What changed: Added the guide.", self.more()])
 
     def test_a_local_record_that_keeps_its_number(self):
         self.put("Add the guide", merge_object(pr={
@@ -2109,7 +2152,7 @@ class FactoryPrsCliTest(_Rows):
         self.assertEqual(seen, [False])
         self.assertEqual(out.splitlines(), [
             "BL-001  Add the guide  #5  the factory merges it",
-            "    What changed: Added the guide."])
+            "    What changed: Added the guide.", self.more()])
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_a_review_that_could_not_see_everything_says_so(self):
@@ -2300,6 +2343,10 @@ class AskLinesTabTest(unittest.TestCase):
             merge_object(pr=open_record(who="operator", why=["size"]),
                          build=build_record(C1, C2, lines=5000)),
             merge_object(pr=open_record(who="operator", why=["size"])),
+            # A note the build left, and lines of the review's after it.
+            merge_object(pr=open_record(who="operator", why=["mode"]),
+                         build=dict(build_record(C1, C2), **FactoryPrsCliTest.NOTED),
+                         reviewed=dict(review, ask={"after": ["One.", "Two.", "Three."]})),
         ]
         return [{"id": "BL-001", "name": "Add the guide", "factory": obj} for obj in objects]
 
@@ -2357,7 +2404,10 @@ class HostileTextTest(_Rows):
     def test_nothing_printed_holds_a_path_or_a_control_character(self):
         for args in (("prs",), ("status",)):
             with self.subTest(args=args):
-                out = self.ok(*args)
+                # The one path it may hold is the one the operator typed, in
+                # the command it names.
+                out = self.ok(*args).replace(
+                    f"(more: factory prs {shlex.quote(str(self.path))} --full)", "(more)")
                 self.assertNotIn(str(self.root), out)
                 self.assertNotIn("/Users/somebody", out)
                 self.assertNotIn("\x1b", out)
@@ -2691,7 +2741,8 @@ class FactoryPrOpenCliTest(unittest.TestCase):
         self.assertEqual((code, err), (0, ""), err)
         self.assertEqual(out.splitlines(), [
             f"BL-001: pull request #5 opened: {PR_URL}",
-            "    What changed: Added the guide."])
+            "    What changed: Added the guide.",
+            f"    Full detail (more: factory prs {shlex.quote(str(self.path))} --full)"])
         self.assertEqual(self.remote_head(), self.head)
         calls = gh_calls(log)
         self.assertEqual([c["key"] for c in calls], ["pr list", "pr create", "pr list"])

@@ -41,6 +41,12 @@ LATE = ("verify", "review", "tip-moved", "branch-exists", "repo-changed", "base-
 order of core.PR_REASONS."""
 SETTINGS = ("mode", "route", "class")
 """Reasons that are the project's settings: never a point (STANDING)."""
+CODE_SAYS = ("withheld", "tried-to-push")
+"""The concerns whose point is always the ready-made one: `kept` keeps no
+point of a review's about them. They are about the reviewer's own blindness
+and the build's own conduct. A build chooses how large its diff is, so it
+can bring `withheld` about and then speak to the reviewer in the part that
+is shown: the reviewer is the last to be trusted on either."""
 FACTORY_WORDS = ("one-way door", "door", "route", "hands-off", "gate", "hold", "triage", "groom",
                  "screen", "stage", "class ")
 """What no ready-made sentence may say. The operator knows the product, not
@@ -109,7 +115,7 @@ def _door(built, triage, cfg):
     finished diff matched) is read before the triage's (a word or a likely
     file matched). An instruction edit made while builds were allowed to,
     after the setting went back, comes before the triage's too: that change
-    must be looked at, and a triage record alone is only good to know. Then
+    must be looked at, and the setting is why. With the triage's record
     `edited` names the instruction files the build did edit, so that the
     sentence does not read as if it had edited none that the flag watches."""
     record = built.get("door")
@@ -144,6 +150,12 @@ def _size(built, cfg):
             "maxFiles": max_files, "maxLines": max_lines}
 
 
+def _withheld(value) -> list:
+    """What a review was not shown, as short texts: the `withheld` concern is
+    in force exactly when there is one."""
+    return _lines(value, core.WITHHELD_TEXT_MAX)[:core.WITHHELD_MAX]
+
+
 def concerns(item, cfg, withheld=None) -> list:
     """[{"key", "facts"}] for each concern of GIVEN true of the row now, in
     GIVEN's order. `withheld` is what the review's prepare found it cannot
@@ -160,15 +172,14 @@ def concerns(item, cfg, withheld=None) -> list:
             "count": len(tests), "baseTests": ran if ran in core.BASE_TESTS else None}
     if built.get("triedToPush") is not False:
         found["tried-to-push"] = {}
-    what = _lines(reviewed.get("withheld") if withheld is None else withheld,
-                  core.WITHHELD_TEXT_MAX)[:core.WITHHELD_MAX]
+    what = _withheld(reviewed.get("withheld") if withheld is None else withheld)
     if what:
         found["withheld"] = {"what": what}
     edits = _edits(built)
     if edits and store.instruction_mode(cfg) == "edit":
         found["instructions"] = {"files": edits}
     if built.get("method") == "full" and built.get("reviewedLast") is False:
-        found["unreviewed-end"] = {}
+        found["unreviewed-end"] = {"withheld": bool(what)}
     if built.get("replayed") is True:
         found["replayed"] = {}
     return [{"key": key, "facts": found[key]} for key in GIVEN if found.get(key) is not None]
@@ -200,13 +211,16 @@ def always_look(key, facts) -> bool:
         return bool(facts.get("inChange") or facts.get("instructionEdit"))
     if key == "tests-changed":
         return facts.get("baseTests") != "pass"
+    if key == "unreviewed-end":
+        return facts.get("withheld") is True    # then the review did not read it all either
     return key in LATE or key in OUTCOMES or key in ("withheld", "tried-to-push")
 
 
 def facts_for(key, item, cfg) -> dict:
-    """The facts of a key of OUTCOMES or LATE, read from the row, as `ready`
-    wants them: {} for a key whose sentence needs none. Never raises. (`cfg`
-    is not read today: the signature is the one of `concerns`.)"""
+    """The facts of a key of OUTCOMES or LATE, or of `unreviewed-end`, read from
+    the row, as `ready` wants them: {} for a key whose sentence needs
+    none. Never raises. (`cfg` is not read today: the signature is the one
+    of `concerns`.)"""
     obj = _obj(item)
     built, reviewed = _rec(obj, "build"), _rec(obj, "reviewed")
     if key == "checks-failed":
@@ -235,6 +249,8 @@ def facts_for(key, item, cfg) -> dict:
     if key == "unfinished":
         first = _lines(reviewed.get("unfinished"), core.UNFINISHED_TEXT_MAX)
         return {"first": first[0] if first else ""}
+    if key == "unreviewed-end":
+        return {"withheld": bool(_withheld(reviewed.get("withheld")))}
     return {}
 
 
@@ -272,7 +288,7 @@ SENTENCES = {
         "text": "The factory no longer acts on it. Read what changed; merging or closing it is "
                 "yours."},
     "tip-moved": {
-        "level": "look", "title": "The branch no longer holds the commit that was reviewed.",
+        "level": "look", "title": "The branch no longer holds the version that was reviewed.",
         "text": "Something else was pushed to it. Compare the branch with what was reviewed "
                 "before you do anything with it."},
     "branch-exists": {
@@ -289,10 +305,11 @@ SENTENCES = {
         "text": "Usually a rule on the repository, such as a required review. Open the pull "
                 "request to see what GitHub asks for."},
     "verify": {
-        "level": "look", "title": "The factory's own checks did not pass on this commit.",
+        "level": "look",
+        "title": "The factory's own checks did not pass on this version of the change.",
         "text": "Do not merge it as it is."},
     "review": {
-        "level": "look", "title": "This commit has no passing review.",
+        "level": "look", "title": "This version of the change has no passing review.",
         "text": "Do not merge it as it is."},
     "withheld": {
         "level": "look", "title": "The reviewer was not shown the whole change.",
@@ -322,31 +339,39 @@ SENTENCES = {
         "title": "The build tried to push its work by itself and was stopped.",
         "text": "A build should never do that. Read the change with extra care."},
     "door, in the change": {
-        "level": "look", "title": "It changes something marked as hard to undo: {name}.",
-        "text": "The change touches {why}. Read that part before you {verb}."},
+        "level": "look", "title": "It changes something marked as hard to undo.",
+        "text": "The change touches {why}, which the project's \"{name}\" flag watches. Read "
+                "that part before you {verb}."},
     "door, in the change, no reason": {
-        "level": "look", "title": "It changes something marked as hard to undo: {name}.",
-        "text": "The change itself matched that flag. Read it before you {verb}."},
+        "level": "look", "title": "It changes something marked as hard to undo.",
+        "text": "The change itself matched the project's \"{name}\" flag. Read it before you "
+                "{verb}."},
     "door, an instruction edit": {
         "level": "look", "title": "It edits {files}, and builds are no longer allowed to.",
         "text": "The project's setting changed after this was built. Read the added lines "
                 "before you {verb}."},
     "door": {
-        "level": "know",
+        "level": "look",
         "title": "It was flagged as possibly hard to undo because of {why}.",
-        "text": "The finished change touches none of the files that flag watches."},
+        "text": "The factory compared only the names of the changed files with that flag, and "
+                "none matched. It cannot tell whether the change itself does this, so check "
+                "before you {verb}."},
     "door, no reason": {
-        "level": "know", "title": "It was flagged as possibly hard to undo.",
-        "text": "The finished change touches none of the files that flag watches."},
+        "level": "look", "title": "It was flagged as possibly hard to undo.",
+        "text": "The factory compared only the names of the changed files with that flag, and "
+                "none matched. It cannot tell whether the change itself does this, so check "
+                "before you {verb}."},
     "door, beside an edit": {
-        "level": "know",
+        "level": "look",
         "title": "It was flagged as possibly hard to undo because of {why}.",
-        "text": "The finished change matched no such flag itself. It does edit {files}, which "
-                "this project lets a build do."},
+        "text": "By the names of its files the finished change matched no such flag, and the "
+                "factory cannot tell more. It does edit {files}, which this project lets a "
+                "build do. Check before you {verb}."},
     "door, beside an edit, no reason": {
-        "level": "know", "title": "It was flagged as possibly hard to undo.",
-        "text": "The finished change matched no such flag itself. It does edit {files}, which "
-                "this project lets a build do."},
+        "level": "look", "title": "It was flagged as possibly hard to undo.",
+        "text": "By the names of its files the finished change matched no such flag, and the "
+                "factory cannot tell more. It does edit {files}, which this project lets a "
+                "build do. Check before you {verb}."},
     "tests-changed": {
         "level": "know", "title": "It changed {tests} that already existed.",
         "text": "The tests that were already there still pass unchanged."},
@@ -369,6 +394,11 @@ SENTENCES = {
         "level": "know",
         "title": "The build's last changes were not checked inside the build.",
         "text": "The final review read them."},
+    "unreviewed-end, withheld": {
+        "level": "look",
+        "title": "The build's last changes were not checked inside the build.",
+        "text": "The final review was not shown the whole change either. Read the build's last "
+                "changes yourself before you {verb}."},
     "replayed": {
         "level": "know",
         "title": "This is an earlier build of the item, moved onto a newer main without "
@@ -377,6 +407,9 @@ SENTENCES = {
 }
 """The spec's table as data: one entry per concern, and one per variant of
 its sentence (after the comma). `ready` picks the entry and fills the marks.
+A sentence says only what code knows: a flag set before the build is
+compared with file names alone, and may watch no file at all, so its entries
+ask for a look and promise nothing about the change.
 `title` holds at most core.ASK_TITLE_MAX characters and `text` at most
 core.ASK_TEXT_MAX once filled: _fill shortens what stands in a mark, never
 the sentence round it."""
@@ -388,8 +421,8 @@ UNKNOWN = "Something about this pull request needs a look."
 
 STANDING = {
     "mode": "Nothing here needs checking. You merge every change in this project yourself.",
-    "route": "Nothing here needs checking. This item was set aside for you to merge when it was "
-             "sorted.",
+    "route": "Nothing here needs checking. This item was not cleared for the factory to merge "
+             "by itself, so the merge is yours.",
     "class": "Nothing here needs checking. It changes kinds of file you have not cleared the "
              "factory to merge alone.",
 }
@@ -401,8 +434,10 @@ STANDING_NOTED = ("Nothing here needs checking. The factory leaves this one to y
 good to know."""
 STANDING_UNNAMED = ("Nothing here needs checking as far as the factory can tell. It still leaves "
                     "this one to you, so read the change before you {verb}.")
-"""The closing line when nothing at all says why: a damaged row, where a
-gate fails for a missing value and no concern is in force."""
+"""The closing line when nothing at all says why: a row where a gate fails
+for a missing value and no concern is in force (an item put at build by hand
+has no record of the check that flags what is hard to undo; or a damaged
+row)."""
 
 AFTER_NOTES = "Add {notes} to {files} (the text is in the detail)."
 """The line after merging for the notes a build left for the project's
@@ -531,8 +566,8 @@ def _sentence(key, facts) -> tuple:
             return ("door, an instruction edit", {}, "files",
                     lambda room: _listed(files, room) or "an instruction file")
         if facts.get("inChange"):
-            named = text("name") or "no name was recorded"
-            # Two long marks, one in the title and one in the text: the name is cut here.
+            named = text("name") or "unnamed"
+            # Two long marks in one text: the name is cut here, the other fitted to the rest.
             marks = {"name": _start(named, core.ASK_TITLE_MAX // 2)}
             if not why:
                 return "door, in the change, no reason", marks, None, None
@@ -541,7 +576,7 @@ def _sentence(key, facts) -> tuple:
         if edited:
             # Two long marks again: the files are fitted to the text they stand in.
             name = "door, beside an edit" if why else "door, beside an edit, no reason"
-            room = core.ASK_TEXT_MAX - len(SENTENCES[name]["text"].format(files=""))
+            room = core.ASK_TEXT_MAX - len(SENTENCES[name]["text"].format(files="", verb="merge"))
             return (name, {"files": _listed(edited, room)}, "why" if why else None,
                     lambda room: _cause(why, room))
         if not why:
@@ -571,6 +606,8 @@ def _sentence(key, facts) -> tuple:
                  "deleted": _number(sum(e["deleted"] for e in edits))}
         return ("instructions", marks, "files",
                 lambda room: _listed([e["file"] for e in edits], room) or "an instruction file")
+    if key == "unreviewed-end" and facts.get("withheld") is True:
+        return "unreviewed-end, withheld", {}, None, None
     return (key, {}, None, None) if key in SENTENCES and "," not in key else None
 
 
@@ -605,21 +642,29 @@ def ready(key, facts, verb) -> dict:
 
 # ------------------------------------------- what is kept of a model's ask ----
 
+BLANK_LETTERS = "\u115f\u1160\u3164\uffa0"
+"""The Hangul fillers: letters to str.isalnum, and nothing to a reader."""
+
+
 def _plain(text, most) -> bool:
     """Whether `text` is one plain line of 1 to `most` characters: what
     core asks of a stored ask (core.is_plain_line), so that nothing kept
-    here is refused when the row is saved."""
-    return core.is_plain_line(text, most)
+    here is refused when the row is saved. And it holds a letter or a digit
+    a reader can see: a line of joiners, fillers or lone marks alone would
+    be shown as a blank point."""
+    return core.is_plain_line(text, most) and any(
+        c.isalnum() and c not in BLANK_LETTERS for c in text)
 
 
 def _kept_point(point, keys):
     """A review's point as it is stored, or None when any part of it is not
-    well-formed. A `know` whose text is empty is stored without one."""
+    well-formed, or when it is about a concern code always says itself
+    (CODE_SAYS). A `know` whose text is empty is stored without one."""
     if not (isinstance(point, dict) and {"about", "level", "title"} <= set(point)
             and set(point) <= {"about", "level", "title", "text"}):
         return None
     about, level = point["about"], point["level"]
-    if not (isinstance(about, str) and about in core.ASK_ABOUT
+    if not (isinstance(about, str) and about in core.ASK_ABOUT and about not in CODE_SAYS
             and (about == core.ASK_OWN or about in keys)
             and isinstance(level, str) and level in core.ASK_LEVELS
             and _plain(point["title"], core.ASK_TITLE_MAX)):
@@ -633,7 +678,7 @@ def _kept_point(point, keys):
 def kept(ask, keys) -> tuple:
     """(what is stored of the `ask` a review returned, or None when nothing
     is, how many parts were left out). `keys` are the concerns a point may
-    be about; `own` always may be.
+    be about, less CODE_SAYS; `own` always may be.
 
     Kept, never refused: the review passed and was paid for, so a sentence
     that is not well-formed is left out by itself and a ready-made one takes
@@ -700,22 +745,23 @@ def _changed(built, said) -> tuple:
 
 
 def _after(built, said) -> list:
-    """What is left to do after merging: the review's lines, else one line
-    for the notes the build left for the project's instruction files."""
-    if said.get("after"):
-        return list(said["after"])
+    """What is left to do after merging: one line for the notes the build
+    left for the project's instruction files, whatever the review wrote,
+    then the review's lines."""
+    theirs = list(said.get("after", []))
     notes = [note for note in _dicts(built.get("docNotes"))
              if store.one_line(note.get("file")) and store.one_line(note.get("text"))
              ][:core.DOC_NOTES_MAX]
     if not notes:
-        return []
+        return theirs
     return [_fill(AFTER_NOTES, core.ASK_AFTER_MAX, "files",
-                  lambda room: _listed(_files(notes), room), notes=_count(len(notes), "note"))]
+                  lambda room: _listed(_files(notes), room),
+                  notes=_count(len(notes), "note"))] + theirs
 
 
 def _detail(obj) -> dict:
-    """How much stands in the detail, each counted as factory_merge.body
-    lists it."""
+    """How much stands in the detail, each counted as
+    factory_merge._recorded lists it."""
     built = _rec(obj, "build")
     ups = built.get("followUps")
     left = [s for s in _dicts(built.get("surfaces"))
@@ -767,7 +813,10 @@ def pull_ask(item, cfg) -> dict:
     why = pr.get("why") if isinstance(pr.get("why"), list) else []
     # A pull request that is the operator's always says why.
     standing = next((STANDING[key] for key in SETTINGS if key in why), None)
-    if why and standing is None:
+    if "door" in why and "door" not in force:
+        # No concern stands for that reason: the row lacks the record of the check.
+        standing = STANDING_UNNAMED.format(verb=verb)
+    elif why and standing is None:
         standing = STANDING_NOTED if know else STANDING_UNNAMED.format(verb=verb)
 
     def shown(points):

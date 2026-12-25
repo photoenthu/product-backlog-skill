@@ -165,7 +165,7 @@ class ConcernsTest(unittest.TestCase):
         self.assertEqual(facts(row(build={"replayed": True}), "replayed"), {})
         self.assertIsNone(facts(row(build={"replayed": False}), "replayed"))
         full = {"method": "full", "reviewedLast": False}
-        self.assertEqual(facts(row(build=full), "unreviewed-end"), {})
+        self.assertEqual(facts(row(build=full), "unreviewed-end"), {"withheld": False})
         for quiet in (dict(full, reviewedLast=True), dict(full, method="direct"),
                       {"method": "full"}):
             self.assertIsNone(facts(row(build=quiet), "unreviewed-end"))
@@ -178,6 +178,21 @@ class ConcernsTest(unittest.TestCase):
         self.assertIsNone(facts(item, "withheld", withheld=[]))
         most = [str(n) for n in range(core.WITHHELD_MAX + 1)]
         self.assertEqual(facts(row(), "withheld", withheld=most)["what"], most[:-1])
+
+    def test_the_unreviewed_end_knows_whether_anything_was_withheld(self):
+        # The same source as the `withheld` concern: the two never disagree.
+        full = {"method": "full", "reviewedLast": False}
+        cases = [(["a.png"], None), ([], None), (["a.png"], []), ([], ["a.png"]), ("x", None),
+                 ([5, ""], None), (None, ["", None])]
+        for stored, given in cases:
+            with self.subTest(stored=stored, given=given):
+                item = row(build=full, reviewed={"withheld": stored})
+                force = {c["key"]: c["facts"]
+                         for c in asks.concerns(item, config(), withheld=given)}
+                self.assertIs(force["unreviewed-end"]["withheld"], "withheld" in force)
+                if given is None:
+                    self.assertEqual(asks.facts_for("unreviewed-end", item, config()),
+                                     force["unreviewed-end"])
 
     def test_the_outcomes_of_a_review(self):
         self.assertEqual(asks.outcomes({"verdict": "pass", "notPlain": [], "unfinished": []}), [])
@@ -204,6 +219,8 @@ class ConcernsTest(unittest.TestCase):
         self.assertIs(asks.always_look("tests-changed", {"baseTests": "pass"}), False)
         self.assertIs(asks.always_look("tests-changed", {"baseTests": "fail"}), True)
         self.assertIs(asks.always_look("tests-changed", {"baseTests": None}), True)
+        self.assertIs(asks.always_look("unreviewed-end", {"withheld": True}), True)
+        self.assertIs(asks.always_look("unreviewed-end", {"withheld": False}), False)
 
     def test_rows_of_wrong_shapes_raise_nothing(self):
         for value in WRONG:
@@ -279,9 +296,12 @@ OUTSIDE = ("The factory's own checks passed, so the fault may lie outside the co
            "failed check before you {verb}.")
 READ_LINES = ("An instruction file is read by every later session. Read the lines listed in the "
               "detail before you {verb}.")
-WATCHED = "The finished change touches none of the files that flag watches."
-EDITS = ("The finished change matched no such flag itself. It does edit CLAUDE.md, "
-         "docs/AGENTS.md, which this project lets a build do.")
+WATCHED = ("The factory compared only the names of the changed files with that flag, and none "
+           "matched. It cannot tell whether the change itself does this, so check before you "
+           "{verb}.")
+EDITS = ("By the names of its files the finished change matched no such flag, and the factory "
+         "cannot tell more. It does edit CLAUDE.md, docs/AGENTS.md, which this project lets a "
+         "build do. Check before you {verb}.")
 EDITED = ["CLAUDE.md", "docs/AGENTS.md"]
 # (the entry of SENTENCES, the concern, its facts, the level, the title, the text)
 SAID = [
@@ -310,7 +330,7 @@ SAID = [
      "Someone changed this pull request outside the factory.",
      "The factory no longer acts on it. Read what changed; merging or closing it is yours."),
     ("tip-moved", "tip-moved", {}, "look",
-     "The branch no longer holds the commit that was reviewed.",
+     "The branch no longer holds the version that was reviewed.",
      "Something else was pushed to it. Compare the branch with what was reviewed before you do "
      "anything with it."),
     ("branch-exists", "branch-exists", {}, "look", "A branch with this name is already on GitHub.",
@@ -321,9 +341,10 @@ SAID = [
     ("refused", "refused", {}, "look", "GitHub refused the merge.",
      "Usually a rule on the repository, such as a required review. Open the pull request to see "
      "what GitHub asks for."),
-    ("verify", "verify", {}, "look", "The factory's own checks did not pass on this commit.",
+    ("verify", "verify", {}, "look",
+     "The factory's own checks did not pass on this version of the change.",
      "Do not merge it as it is."),
-    ("review", "review", {}, "look", "This commit has no passing review.",
+    ("review", "review", {}, "look", "This version of the change has no passing review.",
      "Do not merge it as it is."),
     ("withheld", "withheld", {"what": ["binary: 1 file(s): a.png", "cut: 1 file(s): b.csv"]},
      "look", "The reviewer was not shown the whole change.",
@@ -348,31 +369,35 @@ SAID = [
      "A build should never do that. Read the change with extra care."),
     ("door, in the change", "door",
      dict(DOOR, inChange=True, name="public-interface", why="path api/shared/auth.js"), "look",
-     "It changes something marked as hard to undo: public-interface.",
-     "The change touches the path api/shared/auth.js. Read that part before you {verb}."),
+     "It changes something marked as hard to undo.",
+     'The change touches the path api/shared/auth.js, which the project\'s "public-interface" '
+     "flag watches. Read that part before you {verb}."),
     ("door, in the change, no reason", "door", dict(DOOR, inChange=True, why=""), "look",
-     "It changes something marked as hard to undo: deploy.",
-     "The change itself matched that flag. Read it before you {verb}."),
+     "It changes something marked as hard to undo.",
+     'The change itself matched the project\'s "deploy" flag. Read it before you {verb}.'),
+    ("door, in the change, no reason", "door", dict(DOOR, inChange=True, why="", name=""), "look",
+     "It changes something marked as hard to undo.",
+     'The change itself matched the project\'s "unnamed" flag. Read it before you {verb}.'),
     ("door, an instruction edit", "door",
      {"name": "", "why": "CLAUDE.md, docs/AGENTS.md", "inChange": False, "instructionEdit": True},
      "look", "It edits CLAUDE.md, docs/AGENTS.md, and builds are no longer allowed to.",
      "The project's setting changed after this was built. Read the added lines before you "
      "{verb}."),
-    ("door", "door", DOOR, "know",
+    ("door", "door", DOOR, "look",
      'It was flagged as possibly hard to undo because of the word "publish" in the notes.',
      WATCHED),
-    ("door", "door", dict(DOOR, why='word "publish" in the groomed notes'), "know",
+    ("door", "door", dict(DOOR, why='word "publish" in the groomed notes'), "look",
      'It was flagged as possibly hard to undo because of the word "publish" in the suggested '
      "notes.", WATCHED),
-    ("door", "door", dict(DOOR, why=f"carried from BL-004 by a merge: {WHY}"), "know",
+    ("door", "door", dict(DOOR, why=f"carried from BL-004 by a merge: {WHY}"), "look",
      'It was flagged as possibly hard to undo because of the word "publish" in the notes, '
      "carried over from BL-004.", WATCHED),
-    ("door, no reason", "door", dict(DOOR, why=""), "know",
+    ("door, no reason", "door", dict(DOOR, why=""), "look",
      "It was flagged as possibly hard to undo.", WATCHED),
-    ("door, beside an edit", "door", dict(DOOR, edited=EDITED), "know",
+    ("door, beside an edit", "door", dict(DOOR, edited=EDITED), "look",
      'It was flagged as possibly hard to undo because of the word "publish" in the notes.',
      EDITS),
-    ("door, beside an edit, no reason", "door", dict(DOOR, why="", edited=EDITED), "know",
+    ("door, beside an edit, no reason", "door", dict(DOOR, why="", edited=EDITED), "look",
      "It was flagged as possibly hard to undo.", EDITS),
     ("tests-changed", "tests-changed", TESTS, "know",
      "It changed 2 test files that already existed.",
@@ -392,9 +417,13 @@ SAID = [
     ("instructions", "instructions",
      {"files": [dict(EDIT, added=1, deleted=0), dict(EDIT, file="docs/AGENTS.md", added=0)]},
      "know", "It edited CLAUDE.md, docs/AGENTS.md: 1 line added, 1 removed.", ""),
-    ("unreviewed-end", "unreviewed-end", {}, "know",
+    ("unreviewed-end", "unreviewed-end", {"withheld": False}, "know",
      "The build's last changes were not checked inside the build.",
      "The final review read them."),
+    ("unreviewed-end, withheld", "unreviewed-end", {"withheld": True}, "look",
+     "The build's last changes were not checked inside the build.",
+     "The final review was not shown the whole change either. Read the build's last changes "
+     "yourself before you {verb}."),
     ("replayed", "replayed", {}, "know",
      "This is an earlier build of the item, moved onto a newer main without building again.",
      ""),
@@ -527,8 +556,8 @@ class SentencesTest(unittest.TestCase):
         self.assertEqual(asks.STANDING, {
             "mode": "Nothing here needs checking. You merge every change in this project "
                     "yourself.",
-            "route": "Nothing here needs checking. This item was set aside for you to merge "
-                     "when it was sorted.",
+            "route": "Nothing here needs checking. This item was not cleared for the factory "
+                     "to merge by itself, so the merge is yours.",
             "class": "Nothing here needs checking. It changes kinds of file you have not "
                      "cleared the factory to merge alone."})
         self.assertEqual(tuple(asks.STANDING), asks.SETTINGS)
@@ -598,6 +627,28 @@ class KeptTest(unittest.TestCase):
                 self.assertEqual(asks.kept({"changed": bad, "after": ["a"]}, ()),
                                  ({"after": ["a"]}, 1))
 
+    def test_a_point_about_what_code_says_itself_is_never_kept(self):
+        self.assertEqual(asks.CODE_SAYS, ("withheld", "tried-to-push"))
+        good = point()
+        for about in asks.CODE_SAYS:
+            for level in core.ASK_LEVELS:
+                with self.subTest(about=about, level=level):
+                    self.assertEqual(asks.kept({"points": [point(about, level), good]},
+                                               core.ASK_ABOUT), ({"points": [good]}, 1))
+
+    def test_a_line_with_nothing_to_read_in_it_is_left_out(self):
+        for blank in ("\u200d", "\u3164", "\u2800", "\u0301", "\ufe0f", "\u115f", "\uffa0",
+                      "...", "\u3164 \u2800\u200d"):
+            with self.subTest(blank=ascii(blank)):
+                self.assertTrue(core.is_plain_line(blank, 140))     # core alone lets it in
+                self.assertEqual(asks.kept({"changed": blank, "after": [blank], "points": [
+                    point(title=blank), point(text=blank), point(level="know", text=blank)]},
+                    ()), (None, 5))
+        for title in ("a", "7", "\u65e5", "\U0001f680 b", "\u3164a"):
+            with self.subTest(title=ascii(title)):
+                self.assertEqual(asks.kept({"points": [point(title=title)]}, ()),
+                                 ({"points": [point(title=title)]}, 0))
+
     def test_a_points_texts_at_their_limits_and_one_past(self):
         most = point(title="t" * 140, text="x" * 300)
         self.assertEqual(asks.kept({"points": [most]}, ()), ({"points": [most]}, 0))
@@ -638,7 +689,8 @@ class KeptTest(unittest.TestCase):
         self.assertEqual(asks.kept({"points": own}, ()), ({"points": own[:3]}, 1))
         about = core.ASK_ABOUT[:-1]
         self.assertEqual(len(about), 11)
-        many = [point(key) for key in about]
+        many = [point(key) for key in about if key not in asks.CODE_SAYS] + own[:2]
+        self.assertEqual(len(many), 11)
         self.assertEqual(asks.kept({"points": many[:10]}, about), ({"points": many[:10]}, 0))
         self.assertEqual(asks.kept({"points": many}, about), ({"points": many[:10]}, 1))
         # A point left out uses up no place.
@@ -689,10 +741,10 @@ class PullAskTest(unittest.TestCase):
             pr={"why": ["mode", "door", "size", "checks-failed", "base-moved"],
                 "seen": {"failed": ["Build"]}})
         self.assertEqual(self.abouts(ask["look"]), [("base-moved", "code"),
-                                                    ("checks-failed", "code")])
+                                                    ("checks-failed", "code"), ("door", "code")])
         self.assertEqual(ask["look"][1]["title"], 'GitHub\'s "Build" check failed on this change.')
         self.assertEqual(self.abouts(ask["know"]),
-                         [("door", "code"), ("tests-changed", "code"), ("size", "code")])
+                         [("tests-changed", "code"), ("size", "code")])
         self.assertIsNone(ask["standing"])
         for shown in ask["look"] + ask["know"]:
             self.assertEqual(set(shown), {"about", "title", "text", "by"})
@@ -705,10 +757,11 @@ class PullAskTest(unittest.TestCase):
                          pr={"why": ["refused", "verify"]})
         self.assertEqual(self.abouts(ask["look"]),
                          [("verify", "code"), ("refused", "code"),        # later, in their order
-                          ("own", "review"), ("size", "review"), ("withheld", "review"),
-                          ("tried-to-push", "code"), ("escalated", "code")])      # the gaps
-        self.assertEqual(ask["look"][4], {"about": "withheld", "title": "Withheld.", "text": "",
-                                          "by": "review"})
+                          ("own", "review"), ("size", "review"),
+                          ("tried-to-push", "code"), ("withheld", "code"),        # the gaps
+                          ("escalated", "code")])
+        # Code says this one itself, whatever a stored row holds about it.
+        self.assertEqual(ask["look"][5]["title"], "The reviewer was not shown the whole change.")
         self.assertEqual(self.abouts(ask["know"]), [("replayed", "code")])
 
     def test_the_order_of_what_is_good_to_know(self):
@@ -732,6 +785,8 @@ class PullAskTest(unittest.TestCase):
             ("not-plain", {"reviewed": {"notPlain": [{"file": "CLAUDE.md"}]}}),
             ("unfinished", {"reviewed": {"unfinished": ["x"]}}),
             ("tried-to-push", {"build": {"triedToPush": True}}),
+            ("unreviewed-end", {"build": {"method": "full", "reviewedLast": False},
+                                "reviewed": {"withheld": ["x"]}}),
             ("door", {"build": {"door": inside}}),
             ("door", {"build": {"instructions": [EDIT]}}),
             ("tests-changed", {"build": {"testsChanged": ["a"]}, "verify": {"baseTests": "fail"}}),
@@ -739,11 +794,19 @@ class PullAskTest(unittest.TestCase):
         for key, records in cases:
             with self.subTest(key=key, records=str(records)[:60]):
                 records = copy.deepcopy(records)
-                self.assertEqual(self.abouts(self.shown(**records)["look"]), [(key, "code")])
+                self.assertIn((key, "code"), self.abouts(self.shown(**records)["look"]))
                 records.setdefault("reviewed", {})["ask"] = {"points": [point(key, "know")]}
                 ask = self.shown(**records)
-                self.assertEqual(self.abouts(ask["look"]), [(key, "review")])
+                by = "code" if key in asks.CODE_SAYS else "review"
+                self.assertIn((key, by), self.abouts(ask["look"]))
+                self.assertEqual([p for p in ask["look"] if p["about"] == key][1:], [])
                 self.assertEqual(ask["know"], [])
+        # A flag set before the build: code's own point is a look, and the
+        # reviewer, who read the change, may say that there is nothing to do.
+        flag = {"triage": {"door": {"name": "data-deletion", "matched": WHY}}}
+        self.assertEqual(self.abouts(self.shown(**flag)["look"]), [("door", "code")])
+        ask = self.shown(**flag, reviewed={"ask": {"points": [point("door", "know")]}})
+        self.assertEqual((ask["look"], self.abouts(ask["know"])), ([], [("door", "review")]))
         # Elsewhere the review decides, both ways.
         for level, other in (("look", "know"), ("know", "look")):
             ask = self.shown(build={"files": 11},
@@ -800,14 +863,18 @@ class PullAskTest(unittest.TestCase):
         self.assertEqual(self.shown(build=two)["after"],
                          ["Add 3 notes to CLAUDE.md, docs/AGENTS.md (the text is in the "
                           "detail)."])
-        self.assertEqual(self.shown(build=notes, reviewed={"ask": {"after": ["Mine."]}})["after"],
-                         ["Mine."])
+        # The notes are named whatever the review wrote, and first.
+        mine = {"ask": {"after": ["One.", "Two.", "Three."]}}
+        self.assertEqual(self.shown(build=notes, reviewed=mine)["after"],
+                         ["Add 1 note to CLAUDE.md (the text is in the detail).",
+                          "One.", "Two.", "Three."])
+        self.assertEqual(self.shown(reviewed=mine)["after"], ["One.", "Two.", "Three."])
         long = {"docNotes": [dict(note, file=c + "f" * 299) for c in "abc"]}
         self.assertLessEqual(len(self.shown(build=long)["after"][0]), core.ASK_AFTER_MAX)
 
     def test_the_standing_line(self):
         for why, key in ((["mode", "route", "class"], "mode"), (["class", "route"], "route"),
-                         (["class"], "class"), (["mode", "door"], "mode"), ([], None)):
+                         (["class"], "class"), (["mode", "size"], "mode"), ([], None)):
             self.assertEqual(self.shown(pr={"why": why})["standing"],
                              asks.STANDING[key] if key else None, why)
         self.assertIsNone(self.shown(pr={"why": ["mode", "refused"]})["standing"])
@@ -817,16 +884,22 @@ class PullAskTest(unittest.TestCase):
         self.assertEqual(self.shown(build={"replayed": True})["standing"], asks.STANDING["mode"])
 
     def test_a_pull_request_left_to_the_operator_says_why(self):
-        ask = self.shown(triage={"door": {"name": "deploy", "matched": WHY}},
-                         pr={"why": ["door"]})
-        self.assertEqual((ask["look"], self.abouts(ask["know"])), ([], [("door", "code")]))
+        flag = {"door": {"name": "deploy", "matched": WHY}}
+        ask = self.shown(triage=flag, pr={"why": ["door"]},
+                         reviewed={"ask": {"points": [point("door", "know")]}})
+        self.assertEqual((ask["look"], self.abouts(ask["know"])), ([], [("door", "review")]))
         self.assertEqual(ask["standing"], asks.STANDING_NOTED)
-        # A damaged row: the gates say `door` for a missing key, and no concern is in force.
+        # Put at build by hand: the gates say `door` for the missing record, no
+        # concern is in force, and neither a setting nor a note explains it.
         for state, verb in (("open", "merge"), ("local", "push")):
-            ask = self.shown(pr={"why": ["door"], "state": state})
-            self.assertEqual((ask["look"], ask["know"]), ([], []))
-            self.assertEqual(ask["standing"], asks.STANDING_UNNAMED.format(verb=verb))
-            self.assertIn(f"before you {verb}.", ask["standing"])
+            for why in (["door"], ["mode", "door"], ["mode", "route", "door", "class"]):
+                for build in ({}, {"replayed": True}):
+                    with self.subTest(state=state, why=why, build=build):
+                        ask = self.shown(pr={"why": why, "state": state}, build=build)
+                        self.assertEqual(ask["look"], [])
+                        self.assertEqual(ask["standing"],
+                                         asks.STANDING_UNNAMED.format(verb=verb))
+                        self.assertIn(f"before you {verb}.", ask["standing"])
         self.assertIsNone(self.shown(build={"triedToPush": True},
                                      pr={"why": ["door"]})["standing"])
 
@@ -837,14 +910,13 @@ class PullAskTest(unittest.TestCase):
             item["factory"]["pr"]["state"] = state
             ask = asks.pull_ask(item, config("edit"))
             self.assertEqual(ask["verb"], verb)
-            self.assertEqual(self.abouts(ask["know"]),
-                             [("door", "code"), ("instructions", "code")])
-            self.assertEqual(ask["know"][0]["text"],
-                             "The finished change matched no such flag itself. It does edit "
-                             "CLAUDE.md, which this project lets a build do.")
-            self.assertNotIn(WATCHED, [p["text"] for p in ask["know"]])
+            self.assertEqual(self.abouts(ask["look"]), [("door", "code")])
+            self.assertEqual(self.abouts(ask["know"]), [("instructions", "code")])
+            self.assertEqual(ask["look"][0]["text"],
+                             EDITS.replace(", docs/AGENTS.md", "").format(verb=verb))
         del item["factory"]["build"]["instructions"]
-        self.assertEqual(asks.pull_ask(item, config("edit"))["know"][0]["text"], WATCHED)
+        self.assertEqual(asks.pull_ask(item, config("edit"))["look"][0]["text"],
+                         WATCHED.format(verb="push"))
 
     def test_the_detail_counts_what_the_pull_requests_text_lists(self):
         left = {"kind": "docs", "name": "the README", "status": "left-out"}

@@ -41,7 +41,7 @@ Subcommands:
        [--since TIME]                  (answer a decision, dispute an assumption, or go on)
   factory precedents <path> [--retire D-NNN] [--json]
   factory prs <path> [--full] [--json] (the pull requests at merge, who merges each and what to
-                                       look at; --full adds the results, the notes, the reasons)
+                                       look at; --full adds the whole detail)
   factory pr <path> <id> --open | --send-back NOTE [--since TIME]
                                        (push and open its pull request, or send it back to build)
   factory clear-door <path> <id> [--since TIME]
@@ -364,11 +364,15 @@ def _ask_lines(pull: dict, more=None) -> list:
     at, what is good to know, what is left to do) as `factory prs` and
     `factory pr --open` print it. The lines are factory_asks.lines', which
     the tab's fxAskLines equals. `more` is the command that prints the
-    detail, named after the detail's counts; None when the detail follows.
+    detail, named after the detail's counts, or after "Full detail" when
+    nothing is counted; None when the detail follows.
     Every text goes through _shown, after a mark code wrote."""
     import factory_asks
     lines = []
-    for kind, text in factory_asks.lines(pull.get("ask")):
+    said = factory_asks.lines(pull.get("ask"))
+    if more and not any(kind == "detail" for kind, _ in said):
+        said = said + [["detail", "Full detail"]]
+    for kind, text in said:
         line = ASK_INDENT[kind] + _shown(text)
         if kind == "head":
             line += ":"
@@ -428,14 +432,18 @@ def _pull_results(pull: dict) -> str:
 
 def _pull_detail(pull: dict) -> list:
     """What `factory prs --full` prints after the ask: the results, the notes
-    (_pull_notes) and, when there is a reason, why the factory does not merge
-    it by itself, in the words the tab is sent (factory_merge.pull_words).
-    Every text through _shown."""
+    (_pull_notes), when there is a reason why the factory does not merge it
+    by itself, in the words the tab is sent (factory_merge.pull_words), and
+    the sections the ask's detail counts (detailSections: choices, decisions,
+    assumptions, what was left out). Every text through _shown."""
     import factory_merge
     lines = ["    results: " + _shown(_pull_results(pull))] + _pull_notes(pull)
     words = [words for _, words in factory_merge.pull_words(pull)]
     if words:
         lines.append("    why the factory does not merge it: " + _shown("; ".join(words)))
+    for section in pull.get("detailSections") or []:
+        lines.append(f"    {_shown(section['head'])}:")
+        lines += ["      - " + _shown(line) for line in section["lines"]]
     return lines
 
 

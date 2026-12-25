@@ -801,7 +801,8 @@ class ExecutionStatusTest(Project):
             "docNotes": [], "leftOut": [], "unfinished": [],
             "instructions": [], "instructionWords": [], "notPlain": [],
             "ask": asks.pull_ask(core.get_item(core.load(self.path), a),
-                                 store.load_config(self.path))}])
+                                 store.load_config(self.path)),
+        "detailSections": []}])
         # The groom item is in flight; the pull request a person merges and
         # the item at decide wait on the operator.
         # While build is off the in-flight limit does not apply (Settled 9).
