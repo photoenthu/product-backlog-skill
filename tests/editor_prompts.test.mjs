@@ -2060,24 +2060,25 @@ assert.ok(!/waits for a drawing|drawings are switched off/.test(html), "the page
 const oneSuggestion = { n: 1, sign: "failed-1", keeps: "It keeps failing " + IMG, do: "Mend it.",
   line: "This happened twice.", asItem: "As a backlog item: Mend it", description: "In the build file.",
   settled: null, item: null, canAdd: true, canDismiss: true, copy: null };
-const weeklyNote = { on: true, title: "What keeps going wrong", says: ["One."], canAsk: true, note: {
+const weeklyNote = { on: true, title: "What keeps going wrong", says: ["One."], asked: "One.",
+  canAsk: true, note: {
   at: "2026-12-28T08:00:00Z", written: "Written.", lines: ["A.", "B."],
   groups: [{ title: "About this project", suggestions: [oneSuggestion] }] } };
 const drawnNote = fxNoteView(weeklyNote);
-assert.deepEqual([drawnNote.title, drawnNote.says, drawnNote.canAsk, drawnNote.at, drawnNote.written,
-                  drawnNote.lines],
-  ["What keeps going wrong", ["One."], true, "2026-12-28T08:00:00Z", "Written.", ["A.", "B."]]);
+assert.deepEqual([drawnNote.title, drawnNote.says, drawnNote.asked, drawnNote.canAsk, drawnNote.at,
+                  drawnNote.written, drawnNote.lines],
+  ["What keeps going wrong", ["One."], "One.", true, "2026-12-28T08:00:00Z", "Written.", ["A.", "B."]]);
 assert.deepEqual(drawnNote.groups, [{ title: "About this project", suggestions: [{ sign: "failed-1",
   keeps: "It keeps failing " + IMG, todo: "Mend it.", line: "This happened twice.",
   asItem: "As a backlog item: Mend it", description: "In the build file.", settled: null, item: null,
   copy: null, canAdd: true, canDismiss: true }] }]);
 assert.deepEqual(fxNoteView({ title: "T", says: ["Off."], note: null }),
-  { title: "T", says: ["Off."], canAsk: false, at: null, written: null, lines: [], groups: [] });
+  { title: "T", says: ["Off."], asked: null, canAsk: false, at: null, written: null, lines: [], groups: [] });
 for (const none of [undefined, null, 5, "x", [], {}, { title: 7 }]) assert.equal(fxNoteView(none), null);
 // A damaged answer draws less, and no act without the note it was shown in.
 assert.deepEqual(fxNoteView({ title: "T", says: [7, null, ""], note: { lines: "x", groups: [null, 5, {}, { title: "G" },
   { title: "H", suggestions: [null, "x", {}, { sign: "s" }, { sign: "s", keeps: "K", canAdd: true, canDismiss: 1 }] }] } }),
-  { title: "T", says: [], canAsk: false, at: null, written: null, lines: [], groups: [{ title: "H", suggestions: [
+  { title: "T", says: [], asked: null, canAsk: false, at: null, written: null, lines: [], groups: [{ title: "H", suggestions: [
     { sign: "s", keeps: "K", todo: null, line: null, asItem: null, description: null, settled: null, item: null,
       copy: null, canAdd: false, canDismiss: false }] }] });
 assert.ok(!/What keeps going wrong|weekly note is ready|worth it\. It comes back/.test(html),

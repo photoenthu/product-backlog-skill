@@ -1512,6 +1512,10 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assert_owned(day_start, "over the whole walk")
 
     def test_the_weekly_note_from_two_troubles_to_a_quiet_second_monday(self):
+        """The whole way, and at its end where the note's words went: none of
+        them into the event log or the planned Telegram messages, those of a
+        suggestion not added into no commit, and those of the added item into
+        no event, message or commit subject."""
         base = self.git("rev-parse", "HEAD").strip()
         cfg = store.load_config(self.path)
         cfg["stages"]["note"]["mode"] = "on"
@@ -1589,6 +1593,30 @@ class FullDayIsolationTest(unittest.TestCase):
                          [asks.NOTE["looked"].format(day="28 December 2026")])
         self.git("check-ignore", "docs/backlog/factory/note.json")
         self.assert_owned(base, "over the whole walk")
+        answer = self.suggested([])["suggestions"]
+        item = [answer[0][key] for key in ("name", "description")]
+        unused = [one[key] for one in answer[1:] for key in ("keeps", "do")]
+        every = item + unused + [answer[0]["keeps"], answer[0]["do"]]
+        log = json.dumps(events.recent(self.path, 1000))
+        self.assertIn('"note-added"', log)
+        self.assertEqual([text for text in every if text in log], [])
+        patches = self.git("log", "-p", f"{base}..HEAD")
+        self.assertIn(item[0], patches)                     # the added item is committed,
+        self.assertEqual([text for text in unused if text in patches], [])
+        subjects = self.git("log", "--format=%s%n%b", f"{base}..HEAD")
+        self.assertEqual([text for text in item if text in subjects], [])
+        # What Telegram would be told about that note, with it switched on.
+        on = copy.deepcopy(store.load_config(self.path))
+        on["notify"]["telegram"] = "on"
+        state = store.load_state(self.path)
+        state["notified"] = {"decisions": {}, "alerts": {}, "quietSeen": []}
+        noon = datetime(2026, 12, 21, 12, 0).astimezone()
+        told = json.dumps(notify.plan(
+            core.load(self.path), on, state, noon, project="proj",
+            key=store.project_key(self.path), events=events.recent(self.path, 1000),
+            note_at=shown["note"]["at"]))
+        self.assertIn(asks.NOTE["ready"], told)
+        self.assertEqual([text for text in every if text in told], [])
 
 
 if __name__ == "__main__":

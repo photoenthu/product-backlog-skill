@@ -897,6 +897,7 @@ class RequestOriginTest(_Served):
                 ("POST", "/api/factory/pr", {"id": item, "since": "x", "action": "send-back",
                                              "note": "x"}),
                 ("POST", "/api/factory/clear-door", {"id": item, "since": "x"}),
+                ("POST", "/api/factory/note", {"action": "write"}),
                 ("POST", "/api/factory/stop", {})):
             status, _ = self.raw(method, route, body, evil)
             self.assertEqual(status, 403, (method, route))

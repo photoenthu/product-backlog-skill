@@ -2439,7 +2439,7 @@ function fxPausedDrawings(drawings) {
 
 // <fxNoteView>
 /* The weekly note's panel (status.note, factory_note.shown) as the page draws
-   it: {title, says, canAsk, at, written, lines, groups: [{title, suggestions}]},
+   it: {title, says, asked, canAsk, at, written, lines, groups: [{title, suggestions}]},
    or null for an older server. Every sentence is the server's, and so is
    which buttons a suggestion has; what is not text or not a list is left
    out, so a damaged answer draws less and never fails. */
@@ -2458,7 +2458,8 @@ function fxNoteView(note) {
              canAdd: s.canAdd === true && at !== null, canDismiss: s.canDismiss === true && at !== null };
   };
   return {
-    title: found.title, says: list(found.says).filter(isText), canAsk: found.canAsk === true,
+    title: found.title, says: list(found.says).filter(isText), asked: text(found.asked),
+    canAsk: found.canAsk === true,
     at: at, written: last ? text(last.written) : null, lines: last ? list(last.lines).filter(isText) : [],
     groups: (last ? list(last.groups) : []).filter(function (g) { return obj(g) && isText(g.title); })
       .map(function (g) {
@@ -5136,6 +5137,22 @@ function fxEventsPanel(fx) {
   return fxPanel("Recent events", "The newest 50.", null, body);
 }
 
+/* After a press that worked, the focus goes to the line that says what came of
+   it: the card's settled line, or the line about the note asked for. Where
+   there is none, to the panel's heading. */
+function fxNoteFocus(body) {
+  const panel = document.getElementById("fx-weekly");
+  if (!panel) return;
+  let line = null;
+  if (body.action === "write") line = panel.querySelector(".fx-note-asked");
+  panel.querySelectorAll("[data-settled]").forEach(function (n) {
+    if (n.dataset.settled === body.sign) line = n;
+  });
+  line = line || panel.querySelector("h2");
+  line.setAttribute("tabindex", "-1");
+  line.focus();
+}
+
 /* What the operator does with the weekly note, one request at a time. What came
    of it is said by the redrawn panel itself, in the card or over the note. Only
    a refusal needs a word of its own: fxUI.weekly holds it until the next action
@@ -5146,7 +5163,8 @@ async function fxNoteSend(body) {
   if (fxUI.busy.note) return;
   fxUI.busy.note = true;
   fxUI.weekly = null;
-  renderFactory();
+  // The panel's buttons wait; the tab is drawn again when the answer is in.
+  document.querySelectorAll("#fx-weekly button").forEach(function (b) { b.disabled = true; });
   try {
     const data = await api("POST", "/api/factory/note", body);
     fxGen += 1;
@@ -5160,6 +5178,7 @@ async function fxNoteSend(body) {
   if (state.view === "factory") renderFactory();
   const refused = document.getElementById("fx-weekly-refused");
   if (refused) refused.scrollIntoView({ block: "nearest" });
+  else if (state.view === "factory") fxNoteFocus(body);
   if (body.action !== "add" || fxUI.weekly) return;
   refreshGit();
   api("GET", "/api/backlog").then(function (b) {      // the new item, for the link to it
@@ -5177,7 +5196,10 @@ function fxNotePanel(fx) {
       "data-action": action, disabled: busy, onClick: onClick }, label);
   };
   const detail = function (t) { return h("div", { class: "fx-detail" }, t); };
-  const body = view.says.map(detail);
+  const body = view.says.map(function (t) {
+    return t === view.asked
+      ? h("div", { class: "fx-detail fx-note-asked", role: "status" }, t) : detail(t);
+  });
   if (fxUI.weekly) {
     body.unshift(h("div", { class: "band error", id: "fx-weekly-refused", role: "alert" },
       h("span", null, fxUI.weekly),
@@ -5222,7 +5244,8 @@ function fxNotePanel(fx) {
         s.line ? detail(s.line) : null,
         s.asItem && !s.settled ? detail(s.asItem) : null,
         s.description && !s.settled ? detail(s.description) : null,
-        s.settled ? h("div", { class: "fx-ask" }, h("p", null, s.settled)) : null,
+        s.settled ? h("div", { class: "fx-ask", role: "status", "data-settled": s.sign },
+          h("p", null, s.settled)) : null,
         actions.length ? h("div", { class: "fx-card-actions" }, actions) : null);
     })));
   });

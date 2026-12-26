@@ -1470,6 +1470,20 @@ class ActTest(Written):
         self.assertEqual(self.tick(later + timedelta(minutes=5))["stage"], "note")
         self.assertIsNone(self.stored()["asked"])
 
+    def test_the_line_that_says_a_note_was_asked_for_is_named(self):
+        later = NOW + timedelta(days=1)
+
+        def shown(runs=True):
+            found = note.shown(self.path, self.cfg, core.load(self.path),
+                               store.load_state(self.path), later, runs)
+            return found["asked"], found["says"]
+
+        self.assertIsNone(shown()[0])
+        with core.write_lock(self.path):
+            note.ask(self.path, self.cfg, {}, later)
+        for runs, name in ((True, "asked"), (False, "asked, not running")):
+            self.assertEqual(shown(runs), (asks.NOTE[name], [asks.NOTE[name]]))
+
     def test_a_settled_sign_stays_away_and_an_open_item_is_named_in_a_later_note(self):
         self.add()
         self.dismiss(self.keys[0])

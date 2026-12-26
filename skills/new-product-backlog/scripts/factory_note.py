@@ -959,7 +959,8 @@ def _gave_up(state, now) -> bool:
 
 def shown(backlog_path, cfg, data, state, now, runs=True) -> dict:
     """The note for the Factory tab and `factory note`, in ready-made words:
-    {"on", "title", "says" (lines about the note's state), "canAsk", "note"
+    {"on", "title", "says" (lines about the note's state), "asked" (the one of
+    those that says a new note was asked for, or None), "canAsk", "note"
     (None or {"at", "written", "lines", "groups": [{"title", "suggestions":
     [{"n", "sign", "keeps", "do", "line", "asItem", "description", "settled",
     "item", "canAdd", "canDismiss", "copy"}]}]})}. `runs`: whether the factory
@@ -970,9 +971,9 @@ def shown(backlog_path, cfg, data, state, now, runs=True) -> dict:
     if unopened:
         return {"on": on, "title": asks.NOTE["title"],
                 "says": [unopened] if on else [unopened, asks.NOTE["off"]],
-                "canAsk": False, "note": None}
+                "asked": None, "canAsk": False, "note": None}
     record, damaged = load(backlog_path)
-    says = []
+    says, asked = [], None
     if damaged:
         says.append(asks.NOTE["damaged"])
     if not on:
@@ -980,7 +981,8 @@ def shown(backlog_path, cfg, data, state, now, runs=True) -> dict:
     elif _gave_up(state, now):
         says.append(asks.NOTE["gave-up"])
     elif record["asked"]:
-        says.append(asks.NOTE["asked" if runs else "asked, not running"])
+        asked = asks.NOTE["asked" if runs else "asked, not running"]
+        says.append(asked)
     else:
         looked = record["looked"]
         after = _next_look(record, now)
@@ -990,7 +992,7 @@ def shown(backlog_path, cfg, data, state, now, runs=True) -> dict:
                         else asks.NOTE["first, now"])
         elif looked and (record["note"] is None or looked > record["note"]["at"]):
             says.append(asks.NOTE["looked"].format(day=_local_day(looked)))
-    return {"on": on, "title": asks.NOTE["title"], "says": says,
+    return {"on": on, "title": asks.NOTE["title"], "says": says, "asked": asked,
             "canAsk": on and not record["asked"] and not _gave_up(state, now),
             "note": _shown_note(record, data, on) if record["note"] else None}
 
