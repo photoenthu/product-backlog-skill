@@ -5,6 +5,7 @@ runner."""
 import ast
 import copy
 import errno
+import json
 import os
 import sys
 import tempfile
@@ -173,13 +174,14 @@ class TargetTest(unittest.TestCase):
 
 
 BUILD_BY_NAME = {("factory_build", "back"), ("factory_merge", "send_back"),
-                 ("factory_merge", "_apply")}
+                 ("factory_merge", "_apply"), ("factory_wireframe", "approve")}
 
 
 class PlacementNamesTest(unittest.TestCase):
     def test_no_other_function_sends_an_item_to_build_by_name(self):
         """A function that moves an item to build must ask target(). The ones
-        named above return an item to a build that already ran."""
+        named above return an item to a build that already ran, or are the
+        operator's approval of its drawing."""
         found = set()
         for path in sorted(SCRIPTS.glob("*.py")):
             tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -339,6 +341,161 @@ class HandlerTest(Project):
         self.tick(DRAWING, mode="off")
         self.assertEqual(core.get_item(core.load(self.path), self.a)["factory"]["stage"],
                          "wireframe")
+
+
+OPEN = {"id": "Q1", "question": "Which format does the export use?",
+        "context": "The format decides what the downstream tool can read.",
+        "options": [{"key": "a", "label": "CSV", "leadsTo": "Spreadsheets open it."},
+                    {"key": "b", "label": "JSON", "leadsTo": "Scripts read it."}],
+        "recommended": "a", "reversible": True, "door": None, "raisedAt": "2026-12-25T10:00:00Z",
+        "raisedBy": "factory", "deadline": "2026-12-27T10:00:00Z"}
+ANSWERED = dict(OPEN, answer={"option": "a", "by": "operator", "via": "tab",
+                              "at": "2026-12-25T10:30:00Z"})
+
+
+class ActionTest(Project):
+    AT = datetime(2026, 12, 25, 13, 0, tzinfo=timezone.utc)
+    SINCE = "2026-12-25T10:00:00Z"
+
+    def put(self, **over):
+        data = core.load(self.path)
+        core.set_factory(data, self.a, factory_object(**dict({"wireframe": WIREFRAME}, **over)))
+        core.save(self.path, data)
+
+    def obj(self):
+        return core.get_item(core.load(self.path), self.a)["factory"]
+
+    def act(self, fn, *args, **kw):
+        with core.write_lock(self.path):
+            return fn(self.path, self.a, *args, **kw)
+
+    def approve(self, via="tab", **kw):
+        return self.act(wireframe.approve, self.AT, via, **kw)
+
+    def change(self, text="Bigger button.", via="tab", **kw):
+        return self.act(wireframe.ask_change, text, self.AT, via, **kw)
+
+    def refused(self, words, error=core.BacklogError, **kw):
+        before = self.path.read_bytes()
+        for call in (self.approve, self.change):
+            with self.assertRaises(error) as caught:
+                call(**kw)
+            self.assertIn(words, str(caught.exception))
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_approve_starts_the_build(self):
+        self.put(decisions=[ANSWERED], assumptions=[])
+        result = self.approve(since=self.SINCE)
+        obj = self.obj()
+        self.assertEqual((obj["stage"], obj["stageSince"]), ("build", "2026-12-25T13:00:00Z"))
+        self.assertEqual(obj["wireframe"]["approved"],
+                         {"at": "2026-12-25T13:00:00Z", "via": "tab"})
+        self.assertNotIn("confirmedAt", obj)
+        self.assertEqual(result, {
+            "item": self.a, "stage": "build",
+            "summary": "the drawing is approved, now at build",
+            "line": f"factory: {self.a} the drawing is approved, now at build",
+            "events": [["wireframe-approved", {"item": self.a, "round": 1}],
+                       ["stage-advanced", {"item": self.a, "stage": "decide", "to": "build"}]]})
+        self.assertIn("Decisions:", core.get_item(core.load(self.path), self.a)["description"])
+
+    def test_approve_works_whatever_the_modes_say(self):
+        for questions_mode in ("off", "report", "on"):
+            for drawings in ("off", "on"):
+                with self.subTest(questions=questions_mode, drawings=drawings):
+                    cfg = store.load_config(self.path)
+                    cfg["stages"]["questions"]["mode"] = questions_mode
+                    cfg["stages"]["wireframe"]["mode"] = drawings
+                    store.save_config(self.path, cfg)
+                    self.put()              # never screened, never confirmed
+                    self.approve()
+                    self.assertEqual(self.obj()["stage"], "build")
+
+    def test_approve_is_newer_than_every_note_before_it_and_a_change_is_not(self):
+        later = [{"at": "2026-12-25T09:00:00Z", "text": "No heading."}]
+        self.put(wireframe=dict(WIREFRAME, later=later))
+        self.change()
+        self.assertEqual(self.obj()["wireframe"]["later"], later)
+        self.put(wireframe=dict(WIREFRAME, later=later))
+        self.approve()
+        self.assertNotIn("later", self.obj()["wireframe"])
+        self.assertEqual(wireframe.operator_notes(self.obj()), [])
+
+    def test_a_change_keeps_the_note_and_asks_for_a_new_drawing(self):
+        cfg = store.load_config(self.path)
+        cfg["stages"]["wireframe"]["mode"] = "on"
+        store.save_config(self.path, cfg)
+        self.put()
+        result = self.change(via="cli", since=self.SINCE)
+        obj = self.obj()
+        self.assertEqual(obj["stage"], "wireframe")
+        self.assertEqual(obj["wireframe"], dict(WIREFRAME, asked=[
+            {"at": "2026-12-25T13:00:00Z", "text": "Bigger button.", "via": "cli"}]))
+        self.assertEqual(result["summary"],
+                         "changes asked for, a new drawing comes before the build")
+        self.assertEqual(result["events"], [
+            ["wireframe-change-asked", {"item": self.a, "round": 1}],
+            ["stage-advanced", {"item": self.a, "stage": "decide", "to": "wireframe"}]])
+        self.assertNotIn("Bigger button.", json.dumps(result))      # the note is in no event
+
+    def test_with_drawings_off_a_change_says_what_it_waits_for(self):
+        self.put()
+        self.assertEqual(self.change()["summary"],
+                         "changes asked for, it waits for a drawing, and drawings are switched "
+                         "off (stages.wireframe.mode)")
+
+    def test_the_last_ten_notes_are_kept(self):
+        self.put(wireframe=dict(WIREFRAME, asked=[
+            {"at": "t", "text": f"Note {n}.", "via": "tab"} for n in range(10)]))
+        self.change("The newest.")
+        asked = self.obj()["wireframe"]["asked"]
+        self.assertEqual((len(asked), asked[0]["text"], asked[-1]["text"]),
+                         (10, "Note 1.", "The newest."))
+
+    def test_damaged_notes_on_the_row_are_left_behind(self):
+        """core.load checks nothing, so a row can arrive so with a pull."""
+        for odd in (5, "x", [None, {"text": 5}]):
+            with self.subTest(asked=odd):
+                self.put()
+                data = json.loads(self.path.read_text())
+                data["items"][0]["factory"]["wireframe"]["asked"] = odd
+                self.path.write_text(json.dumps(data))
+                self.change()
+                self.assertEqual([n["text"] for n in self.obj()["wireframe"]["asked"]],
+                                 ["Bigger button."])
+
+    def test_a_note_is_one_plain_line_within_its_limit(self):
+        self.put()
+        for bad in ("", "  ", None, "x" * 501):
+            with self.subTest(note=str(bad)[:5]), self.assertRaises(core.BacklogError):
+                self.change(bad)
+        self.assertEqual(self.obj()["stage"], "decide")
+
+    def test_what_is_refused(self):
+        self.put(decisions=[OPEN])
+        self.refused("has an open question: answer it first")
+        self.put(review={"since": self.SINCE, "reasons": ["triage-report"]})
+        self.refused("has a suggestion that waits for you: settle it first")
+        self.put(wireframe=None)
+        self.refused("has no drawing")
+        self.put(wireframe=APPROVED, stage="build")
+        self.refused("was approved already")
+        self.put(stage="wireframe")
+        self.refused("is at drawing: a drawing is approved or changed only while the item waits "
+                     "for you")
+        self.put()
+        self.refused("changed since you looked", error=intake.Changed,
+                     since="2026-12-25T09:00:00Z")
+        self.refused("since must be a string", since=5)
+        self.refused("via must be one of tab, cli", via="telegram")
+        data = core.load(self.path)
+        core.edit_item(data, self.a, status="shipped")
+        core.save(self.path, data)
+        self.refused("is already shipped")
+        data = core.load(self.path)
+        core.set_factory(data, self.a, None)
+        core.save(self.path, data)
+        self.refused("is not in the factory")
 
 
 class PromptTest(unittest.TestCase):

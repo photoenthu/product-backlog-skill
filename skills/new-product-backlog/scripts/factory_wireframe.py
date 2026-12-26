@@ -6,7 +6,9 @@ stdlib.
 One pure function, target, says where an item bound for build goes. The
 stage is a read-only structured run that draws the screens as lists of
 parts; next stores the drawing on the row (factory.wireframe) and the item
-waits at decide. Only the operator approves it.
+waits at decide. Only the operator approves it: approve and ask_change are
+their two answers. Those take no lock; each caller (the server's route, the
+command line) takes core.write_lock once around one call.
 
 Registered as factory_stages.STAGES["wireframe"] when this module is
 loaded, which factory_stages does at its end. factory.py and factory_intake
@@ -134,6 +136,103 @@ def where(stage, cfg) -> str:
     if store.drawings_on(cfg):
         return "a drawing comes before the build"
     return "it waits for a drawing, and drawings are switched off (stages.wireframe.mode)"
+
+
+# ---- the operator
+
+def _acting(backlog_path, item_id, via, since) -> tuple:
+    """(path, config, data, item, a copy of its factory object) of an item
+    whose drawing waits for the operator. Refused, before anything is
+    written: an item that moved since the operator saw it (intake.Changed,
+    409 in the tab), one that is closed, one with no drawing or an approved
+    one, one not at decide, and one with a suggestion or a question that
+    comes first. The mode of the stage has no say: a drawing that waits is
+    answered in any mode."""
+    from factory_intake import Changed      # here: factory_intake imports this module's callers
+    if via not in core.DRAWING_VIA:
+        raise core.BacklogError("via must be one of " + ", ".join(core.DRAWING_VIA))
+    if since is not None and not isinstance(since, str):
+        raise core.BacklogError("since must be a string")
+    path = Path(backlog_path).resolve()
+    cfg = store.load_config(path)
+    data = core.load(path)
+    item = core.get_item(data, item_id)
+    obj = item.get("factory")
+    if not obj:
+        raise core.BacklogError(f"{item_id} is not in the factory")
+    at = asks.stage_name(obj.get("stage"))
+    if since is not None and since != obj.get("stageSince"):
+        raise Changed(f"{item_id} changed since you looked (it is now at {at} since "
+                      f"{obj.get('stageSince')}); look at the drawing again before you answer")
+    if item.get("status") in decisions.CLOSED:
+        raise core.BacklogError(f"{item_id} is already {item['status']}: its drawing is no "
+                                "longer asked about")
+    found = state(obj)
+    if found == "":
+        raise core.BacklogError(f"{item_id} has no drawing")
+    if found == "approved":
+        raise core.BacklogError(f"the drawing of {item_id} was approved already")
+    if found == "elsewhere":
+        raise core.BacklogError(f"{item_id} is at {at}: a drawing is approved or changed only "
+                                "while the item waits for you")
+    if found == "review":
+        raise core.BacklogError(f"{item_id} has a suggestion that waits for you: settle it first")
+    if found == "open":
+        raise core.BacklogError(f"{item_id} has an open question: answer it first")
+    return path, cfg, data, item, copy.deepcopy(obj)
+
+
+def _saved(path, data, item, obj, now, summary, kind) -> dict:
+    """Write the row once, with the brief's sections when it goes to build,
+    and say what was done. The caller holds core.write_lock, commits `line`
+    and writes the events. No event holds the drawing's text or a note."""
+    item_id = item["id"]
+    if obj["stage"] == "build":
+        edits = decisions.brief_edit(dict(item, factory=obj), store.iso(now)[:10])
+        if edits:
+            core.edit_item(data, item_id, **edits)
+    core.set_factory(data, item_id, obj)
+    core.save(path, data)
+    return {"item": item_id, "stage": obj["stage"], "summary": summary,
+            "line": f"factory: {item_id} {summary}",
+            "events": [[kind, {"item": item_id, "round": obj["wireframe"].get("round")}],
+                       ["stage-advanced", {"item": item_id, "stage": "decide",
+                                           "to": obj["stage"]}]]}
+
+
+def approve(backlog_path, item_id, now, via, since=None) -> dict:
+    """The operator approves the drawing they saw: the build starts from it.
+    The item goes straight to build and not through decisions.ready_to_leave:
+    nothing is open and no review waits (_acting), and an item that came here
+    from triage has no questions record and no confirmation to ask for. The
+    notes of earlier send-backs (`later`) go: the approval is the newer word.
+    Returns {item, stage, summary, line, events}."""
+    from factory import _entered            # here: factory.py imports this module
+    path, cfg, data, item, obj = _acting(backlog_path, item_id, via, since)
+    record = {key: value for key, value in obj["wireframe"].items() if key != "later"}
+    record["approved"] = {"at": store.iso(now), "via": via}
+    obj = _entered(obj, "build", {"wireframe": record}, now)
+    return _saved(path, data, item, obj, now, "the drawing is approved, now at build",
+                  "wireframe-approved")
+
+
+def ask_change(backlog_path, item_id, text, now, via, since=None) -> dict:
+    """The operator asks for changes: the note is kept with the last
+    core.DRAWING_NOTES_MAX and the item goes to `wireframe` for a new
+    drawing. There is no limit on redraws: each is the operator's own act.
+    Returns as approve does."""
+    from factory import _entered            # here: factory.py imports this module
+    text = stages.operator_line("note", text, core.DRAWING_NOTE_MAX)
+    path, cfg, data, item, obj = _acting(backlog_path, item_id, via, since)
+    record = unapproved(obj["wireframe"])
+    record["asked"] = (_notes(record, "asked")
+                       + [{"at": store.iso(now), "text": text, "via": via}]
+                       )[-core.DRAWING_NOTES_MAX:]
+    obj = _entered(obj, "wireframe", {"wireframe": record}, now)
+    after = ("a new drawing comes before the build" if store.drawings_on(cfg)
+             else where("wireframe", cfg))
+    return _saved(path, data, item, obj, now, f"changes asked for, {after}",
+                  "wireframe-change-asked")
 
 
 # ---- the run

@@ -1421,6 +1421,85 @@ class _Waiting(_Served):
         return factory_precedents.load(self.path)["precedents"]
 
 
+DRAWING = {
+    "headline": "Password reset: one new screen",
+    "changes": "Somebody who forgot a password can ask for a new one.",
+    "why": "One field is all it needs.",
+    "considered": "A box on top of the sign-in page: it hides the error text.",
+    "screens": [{
+        "name": "Reset password", "state": "new", "reach": "The link under the sign-in form.",
+        "file": "src/app.py",
+        "areas": [{"place": "main", "parts": [
+            {"kind": "heading", "label": "Reset your password", "new": True},
+            {"kind": "field", "label": "Email", "new": True},
+            {"kind": "button", "label": "Send link", "new": True, "beside": True,
+             "does": "Sends the email and says so."}]}],
+        "states": [{"when": "No account", "shows": "The same message, so nobody learns more."}]}]}
+WIREFRAME = dict(DRAWING, at="2026-12-25T10:00:00Z", run="r-wireframe", round=1)
+
+
+class FactoryDrawingRouteTest(_Waiting):
+    """POST /api/factory/drawing: the operator approves a drawing or asks for
+    changes."""
+
+    def drawn(self, **over):
+        a = self.waiting(decided=(), assumed=())
+        data = core.load(self.path)
+        obj = dict(core.get_item(data, a)["factory"], wireframe=WIREFRAME, **over)
+        core.set_factory(data, a, obj)
+        core.save(self.path, data)
+        return a
+
+    def post(self, body):
+        return self.raw("/api/factory/drawing", body)
+
+    def test_approve(self):
+        a = self.drawn()
+        status, body = self.post({"id": a, "since": DECIDE_SINCE, "action": "approve"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["settled"], {
+            "item": a, "action": "approve", "stage": "build",
+            "summary": "the drawing is approved, now at build"})
+        self.assertEqual(self.obj(a)["wireframe"]["approved"]["via"], "tab")
+        self.assertEqual(self.committer.lines,
+                         [f"factory: {a} the drawing is approved, now at build"])
+        kinds = [e["type"] for e in factory_events.recent(self.path, 5)]
+        self.assertEqual(kinds, ["stage-advanced", "wireframe-approved"])       # newest first
+
+    def test_change(self):
+        a = self.drawn()
+        status, body = self.post({"id": a, "since": DECIDE_SINCE, "action": "change",
+                                  "note": "Bigger button."})
+        self.assertEqual((status, body["settled"]["action"]), (200, "change"), body)
+        self.assertEqual(self.obj(a)["stage"], "wireframe")
+
+    def test_a_stale_card_gets_409_and_changes_nothing(self):
+        a = self.drawn()
+        before = self.path.read_bytes()
+        status, body = self.post({"id": a, "since": "2020-01-01T00:00:00Z", "action": "approve"})
+        self.assertEqual(status, 409, body)
+        self.assertEqual((self.path.read_bytes(), self.committer.lines), (before, []))
+
+    def test_bad_bodies(self):
+        a = self.drawn()
+        good = {"id": a, "since": DECIDE_SINCE, "action": "approve"}
+        for change, words in (
+                ({"action": "mock"}, "action must be approve or change"),
+                ({"action": None}, "action must be approve or change"),
+                ({"note": "x"}, "note goes only with change"),
+                ({"action": "change"}, "asking for changes needs a note"),
+                ({"action": "change", "note": 5}, "note must be a string"),
+                ({"action": "change", "note": "x" * 501}, "at most 500 characters"),
+                ({"since": None}, "since must be a string"),
+                ({"id": ""}, "id must be a non-empty string"),
+                ({"mock": True}, "unknown field: mock")):
+            with self.subTest(change=change):
+                status, body = self.post(dict(good, **change))
+                self.assertEqual(status, 400)
+                self.assertIn(words, body["error"])
+        self.assertEqual(self.obj(a)["stage"], "decide")
+
+
 class FactoryDecideRouteTest(_Waiting):
     """POST /api/factory/decide: the operator answers, disputes or continues."""
 

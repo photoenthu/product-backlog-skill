@@ -39,6 +39,8 @@ Subcommands:
   factory decide <path> <id> --assumption N --text TEXT [--note T] [--no-precedent]
   factory decide <path> <id> --continue
        [--since TIME]                  (answer a decision, dispute an assumption, or go on)
+  factory drawing <path> [<id>] [--approve | --change TEXT] [--since TIME] [--json]
+                                       (the drawing of a new screen: look, approve, ask for changes)
   factory precedents <path> [--retire D-NNN] [--json]
   factory prs <path> [--full] [--json] (the pull requests at merge, who merges each and what to
                                        look at; --full adds the whole detail)
@@ -56,6 +58,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shlex
 import signal
 import subprocess
@@ -65,7 +68,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import core  # noqa: E402
 
-__version__ = "1.7"
+__version__ = "1.8"
 
 
 def default_backlog_path(root: str | Path | None = None) -> Path:
@@ -530,11 +533,14 @@ def _decide_form(args) -> str:
 
 def _awaits_continue(obj: dict) -> bool:
     """An item at decide whose questions were screened, with no review card
-    and nothing open: it waits only for the operator's Continue."""
+    and nothing open: it waits only for the operator's Continue. A drawing
+    that waits is not one of them: it is approved, not continued."""
     import factory_decisions
+    import factory_wireframe
     questions = obj.get("questions") if isinstance(obj.get("questions"), dict) else {}
     return (obj.get("stage") == "decide" and bool(questions.get("screenedAt"))
-            and not obj.get("review") and not factory_decisions.open_ones(obj))
+            and not obj.get("review") and not factory_decisions.open_ones(obj)
+            and not factory_wireframe.drawing_waits(obj))
 
 
 def _decision_items(data: dict) -> list:
@@ -669,6 +675,43 @@ def _decision_lines(item: dict, cfg: dict, now=None, stopped: bool = False,
     if _awaits_continue(obj):
         lines.append(f'  nothing to ask: run "factory decide <path> {_shown(item["id"])} '
                      '--continue"')
+    return lines
+
+
+# What stands in front of each kind of line factory_asks.drawing_lines gives.
+DRAWING_INDENT = {"head": "  ", "says": "  ", "screen": "  ", "reach": "     ", "area": "      ",
+                  "row": "        ", "sub": "  ", "item": "    - ", "detail": "  File: ",
+                  "approve": "  ", "note": "  "}
+
+
+def _drawing(item: dict):
+    """The item's drawing card, as factory.status builds a board entry's
+    `drawingAsk`, or None without a drawing."""
+    import factory_asks
+    import factory_wireframe
+    return factory_asks.drawing_card(item, factory_wireframe.state(item.get("factory")))
+
+
+def _row_shown(text: str) -> str:
+    """One row of a drawing's parts, each through _shown. The runs of spaces
+    between the parts and before NEW are the drawing's own (a label was made
+    one line in the card, so it holds none) and stay as they are."""
+    return "".join(piece if n % 2 else _shown(piece)
+                   for n, piece in enumerate(re.split("( {2,})", text)))
+
+
+def _drawing_lines(item: dict, card: dict, path) -> list:
+    """One drawing for `factory drawing <id>`: the item, the drawing, and
+    while it waits the two commands that answer it (`path` as it was typed).
+    Every text of the backlog through _shown."""
+    import factory_asks
+    lines = [f"{_shown(item['id'])}  {_shown(item.get('name'))}"]
+    lines += [DRAWING_INDENT[kind] + (_row_shown if kind == "row" else _shown)(text)
+              for kind, text in factory_asks.drawing_lines(card)]
+    if card["approve"]:
+        command = f"factory drawing {shlex.quote(str(path))} {_shown(item['id'])}"
+        lines += [f"  Approve: {command} --approve",
+                  f'  Ask for changes: {command} --change "..."']
     return lines
 
 
@@ -857,6 +900,43 @@ def _factory(args, path: Path) -> int:
             raise
         factory._commit(path.resolve(), [result["line"]])
         print(f"{args.id}: {result['summary']}")
+        return 0
+
+    if action == "drawing":
+        import factory_wireframe
+        acts = args.approve or args.change is not None
+        if acts and args.id is None:
+            raise core.BacklogError("name the item: factory drawing <path> <id> --approve")
+        if acts:
+            now = factory_store.now_utc()
+            with core.write_lock(path):         # taken once: the functions take none
+                if args.approve:
+                    result = factory_wireframe.approve(path, args.id, now, "cli",
+                                                       since=args.since)
+                else:
+                    result = factory_wireframe.ask_change(path, args.id, args.change, now, "cli",
+                                                          since=args.since)
+            _settled(path, result, now)
+            print(_shown(f"{args.id}: {result['summary']}"))
+            return 0
+        data = core.load(path)                  # reads, writes nothing, takes no lock
+        rows = [core.get_item(data, args.id)] if args.id is not None else data["items"]
+        found = [(item, card) for item, card in ((item, _drawing(item)) for item in rows)
+                 if card is not None and (args.id is not None or card["state"] == "waits")]
+        if args.json:
+            print(json.dumps([{"id": item["id"], "name": item["name"],
+                               "stage": item["factory"]["stage"],
+                               "stageSince": item["factory"].get("stageSince"), "drawing": card}
+                              for item, card in found], indent=2))
+        elif not found:
+            print("no drawing waits for you" if args.id is None else
+                  f"{_shown(args.id)} has no drawing")
+        elif args.id is not None:
+            print("\n".join(_drawing_lines(*found[0], path)))
+        else:
+            for item, card in found:
+                print(f"{_shown(item['id'])}  {_shown(item['name'])}: {_shown(card['headline'])}")
+                print(f"  See it: factory drawing {shlex.quote(str(path))} {_shown(item['id'])}")
         return 0
 
     if action == "precedents":
@@ -1117,6 +1197,22 @@ def build_parser() -> argparse.ArgumentParser:
                     help="the item's stageSince as you saw it; the answer is refused if the "
                          "item has moved since. Without it the answer applies to the item "
                          "as it is now")
+    fp = fsub.add_parser(
+        "drawing", help="look at the drawing of a new screen, approve it or ask for changes",
+        description="Without an item, list the drawings that wait for you. With one, print its "
+                    "drawing. Nothing is built from a drawing before you approve it.")
+    fp.add_argument("path")
+    fp.add_argument("id", nargs="?", help="the item")
+    act = fp.add_mutually_exclusive_group()
+    act.add_argument("--approve", action="store_true",
+                     help="approve it: the build starts from this drawing")
+    act.add_argument("--change", metavar="TEXT",
+                     help="what to change (one line, at most 500 characters): it is drawn again")
+    fp.add_argument("--since", metavar="TIME",
+                    help="the item's stageSince as you saw it (--json prints it); the action is "
+                         "refused if the item has moved since. Without it the action applies to "
+                         "the drawing as it is now")
+    fp.add_argument("--json", action="store_true", help="print the drawings as JSON")
     fp = fsub.add_parser("precedents"); fp.add_argument("path")
     fp.add_argument("--retire", metavar="D-NNN", help="retire this precedent")
     fp.add_argument("--json", action="store_true", help="print the precedents as JSON")

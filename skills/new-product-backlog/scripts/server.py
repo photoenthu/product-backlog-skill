@@ -60,6 +60,11 @@ Routes:
                                    when the item has moved since); the status,
                                    plus settled: {item, decision (null for
                                    continue), stage, summary}
+  POST   /api/factory/drawing   -> the operator approves the drawing of a new
+                                   screen or asks for changes (body: {id, since,
+                                   action: approve|change, note (change only)});
+                                   409 when the item has moved since; the status,
+                                   plus settled: {item, action, stage, summary}
   POST   /api/factory/precedents/retire -> retire a precedent (body: {id: D-NNN});
                                    the status, plus retired: the id
   POST   /api/factory/pr        -> the operator's action on a pull request at
@@ -110,6 +115,7 @@ import factory_intake
 import factory_merge
 import factory_stages
 import factory_store
+import factory_wireframe
 import prioritize
 
 TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "templates"
@@ -267,8 +273,8 @@ PR_ACTIONS = ("open", "send-back")
 
 
 def _id_and_since(body: dict, fields) -> tuple:
-    """The `id` and `since` every pull-request action names, both required,
-    after refusing any field not in `fields`."""
+    """The `id` and `since` an action on a pull request, a door or a drawing
+    names, both required, after refusing any field not in `fields`."""
     for key in body:
         if key not in fields:
             raise core.BacklogError(f"unknown field: {key}")
@@ -301,6 +307,31 @@ def pr_args(body: dict) -> dict:
         raise core.BacklogError("note must be a string")
     else:
         note = factory_stages.operator_line("note", note, core.SEND_BACK_NOTE_MAX)
+    return {"item_id": item_id, "since": since, "action": action, "note": note}
+
+
+DRAWING_FIELDS = ("id", "since", "action", "note")
+DRAWING_ACTIONS = ("approve", "change")
+
+
+def drawing_args(body: dict) -> dict:
+    """What POST /api/factory/drawing asks for, from a request body, with
+    every type checked and the note held to factory_wireframe.ask_change's
+    own rule, so a bad body is refused before any lock."""
+    item_id, since = _id_and_since(body, DRAWING_FIELDS)
+    action = body.get("action")
+    if not (isinstance(action, str) and action in DRAWING_ACTIONS):
+        raise core.BacklogError("action must be approve or change")
+    note = body.get("note")
+    if action == "approve":
+        if "note" in body:
+            raise core.BacklogError("note goes only with change")
+    elif note is None:
+        raise core.BacklogError("asking for changes needs a note")
+    elif not isinstance(note, str):
+        raise core.BacklogError("note must be a string")
+    else:
+        note = factory_stages.operator_line("note", note, core.DRAWING_NOTE_MAX)
     return {"item_id": item_id, "since": since, "action": action, "note": note}
 
 
@@ -585,6 +616,8 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 return self._post_factory_review()
             if route == "/api/factory/decide":
                 return self._post_factory_decide()
+            if route == "/api/factory/drawing":
+                return self._post_factory_drawing()
             if route == "/api/factory/precedents/retire":
                 return self._post_precedent_retire()
             if route == "/api/factory/pr":
@@ -791,6 +824,31 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 self._send_json(400, {"error": str(e)})
             except Exception as e:      # any other failure is answered, not dropped
                 self._send_json(500, {"error": f"the pull request action failed: {e!r}"})
+
+        def _post_factory_drawing(self):
+            try:
+                args = drawing_args(self._read_body())      # before any lock
+                item_id, now = args["item_id"], factory_store.now_utc()
+                with writing():
+                    if args["action"] == "approve":
+                        result = factory_wireframe.approve(path, item_id, now, "tab",
+                                                           since=args["since"])
+                    else:
+                        result = factory_wireframe.ask_change(path, item_id, args["note"], now,
+                                                              "tab", since=args["since"])
+                    self._note(result["line"])
+                self._events(result)
+                # After the lock: the status may spend seconds on git.
+                status = self._factory_status()
+                status["settled"] = {"item": result["item"], "action": args["action"],
+                                     "stage": result["stage"], "summary": result["summary"]}
+                self._send_json(200, status)
+            except factory_intake.Changed as e:
+                self._send_json(409, {"error": str(e)})
+            except (core.BacklogError, OSError) as e:
+                self._send_json(400, {"error": str(e)})
+            except Exception as e:      # any other failure is answered, not dropped
+                self._send_json(500, {"error": f"the drawing action failed: {e!r}"})
 
         def _post_factory_clear_door(self):
             try:

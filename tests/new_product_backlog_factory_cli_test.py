@@ -4,6 +4,7 @@ the real gh or reaches GitHub or any network: gh is a fake (support.planned_gh,
 named by BACKLOG_FACTORY_GH_BINARY), a remote is a local bare repository, and
 its GitHub name comes from patching factory_git.remote_slug."""
 import contextlib
+import copy
 import io
 import json
 import os
@@ -914,7 +915,7 @@ class _Decisions(_Cli):
         factory_store.save_config(self.path, cfg)
 
     def put(self, decided=(), assumed=(ASSUMED,), stage="decide", since=SINCE, name="Export",
-            review=None, screened=True, confirmed=None):
+            review=None, screened=True, confirmed=None, triage=None, wireframe=None):
         data = core.load(self.path)
         item = core.add_item(data, name=name, description="Export the weekly report.")
         questions = {"at": RAISED, "run": "r-q", "asked": len(decided), "assumed": len(assumed),
@@ -928,6 +929,10 @@ class _Decisions(_Cli):
             obj["review"] = {"since": since, "reasons": [review]}
         if confirmed:
             obj["confirmedAt"] = confirmed
+        if triage is not None:
+            obj["triage"] = dict({"at": RAISED, "run": "r-triage", "route": "hands-off"}, **triage)
+        if wireframe is not None:
+            obj["wireframe"] = copy.deepcopy(wireframe)
         core.set_factory(data, item["id"], obj)
         core.save(self.path, data)
         return item["id"]
@@ -959,6 +964,120 @@ class _Decisions(_Cli):
                 mock.patch("sys.stdout"), mock.patch("sys.stderr"):
             code = backlog.main(list(argv))
         return code, taken, commit
+
+
+DRAWING = {
+    "headline": "Password reset: one new screen",
+    "changes": "Somebody who forgot a password can ask for a new one.",
+    "why": "One field is all it needs.",
+    "considered": "A box on top of the sign-in page: it hides the error text.",
+    "screens": [{
+        "name": "Reset password", "state": "new", "reach": "The link under the sign-in form.",
+        "file": "src/app.py",
+        "areas": [{"place": "main", "parts": [
+            {"kind": "heading", "label": "Reset your password", "new": True},
+            {"kind": "field", "label": "Email", "new": True},
+            {"kind": "button", "label": "Send link", "new": True, "beside": True,
+             "does": "Sends the email and says so."}]}],
+        "states": [{"when": "No account", "shows": "The same message, so nobody learns more."}]}]}
+WIREFRAME = dict(DRAWING, at="2026-12-25T10:00:00Z", run="r-wireframe", round=1)
+
+
+class FactoryDrawingCliTest(_Decisions):
+    def test_the_list_and_nothing_waiting(self):
+        self.assertEqual(self.ok("drawing").strip(), "no drawing waits for you")
+        a = self.put([], wireframe=WIREFRAME, name="Reset a password")
+        self.put([a_decision(1)], wireframe=WIREFRAME, name="Another")     # a question first
+        lines = self.ok("drawing").splitlines()
+        self.assertEqual(lines[0], f"{a}  Reset a password: {WIREFRAME['headline']}")
+        self.assertEqual(lines[1], f"  See it: factory drawing {self.path} {a}")
+        self.assertEqual(len(lines), 2)
+
+    def test_one_drawing_and_the_two_commands(self):
+        a = self.put([], wireframe=WIREFRAME, name="Reset a password")
+        text = self.ok("drawing", a)
+        for words in (f"{a}  Reset a password", "  Password reset: one new screen",
+                      "  1. Reset password (New screen)", "      Main part",
+                      "        Email [________]   [ Send link ]",
+                      "  If you approve it: The build starts from this drawing.",
+                      f"  Approve: factory drawing {self.path} {a} --approve",
+                      f'  Ask for changes: factory drawing {self.path} {a} --change "..."'):
+            self.assertIn(words + "\n", text + "\n")
+
+    def test_a_drawing_that_cannot_be_acted_on_shows_no_command(self):
+        a = self.put([a_decision(1)], wireframe=WIREFRAME)
+        text = self.ok("drawing", a)
+        self.assertIn("Answer the questions on this item first.", text)
+        self.assertNotIn("--approve", text)
+
+    def test_an_item_without_one(self):
+        a = self.put([])
+        self.assertEqual(self.ok("drawing", a).strip(), f"{a} has no drawing")
+        r = self.factory("drawing", "BL-999")
+        self.assertEqual(r.returncode, 1)
+
+    def test_approve_and_change(self):
+        a = self.put([], wireframe=WIREFRAME)
+        code, taken, commit = self.in_process("factory", "drawing", str(self.path), a,
+                                              "--approve", "--since", SINCE)
+        self.assertEqual((code, len(taken)), (0, 1))
+        self.assertEqual(self.obj(a)["stage"], "build")
+        self.assertEqual(self.obj(a)["wireframe"]["approved"]["via"], "cli")
+        commit.assert_called_once()
+        b = self.put([], wireframe=WIREFRAME)
+        self.assertIn("changes asked for", self.ok("drawing", b, "--change", "Bigger button."))
+        self.assertEqual(self.obj(b)["wireframe"]["asked"][0]["text"], "Bigger button.")
+
+    def test_wrong_uses(self):
+        a = self.put([], wireframe=WIREFRAME)
+        r = self.factory("drawing", "--approve")
+        self.assertIn("name the item", r.stderr)
+        self.assertNotEqual(self.factory("drawing", a, "--approve", "--change", "x").returncode, 0)
+        r = self.factory("drawing", a, "--approve", "--since", "2020-01-01T00:00:00Z")
+        self.assertIn("changed since you looked", r.stderr)
+        self.assertEqual(self.obj(a)["stage"], "decide")
+
+    def test_json(self):
+        a = self.put([], wireframe=WIREFRAME, name="Reset a password")
+        [entry] = json.loads(self.ok("drawing", "--json"))
+        self.assertEqual((entry["id"], entry["name"], entry["stage"], entry["stageSince"]),
+                         (a, "Reset a password", "decide", SINCE))
+        self.assertEqual(entry["drawing"]["headline"], WIREFRAME["headline"])
+
+    def test_a_hostile_row_forges_no_line(self):
+        a = self.put([], wireframe=WIREFRAME)
+        data = json.loads(self.path.read_text())
+        row = next(i for i in data["items"] if i["id"] == a)
+        row["name"] = "A\nBL-999  x\x1b[2J"
+        self.path.write_text(json.dumps(data))
+        text = self.ok("drawing", a) + self.ok("drawing")
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("\nBL-999", text)
+
+    def test_a_row_keeps_its_spaces_and_a_hostile_label_forges_none(self):
+        drawing = copy.deepcopy(WIREFRAME)
+        drawing["screens"][0]["state"] = "changed"
+        a = self.put([], wireframe=drawing)
+        self.assertIn("        Email [________]  NEW   [ Send link ]  NEW\n",
+                      self.ok("drawing", a))
+        data = json.loads(self.path.read_text())
+        [row] = data["items"]
+        row["factory"]["wireframe"]["screens"][0]["areas"][0]["parts"][1]["label"] = \
+            "E\nBL-999\x1b[2J     x"
+        self.path.write_text(json.dumps(data))
+        text = self.ok("drawing", a)
+        self.assertIn("        E BL-999 [2J x [________]  NEW   [ Send link ]  NEW\n", text)
+        self.assertNotIn("\x1b", text)
+
+    def test_the_action_writes_its_events_by_the_command_line(self):
+        a = self.put([], wireframe=WIREFRAME)
+        self.ok("drawing", a, "--approve")
+        found = [(e["type"], e["by"]) for e in factory_events.recent(self.path, 2)]
+        self.assertEqual(found, [("stage-advanced", "cli"), ("wireframe-approved", "cli")])
+
+    def test_an_item_with_a_drawing_is_not_told_to_continue(self):
+        self.put([], wireframe=WIREFRAME)
+        self.assertNotIn("--continue", self.ok("decisions"))
 
 
 MEANING = "The writer flushes after 20 rows or 2 seconds."
