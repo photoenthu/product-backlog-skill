@@ -206,7 +206,100 @@ Planned, not settled; its own plan settles it.
 
 # Settled while planning
 
-(Filled by the plan.)
+Entries 1 to 9 are about where an item goes, 10 to 14 about the record and the config, 15 to 20
+about the build and its review, 21 to 28 about what the maintainer sees, 29 and 30 about the
+release. An entry that says "the spec says" corrects the text above.
+
+1. **More places than section 1 names can move an item to `build`.** Section 1 names four.
+   `intake._accept` (a triage suggestion accepted) reaches `build` through `place_after_triage`,
+   and `questions_next` places an item at once when there is nothing to screen. Both go through
+   functions that ask `target`, and `wireframe` joins the stages an accept may lead to. Four
+   functions still name `build` and do not ask: `factory_build.back`, `factory_merge.send_back`,
+   `factory_merge._apply` (they return an item to a build that ran, section 6) and
+   `factory_wireframe.approve`. A test lists these four and fails on a fifth.
+2. **Approve does not go through `ready_to_leave`.** That function wants a screened item and a
+   confirmation, and an item triage sent straight to a drawing has neither. `approve` checks that
+   nothing is open and no review waits, and moves the item itself. It works in every mode of
+   questions and writes no `confirmedAt`.
+3. **`ready_to_leave` has other readers than the moves.** The digest, `backlog._awaits_continue`,
+   the board's `canContinue` and the page's `dxCount` used it or its parts to list what waits for
+   Continue. An item with a drawing that waits is not one of them: it is counted as a drawing.
+   Continue on it is refused and says to approve the drawing or ask for changes.
+4. **An answer changed after the drawing was made.** At `build`, with an approved drawing, the
+   item goes to `wireframe` at once. At `decide` it goes there once nothing is open and no review
+   waits. This holds with the mode off too, as section 6 reads: the item then waits at
+   `wireframe`, and the summary of the action and `factory status` say why. An item put at
+   `build` by hand with a drawing nobody approved stays at `build`.
+5. **Answers are refused while a drawing is being made.** The stages in which an answer may be
+   given stay `decide` and `build`. The refusal names the stage as "drawing".
+6. **"Asked again" happens in two places,** and both clear the drawing: when the questions move
+   on to be screened, and when they are placed. "Groomed again" is a groom that ran. A groom that
+   is reused clears nothing. After a clearing `round` starts at 1 again.
+7. **The approval goes wherever an item is put back before `build`,** which `factory._staged`
+   does: `set-stage`, a review's send-back and a done item that is open again. The last two lead
+   to a groom, which then clears the rest.
+8. **The brief's sections** ("Decisions" and "Assumptions") are written when an item leaves
+   `decide` for a drawing, and again at the approval. They stay inside the factory block, so no
+   hash moves.
+9. **Events, commit lines and summaries named `build` as fixed text.** They now name the stage the
+   item went to. For the stage `wireframe` they say "drawing", or that a drawing comes before the
+   build.
+10. **`store.stage_mode` answers `on` for a config with no such block.** An older config would
+    read as switched on. `store.drawings_on` is the one reader of this mode and wants the word
+    `on`.
+11. **An older plugin refuses the new config block,** also with the mode `off`, because it knows no
+    stage of that name. It matters only where a config is saved with the block in it. The release
+    notes say so.
+12. **Schema version 11 is asked for by exactly what section 3 lists.** `parkedFrom` and an attempt
+    count that name `wireframe` do not ask for it. The version of a file is never lowered, as
+    today. A triage record remembered from an earlier stay can bring `screens` back, and with it
+    version 11, after the mode was switched off.
+13. **A drawing the row has no room for.** Core refuses the row, and that is an ordinary failed
+    attempt. The steps that make a full row fit drop the drawing with the other records.
+14. **Which drawing is current.** An item triaged before the switch has no `screens` and goes on.
+    An item put at `wireframe` by hand is drawn again, also when it had a drawing. An item that is
+    triaged again as not `new` goes to the build without a drawing.
+15. **The operator's note comes from the rework record,** which holds the latest return only. When
+    verify or the review sends the item back after the maintainer did, the note is replaced by
+    theirs, and the review gets no `operatorNote`. This is a limit of section 5's last point. A
+    record that keeps the note longer would be a new key with its own rules, and is not planned.
+16. **The review is judged by what its own prepare wrote** (`asksScreens`, and whether the row had
+    an approved drawing), not by the config at the end. So a switch of the mode during a run fails
+    no review.
+17. **The order of the evidence for a build:** unfinished work, blocking findings, real departures
+    from the drawing, lines that are not plain, other findings.
+18. **The pull request keeps the reason `escalated`** for all of this. Its words become "the review
+    asked for a person, could not see all of the change, or found a screen that is not as you
+    approved it". A reason of its own would need another schema version and changes no decision.
+19. **`screen-changed` is the only outcome that is not always something to look at.** Several
+    departures have a sentence of their own that names the first, a real one before a small one.
+    The rest are in the full detail of the pull request (`drawingWords`). The limit of ten points
+    does not move.
+20. **The kept copies of two prompts move.** A project that does not let a build edit its
+    instruction files reads one more bullet in `build.md` and `build_full.md`, so those copies can
+    no longer be the text of 0.18.1. They move to the folder where the review's copy is.
+21. **The page has no second copy of the card's lines.** The server sends every word
+    (`drawingAsk`), and the page only draws the boxes. So no test has to tie two versions, as one
+    does for the other asks.
+22. **The name of the stage.** Where a stage is named to the maintainer, `wireframe` is shown as
+    "drawing", through one function on each side. The code's name stays where it is typed
+    (`set-stage`) and in the raw event log.
+23. **`FACTORY_WORDS` had `screen`.** It now has `screened` and `screen run`. The voice's own list
+    changes with it, and that moves the kept copy of the review's prompt.
+24. **A drawing's card has the two buttons and no others.** Send back and Remove belong to the card
+    of a suggestion, and are still there on the command line. While a question is open or a
+    suggestion waits, the drawing is shown with a sentence in place of the buttons.
+25. **File names on the command line.** Section 4 gives the command no option for the detail. The
+    names are the last lines of what it prints.
+26. **`factory drawing` takes `--since`,** as the other actions do.
+27. **Telegram says it once per drawing** (by the time it was drawn). If an approval is taken away
+    by hand, it is said once more. One that comes in quiet hours is sent when they end. The digest
+    counts the drawings that wait.
+28. **Damaged values.** `states` and `file` are optional and `beside` means nothing on the first
+    part of an area. The card drops what it cannot read, part by part, and raises on nothing.
+29. **`factory doctor` names the stage also when it is off,** as "wireframe off", and says no more.
+30. **Both editors must be restarted with this release.** An editor of an older version reports a
+    file of version 11 as unsupported and cannot open it. The CLI's interface version becomes 1.8.
 
 # Settled while building
 
