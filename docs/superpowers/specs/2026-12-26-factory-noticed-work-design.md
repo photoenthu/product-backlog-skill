@@ -240,3 +240,38 @@ entries over from an item that never ships.
 gets a pointer to this one; the weekly note's words for a pull request's reasons gain `noticed`.
 The kept copies of the prompts in the tests are written again. No measurement of the CLI is
 needed: no tool, flag or permission of a run changes.
+
+# Settled while planning
+
+Every point the design left open, or that the code decided otherwise, with its why. These win over
+the text above. The plan is `docs/superpowers/plans/2026-12-26-factory-noticed-work.md`.
+
+1. **Adding is a step of its own in the tick, right after the merge step,** and not part of the
+   save that ships the item (section 3 said so). It looks for shipped items at `done` that hold
+   entries nobody has settled. The new items and the marks on the entries are one save, so a crash
+   still loses nothing and adds nothing twice. Why: an item ships in four ways (the launcher's
+   merge, one it saw, by hand, a groom that finds it done), and one place serves them all.
+2. **So the commit line is its own:** "factory: BL-041, BL-042 added, noticed in BL-027".
+3. **What a run hands over is checked in `validate`, where git may be asked,** and written to the
+   run's folder as `noticed.json`. `next` reads that file. A missing or damaged one means nothing
+   was noticed.
+4. **An entry that holds a marker of the factory's brief is dropped whole.** Cutting it out would
+   leave a sentence nobody wrote.
+5. **An entry that was passed over says why, in `skipped`:** `repeat`, `per-item`, `open-limit` or
+   `refused`.
+6. **With the switch off the result's schema does not name the field either.** Otherwise the run
+   would see a field that no prompt explains.
+7. **The prompts get the text at a line `{noticed}`,** filled from `factory_prompts/noticed.md` as
+   the instruction files' text is. Without it a prompt is byte for byte that of 0.24.0, so the
+   kept copies in the tests stay as they are.
+8. **The line under "After merging" says "as far as its limit allows",** because the text on GitHub
+   is written before anybody knows how many items will be open then.
+9. **The pull request of such an item says so in a point of its own** under "Good to know": the
+   factory proposed the work itself, and in which item it came up. The operator may meet the item
+   there for the first time.
+10. **The weekly note never counts the reason `noticed`,** as it never counts `mode`. No change of
+    the project or of its settings could make that reason go away.
+11. **An item the groom drops goes to `done` as discarded,** and the next tick takes it out of the
+    factory, as it does with every discarded item.
+12. **An entry kept while the switch was on, on an item that ships while it is off, is added when
+    the switch is on again.**
