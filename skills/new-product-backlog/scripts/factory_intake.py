@@ -625,6 +625,12 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
         decisions.refuse_damaged(data, item_id)
         core.set_factory(trial, item_id, dict(_staged(obj, "groom", now), concern=note))
         stage, chosen, summary = "groom", None, "sent back to groom"
+        card = obj.get("review")
+        given = card.get("reasons") if isinstance(card, dict) else None
+        answered = next((r for r in asks.CARD_ORDER
+                         if isinstance(given, list) and r in given), None)
+        if answered:
+            fields["reason"] = answered     # which card this answers (factory_note)
         if stale:
             fields["outOfDate"] = True
         if fields.get("groomVerdict") in ONE_CLICK:

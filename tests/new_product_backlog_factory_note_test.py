@@ -37,6 +37,8 @@ def local(year, month, day, hour=0, minute=0):
 
 
 NOW = local(2026, 12, 28, 9)            # a Monday
+OLD = "2026-12-01T00:00:00-05:00"       # a row's dates, as core.now_iso writes them
+ADDED = "2026-12-21T02:00:00-05:00"
 FENCE = "must not contain a code fence (```)"
 
 
@@ -54,7 +56,7 @@ def event(type_, days=1.0, **fields):
 
 def row(item="BL-001", status="pending", factory=None, **fields):
     found = {"id": item, "name": f"Item {item}", "description": "", "status": status,
-             "createdAt": "2026-12-01T00:00:00Z", "updatedAt": "2026-12-01T00:00:00Z"}
+             "createdAt": OLD, "updatedAt": OLD}
     if factory is not None:
         found["factory"] = factory
     return dict(found, **fields)
@@ -184,6 +186,41 @@ class SignTest(unittest.TestCase):
                       twice("decision-settled", by="deadline", decision="Q1", matched=False)):
             self.assertEqual(kinds(found), [])
 
+    def test_answering_the_factorys_own_question_is_no_disagreement(self):
+        def twice(*each):
+            return [dict(e, item=f"BL-00{n}", ts=store.iso(NOW - timedelta(days=n + 1 - at / 10)))
+                    for n in (1, 2) for at, e in enumerate(each)]
+        send = event("review-settled", action="send-back")
+        for reason in ("build-blocked", "too-many-questions"):
+            found = twice(dict(send, reason=reason))
+            self.assertEqual(kinds(found), [], reason)
+            self.assertEqual(note.figures(found, {"items": []}, NOW - timedelta(days=7),
+                                          NOW)["disagreed"], 0)
+        self.assertEqual(kinds(twice(dict(send, reason="groom-report"))),
+                         [("disagreed", "card", 2)])
+        # Events written before the reason was: after a blocked build.
+        blocked = event("build-blocked", run="r")
+        found = twice(blocked, send)
+        self.assertNotIn(("disagreed", "card", 2), kinds(found))
+        self.assertEqual(note.figures(found, {"items": []}, NOW - timedelta(days=7),
+                                      NOW)["disagreed"], 0)
+        accepted = event("review-settled", action="accept")
+        self.assertIn(("disagreed", "card", 2), kinds(twice(blocked, accepted, send)))
+
+    def test_escalated_for_an_unseen_part_alone_is_the_sign_unseen(self):
+        def reviewed(verdict, **more):
+            return [event("reviewed", n, item=f"BL-00{n}", verdict=verdict, why=["escalated"],
+                          **more) for n in (1, 2)]
+        self.assertEqual(kinds(reviewed("pass", withheld=1)),
+                         [("unseen", "part of the change", 2)])
+        for found in (reviewed("escalate", withheld=1), reviewed("pass")):
+            self.assertIn(("yours", "escalated", 2), kinds(found))
+        later = [event("pr-updated", n - 0.1, item=f"BL-00{n}", who="operator",
+                       why=["escalated"]) for n in (1, 2)]
+        self.assertNotIn(("yours", "escalated", 2), kinds(reviewed("pass", withheld=1) + later))
+        self.assertEqual(asks.sign_words("yours", "escalated"), "A pull request came to you "
+                         "because the review left something for a person to decide.")
+
     def test_an_answer_changed_twice_is_one_disagreement(self):
         again = event("decision-settled", 1, item="BL-001", by="operator", decision="Q1",
                       matched=False)
@@ -222,6 +259,11 @@ class SignTest(unittest.TestCase):
         self.assertEqual([k for k in kinds([*bad, good, good, *bad]) if k[0] == "unseen"],
                          [("unseen", "part of the change", 2)])
         self.assertEqual(kinds([]), [])
+        odd = [event("reviewed", 0.5, item=f"BL-{n}", why=["mode", "class"], verdict="pass",
+                     classes=["do\udcffcs"]) for n in range(10)]
+        odd += [event("pr-merged", 0.4, item=f"BL-{n}", by="operator") for n in range(10)]
+        self.assertEqual([k[0] for k in kinds(odd)], ["chance"])
+        self.assertTrue(note.sign_key("chance", "\udcff").startswith("chance-"))
 
     def test_the_most_frequent_comes_first_and_no_more_than_the_run_can_read(self):
         found = [event("stage-failed", 1, item="BL-001", stage="build", error="trouble " + c)
@@ -281,12 +323,71 @@ class ChanceTest(unittest.TestCase):
         self.assertEqual((sign["kind"], sign["cause"], sign["count"], len(sign["items"])),
                          ("chance", "docs", 10, 10))
 
-    def test_anything_that_was_not_so_smooth_ends_the_row(self):
+    def went_back(self, days, item="BL-050"):
+        """A review that asked for changes, as the engine logs it."""
+        return [event("stage-advanced", days + 0.02, item=item, stage="verify", to="review"),
+                event("reviewed", days + 0.01, item=item, verdict="changes", blockers=1),
+                event("sent-back-to-build", days, item=item, count=1, **{"from": "review"})]
+
+    def passed_and_merged(self, days, item="BL-050", by="operator", why=("mode", "class")):
+        return [event("reviewed", days + 0.01, item=item, verdict="pass", why=list(why),
+                      classes=["docs"]),
+                event("pr-merged", days, item=item, number=1, by=by)]
+
+    def chance(self, found):
+        return [k for k in kinds(found) if k[0] == "chance"]
+
+    def test_one_that_went_back_ends_the_row_and_never_counts_in_one(self):
+        # Ten merged, then one that went back and is merged in the end.
+        row_ = self.merged(10)
+        back = self.went_back(0.4)
+        self.assertEqual(self.chance(row_ + back), [("chance", "docs", 10)])    # not known yet
+        self.assertEqual(self.chance(row_ + back + self.passed_and_merged(0.2)), [])
+        # Nine after it: the returned one is no tenth; ten after it are a row.
+        early = self.went_back(20) + self.passed_and_merged(19)
+        self.assertEqual(self.chance(early + self.merged(9)), [])
+        self.assertEqual(self.chance(early + self.merged(10)), [("chance", "docs", 10)])
+
+    def test_a_return_from_a_failed_check_comes_before_any_review(self):
+        found = [event("sent-back-to-build", 20, item="BL-008", count=1, **{"from": "verify"})]
+        self.assertEqual(self.chance(found + self.merged(10)), [])
+
+    def test_a_return_ends_the_row_at_once_when_the_class_is_known(self):
+        # A pull request with a passing review, sent back by the operator or
+        # for a conflict before it was merged.
+        passed = event("reviewed", 0.3, item="BL-050", verdict="pass", why=["mode", "class"],
+                       classes=["docs"])
         for type_ in ("pr-sent-back", "sent-back-to-build"):
-            found = self.merged(12)
-            found.append(event(type_, 4.4, item="BL-008"))      # merged a tenth of a day before
-            self.assertNotIn("chance", [k[0] for k in kinds(found)], type_)
-        self.assertEqual(kinds(self.merged(9) + self.merged(1, by="factory", first=20)), [])
+            found = self.merged(12) + [passed, event(type_, 0.1, item="BL-050")]
+            self.assertEqual(self.chance(found), [], type_)
+        self.assertEqual(self.chance(self.merged(9) + self.merged(1, by="factory", first=20)),
+                         [])
+
+    def test_one_closed_without_a_merge_ends_the_row(self):
+        reviewed = event("reviewed", 0.3, item="BL-050", verdict="pass",
+                         why=["mode", "class"], classes=["docs"])
+        closed = (event("item-parked", 0.2, item="BL-050", stage="merge",
+                        reason=merge.CLOSED_REASON),
+                  event("item-parked", 0.2, item="BL-050", stage="build",
+                        reason=merge.CLOSED_REASON),
+                  event("pr-closed", 0.2, item="BL-050", number=4, reason=merge.CLOSED_REASON),
+                  event("pr-left", 0.2, item="BL-050", number=4, url=None, branch="b",
+                        closed=False))
+        for end in closed:
+            self.assertEqual(self.chance(self.merged(10) + [reviewed, end]), [], end)
+        parked = event("item-parked", 0.2, item="BL-050", stage="review", reason="kept failing")
+        self.assertEqual(self.chance(self.merged(10) + [reviewed, parked]),
+                         [("chance", "docs", 10)])
+
+    def test_one_that_was_not_merged_as_it_was_ends_the_row(self):
+        for reason in ("taken-over", "tip-moved"):
+            why = ["mode", "class", reason]
+            late = [event("reviewed", 0.3, item="BL-050", verdict="pass", why=["mode", "class"],
+                          classes=["docs"]),
+                    event("pr-updated", 0.2, item="BL-050", number=4, who="operator", why=why)]
+            self.assertEqual(self.chance(self.merged(10) + late), [], reason)
+            late.append(event("pr-merged", 0.1, item="BL-050", number=4, by="operator"))
+            self.assertEqual(self.chance(self.merged(10) + late), [], reason)
 
     def test_one_that_came_for_a_reason_of_its_own_says_nothing_either_way(self):
         odd = self.merged(1, why=("mode", "escalated"), first=30)
@@ -330,10 +431,10 @@ class QuietTest(unittest.TestCase):
 
     def added(self, **more):
         return dict({"act": "added", "at": "2026-12-21T07:00:00Z", "count": 2, "item": "BL-040",
-                     "createdAt": "2026-12-21T07:00:00Z"}, **more)
+                     "createdAt": ADDED}, **more)
 
     def item(self, status, **more):
-        return row("BL-040", status, createdAt="2026-12-21T07:00:00Z", **more)
+        return row("BL-040", status, createdAt=ADDED, **more)
 
     def test_an_added_sign_is_quiet_while_its_item_is_open(self):
         found = self.seen(1, 2, 3, 4, 5, 6)
@@ -342,7 +443,7 @@ class QuietTest(unittest.TestCase):
 
     def test_after_it_ships_only_later_days_count(self):
         shipped = event("closed", 3, item="BL-040", status="shipped")
-        item = self.item("shipped", updatedAt=store.iso(NOW - timedelta(days=0.5)))
+        item = self.item("shipped", updatedAt=(NOW - timedelta(days=0.5)).isoformat(timespec="seconds"))
         found = self.seen(6, 5, 4, 3.1, 2.9)            # the last two on the day it shipped
         self.assertEqual(self.counts([*found, shipped], self.added(), [item]), [])
         self.assertEqual(self.counts([*found, *self.seen(1)] + [shipped], self.added(), [item]),
@@ -361,7 +462,7 @@ class QuietTest(unittest.TestCase):
     def test_an_act_whose_item_was_never_saved_or_is_gone_means_nothing(self):
         found = self.seen(1, 2)
         self.assertEqual(self.counts(found, self.added()), [2])
-        other = dict(self.item("pending"), createdAt="2026-12-22T00:00:00Z")   # the id used again
+        other = dict(self.item("pending"), createdAt="2026-12-22T00:00:00-05:00")   # the id used again
         self.assertEqual(self.counts(found, self.added(), [other]), [2])
 
     def test_a_damaged_act_means_nothing(self):
@@ -385,9 +486,32 @@ class FiguresTest(unittest.TestCase):
                  event("run-finished", 9, item="BL-005", stage="review", outcome="ok",
                        costUsd=50)]
         self.assertEqual(note.figures(found, {"items": []}, NOW - timedelta(days=7), NOW), {
-            "merged": 2, "mergedByYou": 1, "sentBack": 2, "parked": 1, "failed": 1,
+            "merged": 2, "mergedByYou": 1, "sentBack": 1, "parked": 1, "failed": 1,
             "disagreed": 1, "costUsd": 2.5, "costBy": [["build", 2.0], ["review", 0.5]],
             "waited": None})
+
+    def figured(self, *found):
+        return note.figures(list(found), {"items": []}, NOW - timedelta(days=7), NOW)
+
+    def test_items_are_counted_and_not_events(self):
+        counted = self.figured(
+            event("sent-back-to-build", 3, item="BL-001"), event("pr-sent-back", 2, item="BL-001"),
+            event("sent-back-to-build", 2, item="BL-002"),
+            event("item-parked", 2, item="BL-003", stage="review", reason="x"),
+            event("item-parked", 1, item="BL-003", stage="review", reason="x"))
+        self.assertEqual((counted["sentBack"], counted["parked"]), (2, 1))
+
+    def test_a_cost_the_log_does_not_hold_is_said_to_be_unknown(self):
+        def run(**fields):
+            return event("run-finished", 1, item="BL-001", stage="build", outcome="ok", **fields)
+        for known in ((run(model="opus", costUsd=1.0),),
+                      (run(model=None, costUsd=None),),                  # done by code
+                      (run(model="opus", costUsd=None, capUsd=None),)):  # never started
+            self.assertNotIn("costUnknown", self.figured(*known), known)
+        for unknown in (run(model="opus", costUsd=None, capUsd=5), run(model="opus"),
+                        event("run-abandoned", 1, item="BL-001", stage="build", model="opus",
+                              capUsd=5)):
+            self.assertIs(self.figured(unknown)["costUnknown"], True, unknown)
 
     def waited(self, found, items=()):
         return note.figures(found, {"items": list(items)}, NOW - timedelta(days=7), NOW)["waited"]
@@ -466,23 +590,42 @@ class WordsTest(unittest.TestCase):
             "3 changes were merged: 2 by you and 1 by the factory. 1 change went back to be built "
             "again, the factory gave up on 1 item, 2 pieces of work gave nothing that could be "
             "used and once you decided otherwise than the factory suggested.",
-            "The work cost $12.50, most of it for building ($9.00). BL-004 waited longest for "
-            "you: 3 days."])
-        self.assertEqual(asks.week_lines({}), [
+            "The work cost $12.50, the largest part for building ($9.00). BL-004 waited longest "
+            "for you: 3 days."])
+        self.assertEqual(asks.week_lines(dict(full, waited=None, costBy=[["build", 12.5]]))[1],
+                         "The work cost $12.50, all of it for building.")
+        self.assertEqual(asks.week_lines(dict(full, waited=None, costUnknown=True))[1],
+                         "The work cost at least $12.50.")
+        self.assertEqual(asks.week_lines(dict(full, costUsd=0, costUnknown=True))[1],
+                         "BL-004 waited longest for you: 3 days.")
+        nothing = {"merged": 0, "mergedByYou": 0, "sentBack": 0, "parked": 0, "failed": 0,
+                   "disagreed": 0, "costUsd": 0.0, "costBy": [], "waited": None}
+        self.assertEqual(asks.week_lines(nothing), [
             "Nothing was merged. Nothing went back, failed or was given up on.",
             "The work cost nothing."])
+        self.assertEqual(asks.week_lines({}), [])
+        self.assertEqual(asks.week_lines(dict(nothing, parked=None)),
+                         ["Nothing was merged.", "The work cost nothing."])
+        self.assertEqual(asks.week_lines({"sentBack": 1}), ["1 change went back to be built "
+                                                            "again."])
+        self.assertEqual(asks.week_lines({"merged": 2})[0], "2 changes were merged.")
         self.assertEqual(asks.week_lines(dict(full, merged=1, mergedByYou=1, waited=None))[0][:33],
                          "1 change was merged, by you. 1 ch")
         for odd in (None, 5, {"merged": "x", "costBy": [5, ["a"]], "costUsd": True,
                               "waited": {"hours": 5}}):
-            self.assertEqual(len(asks.week_lines(odd)), 2)
+            self.assertEqual(asks.week_lines(odd), [], odd)
+        for kind, said in (("parked:verify", "The factory gave up on an item when its change did "
+                            "not pass the project's own checks."),
+                           ("parked:review", "The factory gave up on an item when the reviewer "
+                            "sent its change back.")):
+            self.assertEqual(asks.sign_words(*kind.split(":")), said)
 
     def test_damaged_figures_raise_nothing(self):
         for odd in (5, [[{}, 1]], [["build", "x"]], [["build", None]], [["build", 10 ** 400]]):
-            self.assertEqual(asks.week_lines({"costUsd": 3, "costBy": odd})[1],
+            self.assertEqual(asks.week_lines({"costUsd": 3, "costBy": odd})[0],
                              "The work cost $3.00.", odd)
         for cost in (float("nan"), float("inf"), 10 ** 400, "3"):
-            self.assertEqual(asks.week_lines({"costUsd": cost})[1], "The work cost nothing.")
+            self.assertEqual(asks.week_lines({"costUsd": cost}), [])
             self.assertEqual(asks.sign_line("failed", 2, [], cost), "This happened twice.")
         for count, items in ((None, None), ("x", 5), (-1, {})):
             for kind in ("failed", "chance"):
@@ -634,6 +777,22 @@ class LookTest(Project):
         self.assertEqual(given["settings"], {"merges": False, "mergesAlone":
                                              store.DEFAULT_CONFIG["merge"]["auto"]})
         self.assertEqual(given["figures"]["merged"], 0)
+
+    def assert_done(self, now):
+        stored, said = self.stored(), self.written()
+        self.assertIsNotNone(note._due(self.cfg, {"items": []}, {}, now, self.path))
+        self.assertEqual(self.tick(now + timedelta(minutes=10))["outcome"], "idle")
+        self.assertEqual((self.stored(), self.written()), (stored, said))
+
+    def test_once_its_work_is_recorded_it_is_not_due_and_does_nothing(self):
+        self.store_record()
+        self.trouble(times=1)
+        self.tick()                                             # a week with nothing to write
+        self.assert_done(NOW)
+        self.trouble(now=local(2027, 1, 4, 6))
+        self.assertEqual(self.tick(local(2027, 1, 4, 6))["stage"], "note")
+        self.assert_done(local(2027, 1, 4, 6))
+        self.assertEqual(len(self.specs), 1)
 
     def test_a_monday_without_a_sign_leaves_no_note_and_costs_nothing(self):
         self.store_record()
@@ -988,6 +1147,13 @@ class ShownTest(Written):
             self.assertEqual(self.shown()["note"]["lines"][2:], [asks.NOTE[words]])
             self.assertEqual(self.shown()["note"]["groups"], [])
 
+    def test_figures_that_cannot_be_read_are_not_spoken_of(self):
+        record = self.stored()
+        record["note"]["figures"] = {"merged": "x"}
+        store.write_json(store.note_path(self.path), record)
+        self.assertEqual(self.shown()["note"]["lines"], [])
+        self.assertEqual(len(self.suggestions()), 3)
+
     def test_off_one_line_says_how_and_the_note_can_still_be_read(self):
         self.configure(note={"mode": "off"})
         shown = self.shown()
@@ -1034,6 +1200,8 @@ class ActTest(Written):
         self.assertEqual(item["description"], "Pin x in the build file.\n\nFrom the factory's "
                          "weekly note of 28 December 2026. This happened twice, on BL-002.")
         self.assertNotIn("factory", item)
+        for key in ("createdAt", "updatedAt"):
+            self.assertRegex(item[key], r"[+-]\d\d:\d\d$")
         self.assertEqual((result["item"], result["line"], result["events"]),
                          ("BL-001", "BL-001: added from the weekly note",
                           [["note-added", {"item": "BL-001", "sign": "failed", "count": 2}]]))

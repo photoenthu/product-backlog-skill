@@ -71,6 +71,16 @@ RULES = ("route", "class", "door", "tests-changed", "size", "base-moved")
 They count while merge.mode is "on"; with the mode off every pull request is
 the operator's anyway, and these say nothing new."""
 
+NOTHING_TO_ACCEPT = tuple(reason for reason, words in asks.CARDS.items()
+                          if words["accept"] is None)
+"""The reasons of a review card that cannot be accepted: it asks the operator
+to send the item back with a note, so doing that is an answer to the factory's
+own question and no disagreement."""
+
+NOT_AS_IT_WAS = ("taken-over", "tip-moved")
+"""Reasons of a pull request that someone else changed: merged, it was not
+merged as it was."""
+
 _FAILED_PARK = re.compile(r"[a-z]+ failed \d+ times: (.*)", re.S)   # factory._settle's reason
 _FIELD = re.compile(r"^(?:[\w-]+(?:\[[^\]]*\])*(?:\.[\w-]+(?:\[[^\]]*\])*)*:\s+)+")
 _QUOTED = re.compile(r"(?<!\w)'[^']{1,200}'(?!\w)|\"[^\"]{1,200}\"|(?<!`)`[^`]{1,200}`(?!`)")
@@ -95,8 +105,9 @@ def comparable(text) -> str:
 
 
 def sign_key(kind: str, cause: str) -> str:
-    """The sign's key: the same for the same kind and cause in every period."""
-    return f"{kind}-{hashlib.sha256(cause.encode('utf-8')).hexdigest()[:16]}"
+    """The sign's key: the same for the same kind and cause in every period.
+    Never raises: a lone surrogate is hashed as a question mark."""
+    return f"{kind}-{hashlib.sha256(cause.encode('utf-8', 'replace')).hexdigest()[:16]}"
 
 
 def _text(event, key):
@@ -148,7 +159,8 @@ def cases(found, cfg) -> list:
     |           | build-blocked                     | "blocked"                   |
     | parked    | item-parked by a step's own word  | the step                    |
     | disagreed | review-settled send-back, unless  | "card"                      |
-    |           | the card was out of date          |                             |
+    |           | the card was out of date, or had  |                             |
+    |           | nothing to accept                 |                             |
     |           | decision-settled by the operator, | "answer"                    |
     |           | matched false                     |                             |
     |           | decision-settled disputed         | "assumption"                |
@@ -158,10 +170,18 @@ def cases(found, cfg) -> list:
     |           | while it is the operator's        | those of RULES only while   |
     |           |                                   | merge.mode is "on"          |
 
+    A card with nothing to accept is one of NOTHING_TO_ACCEPT, as
+    review-settled says in `reason`; an event from before it did follows a
+    build-blocked of the item with no other review-settled in between. The
+    reason `escalated` does not count where the item's last review was not
+    shown the whole change and did not itself ask for a person: the sign
+    `unseen` says that.
+
     The money of a failure is the cost of the run before it: the last
     run-finished of the same item and stage that did not work."""
     merges = store.stage_mode(cfg, "merge") == "on"
     out, runs, check = [], {}, {}
+    blocked, unshown = set(), {}
 
     def add(kind, cause, event, text=None, cost=None, ref=None):
         out.append({"kind": kind, "cause": cause, "at": event["ts"],
@@ -198,8 +218,13 @@ def cases(found, cfg) -> list:
             add(SENT_BACK, origin, event)
         elif type_ == "build-blocked":
             add(SENT_BACK, "blocked", event)
+            blocked.add(item)
         elif type_ == "review-settled":
-            if event.get("action") == "send-back" and event.get("outOfDate") is not True:
+            reason = _text(event, "reason")
+            answered = reason in NOTHING_TO_ACCEPT if reason else item in blocked
+            blocked.discard(item)
+            if event.get("action") == "send-back" and event.get("outOfDate") is not True \
+                    and not answered:
                 add(DISAGREED, "card", event)
         elif type_ == "decision-settled" and event.get("by") == "operator":
             if event.get("disputed") is True:
@@ -211,11 +236,15 @@ def cases(found, cfg) -> list:
         elif type_ == "wireframe-change-asked":
             add(DISAGREED, "drawing", event)
         elif type_ in ("reviewed", "pr-updated"):
-            if type_ == "reviewed" and event.get("withheld"):
-                add(UNSEEN, "part of the change", event)
+            if type_ == "reviewed":
+                unshown[item] = bool(event.get("withheld")) and event.get("verdict") != "escalate"
+                if event.get("withheld"):
+                    add(UNSEEN, "part of the change", event)
             if type_ == "pr-updated" and event.get("who") != "operator":
                 continue
             for reason in _texts(event, "why"):
+                if reason == "escalated" and unshown.get(item):
+                    continue
                 if reason in asks.YOURS and (merges or reason not in RULES):
                     add(YOURS, reason, event, ref=reason)
     return out
@@ -237,30 +266,52 @@ def chances(found, cfg) -> list:
     the pull requests in a row, up to the newest, that hold only that class,
     that the operator merged, and that were theirs by the settings alone (the
     reasons `mode` and `class`), when there are CHANCE_LEAST of them and the
-    settings still leave that class to the operator. One of that class that
-    went back to be built again, or that the factory merged, ends a row. One
-    that came to the operator for a reason of its own neither counts nor ends
-    it. The classes and the reasons are those of the `reviewed` event before,
-    the reasons brought up to date by pr-updated."""
-    from factory_merge import UNCLASSED     # here: factory_merge imports factory_stages
+    settings still leave that class to the operator.
+
+    A row ends, for each of the item's classes, with one the factory merged;
+    with one that went back to be built again, or that was changed by someone
+    else (NOT_AS_IT_WAS), which also never counts in a row itself; and with
+    one closed or left without a merge (item-parked at merge or for a closed
+    pull request, pr-closed, pr-left). The classes are those of the item's
+    last `reviewed` that names any, so a row can end only once the log has
+    said them. One that came to the operator for a reason of its own neither
+    counts nor ends a row. The reasons are those of the `reviewed` event
+    before, brought up to date by pr-updated. Where in doubt no row is
+    raised, because the sign argues for less oversight."""
+    from factory_merge import CLOSED_REASON, UNCLASSED  # here: it imports factory_stages
     auto = (cfg.get("merge") or {}).get("auto") or [] if isinstance(cfg, dict) else []
     merges = store.stage_mode(cfg, "merge") == "on"
-    rows, known = {}, {}
+    rows, known, returned = {}, {}, set()
+
+    def end(item):
+        for name in known.get(item, ([], []))[0]:
+            rows.pop(name, None)
+
     for event in _in_order(found):
         type_, item = event["type"], _text(event, "item")
         if item is None:
             continue
-        if type_ == "reviewed":
-            known[item] = (_texts(event, "classes"), _texts(event, "why"))
-        elif type_ == "pr-updated":
-            known[item] = (known.get(item, ([], []))[0], _texts(event, "why"))
-        elif type_ in ("sent-back-to-build", "pr-sent-back", "pr-merged"):
+        if type_ in ("reviewed", "pr-updated"):
+            classes, why = known.get(item, ([], []))[0], _texts(event, "why")
+            if type_ == "reviewed":
+                classes = _texts(event, "classes") or classes  # a refusal names none
+            known[item] = (classes, why)
+            if set(why) & set(NOT_AS_IT_WAS):
+                returned.add(item)
+            if item in returned:
+                end(item)
+        elif type_ in ("sent-back-to-build", "pr-sent-back"):
+            returned.add(item)
+            end(item)
+        elif type_ in ("pr-closed", "pr-left") or type_ == "item-parked" \
+                and (event.get("stage") == "merge" or event.get("reason") == CLOSED_REASON):
+            end(item)
+        elif type_ == "pr-merged":
             classes, why = known.get(item, ([], []))
-            if type_ != "pr-merged" or event.get("by") != "operator":
-                for name in classes:
-                    rows.pop(name, None)
-            elif len(classes) == 1 and classes[0] != UNCLASSED and why \
-                    and set(why) <= {"mode", "class"}:
+            if event.get("by") != "operator":
+                end(item)
+            elif item not in returned and len(classes) == 1 and classes[0] != UNCLASSED \
+                    and why and set(why) <= {"mode", "class"}:
                 rows.setdefault(classes[0], []).append(
                     {"kind": CHANCE, "cause": classes[0], "at": event["ts"], "item": item,
                      "costUsd": None, "text": None, "ref": None})
@@ -363,7 +414,9 @@ def figures(found, data, start, now) -> dict:
     """What became of the work from `start` to `now`, for the note's first two
     lines (asks.week_lines) and the run: {"merged", "mergedByYou", "sentBack",
     "parked", "failed", "disagreed", "costUsd", "costBy" ([[stage, dollars]],
-    dearest first), "waited" ({"item", "hours"}, or None)}. Pure."""
+    dearest first), "waited" ({"item", "hours"}, or None)}, and "costUnknown":
+    True when a run of a model is in the log without its cost. `sentBack` and
+    `parked` count items. Pure."""
     lo, hi = store.iso(start), store.iso(now)
     ordered = _in_order(found)
     inside = [e for e in ordered if lo <= e["ts"] <= hi]
@@ -374,22 +427,30 @@ def figures(found, data, start, now) -> dict:
     troubles = [c for c in cases(found, {}) if lo <= c["at"] <= hi]
     merged = of("pr-merged")
     spent: dict = {}
+    # A run of a model that started and left no cost. A stage done by code has
+    # no model; a run that never started has a capUsd of None.
+    unknown = any(_text(e, "model") and _cost(e) is None
+                  and not (e["type"] == "run-finished" and "capUsd" in e and e["capUsd"] is None)
+                  for e in of("run-finished", "run-abandoned"))
     for event in of("run-finished"):
         cost = _cost(event)
         if cost:
             stage = _text(event, "stage") or "unknown"
             spent[stage] = spent.get(stage, 0) + cost
-    return {
+    out = {
         "merged": len(merged),
         "mergedByYou": sum(1 for e in merged if e.get("by") == "operator"),
-        "sentBack": len(of("sent-back-to-build", "pr-sent-back")),
-        "parked": len(of("item-parked")),
+        "sentBack": len({_text(e, "item") for e in of("sent-back-to-build", "pr-sent-back")}),
+        "parked": len({_text(e, "item") for e in of("item-parked")}),
         "failed": sum(1 for c in troubles if c["kind"] == FAILED),
         "disagreed": len(_once([c for c in troubles if c["kind"] == DISAGREED])),
         "costUsd": round(sum(spent.values()), 4),
         "costBy": [[stage, round(cost, 4)] for stage, cost in
                    sorted(spent.items(), key=lambda pair: (-pair[1], pair[0]))],
         "waited": _waited(ordered, data, lo, now)}
+    if unknown:
+        out["costUnknown"] = True
+    return out
 
 
 def _waited(ordered, data, lo, now):
@@ -962,7 +1023,8 @@ def add(backlog_path, cfg, key, note_at, now) -> dict:
         raise core.BacklogError(asks.NOTE["not addable"])
     line = asks.sign_line(one["kind"], one["count"], one["items"], one["costUsd"])
     origin = asks.NOTE["origin"].format(day=_local_day(note_at), line=line)
-    item = core.add_item(data, name=one["name"], _now=store.iso(now),
+    stamp = now.astimezone(core.ET).isoformat(timespec="seconds")     # as core.now_iso
+    item = core.add_item(data, name=one["name"], _now=stamp,
                          description=f"{one['description']}\n\n{origin}")
     before = record["acts"].get(key)
     record["acts"][key] = {"act": "added", "at": store.iso(now), "note": note_at,

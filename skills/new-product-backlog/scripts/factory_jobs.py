@@ -53,7 +53,9 @@ A job is a dict:
               - `due` is asked on every tick until the job has given up today,
                 also after it succeeded, and a reason not to run is recorded
                 nowhere: `due` must be cheap, and the job tells the operator
-                itself.
+                itself. Once the job's work is recorded, `due` must give a
+                reason: a job apart goes ahead of the items, so one that
+                stayed due would take every tick's run from them.
 
 A job belongs to no item, so nothing is ever parked. Its failures are
 counted for the day in state["daily"]:

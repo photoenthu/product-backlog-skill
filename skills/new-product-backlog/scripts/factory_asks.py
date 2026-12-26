@@ -2142,10 +2142,9 @@ SIGNS = {
                        "built again.",
     "sent-back:blocked": "A build stopped because it needed an answer it did not have.",
     "sent-back": "A finished change went back to be built again.",
-    "parked:verify": "The factory gave up on an item whose changes kept failing the project's "
+    "parked:verify": "The factory gave up on an item when its change did not pass the project's "
                      "own checks.",
-    "parked:review": "The factory gave up on an item whose changes the reviewer kept sending "
-                     "back.",
+    "parked:review": "The factory gave up on an item when the reviewer sent its change back.",
     "parked:merge": "The factory gave up on an item because of its pull request: it was closed, "
                     "or kept conflicting with the main branch.",
     "parked": "The factory gave up on an item.",
@@ -2167,7 +2166,7 @@ YOURS = {
     "class": "it changes a part of the project the settings leave to you",
     "door": "it was flagged as possibly hard to undo",
     "tests-changed": "it changes tests that already existed",
-    "escalated": "the reviewer wanted a person to decide",
+    "escalated": "the review left something for a person to decide",
     "tried-to-push": "its build tried to push by itself and was stopped",
     "size": "it is larger than the settings let the factory merge",
     "verify": "the factory's own checks had not passed on it",
@@ -2306,53 +2305,66 @@ def _long(hours) -> str:
 
 
 def week_lines(figures) -> list:
-    """The note's first two lines, from factory_note.figures: what became of
-    the work, and what it cost and what waited longest. Never raises."""
+    """The note's lines about the work, from factory_note.figures: what became
+    of it, and what it cost and what waited longest. A figure that cannot be
+    read is not spoken of, so there are two lines, one or none. Never raises."""
     f = figures if isinstance(figures, dict) else {}
 
     def n(key):
-        return f[key] if _whole(f.get(key)) else 0
+        return f[key] if _whole(f.get(key)) else None
 
-    merged, yours = n("merged"), min(n("mergedByYou"), n("merged"))
-    if not merged:
-        first = "Nothing was merged."
-    elif yours == merged:
-        first = f"{_count(merged, 'change')} {'was' if merged == 1 else 'were'} merged, by you."
-    elif not yours:
-        first = (f"{_count(merged, 'change')} {'was' if merged == 1 else 'were'} merged, by the "
-                 "factory.")
-    else:
-        first = (f"{_count(merged, 'change')} were merged: {yours} by you and "
-                 f"{merged - yours} by the factory.")
+    merged, yours = n("merged"), n("mergedByYou")
+    first = []
+    if merged == 0:
+        first.append("Nothing was merged.")
+    elif merged is not None:
+        were = f"{_count(merged, 'change')} {'was' if merged == 1 else 'were'} merged"
+        if yours is None:
+            first.append(f"{were}.")
+        elif yours >= merged:
+            first.append(f"{were}, by you.")
+        elif not yours:
+            first.append(f"{were}, by the factory.")
+        else:
+            first.append(f"{were}: {yours} by you and {merged - yours} by the factory.")
+    counts = [n(key) for key in ("sentBack", "parked", "failed", "disagreed")]
+    sent, parked, failed, disagreed = counts
     parts = []
-    if n("sentBack"):
-        parts.append(f"{_count(n('sentBack'), 'change')} went back to be built again")
-    if n("parked"):
-        parts.append(f"the factory gave up on {_count(n('parked'), 'item')}")
-    if n("failed"):
-        parts.append(f"{_count(n('failed'), 'piece')} of work gave nothing that could be used")
-    if n("disagreed"):
-        parts.append(f"{_times(n('disagreed'))} you decided otherwise than the factory suggested")
+    if sent:
+        parts.append(f"{_count(sent, 'change')} went back to be built again")
+    if parked:
+        parts.append(f"the factory gave up on {_count(parked, 'item')}")
+    if failed:
+        parts.append(f"{_count(failed, 'piece')} of work gave nothing that could be used")
+    if disagreed:
+        parts.append(f"{_times(disagreed)} you decided otherwise than the factory suggested")
     if parts:
         said = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
-        first += " " + said[0].upper() + said[1:] + "."
-    else:
-        first += " Nothing went back, failed or was given up on."
-    cost = f.get("costUsd")
-    cost = cost if _amount(cost) else 0
-    if cost < 0.005:
-        second = "The work cost nothing."
-    else:
-        second = f"The work cost {_money(cost)}"
-        by = f.get("costBy")
-        by = [e for e in (by if isinstance(by, list) else []) if isinstance(e, (list, tuple))
-              and len(e) == 2 and isinstance(e[0], str) and _amount(e[1])]
-        if by:
-            second += (f", most of it for {COST_WORDS.get(by[0][0], 'other work')} "
-                       f"({_money(by[0][1])})")
-        second += "."
+        first.append(said[0].upper() + said[1:] + ".")
+    elif None not in counts:
+        first.append("Nothing went back, failed or was given up on.")
+    second = []
+    cost, unknown = f.get("costUsd"), f.get("costUnknown") is True
+    if _amount(cost):
+        if cost < 0.005:
+            if not unknown:
+                second.append("The work cost nothing.")
+        elif unknown:               # which part was largest is not known either
+            second.append(f"The work cost at least {_money(cost)}.")
+        else:
+            said = f"The work cost {_money(cost)}"
+            by = f.get("costBy")
+            by = [e for e in (by if isinstance(by, list) else []) if isinstance(e, (list, tuple))
+                  and len(e) == 2 and isinstance(e[0], str) and _amount(e[1])]
+            if len(by) == 1:
+                said += f", all of it for {COST_WORDS.get(by[0][0], 'other work')}"
+            elif by:
+                said += (f", the largest part for {COST_WORDS.get(by[0][0], 'other work')} "
+                         f"({_money(by[0][1])})")
+            second.append(said + ".")
     waited = f.get("waited")
-    if isinstance(waited, dict) and _whole(waited.get("hours")) and waited["hours"] >= 1:
-        second += (f" {store.one_line(waited.get('item'), ID_SHOWN)} waited longest for you: "
-                   f"{_long(waited['hours'])}.")
-    return [first, second]
+    waited = waited if isinstance(waited, dict) else {}
+    who = store.one_line(waited.get("item"), ID_SHOWN)
+    if who and _whole(waited.get("hours")) and waited["hours"] >= 1:
+        second.append(f"{who} waited longest for you: {_long(waited['hours'])}.")
+    return [" ".join(line) for line in (first, second) if line]

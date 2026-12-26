@@ -2625,10 +2625,19 @@ class SendBackAndRemoveTest(Review):
         self.assertEqual({k: v for k, v in event.items() if k != "ts"}, {
             "type": "review-settled", "item": a, "action": "send-back", "by": "cli",
             "groomVerdict": "stands", "groomApplied": False, "routeProposed": "operator-merges",
-            "agreed": False})
+            "agreed": False, "reason": "groom-report"})
         # The next groom is a run, not a reuse.
         self.assertEqual(stages.regroom_reason(self.item(a), self.cfg, self.data(), self.root,
                                                NOW), "sent back: Check the CSV columns first.")
+
+    def test_a_send_back_records_which_card_it_answered(self):
+        for reasons, said in ((("build-blocked",), "build-blocked"),
+                              (("triage-report", "too-many-questions"), "too-many-questions")):
+            a = self.waiting(reasons=reasons)
+            self.review(a, "send-back", note="This is the answer")
+            self.assertEqual(self.settled()[0]["reason"], said)        # newest first
+        self.review(self.waiting(), "accept", route="operator-merges")
+        self.assertNotIn("reason", self.settled()[0])
 
     def test_send_back_works_on_any_item_in_the_factory(self):
         a = self.waiting(stage="build")

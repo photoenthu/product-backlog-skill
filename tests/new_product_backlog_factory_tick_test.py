@@ -5481,6 +5481,17 @@ class JobHoldBoundTest(Engine):
     def test_a_job_that_keeps_raising_a_limit_hold_gives_up_and_the_item_runs(self):
         self.assert_bounded(limited, "limit", "the plan's usage limit was reached")
 
+    def test_a_job_apart_that_keeps_raising_a_hold_gives_up_and_the_item_runs(self):
+        self.jobs = {"weekly": apart_job()}
+        seen = self.ticks(self.route(overloaded), 30)
+        j, p = "weekly", "probe"
+        self.assertEqual(seen, [(j, "held"), (p, "ok"), (j, "held"), (p, "ok"), (j, "failed"),
+                                (j, "held"), (p, "ok"), (j, "held"), (p, "ok"), (j, "failed"),
+                                (self.a, "ok")])
+        self.assertEqual(self.state()["daily"]["weekly"]["outcome"], "gave-up")
+        self.assertEqual([e["job"] for e in self.of_type("job-gave-up")], ["weekly"])
+        self.assertEqual((self.state()["heldItems"], self.state()["hold"]), ({}, None))
+
     def test_with_the_probe_off_a_stand_in_does_not_feed_the_count(self):
         self.configure(probe=NO_PROBE)
         seen = self.ticks(self.route(overloaded), 30, step=10)
@@ -5647,6 +5658,20 @@ class JobApartTest(Engine):
         self.assertEqual(result["outcome"], "reserve")
         self.assertEqual(self.specs, [])
         self.assertEqual(len(self.of_type("tick-refused")), 1)
+
+    def test_a_stop_set_between_the_refusal_and_the_next_choice_holds(self):
+        self.put_hold("login", next_probe=NOW + timedelta(hours=1))
+        passes = factory._passes_hold
+
+        def and_stop(*args):
+            store.set_stop(self.path, "test", NOW)      # the operator, while the job is refused
+            return passes(*args)
+
+        with mock.patch.object(factory, "_passes_hold", side_effect=and_stop):
+            result = self.tick(jobs={"weekly": apart_job()}, stages={"groom": self.by_code()})
+        self.assertEqual(result["outcome"], "stopped")
+        self.assertEqual(self.specs, [])
+        self.assertEqual(self.factory_of(self.a)["stage"], "groom")
 
     def test_with_nothing_else_due_the_tick_is_refused_as_ever(self):
         self.put_hold("login", next_probe=NOW + timedelta(hours=1))
