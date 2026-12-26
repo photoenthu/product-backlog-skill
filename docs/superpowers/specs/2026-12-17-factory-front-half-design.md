@@ -590,6 +590,10 @@ authority; each line names where.
   is not off and the goals are empty, and a `git` line only when a stage is not off and `git` is
   not on the launchd job's `PATH`. A failing line makes it exit 1, as every failing check does.
   (`factory_install._stage_checks`.)
+- **One exception to "always wait for the operator" (2026-12-26, 0.25.0).** A retire or a merge
+  of an item the factory proposed itself, whose text nobody has changed and on which no item
+  depends, is carried out by the groom in mode `on` without a card. See
+  `docs/superpowers/specs/2026-12-26-factory-noticed-work-design.md`.
 - **Split and merge by one click (2026-12-23, 0.17.1).** The maintainer decided that one
   Accept carries out a groom's `split` or `merge`, in every groom mode; decision 9's "carried
   out by hand" no longer holds, and nothing is split or merged without that click, because a

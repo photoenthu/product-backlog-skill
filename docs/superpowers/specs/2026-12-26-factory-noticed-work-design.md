@@ -275,3 +275,30 @@ the text above. The plan is `docs/superpowers/plans/2026-12-26-factory-noticed-w
     factory, as it does with every discarded item.
 12. **An entry kept while the switch was on, on an item that ships while it is off, is added when
     the switch is on again.**
+
+## Settled while building
+
+This section overrides the text above where the two differ. Points 3 to 9 came out of an
+independent review of the finished code.
+
+1. **The merge gates are cut from the list of reasons by name.** They were its first ten, so the
+   new reason would have pushed the last gate, the review's, out of them.
+2. **An item is dropped without a card once.** Set back to `new` it would have been dropped again,
+   because its text is still untouched. The notes line of a drop says how to keep the item, and
+   an item with that line is asked about.
+3. **A dropped item keeps what its groom proposed.** That groom is used again when the item is
+   reopened, and with nothing kept the card's Accept did nothing.
+4. **An item somebody ruled on is not dropped:** one that was sent back, one whose card the operator
+   accepted, and a part of a split the operator accepted.
+5. **A later run answers for the entries of earlier runs of its kind.** It is given them as
+   `noticedBefore`, and its list takes their place. Without this, something a rebuild had fixed
+   would still have become an item. A result without a list, or a blocked build, replaces nothing.
+6. **Entries never cost another run's result.** Section 2 kept 4 KiB of the row free, which a long
+   later record can still use up. A row that is refused with unsettled entries on it is tried once
+   more without them, and the event counts them as dropped.
+7. **The prompts say that an entry is not to be told in any other field of the answer,** because
+   those fields reach the pull request. Code cannot check it: a stated limit.
+8. **No card offers to have the factory merge such an item.** The gate held it anyway, so the choice
+   promised something that never came.
+9. **The tests walk one added item to a drop and back, and one to its pull request** with merging on
+   and every other gate passed.

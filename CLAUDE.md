@@ -203,7 +203,10 @@ lets them ask for a mock page of that drawing (Part 2 of that spec, with its own
 same two sections). 0.24.0 tells the operator once a week what keeps going wrong (spec:
 `docs/superpowers/specs/2026-12-26-factory-weekly-note-design.md`, whose "Settled while
 planning" and "Settled while building" sections override its earlier text). It takes the place
-of the umbrella spec's auditor and is the last part of sub-project 6.
+of the umbrella spec's auditor and is the last part of sub-project 6. 0.25.0 puts what a build
+or a review notices and does not fix onto the backlog (spec:
+`docs/superpowers/specs/2026-12-26-factory-noticed-work-design.md`, whose "Settled while
+planning" and "Settled while building" sections override its earlier text).
 
 - **A model is started in exactly one place:** the one `Popen` of `claude` is in
   `factory_runner.run`, and it has exactly two callers: the tick (`factory._run`) and
@@ -501,8 +504,9 @@ of the umbrella spec's auditor and is the last part of sub-project 6.
   (`PLAIN_SCHEMA_VERSION`; none is a record key of its own), and a drawing
   (`core.DRAWING_RECORD_KEYS`, a tuple of its own), the stage `wireframe`, `triage.screens`
   or a reviewed record's `screens`, `offDrawing` or `undrawn` to 11
-  (`WIREFRAME_SCHEMA_VERSION`), and a drawing's `mock` to 12 (`MOCK_SCHEMA_VERSION`; not a
-  record key of its own), so an
+  (`WIREFRAME_SCHEMA_VERSION`), a drawing's `mock` to 12 (`MOCK_SCHEMA_VERSION`; not a
+  record key of its own), and `noticed` (`core.NOTICED_RECORD_KEYS`, a tuple of its own) or an
+  item's `origin` (no key of the factory object at all) to 13 (`NOTICED_SCHEMA_VERSION`), so an
   older plugin reports an unsupported version, not a damaged file. `validate` cuts
   `SCHEMA_VERSIONS` at each version's own index, never from the end: a new version adds
   its own check and leaves the older ones as they are.
@@ -579,7 +583,8 @@ of the umbrella spec's auditor and is the last part of sub-project 6.
   the other decides whether to spend a run.
 - **A split or merge is carried out by one Accept, never without it, in every groom mode**
   (`intake.ONE_CLICK`, `_split`, `_merge`). Why: a new backlog row is the operator's call, so
-  no mode makes it unattended. A split's parts are ordinary items added through
+  no mode makes it unattended (one exception, for an item the factory proposed itself: see
+  "Noticed work"). A split's parts are ordinary items added through
   `core.add_item` (no `factory` object; they enter by selection); the original and a merged
   item leave the factory as a retire does, in the same one save. A split is refused when the
   item's hash differs from the groom record's `basis.item`: the parts were written from the
@@ -1645,8 +1650,8 @@ of the umbrella spec's auditor and is the last part of sub-project 6.
 
 - **Where things live.** `factory_asks.py` holds the concerns, the ready-made sentences
   (`SENTENCES`, `STANDING`), what is kept of a review's ask (`kept`), what is shown
-  (`pull_ask`) and its lines in order (`lines`). It imports `core` and
-  `factory_store` only. The voice every such text is written in is
+  (`pull_ask`) and its lines in order (`lines`). It imports `core`,
+  `factory_store` and `factory_noticed` (which imports the first two) only. The voice every such text is written in is
   `factory_prompts/voice.md`, put into a prompt at its `{voice}` line by `stages.filled`
   or `stages.voiced` (`VOICE_MARK`). The review writes the ask (`review_next`, the reviewed record's `ask`);
   `factory_merge.pulls` sends `pull_ask`'s answer as `ask`; `factory_merge.body`,
@@ -1749,7 +1754,7 @@ of the umbrella spec's auditor and is the last part of sub-project 6.
   (`WAITS`, `waits`), the decision card and its lines (`decision_card`, `decision_lines`), the
   review card (`CARDS`, `CARD_ORDER`, `CARD_NOTES`, `card`), the alerts (`ALERTS`,
   `STAGE_WORDS`, `alert`, `standing`) and what a review was not shown (`WITHHELD_WORDS`). It
-  still imports `core` and `factory_store` only, runs no git, opens no file and never raises on
+  still imports what "The ask" says and no more, runs no git, opens no file and never raises on
   a row. The questions run and the groom write in the voice (`{voice}`, `stages.voiced`); the
   screen does not, and still writes nothing an operator reads.
 - **The words change no decision.** No gate, route, stage, deadline rule, cap or Accept reads
@@ -2216,7 +2221,8 @@ of the umbrella spec's auditor and is the last part of sub-project 6.
   `review-settled.reason` and `pr-merged.otherCommit`. Drop one and a count goes silent, or wrong,
   with no error. A pause of the factory, a commit git refused, a stage set aside and a job that gave
   up are not counted: each has its own alert or line.
-- **`YOURS` has words for every reason of `core.PR_REASONS` but `mode`**, and a test holds it. The
+- **`YOURS` has words for every reason of `core.PR_REASONS` but `mode` and `noticed`**, and a test
+  holds it: no change of the project or its settings makes those two go away. The
   reasons of `RULES` count only while merge is `on`: with it off every pull request is the
   operator's anyway.
 - **Kept part by part, never refused** (`kept`), as an ask is. `_validate` refuses only a result
@@ -2282,6 +2288,79 @@ of the umbrella spec's auditor and is the last part of sub-project 6.
   a suggestion that was turned down can still be added from the command line; a hold that the note's own run raises pauses the
   whole factory, as any run's does; "Open BL-NNN" of an item added from the command line while the
   page is open finds it only after a reload.
+
+### Noticed work (what a run came across becomes a backlog item)
+
+- **Where things live.** `factory_noticed.py` holds what is kept of a run (`kept`, `look`, `onto`),
+  the step that adds items (`settle`) and what marks such an item (`origin`, `proposed`,
+  `untouched`, `inherited`). It imports `core` and `factory_store` only at load. The words are
+  `factory_asks.NOTICED`, the prompt text `factory_prompts/noticed.md`, the page's half
+  `noticedView`.
+- **No run writes the backlog.** The run hands over entries, code checks them, the row keeps them,
+  and one save of the tick adds the items and marks the entries. So a crash loses nothing and adds
+  nothing twice. Why only once the item has shipped: before that the operator may send it back or
+  close it, and an entry can be about code that then never reaches `main`.
+- **An entry never costs a run.** `build_validate` and `review_validate` report no problem for
+  `noticed`, whatever it holds and whether or not it was asked for. `look` runs at the end of a
+  validate that passed (git may be asked there), catches everything, and writes `noticed.json` into
+  the run's folder; `onto` reads it in `next` and drops entries from the end when the row has less
+  than `ROOM` left. `noticed.SCHEMA` holds no limit and no required part (see "The ask" for what the
+  CLI does with one). Never put a rule for an entry into a validator.
+- **Everything reads `store.noticed_on(cfg)`**: the switch is `on` and build is not `off`. With it
+  off the schema is the module's own object, the input has no `backlogItems` and every prompt is
+  that of 0.24.0 byte for byte (the kept copies in `tests/fixtures/` hold it). A prompt's
+  `{noticed}` lines and the parts of its section in `noticed.md` must be the same number.
+- **`settle` is a step of its own, right after the merge step**, because an item ships in four ways
+  and one place serves them all. An entry is tried once: added (`item`) or passed over (`skipped`:
+  `repeat`, `per-item`, `open-limit`, `refused`). A name counts as taken when an open or a discarded
+  item has it (`name_key`: no case, no spacing), not when a shipped one does.
+- **`origin` is what is different about such an item, and it stays for good.** Four places read it:
+  the selection (`_order`: the operator's items first at one priority), the groom (`_drops`), the
+  merge gates (`noticed`) and a split (its parts inherit it). The gate reads the item and not a
+  record, so no route, Accept or re-groom takes it away. Why a gate at all: nobody had read the
+  item's text before it was built, so without it a model's own idea could reach `main` with no
+  person in between.
+- **The groom discards such an item itself, with no card, in one case only** (`_drops`): mode `on`,
+  the verdict `retire` or `merge`, a text nobody changed (`origin.text` is a hash of name and
+  description without the factory's brief), no item that depends on it, and never a second time
+  (`DROPPED_NOTE` in its notes: the operator opened it again and wants it). This is the maintainer's
+  exception to "a retire always waits for the operator". Do not widen it to other items.
+- **GitHub gets a count and never a text.** `_after` says how many things were noticed;
+  `merge._ask` takes the count out of the fold's summary, and only `detail_sections` (the tab and
+  `factory prs --full`) lists them. Why: a pull request can be public and an entry can describe a
+  weakness nobody has fixed. The prompts tell a run to say nothing of an entry in its other fields,
+  because those do reach the pull request: code cannot check that (a stated limit). Telegram's `full` digest names an added or dropped item, as it names
+  any item. Stated limit: an added item is in the backlog file, which is committed.
+- **A later run answers for what earlier runs of its kind left** (`before`, `_answered`). A rebuild
+  gets the unsettled entries of earlier builds as `noticedBefore`, a second review those of earlier
+  reviews, and a list in its result takes their place (`replaced` in the event). Why: a rebuild may
+  have fixed one since, and the item would ask for work that is done. A result without a list
+  replaces nothing, and neither does a build that ended blocked.
+- **What was noticed never costs another run's result either.** When core refuses a row that holds
+  unsettled entries, `factory._settle` tries once more without them (`shed`). Stated limit: the
+  drawing's own check of the room left for an answer (`ANSWER_ROOM`) counts them.
+- **Somebody's ruling ends the groom's right to drop.** `_drops` is false for an item that was sent
+  back (`concern`) or whose card the operator accepted (`confirmedBy`, `confirmedAt`), and a part of
+  a split the operator accepted is never `untouched` (`ACCEPTED` stands in place of the hash). A
+  dropped item keeps its groom record's `pending`, because that groom is reused once the item is
+  open again and its card must have something to accept.
+- **No surface offers "The factory merges it" for such an item.** The board entry says
+  `factoryProposed`; the tab leaves the choice out, `_accept` refuses `hands-off` by hand and takes
+  `operator-merges` for a proposed one. The gate would hold it anyway: the choice was a promise that
+  nothing kept.
+- **`merge.GATES` is cut at `review` by name, not by a number.** A new reason among the gates once
+  pushed `review` out of the list.
+- **What is measured and what is not.** Seen while building: the drawer of both items, the pull
+  request's detail and the health line in headless Chrome, at 1280 and 400 pixels, with a hostile
+  name shown as text; and the isolation test's first walk, where a build and a review with fake runs
+  each notice one good and one bad thing, and two items appear in the tick that sees the merge; and
+  a walk of its own, where one added item is dropped by its groom, put back and accepted, and another
+  is built and waits for the operator with merging on and every other gate passed. Not
+  measured: a real run writing entries (how many, how good, how often two say the same in other
+  words), whether asking for them changes a build's cost or a review's verdict, and the digest's new
+  lines on the real Telegram service. Stated limits: what is passed over for a limit is not tried
+  again; an item that never ships brings nothing; code checks an entry's shape and files, never
+  whether it is true.
 
 ## `gitsync.py`: commit by explicit path, only ever
 
