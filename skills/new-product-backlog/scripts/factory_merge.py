@@ -1273,8 +1273,9 @@ def pulls(data, cfg) -> list:
                         and _factory_branch(row))}
         entry.update(notes(row))
         entry.update(instruction_notes(row))
-        entry["drawingWords"] = [f"differs from the drawing: {e['what']}: {e['why']}"
-                                 for e in off_drawing(row)]
+        entry["drawingWords"] = [
+            "differs from the drawing: " + asks.joined(e["what"].rstrip(". "), e["why"])
+            for e in off_drawing(row)]
         entry["ask"] = asks.pull_ask(row, cfg)
         entry["detailSections"] = detail_sections(row)
         out.append(entry)

@@ -2957,12 +2957,14 @@ def status(backlog_path, now: datetime | None = None) -> dict:
 
     Nothing returned holds a real absolute path (a run's working folder,
     the temporary root, a home folder): every text of the state, the day's
-    jobs, the not-now records, the events, Telegram, the pull requests,
-    main and the board's lastError, parkedReason, execution records, drawing
-    and its card passes through factory_git.cut_paths. `alerts` is asks.standing of all
-    this: every standing state in ready-made words, for the tab and the
-    command line alike. The config is returned as it is:
-    it is the operator's own, and the tab saves it back."""
+    jobs, the not-now records, the events, Telegram, the pull requests, main
+    and the board's lastError, parkedReason and execution records passes
+    through factory_git.cut_paths. A drawing and its card pass through
+    factory_git.cut_local_paths, which leaves the product's own addresses
+    whole. `alerts` is asks.standing of all this: every standing state in
+    ready-made words, for the tab and the command line alike. The config is
+    returned as it is: it is the operator's own, and the tab saves it
+    back."""
     path = Path(backlog_path).resolve()
     now = now or store.now_utc()
     cfg = store.load_config(path)
@@ -2990,7 +2992,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         state = item.get("factory")
         if not state:
             continue
-        entry = _shown_entry(board_entry(item))
+        entry = _shown_entry(board_entry(item), root)
         if state["stage"] in intake.WAITING_STAGES:
             entry["stale"] = intake.stale(item, cfg, data, root, now, git=git)
         if state["stage"] == "decide":
@@ -3011,7 +3013,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         card = _questions_ask(item, cfg, now, halted)
         if card:
             entry["questionsAsk"] = card
-        drawn = _drawing_ask(item)
+        drawn = _drawing_ask(item, root)
         if drawn:
             entry["drawingAsk"] = drawn
         board.setdefault(state["stage"], []).append(entry)
@@ -3082,21 +3084,26 @@ def status(backlog_path, now: datetime | None = None) -> dict:
 # the decision texts the tab sends back stay as they are) and the figures.
 SHOWN_WITHOUT_PATHS = ("state", "daily", "notNow", "recent", "telegram", "precedentsError",
                        "prs", "main", "mergeError")
-SHOWN_ENTRY_KEYS = (("lastError", "parkedReason") + core.EXECUTION_RECORD_KEYS
-                    + core.DRAWING_RECORD_KEYS)
+SHOWN_ENTRY_KEYS = ("lastError", "parkedReason") + core.EXECUTION_RECORD_KEYS
 UNPUSHED_SECONDS = 2            # what status() gives git to count unpushed commits
 
 
-def _no_paths(value):
-    """`value` with every real absolute path in its texts cut to its last
-    segment (factory_git.cut_paths), at any depth."""
+def _no_paths(value, cut=factory_git.cut_paths):
+    """`value` with every text in it, at any depth, passed through `cut`:
+    every real absolute path cut to its last segment."""
     if isinstance(value, str):
-        return factory_git.cut_paths(value)
+        return cut(value)
     if isinstance(value, list):
-        return [_no_paths(v) for v in value]
+        return [_no_paths(v, cut) for v in value]
     if isinstance(value, dict):
-        return {k: _no_paths(v) for k, v in value.items()}
+        return {k: _no_paths(v, cut) for k, v in value.items()}
     return value
+
+
+def _no_local_paths(value, root):
+    """`value` with only the paths on this computer cut from its texts
+    (factory_git.cut_local_paths): what is shown of a drawing."""
+    return _no_paths(value, lambda text: factory_git.cut_local_paths(text, root))
 
 
 def _questions_ask(item: dict, cfg: dict, now, halted: bool):
@@ -3111,13 +3118,14 @@ def _questions_ask(item: dict, cfg: dict, now, halted: bool):
         return None
 
 
-def _drawing_ask(item: dict):
-    """The card of an item's drawing (asks.drawing_card) with the paths cut
-    from its texts, as from the entry's record, or None without a drawing.
-    The board's `drawingAsk`, and what `factory drawing` prints. As with
-    _questions_ask, a row of any shape leaves the status standing."""
+def _drawing_ask(item: dict, root):
+    """The card of an item's drawing (asks.drawing_card) with the paths on
+    this computer cut from its texts, as from the entry's record, or None
+    without a drawing. The board's `drawingAsk`, and what `factory drawing`
+    prints. As with _questions_ask, a row of any shape leaves the status
+    standing."""
     try:
-        return _no_paths(asks.drawing_card(item, factory_wireframe.item_state(item)))
+        return _no_local_paths(asks.drawing_card(item, factory_wireframe.item_state(item)), root)
     except (TypeError, ValueError, AttributeError, KeyError):
         return None
 
@@ -3133,12 +3141,14 @@ def _drawings(board: dict, cfg: dict) -> dict:
              if entry.get("status") not in decisions.CLOSED]}
 
 
-def _shown_entry(entry: dict) -> dict:
+def _shown_entry(entry: dict, root) -> dict:
     """A board entry with the paths cut from its free texts: lastError,
-    parkedReason, the execution records (a command's output, a rework's
-    evidence, what a build run wrote in its working folder) and the
-    drawing."""
-    return {k: _no_paths(v) if k in SHOWN_ENTRY_KEYS else v for k, v in entry.items()}
+    parkedReason and the execution records (a command's output, a rework's
+    evidence, what a build run wrote in its working folder). From the drawing
+    only the paths on this computer are cut."""
+    return {k: _no_paths(v) if k in SHOWN_ENTRY_KEYS
+            else _no_local_paths(v, root) if k in core.DRAWING_RECORD_KEYS else v
+            for k, v in entry.items()}
 
 
 def _unchecked(record: dict, cfg: dict, now) -> bool:

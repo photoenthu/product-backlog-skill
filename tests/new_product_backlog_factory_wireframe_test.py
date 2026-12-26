@@ -323,6 +323,15 @@ class HandlerTest(Project):
                                             core.load(self.path), self.path)
         self.assertEqual(payload["notes"], ["First.", "Second.", "Third.", "Fourth."])
 
+    def test_a_redraw_gets_the_note_the_row_had_no_room_for(self):
+        sent = {"count": 0, "from": "operator", "at": "2026-12-25T11:00:00Z", "evidence": "Second."}
+        item = self.put(rework=sent, wireframe=dict(
+            WIREFRAME, asked=[{"at": "2026-12-25T10:00:00Z", "text": "First.", "via": "tab"},
+                              {"at": "2026-12-25T12:00:00Z", "text": "Third.", "via": "tab"}]))
+        payload = wireframe.wireframe_input(item, config(wireframe="on"),
+                                            core.load(self.path), self.path)
+        self.assertEqual(payload["notes"], ["First.", "Second.", "Third."])
+
     def test_the_validator_is_cores_own_check_and_the_files(self):
         self.assertEqual(self.problems(DRAWING), [])
         self.assertEqual(self.problems([]), ["result: must be an object"])
@@ -640,8 +649,8 @@ class StatusTest(Project):
                 self.put(stage="wireframe", wireframe=None)
                 self.assertEqual(self.board("wireframe")[0]["drawings"]["paused"], [])
 
-    def test_no_absolute_path_is_shown(self):
-        why = "The text is in /Users/me/proj/notes.txt today."
+    def test_no_path_on_this_computer_is_shown(self):
+        why = f"The text is in /Users/me/proj/notes.txt and {self.path.parent}/x.md today."
         reach = "It opens at /settings/account."
         drawn = dict(copy.deepcopy(WIREFRAME), why=why)
         drawn["screens"][0]["reach"] = reach
@@ -650,8 +659,9 @@ class StatusTest(Project):
         card = entry["drawingAsk"]
         for shown, at in ((entry["wireframe"], entry["wireframe"]["screens"][0]["reach"]),
                           (card, card["screens"][0]["reach"])):
-            self.assertEqual(shown["why"], "The text is in \u2026/notes.txt today.")
-            self.assertIn(factory_git.cut_paths(reach), at)
+            self.assertEqual(shown["why"],
+                             "The text is in \u2026/notes.txt and \u2026/x.md today.")
+            self.assertIn("It opens at /settings/account.", at)     # the product's own
             self.assertNotIn("/Users", json.dumps(shown))
         self.assertEqual(entry["wireframe"]["screens"][0]["file"], "src/app.py")
         # The row itself keeps every word.

@@ -1654,5 +1654,38 @@ class GhTest(unittest.TestCase):
         self.assertEqual(caught.exception.kind, "missing")
 
 
+class CutLocalPathsTest(unittest.TestCase):
+    """cut_local_paths: what is shown of a drawing keeps the product's own
+    addresses and files, and shows no folder of this computer."""
+
+    def test_an_address_of_the_product_and_a_file_of_the_project_stay_whole(self):
+        for text in ("/settings/account", "/admin/users/7/edit", "/users/7/edit", "/home/tiles",
+                     "/tmp", "/home", "/root", "https://example.com/Users/me/x",
+                     "src/app/(auth)/reset/page.tsx", "app/users/[id]/edit/page.tsx",
+                     "It opens at /settings/account, from /login/help."):
+            with self.subTest(text=text):
+                self.assertEqual(fgit.cut_local_paths(text, "/srv/work/shop"), text)
+
+    def test_a_path_on_this_computer_is_cut_to_its_last_segment(self):
+        for text, shown in (
+                ("/Users/somebody/x/plan.md", "\u2026/plan.md"),
+                ("See /Users/somebody/x/plan.md today.", "See \u2026/plan.md today."),
+                ("/Users/somebody", "\u2026"), ("/Users/somebody/", "\u2026"),
+                ("/home/somebody/plan.md", "\u2026/plan.md"), ("/root/a/plan.md", "\u2026/plan.md"),
+                ("/tmp/plan.md", "\u2026/plan.md"), ("/private/tmp/a/plan.md", "\u2026/plan.md"),
+                ("/var/folders/ab/T/plan.md", "\u2026/plan.md"),
+                ("/private/var/db/plan.md", "\u2026/plan.md"),
+                ("/srv/work/my shop/src/a.py", "\u2026/a.py"),
+                ("(/srv/work/my shop)", "(\u2026/my shop)"),
+                ("/srv/work/my shopping/list", "/srv/work/my shopping/list")):
+            with self.subTest(text=text):
+                self.assertEqual(fgit.cut_local_paths(text, "/srv/work/my shop"), shown)
+
+    def test_without_a_root_only_the_known_folders_are_cut(self):
+        self.assertEqual(fgit.cut_local_paths("/srv/shop/a.py /tmp/b/c.py"),
+                         "/srv/shop/a.py \u2026/c.py")
+        self.assertEqual(fgit.cut_local_paths("/settings/account", "/"), "/settings/account")
+
+
 if __name__ == "__main__":
     unittest.main()

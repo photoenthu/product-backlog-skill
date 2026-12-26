@@ -116,16 +116,22 @@ def _notes(record, key) -> list:
 
 def operator_notes(obj) -> list:
     """What the operator wrote after they approved the drawing, oldest first:
-    the notes of their send-backs. The build and the review get them: they
-    are later than the drawing and win where they differ, through every
-    later return (`rework` keeps the latest return only).
+    the texts of _later_notes. The build and the review get them: they are
+    later than the drawing and win where they differ, through every later
+    return (`rework` keeps the latest return only)."""
+    return [note["text"] for note in _later_notes(obj)]
+
+
+def _later_notes(obj) -> list:
+    """The notes of the operator's send-backs, each with `at` and `text`,
+    oldest first.
 
     A row that had no room for the notes (factory_merge.send_back) holds
     none of them. The newest is then read from the return itself, while that
     is the operator's and not older than the approval, which would be the
     newer word."""
     record = drawing(obj)
-    notes = [note["text"] for note in _notes(record, "later")]
+    notes = _notes(record, "later")
     rework = obj.get("rework") if record is not None else None
     if notes or not isinstance(rework, dict) or rework.get("from") != "operator":
         return notes
@@ -135,7 +141,7 @@ def operator_notes(obj) -> list:
         return []
     if isinstance(since, str) and isinstance(sent, str) and sent < since:
         return []
-    return [text]
+    return [{"at": sent if isinstance(sent, str) else "", "text": text}]
 
 
 def kept_note(obj, text, now):
@@ -314,7 +320,7 @@ def wireframe_input(item, cfg, data, backlog_path) -> dict:
     obj = item.get("factory") or {}
     record = obj.get("triage") if isinstance(obj.get("triage"), dict) else {}
     old = drawing(obj)
-    notes = sorted(_notes(old, "asked") + _notes(old, "later"), key=lambda note: note["at"])
+    notes = sorted(_notes(old, "asked") + _later_notes(obj), key=lambda note: note["at"])
     goals = prioritize.goals_path(backlog_path)
     profile = root / stages.PROFILE
     return dict({

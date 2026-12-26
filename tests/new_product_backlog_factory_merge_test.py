@@ -4072,10 +4072,12 @@ class PullsTest(unittest.TestCase):
     def test_an_entry_says_how_it_differs_from_the_drawing(self):
         it = item(wireframe=copy.deepcopy(APPROVED))
         it["factory"]["reviewed"].update(screens="new", offDrawing=[
-            {"what": "No heading", "why": "There is no room.", "real": False}])
+            {"what": "No heading", "why": "There is no room.", "real": False},
+            {"what": "The button is at the top.", "why": "The form scrolls.", "real": False}])
         [entry] = merge.pulls(self.data(it), config())
         self.assertEqual(entry["drawingWords"],
-                         ["differs from the drawing: No heading: There is no room."])
+                         ["differs from the drawing: No heading: There is no room.",
+                          "differs from the drawing: The button is at the top: The form scrolls."])
         self.assertIs(entry["wouldMerge"], False)
         self.assertEqual([p["about"] for p in entry["ask"]["look"]], ["off-drawing"])
 

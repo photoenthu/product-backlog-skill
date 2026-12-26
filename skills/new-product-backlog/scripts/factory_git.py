@@ -129,6 +129,12 @@ _AUTH = re.compile(r"not logged in|gh auth login|authentication (failed|required
 # (a slash after ":/" is the second slash of "https://").
 _PATH = re.compile(r"(?<![\w.~-])(?<!:/)(?:/[^\s/'\"`<>(),;]+){2,}/?")
 _HOMES = ("Users", "home")
+# The folders of this computer: a home folder, root's, the temporary roots.
+# Each but /Users/<name> only with something in it: "/home" and "/tmp" alone
+# can be addresses of a product.
+_SEGMENT = r"[^\s/'\"`<>(),;]+"
+_LOCAL_FOLDERS = (rf"/Users/{_SEGMENT}|/(?:home/{_SEGMENT}|root|tmp|private/tmp|var/folders|"
+                  rf"private/var)(?=/{_SEGMENT})")
 ELLIPSIS = "…"
 _SLUG_PART = r"[A-Za-z0-9_.-]+"
 _SLUG = (
@@ -149,6 +155,17 @@ def cut_paths(text: str) -> str:
     """`text` with every real absolute path cut to an ellipsis and its last
     segment (a home folder alone to the ellipsis), and nothing else changed."""
     return _PATH.sub(_short, text)
+
+
+def cut_local_paths(text: str, root=None) -> str:
+    """`text` with only the paths on this computer cut, as cut_paths cuts
+    them: those under a home folder, a temporary root or `root` (the
+    repository's own). For a drawing, where "/settings/account" is an address
+    of the product and part of what the operator approves."""
+    folders = _LOCAL_FOLDERS
+    if root is not None and str(root).strip("/"):
+        folders = re.escape(str(root).rstrip("/")) + r"(?![\w-])|" + folders
+    return re.sub(rf"(?<![\w.~-])(?<!:/)(?:{folders})(?:/{_SEGMENT})*/?", _short, text)
 
 
 def clean(text, limit: int = TEXT_MAX) -> str:

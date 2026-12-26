@@ -926,6 +926,7 @@ def _factory(args, path: Path) -> int:
         return 0
 
     if action == "drawing":
+        import factory_stages
         import factory_wireframe
         acts = args.approve or args.change is not None
         if acts and args.id is None:
@@ -948,8 +949,9 @@ def _factory(args, path: Path) -> int:
             return 0
         data = core.load(path)                  # reads, writes nothing, takes no lock
         rows = [core.get_item(data, args.id)] if args.id is not None else data["items"]
+        root = factory_stages.project_root(path.resolve())
         found = [(item, card)
-                 for item, card in ((item, factory._drawing_ask(item)) for item in rows)
+                 for item, card in ((item, factory._drawing_ask(item, root)) for item in rows)
                  if card is not None and isinstance(item.get("id"), str)
                  and (args.id is not None or card["state"] == "waits")]
         if args.json:

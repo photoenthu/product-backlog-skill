@@ -4,6 +4,7 @@ the tick's send step against the local fake of the Bot API. No test reaches
 Telegram and no test sleeps."""
 import copy
 import io
+import itertools
 import json
 import os
 import re
@@ -841,9 +842,12 @@ class DrawingMessageTest(unittest.TestCase):
                 self.assertEqual([k for k in notify.alerts(like) if k.startswith("drawing:")], [])
 
     def test_a_closed_item_is_not_announced_or_counted(self):
-        for status in ("shipped", "discarded"):
-            with self.subTest(status=status):
-                like = board_like([dict(self.waiting(), status=status)])
+        screened = item("BL-012", "Reset a password", decided=[],
+                        questions={"screenedAt": SINCE})
+        for status, row in itertools.product(("shipped", "discarded"),
+                                             (self.waiting(), screened)):
+            with self.subTest(status=status, drawing="wireframe" in row["factory"]):
+                like = board_like([dict(row, status=status)])
                 self.assertEqual(notify.alerts(like), {})
                 text = notify.digest_text("proj", like, [], "full")
                 self.assertIn("Needs you:\n- Nothing.", text)

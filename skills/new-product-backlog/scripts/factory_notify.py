@@ -595,8 +595,8 @@ def alerts(like: dict) -> dict:
     approved in the tab or on the command line, "merge:<since>" while the
     merge step fails (state["mergeError"], since: when that kind of fault
     began, factory_merge.note_failure). But for a pull request's and a
-    drawing's, the text is the state's sentence (_standing); minimal has short ones of its own,
-    which repeat nothing of the files."""
+    drawing's, the text is the state's sentence (_standing); minimal has
+    short ones of its own, which repeat nothing of the files."""
     project = plain(like.get("project"), PROJECT_MAX)
     minimal = _detail(like) == "minimal"
     state = like.get("state") or {}
@@ -919,8 +919,8 @@ def digest_text(project, like: dict, found, detail) -> str:
         drawn = _drawing_state(entry)
         if drawn == "waits":
             drawings.append(entry)          # approved, never continued
-        elif drawn != "closed" and decisions.screened(entry) and not decisions.ready_to_leave(
-                dict(entry, stage="decide"), mode):
+        elif (entry.get("status") not in decisions.CLOSED and decisions.screened(entry)
+              and not decisions.ready_to_leave(dict(entry, stage="decide"), mode)):
             waiting.append(entry)           # Continue refuses an item never screened
     parked = list(board.get("parked") or [])
     state = like.get("state") or {}
@@ -1102,11 +1102,11 @@ def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=Non
     quiet window nothing is sent or edited, and each key first seen there is
     held back (not a key already pending before it, notified["pending"]);
     when it ends, each decision still open, each drawing that still waits
-    and each operator hold still in force is sent, while a parked item, a failed commit, a pull
-    request that is yours or a failing merge step held back is marked as
-    said: the next digest names each of them while it stands. Order: what changes
-    only the record, then edits and forgets, decisions, alerts, the
-    digest."""
+    and each operator hold still in force is sent, while a parked item, a
+    failed commit, a pull request that is yours or a failing merge step held
+    back is marked as said: the next digest names each of them while it
+    stands. Order: what changes only the record, then edits and forgets,
+    decisions, alerts, the digest."""
     notified = clean_notified((state or {}).get("notified"))
     notify = cfg.get("notify") or {}
     detail = "minimal" if notify.get("detail") == "minimal" else "full"
