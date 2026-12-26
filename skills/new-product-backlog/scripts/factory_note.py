@@ -30,7 +30,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import core
@@ -275,12 +275,14 @@ def chances(found, cfg, data) -> list:
 
     A row ends, for each of the item's classes, with one the factory merged;
     with one that went back to be built again (also a stage-set before merge,
-    or a review card's send-back after a passing review), or that was changed
+    or a review card's send-back after a passing review, or an item opened
+    again after it was done), or that was changed
     by someone else (NOT_AS_IT_WAS, or a pr-merged with otherCommit: merged at
     another commit than the reviewed one), which also never counts in a row
     itself; and with one closed or left without a merge (item-parked at merge
     or for a closed pull request, pr-closed, pr-left, left, closed as
-    discarded, removed from a review card). One with a passing review, no
+    discarded, closed as shipped by hand with no pr-merged before, removed
+    from a review card). One with a passing review, no
     merge and no row in `data` was deleted by hand, which no event says: its
     rows end at that review. The classes are those of the item's
     last `reviewed` that names any, so a row can end only once the log has
@@ -291,7 +293,7 @@ def chances(found, cfg, data) -> list:
     from factory_merge import CLOSED_REASON, UNCLASSED  # here: it imports factory_stages
     auto = (cfg.get("merge") or {}).get("auto") or [] if isinstance(cfg, dict) else []
     merges = store.stage_mode(cfg, "merge") == "on"
-    rows, known, returned, passed = {}, {}, set(), set()
+    rows, known, returned, passed, merged = {}, {}, set(), set(), set()
     before_merge = core.FACTORY_STAGES[:core.FACTORY_STAGES.index("merge")]
     ordered = _in_order(found)
     there = {row.get("id") for row in data.get("items") or [] if isinstance(row, dict)}
@@ -322,18 +324,20 @@ def chances(found, cfg, data) -> list:
                 passed.add(item)
                 if item not in there:
                     end(item)
-        elif type_ in ("sent-back-to-build", "pr-sent-back") \
+        elif type_ in ("sent-back-to-build", "pr-sent-back", "reopened") \
                 or type_ == "stage-set" and event.get("stage") in before_merge \
                 or type_ == "review-settled" and event.get("action") == "send-back" \
                 and item in passed:
             back(item)
         elif type_ in ("pr-closed", "pr-left", "left") \
-                or type_ == "closed" and event.get("status") == "discarded" \
+                or type_ == "closed" and (event.get("status") == "discarded"
+                                          or item not in merged) \
                 or type_ == "review-settled" and event.get("action") == "remove" \
                 or type_ == "item-parked" \
                 and (event.get("stage") == "merge" or event.get("reason") == CLOSED_REASON):
             end(item)
         elif type_ == "pr-merged":
+            merged.add(item)
             classes, why = known.get(item, ([], []))
             if event.get("otherCommit"):
                 back(item)
@@ -451,7 +455,7 @@ def _some(texts) -> list:
 
 # ------------------------------------------------- the figures and the period ----
 
-def figures(found, data, start, now) -> dict:
+def figures(found, cfg, data, start, now) -> dict:
     """What became of the work from `start` to `now`, for the note's first two
     lines (asks.week_lines) and the run: {"merged", "mergedByYou", "sentBack",
     "parked", "failed", "disagreed", "costUsd", "costBy" ([[stage, dollars]],
@@ -487,18 +491,23 @@ def figures(found, data, start, now) -> dict:
         "costUsd": round(sum(spent.values()), 4),
         "costBy": [[stage, round(cost, 4)] for stage, cost in
                    sorted(spent.items(), key=lambda pair: (-pair[1], pair[0]))],
-        "waited": _waited(ordered, data, lo, now)}
+        "waited": _waited(ordered, cfg, data, lo, now)}
     if unknown:
         out["costUnknown"] = True
     return out
 
 
-def _waited(ordered, data, lo, now):
+def _waited(ordered, cfg, data, lo, now):
     """What waited longest for the operator, still waiting or answered since
     `lo`: {"item", "hours"}. An item waits from when it came to decide until it
-    left it or was settled, and from when it came to merge until the operator
-    merged it or sent it back; one the factory merged, or sent back by itself,
-    never waited for them. What waits now is read from the rows."""
+    left it or was settled. A finished change waits from when it became the
+    operator's: when `reviewed` or pr-updated says why it is, or, while
+    merge.mode is not "on" and each of them is theirs, when it came to merge;
+    until they merged it or sent it back, or it was given up on or taken out.
+    One the factory merged, sent back by itself or took back (pr-updated)
+    never waited for them. What waits now is read from the rows, and a pull
+    request's beginning from the log: one the log does not say is left out."""
+    merges = store.stage_mode(cfg, "merge") == "on"
     since: dict = {}
     waits = []
 
@@ -511,27 +520,33 @@ def _waited(ordered, data, lo, now):
         type_, item, at = event["type"], _text(event, "item"), event["ts"]
         if item is None:
             continue
-        if type_ == "sent-back-to-build" or type_ == "pr-merged" \
-                and event.get("by") != "operator":
+        if type_ == "sent-back-to-build" \
+                or type_ == "pr-merged" and event.get("by") != "operator" \
+                or type_ == "pr-updated" and event.get("who") != "operator":
             since.pop(item, None)
         elif type_ in ("review-settled", "pr-merged", "pr-sent-back", "closed", "left",
-                       "stage-set") \
+                       "stage-set", "item-parked") \
                 or type_ == "stage-advanced" and event.get("stage") == "decide":
             ended(item, at)
+        elif type_ == "pr-updated" or type_ == "reviewed" and _texts(event, "why"):
+            since.setdefault(item, at)
         to = {"stage-advanced": event.get("to"), "stage-set": event.get("stage")}.get(type_)
-        if to in ("decide", "merge"):
+        if to == "decide" or to == "merge" and not merges:
             since.setdefault(item, at)
     for row in data.get("items") or []:
         obj = row.get("factory") if isinstance(row, dict) else None
         if not isinstance(obj, dict) or row.get("status") in ("shipped", "discarded"):
             continue
         pr = obj.get("pr") if isinstance(obj.get("pr"), dict) else {}
-        if obj.get("stage") == "decide" or (obj.get("stage") == "merge"
-                                            and pr.get("who") == "operator"):
-            try:
-                waits.append((row.get("id"), now - store.parse_iso(obj.get("stageSince"))))
-            except (TypeError, ValueError):
-                continue
+        theirs = obj.get("stage") == "merge" and pr.get("who") == "operator"
+        if obj.get("stage") == "decide" or theirs and not merges:
+            began = obj.get("stageSince")
+        else:
+            began = since.get(row.get("id")) if theirs else None
+        try:
+            waits.append((row.get("id"), now - store.parse_iso(began)))
+        except (TypeError, ValueError):
+            continue
     if not waits:
         return None
     item, longest = max(waits, key=lambda pair: pair[1])
@@ -554,6 +569,8 @@ def period(now, last=None) -> datetime:
 #  "asked":  when the operator asked for a note, or None,
 #  "week":   the Monday (YYYY-MM-DD) of the week whose look was done, or None,
 #  "looked": when code last looked, or None,
+#  "gaveUp": when the last look was given up, its tries used up, or None once a
+#            later one was done,
 #  "note":   the last note, or None: {"at", "from", "to", "run" (or None),
 #            "signs" (how many there were), "dropped", "figures",
 #            "suggestions": [{"key", "kind", "about", "keeps", "do", "name"?,
@@ -572,6 +589,7 @@ NAME_MAX = 120
 DESCRIPTION_MAX = 1000
 ACTS_MAX = 200                  # the newest are kept
 MONDAY_HOUR = 6                 # on this computer's clock
+ASKED_DAYS = 7                  # a request that is older is as if never made
 
 
 def _is_time(value) -> bool:
@@ -589,17 +607,20 @@ def _is_times(value) -> bool:
 
 
 def _clean_suggestion(value):
-    """One stored suggestion as this module wrote it, or None."""
+    """One stored suggestion as this module wrote it, or None. Half a
+    character (a lone surrogate, only by hand) is replaced: no file could hold
+    the item made from it."""
     if not (isinstance(value, dict) and value.get("about") in ABOUT
             and all(isinstance(value.get(k), str) and value[k]
                     for k in ("key", "kind", "keeps", "do"))
             and _is_times(value.get("count")) and isinstance(value.get("items"), list)):
         return None
-    kept = {k: value[k] for k in ("key", "kind", "about", "keeps", "do", "count")}
-    kept["items"] = [i for i in value["items"] if isinstance(i, str)]
+    kept = {k: value[k] for k in ("key", "kind", "about", "count")}
+    kept.update((k, store.plain_text(value[k])) for k in ("keeps", "do"))
+    kept["items"] = [store.plain_text(i) for i in value["items"] if isinstance(i, str)]
     kept["costUsd"] = _cost(value)
     if all(isinstance(value.get(k), str) and value[k].strip() for k in ("name", "description")):
-        kept.update(name=value["name"], description=value["description"])
+        kept.update((k, store.plain_text(value[k])) for k in ("name", "description"))
     return kept
 
 
@@ -607,8 +628,9 @@ def _clean(value) -> dict:
     """The file's record with everything that is not as this module wrote it
     left out. Never raises."""
     value = value if isinstance(value, dict) else {}
-    out = {"version": 1, "asked": None, "week": None, "looked": None, "note": None, "acts": {}}
-    for key in ("asked", "looked"):
+    out = {"version": 1, "asked": None, "week": None, "looked": None, "gaveUp": None,
+           "note": None, "acts": {}}
+    for key in ("asked", "looked", "gaveUp"):
         if _is_time(value.get(key)):
             out[key] = value[key]
     if isinstance(value.get("week"), str) and re.fullmatch(r"\d{4}-\d\d-\d\d", value["week"]):
@@ -716,12 +738,32 @@ def _monday(now):
     return monday, opens
 
 
+def _week_done(record: dict, monday):
+    """The recorded week (its Monday) while it says that the look of the week
+    of `monday` was done, or given up, else None. One up to 7 days ahead says
+    so too: the clock was set back over a Monday, or the computer travelled,
+    and the same days would be looked at, and paid for, twice."""
+    try:
+        week = date.fromisoformat(record["week"] or "")
+    except ValueError:
+        return None
+    return week if timedelta(0) <= week - monday <= timedelta(days=7) else None
+
+
+def _asked(record: dict, now):
+    """When the operator asked for a note, or None. A request older than
+    ASKED_DAYS (the factory was off, say) is as if never made."""
+    at = record["asked"]
+    return at if at and now - store.parse_iso(at) <= timedelta(days=ASKED_DAYS) else None
+
+
 def _look_done(record: dict, now) -> None:
     """Note on `record` that code looked. Before Monday's hour it was not
     this week's look, which is still to come."""
     monday, opens = _monday(now)
     record["looked"] = store.iso(now)
-    if now >= opens:
+    record["gaveUp"] = None
+    if now >= opens and _week_done(record, monday) is None:
         record["week"] = monday.isoformat()
 
 
@@ -732,9 +774,9 @@ def _due(cfg, data, state, now, backlog_path):
     that went by is not."""
     record, _ = load(backlog_path)
     monday, opens = _monday(now)
-    if record["asked"]:
+    if _asked(record, now):
         return None
-    if record["week"] == monday.isoformat():
+    if _week_done(record, monday) is not None:
         return "this week's look was done"
     return None if now >= opens else "it is not Monday morning yet"
 
@@ -743,7 +785,8 @@ def _look(backlog_path, cfg, data, now, record):
     """(when the period began, the log, its signs)."""
     last = store.parse_iso(record["note"]["to"]) if record["note"] else None
     start = period(now, last)
-    log = events.span(backlog_path, now - timedelta(days=LOG_DAYS), now + timedelta(seconds=1))
+    log = events.span(backlog_path, now - timedelta(days=LOG_DAYS), now + timedelta(seconds=1),
+                      packed=True)
     return start, log, signs(log, cfg, data, record["acts"], start, now)
 
 
@@ -753,25 +796,51 @@ def _shortcut(cfg, data, state, now, backlog_path):
     found no sign. On a Monday that leaves no note and says nothing; when the
     operator asked, a note that says so in code's words. None: write one.
     A note's file that cannot be opened raises before any of it, so no run is
-    paid for that could not be stored."""
+    paid for that could not be stored. So does a look whose runs failed
+    maxAttempts times already (_failed_runs): the engine counts the tries of
+    one UTC day, and a look may not cost more because midnight came between."""
     _openable(backlog_path)
     record, _ = load(backlog_path)
-    asked = record["asked"]
+    asked = _asked(record, now)
     first = not asked and record["week"] is None and now.astimezone().weekday() != 0
     start, log, found = (None, [], []) if first else _look(backlog_path, cfg, data, now, record)
     if found:
+        if _failed_runs(log, asked or store.iso(_monday(now)[1])) >= cfg["maxAttempts"]:
+            raise core.BacklogError("this note's tries are used up")
         return None
     with core.write_lock(backlog_path):
         record = _open(backlog_path)
         _look_done(record, now)
         if first:
             record["looked"] = None         # nothing was looked at
+        record["asked"] = None
         if asked:
-            record["asked"] = None
             record["note"] = _new_note(now, store.iso(start), store.iso(now), None,
-                                       figures(log, data, start, now), 0, [], 0)
+                                       figures(log, cfg, data, start, now), 0, [], 0)
         _save(backlog_path, record)
     return {"events": [["note-written", {"signs": 0, "suggestions": 0}]] if asked else []}
+
+
+def _failed_runs(log, since) -> int:
+    """How many of the note's runs failed since `since`, as the engine counts
+    an attempt: not one that was stopped, interrupted or held."""
+    return sum(1 for e in log if e.get("stage") == "note" and e["ts"] >= since
+               and (e.get("type") == "run-finished" and e.get("outcome") not in NOT_A_FAILURE
+                    or e.get("type") == "run-abandoned" and not e.get("interrupted")))
+
+
+def _give_up(backlog_path, cfg, now) -> None:
+    """The job used up its tries (factory_jobs, "gaveUp"): this week's look is
+    over and a request with it, so the next try is next Monday's or the
+    operator's. A look may cost one more try and no more. Raises, and records
+    nothing, when the file cannot be opened."""
+    with core.write_lock(backlog_path):
+        record = _open(backlog_path)
+        monday, _ = _monday(now)
+        if _week_done(record, monday) is None:
+            record["week"] = monday.isoformat()
+        record.update(asked=None, gaveUp=store.iso(now))
+        _save(backlog_path, record)
 
 
 def _new_note(now, start, end, run, counted, how_many, suggestions, dropped) -> dict:
@@ -817,7 +886,7 @@ def _input(cfg, data, backlog_path, context) -> dict:
             "recorded": _some([*sign["texts"], *(t for row in of for t in _row_texts(sign, row))])})
     merge = cfg.get("merge") or {}
     return {"from": store.iso(start), "to": store.iso(now), "signs": given,
-            "figures": figures(log, data, start, now),
+            "figures": figures(log, cfg, data, start, now),
             "settings": {"merges": store.stage_mode(cfg, "merge") == "on",
                          "mergesAlone": list(merge.get("auto") or [])}}
 
@@ -905,6 +974,7 @@ stages.JOBS["note"] = {
     "result": "structured",
     "validate": _validate,
     "finish": _finish,
+    "gaveUp": _give_up,
 }
 
 
@@ -944,13 +1014,17 @@ def _next_look(record, now):
     """The day of the next look by itself, None when it is this day's or was
     due and is still to be done."""
     monday, opens = _monday(now)
-    if record["week"] is None and now.astimezone().weekday() != 0 \
-            or record["week"] == monday.isoformat():
-        return monday + timedelta(days=7)
+    done = _week_done(record, monday)
+    if done is None and record["week"] is None and now.astimezone().weekday() != 0:
+        done = monday
+    if done is not None:
+        return done + timedelta(days=7)
     return monday if now < opens else None
 
 
-def _gave_up(state, now) -> bool:
+def _used_up(state, now) -> bool:
+    """Whether the job's tries for the engine's day are used up: nothing is
+    tried again before the next one."""
     daily = state.get("daily") if isinstance(state, dict) else None
     entry = daily.get("note") if isinstance(daily, dict) else None
     return isinstance(entry, dict) and entry.get("outcome") == "gave-up" \
@@ -978,23 +1052,35 @@ def shown(backlog_path, cfg, data, state, now, runs=True) -> dict:
         says.append(asks.NOTE["damaged"])
     if not on:
         says.append(asks.NOTE["off"])
-    elif _gave_up(state, now):
-        says.append(asks.NOTE["gave-up"])
-    elif record["asked"]:
-        asked = asks.NOTE["asked" if runs else "asked, not running"]
+    elif _asked(record, now):
+        asked = asks.NOTE["asked, used up" if _used_up(state, now)
+                          else "asked" if runs else "asked, not running"]
         says.append(asked)
+    elif record["gaveUp"] and _week_done(record, _monday(now)[0]) is not None:
+        says.append(asks.NOTE["gave-up"])
     else:
         looked = record["looked"]
         after = _next_look(record, now)
         if record["note"] is None and looked is None:
             says.append(asks.NOTE["purpose"])
-            says.append(asks.NOTE["first"].format(day=asks.long_day(after)) if after
-                        else asks.NOTE["first, now"])
+            if after:
+                says.append(asks.NOTE["first"].format(day=asks.long_day(after)))
+            elif not _used_up(state, now):
+                says.append(asks.NOTE["first, now"])
         elif looked and (record["note"] is None or looked > record["note"]["at"]):
             says.append(asks.NOTE["looked"].format(day=_local_day(looked)))
     return {"on": on, "title": asks.NOTE["title"], "says": says, "asked": asked,
-            "canAsk": on and not record["asked"] and not _gave_up(state, now),
+            "canAsk": on and not _asked(record, now),
             "note": _shown_note(record, data, on) if record["note"] else None}
+
+
+def _is_open(act, data) -> bool:
+    """Whether the item of an "added" act that stands (_standing) is open."""
+    return added_item(act, data).get("status") in asks.OPEN_STATUSES
+
+
+def _added_words(act, data) -> str:
+    return asks.NOTE["added" if _is_open(act, data) else "added, closed"].format(item=act["item"])
 
 
 def _shown_note(record, data, on) -> dict:
@@ -1009,7 +1095,7 @@ def _shown_note(record, data, on) -> dict:
         project = one["about"] == "project"
         settled = None
         if act is not None:
-            settled = (asks.NOTE["added"].format(item=act["item"]) if act["act"] == "added"
+            settled = (_added_words(act, data) if act["act"] == "added"
                        else asks.NOTE["dismissed"].format(n=2 * max(1, act["count"])))
         groups.setdefault(asks.NOTE["project" if project else "factory"], []).append({
             "n": n, "sign": one["key"], "keeps": one["keeps"], "do": one["do"],
@@ -1040,15 +1126,15 @@ def _acting(backlog_path, cfg) -> dict:
 
 
 def ask(backlog_path, cfg, state, now) -> dict:
-    """"Write one now": the next tick that may run a model writes it. Asking
-    twice is asking once."""
+    """"Write one now": the next tick that may run a model writes it, or the
+    next day's when today's tries are used up. Asking twice is asking once."""
     record = _acting(backlog_path, cfg)
     found = []
-    if not record["asked"]:
+    if not _asked(record, now):
         record["asked"] = store.iso(now)
         _save(backlog_path, record)
         found = [["note-asked", {}]]
-    return {"summary": asks.NOTE["gave-up" if _gave_up(state, now) else "asked for"],
+    return {"summary": asks.NOTE["asked, used up" if _used_up(state, now) else "asked for"],
             "line": None, "events": found}
 
 
@@ -1092,7 +1178,7 @@ def add(backlog_path, cfg, key, note_at, now) -> dict:
     data = core.load(backlog_path)
     act = _standing(one, record, data)
     if act is not None and act["act"] == "added":
-        return {"summary": asks.NOTE["added"].format(item=act["item"]), "item": act["item"],
+        return {"summary": _added_words(act, data), "item": act["item"],
                 "line": None, "events": []}
     if "name" not in one:
         raise core.BacklogError(asks.NOTE["not addable"])
@@ -1128,9 +1214,8 @@ def dismiss(backlog_path, cfg, key, note_at, now) -> dict:
     data = core.load(backlog_path)
     act = _standing(one, record, data)
     if act is not None and act["act"] == "added":
-        open_ = added_item(act, data).get("status") in asks.OPEN_STATUSES
-        raise core.BacklogError(
-            asks.NOTE["is an item" if open_ else "settled"].format(item=act["item"]))
+        raise core.BacklogError(asks.NOTE["is an item" if _is_open(act, data)
+                                          else "settled"].format(item=act["item"]))
     found = []
     if act is None:
         record["acts"][key] = {"act": "dismissed", "at": store.iso(now), "note": note_at,

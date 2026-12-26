@@ -8,7 +8,7 @@ import re
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -195,7 +195,7 @@ class SignTest(unittest.TestCase):
         for reason in ("build-blocked", "too-many-questions"):
             found = twice(dict(send, reason=reason))
             self.assertEqual(kinds(found), [], reason)
-            self.assertEqual(note.figures(found, {"items": []}, NOW - timedelta(days=7),
+            self.assertEqual(note.figures(found, config(), {"items": []}, NOW - timedelta(days=7),
                                           NOW)["disagreed"], 0)
         self.assertEqual(kinds(twice(dict(send, reason="groom-report"))),
                          [("disagreed", "card", 2)])
@@ -203,7 +203,7 @@ class SignTest(unittest.TestCase):
         blocked = event("build-blocked", run="r")
         found = twice(blocked, send)
         self.assertNotIn(("disagreed", "card", 2), kinds(found))
-        self.assertEqual(note.figures(found, {"items": []}, NOW - timedelta(days=7),
+        self.assertEqual(note.figures(found, config(), {"items": []}, NOW - timedelta(days=7),
                                       NOW)["disagreed"], 0)
         accepted = event("review-settled", action="accept")
         self.assertIn(("disagreed", "card", 2), kinds(twice(blocked, accepted, send)))
@@ -501,13 +501,14 @@ class FiguresTest(unittest.TestCase):
                        costUsd=0.5),
                  event("run-finished", 9, item="BL-005", stage="review", outcome="ok",
                        costUsd=50)]
-        self.assertEqual(note.figures(found, {"items": []}, NOW - timedelta(days=7), NOW), {
+        counted = note.figures(found, config(), {"items": []}, NOW - timedelta(days=7), NOW)
+        self.assertEqual(counted, {
             "merged": 2, "mergedByYou": 1, "sentBack": 1, "parked": 1, "failed": 1,
             "disagreed": 1, "costUsd": 2.5, "costBy": [["build", 2.0], ["review", 0.5]],
             "waited": None})
 
     def figured(self, *found):
-        return note.figures(list(found), {"items": []}, NOW - timedelta(days=7), NOW)
+        return note.figures(list(found), config(), {"items": []}, NOW - timedelta(days=7), NOW)
 
     def test_items_are_counted_and_not_events(self):
         counted = self.figured(
@@ -541,7 +542,8 @@ class FiguresTest(unittest.TestCase):
                 self.assertIs(self.figured(*unknown)["costUnknown"], True, unknown)
 
     def waited(self, found, items=()):
-        return note.figures(found, {"items": list(items)}, NOW - timedelta(days=7), NOW)["waited"]
+        return note.figures(found, config(), {"items": list(items)}, NOW - timedelta(days=7),
+                            NOW)["waited"]
 
     def test_what_waited_longest_for_the_operator(self):
         def to(days, item, stage):
@@ -782,6 +784,27 @@ class LeftTest(Project):
             events.append(self.path, type_, now=NOW, **fields)
         self.assertEqual(self.chance(), [])
 
+    def closed(self, status):
+        """BL-001 set to `status` by hand, and the tick's close_finished after it."""
+        data = core.load(self.path)
+        core.edit_item(data, "BL-001", status=status)
+        core.save(self.path, data)
+        found = intake.close_finished(self.path, NOW)
+        for type_, fields in found:
+            events.append(self.path, type_, now=NOW, **fields)
+        return [(type_, fields.get("status")) for type_, fields in found]
+
+    def test_opened_again_after_it_was_done(self):
+        self.merged("BL-001", days=0.4)
+        self.assertEqual(self.closed("shipped"), [("closed", "shipped")])
+        self.assertEqual(self.chance(), [11])           # merged first, then closed
+        self.assertEqual(self.closed("pending"), [("reopened", "pending")])
+        self.assert_returned()
+
+    def test_marked_shipped_by_hand_with_no_merge(self):
+        self.assertEqual(self.closed("shipped"), [("closed", "shipped")])
+        self.assertEqual(self.chance(), [])
+
     def review(self, action, **more):
         with core.write_lock(self.path):
             intake.review(self.path, "BL-001", action, NOW, "cli", **more)
@@ -823,6 +846,80 @@ class LeftTest(Project):
         self.assertEqual(self.chance(), [])
 
 
+class WaitedTest(Project):
+    """How long a pull request waited for the operator, from the log."""
+
+    def log(self, days, type_, item="BL-001", **fields):
+        events.append(self.path, type_, now=NOW - timedelta(days=days), item=item, **fields)
+
+    def arrived(self, days, why=None, item="BL-001"):
+        self.log(days, "reviewed", item, run="r", verdict="pass", blockers=0, why=why)
+        self.log(days, "stage-advanced", item, stage="review", to="merge")
+
+    def waited(self):
+        found = events.span(self.path, NOW - timedelta(days=90), NOW + timedelta(seconds=1))
+        return note.figures(found, self.cfg, core.load(self.path), NOW - timedelta(days=7),
+                            NOW)["waited"]
+
+    def test_from_when_it_became_theirs(self):
+        self.configure(merge={"mode": "on"})
+        self.arrived(20)                                        # the factory's to merge
+        self.assertIsNone(self.waited())
+        self.log(3, "pr-updated", number=1, who="operator", why=["checks-failed"])
+        self.log(2.5, "pr-updated", number=1, who="operator", why=["base-moved", "checks-failed"])
+        data = core.load(self.path)
+        core.add_item(data, name="A")
+        core.set_factory(data, "BL-001", {
+            "stage": "merge", "stageSince": store.iso(NOW - timedelta(days=20)), "attempts": {},
+            "pr": {"state": "local", "who": "operator", "why": ["checks-failed"],
+                   "since": store.iso(NOW - timedelta(days=20))}})
+        core.save(self.path, data)
+        self.assertEqual(self.waited(), {"item": "BL-001", "hours": 72})     # it waits now
+        self.log(1, "pr-merged", number=1, by="operator")
+        core.edit_item(data, "BL-001", status="shipped")
+        core.save(self.path, data)
+        self.assertEqual(self.waited(), {"item": "BL-001", "hours": 48})
+
+    def test_theirs_from_the_review_on(self):
+        self.configure(merge={"mode": "on"})
+        self.arrived(4, why=["escalated"])
+        self.log(1, "pr-merged", number=1, by="operator")
+        self.assertEqual(self.waited(), {"item": "BL-001", "hours": 72})
+
+    def test_the_factorys_again_it_waited_for_nobody(self):
+        self.configure(merge={"mode": "on"})
+        self.arrived(9)
+        self.log(5, "pr-updated", number=1, who="operator", why=["checks-failed"])
+        self.log(4, "pr-updated", number=1, who="factory", why=[])
+        self.log(1, "pr-merged", number=1, by="operator")
+        self.assertIsNone(self.waited())
+
+    def test_given_up_on_or_taken_out_it_waits_no_longer(self):
+        for item, type_, fields in (
+                ("BL-001", "item-parked", {"stage": "merge", "reason": merge.CLOSED_REASON}),
+                ("BL-002", "left", {})):
+            self.arrived(6, why=["mode"], item=item)
+            self.log(4, type_, item, **fields)
+        self.assertEqual(self.waited()["hours"], 48)
+
+    def test_the_log_is_read_past_its_compressed_months(self):
+        now = datetime(2027, 2, 1, 14, tzinfo=timezone.utc)
+        self.cfg["log"]["compressAfterMonths"] = 1
+        store.save_config(self.path, self.cfg)
+        self.answer = {"suggestions": []}
+        for day in range(1, 6):
+            at = now - timedelta(days=day)
+            events.append(self.path, "pr-merged", now=at, item=f"BL-{day:03d}", number=day,
+                          by="operator")
+            events.append(self.path, "reviewed", now=at, item=f"BL-{day:03d}", run="r",
+                          verdict="pass", blockers=0, withheld=1)
+        self.store_record(week="2027-01-25", asked=store.iso(now))
+        self.assertEqual(self.tick(now)["stage"], "note")
+        self.assertTrue(list(store.factory_dir(self.path).glob("events-2027-01.jsonl.gz")))
+        self.assertEqual((self.inputs[0]["figures"]["merged"], self.inputs[0]["signs"][0]["count"]),
+                         (5, 5))
+
+
 class DueTest(Project):
     def due(self, now):
         return note._due(self.cfg, {"items": []}, {}, now, self.path)
@@ -842,6 +939,27 @@ class DueTest(Project):
     def test_a_note_that_was_asked_for_is_due_at_any_time(self):
         self.store_record(week="2026-12-28", asked="2026-12-29T10:00:00Z")
         self.assertIsNone(self.due(local(2026, 12, 30, 3)))
+
+    def test_a_clock_moved_back_over_monday_brings_no_second_look(self):
+        for ahead in ("2026-12-28", "2027-01-04"):
+            self.store_record(week=ahead)
+            self.assertIsNotNone(self.due(NOW), ahead)
+        self.store_record(week="2027-01-11")            # further than a clock is moved: not done
+        self.assertIsNone(self.due(NOW))
+        for week, then in (("2027-01-04", "2027-01-04"), ("2027-01-11", "2026-12-28"),
+                           ("2026-12-21", "2026-12-28"), ("2026-99-99", "2026-12-28")):
+            record = dict(note.load(self.path)[0], week=week)
+            note._look_done(record, NOW)
+            self.assertEqual(record["week"], then, week)
+
+    def test_a_request_older_than_a_week_is_as_none(self):
+        asked = NOW + timedelta(hours=1)
+        self.store_record(week="2026-12-28", asked=store.iso(asked))
+        self.assertIsNone(self.due(asked + timedelta(days=5)))
+        self.store_record(week="2027-01-04", asked=store.iso(asked))
+        self.assertIsNone(self.due(asked + timedelta(days=7)))
+        self.assertIsNotNone(self.due(asked + timedelta(days=7, seconds=1)))
+        self.assertIsNone(self.due(local(2027, 1, 11, 6)))      # Monday's own look all the same
 
     def test_a_damaged_file_is_as_none(self):
         store.ensure_dir(self.path)
@@ -984,7 +1102,66 @@ class LookTest(Project):
         self.assertFalse(store.note_path(self.path).exists())
         self.assertEqual((self.specs, self.written()), ([], []))
 
-    def test_a_failed_run_is_tried_again_and_given_up_until_the_next_day(self):
+    def groomed(self, day):
+        """An item for that day's work, at a stage done by code."""
+        data = core.load(self.path)
+        item = core.add_item(data, name=f"Day {day}")["id"]
+        core.set_factory(data, item, {"stage": "groom", "stageSince": store.iso(NOW),
+                                      "attempts": {}})
+        core.save(self.path, data)
+        return item
+
+    def test_four_weeks_of_failing_cost_its_tries_a_week_and_no_more(self):
+        self.configure(groom={"mode": "on"})
+        self.store_record()
+        self.answer = {"text": "no list"}
+        most = self.cfg["maxAttempts"]
+        by_code = {"groom": {"run": lambda *args: {}, "limit": lambda item, cfg: 60,
+                             "validate": lambda result, item: [],
+                             "next": lambda item, result: "decide"}}
+        paid = [0, 0, 0, 0]
+        for day in range(28):
+            at = NOW + timedelta(days=day)
+            self.trouble(now=at)
+            item = self.groomed(day)
+            if day == 16:                               # a Wednesday, the week's look given up
+                with core.write_lock(self.path):
+                    note.ask(self.path, self.cfg, store.load_state(self.path), at)
+            before = len(self.specs)
+            for n in range(6):
+                self.tick(at + timedelta(minutes=10 * n), stages=by_code)
+            paid[day // 7] += len(self.specs) - before
+            row = next(i for i in core.load(self.path)["items"] if i["id"] == item)
+            self.assertEqual(row["factory"]["stage"], "decide", day)
+        self.assertEqual(paid, [most, most, 2 * most, most])
+        self.assertEqual(self.written(), [])
+
+    def test_the_tries_are_counted_across_the_days(self):
+        late = datetime(2026, 12, 28, 23, 55, tzinfo=timezone.utc)      # the engine's day ends
+        self.store_record()
+        self.trouble(now=late)
+        self.answer = {"text": "no list"}
+        for n in range(8):
+            self.tick(late + timedelta(minutes=10 * n))
+        self.assertEqual(len(self.specs), self.cfg["maxAttempts"])
+        self.assertEqual(self.stored()["week"], "2026-12-28")
+        self.assertIsNotNone(self.stored()["gaveUp"])
+
+    def test_giving_up_twice_is_giving_up_once(self):
+        self.store_record(asked=store.iso(NOW))
+        for _ in range(2):
+            note._give_up(self.path, self.cfg, NOW)
+        stored = self.stored()
+        self.assertEqual((stored["week"], stored["asked"], stored["gaveUp"]),
+                         ("2026-12-28", None, store.iso(NOW)))
+
+    def test_a_request_older_than_a_week_is_dropped_at_the_next_look(self):
+        self.store_record(asked=store.iso(NOW - timedelta(days=20)))
+        self.assertEqual(self.tick()["outcome"], "idle")
+        self.assertEqual((self.stored()["asked"], self.stored()["note"], self.written()),
+                         (None, None, []))
+
+    def test_a_failed_run_is_tried_again_and_given_up_until_the_next_monday(self):
         self.store_record()
         self.trouble()
         self.answer = {"text": "no list"}
@@ -992,10 +1169,17 @@ class LookTest(Project):
             result = self.tick(NOW + timedelta(minutes=10 * n))
             self.assertEqual(result["result"], "invalid-result")
         self.assertEqual(self.inputs[1]["previousProblem"], "suggestions: must be a list")
-        self.assertEqual(self.tick(NOW + timedelta(hours=2))["outcome"], "idle")
-        self.assertIsNone(self.stored()["note"])
+        gave_up = store.iso(NOW + timedelta(minutes=10 * (self.cfg["maxAttempts"] - 1)))
+        stored = self.stored()
+        self.assertEqual((stored["note"], stored["week"], stored["gaveUp"], stored["looked"]),
+                         (None, "2026-12-28", gave_up, None))
         self.answer = {"suggestions": []}
-        self.assertEqual(self.tick(NOW + timedelta(days=1))["result"], "ok")
+        for later in (timedelta(hours=2), timedelta(days=1), timedelta(days=6)):
+            self.assertEqual(self.tick(NOW + later)["outcome"], "idle")
+        self.assertEqual(len(self.specs), self.cfg["maxAttempts"])
+        self.trouble(now=local(2027, 1, 4, 6))
+        self.assertEqual(self.tick(local(2027, 1, 4, 6))["result"], "ok")
+        self.assertIsNone(self.stored()["gaveUp"])
 
     def test_a_stop_or_a_file_that_cannot_be_written_holds_nothing_up(self):
         self.store_record()
@@ -1024,6 +1208,12 @@ class LookTest(Project):
         self.assertEqual((entry["outcome"], entry["attempts"]),
                          ("gave-up", self.cfg["maxAttempts"]))
         self.assertIn("cannot be opened", entry["error"])
+        [said] = [e for e in events.recent(self.path, 50) if e["type"] == "job-gave-up"]
+        self.assertIn("gaveUp raised: BacklogError", said["error"])
+        # Nothing could be recorded, so the free look is tried again the next day.
+        self.tick(NOW + timedelta(days=1))
+        entry = store.load_state(self.path)["daily"]["note"]
+        self.assertEqual((entry["outcome"], entry["attempts"]), (None, 1))
 
     def test_a_folder_in_the_files_place_costs_no_run(self):
         store.ensure_dir(self.path)
@@ -1296,14 +1486,50 @@ class ShownTest(Written):
         self.assertEqual(shown["says"], [asks.NOTE["looked"].format(day="1 February 2027")])
         self.assertEqual(shown["note"]["at"], self.at)
 
-    def test_given_up_for_today(self):
-        state = store.load_state(self.path)
-        state["daily"] = {"day": store.iso(NOW)[:10], "selected": True,
-                          "note": {"outcome": "gave-up", "attempts": 3, "error": "x"}}
-        store.save_state(self.path, state)
+    def test_given_up_for_the_week(self):
+        monday = local(2027, 1, 4, 9)
+        self.trouble(now=monday)
+        self.answer = {"text": "no list"}
+        for n in range(self.cfg["maxAttempts"]):
+            self.tick(monday + timedelta(minutes=10 * n))
+        for later in (timedelta(hours=1), timedelta(days=1), timedelta(days=6)):
+            shown = self.shown(now=monday + later)
+            self.assertEqual((shown["says"], shown["asked"], shown["canAsk"]),
+                             ([asks.NOTE["gave-up"]], None, True))
+        self.assertEqual(self.shown(now=monday + timedelta(days=7))["says"], [])   # due again
+        soon = monday + timedelta(hours=1)
+        with core.write_lock(self.path):
+            result = note.ask(self.path, self.cfg, store.load_state(self.path), soon)
+        said = asks.NOTE["asked, used up"]
+        self.assertEqual((result["summary"], self.stored()["asked"]), (said, store.iso(soon)))
+        shown = self.shown(now=soon)
+        self.assertEqual((shown["says"], shown["asked"], shown["canAsk"]), ([said], said, False))
+        self.assertEqual(self.tick(soon)["outcome"], "idle")
+        # From the next day of the engine the request is tried, and may fail again.
+        self.assertEqual(self.shown(now=monday + timedelta(days=1))["says"], [asks.NOTE["asked"]])
+        self.answer = {"suggestions": []}
+        self.assertEqual(self.tick(monday + timedelta(days=1))["result"], "ok")
+        self.assertEqual(self.shown(now=monday + timedelta(days=1))["says"], [])
+
+    def test_a_file_that_opens_again_the_same_day_promises_no_note_at_once(self):
+        os.remove(store.note_path(self.path))
+        state = {"daily": {"day": store.iso(NOW)[:10], "note": {"outcome": "gave-up"}}}
+        shown = note.shown(self.path, self.cfg, core.load(self.path), state, NOW)
+        self.assertEqual((shown["says"], shown["canAsk"]), ([asks.NOTE["purpose"]], True))
+
+    def test_a_first_note_that_was_given_up_says_so(self):
+        os.remove(store.note_path(self.path))
+        note._give_up(self.path, self.cfg, NOW)
         self.assertEqual(self.shown()["says"], [asks.NOTE["gave-up"]])
-        self.assertFalse(self.shown()["canAsk"])
-        self.assertEqual(self.shown(now=NOW + timedelta(days=1))["says"], [])
+
+    def test_a_request_older_than_a_week_is_not_spoken_of_and_can_be_made_again(self):
+        later = NOW + timedelta(days=8)
+        self.store_record(week="2027-01-04", asked=store.iso(NOW), looked=store.iso(NOW))
+        shown = self.shown(now=later)
+        self.assertEqual((shown["asked"], shown["canAsk"]), (None, True))
+        with core.write_lock(self.path):
+            note.ask(self.path, self.cfg, {}, later)
+        self.assertEqual(self.stored()["asked"], store.iso(later))
 
     def test_a_note_with_nothing_in_it_says_why(self):
         record = self.stored()
@@ -1542,6 +1768,19 @@ class ActTest(Written):
             with self.assertRaisesRegex(core.BacklogError, "settled already.*BL-001") as caught:
                 self.dismiss()
             self.assertNotIn("discard that item", str(caught.exception))
+            said = "This was added to the backlog as BL-001, which is closed now."
+            self.assertEqual((self.suggestions()[0]["settled"], self.add()["summary"]),
+                             (said, said))
+
+    def test_half_a_character_in_the_file_costs_nothing(self):
+        record = self.stored()
+        for one in record["note"]["suggestions"]:
+            one.update(keeps="a\ud800", do="b\ud800", items=["BL-002\ud800"])
+            if "name" in one:
+                one.update(name="Pin \ud800x", description="In \ud800it.")
+        store.note_path(self.path).write_text(json.dumps(record))       # as escapes
+        self.add()
+        self.assertEqual(self.items()[0]["name"], "Pin \ufffdx")
 
 
 if __name__ == "__main__":

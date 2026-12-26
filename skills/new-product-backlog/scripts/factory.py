@@ -203,8 +203,9 @@ A handler is a dict of three callables and some optional keys:
               budget checks (it settles items under a hold or in a blackout
               window), but never while the factory is switched off or
               stopped.
-  "gaveUp":   optional, for a stage only. (item, now) -> None or what next
-              returns, with a stage. Asked when the item's last failed
+  "gaveUp":   optional. (item, now) -> None or what next returns, with a
+              stage. (A job's gaveUp is another thing: factory_jobs.)
+              Asked when the item's last failed
               attempt would park it: the item then goes to that stage with
               those records, the failure is logged as any other, and
               nothing is parked. None, a raise or a bad answer ("parked"
@@ -753,7 +754,7 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
     (the handlers were chosen from the first) and add a way to fail mid
     choice, and the stop is there for anything that must not wait."""
     now = clock()
-    _recover(path, cfg, state, now)
+    _recover(path, cfg, state, now, handlers[1])
     _upkeep(path, cfg, state, now)
     _write_pending_reading(path, state, now)    # before the checks that read the meter
     now = clock()                       # recovery and upkeep can take a while
@@ -1090,11 +1091,11 @@ def _next_job(path, cfg, state, now, jobs, apart):
         try:                        # copies: a job is foreign code
             reason = job["due"](cfg, copy.deepcopy(data), copy.deepcopy(state), now, path)
         except Exception as e:
-            _job_failed(path, cfg, state, name, f"due raised: {type(e).__name__}: {e}", now)
+            _job_failed(path, cfg, state, name, job, f"due raised: {type(e).__name__}: {e}", now)
             continue
         if reason is not None:
             if not (isinstance(reason, str) and reason.strip()):
-                _job_failed(path, cfg, state, name, "due must return None or a reason", now)
+                _job_failed(path, cfg, state, name, job, "due must return None or a reason", now)
             elif not apart:
                 factory_jobs.skipped(path, state, name, reason, now)
             continue
@@ -1110,7 +1111,7 @@ def _next_job(path, cfg, state, now, jobs, apart):
         result_path = store.runs_dir(path) / run_id / "result.json"
         spec, why = _checked_spec(lambda: job["spec"](cfg, result_path), job)
         if why is not None:
-            _job_failed(path, cfg, state, name, why, now)
+            _job_failed(path, cfg, state, name, job, why, now)
             continue
         spec.setdefault("cwd", str(_project_root(path)))
         spec["resultPath"] = str(result_path)
@@ -1119,9 +1120,11 @@ def _next_job(path, cfg, state, now, jobs, apart):
     return None
 
 
-def _job_failed(path, cfg, state, name, error, now) -> None:
-    """One failed attempt of job `name` today, and the event if it gives up."""
-    gave_up = factory_jobs.failed(cfg, state, name, error, now)
+def _job_failed(path, cfg, state, name, job, error, now) -> None:
+    """One failed attempt of `job` (`name`) today, and the event if it gives
+    up. Called with no lock held (factory_jobs, "gaveUp")."""
+    gave_up = factory_jobs.give_up(path, cfg, job,
+                                   factory_jobs.failed(cfg, state, name, error, now), now)
     if gave_up is not None:
         events.append(path, gave_up[0], now=now, **gave_up[1])
 
@@ -1686,7 +1689,7 @@ def _begin(path, cfg, state, clock, work, now):
                         shutil.rmtree(folder, ignore_errors=True)
         if why is not None:
             if is_job:
-                _job_failed(path, cfg, state, work["stage"], why, now)
+                _job_failed(path, cfg, state, work["stage"], work["handler"], why, now)
             else:
                 _item_failed(path, cfg, work["stage"], work["item"], why, now, state)
             return None, {"outcome": "idle"}
@@ -2593,12 +2596,13 @@ def _kill_run(run, now: datetime) -> bool:
     return True
 
 
-def _recover(path, cfg, state, now) -> None:
+def _recover(path, cfg, state, now, jobs) -> None:
     """A run still recorded while a new tick holds the lock was left by a tick
     that died. End it and say so. An item's run is a failed attempt of the
     item; a job's (state["run"]["job"]) one failed attempt of the job today,
     unless it started on an earlier UTC day, or a heartbeat had marked it
-    interrupted: then nothing is counted."""
+    interrupted: then nothing is counted. `jobs` holds what is switched on:
+    a job that is not is told nothing when it gives up."""
     run = state.get("run")
     if not run:
         state["run"] = None
@@ -2634,6 +2638,7 @@ def _recover(path, cfg, state, now) -> None:
         # A run from an earlier UTC day is not today's attempt: dropped,
         # with the run-abandoned event above.
         gave_up = factory_jobs.failed(cfg, state, job, "the launcher died during the run", now)
+        gave_up = factory_jobs.give_up(path, cfg, jobs.get(job), gave_up, now)
     state["run"] = None
     store.save_state(path, state)
     _announce(path, note, item, stage, now, state)

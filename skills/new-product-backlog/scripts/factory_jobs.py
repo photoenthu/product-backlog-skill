@@ -43,6 +43,16 @@ A job is a dict:
               and the job has succeeded for now with no run. The engine holds
               no lock here: a shortcut that writes takes core.write_lock
               itself, once. One that raises is a failed attempt of the job.
+  "gaveUp":   optional. (backlog_path, cfg, now) -> None
+              Called when the job has used up its tries for the day, wherever
+              job-gave-up comes from: a run, a shortcut, a due, a spec or an
+              input that failed, or a run whose tick died. It is for a job
+              that must remember it for longer than the day. Called before the
+              tick's state is saved, with no lock held: one that writes takes
+              core.write_lock itself, once. It must be safe to call twice,
+              because a tick can die before that save. What it raises is said
+              at the end of the job-gave-up event's error and changes nothing
+              else.
   "apart":    optional, True: a job the day's work never waits for.
               - day_settled leaves it out, so the selection never waits.
               - It is asked after the ordinary jobs and the selection, before
@@ -152,6 +162,22 @@ def failed(cfg: dict, state: dict, name: str, error: str, now):
     return None
 
 
+def give_up(path, cfg: dict, job, event, now):
+    """`event`, what `failed` returned, after `job` was told that it gave up
+    (its "gaveUp"): the event with what that raised added to its error. None
+    stays None, and a job without the key is told nothing. The caller holds
+    no lock."""
+    if event is None or not (isinstance(job, dict) and "gaveUp" in job):
+        return event
+    try:                            # a copy: a job is foreign code
+        job["gaveUp"](path, copy.deepcopy(cfg), now)
+    except Exception as e:
+        type_, fields = event
+        raised = _cap(f"{type(e).__name__}: {e}")
+        return type_, dict(fields, error=f"{fields['error']}; gaveUp raised: {raised}")
+    return event
+
+
 def day_settled(cfg: dict, state: dict, jobs: dict | None = None) -> bool:
     """True when every job that is not off has an outcome today: it
     succeeded, was not needed, or gave up. True when no job is on. A job
@@ -192,7 +218,8 @@ def settle(path, cfg: dict, state: dict, work: dict, outcome, error, result, now
             record.update(outcome="ok", error=None)
             state.update(updates)
             return "ok", None, (found, line)
-    gave_up = failed(cfg, state, name, error or outcome, now)
+    gave_up = give_up(path, cfg, work["handler"],
+                      failed(cfg, state, name, error or outcome, now), now)
     return outcome, error, ([gave_up] if gave_up else [], None)
 
 
@@ -217,7 +244,7 @@ def settle_in_code(path, cfg: dict, state: dict, name: str, job: dict, data: dic
         entry(state, name, now).update(outcome="ok", error=None)
         state.update(updates)
         return True, (found, line)
-    gave_up = failed(cfg, state, name, error, now)
+    gave_up = give_up(path, cfg, job, failed(cfg, state, name, error, now), now)
     return True, ([gave_up] if gave_up else [], None)
 
 

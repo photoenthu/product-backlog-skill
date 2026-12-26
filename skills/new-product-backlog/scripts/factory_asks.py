@@ -2208,8 +2208,11 @@ NOTE = {
     "asked": "A new note is written the next time the factory runs.",
     "asked, not running": "You asked for a new note. It is written once the factory is running "
                           "again.",
+    "asked, used up": "You asked for a new note. Today's tries are used up, so it is written "
+                      "tomorrow at the earliest.",
     "asked for": "A new note is asked for.",
-    "gave-up": "The note could not be written today. The factory tries again tomorrow.",
+    "gave-up": "The note could not be written this week. The factory tries again next Monday, or "
+               "sooner if you ask for one.",
     "damaged": "The note's file cannot be read. The next note starts it again, without what you "
                "added or turned down before.",
     "looked": "The factory looked on {day}. Nothing new went wrong twice, so there was nothing "
@@ -2221,6 +2224,7 @@ NOTE = {
     "factory": "About the factory and its settings",
     "as item": "As a backlog item: {name}",
     "added": "This is {item} in the backlog now.",
+    "added, closed": "This was added to the backlog as {item}, which is closed now.",
     "dismissed": "You said this is not worth it. It comes back only when it happens at least {n} "
                  "times.",
     "origin": "From the factory's weekly note of {day}. {line}",

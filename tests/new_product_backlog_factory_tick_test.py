@@ -5746,6 +5746,80 @@ class JobApartTest(Engine):
         self.assertEqual(factory._held_key(None, "weekly"), "job:weekly")
 
 
+class JobGaveUpTest(Engine):
+    """A job's own word when it used up its tries (factory_jobs, "gaveUp")."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_modes(prioritize="off", groom="off")
+        self.told = []
+
+    def gave_up(self, path, cfg, now):
+        with core.write_lock(path):             # the engine holds no lock here
+            stored = store.load_state(path).get("daily") or {}
+        self.told.append((path, cfg["maxAttempts"], now,
+                          (stored.get("weekly") or {}).get("outcome")))
+
+    def fail(self, runner=None, **job):
+        """Tick a job until it has given up, and once more."""
+        jobs = {"weekly": apart_job(gaveUp=self.gave_up, **job)}
+        for n in range(3):
+            self.tick(runner or self.runner(bad()), jobs=jobs, now=NOW + timedelta(minutes=10 * n))
+        self.assertEqual(self.daily("weekly")["outcome"], "gave-up")
+
+    def assert_told_once(self):
+        """Once, at the second failure, before the state on the disk says so."""
+        self.assertEqual(self.told, [(self.path, 2, NOW + timedelta(minutes=10), None)])
+        self.assertEqual(len(self.of_type("job-gave-up")), 1)
+
+    def test_after_the_last_failed_run(self):
+        self.fail()
+        self.assert_told_once()
+        self.assertEqual(len(self.specs), 2)
+
+    def test_after_a_shortcut_an_input_or_a_question_that_failed(self):
+        def raises(*args):
+            raise ValueError("no")
+        for job in ({"shortcut": raises}, {"input": raises}, {"due": raises},
+                    {"due": lambda *args: ""}):
+            with self.subTest(job=sorted(job)):
+                self.told, state = [], self.state()
+                state["daily"] = None
+                store.save_state(self.path, state)
+                events.log_path(self.path, NOW).unlink(missing_ok=True)
+                self.fail(**job)
+                self.assert_told_once()
+        self.assertEqual(self.specs, [])
+
+    def test_after_a_run_whose_tick_died(self):
+        jobs = {"weekly": apart_job(gaveUp=self.gave_up)}
+        self.tick(self.runner(bad()), jobs=jobs)
+
+        def died(spec, on_start, on_heartbeat):
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick(self.runner(during=died), jobs=jobs, now=NOW + timedelta(minutes=5))
+        self.assertEqual(self.told, [])
+        self.tick(jobs=jobs, now=NOW + timedelta(minutes=10))
+        self.assert_told_once()
+
+    def test_what_it_raises_changes_nothing_else(self):
+        def raises(path, cfg, now):
+            raise core.BacklogError("the file cannot be opened")
+        self.set_modes(groom="on")
+        self.add("B")
+        jobs = {"weekly": apart_job(gaveUp=raises, shortcut=lambda *args: [])}
+        for n in range(2):
+            result = self.tick(self.writes(), stages={"groom": handler()}, jobs=jobs,
+                               now=NOW + timedelta(minutes=10 * n))
+            self.assertEqual((result["outcome"], result["stage"]), ("ran", "groom"))
+        self.assertEqual(self.daily("weekly"), {"outcome": "gave-up", "attempts": 2,
+                                                "error": "shortcut must return an object"})
+        [said] = self.of_type("job-gave-up")
+        self.assertEqual(said["error"], "shortcut must return an object; gaveUp raised: "
+                                        "BacklogError: the file cannot be opened")
+
+
 class TelegramReadTest(Project):
     """With notify.telegram on, a tick reads Telegram (again while a read
     handled a full batch, at most factory.TICK_READS_MAX times) and a run's

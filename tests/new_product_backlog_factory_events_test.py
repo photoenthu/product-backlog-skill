@@ -402,6 +402,26 @@ class SpanTest(_Project):
         got = events.span(self.path, utc(2026, 12, 1), utc(2026, 12, 3))
         self.assertEqual(len(got), 2)
 
+    def test_the_compressed_months_too_when_asked_for(self):
+        for month in (9, 10, 11, 12):
+            finished(self.path, utc(2026, month, 5))
+        events.upkeep(self.path, 2, 12, now=utc(2026, 12, 6))
+        start, end = utc(2026, 9, 20), utc(2026, 12, 31)
+        self.assertEqual([e["ts"][:7] for e in events.span(self.path, start, end)],
+                         ["2026-11", "2026-12"])
+        # October is there twice: what an interrupted upkeep left, and one late event.
+        finished(self.path, utc(2026, 10, 5))
+        finished(self.path, utc(2026, 10, 7))
+        got = events.span(self.path, start, end, packed=True)
+        self.assertEqual(sorted(e["ts"][:10] for e in got),
+                         ["2026-10-05", "2026-10-07", "2026-11-05", "2026-12-05"])
+
+    def test_a_compressed_month_that_cannot_be_read_costs_only_itself(self):
+        finished(self.path, utc(2026, 12, 5))
+        (self.dir / "events-2026-11.jsonl.gz").write_bytes(b"no gzip")
+        got = events.span(self.path, utc(2026, 11, 1), utc(2026, 12, 31), packed=True)
+        self.assertEqual(len(got), 1)
+
     def test_no_log_gives_nothing(self):
         self.assertEqual(events.span(self.path, utc(2026, 12, 1), utc(2026, 12, 3)), [])
 
