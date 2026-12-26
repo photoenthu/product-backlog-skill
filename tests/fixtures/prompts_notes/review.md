@@ -356,7 +356,7 @@ least one `blocker` or one entry in `unfinished`; `pass` must carry no `blocker`
 criterion `not-met` and nothing in `unfinished`. A result
 that fails a check is thrown away.
 
-`screens` and `offDrawing` are optional only where you are not asked for them: with
-`asksScreens` true `screens` is required, and with a `wireframe` `offDrawing` is, even as an
-empty list. A `real` entry of `offDrawing` is enough to carry `changes`, and `pass` must
-carry none.
+`screens` and `offDrawing` are not read where you are not asked for them: leave them out
+there. With `asksScreens` true `screens` is required, and with a `wireframe` `offDrawing` is,
+even as an empty list. A `real` entry of `offDrawing` is enough to carry `changes`, and
+`pass` must carry none.

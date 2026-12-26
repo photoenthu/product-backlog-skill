@@ -72,7 +72,8 @@ and decides the next stage.
             be left out or empty; `screens` (what the change does to
             screens) is required while the project uses drawings, and
             `offDrawing` (how it differs from the drawing the operator
-            approved) when the item has one, both as prepare found it;
+            approved) when the item has one, both as prepare found it, and
+            neither is read where it was not asked for;
   next      (inside the write lock: no git, no slow work) the reviewed
             record, with the model the run used, what it was not shown
             (`withheld`), `notPlain` and `offDrawing` when they have
@@ -240,11 +241,9 @@ NOT_PLAIN_REQUIRED = ("notPlain: is required, because the change edits an instru
 NOT_PLAIN_REFUSED = "notPlain: must be left out or empty: the change edits no instruction file"
 SCREENS_REQUIRED = ("screens: is required: none, small or new, for what the finished change does "
                     "to screens")
-SCREENS_REFUSED = "screens: must be left out: this project does not use drawings"
 OFF_KEYS = ("what", "why", "real")
 OFF_REQUIRED = ("offDrawing: is required, because the item has an approved drawing: an empty list "
                 "says the change matches it")
-OFF_REFUSED = "offDrawing: must be left out or empty: the item has no approved drawing"
 
 
 # ------------------------------------------------------------------- the row ----
@@ -1093,12 +1092,15 @@ def review_validate(result, item, ctx) -> list:
     question code cannot answer, so the review may not skip it.
 
     `screens` and `offDrawing` follow the same facts. While the project uses
-    drawings (asksScreens) `screens` is required, one of core.SCREEN_CHANGES,
-    and refused otherwise. With an approved drawing (drawn) `offDrawing` is
-    required, a list of at most core.OFF_DRAWING_MAX entries
-    (_off_drawing_problems), and an empty one says the change matches the
-    drawing; with none it must be left out or empty. An entry that is `real`
-    carries a `changes` by itself, and a `pass` beside one is refused.
+    drawings (asksScreens) `screens` is required, one of core.SCREEN_CHANGES.
+    With an approved drawing (drawn) `offDrawing` is required, a list of at
+    most core.OFF_DRAWING_MAX entries (_off_drawing_problems), and an empty
+    one says the change matches the drawing. An entry that is `real` carries
+    a `changes` by itself, and a `pass` beside one is refused. A field the
+    run was not asked for is not read, whatever it holds: it is no problem
+    here and review_next keeps nothing of it. Why: the prompt names both
+    fields to every review, and a paid review must not be lost over an
+    answer to a question nobody asked.
 
     `ask` is a field of the result and nothing in it is a problem, whatever
     its shape: review_next keeps what is well formed (factory_asks.kept).
@@ -1160,15 +1162,10 @@ def review_validate(result, item, ctx) -> list:
     if facts.get("asksScreens") is True:
         if result.get("screens") not in core.SCREEN_CHANGES:
             problems.append(SCREENS_REQUIRED)
-    elif "screens" in result:
-        problems.append(SCREENS_REFUSED)
     drawn, real = facts.get("drawn") is True, 0
-    if not drawn:
-        if result.get("offDrawing", []) != []:
-            problems.append(OFF_REFUSED)
-    elif "offDrawing" not in result:
+    if drawn and "offDrawing" not in result:
         problems.append(OFF_REQUIRED)
-    else:
+    elif drawn:
         listed = result["offDrawing"]
         if not (isinstance(listed, list) and len(listed) <= core.OFF_DRAWING_MAX):
             problems.append(f"offDrawing: must be a list of at most {core.OFF_DRAWING_MAX}")
@@ -1269,10 +1266,12 @@ def review_next(item, result, ctx) -> dict:
     everything, `unfinished`, `notPlain` (each file normalised) and
     `offDrawing` when the result has any, `screens` when it is `small` or
     `new`, and `undrawn` for a new screen of an item with no approved
-    drawing; the `reviewed` event comes first, with "unfinished", "notPlain"
-    and "offDrawing" (how many), "withheld" (how many reasons), "screens",
-    "undrawn" and, for a pass, "escalated": a person merges it
-    (person_merges). A `changes` sends the findings, what is unfinished, the
+    drawing. `screens` and `undrawn` are kept only when the facts say the run
+    was asked about screens, `offDrawing` only when they say there was an
+    approved drawing: an answer nobody asked for is not read. The `reviewed`
+    event comes first, with "unfinished", "notPlain" and "offDrawing" (how
+    many), "withheld" (how many reasons), "screens", "undrawn" and, for a
+    pass, "escalated": a person merges it (person_merges). A `changes` sends the findings, what is unfinished, the
     lines that are not plain and the real differences from the drawing back
     to the build as evidence. A `pass` and an `escalate` also keep what is
     well formed of the result's `ask`, as record["ask"], and the event says
@@ -1302,13 +1301,15 @@ def review_next(item, result, ctx) -> dict:
                  for e in result.get("notPlain") or []]
     if not_plain:
         record["notPlain"] = not_plain
-    off = [{key: entry[key] for key in OFF_KEYS} for entry in result.get("offDrawing") or []]
-    screens = result.get("screens")
+    drawn = facts.get("drawn") is True
+    off = [{key: entry[key] for key in OFF_KEYS}
+           for entry in (result["offDrawing"] if drawn else [])]
+    screens = result.get("screens") if facts.get("asksScreens") is True else None
     if screens in ("small", "new"):
         record["screens"] = screens
     if off:
         record["offDrawing"] = off
-    if screens == "new" and facts.get("drawn") is not True:
+    if screens == "new" and not drawn:
         record["undrawn"] = True
     said = {"run": run, "verdict": result["verdict"],
             "blockers": sum(1 for f in findings if f["severity"] == "blocker")}

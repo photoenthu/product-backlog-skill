@@ -1930,7 +1930,9 @@ and oversight (the auditor).
   `report`: a drawing nobody waits for would be paid for and never looked at.
 - **The review compares by what its prepare wrote** (the facts' `asksScreens` and `drawn`),
   never by the config of the moment. `screens` is required while the project uses drawings,
-  `offDrawing` when an approved drawing was there, and each is refused otherwise. An entry
+  `offDrawing` when an approved drawing was there, and each is not read otherwise: whatever it
+  holds, it fails no review and nothing of it is kept. Why: the prompt names both to every
+  review, and a paid one must not be lost over an answer nobody asked for. An entry
   names what is missing or different, and what was added: a whole screen the drawing does not
   show is `real`. A `real` entry refuses a `pass` and goes back as evidence. Any entry, and
   `undrawn`, makes the merge a person's, with the stored reason `escalated` (its words in

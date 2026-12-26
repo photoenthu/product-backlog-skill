@@ -425,7 +425,8 @@ class PromptTest(unittest.TestCase):
                       "or `escalate`, never `pass`", "In doubt between `small` and `new`, say "
                       "`new`", "a decision, an assumption, the drawing, the operator's notes, "
                       "the build's summary",
-                      "with `asksScreens` true `screens` is required, and with a `wireframe` "
+                      "are not read where you are not asked for them: leave them out there. "
+                      "With `asksScreens` true `screens` is required, and with a `wireframe` "
                       "`offDrawing` is, even as an empty list",
                       "something the change adds that the drawing does not show: a screen, a "
                       "part or an action",
@@ -2434,9 +2435,14 @@ class UndrawnTest(Drawn):
         self.assertFalse(review.person_merges(small))
 
     def test_there_is_nothing_to_differ_from(self):
-        self.assertEqual(self.problems(passed(screens="new", offDrawing=[])), [])
-        self.assertEqual(self.problems(passed(screens="new", offDrawing=[OFF])),
-                         [review.OFF_REFUSED])
+        # Nobody asked for the list, so it is not read, whatever it holds.
+        plain = self.answer(passed(screens="small"))
+        for value in ([], [OFF], [GONE], [dict(OFF, what=7)], "x", None, 7):
+            with self.subTest(value=repr(value)[:40]):
+                result = passed(screens="small", offDrawing=value)
+                self.assertEqual(self.problems(result), [])
+                self.assertEqual(self.answer(result), plain)
+        self.assertNotIn("offDrawing", plain["factory"]["reviewed"])
 
 
 class DrawingsOffTest(Project):
@@ -2445,19 +2451,46 @@ class DrawingsOffTest(Project):
         self.prepare()
         ctx = self.ctx()
         self.assertEqual(review.review_validate(passed(), self.item(), ctx), [])
-        self.assertEqual(review.review_validate(passed(screens="none"), self.item(), ctx),
-                         [review.SCREENS_REFUSED])
         given = review.review_input(self.item(), self.cfg, core.load(self.backlog), ctx)
         self.assertEqual((given["wireframe"], given["asksScreens"], given["operatorNotes"]),
                          (None, False, []))
+
+    def test_an_answer_about_screens_nobody_asked_for_is_not_read(self):
+        # A paid review is never lost over it, and nothing of it is kept: it
+        # would make the pull request a person's in a project with no drawings.
+        self.make_branch()
+        self.prepare()
+        plain = review.review_next(self.item(), passed(), self.ctx())
+        self.assertEqual({"screens", "undrawn", "offDrawing"}
+                         & (set(plain["factory"]["reviewed"]) | set(plain["events"][0][1])), set())
+        self.assertFalse(review.person_merges(plain["factory"]["reviewed"]))
+        for value in ("none", "small", "new", "big", 7, None, ["new"], {"a": 1}):
+            for off in ({}, {"offDrawing": [OFF, GONE]}):
+                with self.subTest(value=value, off=bool(off)):
+                    result = passed(screens=value, **copy.deepcopy(off))
+                    self.assertEqual(
+                        review.review_validate(result, self.item(), self.ctx()), [])
+                    got = review.review_next(self.item(), result, self.ctx())
+                    self.assertEqual(got, plain)
+                    self.assertLess(self.version_with(got), core.WIREFRAME_SCHEMA_VERSION)
+
+    def version_with(self, got):
+        """The schema version the file needs once the row holds this answer."""
+        backlog = core.load(self.backlog)
+        core.set_factory(backlog, "BL-001", dict(self.item()["factory"], stage=got["stage"],
+                                                 **got["factory"]))
+        return backlog["schemaVersion"]
 
     def test_a_drawing_approved_before_the_switch_went_off_is_still_compared_with(self):
         self.make_branch(wireframe=copy.deepcopy(APPROVED))
         self.prepare()
         self.assertEqual(review.review_validate(passed(), self.item(), self.ctx()),
                          [review.OFF_REQUIRED])
-        self.assertEqual(review.review_validate(passed(offDrawing=[OFF]), self.item(),
-                                                self.ctx()), [])
+        result = passed(screens="new", offDrawing=[OFF])
+        self.assertEqual(review.review_validate(result, self.item(), self.ctx()), [])
+        record = review.review_next(self.item(), result, self.ctx())["factory"]["reviewed"]
+        self.assertEqual(record["offDrawing"], [OFF])
+        self.assertNotIn("screens", record)
 
     def test_facts_of_an_older_release_read_as_off(self):
         self.make_branch()
