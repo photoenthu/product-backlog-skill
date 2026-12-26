@@ -1071,8 +1071,7 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assert_owned(mark, "after the accept")
 
         # The first drawing. It waits, whatever the ticks do. (This item had no
-        # questions, so nothing would move it anyway: the decisions tests hold
-        # the rule for one that had.)
+        # questions, so nothing would move it anyway: the next walk's had one.)
         self.assertEqual(self.exec_tick(now, "after the drawing")["result"], "ok")
         self.assertEqual((self.drawings[0]["previous"], self.drawings[0]["notes"]), (None, []))
         for _ in range(2):
@@ -1178,6 +1177,95 @@ class FullDayIsolationTest(unittest.TestCase):
         subjects = self.git("log", "--format=%s", f"{day_start}..HEAD")
         self.assertIn("drawing", subjects)
         self.assertNotIn("wireframe", subjects)
+        self.assert_owned(day_start, "over the whole walk")
+
+    @requires_sandbox
+    def test_an_item_with_a_question_and_a_new_screen_waits_for_both(self):
+        """The fifth walk: the question is answered and the item is drawn. The
+        operator has confirmed the item by answering, so only the drawing holds
+        it at decide. An answer changed there has it drawn again, from the new
+        answer, and the build starts at the approval and not before."""
+        day_start = self.git("rev-parse", "HEAD").strip()
+        cfg = store.load_config(self.path)
+        cfg["stages"]["wireframe"]["mode"] = "on"
+        cfg["stages"]["build"]["mode"] = "on"
+        cfg["stages"]["verify"]["commands"] = [{"name": "chart", "run": "test -f src/chart.py",
+                                                "timeoutSeconds": 60}]
+        store.save_config(self.path, cfg)
+        self.triage = dict(TRIAGE, screens="new")       # one score is 1: it has questions
+        ask = mock.patch.dict(RESULTS, {
+            id(questions.QUESTIONS_SCHEMA): {"entries": [entry(1)]},
+            id(questions.SCREEN_SCHEMA): {"verdicts": SCREEN["verdicts"][:1]}})
+        ask.start()
+        self.addCleanup(ask.stop)
+        now = DAY
+
+        def ticks_until(what, reached):
+            nonlocal now
+            for _ in range(8):
+                self.exec_tick(now, what)
+                now += timedelta(minutes=10)
+                if reached():
+                    return
+            self.fail(f"never reached: {what}, at {self.stage_of('BL-002')}")
+
+        def waits(round_, what):
+            """The drawing waits at decide through three ticks, and no run starts."""
+            nonlocal now
+            before = len(self.runs)
+            for _ in range(3):
+                self.exec_tick(now, what)
+                now += timedelta(minutes=10)
+                row = self.row("BL-002")
+                self.assertEqual((row["stage"], row["wireframe"]["round"]), ("decide", round_),
+                                 what)
+            self.assertEqual(len(self.runs), before, what)
+            self.assertTrue(row["confirmedAt"])         # nothing but the drawing holds it
+            shown, status = self.entry("BL-002", now)
+            self.assertEqual((shown["drawingAsk"]["state"], status["drawings"]["waiting"]),
+                             ("waits", 1))
+            return row
+
+        # Triage's card, then the question: nothing is drawn before the answer.
+        ticks_until("before the triage card", lambda: self.stage_of("BL-002") == "decide")
+        self.assertEqual(self.accept_by_server("BL-002")["stage"], "questions")
+        ticks_until("before the question", lambda: self.stage_of("BL-002") == "decide")
+        self.assertEqual([d["id"] for d in decisions.open_ones(self.row("BL-002"))], ["Q1"])
+        self.assertEqual(self.drawings, [])
+        self.answer_by_server("BL-002", "Q1", "b")
+        self.assertEqual(self.stage_of("BL-002"), "wireframe")
+
+        # Drawn from the answer. The drawing waits.
+        ticks_until("before the drawing", lambda: self.stage_of("BL-002") == "decide")
+        self.assertEqual([d["answer"] for d in self.drawings[0]["decisions"]],
+                         ["Way 1b. The build does b."])
+        self.assertIsNone(self.drawings[0]["previous"])
+        waits(1, "while the first drawing waits")
+
+        # Another answer: that drawing no longer counts, and it is drawn again.
+        mark = self.git("rev-parse", "HEAD").strip()
+        self.answer_by_cli("BL-002", "Q1", "a")
+        self.assertEqual(self.stage_of("BL-002"), "wireframe")
+        self.assert_owned(mark, "after the changed answer")
+        ticks_until("before the second drawing", lambda: self.stage_of("BL-002") == "decide")
+        self.assertEqual([d["answer"] for d in self.drawings[1]["decisions"]],
+                         ["Way 1a. The build does a."])
+        self.assertEqual(self.drawings[1]["previous"], DRAWING)
+        row = waits(2, "while the second drawing waits")
+        self.assertIsNone(self.build_saw)
+
+        # The approval, and only that, starts the build.
+        settled = self.post("/api/factory/drawing", {
+            "id": "BL-002", "since": row["stageSince"], "action": "approve"})
+        self.assertEqual(settled["stage"], "build")
+        self.assertEqual(self.exec_tick(now, "after the build")["result"], "ok")
+        self.assertEqual(self.stage_of("BL-002"), "verify")
+        self.assertEqual(self.build_saw["wireframe"], DRAWING)
+        self.assertEqual([d["answer"] for d in self.build_saw["decisions"]],
+                         ["Way 1a. The build does a."])
+        kinds = [e["type"] for e in events.recent(self.path, 200)]
+        self.assertEqual([kinds.count(k) for k in ("wireframe-drawn", "wireframe-dropped",
+                                                   "wireframe-approved")], [2, 1, 1])
         self.assert_owned(day_start, "over the whole walk")
 
 
