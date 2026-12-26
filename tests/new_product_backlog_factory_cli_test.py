@@ -1055,13 +1055,14 @@ class FactoryDrawingCliTest(_Decisions):
         a = self.put([], wireframe=WIREFRAME, name="Reset a password")
         text = self.ok("drawing", a)
         for words in (f"{a}  Reset a password", "  Password reset: one new screen",
-                      "  1. Reset password (New screen)", "      Main part",
+                      "  1. Reset password (New screen)",
                       "        Email [________]   [ Send link ]",
                       "  If you approve it: The build starts from this drawing.",
                       f"  Approve: factory drawing {self.path} {a} --approve --since {SINCE}",
                       f'  Ask for changes: factory drawing {self.path} {a} --change "..." '
                       f"--since {SINCE}"):
             self.assertIn(words + "\n", text + "\n")
+        self.assertNotIn("Main part", text)             # its only area needs no label
 
     def test_status_says_what_waits_and_what_is_switched_off(self):
         self.assertNotIn("drawings:", self.ok("status"))
@@ -1329,6 +1330,21 @@ class FactoryDecisionsCliTest(_Decisions):
             "    Engineering choices (2)",
             self.more(a),
             f'  nothing to ask: run "factory decide <path> {a} --continue"'])
+
+    def test_a_closed_item_does_not_wait_for_continue(self):
+        """It stays at decide until the next tick takes it out, and nothing is
+        asked of the operator about it meanwhile."""
+        for status in ("shipped", "discarded"):
+            with self.subTest(status=status):
+                a = self.put([], assumed=())
+                b = self.put([], assumed=(ASSUMED,))
+                self.assertEqual(self.ok("decisions").count("nothing to ask"), 2)
+                for item_id in (a, b):
+                    self.damage(item_id, lambda row: row.update(status=status))
+                out = self.ok("decisions")
+                self.assertNotIn("nothing to ask", out)
+                self.assertNotIn(a, out)                # it has nothing else to show
+                self.assertIn(b, out)                   # what was assumed on it can be read
 
     def test_full_lists_every_line_with_its_number_its_source_and_its_detail(self):
         a = self.put([a_decision(1, detail=MEANING)],

@@ -1601,6 +1601,10 @@ assert.deepEqual(dxDrawingRows(["top", "left", "main", "right", "bottom", "over"
   .map((r) => [r.kind, r.areas.map((a) => a.place)]),
   [["wide", ["top"]], ["middle", ["left", "main", "right"]], ["wide", ["bottom"]], ["over", ["over"]]]);
 assert.deepEqual(dxDrawingRows([place("main")]).map((r) => r.kind), ["middle"]);
+// The server gives the only area of a screen no title: it stands in the screen's own frame.
+const alone = { place: "main", title: "", rows: [] };
+assert.deepEqual(dxDrawingRows([alone]), [{ kind: "alone", areas: [alone] }]);
+assert.deepEqual(dxDrawingRows([place("over")]).map((r) => r.kind), ["over"]);
 for (const odd of [undefined, null, "x", {}, [null, 5, { place: "main" }]]) {
   assert.deepEqual(dxDrawingRows(odd), [], JSON.stringify(odd));
 }
@@ -1618,6 +1622,16 @@ assert.equal(dxCount({ decide: [drawnToo("closed")] }), 0);
 assert.equal(dxCount({ build: [drawnToo("elsewhere")] }), 0);
 assert.deepEqual(cardsOf({ decide: [drawnToo("waits")] }, DNOW, "on").filter((c) => c.canContinue), []);
 assert.equal(cardsOf({ decide: [drawnToo("approved")] }, DNOW, "on")[0].canContinue, true);
+// A closed item stays on the board until a tick takes it out: it waits for nobody's Continue.
+for (const status of ["shipped", "discarded"]) {
+  const shut = Object.assign({}, waitingOnly, { status });
+  assert.equal(dxCount({ decide: [shut] }), 0, status);
+  assert.deepEqual(cardsOf({ decide: [shut] }, DNOW, "on"), [], status);
+  assert.equal(cardsOf({ decide: [Object.assign({ decisions: [dByCli] }, shut)] }, DNOW, "on")[0].canContinue, false);
+}
+for (const status of ["pending", undefined]) {
+  assert.equal(dxCount({ decide: [Object.assign({}, waitingOnly, { status })] }), 1, status);
+}
 
 /* ---------- dxShareText: the two shares ---------- */
 assert.deepEqual(dxShareText({ recommended: { agreed: 3, total: 4 }, precedent: { agreed: 1, total: 2 } }), [

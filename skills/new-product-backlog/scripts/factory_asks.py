@@ -1337,7 +1337,8 @@ def _drawn_areas(stored, changed) -> tuple:
     """The areas in AREA_TITLES' order, each with its parts in rows, and what
     happens at each drawn part that says so, in the same order. A part with
     `beside` joins the row of the part before it; the first part of an area
-    starts a row whatever it says."""
+    starts a row whatever it says. A main part that stands alone gets no
+    title: there is nothing to tell it apart from."""
     found = _dicts(stored)
     out, actions = [], []
     for place, title in AREA_TITLES:
@@ -1356,6 +1357,8 @@ def _drawn_areas(stored, changed) -> tuple:
                     rows.append([shown])
         if rows:
             out.append({"place": place, "title": title, "rows": rows})
+    if [area["place"] for area in out] == ["main"]:
+        out[0]["title"] = ""
     return out, actions
 
 
@@ -1410,11 +1413,12 @@ def drawing_card(item, state) -> dict:
 
 def drawing_lines(card) -> list:
     """The card of drawing_card as [kind, text] pairs, for the command line:
-    `head`, `says`; per screen `screen`, `reach`, then per area `area` and a
-    `row` for each row of parts, one area under the other, then `sub` with
-    its `item` lines; then why, what else was considered and what the
-    operator asked for; `detail`, the file of each screen that names one; and
-    last `approve` or `note`. Never raises: what has a wrong shape is left
+    `head`, `says`; per screen `screen`, `reach`, then per area `area` (its
+    title, when it has one) and a `row` for each row of parts, one area under
+    the other, then `sub` with its `item` lines; then why, what else was
+    considered and what the operator asked for; `detail`, the file of each
+    screen that names one; and last `approve` or `note`. Never raises: what
+    has a wrong shape is left
     out."""
     if not isinstance(card, dict):
         return []

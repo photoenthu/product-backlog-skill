@@ -553,14 +553,17 @@ def _decide_form(args) -> str:
     return form
 
 
-def _awaits_continue(obj: dict) -> bool:
-    """An item at decide whose questions were screened, with no review card
-    and nothing open: it waits only for the operator's Continue. A drawing
-    that waits is not one of them: it is approved, not continued."""
+def _awaits_continue(item: dict) -> bool:
+    """An open item at decide whose questions were screened, with no review
+    card and no open question: it waits only for the operator's Continue. A
+    drawing that waits is not one of them: it is approved, not continued. Nor
+    is a closed item, which the next tick takes out."""
     import factory_decisions
     import factory_wireframe
+    obj = item["factory"]
     questions = obj.get("questions") if isinstance(obj.get("questions"), dict) else {}
-    return (obj.get("stage") == "decide" and bool(questions.get("screenedAt"))
+    return (item.get("status") not in factory_decisions.CLOSED
+            and obj.get("stage") == "decide" and bool(questions.get("screenedAt"))
             and not obj.get("review") and not factory_decisions.open_ones(obj)
             and not factory_wireframe.drawing_waits(obj))
 
@@ -574,7 +577,7 @@ def _decision_items(data: dict) -> list:
         obj = item.get("factory")
         if not (isinstance(obj, dict) and obj.get("stage") in shown):
             continue
-        if obj.get("decisions") or obj.get("assumptions") or _awaits_continue(obj):
+        if obj.get("decisions") or obj.get("assumptions") or _awaits_continue(item):
             shown[obj["stage"]].append(item)
     return [item for stage in ("decide", "build")
             for item in sorted(shown[stage], key=lambda i: i["factory"].get("stageSince") or "")]
@@ -694,7 +697,7 @@ def _decision_lines(item: dict, cfg: dict, now=None, stopped: bool = False,
             card["user"] or card["engineering"] or any(d["detail"] for d in card["open"])):
         lines.append(f"  Full detail: factory decisions {shlex.quote(str(path))} "
                      f"{_id_typed(item)} --full")
-    if _awaits_continue(obj):
+    if _awaits_continue(item):
         lines.append(f'  nothing to ask: run "factory decide <path> {_id_typed(item)} '
                      '--continue"')
     return lines

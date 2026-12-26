@@ -2397,7 +2397,7 @@ class DrawingCardTest(unittest.TestCase):
         self.assertEqual((screen["title"], screen["tag"]), ("Reset password", "New screen"))
         self.assertEqual(screen["reach"], "How to get there: The link under the sign-in form.")
         [area] = screen["areas"]
-        self.assertEqual(area["title"], "Main part")
+        self.assertEqual((area["place"], area["title"]), ("main", ""))    # the only one
         # `beside` puts a part on the row of the one before it.
         self.assertEqual([[p["label"] for p in row] for row in area["rows"]],
                          [["Reset your password"], ["Email", "Send link"]])
@@ -2444,6 +2444,23 @@ class DrawingCardTest(unittest.TestCase):
         self.assertEqual([a["place"] for a in card["screens"][0]["areas"]],
                          list(core.AREA_PLACES))
         self.assertEqual(card["screens"][0]["areas"][-1]["title"], "Opens on top")
+
+    def test_a_main_part_that_stands_alone_has_no_label(self):
+        """The label tells areas apart, so one area needs none. An area at
+        another place keeps its name: the place says something by itself."""
+        part = {"kind": "text", "label": "x", "new": False}
+        for places, titles in ((("main",), [""]), (("main", "main"), [""]),
+                               (("over",), ["Opens on top"]),
+                               (("top", "main"), ["Top", "Main part"])):
+            with self.subTest(places=places):
+                areas = [{"place": place, "parts": [part]} for place in places]
+                # An area nothing is drawn of does not count as a second one.
+                areas.append({"place": "bottom", "parts": [{"kind": "odd", "label": "y"}]})
+                card = asks.drawing_card(self.item(screens=[
+                    dict(DRAWING["screens"][0], areas=areas)]), "waits")
+                self.assertEqual([a["title"] for a in card["screens"][0]["areas"]], titles)
+                self.assertEqual([text for kind, text in asks.drawing_lines(card)
+                                  if kind == "area"], [t for t in titles if t])
 
     def test_what_stands_where_the_buttons_would(self):
         for state, words in (("open", "Answer the questions on this item first"),
@@ -2541,7 +2558,6 @@ class DrawingCardTest(unittest.TestCase):
             ["says", DRAWING["changes"]],
             ["screen", "1. Reset password (New screen)"],
             ["reach", "How to get there: The link under the sign-in form."],
-            ["area", "Main part"],
             ["row", "Reset your password"],
             ["row", "Email [________]   [ Send link ]"],
             ["sub", "What happens"],
