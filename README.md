@@ -599,7 +599,7 @@ Once a week the factory can tell you what keeps going wrong in its work, and wha
 
 **When it comes.** On Monday from six in the morning, on your computer's clock, or at the first chance later that week if the computer was off. A week in which nothing new went wrong twice brings no note, no message and no cost. "Write one now" asks for one at the next tick. The day's work never waits for a note: it is written before the next item and needs what every run needs (no pause, no blackout window, room in the budget), and when it cannot run, the items go on.
 
-**When it fails.** A run that fails is paid for and tried once more (`maxAttempts`, at the top of the settings, counts here too). Then the factory leaves it until the next Monday, or until you ask for a note. So one note costs at most 4 dollars with the settings as they come. A note that you asked for and that is not written within seven days, because the factory was off for example, is forgotten: ask again.
+**When it fails.** A run that fails is paid for and tried once more (`maxAttempts`, at the top of the settings, counts here too). Then the factory leaves it until the next Monday, or until you ask for a note. So one note costs at most 4 dollars with the settings as they come. A run that you stop, or that a pause ends, is not counted as a try, and what it had used comes on top. A note that you asked for and that is not written within seven days, because the factory was off for example, is forgotten: ask again.
 
 **Switching it on.** It ships switched off. Set `stages.note.mode` to `"on"` in the settings of each project that should have it:
 

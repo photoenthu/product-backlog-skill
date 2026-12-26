@@ -2211,8 +2211,8 @@ NOTE = {
     "asked, used up": "You asked for a new note. Today's tries are used up, so it is written "
                       "tomorrow at the earliest.",
     "asked for": "A new note is asked for.",
-    "gave-up": "The note could not be written this week. The factory tries again next Monday, or "
-               "sooner if you ask for one.",
+    "gave-up": "The last try to write a note failed. The factory tries again next Monday, or sooner "
+               "if you ask for one.",
     "damaged": "The note's file cannot be read. The next note starts it again, without what you "
                "added or turned down before.",
     "looked": "The factory looked on {day}. Nothing new went wrong twice, so there was nothing "

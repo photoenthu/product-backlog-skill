@@ -2277,8 +2277,9 @@ of the umbrella spec's auditor and is the last part of sub-project 6.
   `log.deleteAfterMonths` is below 5; after a hard delete of the highest id its `BL-NNN` is given out
   again, and the two items' events are read as one; a tick that dies between writing `note.json` and
   saving the state loses the `note-written` event (the note is there, and no second run is paid for);
-  "tomorrow" in a sentence about today's tries is the next UTC day; a suggestion that was turned
-  down can still be added from the command line; a hold that the note's own run raises pauses the
+  a request made while the last failing run is going is dropped with it (the panel says that the try
+  failed and offers the button); "tomorrow" in a sentence about today's tries is the next UTC day;
+  a suggestion that was turned down can still be added from the command line; a hold that the note's own run raises pauses the
   whole factory, as any run's does; "Open BL-NNN" of an item added from the command line while the
   page is open finds it only after a reload.
 
