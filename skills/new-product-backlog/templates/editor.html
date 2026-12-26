@@ -2208,7 +2208,8 @@ function fxAskLines(ask) {
    what the review could not see, while withheld is true. noteLines is what
    the build and the review left for the operator, in the command line's
    words (backlog._pull_notes): each instruction file the build edited
-   (the server's own sentence, instructionWords), each line the review
+   (the server's own sentence, instructionWords), each way the change differs
+   from the approved drawing (the same, drawingWords), each line the review
    found not plain, each note for an instruction file, each thing the review
    found unfinished, and, only for an older server that sends no
    detailSections, each surface the build left out. ask is
@@ -2264,6 +2265,9 @@ function fxPullRows(prs, buildMode, askLines) {
     else result += ", no review";
     const noteLines = [];
     (Array.isArray(p.instructionWords) ? p.instructionWords : []).forEach(function (w) {
+      if (isText(w)) noteLines.push(w);
+    });
+    (Array.isArray(p.drawingWords) ? p.drawingWords : []).forEach(function (w) {
       if (isText(w)) noteLines.push(w);
     });
     (Array.isArray(p.notPlain) ? p.notPlain : []).forEach(function (n) {

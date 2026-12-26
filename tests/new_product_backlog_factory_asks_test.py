@@ -201,7 +201,10 @@ class ConcernsTest(unittest.TestCase):
     def test_the_outcomes_of_a_review(self):
         self.assertEqual(asks.outcomes({"verdict": "pass", "notPlain": [], "unfinished": []}), [])
         self.assertEqual(asks.outcomes({"unfinished": ["x"], "notPlain": [{}],
-                                        "verdict": "escalate"}), list(asks.OUTCOMES))
+                                        "verdict": "escalate", "undrawn": True,
+                                        "offDrawing": [{}], "screens": "small"}),
+                         list(asks.OUTCOMES))
+        self.assertEqual(asks.outcomes({"screens": "new", "offDrawing": [], "undrawn": 1}), [])
         for value in WRONG:
             self.assertEqual(asks.outcomes(value), [])
 
@@ -213,9 +216,12 @@ class ConcernsTest(unittest.TestCase):
             self.assertEqual(asks.late({"why": value}), [])
 
     def test_what_always_needs_a_look(self):
+        self.assertEqual(asks.NOT_A_LOOK, ("screen-changed",))
         for key in asks.LATE + asks.OUTCOMES + ("withheld", "tried-to-push"):
-            self.assertIs(asks.always_look(key, {}), True, key)
-        for key in ("size", "instructions", "unreviewed-end", "replayed", "own", "mode"):
+            if key not in asks.NOT_A_LOOK:
+                self.assertIs(asks.always_look(key, {}), True, key)
+        for key in ("size", "instructions", "unreviewed-end", "replayed", "own", "mode",
+                    "screen-changed"):
             self.assertIs(asks.always_look(key, {}), False, key)
         self.assertIs(asks.always_look("door", {"inChange": True}), True)
         self.assertIs(asks.always_look("door", {"instructionEdit": True}), True)
@@ -234,7 +240,8 @@ class ConcernsTest(unittest.TestCase):
                 items.append({"factory": {record: value}})
                 for key in ("door", "testsChanged", "files", "lines", "binary", "triedToPush",
                             "instructions", "method", "reviewedLast", "withheld", "notPlain",
-                            "unfinished", "reason", "verdict", "baseTests", "head", "seen", "why"):
+                            "unfinished", "reason", "verdict", "baseTests", "head", "seen", "why",
+                            "screens", "offDrawing", "undrawn"):
                     items.append(row(**{record: {key: value}}))
             items.append(row(pr={"seen": {"failed": value}}))
             for item in items:
@@ -291,6 +298,20 @@ class FactsForTest(unittest.TestCase):
         for key in asks.LATE:
             if key != "checks-failed":
                 self.assertEqual(asks.facts_for(key, item, config()), {})
+
+    def test_a_real_difference_from_the_drawing_is_named_first(self):
+        def said(*entries):
+            return asks.facts_for("off-drawing", row(reviewed={"offDrawing": list(entries)}),
+                                  config())
+
+        small = {"what": "The button is at the top.", "why": "The form scrolls.", "real": False}
+        gone = {"what": "No heading.", "why": "There is no room.", "real": True}
+        self.assertEqual(said(small), {"first": "The button is at the top: The form scrolls",
+                                       "count": 1})
+        self.assertEqual(said(small, gone), {"first": "No heading: There is no room",
+                                             "count": 2})
+        self.assertEqual(said({"what": "No heading."}), {"first": "No heading", "count": 1})
+        self.assertEqual(said({"why": "x"}, None, 5), {"first": "", "count": 0})
 
 
 DOOR = {"name": "deploy", "why": WHY, "inChange": False, "instructionEdit": False}
@@ -440,6 +461,21 @@ SAID = [
     ("replayed", "replayed", {}, "know",
      "This is an earlier build of the item, moved onto a newer main without building again.",
      ""),
+    ("undrawn", "undrawn", {}, "look", "It adds a screen you have not seen a drawing of.",
+     "Look at the screen before you {verb}: nobody has approved how it is laid out."),
+    ("off-drawing", "off-drawing", {"first": "The button is at the top: the form scrolls",
+                                    "count": 1}, "look",
+     "It differs from the drawing you approved.",
+     "The button is at the top: the form scrolls."),
+    ("off-drawing, several", "off-drawing", {"first": "No heading: there is no room", "count": 3},
+     "look", "It differs from the drawing you approved in 3 places.",
+     "One of them: No heading: there is no room. The detail lists them all."),
+    ("off-drawing, no text", "off-drawing", {"first": "", "count": 0}, "look",
+     "It differs from the drawing you approved.",
+     "It is not said how. Compare the two before you {verb}."),
+    ("screen-changed", "screen-changed", {}, "know",
+     "A screen that was already there has changed a little.",
+     "It follows what that screen already does."),
 ]
 P = "folder/" * 42 + "name.md"              # 301 characters: cut to core.PATH_MAX, then to fit
 LONG = [
@@ -447,6 +483,8 @@ LONG = [
     ("withheld", {"what": ["w" * 200] * 10}), ("escalated", {"reason": "r" * 1000}),
     ("escalated", {"reason": "word " * 200}), ("not-plain", {"file": P, "count": 1}),
     ("not-plain", {"file": P, "count": 10}), ("unfinished", {"first": "f" * 400}),
+    ("off-drawing", {"first": "f" * 400, "count": 12}),
+    ("off-drawing", {"first": "f" * 400, "count": 1}),
     ("door", dict(DOOR, why='word "' + "w" * 200 + '" in the description')),
     ("door", dict(DOOR, why="path " + P)), ("door", dict(DOOR, why="x" * 400)),
     ("door", dict(DOOR, why=f"carried from BL-004 by a merge: path {P}")),
@@ -702,7 +740,7 @@ class KeptTest(unittest.TestCase):
         own = [point(title=f"{n}.") for n in range(4)]
         self.assertEqual(asks.kept({"points": own[:3]}, ()), ({"points": own[:3]}, 0))
         self.assertEqual(asks.kept({"points": own}, ()), ({"points": own[:3]}, 1))
-        about = [key for key in core.ASK_ABOUT[:-1] if key not in asks.CODE_SAYS]
+        about = [key for key in core.ASK_ABOUT[:-1] if key not in asks.CODE_SAYS][:9]
         self.assertEqual(len(about), 9)
         many = [point(key) for key in about] + own[:2]
         self.assertEqual(len(many), 11)

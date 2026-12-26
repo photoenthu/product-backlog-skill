@@ -3897,6 +3897,41 @@ class AwayFromMergeTest(Project):
         self.assertEqual(len(viewed), merge.STEP_ITEMS)
 
 
+class DrawingNotesTest(unittest.TestCase):
+    def item(self, **reviewed):
+        it = item()                         # the module's row at merge
+        it["factory"]["reviewed"].update(copy.deepcopy(reviewed))
+        return it
+
+    def test_a_person_merges_a_departure_and_a_screen_nobody_approved(self):
+        small = [{"what": "The button is at the top.", "why": "The form scrolls.", "real": False}]
+        for record, person in (({"offDrawing": small, "screens": "new"}, True),
+                               ({"undrawn": True, "screens": "new"}, True),
+                               ({"screens": "small"}, False)):
+            with self.subTest(record=record):
+                it = self.item(**record)
+                self.assertIs(review.person_merges(it["factory"]["reviewed"]), person)
+                self.assertIs("escalated" in merge.gates(it, config()), person)
+                self.assertIs(merge.would_merge(it, config()), not person)
+
+    def test_the_fold_lists_them_and_an_older_row_reads_as_before(self):
+        text = merge._detail(self.item(undrawn=True, offDrawing=[
+            {"what": "No @team heading.", "why": "It is #12.", "real": False}]))
+        self.assertIn("Different from the approved drawing:", text)
+        self.assertIn("- It adds a screen for which no drawing was approved.", text)
+        self.assertNotIn("@team", text)
+        self.assertNotIn("#12", text)
+        self.assertNotIn("drawing", merge._detail(self.item()))
+
+    def test_off_drawing_reads_a_row_of_any_shape(self):
+        for odd in (None, 5, "x", {}, [None], [{"what": 5}], [{"what": "a"}]):
+            self.assertEqual(merge.off_drawing({"factory": {"reviewed": {"offDrawing": odd}}}), [])
+        for odd in (None, [], {"factory": None}, {"factory": {"reviewed": []}}):
+            self.assertEqual(merge.off_drawing(odd), [])
+        many = [{"what": f"{n}", "why": "w", "real": True} for n in range(core.OFF_DRAWING_MAX + 1)]
+        self.assertEqual(len(merge.off_drawing(self.item(offDrawing=many))), core.OFF_DRAWING_MAX)
+
+
 class PullsTest(unittest.TestCase):
     def data(self, *rows):
         return {"items": list(rows)}
@@ -3921,7 +3956,7 @@ class PullsTest(unittest.TestCase):
             "review": "pass", "withheld": False, "withheldWhat": [], "wouldMerge": False,
             "canPush": True, "urlRefused": False, "method": "direct", "docNotes": [],
             "leftOut": [], "unfinished": [], "instructions": [], "instructionWords": [],
-            "notPlain": [], "ask": {
+            "notPlain": [], "drawingWords": [], "ask": {
                 "verb": "push", "changed": "Added the guide.", "changedBy": "build",
                 "look": [], "know": [], "after": [], "standing": asks.STANDING["mode"],
                 "detail": {"choices": 1, "decisions": 0, "assumptions": 0, "leftOut": 1}},
@@ -4014,6 +4049,16 @@ class PullsTest(unittest.TestCase):
         self.assertEqual(entry["instructionWords"], ["changes CLAUDE.md (+3, -1)",
                                                      "changes docs/AGENTS.md (+1, -0)"])
         self.assertEqual(entry["notPlain"], NOT_PLAIN)
+
+    def test_an_entry_says_how_it_differs_from_the_drawing(self):
+        it = item()
+        it["factory"]["reviewed"].update(screens="new", offDrawing=[
+            {"what": "No heading", "why": "There is no room.", "real": False}])
+        [entry] = merge.pulls(self.data(it), config())
+        self.assertEqual(entry["drawingWords"],
+                         ["differs from the drawing: No heading: There is no room."])
+        self.assertIs(entry["wouldMerge"], False)
+        self.assertEqual([p["about"] for p in entry["ask"]["look"]], ["off-drawing"])
 
     def test_an_instruction_edit_alone_holds_no_pull_request_back(self):
         # No gate of its own while the mode is `edit`: the files and the

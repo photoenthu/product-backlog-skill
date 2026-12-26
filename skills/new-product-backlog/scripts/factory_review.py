@@ -65,17 +65,21 @@ and decides the next stage.
             added instruction line that is not a plain fact, an empty list
             for none), each entry's file one of the edits' files, and a
             `pass` beside an entry is refused; with none, `notPlain` must
-            be left out or empty;
+            be left out or empty; `screens` (what the change does to
+            screens) is required while the project uses drawings, and
+            `offDrawing` (how it differs from the drawing the operator
+            approved) when the item has one, both as prepare found it;
   next      (inside the write lock: no git, no slow work) the reviewed
             record, with the model the run used, what it was not shown
-            (`withheld`) and `notPlain` when it has entries (a person then
-            merges: person_merges), and, for `pass` and `escalate`, what is
-            well formed of the `ask` the run wrote for the person who
-            decides (factory_asks.kept: a bad part is left out, and never
-            costs the review); `pass` and `escalate` go to merge with a
-            pull-request record (factory_merge.first_record), `changes` back to build with the findings
-            as evidence (factory_build.back), or parks a return past the
-            rework limit.
+            (`withheld`), `notPlain` and `offDrawing` when they have
+            entries and `undrawn` for a new screen no drawing was approved
+            for (a person then merges: person_merges), and, for `pass` and
+            `escalate`, what is well formed of the `ask` the run wrote for
+            the person who decides (factory_asks.kept: a bad part is left
+            out, and never costs the review); `pass` and `escalate` go to
+            merge with a pull-request record (factory_merge.first_record),
+            `changes` back to build with the findings as evidence
+            (factory_build.back), or parks a return past the rework limit.
 
 What the reviewer was not shown was not reviewed. Code, not the model, draws
 the conclusion: a `pass` with anything withheld keeps its verdict on the
@@ -197,6 +201,10 @@ REVIEW_SCHEMA = _object({
     "notPlain": {"type": "array", "maxItems": core.NOT_PLAIN_MAX, "items": _object(
         {"file": _text(core.PATH_MAX), "text": _text(core.NOT_PLAIN_TEXT_MAX),
          "why": _text(core.NOT_PLAIN_WHY_MAX)}, ["file", "text", "why"])},
+    "screens": {"type": "string", "enum": list(core.SCREEN_CHANGES)},
+    "offDrawing": {"type": "array", "maxItems": core.OFF_DRAWING_MAX, "items": _object(
+        {"what": _text(core.OFF_DRAWING_TEXT_MAX), "why": _text(core.OFF_DRAWING_TEXT_MAX),
+         "real": {"type": "boolean"}}, ["what", "why", "real"])},
     "reason": _text(core.REVIEWED_REASON_MAX),
     "ask": {"type": "object", "properties": {
         "changed": {"type": "string"},
@@ -226,6 +234,13 @@ NOT_PLAIN_KEYS = ("file", "text", "why")
 NOT_PLAIN_REQUIRED = ("notPlain: is required, because the change edits an instruction file: an "
                       "empty list says every added line is plain")
 NOT_PLAIN_REFUSED = "notPlain: must be left out or empty: the change edits no instruction file"
+SCREENS_REQUIRED = ("screens: is required: none, small or new, for what the finished change does "
+                    "to screens")
+SCREENS_REFUSED = "screens: must be left out: this project does not use drawings"
+OFF_KEYS = ("what", "why", "real")
+OFF_REQUIRED = ("offDrawing: is required, because the item has an approved drawing: an empty list "
+                "says the change matches it")
+OFF_REFUSED = "offDrawing: must be left out or empty: the item has no approved drawing"
 
 
 # ------------------------------------------------------------------- the row ----
@@ -728,16 +743,22 @@ def _facts(ctx, head) -> dict:
 def person_merges(reviewed) -> bool:
     """Whether a person must merge an item with this reviewed record: the
     reviewer escalated it, it was not shown everything (`withheld`), it
-    lists something `unfinished`, or it names an added instruction line
-    that is not a plain fact (`notPlain`), whatever its verdict. What the
-    merge stage reads. review_validate refuses a pass beside `unfinished`
-    or `notPlain`, but core accepts the pair in a row written by hand or
-    arriving with a pull, and the pull request's text would call the change
-    unfinished, or show a line to read, while the factory merged it."""
+    lists something `unfinished`, it names an added instruction line that is
+    not a plain fact (`notPlain`), it makes a new screen nobody approved a
+    drawing of (`undrawn`), or it differs from the approved one in any way
+    (`offDrawing`): the operator approved something else, and a difference
+    the factory merged alone would be read by nobody. Whatever its verdict.
+    What the merge stage reads. review_validate refuses a pass beside
+    `unfinished` or `notPlain`, but core accepts the pair in a row written
+    by hand or arriving with a pull, and the pull request's text would call
+    the change unfinished, or show a line to read, while the factory merged
+    it."""
     return isinstance(reviewed, dict) and (reviewed.get("verdict") == "escalate"
                                            or bool(reviewed.get("withheld"))
                                            or bool(reviewed.get("unfinished"))
-                                           or bool(reviewed.get("notPlain")))
+                                           or bool(reviewed.get("notPlain"))
+                                           or bool(reviewed.get("undrawn"))
+                                           or bool(reviewed.get("offDrawing")))
 
 
 # ------------------------------------------------------------------- prepare ----
@@ -758,6 +779,7 @@ def review_prepare(item, cfg, ctx) -> None:
     removes that pass first (factory_workspace.drop_pass), as new_pass does
     for a pass that fails while it is made."""
     import factory                      # at call time: factory imports this module's registry
+    import factory_wireframe
     NotNow = factory.NotNow
     backlog, root = ctx["backlog_path"], ctx["root"]
     record, head, base = _records(item)
@@ -814,7 +836,11 @@ def review_prepare(item, cfg, ctx) -> None:
             raise NotNow("workspace", NOT_PUT_BACK + fgit.clean(e, build.DETAIL_MAX)) from None
         _write_patch(folders["checkout"], view.pop("patch"))
         facts = {"model": ctx["spec"]["model"], "base": base, "head": head,
-                 "instructionEdits": edits}
+                 "instructionEdits": edits,
+                 # What the run is asked, fixed here: a mode switched while it
+                 # runs must not fail an answer to the question it was given.
+                 "asksScreens": store.drawings_on(cfg),
+                 "drawn": factory_wireframe.approved(item.get("factory")) is not None}
         facts.update(view)
         _write_facts(ctx["runDir"], facts)
     except BaseException:
@@ -863,8 +889,12 @@ def review_input(item, cfg, data, ctx) -> dict:
     notes, and its surfaces (_surfaces). The build's spec and plan are never
     given. `concerns` is what code says a person deciding may need to know
     (factory_asks.concerns), which the run writes its `ask` about; what was
-    withheld is taken from the facts, since the row does not hold it yet."""
+    withheld is taken from the facts, since the row does not hold it yet.
+    `wireframe` is the approved drawing or null, `operatorNotes` what the
+    operator wrote after they approved it, when they sent a finished build
+    back, oldest first."""
     import factory_decisions as decisions
+    import factory_wireframe
     record, head, base = _records(item)
     facts = _facts(ctx, head)
     obj = item.get("factory") or {}
@@ -872,6 +902,10 @@ def review_input(item, cfg, data, ctx) -> dict:
     payload = {
         "item": {key: item.get(key) for key in ("id", "name", "description")},
         **decisions.given(obj),
+        "wireframe": factory_wireframe.approved(obj),
+        "asksScreens": facts.get("asksScreens") is True,
+        # Written after the drawing was approved, so they win where they differ.
+        "operatorNotes": factory_wireframe.operator_notes(obj),
         "build": {key: copy.deepcopy(record.get(key))
                   for key in ("summary", "choices", "followUps", "door", "testsChanged",
                               "triedToPush", "files", "lines")},
@@ -1021,6 +1055,18 @@ def _not_plain_problems(entry, label, edited) -> list:
     return problems
 
 
+def _off_drawing_problems(entry, label) -> list:
+    """Problems with one entry of `offDrawing`: exactly a what, a why, each
+    one plain line within its limit, and a real that is true or false."""
+    if not (isinstance(entry, dict) and set(entry) == set(OFF_KEYS)):
+        return [f"{label}: must have exactly " + ", ".join(OFF_KEYS)]
+    problems = [_line_problem(entry[key], core.OFF_DRAWING_TEXT_MAX, f"{label}.{key}")
+                for key in ("what", "why")]
+    if not isinstance(entry["real"], bool):
+        problems.append(f"{label}.real: must be true or false")
+    return [found for found in problems if found]
+
+
 def review_validate(result, item, ctx) -> list:
     """Problems with a review result, whatever the schema said: no unknown
     key, a verdict and a reason, at most core.CRITERIA_MAX criteria and
@@ -1037,6 +1083,14 @@ def review_validate(result, item, ctx) -> list:
     every added line is plain; with none it must be left out or empty. Why
     required: whether an added instruction line is a plain fact is the one
     question code cannot answer, so the review may not skip it.
+
+    `screens` and `offDrawing` follow the same facts. While the project uses
+    drawings (asksScreens) `screens` is required, one of core.SCREEN_CHANGES,
+    and refused otherwise. With an approved drawing (drawn) `offDrawing` is
+    required, a list of at most core.OFF_DRAWING_MAX entries
+    (_off_drawing_problems), and an empty one says the change matches the
+    drawing; with none it must be left out or empty. An entry that is `real`
+    carries a `changes` by itself, and a `pass` beside one is refused.
 
     `ask` is a field of the result and nothing in it is a problem, whatever
     its shape: review_next keeps what is well formed (factory_asks.kept).
@@ -1077,9 +1131,10 @@ def review_validate(result, item, ctx) -> list:
             unfinished = len(listed)
     try:
         _record, head, base = _records(item)
-        edited = [e["file"] for e in _facts(ctx, head)["instructionEdits"]]
+        facts = _facts(ctx, head)
     except core.BacklogError as e:
         return problems + [str(e)]
+    edited = [e["file"] for e in facts["instructionEdits"]]
     not_plain = 0
     if not edited:
         if result.get("notPlain", []) != []:
@@ -1094,6 +1149,25 @@ def review_validate(result, item, ctx) -> list:
             for n, entry in enumerate(listed):
                 problems.extend(_not_plain_problems(entry, f"notPlain[{n}]", edited))
             not_plain = len(listed)
+    if facts.get("asksScreens") is True:
+        if result.get("screens") not in core.SCREEN_CHANGES:
+            problems.append(SCREENS_REQUIRED)
+    elif "screens" in result:
+        problems.append(SCREENS_REFUSED)
+    drawn, real = facts.get("drawn") is True, 0
+    if not drawn:
+        if result.get("offDrawing", []) != []:
+            problems.append(OFF_REFUSED)
+    elif "offDrawing" not in result:
+        problems.append(OFF_REQUIRED)
+    else:
+        listed = result["offDrawing"]
+        if not (isinstance(listed, list) and len(listed) <= core.OFF_DRAWING_MAX):
+            problems.append(f"offDrawing: must be a list of at most {core.OFF_DRAWING_MAX}")
+        else:
+            for n, entry in enumerate(listed):
+                problems.extend(_off_drawing_problems(entry, f"offDrawing[{n}]"))
+            real = sum(1 for e in listed if isinstance(e, dict) and e.get("real") is True)
     blockers = 0
     if "findings" in result:
         findings = result["findings"]
@@ -1105,16 +1179,20 @@ def review_validate(result, item, ctx) -> list:
                 problems.extend(_finding_problems(entry, f"findings[{n}]", tree))
             blockers = sum(1 for f in findings
                            if isinstance(f, dict) and f.get("severity") == "blocker")
-    if verdict == "changes" and blockers == 0 and unfinished == 0 and not_plain == 0:
-        # The sentence names notPlain only where the field is asked for.
+    if (verdict == "changes" and blockers == 0 and unfinished == 0 and not_plain == 0
+            and real == 0):
+        # The sentence names a field only where it is asked for.
         problems.append("verdict: changes needs at least one finding of severity blocker, or "
-                        "an entry in unfinished" + (" or in notPlain" if edited else ""))
+                        "an entry in unfinished" + (" or in notPlain" if edited else "")
+                        + (" or a real entry in offDrawing" if drawn else ""))
     if verdict == "pass" and blockers > 0:
         problems.append("verdict: pass must carry no finding of severity blocker")
     if verdict == "pass" and unfinished > 0:
         problems.append("verdict: pass must carry nothing in unfinished")
     if verdict == "pass" and not_plain > 0:
         problems.append("verdict: pass must carry nothing in notPlain")
+    if verdict == "pass" and real > 0:
+        problems.append("verdict: pass must carry no entry of offDrawing that is real")
     return problems
 
 
@@ -1125,18 +1203,22 @@ def _finding_line(entry) -> str:
     return f"{entry['severity']} {where} {entry['text']}"
 
 
-def evidence(findings, unfinished=(), not_plain=()) -> str:
+def evidence(findings, unfinished=(), not_plain=(), off_drawing=()) -> str:
     """The rework evidence, one line each: first what the review found
     unfinished, "unfinished <text>", then the blocking findings, "<severity>
-    <file>:<line> <text>" (no ":<line>" without a line), then each added
-    instruction line it did not take for a plain fact, "not plain <file>:
-    <text> (why: <why>)", then the other findings, by severity. Findings of
-    one severity keep the order the review gave them. Why the blockers come
-    before the `not plain` lines: factory_build.back keeps only the first
-    core.EVIDENCE_MAX characters, and those lines alone can fill them."""
+    <file>:<line> <text>" (no ":<line>" without a line), then each entry of
+    `off_drawing` (the caller gives the real ones), "differs from the
+    drawing: <what> (why: <why>)", then each added instruction line it did
+    not take for a plain fact, "not plain <file>: <text> (why: <why>)", then
+    the other findings, by severity. Findings of one severity keep the order
+    the review gave them. Why the blockers come
+    before the two lists: factory_build.back keeps only the first
+    core.EVIDENCE_MAX characters, and either list alone can fill them."""
     ordered = sorted(findings, key=lambda f: core.SEVERITIES.index(f["severity"]))
     return "\n".join([f"unfinished {text}" for text in unfinished]
                      + [_finding_line(f) for f in ordered if f["severity"] == "blocker"]
+                     + [f"differs from the drawing: {e['what']} (why: {e['why']})"
+                        for e in off_drawing]
                      + [f"not plain {e['file']}: {e['text']} (why: {e['why']})"
                         for e in not_plain]
                      + [_finding_line(f) for f in ordered if f["severity"] != "blocker"])
@@ -1176,15 +1258,19 @@ def review_next(item, result, ctx) -> dict:
     prepare wrote; core.BacklogError without it). The reviewed record is the
     result with when, the run, the head reviewed, the model the run used,
     each finding's file normalised, `withheld` when the run was not shown
-    everything, and `unfinished` and `notPlain` (each file normalised) when
-    the result has any; the `reviewed` event comes first, with "unfinished"
-    and "notPlain" (how many), "withheld" (how many reasons) and, for a
-    pass, "escalated": a person merges it (person_merges). A `changes`
-    sends all three back to the build as evidence. A `pass` and an
-    `escalate` also keep what is well formed of the result's `ask`, as
-    record["ask"], and the event says how many points were kept and how many
-    parts left out (_kept_ask). It changes neither the stage nor the
-    pull-request record. A `changes` keeps none: nobody is asked."""
+    everything, `unfinished`, `notPlain` (each file normalised) and
+    `offDrawing` when the result has any, `screens` when it is `small` or
+    `new`, and `undrawn` for a new screen of an item with no approved
+    drawing; the `reviewed` event comes first, with "unfinished", "notPlain"
+    and "offDrawing" (how many), "withheld" (how many reasons), "screens",
+    "undrawn" and, for a pass, "escalated": a person merges it
+    (person_merges). A `changes` sends the findings, what is unfinished, the
+    lines that are not plain and the real differences from the drawing back
+    to the build as evidence. A `pass` and an `escalate` also keep what is
+    well formed of the result's `ask`, as record["ask"], and the event says
+    how many points were kept and how many parts left out (_kept_ask). It
+    changes neither the stage nor the pull-request record. A `changes` keeps
+    none: nobody is asked."""
     now, cfg, run = ctx["now"], ctx["cfg"], ctx["run"]
     _build_record, head, _base = _records(item)
     facts = _facts(ctx, head)
@@ -1208,16 +1294,32 @@ def review_next(item, result, ctx) -> dict:
                  for e in result.get("notPlain") or []]
     if not_plain:
         record["notPlain"] = not_plain
+    off = [{key: entry[key] for key in OFF_KEYS} for entry in result.get("offDrawing") or []]
+    screens = result.get("screens")
+    if screens in ("small", "new"):
+        record["screens"] = screens
+    if off:
+        record["offDrawing"] = off
+    if screens == "new" and facts.get("drawn") is not True:
+        record["undrawn"] = True
     said = {"run": run, "verdict": result["verdict"],
             "blockers": sum(1 for f in findings if f["severity"] == "blocker")}
     if unfinished:
         said["unfinished"] = len(unfinished)
     if not_plain:
         said["notPlain"] = len(not_plain)
+    if "screens" in record:
+        said["screens"] = record["screens"]
+    if off:
+        said["offDrawing"] = len(off)
+    if "undrawn" in record:
+        said["undrawn"] = True
     if withheld:
         said["withheld"] = len(withheld)
         if result["verdict"] == "pass":
             said["escalated"] = True
+    if result["verdict"] == "pass" and (off or record.get("undrawn")):
+        said["escalated"] = True
     seen = ["reviewed", said]
     if result["verdict"] in ("pass", "escalate"):
         import factory_merge as merge   # here: factory_merge imports this module
@@ -1230,7 +1332,8 @@ def review_next(item, result, ctx) -> dict:
             said["ask"] = counts
         return {"stage": "merge", "factory": {"reviewed": record, "pr": pr},
                 "events": [seen]}
-    answer = build.back(item, cfg, "review", evidence(findings, unfinished, not_plain), now)
+    answer = build.back(item, cfg, "review", evidence(
+        findings, unfinished, not_plain, [e for e in off if e["real"]]), now)
     answer["factory"] = dict(answer.get("factory") or {}, reviewed=record)
     answer["events"] = [seen] + list(answer.get("events") or [])
     return answer

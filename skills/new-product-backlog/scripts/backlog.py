@@ -328,8 +328,9 @@ REVIEW_WORDS = {"pass": "review passed", "changes": "the review asked for change
 def _pull_notes(pull: dict) -> list:
     """The notes of one pull request, for `factory prs --full`: each
     instruction file the build edited (the sentence pulls
-    sends, instructionWords), each line the review found not plain, each
-    note for an instruction file, each thing the review found unfinished.
+    sends, instructionWords), each way the change differs from the approved
+    drawing (the same, drawingWords), each line the review found not plain,
+    each note for an instruction file, each thing the review found unfinished.
     What the build left out is a section of its own (_pull_detail). Every
     text through _shown."""
     def listed(key):
@@ -337,7 +338,7 @@ def _pull_notes(pull: dict) -> list:
         return value if isinstance(value, list) else []
 
     lines = []
-    for words in listed("instructionWords"):
+    for words in listed("instructionWords") + listed("drawingWords"):
         if isinstance(words, str):
             lines.append("    " + _shown(words))
     for odd in listed("notPlain"):

@@ -478,6 +478,16 @@ def instruction_notes(item) -> dict:
             "notPlain": odd}
 
 
+def off_drawing(item) -> list:
+    """[{"what", "why"}]: how the review says the change differs from the
+    approved drawing (reviewed.offDrawing, at most core.OFF_DRAWING_MAX), read
+    from the row as it is. Empty for a row without it. Not made safe."""
+    return [{"what": entry["what"], "why": entry["why"]}
+            for entry in _list(_rec(_obj(item), "reviewed").get("offDrawing"))
+            if isinstance(entry.get("what"), str) and isinstance(entry.get("why"), str)
+            ][:core.OFF_DRAWING_MAX]
+
+
 def _section(heading, lines) -> list:
     return [f"## {heading}", ""] + (lines or ["None."]) + [""]
 
@@ -615,7 +625,8 @@ def _detail(item) -> str:
     what was left out on purpose. Also: the notes for the project's
     instruction files under "For you to add" (the operator applies them,
     before or after the merge: nothing holds the pull request for them),
-    what the review found unfinished, and the surfaces the build left out.
+    what the review found unfinished, how the change differs from the
+    approved drawing (off_drawing), and the surfaces the build left out.
     For a build that edited instruction files (instruction_notes; only in
     the mode `edit`), a section "Instruction files changed" before "For you
     to add", one line per file with git's two counts, and, when the review
@@ -663,6 +674,11 @@ def _detail(item) -> str:
     if mine["unfinished"]:
         said.append("Unfinished, by the review:")
         said += [f"- {safe(text, core.UNFINISHED_TEXT_MAX)}" for text in mine["unfinished"]]
+    differs = off_drawing(item)
+    if differs:
+        said.append("Different from the approved drawing:")
+        said += [f"- {safe(e['what'], core.OFF_DRAWING_TEXT_MAX)} "
+                 f"(why: {safe(e['why'], core.OFF_DRAWING_TEXT_MAX)})" for e in differs]
     out += _section("Review", said)
     flags = []
     door = triage.get("door") or built.get("door")
@@ -677,6 +693,8 @@ def _detail(item) -> str:
         flags.append("- The review asked for a person to decide.")
     if mine["unfinished"]:
         flags.append("- The review found the change unfinished.")
+    if reviewed.get("undrawn") is True:
+        flags.append("- It adds a screen for which no drawing was approved.")
     if mine["method"] == "full" and built.get("reviewedLast") is False:
         flags.append("- Inside the build, nobody reviewed its last changes.")
     if built.get("replayed") is True:
@@ -1206,7 +1224,9 @@ def pulls(data, cfg) -> list:
     "instructionWords" (one sentence per file, "changes CLAUDE.md (+3,
     -1)", so the command line and the tab hold no format of their own) and
     "notPlain" (the lines the review found not plain, each {"file", "text",
-    "why"}): instruction_notes(row), each [] for a row without them, and
+    "why"}): instruction_notes(row), each [] for a row without them,
+    "drawingWords" (one sentence for each way the change differs from the
+    approved drawing, off_drawing, [] for a row without one), and
     "ask": what the operator reads first (factory_asks.pull_ask(row, cfg):
     what changed, what to look at, what is good to know), as data. The
     command line, the tab and Telegram say it; it decides nothing here, and
@@ -1252,6 +1272,8 @@ def pulls(data, cfg) -> list:
                         and _factory_branch(row))}
         entry.update(notes(row))
         entry.update(instruction_notes(row))
+        entry["drawingWords"] = [f"differs from the drawing: {e['what']}: {e['why']}"
+                                 for e in off_drawing(row)]
         entry["ask"] = asks.pull_ask(row, cfg)
         entry["detailSections"] = detail_sections(row)
         out.append(entry)
@@ -1291,7 +1313,8 @@ REASON_WORDS = {
     "class": "it changes files the factory may not merge alone",
     "door": "it has a one-way door",
     "tests-changed": "it changes or removes existing tests",
-    "escalated": "the review asked for a person, or could not see all of the change",
+    "escalated": "the review asked for a person, could not see all of the change, or found a "
+                 "screen that is not as you approved it",
     "tried-to-push": "the build tried to push",
     "size": "it is larger than the merge limits",
     "verify": "the verification of the built commit did not pass",

@@ -1837,6 +1837,13 @@ assert.deepEqual(prRow({
              { file: "", text: "t", why: "w" }, { file: "CLAUDE.md", text: "t" }] }).noteLines,
   ["changes AGENTS.md (+1, -0)", "not plain (CLAUDE.md): t: "]);
 assert.deepEqual(prRow({ instructionWords: "changes x", notPlain: { file: "x" } }).noteLines, []);
+// How a change differs from the approved drawing: the server's sentences,
+// after the instruction files.
+assert.deepEqual(prRow({ drawingWords: ["differs from the drawing: a: b", 7, ""] }).noteLines,
+  ["differs from the drawing: a: b"]);
+assert.deepEqual(prRow({ drawingWords: "x" }).noteLines, []);
+assert.deepEqual(prRow({ drawingWords: ["d"], instructionWords: ["i"],
+  notPlain: [{ file: "f", text: "t", why: "w" }] }).noteLines, ["i", "d", "not plain (f): t: w"]);
 // Every string is as it came: the DOM code puts it in textContent only.
 assert.deepEqual(prRow({ instructionWords: ["<img src=x onerror=alert(1)>"],
   notPlain: [{ file: "<b>", text: "<script>x</script>", why: "<i>" }] }).noteLines,

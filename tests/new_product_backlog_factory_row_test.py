@@ -1240,7 +1240,8 @@ class AskRecordTest(unittest.TestCase):
         self.assertEqual(core.ASK_ABOUT,
                          ("door", "tests-changed", "size", "tried-to-push", "withheld",
                           "instructions", "unreviewed-end", "replayed", "escalated",
-                          "not-plain", "unfinished", "own"))
+                          "not-plain", "unfinished", "undrawn", "off-drawing",
+                          "screen-changed", "own"))
         self.assertNotIn("ask", core.FACTORY_RECORD_KEYS)   # not a record of its own
 
     def test_an_ask_moves_the_file_to_version_9(self):

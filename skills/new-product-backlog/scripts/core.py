@@ -219,9 +219,10 @@ ASK_AFTERS_MAX = 3
 ASK_LEVELS = ("look", "know")
 ASK_OWN = "own"
 # What a point may be about: the concerns the review is told of, its own
-# three outcomes, and `own` (factory_asks.GIVEN and OUTCOMES; a test ties them).
+# six outcomes, and `own` (factory_asks.GIVEN and OUTCOMES; a test ties them).
 ASK_ABOUT = ("door", "tests-changed", "size", "tried-to-push", "withheld", "instructions",
-             "unreviewed-end", "replayed", "escalated", "not-plain", "unfinished", ASK_OWN)
+             "unreviewed-end", "replayed", "escalated", "not-plain", "unfinished", "undrawn",
+             "off-drawing", "screen-changed", ASK_OWN)
 # What the questions run and the groom write for the operator (0.21.0).
 # `detail` is the exact technical meaning of a question, kept apart from its
 # everyday words; `says` and `notice` are what an assumption says and who

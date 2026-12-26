@@ -35,8 +35,11 @@ import factory_store as store
 GIVEN = ("door", "tests-changed", "size", "tried-to-push", "withheld", "instructions",
          "unreviewed-end", "replayed")
 """Known when the review runs, and handed to it."""
-OUTCOMES = ("escalated", "not-plain", "unfinished")
+OUTCOMES = ("escalated", "not-plain", "unfinished", "undrawn", "off-drawing", "screen-changed")
 """The review's own, which it knows without being told."""
+NOT_A_LOOK = ("screen-changed",)
+"""The outcome a review may leave as good to know: a small change of a screen
+that was there. Every other one is always read before the change goes in."""
 LATE = ("verify", "review", "tip-moved", "branch-exists", "repo-changed", "base-moved",
         "checks-failed", "checks-missing", "checks-unknown", "checks-timeout", "taken-over",
         "refused")
@@ -198,7 +201,10 @@ def outcomes(reviewed) -> list:
         return []
     true = {"escalated": reviewed.get("verdict") == "escalate",
             "not-plain": isinstance(reviewed.get("notPlain"), list) and reviewed["notPlain"],
-            "unfinished": isinstance(reviewed.get("unfinished"), list) and reviewed["unfinished"]}
+            "unfinished": isinstance(reviewed.get("unfinished"), list) and reviewed["unfinished"],
+            "undrawn": reviewed.get("undrawn") is True,
+            "off-drawing": isinstance(reviewed.get("offDrawing"), list) and reviewed["offDrawing"],
+            "screen-changed": reviewed.get("screens") == "small"}
     return [key for key in OUTCOMES if true[key]]
 
 
@@ -221,7 +227,8 @@ def always_look(key, facts) -> bool:
         return facts.get("baseTests") != "pass"
     if key == "unreviewed-end":
         return facts.get("withheld") is True    # then the review did not read it all either
-    return key in LATE or key in OUTCOMES or key in ("withheld", "tried-to-push")
+    return (key in LATE or (key in OUTCOMES and key not in NOT_A_LOOK)
+            or key in ("withheld", "tried-to-push"))
 
 
 def facts_for(key, item, cfg) -> dict:
@@ -257,6 +264,17 @@ def facts_for(key, item, cfg) -> dict:
     if key == "unfinished":
         first = _lines(reviewed.get("unfinished"), core.UNFINISHED_TEXT_MAX)
         return {"first": first[0] if first else ""}
+    if key == "off-drawing":
+        entries = _dicts(reviewed.get("offDrawing"))
+        # A real difference comes first: it is the one to decide about.
+        entries = sorted(entries, key=lambda e: e.get("real") is not True)
+        said = []
+        for entry in entries:
+            what = store.one_line(entry.get("what"), core.OFF_DRAWING_TEXT_MAX).rstrip(".")
+            why = store.one_line(entry.get("why"), core.OFF_DRAWING_TEXT_MAX).rstrip(".")
+            if what:
+                said.append(f"{what}: {why}" if why else what)
+        return {"first": said[0] if said else "", "count": len(said)}
     if key == "unreviewed-end":
         return {"withheld": bool(_withheld(reviewed.get("withheld")))}
     return {}
@@ -342,6 +360,21 @@ SENTENCES = {
     "unfinished, no text": {
         "level": "look", "title": "The reviewer found the change unfinished.",
         "text": "It did not say what is missing. Read the change before you {verb}."},
+    "undrawn": {
+        "level": "look", "title": "It adds a screen you have not seen a drawing of.",
+        "text": "Look at the screen before you {verb}: nobody has approved how it is laid out."},
+    "off-drawing": {
+        "level": "look", "title": "It differs from the drawing you approved.",
+        "text": "{first}."},
+    "off-drawing, several": {
+        "level": "look", "title": "It differs from the drawing you approved in {n} places.",
+        "text": "One of them: {first}. The detail lists them all."},
+    "off-drawing, no text": {
+        "level": "look", "title": "It differs from the drawing you approved.",
+        "text": "It is not said how. Compare the two before you {verb}."},
+    "screen-changed": {
+        "level": "know", "title": "A screen that was already there has changed a little.",
+        "text": "It follows what that screen already does."},
     "tried-to-push": {
         "level": "look",
         "title": "The build tried to push its work by itself and was stopped.",
@@ -671,6 +704,13 @@ def _sentence(key, facts) -> tuple:
         if not text("first"):
             return "unfinished, no text", {}, None, None
         return "unfinished", {}, "first", lambda room: _start(text("first"), room)
+    if key == "off-drawing":
+        first = text("first").rstrip(".")
+        if not first:
+            return "off-drawing, no text", {}, None, None
+        name = "off-drawing, several" if whole("count") > 1 else "off-drawing"
+        return (name, {"n": _number(whole("count"))}, "first",
+                lambda room: _start(first, room))
     if key == "door":
         why = text("why")
         if facts.get("instructionEdit"):

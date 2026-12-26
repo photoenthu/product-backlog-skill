@@ -452,7 +452,8 @@
                             "type": "string",
                             "enum": ["door", "tests-changed", "size", "tried-to-push", "withheld",
                                      "instructions", "unreviewed-end", "replayed", "escalated",
-                                     "not-plain", "unfinished", "own"]
+                                     "not-plain", "unfinished", "undrawn", "off-drawing",
+                                     "screen-changed", "own"]
                           },
                           "level": { "type": "string", "enum": ["look", "know"] },
                           "title": { "type": "string", "minLength": 1, "maxLength": 140 },
