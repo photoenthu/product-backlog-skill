@@ -3083,7 +3083,8 @@ FILLED = ("build", "build_full", "review", "build_agents/implementer",
           "build_agents/reviewer")
 MARK = stages.INSTRUCTIONS_MARK
 VOICE = stages.VOICE_MARK
-MOVED = ("review",)         # its copy is in prompts_notes; the others' in prompts_0_18_1
+# Their copies are in prompts_notes; the two role prompts' in prompts_0_18_1.
+MOVED = ("build", "build_full", "review")
 
 
 def kept_prompt(name) -> Path:
@@ -3227,8 +3228,9 @@ class InstructionTextsTest(unittest.TestCase):
              "build_agents/reviewer": 1}
 
     def test_in_notes_every_prompt_is_its_kept_copy_byte_for_byte(self):
-        # Four are release 0.18.1's text. The review's moved on in 0.20.0,
-        # which brought the ask, and is compared with the copy kept then.
+        # Two are release 0.18.1's text, the role prompts. The review's moved
+        # on in 0.20.0 and the two build prompts' in 0.22.0, and each is
+        # compared with the copy kept then.
         for name in FILLED:
             with self.subTest(prompt=name):
                 self.assertEqual(stages.filled(name, "notes").encode("utf-8"),

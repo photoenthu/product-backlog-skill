@@ -1141,10 +1141,14 @@ def send_back(backlog_path, item_id, note, now, since=None) -> dict:
     as the rework's evidence. The operator's word resets the count:
     rework = {count 0, from "operator", at, evidence}. The pull-request
     record is kept, so the rebuild goes back onto its own pull request,
-    less what belonged to the head about to be replaced (_sent_back). The
+    less what belonged to the head about to be replaced (_sent_back). On a
+    row with an approved drawing the note is kept there too
+    (`wireframe.later`), because it is later than the drawing and `rework`
+    keeps only the latest return. The
     caller holds core.write_lock. Returns {"item", "line", "events"} for the
     caller to write and commit."""
     from factory import _entered        # here: factory.py imports this module
+    import factory_wireframe
     if not isinstance(note, str):
         raise core.BacklogError("note: must be text")
     note = stages.operator_line("note", note, core.SEND_BACK_NOTE_MAX)
@@ -1155,8 +1159,21 @@ def send_back(backlog_path, item_id, note, now, since=None) -> dict:
         raise core.BacklogError(f"{item_id} is at {asks.stage_name(obj.get('stage'))}: only an "
                                 "item at merge is sent back to build")
     rework = {"count": 0, "from": "operator", "at": store.iso(now), "evidence": note}
-    core.set_factory(data, item_id, _entered(obj, "build", {"rework": rework,
-                                                            "pr": _sent_back(obj)}, now))
+    records = {"rework": rework, "pr": _sent_back(obj)}
+    noted = factory_wireframe.kept_note(obj, note, now)
+    try:
+        core.set_factory(data, item_id, _entered(
+            obj, "build", dict(records, wireframe=noted) if noted else records, now))
+    except core.BacklogError:
+        if noted is None:
+            raise
+        # The row has no room for the note a second time. A send-back must not
+        # fail for that list, so the row is written without it: all of it, for
+        # older notes without the newest would be followed as the last word.
+        # The next build still gets this note, as the rework's evidence.
+        bare = {key: value for key, value in noted.items() if key != "later"}
+        core.set_factory(data, item_id,
+                         _entered(obj, "build", dict(records, wireframe=bare), now))
     core.save(path, data)
     return {"item": item_id, "line": f"factory: {item_id} sent back to build",
             "events": [["pr-sent-back", {"item": item_id}]]}

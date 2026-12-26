@@ -40,6 +40,7 @@ import factory_notify as notify  # noqa: E402
 import factory_review as review  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
+import factory_wireframe as wireframe  # noqa: E402
 import factory_workspace as ws  # noqa: E402
 from support import fake_gh, fixture_git, git_project, plumbed_commit, temporary_work_dir  # noqa: E402
 
@@ -85,6 +86,24 @@ def reviewed_record(head, **over):
 
 def triage_record(route="hands-off", door=None):
     return {"at": at(NOW - timedelta(days=1)), "run": "r-triage", "route": route, "door": door}
+
+
+DRAWING = {
+    "headline": "Password reset: one new screen",
+    "changes": "Somebody who forgot a password can ask for a new one.",
+    "why": "One field is all it needs.",
+    "considered": "A box on top of the sign-in page: it hides the error text.",
+    "screens": [{
+        "name": "Reset password", "state": "new", "reach": "The link under the sign-in form.",
+        "file": "src/app.py",
+        "areas": [{"place": "main", "parts": [
+            {"kind": "heading", "label": "Reset your password", "new": True},
+            {"kind": "field", "label": "Email", "new": True},
+            {"kind": "button", "label": "Send link", "new": True, "beside": True,
+             "does": "Sends the email and says so."}]}],
+        "states": [{"when": "No account", "shows": "The same message, so nobody learns more."}]}]}
+WIREFRAME = dict(DRAWING, at="2026-12-25T10:00:00Z", run="r-wireframe", round=1)
+APPROVED = dict(WIREFRAME, approved={"at": "2026-12-25T11:00:00Z", "via": "tab"})
 
 
 def config(merge_mode="on", build_mode="on", **merge_over):
@@ -3563,6 +3582,63 @@ class SendBackTest(Rows):
             self.send(**kw)
         self.assertIn(message, str(caught.exception))
         self.assertEqual(self.backlog.read_bytes(), before)
+
+    def notes(self):
+        return wireframe.operator_notes(self.row()["factory"])
+
+    def test_the_note_stays_beside_an_approved_drawing_through_later_returns(self):
+        self.put(pr=open_pr(), wireframe=APPROVED)
+        self.send(note="No heading after all.")
+        self.assertEqual(self.row()["factory"]["wireframe"],
+                         dict(APPROVED, later=[{"at": at(NOW), "text": "No heading after all."}]))
+        cfg = config()
+        cfg["stages"]["build"]["maxRework"] = 2
+        for origin in ("verify", "review"):
+            placed = build.back(self.row(), cfg, origin, "a test failed", NOW)
+            data = core.load(self.backlog)
+            core.set_factory(data, "BL-001", factory._entered(
+                self.row()["factory"], placed["stage"], placed["factory"], NOW))
+            core.save(self.backlog, data)
+            self.assertEqual(self.row()["factory"]["rework"]["evidence"], "a test failed")
+            self.assertEqual(self.notes(), ["No heading after all."])
+
+    def test_the_sixth_note_drops_the_oldest(self):
+        self.put(wireframe=dict(APPROVED, later=[
+            {"at": at(NOW), "text": f"Note {n}."} for n in range(5)]))
+        self.send(note="The newest.")
+        self.assertEqual(self.notes(), ["Note 1.", "Note 2.", "Note 3.", "Note 4.",
+                                        "The newest."])
+
+    def test_without_an_approved_drawing_nothing_new_is_written(self):
+        for record in (None, WIREFRAME):
+            with self.subTest(drawn=record is not None):
+                self.put(wireframe=record)
+                self.send()
+                self.assertEqual(self.row()["factory"].get("wireframe"), record)
+
+    def test_a_send_back_never_fails_for_the_room_the_notes_take(self):
+        self.put(wireframe=dict(APPROVED, later=[
+            {"at": at(NOW), "text": "x" * 1000} for _ in range(4)]))
+        data = core.load(self.backlog)
+        obj = core.get_item(data, "BL-001")["factory"]
+        commands = obj["verify"]["commands"]
+
+        def room():
+            return core.FACTORY_MAX_BYTES - len(json.dumps(
+                obj, separators=(",", ":"), ensure_ascii=False).encode())
+
+        while room() > core.OUTPUT_MAX + 600:
+            commands.append({"name": f"c{len(commands):02d}", "exit": 0, "seconds": 1.0,
+                             "output": "x" * core.OUTPUT_MAX})
+        commands.append({"name": "pad", "exit": 0, "seconds": 1.0, "output": ""})
+        commands[-1]["output"] = "y" * (room() - 500)
+        core.set_factory(data, "BL-001", obj)
+        core.save(self.backlog, data)
+        done = self.send(note="z" * 1000)
+        self.assertEqual(done["events"], [["pr-sent-back", {"item": "BL-001"}]])
+        obj = self.row()["factory"]
+        self.assertEqual((obj["stage"], obj["rework"]["evidence"]), ("build", "z" * 1000))
+        self.assertEqual(obj["wireframe"], APPROVED)        # the drawing and its approval stay
 
     def test_the_operators_send_back_starts_both_counts_again(self):
         self.put(pr=open_pr(), rework={"count": 1, "from": "merge", "at": at(NOW),

@@ -2393,8 +2393,12 @@ def build_input(item, cfg, data, ctx) -> dict:
     `continues` says whether the earlier build's work is here: as the copy's
     one commit (meta.json's "continues", written by make), or as the patch
     prepare left after a replay that conflicted (`lastPatch`, with the files
-    in `conflicts`)."""
+    in `conflicts`). `wireframe` is the drawing the operator approved, or
+    null: a drawing nobody approved is never given. `operatorNotes` is what
+    they wrote after that, when they sent a finished build back, oldest
+    first."""
     import factory_decisions as decisions
+    import factory_wireframe
     backlog, root = ctx["backlog_path"], ctx["root"]
     meta = ws.read_meta(backlog, item["id"]) or {}
     branch, base = meta.get("branch"), meta.get("base")
@@ -2408,6 +2412,8 @@ def build_input(item, cfg, data, ctx) -> dict:
     payload = {
         "item": {key: item.get(key) for key in ("id", "name", "description")},
         **decisions.given(obj),
+        "wireframe": factory_wireframe.approved(obj),
+        "operatorNotes": factory_wireframe.operator_notes(obj),
         "triage": {key: triage.get(key) for key in ("taskType", "complexity", "door")},
         "verify": [{"name": c["name"], "run": c["run"]}
                    for c in cfg["stages"]["verify"]["commands"]],
