@@ -1522,9 +1522,21 @@ STAGE_WORDS = {
     "decide": "waiting for your answers", "build": "building it", "verify": "testing it",
     "review": "reviewing it", "merge": "merging it", "docs": "writing its documents",
     "prioritize": "putting the backlog in order",
+    "wireframe": "drawing its screens",
 }
 """A stage, or the daily job, as a person says it. A stage that is not here is
 "working on it"."""
+STAGE_NAMES = {"wireframe": "drawing"}
+"""A stage whose name in code is not the word the operator reads."""
+
+
+def stage_name(stage) -> str:
+    """A stage's name in a line an operator reads ("now at drawing"). Every
+    stage but those of STAGE_NAMES is called what it is in code. Never
+    raises."""
+    return STAGE_NAMES.get(stage, stage) if isinstance(stage, str) else str(stage)
+
+
 NOT_NOW_WORDS = {"build": "Nothing is being built", "verify": "Nothing is being tested",
                  "review": "Nothing is being reviewed"}
 BEHIND_WORDS = ("is {count} behind", "may be behind")

@@ -2028,6 +2028,14 @@ class AlertTest(unittest.TestCase):
         self.assertEqual(set(asks.STAGE_WORDS),
                          (set(core.FACTORY_STAGES) - {"done", "parked"}) | {"prioritize"})
 
+    def test_a_stage_is_named_as_the_reader_knows_it(self):
+        self.assertEqual(asks.stage_name("wireframe"), "drawing")
+        for stage in core.FACTORY_STAGES:
+            if stage != "wireframe":
+                self.assertEqual(asks.stage_name(stage), stage)
+        for odd in (None, 5, [], {}):
+            self.assertEqual(asks.stage_name(odd), str(odd))
+
     def test_a_pause_an_items_run_raised_names_the_item_and_the_way_out(self):
         hold = dict(PAUSE, kind="login", model="opus", item="BL-007", stage="review")
         self.assertEqual(asks.alert("hold-login", asks.hold_facts(hold)), LOGIN + AGAIN +

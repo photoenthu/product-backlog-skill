@@ -1153,6 +1153,11 @@ assert.equal(fxStaleRows({ questions: [{ id: "BL-1", name: "n", stageSince: "s",
 assert.deepEqual(fxStaleRows({ build: [{ id: "BL-2", name: "b", stageSince: "s", stale: "x" }],
   screen: [{ id: "BL-3", name: "s", stageSince: "s", stale: "the item changed" }] }).map((r) => [r.id, r.stage]),
   [["BL-3", "screen"], ["BL-2", "build"]]);
+// And one left at the drawing, between decide's neighbours and build, as the stages run.
+assert.deepEqual(fxStaleRows({ build: [{ id: "BL-2", name: "b", stageSince: "s", stale: "x" }],
+  wireframe: [{ id: "BL-4", name: "w", stageSince: "s", stale: "the item changed" }],
+  screen: [{ id: "BL-3", name: "s", stageSince: "s", stale: "the item changed" }] }).map((r) => [r.id, r.stage]),
+  [["BL-3", "screen"], ["BL-4", "wireframe"], ["BL-2", "build"]]);
 assert.deepEqual(fxStaleRows(undefined), []);
 assert.deepEqual(fxStaleRows({ build: [{ id: "BL-1", name: "n", stageSince: "s" }] }), []);
 

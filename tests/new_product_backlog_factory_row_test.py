@@ -32,10 +32,10 @@ class FactoryRowTest(unittest.TestCase):
         self.assertEqual(core.validate({"schemaVersion": 2, "items": []}), [])
 
     def test_unknown_version_is_a_problem(self):
-        for version in (0, 11, "5", None):
+        for version in (0, 12, "5", None):
             problems = core.validate({"schemaVersion": version, "items": []})
-            self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9 or 10", problems)
-        for version in (3, 4, 5, 6, 7, 8, 9, 10):
+            self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 or 11", problems)
+        for version in (3, 4, 5, 6, 7, 8, 9, 10, 11):
             self.assertEqual(core.validate({"schemaVersion": version, "items": []}), [])
 
     def test_a_factory_object_needs_version_2(self):
@@ -117,14 +117,14 @@ class FrontHalfRecordsTest(unittest.TestCase):
         self.assertEqual(core.FACTORY_RECORD_KEYS,
                          ("selectedAt", "groom", "triage", "review", "sentBack", "concern",
                           "questions", "decisions", "assumptions", "confirmedAt", "tooVague",
-                          "build", "verify", "reviewed", "pr", "rework"))
+                          "build", "verify", "reviewed", "pr", "rework", "wireframe"))
         self.assertEqual(core.GROOM_VERDICTS,
                          ("stands", "revise", "done", "retire", "split", "merge"))
         self.assertEqual(core.ROUTES, ("hands-off", "operator-merges", "needs-decisions"))
         self.assertEqual(core.TASK_TYPES, ("docs", "test", "chore", "bugfix", "feature",
                                            "refactor", "performance", "ui"))
         self.assertEqual(core.COMPLEXITIES, ("simple", "moderate", "complex"))
-        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
+        self.assertEqual(core.SCHEMA_VERSIONS[:10], (1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
         self.assertEqual(core.FRONT_HALF_SCHEMA_VERSION, 3)
         for k in core.FACTORY_RECORD_KEYS:
             self.assertIn(k, core.FACTORY_OPTIONAL)
@@ -291,7 +291,7 @@ class DecisionRecordsTest(unittest.TestCase):
                          ("questions", "decisions", "assumptions", "confirmedAt", "tooVague"))
         self.assertEqual(core.DECISIONS_SCHEMA_VERSION, 4)
         self.assertEqual(core.FACTORY_STAGES,
-                         ("groom", "triage", "questions", "screen", "decide", "build", "verify",
+                         ("groom", "triage", "questions", "screen", "decide", "wireframe", "build", "verify",
                           "review", "merge", "docs", "done", "parked"))
         self.assertEqual(core.ENTRY_KINDS, ("open", "assumption", "answered"))
         self.assertEqual(core.SOURCE_KINDS, ("file", "commit", "item", "precedent"))
@@ -553,7 +553,7 @@ class ExecutionRecordsTest(unittest.TestCase):
     def test_vocabulary_and_limits(self):
         self.assertEqual(core.EXECUTION_RECORD_KEYS,
                          ("build", "verify", "reviewed", "pr", "rework"))
-        self.assertEqual(core.FACTORY_RECORD_KEYS[-5:], core.EXECUTION_RECORD_KEYS)
+        self.assertEqual(core.FACTORY_RECORD_KEYS[-6:-1], core.EXECUTION_RECORD_KEYS)
         self.assertEqual(core.EXECUTION_SCHEMA_VERSION, 5)
         for k in core.EXECUTION_RECORD_KEYS:
             self.assertIn(k, core.FACTORY_OPTIONAL)
@@ -862,7 +862,7 @@ class MethodRecordsTest(unittest.TestCase):
 
     def test_vocabulary_and_limits(self):
         self.assertEqual(core.METHOD_SCHEMA_VERSION, 6)
-        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
+        self.assertEqual(core.SCHEMA_VERSIONS[:10], (1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
         self.assertEqual(core.BUILD_METHODS, ("direct", "full"))
         self.assertEqual(core.BUILD_ROLES, ("explorer", "architect", "implementer", "reviewer"))
         self.assertEqual(core.SURFACE_KINDS,
@@ -1054,7 +1054,7 @@ class InstructionRecordsTest(unittest.TestCase):
 
     def test_the_version_and_the_limits(self):
         self.assertEqual(core.INSTRUCTIONS_SCHEMA_VERSION, 8)
-        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
+        self.assertEqual(core.SCHEMA_VERSIONS[:10], (1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
         self.assertEqual(core.CHECKS_FAILED_SCHEMA_VERSION, 7)      # 0.18.1's stays
         self.assertEqual((core.INSTRUCTION_FILES_MAX, core.INSTRUCTION_CHARS_MAX,
                           core.NOT_PLAIN_MAX, core.NOT_PLAIN_TEXT_MAX, core.NOT_PLAIN_WHY_MAX),
@@ -1200,12 +1200,12 @@ class InstructionRecordsTest(unittest.TestCase):
         # version it does not know: the version's sentence comes first, so
         # the operator reads "upgrade", not "damaged".
         data = self.set(build=dict(BUILD, instructions=INSTRUCTIONS))
-        data["schemaVersion"] = 11
+        data["schemaVersion"] = 12
         self.assertEqual(core.validate(data),
-                         ["schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9 or 10"])
+                         ["schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 or 11"])
         with self.assertRaises(core.BacklogError) as caught:
             core.set_factory(data, "BL-001", dict(F))
-        self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9 or 10", str(caught.exception))
+        self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 or 11", str(caught.exception))
 
 
 ASK = {"changed": "The history page has an Export button.",
@@ -1230,7 +1230,7 @@ class AskRecordTest(unittest.TestCase):
 
     def test_the_version_and_the_limits(self):
         self.assertEqual(core.ASK_SCHEMA_VERSION, 9)
-        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
+        self.assertEqual(core.SCHEMA_VERSIONS[:10], (1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
         self.assertEqual(core.INSTRUCTIONS_SCHEMA_VERSION, 8)       # 0.19.0's stays
         self.assertEqual((core.ASK_CHANGED_MAX, core.ASK_TITLE_MAX, core.ASK_TEXT_MAX,
                           core.ASK_AFTER_MAX, core.ASK_POINTS_MAX, core.ASK_OWN_MAX,
@@ -1378,7 +1378,7 @@ class PlainRecordsTest(unittest.TestCase):
 
     def test_the_version_and_the_limits(self):
         self.assertEqual(core.PLAIN_SCHEMA_VERSION, 10)
-        self.assertEqual(core.SCHEMA_VERSIONS, (1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
+        self.assertEqual(core.SCHEMA_VERSIONS[:10], (1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
         self.assertEqual(core.ASK_SCHEMA_VERSION, 9)        # 0.20.0's stays
         self.assertEqual((core.DETAIL_MAX, core.SAYS_MAX, core.GROOM_PROPOSES_MAX,
                           core.GROOM_WHY_MAX), (400, 160, 160, 300))
@@ -1476,6 +1476,172 @@ class PlainRecordsTest(unittest.TestCase):
             with self.subTest(ask=bad):
                 self.assertIn("groom.ask: must be an object",
                               self.refused("groom", dict(G, ask=bad)))
+
+
+DRAWING = {
+    "headline": "Password reset: one new screen",
+    "changes": "Somebody who forgot a password can ask for a new one.",
+    "why": "One field is all it needs.",
+    "considered": "A box on top of the sign-in page: it hides the error text.",
+    "screens": [{
+        "name": "Reset password", "state": "new", "reach": "The link under the sign-in form.",
+        "file": "src/app.py",
+        "areas": [{"place": "main", "parts": [
+            {"kind": "heading", "label": "Reset your password", "new": True},
+            {"kind": "field", "label": "Email", "new": True},
+            {"kind": "button", "label": "Send link", "new": True, "beside": True,
+             "does": "Sends the email and says so."}]}],
+        "states": [{"when": "No account", "shows": "The same message, so nobody learns more."}]}]}
+WIREFRAME = dict(DRAWING, at="2026-12-25T10:00:00Z", run="r-wireframe", round=1)
+NEEDS_11 = ("schemaVersion: must be 11 when an item is at wireframe, a factory object has "
+            "wireframe, a triage record has screens, or a reviewed record has screens, "
+            "offDrawing or undrawn")
+
+
+def drawn(**over):
+    """DRAWING with its first screen changed."""
+    return dict(WIREFRAME, screens=[dict(DRAWING["screens"][0], **over)])
+
+
+class DrawingRecordTest(unittest.TestCase):
+    """factory.wireframe and the keys that go with it need version 11."""
+    set = DecisionRecordsTest.set
+    refused = DecisionRecordsTest.refused
+
+    def carriers(self):
+        yield "record", {"wireframe": WIREFRAME}
+        yield "triage", {"triage": dict(T, screens="small")}
+        yield "screens", {"reviewed": dict(REVIEWED, screens="new")}
+        yield "undrawn", {"reviewed": dict(REVIEWED, undrawn=True)}
+        yield "offDrawing", {"reviewed": dict(REVIEWED, offDrawing=[
+            {"what": "No Send link button", "why": "It sends by itself.", "real": True}])}
+
+    def test_the_names_and_the_limits(self):
+        self.assertEqual(core.WIREFRAME_SCHEMA_VERSION, 11)
+        self.assertEqual(core.SCHEMA_VERSIONS, tuple(range(1, 12)))
+        self.assertEqual(core.WIREFRAME_MAX_BYTES, 12 * 1024)
+        self.assertEqual(core.FACTORY_STAGES.index("wireframe"),
+                         core.FACTORY_STAGES.index("decide") + 1)
+        self.assertEqual(core.FACTORY_STAGES.index("build"),
+                         core.FACTORY_STAGES.index("wireframe") + 1)
+        self.assertIn("wireframe", core.FACTORY_RECORD_KEYS)
+        self.assertNotIn("wireframe", core.DECISION_RECORD_KEYS + core.EXECUTION_RECORD_KEYS)
+
+    def test_each_carrier_moves_the_file_to_version_11(self):
+        for what, records in self.carriers():
+            with self.subTest(what=what):
+                data = self.set(**records)
+                self.assertEqual((data["schemaVersion"], core.validate(data)), (11, []))
+                for older in range(1, 11):
+                    data["schemaVersion"] = older
+                    self.assertEqual(core.validate(data).count(NEEDS_11), 1, older)
+
+    def test_the_stage_alone_moves_it_too(self):
+        data = self.set()
+        core.set_factory(data, "BL-001", dict(F, stage="wireframe"))
+        self.assertEqual(data["schemaVersion"], 11)
+
+    def test_without_one_nothing_moves_and_a_version_is_never_lowered(self):
+        self.assertEqual(self.set(groom=dict(G, ask=GROOM_ASK))["schemaVersion"], 10)
+        data = self.set(wireframe=WIREFRAME)
+        core.set_factory(data, "BL-001", dict(F))
+        self.assertEqual((data["schemaVersion"], core.validate(data)), (11, []))
+
+    def test_a_damaged_row_never_raises_in_the_version_check(self):
+        for damaged in (None, [], "x", 5, {}, {"triage": "screens"}, {"reviewed": ["undrawn"]}):
+            with self.subTest(damaged=damaged):
+                self.assertIs(core._needs_version_11(damaged), False)
+
+    def test_every_limit_is_inclusive_and_one_past_is_refused(self):
+        part = {"kind": "text", "label": "x", "new": False}
+        area = {"place": "main", "parts": [part]}
+        for path, most, make in (
+                ("headline", 80, lambda t: dict(WIREFRAME, headline=t)),
+                ("changes", 200, lambda t: dict(WIREFRAME, changes=t)),
+                ("why", 300, lambda t: dict(WIREFRAME, why=t)),
+                ("considered", 300, lambda t: dict(WIREFRAME, considered=t)),
+                ("screens[0].name", 60, lambda t: drawn(name=t)),
+                ("screens[0].reach", 160, lambda t: drawn(reach=t)),
+                ("screens[0].states[0].when", 60,
+                 lambda t: drawn(states=[{"when": t, "shows": "x"}])),
+                ("screens[0].states[0].shows", 160,
+                 lambda t: drawn(states=[{"when": "x", "shows": t}])),
+                ("screens[0].areas[0].parts[0].label", 80,
+                 lambda t: drawn(areas=[dict(area, parts=[dict(part, label=t)])])),
+                ("screens[0].areas[0].parts[0].does", 160,
+                 lambda t: drawn(areas=[dict(area, parts=[dict(part, does=t)])]))):
+            with self.subTest(path=path):
+                self.assertEqual(core.validate(self.set(wireframe=make("x" * most))), [])
+                for bad in ("x" * (most + 1), "", " ", "two\nlines", "a\u202eb", "a\ud800b", 5):
+                    self.assertIn(f"wireframe.{path}: must be a plain line of 1 to {most} "
+                                  "characters", self.refused("wireframe", make(bad)))
+        for path, most, make in (
+                ("screens", 6, lambda n: dict(WIREFRAME, screens=[
+                    drawn(name=f"s{i}")["screens"][0] for i in range(n)])),
+                ("screens[0].areas[0].parts", 24,
+                 lambda n: drawn(areas=[dict(area, parts=[part] * n)])),
+                ("asked", 10, lambda n: dict(WIREFRAME, asked=[
+                    {"at": "t", "text": "x", "via": "tab"}] * n)),
+                ("later", 5, lambda n: dict(WIREFRAME, later=[{"at": "t", "text": "x"}] * n))):
+            with self.subTest(path=path):
+                self.assertEqual(core.validate(self.set(wireframe=make(most))), [])
+                for n in (0, most + 1):
+                    self.assertIn(f"wireframe.{path}: must be a list of 1 to {most}",
+                                  self.refused("wireframe", make(n)))
+
+    def test_the_shapes_that_are_refused(self):
+        part = {"kind": "text", "label": "x", "new": False}
+        main = {"place": "main", "parts": [part]}
+        for words, record in (
+                ("wireframe: must be an object", []),
+                ("wireframe: unknown field(s): mock", dict(WIREFRAME, mock=1)),
+                ("wireframe.round: must be a whole number, 1 or more", dict(WIREFRAME, round=0)),
+                ("wireframe.round: must be a whole number, 1 or more",
+                 dict(WIREFRAME, round=True)),
+                ("screens[0].state: must be one of new, changed", drawn(state="old")),
+                ("screens[0].areas[0].place: must be one of top, left, main, right, bottom, over",
+                 drawn(areas=[dict(main, place="middle")])),
+                ("screens[0].areas: must hold each place at most once",
+                 drawn(areas=[main, main])),
+                ("parts[0].kind: must be one of heading, text, field, choice, button, link, "
+                 "list, table, image", drawn(areas=[dict(main, parts=[dict(part, kind="x")])])),
+                ("parts[0].new: must be true or false",
+                 drawn(areas=[dict(main, parts=[dict(part, new=1)])])),
+                ("parts[0].beside: must be true or false",
+                 drawn(areas=[dict(main, parts=[dict(part, beside="yes")])])),
+                ("asked[0].text: must be a plain line of 1 to 500 characters",
+                 dict(WIREFRAME, asked=[{"at": "t", "text": "x" * 501, "via": "cli"}])),
+                ("asked[0].via: must be one of tab, cli",
+                 dict(WIREFRAME, asked=[{"at": "t", "text": "x", "via": "telegram"}])),
+                ("later[0].text: must be a plain line of 1 to 1000 characters",
+                 dict(WIREFRAME, later=[{"at": "t", "text": "x" * 1001}])),
+                ("later[0].text: must be a plain line of 1 to 1000 characters",
+                 dict(WIREFRAME, later=[{"at": "t", "text": "a\nb"}])),
+                ("later[0]: unknown field(s): via",
+                 dict(WIREFRAME, later=[{"at": "t", "text": "x", "via": "tab"}])),
+                ("approved.via: must be one of tab, cli",
+                 dict(WIREFRAME, approved={"at": "t", "via": "telegram"})),
+                ("approved: must have exactly at, via", dict(WIREFRAME, approved={"at": "t"}))):
+            with self.subTest(words=words):
+                self.assertIn(words, self.refused("wireframe", record))
+        for value in ("none", "", None, 1):
+            with self.subTest(screens=value):
+                self.assertIn("triage.screens: must be one of small, new",
+                              self.refused("triage", dict(T, screens=value)))
+                self.assertIn("reviewed.screens: must be one of small, new",
+                              self.refused("reviewed", dict(REVIEWED, screens=value)))
+        self.assertIn("reviewed.undrawn: must be true when it is there",
+                      self.refused("reviewed", dict(REVIEWED, undrawn=False)))
+        self.assertIn("reviewed.offDrawing: must be a list of 1 to 12",
+                      self.refused("reviewed", dict(REVIEWED, offDrawing=[])))
+
+    def test_the_whole_drawing_has_a_bound_of_its_own(self):
+        part = {"kind": "text", "label": "x" * 80, "new": False, "does": "y" * 160}
+        big = dict(WIREFRAME, screens=[
+            dict(DRAWING["screens"][0], name=f"s{n}",
+                 areas=[{"place": "main", "parts": [part] * 24}]) for n in range(3)])
+        self.assertRegex(self.refused("wireframe", big),
+                         r"wireframe: the drawing is \d+ bytes as JSON, at most 12288 allowed")
 
 
 if __name__ == "__main__":

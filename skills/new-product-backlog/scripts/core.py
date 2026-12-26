@@ -39,10 +39,14 @@ ASK_SCHEMA_VERSION = 9         # required once a reviewed record carries `ask`, 
 PLAIN_SCHEMA_VERSION = 10      # required once a question, a decision or an assumption carries
                                # `detail`, `says` or `notice`, or a groom record `ask`, keys
                                # 0.20.0 does not know
+WIREFRAME_SCHEMA_VERSION = 11  # required once an item is at the stage wireframe, or a row holds
+                               # a drawing, triage's `screens` or what a review said of either,
+                               # keys 0.21.0 does not know
 SCHEMA_VERSIONS = (SCHEMA_VERSION, FACTORY_SCHEMA_VERSION, FRONT_HALF_SCHEMA_VERSION,
                    DECISIONS_SCHEMA_VERSION, EXECUTION_SCHEMA_VERSION, METHOD_SCHEMA_VERSION,
                    CHECKS_FAILED_SCHEMA_VERSION, INSTRUCTIONS_SCHEMA_VERSION,
-                   ASK_SCHEMA_VERSION, PLAIN_SCHEMA_VERSION)
+                   ASK_SCHEMA_VERSION, PLAIN_SCHEMA_VERSION,
+                   WIREFRAME_SCHEMA_VERSION)
 STATUSES = ("new", "pending", "shipped", "discarded")
 PRIORITIES = ("critical", "high", "medium", "low")
 DEFAULT_STATUS = "new"
@@ -59,7 +63,8 @@ ITEM_KEYS = (
 # Present only on items the backlog factory is working on. Written after the
 # ITEM_KEYS, in this order.
 OPTIONAL_ITEM_KEYS = ("factory",)
-FACTORY_STAGES = ("groom", "triage", "questions", "screen", "decide", "build", "verify",
+FACTORY_STAGES = ("groom", "triage", "questions", "screen", "decide", "wireframe",
+                  "build", "verify",
                   "review", "merge", "docs", "done", "parked")
 FACTORY_REQUIRED = ("stage", "stageSince", "attempts")
 # The front half's records. Any of them on a row makes the file version 3.
@@ -69,7 +74,11 @@ DECISION_RECORD_KEYS = ("questions", "decisions", "assumptions", "confirmedAt", 
 # The execution stages' records. Any of them makes it version 5. `review` is
 # the operator's card, so the review stage's record is `reviewed`.
 EXECUTION_RECORD_KEYS = ("build", "verify", "reviewed", "pr", "rework")
-FACTORY_RECORD_KEYS = FRONT_HALF_RECORD_KEYS + DECISION_RECORD_KEYS + EXECUTION_RECORD_KEYS
+# The drawing the operator approves before a build (0.22.0). A tuple of its
+# own: the two above decide versions 4 and 5, and this one needs 11.
+DRAWING_RECORD_KEYS = ("wireframe",)
+FACTORY_RECORD_KEYS = (FRONT_HALF_RECORD_KEYS + DECISION_RECORD_KEYS + EXECUTION_RECORD_KEYS
+                       + DRAWING_RECORD_KEYS)
 FACTORY_OPTIONAL = ("lastError", "parkedFrom", "parkedReason") + FACTORY_RECORD_KEYS
 GROOM_VERDICTS = ("stands", "revise", "done", "retire", "split", "merge")
 ROUTES = ("hands-off", "operator-merges", "needs-decisions")
@@ -223,6 +232,36 @@ SAYS_MAX = 160                 # says, on an entry or an assumption
 NOTICES = ("user", "engineering")
 GROOM_PROPOSES_MAX = 160       # groom.ask.proposes: what the groom suggests
 GROOM_WHY_MAX = 300            # groom.ask.why
+# A drawing (0.22.0): what a wireframe run returns and factory.wireframe
+# keeps. The words as the user of the product reads them, never the look.
+SCREEN_CHANGES = ("none", "small", "new")   # what a change does to screens; a row keeps no "none"
+DRAWING_REQUIRED = ("headline", "changes", "screens", "why")
+DRAWING_KEYS = DRAWING_REQUIRED + ("considered",)
+SCREEN_STATES = ("new", "changed")
+AREA_PLACES = ("top", "left", "main", "right", "bottom", "over")
+PART_KINDS = ("heading", "text", "field", "choice", "button", "link", "list", "table", "image")
+DRAWING_VIA = ("tab", "cli")
+WIREFRAME_MAX_BYTES = 12 * 1024     # the five keys as compact JSON: later records need room
+DRAWING_HEADLINE_MAX = 80
+DRAWING_CHANGES_MAX = 200
+DRAWING_WHY_MAX = 300
+DRAWING_CONSIDERED_MAX = 300
+DRAWING_SCREENS_MAX = 6
+SCREEN_NAME_MAX = 60
+SCREEN_REACH_MAX = 160
+AREAS_MAX = 6
+SCREEN_CASES_MAX = 6           # a screen's `states`: empty, loading, failing
+CASE_WHEN_MAX = 60
+CASE_SHOWS_MAX = 160
+PARTS_MAX = 24
+PART_LABEL_MAX = 80
+PART_DOES_MAX = 160
+DRAWING_NOTES_MAX = 10         # wireframe.asked, the newest
+DRAWING_NOTE_MAX = 500
+DRAWING_LATER_MAX = 5          # wireframe.later, the newest, each at most SEND_BACK_NOTE_MAX
+OFF_DRAWING_MAX = 12           # reviewed.offDrawing
+OFF_DRAWING_TEXT_MAX = 160     # its `what` and its `why`
+DRAWING_REVIEWED_KEYS = ("screens", "offDrawing", "undrawn")
 
 
 class BacklogError(Exception):
@@ -481,7 +520,7 @@ def _validate_factory_records(factory: dict, p: str) -> list[str]:
         problems.extend(_validate_assumptions(factory["assumptions"], f"{p}.assumptions"))
     for key, check in (("build", _validate_build), ("verify", _validate_verify),
                        ("reviewed", _validate_reviewed), ("pr", _validate_pr),
-                       ("rework", _validate_rework)):
+                       ("rework", _validate_rework), ("wireframe", _validate_wireframe)):
         if key in factory:
             problems.extend(check(factory[key], f"{p}.{key}"))
     if not problems:
@@ -546,7 +585,7 @@ def _validate_triage(triage: object, p: str) -> list[str]:
     problems = _object_problems(
         triage, p, ("at", "run", "route"),
         ("door", "scores", "reasons", "taskType", "complexity", "evaluated",
-         "couldNotCheck", "questions", "confirmedBy"))
+         "couldNotCheck", "questions", "confirmedBy", "screens"))
     if problems or not isinstance(triage, dict):
         return problems
     for k in ("at", "run"):
@@ -574,6 +613,8 @@ def _validate_triage(triage: object, p: str) -> list[str]:
         problems.append(f"{p}.taskType: must be one of {', '.join(TASK_TYPES)}")
     if "complexity" in triage and triage["complexity"] not in COMPLEXITIES:
         problems.append(f"{p}.complexity: must be one of {', '.join(COMPLEXITIES)}")
+    if "screens" in triage and triage["screens"] not in SCREEN_CHANGES[1:]:
+        problems.append(f"{p}.screens: must be one of {', '.join(SCREEN_CHANGES[1:])}")
     if "evaluated" in triage and not isinstance(triage["evaluated"], bool):
         problems.append(f"{p}.evaluated: must be true or false")
     if "couldNotCheck" in triage and not _is_str_list(triage["couldNotCheck"]):
@@ -1078,6 +1119,121 @@ def _validate_point(point, p: str) -> list[str]:
     return problems
 
 
+def _validate_part(part, p: str) -> list[str]:
+    problems = _object_problems(part, p, ("kind", "label", "new"), ("beside", "does"))
+    if problems:
+        return problems
+    if part["kind"] not in PART_KINDS:
+        problems.append(f"{p}.kind: must be one of {', '.join(PART_KINDS)}")
+    problems.extend(_line_problems(part, p, {"label": PART_LABEL_MAX, "does": PART_DOES_MAX}))
+    problems.extend(_bools(part, p, ("new", "beside")))
+    return problems
+
+
+def _validate_area(area, p: str) -> list[str]:
+    problems = _object_problems(area, p, ("place", "parts"), ())
+    if problems:
+        return problems
+    if area["place"] not in AREA_PLACES:
+        problems.append(f"{p}.place: must be one of {', '.join(AREA_PLACES)}")
+    return problems + _some(area["parts"], f"{p}.parts", PARTS_MAX, _validate_part)
+
+
+def _validate_case(case, p: str) -> list[str]:
+    return (_object_problems(case, p, ("when", "shows"), ())
+            or _line_problems(case, p, {"when": CASE_WHEN_MAX, "shows": CASE_SHOWS_MAX}))
+
+
+def _validate_drawn_screen(screen, p: str) -> list[str]:
+    problems = _object_problems(screen, p, ("name", "state", "reach", "areas"),
+                                ("file", "states"))
+    if problems:
+        return problems
+    if screen["state"] not in SCREEN_STATES:
+        problems.append(f"{p}.state: must be one of {', '.join(SCREEN_STATES)}")
+    problems.extend(_line_problems(screen, p, {"name": SCREEN_NAME_MAX, "reach": SCREEN_REACH_MAX,
+                                               "file": PATH_MAX}))
+    found = _some(screen["areas"], f"{p}.areas", AREAS_MAX, _validate_area)
+    if not found:
+        places = [area["place"] for area in screen["areas"]]
+        if len(set(places)) != len(places):
+            found = [f"{p}.areas: must hold each place at most once"]
+    problems.extend(found)
+    if "states" in screen:
+        problems.extend(_each(screen["states"], f"{p}.states", SCREEN_CASES_MAX, _validate_case))
+    return problems
+
+
+def drawing_problems(drawing, p: str) -> list[str]:
+    """Problems with a drawing's own five fields (DRAWING_KEYS), named by
+    path from `p`. One check for the two readers: a run's result
+    (factory_wireframe) and the row's record, so the stage cannot accept a
+    drawing the row refuses. The size is counted once the shape is right."""
+    problems = _object_problems(drawing, p, DRAWING_REQUIRED, ("considered",))
+    if problems:
+        return problems
+    problems = _line_problems(drawing, p, {
+        "headline": DRAWING_HEADLINE_MAX, "changes": DRAWING_CHANGES_MAX,
+        "why": DRAWING_WHY_MAX, "considered": DRAWING_CONSIDERED_MAX})
+    problems.extend(_some(drawing["screens"], f"{p}.screens", DRAWING_SCREENS_MAX,
+                          _validate_drawn_screen))
+    if not problems:
+        size = len(json.dumps(drawing, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        if size > WIREFRAME_MAX_BYTES:
+            problems.append(f"{p}: the drawing is {size} bytes as JSON, at most "
+                            f"{WIREFRAME_MAX_BYTES} allowed")
+    return problems
+
+
+def _via_problem(record, p: str) -> list[str]:
+    return ([] if record["via"] in DRAWING_VIA
+            else [f"{p}.via: must be one of {', '.join(DRAWING_VIA)}"])
+
+
+def _validate_drawing_note(note, p: str) -> list[str]:
+    return (_object_problems(note, p, ("at", "text", "via"), ())
+            or _strings(note, p, ("at",)) + _line_problems(note, p, {"text": DRAWING_NOTE_MAX})
+            + _via_problem(note, p))
+
+
+def _validate_later_note(note, p: str) -> list[str]:
+    return (_object_problems(note, p, ("at", "text"), ())
+            or _strings(note, p, ("at",)) + _line_problems(note, p, {"text": SEND_BACK_NOTE_MAX}))
+
+
+def _validate_wireframe(record, p: str) -> list[str]:
+    """factory.wireframe: when and by which run it was drawn, which drawing
+    of the item it is (`round`), the drawing, the operator's notes on it
+    (`asked`), what they wrote after they approved it (`later`: the notes of
+    their send-backs), and once approved when and where."""
+    problems = _object_problems(record, p, ("at", "run", "round") + DRAWING_REQUIRED,
+                                ("considered", "asked", "later", "approved"))
+    if problems:
+        return problems
+    problems = _strings(record, p, ("at", "run"))
+    if not (_is_whole(record["round"]) and record["round"] >= 1):
+        problems.append(f"{p}.round: must be a whole number, 1 or more")
+    problems.extend(drawing_problems({k: record[k] for k in DRAWING_KEYS if k in record}, p))
+    if "asked" in record:
+        problems.extend(_some(record["asked"], f"{p}.asked", DRAWING_NOTES_MAX,
+                              _validate_drawing_note))
+    if "later" in record:
+        problems.extend(_some(record["later"], f"{p}.later", DRAWING_LATER_MAX,
+                              _validate_later_note))
+    if "approved" in record:
+        q = f"{p}.approved"
+        problems.extend(_exact(record["approved"], q, ("at", "via"), {"at": 40})
+                        or _via_problem(record["approved"], q))
+    return problems
+
+
+def _off_drawing_entry(entry, p: str) -> list[str]:
+    if not (isinstance(entry, dict) and set(entry) == {"what", "why", "real"}):
+        return [f"{p}: must have exactly what, why, real"]
+    return (_line_problems(entry, p, {"what": OFF_DRAWING_TEXT_MAX, "why": OFF_DRAWING_TEXT_MAX})
+            + _bools(entry, p, ("real",)))
+
+
 def _validate_ask(ask, p: str) -> list[str]:
     """What the review wrote for the person who merges: `changed`, `points`
     and `after`, at least one of them. Strict: factory_asks.kept leaves out
@@ -1111,7 +1267,8 @@ def _validate_ask(ask, p: str) -> list[str]:
 def _validate_reviewed(reviewed, p: str) -> list[str]:
     problems = _object_problems(reviewed, p, ("at", "run", "head", "verdict", "model"),
                                 ("reason", "acceptance", "findings", "withheld", "unfinished",
-                                 "notPlain", "ask"))
+                                 "notPlain", "ask", "screens",
+                                 "offDrawing", "undrawn"))
     if problems:
         return problems
     problems.extend(_strings(reviewed, p, ("at", "run", "model")))
@@ -1136,6 +1293,13 @@ def _validate_reviewed(reviewed, p: str) -> list[str]:
     if "notPlain" in reviewed:
         problems.extend(_some(reviewed["notPlain"], f"{p}.notPlain", NOT_PLAIN_MAX,
                               _not_plain_entry))
+    if "screens" in reviewed and reviewed["screens"] not in SCREEN_CHANGES[1:]:
+        problems.append(f"{p}.screens: must be one of {', '.join(SCREEN_CHANGES[1:])}")
+    if "offDrawing" in reviewed:
+        problems.extend(_some(reviewed["offDrawing"], f"{p}.offDrawing", OFF_DRAWING_MAX,
+                              _off_drawing_entry))
+    if "undrawn" in reviewed and reviewed["undrawn"] is not True:
+        problems.append(f"{p}.undrawn: must be true when it is there")
     if "ask" in reviewed:
         problems.extend(_validate_ask(reviewed["ask"], f"{p}.ask"))
     return problems
@@ -1295,6 +1459,20 @@ def _needs_version_10(factory) -> bool:
     return isinstance(groom, dict) and "ask" in groom
 
 
+def _needs_version_11(factory) -> bool:
+    """A factory object that only schema version 11 can hold: an item at the
+    stage wireframe, a `wireframe` record, a triage record with `screens`, or
+    a reviewed record with `screens`, `offDrawing` or `undrawn`. A plugin
+    older than 0.22.0 knows none of them. Asked of a row in any shape."""
+    if not isinstance(factory, dict):
+        return False
+    triage, reviewed = factory.get("triage"), factory.get("reviewed")
+    return (factory.get("stage") == "wireframe" or "wireframe" in factory
+            or (isinstance(triage, dict) and "screens" in triage)
+            or (isinstance(reviewed, dict)
+                and any(key in reviewed for key in DRAWING_REVIEWED_KEYS)))
+
+
 def validate(data: object) -> list[str]:
     """Return a list of human-readable problems. Empty list == valid.
 
@@ -1306,7 +1484,7 @@ def validate(data: object) -> list[str]:
         return ["top level: must be an object"]
     version = data.get("schemaVersion")
     if version not in SCHEMA_VERSIONS:
-        problems.append("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9 or 10")
+        problems.append("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 or 11")
     items = data.get("items")
     if not isinstance(items, list):
         return problems + ["items: must be an array"]
@@ -1351,6 +1529,11 @@ def validate(data: object) -> list[str]:
             isinstance(it, dict) and _needs_version_10(it.get("factory")) for it in items):
         problems.append("schemaVersion: must be 10 when a question, a decision or an "
                         "assumption has detail, says or notice, or a groom record has ask")
+    if version in SCHEMA_VERSIONS[:SCHEMA_VERSIONS.index(WIREFRAME_SCHEMA_VERSION)] and any(
+            isinstance(it, dict) and _needs_version_11(it.get("factory")) for it in items):
+        problems.append("schemaVersion: must be 11 when an item is at wireframe, a factory "
+                        "object has wireframe, a triage record has screens, or a reviewed "
+                        "record has screens, offDrawing or undrawn")
     problems.extend(_validate_integrity(items))
     return problems
 
@@ -1527,9 +1710,11 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
     of the build method, its reviewed record `unfinished` or its rework record
     `conflicts`, 7 if its pull request record's `why` holds checks-failed, 8
     if its build record carries `instructions` or its reviewed record
-    `notPlain`, 9 if its reviewed record carries `ask`, or 10 if a question,
+    `notPlain`, 9 if its reviewed record carries `ask`, 10 if a question,
     a decision or an assumption carries `detail`, `says` or `notice` or its
-    groom record `ask`. A version is never lowered. Raises (leaving `data`
+    groom record `ask`, or 11 if the item is at the stage wireframe, or it
+    carries a drawing, a triage `screens`, or a reviewed `screens`,
+    `offDrawing` or `undrawn`. A version is never lowered. Raises (leaving `data`
     untouched) if the result would be invalid. Returns the item."""
     idx = _find_index(data, item_id)
     current = dict(data["items"][idx])
@@ -1538,7 +1723,9 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
         current.pop("factory", None)
     else:
         current["factory"] = factory
-        if _needs_version_10(factory):
+        if _needs_version_11(factory):
+            wanted = WIREFRAME_SCHEMA_VERSION
+        elif _needs_version_10(factory):
             wanted = PLAIN_SCHEMA_VERSION
         elif _needs_version_9(factory):
             wanted = ASK_SCHEMA_VERSION

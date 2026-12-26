@@ -2048,7 +2048,7 @@ function fxReadyRows(board) {
    "Look at it again" sends, cut to 500. */
 function fxStaleRows(board) {
   const rows = [];
-  ["decide", "questions", "screen", "build"].forEach(function (stage) {
+  ["decide", "questions", "screen", "wireframe", "build"].forEach(function (stage) {
     const list = board && Array.isArray(board[stage]) ? board[stage] : [];
     list.forEach(function (it) {
       if (!it || typeof it.stale !== "string" || !it.stale) return;
@@ -4021,8 +4021,8 @@ let fxTimer = null;
 // Bumped when a review action's status becomes the tab's data: a GET sent
 // before then is older than it and is dropped.
 let fxGen = 0;
-const FX_STAGES = ["groom", "triage", "questions", "screen", "decide", "build", "verify",
-                   "review", "merge", "docs", "done", "parked"];
+const FX_STAGES = ["groom", "triage", "questions", "screen", "decide", "wireframe",
+                   "build", "verify", "review", "merge", "docs", "done", "parked"];
 
 function fxWhen(iso) {
   if (!iso) return "never";

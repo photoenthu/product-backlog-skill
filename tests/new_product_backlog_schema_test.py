@@ -189,7 +189,61 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
                            "why": line(core.GROOM_WHY_MAX)}})
         self.assertNotIn("ask", props["groom"]["required"])
         self.assertEqual(SCHEMA["properties"]["schemaVersion"]["enum"][-1],
-                         core.PLAIN_SCHEMA_VERSION)
+                         core.WIREFRAME_SCHEMA_VERSION)
+
+    def test_the_schema_holds_the_drawing(self):
+        record = SCHEMA["$defs"]["wireframe"]
+        screen = SCHEMA["$defs"]["drawnScreen"]
+        part = SCHEMA["$defs"]["drawnPart"]
+        self.assertEqual(ITEM["properties"]["factory"]["properties"]["wireframe"],
+                         {"$ref": "#/$defs/wireframe"})
+        for name in (record, screen, part):
+            self.assertIs(name["additionalProperties"], False)
+        self.assertEqual(set(record["properties"]), set(core.DRAWING_KEYS)
+                         | {"at", "run", "round", "asked", "later", "approved"})
+        self.assertEqual(set(record["required"]),
+                         {"at", "run", "round"} | set(core.DRAWING_REQUIRED))
+        rp, sp, pp = record["properties"], screen["properties"], part["properties"]
+        area = sp["areas"]["items"]["properties"]
+        case = sp["states"]["items"]["properties"]
+        asked = rp["asked"]["items"]["properties"]
+        later = rp["later"]["items"]["properties"]
+        self.assertEqual(sp["state"]["enum"], list(core.SCREEN_STATES))
+        self.assertEqual(area["place"]["enum"], list(core.AREA_PLACES))
+        self.assertEqual(pp["kind"]["enum"], list(core.PART_KINDS))
+        self.assertEqual(asked["via"]["enum"], list(core.DRAWING_VIA))
+        self.assertEqual(rp["approved"]["properties"]["via"]["enum"], list(core.DRAWING_VIA))
+        for node, most in (
+                (rp["headline"], core.DRAWING_HEADLINE_MAX),
+                (rp["changes"], core.DRAWING_CHANGES_MAX),
+                (rp["why"], core.DRAWING_WHY_MAX),
+                (rp["considered"], core.DRAWING_CONSIDERED_MAX),
+                (sp["name"], core.SCREEN_NAME_MAX),
+                (sp["reach"], core.SCREEN_REACH_MAX),
+                (sp["file"], core.PATH_MAX),
+                (case["when"], core.CASE_WHEN_MAX),
+                (case["shows"], core.CASE_SHOWS_MAX),
+                (pp["label"], core.PART_LABEL_MAX),
+                (pp["does"], core.PART_DOES_MAX),
+                (asked["text"], core.DRAWING_NOTE_MAX),
+                (later["text"], core.SEND_BACK_NOTE_MAX)):
+            self.assertEqual(node["maxLength"], most, node)
+        for node, most in ((rp["screens"], core.DRAWING_SCREENS_MAX),
+                           (sp["areas"], core.AREAS_MAX),
+                           (sp["areas"]["items"]["properties"]["parts"], core.PARTS_MAX),
+                           (sp["states"], core.SCREEN_CASES_MAX),
+                           (rp["asked"], core.DRAWING_NOTES_MAX),
+                           (rp["later"], core.DRAWING_LATER_MAX)):
+            self.assertEqual(node["maxItems"], most, node)
+        reviewed = ITEM["properties"]["factory"]["properties"]["reviewed"]["properties"]
+        self.assertEqual(reviewed["offDrawing"]["maxItems"], core.OFF_DRAWING_MAX)
+        for key in ("what", "why"):
+            self.assertEqual(reviewed["offDrawing"]["items"]["properties"][key]["maxLength"],
+                             core.OFF_DRAWING_TEXT_MAX)
+        for holder in ("triage", "reviewed"):
+            self.assertEqual(
+                ITEM["properties"]["factory"]["properties"][holder]["properties"]["screens"],
+                {"type": "string", "enum": list(core.SCREEN_CHANGES[1:])})
 
     def test_decision_records_match_core(self):
         props = ITEM["properties"]["factory"]["properties"]
@@ -345,7 +399,8 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         self.assertEqual(set(reviewed["required"]), {"at", "run", "head", "verdict", "model"})
         self.assertEqual(set(reviewed["properties"]),
                          {"at", "run", "head", "verdict", "model", "reason", "acceptance",
-                          "findings", "withheld", "unfinished", "notPlain", "ask"})
+                          "findings", "withheld", "unfinished", "notPlain", "ask",
+                          "screens", "offDrawing", "undrawn"})
         rp = reviewed["properties"]
         self.assertEqual(rp["head"], commit)
         self.assertEqual(rp["verdict"]["enum"], list(core.REVIEW_VERDICTS))

@@ -234,18 +234,18 @@ class CountsTest(Backlog):
         return intake.waiting(data, cfg, registry), intake.in_flight(data, cfg, registry)
 
     def test_the_two_counts_with_build_off_and_on(self):
-        # 16 items in the factory that are not done. In flight with build off:
+        # 17 items in the factory that are not done. In flight with build off:
         # groom, triage, questions, screen and the open pull request the
         # factory merges. With build on: build, verify, review too, and the
         # factory's pull request that is not pushed yet (build on pushes it).
         cfg, registry = self.modes(build="off")
-        self.assertEqual(self.counts(cfg, registry), (11, 5))
+        self.assertEqual(self.counts(cfg, registry), (12, 5))
         cfg, registry = self.modes(build="on")
-        self.assertEqual(self.counts(cfg, registry), (7, 9))
+        self.assertEqual(self.counts(cfg, registry), (8, 9))
         # Every stage off: only the open pull request the factory merges flies.
         cfg, registry = self.modes(build="off", front="off")
-        self.assertEqual(self.counts(cfg, registry), (15, 1))
-        self.assertEqual(intake.in_factory(self.data()), 16)
+        self.assertEqual(self.counts(cfg, registry), (16, 1))
+        self.assertEqual(intake.in_factory(self.data()), 17)
 
     def test_the_registry_defaults_to_the_stages_switched_on(self):
         for build in ("off", "on"):
@@ -258,7 +258,7 @@ class CountsTest(Backlog):
     def test_a_stage_that_never_runs_is_never_in_flight(self):
         cfg, _ = self.modes(build="off", front="off")
         registry = {name: {} for name in ("decide", "done", "parked")}
-        self.assertEqual(self.counts(cfg, registry), (15, 1))
+        self.assertEqual(self.counts(cfg, registry), (16, 1))
 
     def test_with_build_off_capacity_is_the_limit_less_every_item_not_done(self):
         # Settled 9: with the later stages off, the count is 0.16.0's. The
@@ -266,7 +266,7 @@ class CountsTest(Backlog):
         for front in ("off", "report", "on"):
             cfg, registry = self.modes(build="off", front=front)
             cfg["stages"]["select"].update(limit=20, inFlight=1)
-            self.assertEqual(intake.capacity(self.data(), cfg, registry), 4)      # 20 - 16
+            self.assertEqual(intake.capacity(self.data(), cfg, registry), 3)      # 20 - 17
             cfg["stages"]["select"].update(limit=14, inFlight=50)
             self.assertEqual(intake.capacity(self.data(), cfg, registry), 0)
 
@@ -281,7 +281,7 @@ class CountsTest(Backlog):
         cfg, registry = self.modes(build="on")
         cfg["stages"]["select"].update(limit=5, inFlight=50)
         self.assertEqual(intake.empty_reason(self.data(), cfg, TODAY, stages=registry),
-                         "7 items are waiting on you (the limit is 5)")
+                         "8 items are waiting on you (the limit is 5)")
         cfg["stages"]["select"].update(limit=50, inFlight=9)
         self.assertEqual(intake.empty_reason(self.data(), cfg, TODAY, stages=registry),
                          "9 items are in flight (the limit is 9)")
@@ -289,7 +289,7 @@ class CountsTest(Backlog):
         cfg, registry = self.modes(build="off")
         cfg["stages"]["select"].update(limit=5, inFlight=1)
         self.assertEqual(intake.empty_reason(self.data(), cfg, TODAY, stages=registry),
-                         "the factory is full (16 of 5)")
+                         "the factory is full (17 of 5)")
         cfg["stages"]["select"].update(limit=50, inFlight=1)
         self.assertEqual(intake.empty_reason(self.data(), cfg, TODAY, stages=registry),
                          "no open item is ready")
@@ -3098,7 +3098,7 @@ class SharesTest(Review):
     def test_an_item_waiting_at_screen_is_marked_like_one_at_questions(self):
         # With the questions mode switched off, an item left at screen waits
         # there as one left at questions does.
-        for stage in ("questions", "screen"):
+        for stage in ("questions", "screen", "wireframe"):
             with self.subTest(stage=stage):
                 a = self.waiting(stage=stage, reasons=())
                 data = self.data()

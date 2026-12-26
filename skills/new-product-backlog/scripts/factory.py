@@ -2900,8 +2900,9 @@ def _repeat_target(item: dict, data: dict):
 def status(backlog_path, now: datetime | None = None) -> dict:
     """Everything the Factory tab and `factory status` show. Reads only.
 
-    A board entry at decide, questions, screen or build carries `stale`: the reason
-    its groom may be out of date (intake.stale), or None. The git this needs
+    A board entry at decide, questions, screen, wireframe or build carries
+    `stale`: the reason its groom may be out of date (intake.stale), or None.
+    The git this needs
     is at most one HEAD read for the whole board, under one short deadline.
     An entry with a review record carries `ask`, the words of its card
     (asks.card).
