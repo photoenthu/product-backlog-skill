@@ -2226,6 +2226,11 @@ NOTE = {
     "origin": "From the factory's weekly note of {day}. {line}",
     "copy": "{keeps}\n{do}\n{line}\nFrom the factory's weekly note of {day}.",
     "changed": "there is another note since you looked: look at it again",
+    "no note": "there is no note to answer any more: look at it again",
+    "unopened": "The note's file, {file} beside your backlog, cannot be opened. Check its "
+                "permissions or move it away.",
+    "settled": "this is settled already: it was added to the backlog as {item}, which is "
+               "closed now",
     "no such": "the note holds no such suggestion",
     "not addable": "only a suggestion about this project can be added to its backlog",
     "is an item": "this is {item} in the backlog now: to turn it down, discard that item",
@@ -2354,13 +2359,12 @@ def week_lines(figures) -> list:
         else:
             said = f"The work cost {_money(cost)}"
             by = f.get("costBy")
-            by = [e for e in (by if isinstance(by, list) else []) if isinstance(e, (list, tuple))
-                  and len(e) == 2 and isinstance(e[0], str) and _amount(e[1])]
-            if len(by) == 1:
-                said += f", all of it for {COST_WORDS.get(by[0][0], 'other work')}"
-            elif by:
-                said += (f", the largest part for {COST_WORDS.get(by[0][0], 'other work')} "
-                         f"({_money(by[0][1])})")
+            by = by if isinstance(by, list) else []
+            top = by[0] if by else None             # the dearest comes first
+            if isinstance(top, (list, tuple)) and len(top) == 2 and isinstance(top[0], str) \
+                    and top[0] in COST_WORDS and _amount(top[1]):
+                said += (f", all of it for {COST_WORDS[top[0]]}" if len(by) == 1 else
+                         f", the largest part for {COST_WORDS[top[0]]} ({_money(top[1])})")
             second.append(said + ".")
     waited = f.get("waited")
     waited = waited if isinstance(waited, dict) else {}

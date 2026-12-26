@@ -81,6 +81,9 @@ NOT_AS_IT_WAS = ("taken-over", "tip-moved")
 """Reasons of a pull request that someone else changed: merged, it was not
 merged as it was."""
 
+OTHER_CAUSES = ("offDrawing", "undrawn", "notPlain", "unfinished")
+"""What else a `reviewed` event names that makes a pull request a person's."""
+
 _FAILED_PARK = re.compile(r"[a-z]+ failed \d+ times: (.*)", re.S)   # factory._settle's reason
 _FIELD = re.compile(r"^(?:[\w-]+(?:\[[^\]]*\])*(?:\.[\w-]+(?:\[[^\]]*\])*)*:\s+)+")
 _QUOTED = re.compile(r"(?<!\w)'[^']{1,200}'(?!\w)|\"[^\"]{1,200}\"|(?<!`)`[^`]{1,200}`(?!`)")
@@ -173,9 +176,9 @@ def cases(found, cfg) -> list:
     A card with nothing to accept is one of NOTHING_TO_ACCEPT, as
     review-settled says in `reason`; an event from before it did follows a
     build-blocked of the item with no other review-settled in between. The
-    reason `escalated` does not count where the item's last review was not
-    shown the whole change and did not itself ask for a person: the sign
-    `unseen` says that.
+    reason `escalated` does not count where being not shown the whole change
+    is all the item's last review names for it (it did not ask for a person,
+    and holds none of OTHER_CAUSES): the sign `unseen` says that.
 
     The money of a failure is the cost of the run before it: the last
     run-finished of the same item and stage that did not work."""
@@ -237,7 +240,9 @@ def cases(found, cfg) -> list:
             add(DISAGREED, "drawing", event)
         elif type_ in ("reviewed", "pr-updated"):
             if type_ == "reviewed":
-                unshown[item] = bool(event.get("withheld")) and event.get("verdict") != "escalate"
+                unshown[item] = bool(event.get("withheld")) \
+                    and event.get("verdict") != "escalate" \
+                    and not any(event.get(key) for key in OTHER_CAUSES)
                 if event.get("withheld"):
                     add(UNSEEN, "part of the change", event)
             if type_ == "pr-updated" and event.get("who") != "operator":
@@ -261,7 +266,7 @@ def _once(found) -> list:
     return out
 
 
-def chances(found, cfg) -> list:
+def chances(found, cfg, data) -> list:
     """The sign `chance`, as cases: for each class of change (merge.classes),
     the pull requests in a row, up to the newest, that hold only that class,
     that the operator merged, and that were theirs by the settings alone (the
@@ -269,10 +274,15 @@ def chances(found, cfg) -> list:
     settings still leave that class to the operator.
 
     A row ends, for each of the item's classes, with one the factory merged;
-    with one that went back to be built again, or that was changed by someone
-    else (NOT_AS_IT_WAS), which also never counts in a row itself; and with
-    one closed or left without a merge (item-parked at merge or for a closed
-    pull request, pr-closed, pr-left). The classes are those of the item's
+    with one that went back to be built again (also a stage-set before merge,
+    or a review card's send-back after a passing review), or that was changed
+    by someone else (NOT_AS_IT_WAS, or a pr-merged with otherCommit: merged at
+    another commit than the reviewed one), which also never counts in a row
+    itself; and with one closed or left without a merge (item-parked at merge
+    or for a closed pull request, pr-closed, pr-left, left, closed as
+    discarded, removed from a review card). One with a passing review, no
+    merge and no row in `data` was deleted by hand, which no event says: its
+    rows end at that review. The classes are those of the item's
     last `reviewed` that names any, so a row can end only once the log has
     said them. One that came to the operator for a reason of its own neither
     counts nor ends a row. The reasons are those of the `reviewed` event
@@ -281,13 +291,21 @@ def chances(found, cfg) -> list:
     from factory_merge import CLOSED_REASON, UNCLASSED  # here: it imports factory_stages
     auto = (cfg.get("merge") or {}).get("auto") or [] if isinstance(cfg, dict) else []
     merges = store.stage_mode(cfg, "merge") == "on"
-    rows, known, returned = {}, {}, set()
+    rows, known, returned, passed = {}, {}, set(), set()
+    before_merge = core.FACTORY_STAGES[:core.FACTORY_STAGES.index("merge")]
+    ordered = _in_order(found)
+    there = {row.get("id") for row in data.get("items") or [] if isinstance(row, dict)}
+    there |= {_text(e, "item") for e in ordered if e["type"] == "pr-merged"}
 
     def end(item):
         for name in known.get(item, ([], []))[0]:
             rows.pop(name, None)
 
-    for event in _in_order(found):
+    def back(item):
+        returned.add(item)
+        end(item)
+
+    for event in ordered:
         type_, item = event["type"], _text(event, "item")
         if item is None:
             continue
@@ -300,15 +318,26 @@ def chances(found, cfg) -> list:
                 returned.add(item)
             if item in returned:
                 end(item)
-        elif type_ in ("sent-back-to-build", "pr-sent-back"):
-            returned.add(item)
-            end(item)
-        elif type_ in ("pr-closed", "pr-left") or type_ == "item-parked" \
+            if type_ == "reviewed" and event.get("verdict") in ("pass", "escalate"):
+                passed.add(item)
+                if item not in there:
+                    end(item)
+        elif type_ in ("sent-back-to-build", "pr-sent-back") \
+                or type_ == "stage-set" and event.get("stage") in before_merge \
+                or type_ == "review-settled" and event.get("action") == "send-back" \
+                and item in passed:
+            back(item)
+        elif type_ in ("pr-closed", "pr-left", "left") \
+                or type_ == "closed" and event.get("status") == "discarded" \
+                or type_ == "review-settled" and event.get("action") == "remove" \
+                or type_ == "item-parked" \
                 and (event.get("stage") == "merge" or event.get("reason") == CLOSED_REASON):
             end(item)
         elif type_ == "pr-merged":
             classes, why = known.get(item, ([], []))
-            if event.get("by") != "operator":
+            if event.get("otherCommit"):
+                back(item)
+            elif event.get("by") != "operator":
                 end(item)
             elif item not in returned and len(classes) == 1 and classes[0] != UNCLASSED \
                     and why and set(why) <= {"mode", "class"}:
@@ -345,6 +374,22 @@ def added_item(act, data):
                  and row.get("createdAt") == act.get("createdAt")), None)
 
 
+def _then(act) -> int:
+    """How often the sign had happened when the operator acted on it."""
+    count = act.get("count")
+    return count if type(count) is int and count > 0 else 1
+
+
+def _holds(act, row, count) -> bool:
+    """Whether `act` still holds for a sign that happened `count` times. An
+    item added and open (`row`) holds it however often it happens. A
+    dismissal, and an added item that was discarded, hold while the count is
+    below twice the act's."""
+    if act.get("act") == "added" and row.get("status") != "discarded":
+        return True
+    return count < 2 * _then(act)
+
+
 def _still(sign_cases, act, data, found) -> list:
     """The cases of one sign that count after what the operator did with it
     (`act`, or None). Dismissed: all, once there are at least twice as many as
@@ -352,18 +397,14 @@ def _still(sign_cases, act, data, found) -> list:
     days; discarded, or dropped from the backlog by hand, as if dismissed."""
     if not isinstance(act, dict):
         return sign_cases
+    row = added_item(act, data)
     if act.get("act") == "added":
-        row = added_item(act, data)
         if row is None:
             return sign_cases           # never saved, or deleted since: nothing stands for it
         if row.get("status") == "shipped":
             day = shipped_on(row, found)
             return [c for c in sign_cases if day is None or _day(c["at"]) > day]
-        if row.get("status") != "discarded":
-            return []
-    count = act.get("count")
-    then = count if type(count) is int and count > 0 else 1
-    return sign_cases if len(sign_cases) >= 2 * then else []
+    return [] if _holds(act, row, len(sign_cases)) else sign_cases
 
 
 def signs(found, cfg, data, acts, start, now) -> list:
@@ -376,7 +417,7 @@ def signs(found, cfg, data, acts, start, now) -> list:
     for case in cases(found, cfg):
         if lo <= case["at"] <= hi:
             groups.setdefault((case["kind"], case["cause"]), []).append(case)
-    for case in chances(found, cfg):
+    for case in chances(found, cfg, data):
         groups.setdefault((case["kind"], case["cause"]), []).append(case)
     out = []
     for (kind, cause), group in groups.items():
@@ -428,9 +469,8 @@ def figures(found, data, start, now) -> dict:
     merged = of("pr-merged")
     spent: dict = {}
     # A run of a model that started and left no cost. A stage done by code has
-    # no model; a run that never started has a capUsd of None.
-    unknown = any(_text(e, "model") and _cost(e) is None
-                  and not (e["type"] == "run-finished" and "capUsd" in e and e["capUsd"] is None)
+    # no model; a run that never started has no capUsd (append drops a None).
+    unknown = any(_text(e, "model") and _cost(e) is None and e.get("capUsd") is not None
                   for e in of("run-finished", "run-abandoned"))
     for event in of("run-finished"):
         cost = _cost(event)
@@ -590,6 +630,26 @@ def _clean(value) -> dict:
     return out
 
 
+def _unopened(backlog_path):
+    """The sentence for a note's file that is there and cannot be opened (no
+    permission, a folder in its place), or None."""
+    path = store.note_path(backlog_path)
+    try:
+        path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return asks.NOTE["unopened"].format(
+            file=path.relative_to(Path(backlog_path).parent).as_posix())
+    return None
+
+
+def _openable(backlog_path) -> None:
+    said = _unopened(backlog_path)
+    if said:
+        raise core.BacklogError(said)
+
+
 def load(backlog_path):
     """(the note file's record, whether the file is damaged), for a reader. A
     missing file is an empty record. A file that cannot be read, or that is
@@ -609,13 +669,13 @@ def _open(backlog_path) -> dict:
     operator did with a sign is lost and nothing else is. One that cannot be
     read at all raises: writing over it could lose what it holds."""
     path = store.note_path(backlog_path)
+    _openable(backlog_path)
     try:
         value = json.loads(path.read_bytes().decode("utf-8"))
     except FileNotFoundError:
         return _clean(None)
-    except OSError as e:
-        raise core.BacklogError(f"could not read the weekly note's file: "
-                                f"{e.strerror or type(e).__name__}")
+    except OSError:
+        raise core.BacklogError(_unopened(backlog_path) or "the weekly note's file changed")
     except (ValueError, RecursionError):
         value = None
     if not isinstance(value, dict):
@@ -691,7 +751,10 @@ def _shortcut(cfg, data, state, now, backlog_path):
     """What needs no run: the first week the note is switched on, unless that
     day is a Monday (the first look is on the next Monday); and a look that
     found no sign. On a Monday that leaves no note and says nothing; when the
-    operator asked, a note that says so in code's words. None: write one."""
+    operator asked, a note that says so in code's words. None: write one.
+    A note's file that cannot be opened raises before any of it, so no run is
+    paid for that could not be stored."""
+    _openable(backlog_path)
     record, _ = load(backlog_path)
     asked = record["asked"]
     first = not asked and record["week"] is None and now.astimezone().weekday() != 0
@@ -854,19 +917,23 @@ def _in_view(note) -> list:
 
 
 def _standing(suggestion, record, data):
-    """What the operator did with the suggestion, as long as it stands: the
-    act named this note, or it became an item that is still open. None when
-    the act is gone (its item was never saved, or was deleted since), or was
-    about an earlier note."""
+    """What the operator did with the suggestion, as long as it stands (the
+    rule is _holds, whichever note it was pressed on: a press can land while
+    the next note is being written). An added item stands on the note it was
+    added from, and on a later one while it is open. None when the act is gone
+    (its item was never saved, or was deleted since) or no longer holds."""
     act = record["acts"].get(suggestion["key"])
     if act is None:
         return None
     row = added_item(act, data)
-    if act["act"] == "added" and row is None:
-        return None
-    if act.get("note") == record["note"]["at"]:
-        return act
-    return act if row is not None and row.get("status") in asks.OPEN_STATUSES else None
+    if act["act"] == "added":
+        if row is None:
+            return None
+        if act.get("note") == record["note"]["at"]:
+            return act
+        if row.get("status") == "shipped":
+            return None
+    return act if _holds(act, row, suggestion["count"]) else None
 
 
 def _local_day(at) -> str:
@@ -876,11 +943,11 @@ def _local_day(at) -> str:
 def _next_look(record, now):
     """The day of the next look by itself, None when it is this day's or was
     due and is still to be done."""
-    monday, _ = _monday(now)
+    monday, opens = _monday(now)
     if record["week"] is None and now.astimezone().weekday() != 0 \
             or record["week"] == monday.isoformat():
         return monday + timedelta(days=7)
-    return None
+    return monday if now < opens else None
 
 
 def _gave_up(state, now) -> bool:
@@ -899,6 +966,11 @@ def shown(backlog_path, cfg, data, state, now, runs=True) -> dict:
     starts anything now. With the note switched off a note that is there is
     still shown, with nothing to press but Copy. Never raises for the file."""
     on = store.note_on(cfg)
+    unopened = _unopened(backlog_path)
+    if unopened:
+        return {"on": on, "title": asks.NOTE["title"],
+                "says": [unopened] if on else [unopened, asks.NOTE["off"]],
+                "canAsk": False, "note": None}
     record, damaged = load(backlog_path)
     says = []
     if damaged:
@@ -982,7 +1054,7 @@ def _chosen(record, key, note_at):
     """The suggestion about the sign `key` in the note the operator saw."""
     note = record["note"]
     if note is None or note["at"] != note_at:
-        raise _changed()
+        raise _changed(record)
     for one in note["suggestions"]:
         if one["key"] == key:
             return one
@@ -992,18 +1064,19 @@ def _chosen(record, key, note_at):
 def numbered(backlog_path, number, note_at) -> str:
     """The sign of suggestion `number` as `factory note` printed the note
     written at `note_at`."""
+    _openable(backlog_path)
     record, _ = load(backlog_path)
     if record["note"] is None or record["note"]["at"] != note_at:
-        raise _changed()
+        raise _changed(record)
     found = _in_view(record["note"])
     if not 1 <= number <= len(found):
         raise core.BacklogError(asks.NOTE["no such"])
     return found[number - 1]["key"]
 
 
-def _changed():
+def _changed(record):
     import factory_intake as intake         # here: it imports factory_stages
-    return intake.Changed(asks.NOTE["changed"])
+    return intake.Changed(asks.NOTE["changed" if record["note"] else "no note"])
 
 
 def add(backlog_path, cfg, key, note_at, now) -> dict:
@@ -1050,9 +1123,12 @@ def dismiss(backlog_path, cfg, key, note_at, now) -> dict:
     least twice as many cases."""
     record = _acting(backlog_path, cfg)
     one = _chosen(record, key, note_at)
-    act = _standing(one, record, core.load(backlog_path))
+    data = core.load(backlog_path)
+    act = _standing(one, record, data)
     if act is not None and act["act"] == "added":
-        raise core.BacklogError(asks.NOTE["is an item"].format(item=act["item"]))
+        open_ = added_item(act, data).get("status") in asks.OPEN_STATUSES
+        raise core.BacklogError(
+            asks.NOTE["is an item" if open_ else "settled"].format(item=act["item"]))
     found = []
     if act is None:
         record["acts"][key] = {"act": "dismissed", "at": store.iso(now), "note": note_at,

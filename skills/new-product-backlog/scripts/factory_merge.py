@@ -1632,7 +1632,8 @@ def decide(item, cfg, seen, now) -> dict:
     the order of the spec's table. Pure.
 
     {"do": "shipped", "by"} merged: by the factory when pr.mergeAsked named
-    the head GitHub merged, else by the operator; {"do": "park", "reason"}
+    the head GitHub merged, else by the operator, with "otherCommit" True when
+    that head is not the one the record names (not the reviewed one); {"do": "park", "reason"}
     closed; another head, another base, another repository or a draft:
     taken over, a note, and from then on nothing but the first two rows;
     {"do": "back", "evidence", "conflict": True} a conflict, whose return
@@ -1656,7 +1657,10 @@ def decide(item, cfg, seen, now) -> dict:
     asked, asked_at = _reading(pr.get("mergeAsked"))
     if seen["state"] == "MERGED":
         mine = asked is not None and asked["head"] == seen["head"]
-        return {"do": "shipped", "by": "factory" if mine else "operator"}
+        done = {"do": "shipped", "by": "factory" if mine else "operator"}
+        if pr.get("head") and seen["head"] != pr["head"]:
+            done["otherCommit"] = True
+        return done
     if seen["state"] == "CLOSED":
         return {"do": "park", "reason": CLOSED_REASON}
     if pr.get("takenOver") is True:
@@ -2093,6 +2097,8 @@ class _Step:
                                                           since=store.iso(now))}, now)
                 kind = "shipped"
                 merged = {"item": item_id, "number": pr.get("number"), "by": decision["by"]}
+                if decision.get("otherCommit"):     # not the reviewed version
+                    merged["otherCommit"] = True
                 # The instruction files the merged build edited: the digest
                 # reads them from this event, so it reads no row.
                 files = [e["file"] for e in instruction_notes(row)["instructions"]]

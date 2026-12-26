@@ -22,6 +22,7 @@ import core  # noqa: E402
 import factory  # noqa: E402
 import factory_asks as asks  # noqa: E402
 import factory_events as events  # noqa: E402
+import factory_intake as intake  # noqa: E402
 import factory_jobs as jobs  # noqa: E402
 import factory_machine as machine  # noqa: E402
 import factory_merge as merge  # noqa: E402
@@ -218,6 +219,9 @@ class SignTest(unittest.TestCase):
         later = [event("pr-updated", n - 0.1, item=f"BL-00{n}", who="operator",
                        why=["escalated"]) for n in (1, 2)]
         self.assertNotIn(("yours", "escalated", 2), kinds(reviewed("pass", withheld=1) + later))
+        for cause in ({"offDrawing": 1}, {"undrawn": True}, {"notPlain": 1}, {"unfinished": 2}):
+            self.assertIn(("yours", "escalated", 2),
+                          kinds(reviewed("pass", withheld=1, **cause)), cause)
         self.assertEqual(asks.sign_words("yours", "escalated"), "A pull request came to you "
                          "because the review left something for a person to decide.")
 
@@ -334,8 +338,10 @@ class ChanceTest(unittest.TestCase):
                       classes=["docs"]),
                 event("pr-merged", days, item=item, number=1, by=by)]
 
-    def chance(self, found):
-        return [k for k in kinds(found) if k[0] == "chance"]
+    def chance(self, found, items=("BL-050",)):
+        """The sign chance, with a row in the backlog for each of `items`: one
+        with a passing review, no merge and no row was deleted by hand."""
+        return [k for k in kinds(found, items=[row(i) for i in items]) if k[0] == "chance"]
 
     def test_one_that_went_back_ends_the_row_and_never_counts_in_one(self):
         # Ten merged, then one that went back and is merged in the end.
@@ -397,6 +403,16 @@ class ChanceTest(unittest.TestCase):
         late = self.merged(10) + [event("pr-updated", 0.6, item="BL-010", who="operator",
                                         why=["mode", "class", "checks-failed"])]
         self.assertEqual(kinds(late), [])
+
+    def test_one_with_a_passing_review_and_no_row_left_ends_the_row_at_its_review(self):
+        reviewed = event("reviewed", 0.3, item="BL-050", verdict="pass", why=["mode", "class"],
+                         classes=["docs"])
+        self.assertEqual(self.chance(self.merged(10) + [reviewed]), [("chance", "docs", 10)])
+        self.assertEqual(self.chance(self.merged(10) + [reviewed], items=()), [])
+        # Deleted before the last ten were merged: they are a row.
+        early = dict(reviewed, ts=store.iso(NOW - timedelta(days=30)))
+        self.assertEqual(self.chance([early] + self.merged(10), items=()),
+                         [("chance", "docs", 10)])
 
     def test_a_mixed_or_unnamed_kind_is_no_chance(self):
         for classes in (("docs", "code"), (), (merge.UNCLASSED,)):
@@ -504,14 +520,25 @@ class FiguresTest(unittest.TestCase):
     def test_a_cost_the_log_does_not_hold_is_said_to_be_unknown(self):
         def run(**fields):
             return event("run-finished", 1, item="BL-001", stage="build", outcome="ok", **fields)
-        for known in ((run(model="opus", costUsd=1.0),),
-                      (run(model=None, costUsd=None),),                  # done by code
-                      (run(model="opus", costUsd=None, capUsd=None),)):  # never started
-            self.assertNotIn("costUnknown", self.figured(*known), known)
-        for unknown in (run(model="opus", costUsd=None, capUsd=5), run(model="opus"),
-                        event("run-abandoned", 1, item="BL-001", stage="build", model="opus",
-                              capUsd=5)):
-            self.assertIs(self.figured(unknown)["costUnknown"], True, unknown)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "product-backlog.json"
+            core.init(path)
+
+            def logged(type_="run-finished", **fields):
+                """The event as the log holds it: append drops what is None."""
+                events.log_path(path, NOW - timedelta(days=1)).unlink(missing_ok=True)
+                events.append(path, type_, now=NOW - timedelta(days=1), item="BL-001",
+                              stage="build", **fields)
+                return events.span(path, NOW - timedelta(days=7), NOW)
+
+            for known in (logged(model="opus", costUsd=1.0, capUsd=5),
+                          logged(model=None, costUsd=None, capUsd=None),       # done by code
+                          logged(model="opus", costUsd=None, capUsd=None),     # never started
+                          logged(model="opus", outcome="ok")):
+                self.assertNotIn("costUnknown", self.figured(*known), known)
+            for unknown in (logged(model="opus", costUsd=None, capUsd=5),
+                            logged("run-abandoned", model="opus", capUsd=5)):
+                self.assertIs(self.figured(*unknown)["costUnknown"], True, unknown)
 
     def waited(self, found, items=()):
         return note.figures(found, {"items": list(items)}, NOW - timedelta(days=7), NOW)["waited"]
@@ -594,6 +621,14 @@ class WordsTest(unittest.TestCase):
             "for you: 3 days."])
         self.assertEqual(asks.week_lines(dict(full, waited=None, costBy=[["build", 12.5]]))[1],
                          "The work cost $12.50, all of it for building.")
+        def cost(by):
+            return asks.week_lines(dict(full, waited=None, costBy=by))[1]
+        self.assertEqual(cost([["probe", 12.5]]), "The work cost $12.50.")
+        self.assertEqual(cost([["probe", 9.0], ["build", 3.5]]), "The work cost $12.50.")
+        self.assertEqual(cost([["build", 9.0], ["probe", 3.5]]),
+                         "The work cost $12.50, the largest part for building ($9.00).")
+        for by in ([["build", 9.0], 5], [5, ["build", 9.0]]):
+            self.assertNotIn("all of it", cost(by), by)
         self.assertEqual(asks.week_lines(dict(full, waited=None, costUnknown=True))[1],
                          "The work cost at least $12.50.")
         self.assertEqual(asks.week_lines(dict(full, costUsd=0, costUnknown=True))[1],
@@ -698,6 +733,94 @@ class Project(unittest.TestCase):
 
     def written(self):
         return [e for e in reversed(events.recent(self.path, 500)) if e["type"] == "note-written"]
+
+
+class LeftTest(Project):
+    """A row of the sign `chance` and each way an item can leave it, written by
+    the code that writes it. BL-001 is in the backlog with a passing review;
+    ten pull requests of its kind were merged before."""
+
+    def setUp(self):
+        super().setUp()
+        for n in range(10):
+            self.reviewed(f"BL-{101 + n}", days=3 - n / 10)
+            self.merged(f"BL-{101 + n}", days=2.99 - n / 10)
+        data = core.load(self.path)
+        core.add_item(data, name="A")
+        core.set_factory(data, "BL-001", {"stage": "merge", "stageSince": store.iso(NOW),
+                                          "attempts": {}})
+        core.save(self.path, data)
+        self.reviewed("BL-001", days=0.5)
+
+    def reviewed(self, item, days, verdict="pass"):
+        events.append(self.path, "reviewed", now=NOW - timedelta(days=days), item=item,
+                      run="r", verdict=verdict, blockers=0, why=["mode", "class"],
+                      classes=["docs"])
+
+    def merged(self, item, days, **more):
+        events.append(self.path, "pr-merged", now=NOW - timedelta(days=days), item=item,
+                      number=1, by="operator", **more)
+
+    def chance(self):
+        found = events.span(self.path, NOW - timedelta(days=90), NOW + timedelta(days=1))
+        return [s["count"] for s in note.signs(found, self.cfg, core.load(self.path), {},
+                                               NOW - timedelta(days=7), NOW + timedelta(days=1))
+                if s["kind"] == "chance"]
+
+    def test_while_it_is_there_the_row_stands(self):
+        self.assertEqual(self.chance(), [10])
+
+    def test_left(self):
+        factory.leave(self.path, "BL-001", NOW)
+        self.assertEqual(self.chance(), [])
+
+    def test_discarded(self):
+        data = core.load(self.path)
+        core.edit_item(data, "BL-001", status="discarded")
+        core.save(self.path, data)
+        for type_, fields in intake.close_finished(self.path, NOW):
+            events.append(self.path, type_, now=NOW, **fields)
+        self.assertEqual(self.chance(), [])
+
+    def review(self, action, **more):
+        with core.write_lock(self.path):
+            intake.review(self.path, "BL-001", action, NOW, "cli", **more)
+
+    def test_removed_from_a_card(self):
+        self.review("remove")
+        self.assertEqual(self.chance(), [])
+
+    def assert_returned(self):
+        """The row ended, and the item is never one of a row."""
+        self.assertEqual(self.chance(), [])
+        for n in range(9):
+            self.reviewed(f"BL-{201 + n}", days=-0.1)
+            self.merged(f"BL-{201 + n}", days=-0.1)
+        self.reviewed("BL-001", days=-0.2)
+        self.merged("BL-001", days=-0.2)
+        self.assertEqual(self.chance(), [])
+
+    def test_sent_back_from_a_card(self):
+        self.review("send-back", note="Look again.")
+        self.assert_returned()
+
+    def test_put_back_at_a_stage_before_merge(self):
+        factory.set_stage(self.path, "BL-001", "build", NOW)
+        self.assert_returned()
+
+    def test_put_at_a_later_stage_is_no_return(self):
+        factory.set_stage(self.path, "BL-001", "merge", NOW)
+        self.assertEqual(self.chance(), [10])
+
+    def test_deleted_by_hand(self):
+        data = core.load(self.path)
+        core.remove_item(data, "BL-001")
+        core.save(self.path, data)
+        self.assertEqual(self.chance(), [])
+
+    def test_merged_at_another_commit_than_the_reviewed_one(self):
+        self.merged("BL-001", days=0.1, otherCommit=True)
+        self.assertEqual(self.chance(), [])
 
 
 class DueTest(Project):
@@ -892,6 +1015,29 @@ class LookTest(Project):
         self.assertEqual(self.tick()["result"], "ok")
         self.assertEqual(len(self.stored()["note"]["suggestions"]), 1)
         self.assertEqual(len(list(store.factory_dir(self.path).glob("note.json.*.bad"))), 1)
+
+    def assert_no_run_is_paid_for(self):
+        results = [self.tick(NOW + timedelta(minutes=10 * n))["outcome"]
+                   for n in range(self.cfg["maxAttempts"] + 2)]
+        self.assertEqual((self.specs, set(results)), ([], {"idle"}))
+        entry = store.load_state(self.path)["daily"]["note"]
+        self.assertEqual((entry["outcome"], entry["attempts"]),
+                         ("gave-up", self.cfg["maxAttempts"]))
+        self.assertIn("cannot be opened", entry["error"])
+
+    def test_a_folder_in_the_files_place_costs_no_run(self):
+        store.ensure_dir(self.path)
+        store.note_path(self.path).mkdir()
+        self.trouble()
+        self.assert_no_run_is_paid_for()
+
+    @unittest.skipIf(os.geteuid() == 0, "root opens any file")
+    def test_a_file_without_permissions_costs_no_run(self):
+        self.store_record()
+        self.trouble()
+        store.note_path(self.path).chmod(0)
+        self.addCleanup(store.note_path(self.path).chmod, 0o600)
+        self.assert_no_run_is_paid_for()
 
     def test_the_file_is_git_ignored(self):
         self.store_record()
@@ -1122,7 +1268,27 @@ class ShownTest(Written):
         self.assertFalse(self.shown()["canAsk"])
         store.note_path(self.path).write_text("[]")
         self.assertEqual(words()[0], N["damaged"])
+        self.assertTrue(self.shown()["canAsk"])
 
+    def test_before_six_on_a_monday_with_no_note_it_names_that_monday(self):
+        os.remove(store.note_path(self.path))
+        early = local(2026, 12, 28, 5)
+        first = asks.NOTE["first"].format(day="28 December 2026")
+        self.assertEqual(self.shown(now=early)["says"], [asks.NOTE["purpose"], first])
+        self.store_record(week="2026-12-21")
+        self.assertEqual(self.shown(now=early)["says"], [asks.NOTE["purpose"], first])
+
+    def test_a_file_that_cannot_be_opened_has_a_sentence_of_its_own(self):
+        os.remove(store.note_path(self.path))
+        store.note_path(self.path).mkdir()
+        shown = self.shown()
+        said = asks.NOTE["unopened"].format(file="factory/note.json")
+        self.assertEqual((shown["says"], shown["canAsk"], shown["note"]), ([said], False, None))
+        self.assertNotIn(str(self.project), said)
+        for press in (self.add, self.dismiss, lambda: note.numbered(self.path, 1, self.at),
+                      lambda: note.ask(self.path, self.cfg, {}, NOW)):
+            with self.assertRaisesRegex(core.BacklogError, "cannot be opened"):
+                press()
     def test_a_later_quiet_look_is_said_above_the_note(self):
         later = NOW + timedelta(days=35)
         self.tick(later)
@@ -1280,9 +1446,17 @@ class ActTest(Written):
 
     def test_a_damaged_file_refuses_the_press_and_is_set_aside(self):
         store.note_path(self.path).write_text("{")
-        with self.assertRaises(core.BacklogError):
+        with self.assertRaisesRegex(core.BacklogError, "no note to answer"):
             self.add()
         self.assertEqual(self.items(), [])
+        [bad] = store.factory_dir(self.path).glob("note.json.*.bad")
+        self.assertEqual(bad.read_text(), "{")
+
+    def test_with_no_note_a_press_says_there_is_none(self):
+        os.remove(store.note_path(self.path))
+        for act in (self.add, self.dismiss, lambda: note.numbered(self.path, 1, self.at)):
+            with self.assertRaisesRegex(core.BacklogError, "no note to answer"):
+                act()
 
     def test_asking_for_a_note(self):
         later = NOW + timedelta(days=1)
@@ -1311,7 +1485,49 @@ class ActTest(Written):
         record = self.stored()
         record["note"]["at"] = store.iso(later + timedelta(days=7))
         store.write_json(store.note_path(self.path), record)
+        self.assertFalse(self.suggestions(now=later)[0]["canDismiss"])     # it still stands
+        record["note"]["suggestions"][0]["count"] *= 2
+        store.write_json(store.note_path(self.path), record)
         self.assertTrue(self.suggestions(now=later)[0]["canDismiss"])
+
+    def pressed_while_the_next_note_is_written(self, press):
+        """`press` from inside the run that writes the next note."""
+        later = NOW + timedelta(days=1)
+        with core.write_lock(self.path):
+            note.ask(self.path, self.cfg, {}, later)
+        inner = self.runner
+
+        def runner(spec, on_start=None, on_heartbeat=None):
+            press()
+            return inner(spec, on_start, on_heartbeat)
+
+        self.runner = runner
+        self.assertEqual(self.tick(later)["result"], "ok")
+        self.assertNotEqual(self.stored()["note"]["at"], self.at)
+        return later
+
+    def test_not_worth_it_pressed_while_a_note_is_written_holds_in_it(self):
+        later = self.pressed_while_the_next_note_is_written(lambda: self.dismiss(self.keys[0]))
+        [one] = [s for s in self.suggestions(now=later) if s["sign"] == self.keys[0]]
+        self.assertEqual((one["canDismiss"], one["canAdd"], one["settled"]),
+                         (False, False, asks.NOTE["dismissed"].format(n=6)))
+        at = self.stored()["note"]["at"]
+        self.assertEqual(self.dismiss(self.keys[0], at=at, now=later)["events"], [])
+
+    def test_an_item_added_while_a_note_is_written_holds_in_it(self):
+        later = self.pressed_while_the_next_note_is_written(self.add)
+        [one] = [s for s in self.suggestions(now=later) if s["sign"] == self.keys[1]]
+        self.assertEqual((one["canDismiss"], one["canAdd"], one["item"]), (False, False, "BL-001"))
+
+    def test_a_suggestion_whose_item_was_closed_is_settled_already(self):
+        self.add()
+        for status in ("discarded", "shipped"):
+            data = core.load(self.path)
+            core.edit_item(data, "BL-001", status=status)
+            core.save(self.path, data)
+            with self.assertRaisesRegex(core.BacklogError, "settled already.*BL-001") as caught:
+                self.dismiss()
+            self.assertNotIn("discard that item", str(caught.exception))
 
 
 if __name__ == "__main__":

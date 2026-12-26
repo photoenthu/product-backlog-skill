@@ -1417,7 +1417,7 @@ class DecideTest(unittest.TestCase):
                          {"do": "shipped", "by": "factory"})
         # Merged with another head than the one the launcher asked for: not its merge.
         self.assertEqual(self.decide(asked, s=seen(state="MERGED", head=C3)),
-                         {"do": "shipped", "by": "operator"})
+                         {"do": "shipped", "by": "operator", "otherCommit": True})
 
     def test_closed(self):
         self.assertEqual(self.decide(s=seen(state="CLOSED")),
@@ -1437,7 +1437,7 @@ class DecideTest(unittest.TestCase):
             with self.subTest(s=s):
                 self.assertEqual(self.decide(it, s=s), {"do": "nothing"})
         self.assertEqual(self.decide(it, s=seen(state="MERGED", head=C3)),
-                         {"do": "shipped", "by": "operator"})
+                         {"do": "shipped", "by": "operator", "otherCommit": True})
         self.assertEqual(self.decide(it, s=seen(state="CLOSED", head=C3))["do"], "park")
 
     def test_a_conflict_goes_back(self):
@@ -2048,8 +2048,9 @@ class StepOpenTest(Project):
                 out = self.step(NOW + timedelta(minutes=10))
                 row = self.row()
                 self.assertEqual((row["status"], row["factory"]["stage"]), ("shipped", "done"))
-                self.assertIn(["pr-merged", {"item": "BL-001", "number": 5, "by": "operator"}],
-                              out["events"])
+                # Merged at another commit than the record's head (the base here).
+                self.assertIn(["pr-merged", {"item": "BL-001", "number": 5, "by": "operator",
+                                             "otherCommit": True}], out["events"])
                 self.assertEqual([c["key"] for c in self.calls()], ["pr view", "pr view"])
                 self.assertIsNone(self.remote_head("refs/heads/" + BRANCH))
                 data = core.load(self.backlog)
@@ -2786,8 +2787,8 @@ class StepWatchTest(Project):
         self.merged_on_github()
         self.replan({"pr view": self.answer(state="MERGED", head=theirs)})
         out = self.step(NOW + timedelta(minutes=20), cfg=config(merge_mode="on"))
-        self.assertIn(["pr-merged", {"item": "BL-001", "number": 5, "by": "operator"}],
-                      out["events"])
+        self.assertIn(["pr-merged", {"item": "BL-001", "number": 5, "by": "operator",
+                                     "otherCommit": True}], out["events"])
 
     def test_a_network_failure_changes_no_row_and_is_said_once(self):
         before = self.row()
