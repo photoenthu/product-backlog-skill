@@ -4,12 +4,13 @@ of them are switched on, and the run settings they share. Pure stdlib.
 
 The prioritise job is registered here (JOBS["prioritize"]), and so is the
 groom stage (STAGES["groom"]) with its guard against grooming an item again
-for nothing. The triage stage is factory_triage.py and the questions stage
-factory_questions.py and the build stage factory_build.py, all loaded at the
-end of this module, which register STAGES["triage"], STAGES["questions"] (and
-"screen") and STAGES["build"]. Each run's
-instructions are a prompt file in factory_prompts/ beside this module. This
-module must not import factory.py: factory.py imports it.
+for nothing. The triage stage is factory_triage.py, the questions stage
+factory_questions.py, the drawing stage factory_wireframe.py and the build
+stage factory_build.py, all loaded at the end of this module, which register
+STAGES["triage"], STAGES["questions"] (and "screen"), STAGES["wireframe"] and
+STAGES["build"]. Each run's instructions are a prompt file in
+factory_prompts/ beside this module. This module must not import factory.py:
+factory.py imports it.
 """
 from __future__ import annotations
 
@@ -44,9 +45,11 @@ validate, finish, and the optional result)."""
 def switched_on(cfg: dict, registry: dict) -> dict:
     """The entries of `registry` whose mode (store.stage_mode: screen follows
     questions) is not off. A name with no entry in cfg["stages"] (a test's
-    handler, a later sub-project's stage) is always on."""
+    handler, a later sub-project's stage) is always on, but for wireframe:
+    it is on only when store.drawings_on says so."""
     return {name: entry for name, entry in registry.items()
-            if store.stage_mode(cfg, name) != "off"}
+            if (store.drawings_on(cfg) if name == "wireframe"
+                else store.stage_mode(cfg, name) != "off")}
 
 
 def stage_spec(cfg: dict, name: str, prompt: str, **extra) -> dict:
@@ -1671,6 +1674,11 @@ import factory_triage  # noqa: E402
 # STAGES["questions"] when it loads.
 
 import factory_questions  # noqa: E402,F401
+
+# The drawing stage, likewise in its own module, which registers
+# STAGES["wireframe"] when it loads.
+
+import factory_wireframe  # noqa: E402,F401
 
 # The build stage, likewise in its own module, which registers STAGES["build"]
 # when it loads.

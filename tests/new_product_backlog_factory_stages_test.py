@@ -52,8 +52,8 @@ def config(**modes):
 class RegistryTest(unittest.TestCase):
     def test_the_prioritize_job_is_registered_and_factory_uses_the_registries(self):
         self.assertEqual(list(stages.STAGES),
-                         ["groom", "triage", "questions", "screen", "build", "verify",
-                          "review"])
+                         ["groom", "triage", "questions", "screen", "wireframe", "build",
+                          "verify", "review"])
         self.assertEqual(list(stages.JOBS), ["prioritize"])
         self.assertIs(factory.JOBS, stages.JOBS)
         self.assertIs(factory.STAGES, stages.STAGES)
@@ -79,6 +79,19 @@ class RegistryTest(unittest.TestCase):
         for mode in ("report", "on"):
             self.assertEqual(stages.switched_on(config(questions=mode), registry), registry)
         self.assertEqual(stages.switched_on({}, registry), registry)
+
+    def test_the_drawing_stage_runs_only_when_drawings_are_on(self):
+        registry = {"wireframe": 1, "docs": 2}
+        self.assertEqual(stages.switched_on(config(wireframe="on"), registry), registry)
+        without = config()
+        del without["stages"]["wireframe"]
+        # A config with no such block reads as "on" for any other stage.
+        for cfg in (config(), without, {}, None, {"stages": {"wireframe": {}}},
+                    {"stages": {"wireframe": {"mode": "report"}}}):
+            with self.subTest(cfg=cfg if cfg is None else sorted(cfg)):
+                self.assertFalse(store.drawings_on(cfg))
+                self.assertEqual(stages.switched_on(cfg, registry), {"docs": 2})
+                self.assertNotIn("wireframe", stages.switched_on(cfg, stages.STAGES))
 
     def test_verify_and_review_follow_build_and_merge_has_its_own_mode(self):
         registry = {"build": 1, "verify": 2, "review": 3, "merge": 4, "docs": 5}
@@ -3302,7 +3315,7 @@ class VoiceTest(unittest.TestCase):
             p.relative_to(stages.PROMPTS_DIR).as_posix()[:-len(".md")]
             for p in stages.PROMPTS_DIR.rglob("*.md"))
             if VOICE in stages.prompt(name).split("\n")]
-        self.assertEqual(carriers, ["groom", "questions", "review"])
+        self.assertEqual(carriers, ["groom", "questions", "review", "wireframe"])
         for name in carriers:
             for mode in store.INSTRUCTION_MODES:
                 with self.subTest(prompt=name, mode=mode):
