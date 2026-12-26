@@ -5,7 +5,9 @@ sub-project 6 of `2026-12-14-agentic-factory-design.md`. The voice of
 `2026-12-25-factory-asks-design.md` ("The voice") binds every text the maintainer reads.
 
 Two releases: **0.22.0** (Part 1: the drawing, the card, the build and its review) and
-**0.23.0** (Part 2: the mock page). Part 1 ships without a mock button.
+**0.23.0** (Part 2: the mock page). Part 1 is built and shipped without a mock button. Part 2 is
+planned now (`docs/superpowers/plans/2026-12-26-factory-mock-page.md`); what its plan settled is
+under "Settled while planning", in "For Part 2".
 
 ## Why
 
@@ -193,7 +195,8 @@ in headless Chrome on a temporary project.
 
 # Part 2: the mock page (0.23.0)
 
-Planned, not settled; its own plan settles it.
+The three points below are the approved design. What they leave open is settled in "For Part 2"
+under "Settled while planning", and where the two differ the entries there win.
 
 - **Show me a mock page** on the card, and `--mock`. The item goes to `wireframe` for a run that
   returns one HTML page as text (structured result, read-only tools), then back to `decide`.
@@ -209,6 +212,8 @@ Planned, not settled; its own plan settles it.
 
 Entries 1 to 9 are about where an item goes, 10 to 14 about the record and the config, 15 to 20
 about the build and its review, 21 to 30 about what the maintainer sees, 31 about the release.
+Those are about Part 1. Entries 57 to 86 are about Part 2 and stand at the end of this section:
+32 to 56 were taken by the building of Part 1.
 An entry that says "the spec says" corrects the text above.
 
 1. **More places than section 1 names can move an item to `build`.** Section 1 names four.
@@ -320,6 +325,121 @@ An entry that says "the spec says" corrects the text above.
     false. The build prompt says that on a new screen every part is to be built.
 31. **Both editors must be restarted with this release.** An editor of an older version reports a
     file of version 11 as unsupported and cannot open it. The CLI's interface version becomes 1.8.
+
+## For Part 2
+
+57. **The drawing stays what is approved.** No rule that lets an item go to `build` reads the mock
+    page: `approved`, `drawing_waits`, `ready_to_leave` and `target` stay as they are in 0.22.0.
+    Why: the page is a model's idea of a look, and the review could not compare a change with it.
+58. **One stage, two runs.** The item goes to `wireframe`, as the design says, and the stage's one
+    handler makes a mock page when the row asks for one and a drawing otherwise. It uses the
+    settings of `stages.wireframe` (model, turns, budget, time). Why: a stage of its own would need
+    a name, a place in every list of stages and a config block, for a run that differs in its prompt
+    and its result only.
+59. **The row says which run is meant.** `wireframe.mock` is one optional key with a `state`:
+    `asked`, `made` (with the run's name) or `failed`, and the time. `asked` is needed because an
+    item that is drawn again also has a drawing on its row at that stage. It lasts until the item is
+    back at `decide`.
+60. **Schema version 12** is asked for by `wireframe.mock` and by nothing else, in the way version
+    11 was added. The first request writes it. A project that never asks for a mock page keeps its
+    version.
+61. **A mock page that cannot be made gives the drawing back.** The engine parks an item after its
+    last failed attempt. A handler may now say what to do instead (`gaveUp`): the item goes to
+    `decide` with its drawing and the state `failed`. A shortcut, the other hook the engine has,
+    could not do it: with one attempt allowed the item is parked before any shortcut is asked. A
+    stop, a hold and an unexplained failure are handled as for every stage. A drawing that cannot be
+    made is still parked.
+62. **The way back by hand.** While the factory is stopped or held, the item waits at `wireframe`
+    and its drawing cannot be answered. `factory set-stage <path> <id> decide` gives the drawing
+    back at once. The refusal of an answer and `factory drawing <path> <id>` name it. Putting the
+    item at `wireframe` by hand asks for a new drawing, as entry 14 says, so a request that is open
+    then is dropped.
+63. **Approve and Ask for changes are refused while the page is made,** as answers are while a
+    drawing is made (entry 5). Why: an approval would start a build beside a run whose page nobody
+    has seen yet, and the operator asked to see it first.
+64. **Refused with drawings off.** Nobody would make the page and the item would wait at a stage
+    that is off. The refusal says so and nothing moves. When drawings are switched off after the
+    request, `factory status` and the Factory tab name the item with its way back, beside the items
+    of entry 55.
+65. **Refused while there is a page to open.** A page that is gone or failed can be asked for again,
+    as often as the operator likes. Why: one press must not pay for the same page twice, and a new
+    look is asked for by a change to the drawing.
+66. **The mock page belongs to one drawing.** A change asked for, a changed answer and a disputed
+    assumption drop it with the approval, because each leads to a new drawing. A new groom and new
+    questions clear the whole record. It is not made again by itself. An approval keeps a page that
+    was made and drops the news that one failed.
+67. **The page is written again by code.** The design says that code refuses a page with a script, a
+    form and the like. A list of bad things is never whole, so the check has a list of harmless
+    elements and attributes, and it does not keep the model's page: it writes a new one that holds
+    only what the lists allow, with every text escaped again. Why: a browser may read an odd page in
+    another way than Python's parser does. This way the browser never gets the odd page.
+68. **What refuses a page, and what is only left out.** An element that is not on the list, any
+    attribute that starts with `on`, an address anywhere but `#...` in a link and a picture inside
+    the page, and a style with an unlisted rule or function refuse the page. Any other unlisted
+    attribute is left out and the page is kept. Why: a stray `data-id` can do nothing, and a paid
+    run must not be lost for it.
+69. **Form fields and buttons may be shown,** since the page shows a screen. A `form` element may
+    not, as the design says, and a button is always written as `type="button"`. So nothing on the
+    page can send anything, also without the policy.
+70. **Pictures.** `data:image/` of the types png, jpeg, gif and webp, in an `img` or in a style, and
+    inline SVG of plain shapes. No SVG file as a picture, no gradient, filter or `use`: each of
+    these can name an address.
+71. **A reason never repeats the page.** It names the element from a fixed list, or says that
+    something is not on the list. Why: the reason goes to the row, the events and the next run's
+    input, and the page is a model's text.
+72. **The size: 64 KiB.** The page comes back as one answer, and 64 KiB of HTML is about 20,000
+    tokens, which one answer can hold. A build reads the file with one Read, which stops at 25,000
+    tokens. It is far below what the engine takes of a result. The prompt asks for less than half of
+    it. The result schema has no limit: the CLI enforces one and the run can then end with no
+    result.
+73. **The page is kept by the run's validation,** in the run's own folder
+    (`factory/runs/<run>/mock.html`), not by the step that moves the item, because the editor waits
+    on the lock that step holds.
+74. **It is kept for about a week, on one computer.** The daily upkeep removes a run's folder after
+    7 days, and the folder is git-ignored. So "gone" is an ordinary answer for every reader: the
+    card says it and offers to make the page again, the route says one sentence, and the build goes
+    on without it. The page is not kept longer for an item that waits: that would need a rule of its
+    own for one file, and asking again costs one run.
+75. **A name on the row opens nothing by itself.** The row can arrive with a pull. The run's name
+    must have the exact shape of a drawing run of this very item, no link is followed on the way,
+    and only a regular file within the size is read.
+76. **The page is checked again every time it is read,** for the tab and for the build. The file on
+    disk is not trusted.
+77. **The route takes an item's id and nothing else.** Whatever is wrong (no such item, no page, a
+    page that no longer passes) is the same 404 with one sentence. It sends the design's policy with
+    `base-uri`, `form-action` and `frame-ancestors` set to `'none'`, which `default-src` does not
+    cover, and `nosniff`, `no-referrer` and `no-store`. `no-store` keeps a page that was cleaned up
+    from coming back out of the browser's own store.
+78. **The card.** While the drawing waits it says what a mock page is and has the button. While the
+    page is made the drawing stays readable in the tab, under a heading of its own, and is not
+    counted as waiting. A change typed and not sent holds the button back, as it does Approve. The
+    link opens the page in a new tab that knows nothing of the editor.
+79. **Telegram says once that the page is ready, or that it could not be made.** The drawing's
+    message was sent before, so its key gains the time of the mock page. No part of the page is sent
+    and there is no button.
+80. **The build reads the page as a file.** Prepare writes it into the new copy as
+    `.factory/mock.html`, as it does with the patch of an earlier build, and the input names it
+    (`mockPage`). Why not in the input itself: the input is indented JSON, and a page in it would be
+    one line that the Read tool cuts. It is given only with an approved drawing. The prompt says
+    that it is data, that it guides the look only, that its code is never copied, and that the
+    drawing wins.
+81. **A row names a mock page after a build only when one guided it.** When a build was not given
+    the page (it was gone) and does not continue a build that was, the mock is taken off the row.
+    Why: the pull request's line must be true.
+82. **The reviewer is not given it and is not told of it.** The review compares with the drawing
+    only.
+83. **The pull request says one line in its full detail,** "A mock page guided the look of this
+    build.", and nothing else of it. It is no point to look at and changes no gate.
+84. **A result for a request that is gone is a failed attempt.** When the operator takes the item
+    back during the run and asks for the other kind of run before the first one ends, the first
+    result is refused and counted. It is rare, and counting it is the engine's ordinary rule.
+85. **Two copies of the build's prompt move again.** Every project's build reads one more bullet, as
+    in entry 20.
+86. **Left over from Part 1, repaired in the same release:** a character no file can hold is named
+    as a problem of the row and raises nothing; two readers take a damaged row; a refused result is
+    said in the handler's own words, without "next raised". Two limits are said in the documents: a
+    long change can leave no room for the new drawing on a nearly full row, and an address in the
+    product that looks like a folder of a computer is shortened on the card.
 
 # Settled while building
 
