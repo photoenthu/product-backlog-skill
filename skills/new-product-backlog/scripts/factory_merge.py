@@ -85,6 +85,7 @@ import factory_intake as intake
 import factory_notify as notify
 import factory_review as review
 import factory_windows as windows
+import factory_wireframe
 import factory_workspace as ws
 
 UNCLASSED = "(none)"            # build.classes for a path in no class: never a class name
@@ -627,6 +628,8 @@ def _detail(item) -> str:
     before or after the merge: nothing holds the pull request for them),
     what the review found unfinished, how the change differs from the
     approved drawing (off_drawing), and the surfaces the build left out.
+    One line says that a mock page guided the look, when one did; nothing of
+    the page is here.
     For a build that edited instruction files (instruction_notes; only in
     the mode `edit`), a section "Instruction files changed" before "For you
     to add", one line per file with git's two counts, and, when the review
@@ -640,6 +643,8 @@ def _detail(item) -> str:
     verified, reviewed = _rec(obj, "verify"), _rec(obj, "reviewed")
     out = ["Summary: " + safe(built.get("summary") or "The build gave no summary.",
                               core.SUMMARY_MAX), ""]
+    if factory_wireframe.mock_guided(obj):
+        out += [asks.MOCK_GUIDED, ""]
     *recorded, left_out = [(head, [f"- {line}" for line in lines])
                            for head, lines in _recorded(item, safe)]
     for head, lines in recorded:

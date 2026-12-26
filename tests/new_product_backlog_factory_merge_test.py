@@ -3942,6 +3942,21 @@ class DrawingNotesTest(unittest.TestCase):
                                  ["undrawn"] if person else [])
                 self.assertIs(flag in merge._detail(it), person)
 
+    def test_one_line_says_that_a_mock_page_guided_the_look(self):
+        made = {"state": "made", "at": "2026-12-25T10:30:00Z",
+                "run": "20261225T103000Z-wireframe-BL-001"}
+        for words, record, said in (
+                ("made", dict(APPROVED, mock=made), True),
+                ("none", APPROVED, False),
+                ("failed", dict(APPROVED, mock={"state": "failed", "at": made["at"]}), False),
+                ("nobody approved the drawing", dict(WIREFRAME, mock=made), False),
+                ("a wrong shape", dict(APPROVED, mock=[made]), False)):
+            with self.subTest(words=words):
+                text = merge._detail(item(wireframe=copy.deepcopy(record)))
+                self.assertEqual(text.count("A mock page guided the look of this build."),
+                                 1 if said else 0)
+                self.assertNotIn(made["run"], text)
+
     def test_off_drawing_reads_a_row_of_any_shape(self):
         for odd in (None, 5, "x", {}, [None], [{"what": 5}], [{"what": "a"}]):
             self.assertEqual(merge.off_drawing({"factory": {"reviewed": {"offDrawing": odd}}}), [])

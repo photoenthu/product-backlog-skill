@@ -2320,6 +2320,15 @@ class DrawingReviewTest(Drawn):
         self.assertEqual((given["wireframe"], given["asksScreens"], given["operatorNotes"]),
                          (DRAWING, True, []))
 
+    def test_the_reviewer_is_not_given_the_mock_page(self):
+        item = self.item()
+        run = "20261226T101500Z-wireframe-BL-001"
+        item["factory"]["wireframe"]["mock"] = {"state": "made", "at": at(NOW), "run": run}
+        given = review.review_input(item, self.cfg, core.load(self.backlog), self.ctx())
+        self.assertEqual(given["wireframe"], DRAWING)
+        self.assertNotIn("mockPage", given)
+        self.assertNotIn(run, json.dumps(given))
+
     def test_the_operators_notes_are_given_whoever_sent_the_item_back_last(self):
         item = self.item()
         item["factory"]["wireframe"]["later"] = [{"at": at(NOW), "text": "No heading."},

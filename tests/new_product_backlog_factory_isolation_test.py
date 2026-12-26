@@ -32,6 +32,7 @@ GitHub name is given by patching factory_git.remote_slug, Telegram is a
 local fake, and the machine folder, the work and temporary roots and HOME
 are temporary."""
 import copy
+import http.client
 import io
 import json
 import os
@@ -40,6 +41,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -66,6 +68,7 @@ import factory_events as events  # noqa: E402
 import factory_git as fgit  # noqa: E402
 import factory_intake as intake  # noqa: E402
 import factory_machine as machine  # noqa: E402
+import factory_mock  # noqa: E402
 import factory_questions as questions  # noqa: E402
 import factory_review as review  # noqa: E402
 import factory_stages as stages  # noqa: E402
@@ -180,6 +183,12 @@ DRAWING = {
              "does": "Sends the email and says so."}]}],
         "states": [{"when": "No account", "shows": "The same message, so nobody learns more."}]}]}
 
+# The sixth walk: a page the check refuses, then one it takes.
+MOCK_BAD = "<h1>Reset</h1><script>alert(1)</script>"
+MOCK_GOOD = ("<!doctype html><style>.card{padding:24px}</style><main class=\"card\">"
+             "<h1>Reset your password</h1><p>Grey card, wide margins</p>"
+             "<button>Send link</button></main>")
+
 SLUG = "o/r"
 OTHER_COMMIT = "the other session's own commit"
 URL = "https://github.com/o/r/pull/5"
@@ -216,6 +225,9 @@ class FullDayIsolationTest(unittest.TestCase):
         # The fourth walk: triage's result, each drawing run's input, and what
         # the review adds to its usual result.
         self.triage, self.drawings, self.review_adds = TRIAGE, [], None
+        # The sixth walk: each mock run's input, the page the next one gives,
+        # and what the last build found in its copy.
+        self.mocks, self.mock_page, self.build_page = [], MOCK_GOOD, None
         core.init(self.path)
         data = core.load(self.path)
         for name, priority in (("Export the report", "high"), ("Fix the chart colours", "critical")):
@@ -280,6 +292,10 @@ class FullDayIsolationTest(unittest.TestCase):
         if schema is wireframe.WIREFRAME_SCHEMA:
             self.drawings.append(self.given(spec))
             return good(copy.deepcopy(DRAWING))
+        if schema is wireframe.MOCK_SCHEMA:
+            self.mocks.append(self.given(spec))
+            self.assertEqual(spec["tools"], "Read,Grep,Glob")
+            return good({"page": self.mock_page})
         if self.review_adds is not None and schema is review.REVIEW_SCHEMA:
             self.review_saw = {"input": self.given(spec)}
             return good(dict(copy.deepcopy(REVIEW), **copy.deepcopy(self.review_adds)))
@@ -298,6 +314,8 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertFalse(str(repo).startswith(str(self.root)), repo)
         env = dict(os.environ, **spec["extraEnv"])
         self.build_saw = json.loads(Path(spec["inputCopy"]).read_text(encoding="utf-8"))
+        page = repo / ".factory" / "mock.html"
+        self.build_page = page.read_text(encoding="utf-8") if page.exists() else None
         (repo / "src" / "chart.py").write_text(self.chart)
         paths = ["src/chart.py"]
         if self.edit_instructions:
@@ -453,6 +471,24 @@ class FullDayIsolationTest(unittest.TestCase):
             thread.join(timeout=5)
             committer.close()
         return settled
+
+    def open_mock(self, item_id):
+        """(status, headers, text) of the mock page, as the link in the tab
+        opens it."""
+        handler = server.make_handler(self.path, root=self.root)
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        conn = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=30)
+        try:
+            conn.request("GET", f"/api/factory/mock?id={item_id}")
+            reply = conn.getresponse()
+            return reply.status, dict(reply.getheaders()), reply.read().decode()
+        finally:
+            conn.close()
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
 
     def accept_by_server(self, item_id):
         """The Factory tab's Accept."""
@@ -1266,6 +1302,131 @@ class FullDayIsolationTest(unittest.TestCase):
         kinds = [e["type"] for e in events.recent(self.path, 200)]
         self.assertEqual([kinds.count(k) for k in ("wireframe-drawn", "wireframe-dropped",
                                                    "wireframe-approved")], [2, 1, 1])
+        self.assert_owned(day_start, "over the whole walk")
+
+    @requires_sandbox
+    def test_a_mock_page_is_asked_for_made_and_guides_the_build(self):
+        """The sixth walk: a drawing waits, the operator asks for a mock page.
+        The first page cannot be used, twice, and the drawing comes back as it
+        was. The second request gives one. It is opened, the drawing is
+        approved, and the build is given the page. Nothing of the page is in
+        the backlog, an event, a commit or the pull request."""
+        day_start = self.git("rev-parse", "HEAD").strip()
+        slug = mock.patch.object(fgit, "remote_slug", return_value=SLUG)
+        slug.start()
+        self.addCleanup(slug.stop)
+        log = planned_gh(self, {"pr list": [{"out": "[]"}, {"out": json.dumps(
+            [{"number": 5, "url": URL, "isCrossRepository": False}])}],
+            "pr create": {"out": URL + "\n"}}, self.path.parent)
+        cfg = store.load_config(self.path)
+        for stage in ("wireframe", "build", "merge"):
+            cfg["stages"][stage]["mode"] = "on"
+        cfg["stages"]["verify"]["commands"] = [{"name": "chart", "run": "test -f src/chart.py",
+                                                "timeoutSeconds": 60}]
+        store.save_config(self.path, cfg)
+        self.triage = dict(TRIAGE, scores={k: 2 for k in SCORES}, screens="new")
+        now = DAY
+
+        def ticks_until(stage, what):
+            nonlocal now
+            for _ in range(8):
+                self.exec_tick(now, what)
+                now += timedelta(minutes=10)
+                if self.stage_of("BL-002") == stage:
+                    return
+            self.fail(f"never at {stage}: {what}, at {self.stage_of('BL-002')}")
+
+        def ask():
+            mark = self.git("rev-parse", "HEAD").strip()
+            settled = self.post("/api/factory/drawing", {
+                "id": "BL-002", "since": self.row("BL-002")["stageSince"], "action": "mock"})
+            self.assertEqual((settled["action"], settled["stage"]), ("mock", "wireframe"))
+            self.assertEqual(self.entry("BL-002", now)[0]["drawingAsk"]["state"], "mock")
+            self.assert_owned(mark, "after a mock page was asked for")
+
+        ticks_until("decide", "before the triage card")
+        self.accept_by_server("BL-002")
+        ticks_until("decide", "before the drawing")
+        drawn = self.row("BL-002")["wireframe"]
+        card = self.entry("BL-002", now)[0]["drawingAsk"]
+        self.assertEqual((card["state"], card["mockAsk"], card["mockOpen"]), ("waits", True, False))
+        self.assertEqual(self.mocks, [])                            # never made unasked
+
+        # Two pages the check refuses: the drawing is back, not parked.
+        ask()
+        # An approval while the page is being made is refused: nothing moves.
+        before = self.path.read_bytes()
+        with self.assertRaises(urllib.error.HTTPError) as refused:
+            self.post("/api/factory/drawing", {
+                "id": "BL-002", "since": self.row("BL-002")["stageSince"], "action": "approve"})
+        self.assertEqual(refused.exception.code, 400)
+        self.assertIn("is waiting for its mock page",
+                      json.loads(refused.exception.read().decode())["error"])
+        refused.exception.close()
+        self.assertEqual((self.path.read_bytes(), self.stage_of("BL-002")), (before, "wireframe"))
+        self.mock_page = MOCK_BAD
+        ticks_until("decide", "before the mock page was given up")
+        self.assertEqual(len(self.mocks), 2)
+        self.assertIn("<script> is not allowed", self.mocks[1]["previousProblem"])
+        row = self.row("BL-002")
+        self.assertEqual(row["wireframe"], dict(drawn, mock={
+            "state": "failed", "at": row["wireframe"]["mock"]["at"]}))
+        self.assertNotIn("parked", row)
+        shown, status = self.entry("BL-002", now)
+        self.assertEqual((shown["drawingAsk"]["state"], shown["drawingAsk"]["mockAsk"],
+                          status["drawings"]["waiting"]), ("waits", True, 1))
+        self.assertTrue(shown["drawingAsk"]["mock"].startswith(asks.MOCK_TEXTS["failed"]))
+        self.assertEqual(self.open_mock("BL-002")[0], 404)
+
+        # Asked again: one page, opened from the tab, and it is code's own copy.
+        ask()
+        self.mock_page = MOCK_GOOD
+        ticks_until("decide", "before the mock page")
+        self.assertEqual((len(self.mocks), self.mocks[2]["drawing"]), (3, DRAWING))
+        self.assertEqual(len(self.drawings), 1)                     # it was not drawn again
+        row = self.row("BL-002")
+        self.assertEqual({k: v for k, v in row["wireframe"].items() if k != "mock"}, drawn)
+        self.assertEqual(row["wireframe"]["mock"]["state"], "made")
+        self.assertEqual(json.loads(self.path.read_text())["schemaVersion"],
+                         core.MOCK_SCHEMA_VERSION)
+        self.assertTrue(self.entry("BL-002", now)[0]["drawingAsk"]["mockOpen"])
+        code, headers, text = self.open_mock("BL-002")
+        self.assertEqual((code, text), (200, factory_mock.checked(MOCK_GOOD)[0]))
+        self.assertTrue(headers["Content-Security-Policy"].startswith("sandbox; default-src 'none'"))
+        before = len(self.runs)
+        self.exec_tick(now, "while the drawing waits with its page")
+        now += timedelta(minutes=10)
+        self.assertEqual((self.stage_of("BL-002"), len(self.runs)), ("decide", before))
+
+        # Approved: the build is given the drawing, and the page beside it.
+        settled = self.post("/api/factory/drawing", {
+            "id": "BL-002", "since": row["stageSince"], "action": "approve"})
+        self.assertEqual(settled["stage"], "build")
+        self.review_adds = {"screens": "new", "offDrawing": []}
+        ticks_until("verify", "before the build")
+        self.assertEqual((self.build_saw["wireframe"], self.build_saw["mockPage"]),
+                         (DRAWING, ".factory/mock.html"))
+        self.assertEqual(self.build_page, text)
+        ticks_until("merge", "before the review")
+        self.assertNotIn("mockPage", self.review_saw["input"])
+        self.exec_tick(now, "after the pull request was opened")
+        [created] = [c for c in gh_calls(log) if c["key"] == "pr create"]
+        self.assertIn("A mock page guided the look of this build.", created["stdin"])
+
+        # Nothing of the page left its run's folder.
+        run = self.row("BL-002")["wireframe"]["mock"]["run"]
+        history = self.git("log", "-p", "--all")    # the pushed branch too
+        said = json.dumps(events.recent(self.path, 500))
+        for where, held in (("the backlog", self.path.read_text()), ("the events", said),
+                            ("the commits", history), ("the pull request", created["stdin"]),
+                            ("the review's input", json.dumps(self.review_saw["input"]))):
+            for of_the_page in ("Grey card", ".card{padding", "alert(1)"):
+                self.assertNotIn(of_the_page, held, where)
+        self.assertNotIn(run, created["stdin"])
+        kinds = [e["type"] for e in events.recent(self.path, 500)]
+        self.assertEqual([kinds.count(k) for k in ("wireframe-drawn", "wireframe-mock-asked",
+                                                   "wireframe-mock-failed", "wireframe-mock-made",
+                                                   "wireframe-approved")], [1, 2, 1, 1, 1])
         self.assert_owned(day_start, "over the whole walk")
 
 

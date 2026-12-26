@@ -70,6 +70,13 @@ def mock_of(obj) -> dict:
     return found if isinstance(found, dict) else {}
 
 
+def mock_guided(obj) -> bool:
+    """Whether a mock page guided the build on the row: the drawing is
+    approved and the row still names a page that was made. A build that was
+    not given it took it off the row (factory_build._mock_not_used)."""
+    return approved(obj) is not None and mock_of(obj).get("state") == "made"
+
+
 def mock_asked(obj) -> bool:
     """Whether the row's drawing waits for a mock page: the stage's next run
     then makes that page and not a drawing."""

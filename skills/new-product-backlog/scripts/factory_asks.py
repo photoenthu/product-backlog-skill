@@ -1332,6 +1332,8 @@ MOCK_NEWS = {"made": "the mock page you asked for is ready, in the Decisions tab
 """What Telegram says when the drawing is back, after the item's name."""
 MOCK_NEWS_SHORT = {"made": "A mock page is ready on {item}.",
                    "failed": "A mock page could not be made on {item}."}
+MOCK_GUIDED = "A mock page guided the look of this build."
+"""The pull request's one line on it. Nothing of the page itself leaves the computer."""
 MOCK_REFUSED = {
     "off": "drawings are switched off in this project (stages.wireframe.mode), so nobody would "
            "make a mock page: nothing was changed",

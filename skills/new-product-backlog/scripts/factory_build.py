@@ -74,6 +74,7 @@ import factory_events as events
 import factory_exec as fexec
 import factory_git as fgit
 import factory_governor as governor
+import factory_mock
 import factory_runner
 import factory_workspace as ws
 
@@ -260,6 +261,7 @@ REPLAY_BRANCH_MOVED = "the item's branch no longer names the last build's commit
 REPLAY_NOT_FETCHED = "the last build's commit could not be fetched into the copy: {said}"
 LAST_PATCH = ".factory/last.patch"      # in the copy, from its root: the last build's change
 LAST_PATCH_MAX = 2 * 1024 * 1024        # bytes of it, at most
+MOCK_PAGE = ".factory/mock.html"        # in the copy, from its root: the approved drawing's mock page
 
 
 # ------------------------------------------------------------- the level ----
@@ -2208,6 +2210,36 @@ def _leave_patch(backlog_path, item, root, repo, memo) -> None:
     ws.note(backlog_path, item["id"], "lastPatch", LAST_PATCH)
 
 
+def _leave_mock(backlog_path, item, repo) -> None:
+    """Write the mock page of the drawing the operator approved into the new
+    copy `repo` as MOCK_PAGE, checked again (factory_mock.read), and note it
+    in meta.json ("mockPage") for build_input. Nothing is written, and the
+    build goes on without it, when there is none, when it is no longer on
+    this computer, or when the base's own tree holds a .factory that is not a
+    real folder or a file of that name. The file is new (O_EXCL) and no link
+    is followed. Raises OSError as _leave_patch does."""
+    import factory_wireframe
+    if factory_wireframe.approved(item.get("factory")) is None:
+        return
+    page = factory_mock.read(backlog_path, item)
+    if page is None:
+        return
+    folder = Path(repo) / ".factory"
+    try:
+        os.mkdir(folder, 0o755)
+    except FileExistsError:
+        if folder.is_symlink() or not folder.is_dir():
+            return
+    try:
+        fd = os.open(folder / Path(MOCK_PAGE).name,
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    except FileExistsError:
+        return
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(page)
+    ws.note(backlog_path, item["id"], "mockPage", MOCK_PAGE)
+
+
 def build_prepare(item, cfg, ctx) -> None:
     """Refuse the tick (factory.NotNow, never an attempt) when the build
     cannot start now; else make a new attempt on the fetched base and run
@@ -2273,7 +2305,8 @@ def build_prepare(item, cfg, ctx) -> None:
     so the shortcut does not try again. After a replay that conflicted, the
     last build's change is left in the new copy as .factory/last.patch
     (_leave_patch), on every attempt of that return: the copy itself is at
-    the base.
+    the base. The mock page of the approved drawing, when there is one, is
+    left there as .factory/mock.html (_leave_mock), on every attempt.
 
     However the set-up ends, what its commands left running is ended
     (factory_workspace.end_left_behind), and make ends what earlier
@@ -2339,6 +2372,7 @@ def build_prepare(item, cfg, ctx) -> None:
                 ws.note(backlog, item["id"], REPLAY_KEY, memo)
                 if memo["result"] == "conflict":
                     _leave_patch(backlog, item, root, made["repo"], memo)
+            _leave_mock(backlog, item, made["repo"])
         except (ws.CopyMoved, ws.CopyEmpty) as e:    # the base moved: the next tick tries again
             _memo_kept(backlog, item, memo)
             raise NotNow("fetch", e.text or e.kind) from None
@@ -2394,7 +2428,9 @@ def build_input(item, cfg, data, ctx) -> dict:
     one commit (meta.json's "continues", written by make), or as the patch
     prepare left after a replay that conflicted (`lastPatch`, with the files
     in `conflicts`). `wireframe` is the drawing the operator approved, or
-    null: a drawing nobody approved is never given. `operatorNotes` is what
+    null: a drawing nobody approved is never given. `mockPage` names its mock
+    page in the copy when prepare left one there, or is null: the page itself
+    is never in the input. `operatorNotes` is what
     they wrote after that, when they sent a finished build back, oldest
     first."""
     import factory_decisions as decisions
@@ -2413,6 +2449,7 @@ def build_input(item, cfg, data, ctx) -> dict:
         "item": {key: item.get(key) for key in ("id", "name", "description")},
         **decisions.given(obj),
         "wireframe": factory_wireframe.approved(obj),
+        "mockPage": MOCK_PAGE if meta.get("mockPage") == MOCK_PAGE else None,
         "operatorNotes": factory_wireframe.operator_notes(obj),
         "triage": {key: triage.get(key) for key in ("taskType", "complexity", "door")},
         "verify": [{"name": c["name"], "run": c["run"]}
@@ -3472,11 +3509,31 @@ def _validate_held(result, item, ctx, branch, base, repo) -> list:
 
 # ------------------------------------------------------------------- next ----
 
+def _mock_not_used(item, backlog_path, run):
+    """{"wireframe": the row's drawing without its mock page} when this build
+    was not given the page and continues no earlier build, else {}. So after a
+    build the row names a mock page only when one guided the build, which is
+    what the pull request says of it. A build that continues an earlier one
+    keeps what the earlier one left on the row."""
+    import factory_wireframe
+    obj = item.get("factory") or {}
+    if factory_wireframe.mock_of(obj).get("state") != "made":
+        return {}
+    try:
+        seen = _run_file(backlog_path, run, "input.json")
+    except core.BacklogError:
+        seen = {}
+    if seen.get("mockPage") == MOCK_PAGE or seen.get("continues") is True:
+        return {}
+    return {"wireframe": {k: v for k, v in obj["wireframe"].items() if k != "mock"}}
+
+
 def build_next(item, result, ctx) -> dict:
     """The item's next stage from a result that passed build_validate. Runs
     inside core.write_lock: no git and no slow work. It reads only the
     run's build.json (what validate found), from the run folder ctx["run"]
-    names.
+    names, and the run's input.json for a row with a mock page
+    (_mock_not_used).
 
     The record says the method, and for a full build the sub-agents the
     run's record showed and whether a reviewer came last (from build.json);
@@ -3537,7 +3594,8 @@ def build_next(item, result, ctx) -> dict:
     if isinstance(dropped, int) and not isinstance(dropped, bool) and dropped > 0:
         said["docNotesDropped"] = dropped
     return {"stage": "verify",
-            "factory": {"build": record, "verify": None, "reviewed": None},
+            "factory": {"build": record, "verify": None, "reviewed": None,
+                        **_mock_not_used(item, ctx["backlog_path"], run)},
             "events": [["built", said]]}
 
 
