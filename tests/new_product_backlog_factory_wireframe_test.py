@@ -839,6 +839,13 @@ class MockTest(Project):
         self.ask()
         self.assertTrue(wireframe.mock_asked(self.obj()))
 
+    def test_three_backticks_on_a_page_are_the_pages_own(self):
+        self.put()
+        self.ask()
+        page = PAGE.replace("<h1>", "<p>Type ```js here</p><h1>")
+        self.assertEqual(self.tick({"page": page})["result"], "ok")
+        self.assertIn("Type ```js here", factory_mock.read(self.path, self.item()))
+
     def test_a_page_that_no_longer_passes_the_check_counts_as_gone(self):
         """It is on the disk, but nobody can open it: it can be asked for again."""
         self.put()

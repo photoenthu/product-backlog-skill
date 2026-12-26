@@ -2907,6 +2907,38 @@ class GroomTickTest(GroomTick):
         for key in ("description", "notes", "dependencies", "status"):
             self.assertEqual(item[key], before[key])
 
+    def test_a_code_block_of_the_items_own_description_is_kept(self):
+        # Made one backtick, it would be a change nobody proposed, and a
+        # `stands` that repeats the text would be refused for it.
+        text = "Run this:\n```\nmake chart\n```"
+        data = self.data()
+        core.edit_item(data, self.a, description=text)
+        core.save(self.path, data)
+        self.put(self.a, {"stage": "groom", "stageSince": at(GNOW), "attempts": {}})
+        self.answer = stands(summary="Still ```needed```.", changes={"description": text})
+        self.assertEqual(self.tick()["result"], "ok")
+        self.assertEqual(self.item()["factory"]["groom"]["summary"], "Still `needed`.")
+        self.assertEqual(stages.without_brief(self.item()["description"]).strip(), text)
+
+    def test_a_code_block_in_a_rewrite_or_a_part_is_kept(self):
+        for n, (key, answer) in enumerate((
+                ("changes", stands(verdict="revise", changes={"description": "```\na\n```"})),
+                ("parts", stands(verdict="split", brief=None, parts=[
+                    {"name": "One ```a```", "description": "```\na\n```"},
+                    {"name": "Two", "description": "b"}])))):
+            with self.subTest(key=key):
+                self.put(self.a, {"stage": "groom", "stageSince": at(GNOW), "attempts": {}})
+                cfg = store.load_config(self.path)
+                cfg["stages"]["groom"]["mode"] = "report"
+                store.save_config(self.path, cfg)
+                self.answer = answer
+                self.assertEqual(self.tick(GNOW + timedelta(minutes=10 * n))["result"], "ok")
+                pending = self.item()["factory"]["groom"]["pending"][key]
+                if key == "parts":
+                    self.assertEqual(pending[0]["name"], "One `a`")
+                    pending = pending[0]
+                self.assertEqual(pending["description"], "```\na\n```")
+
     def test_a_result_that_fails_its_checks_costs_one_attempt(self):
         self.answer = stands(evidence=[{"kind": "commit", "ref": "abcdef1234567",
                                         "note": "made up"}])

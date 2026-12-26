@@ -69,6 +69,7 @@ import factory_git as fgit  # noqa: E402
 import factory_intake as intake  # noqa: E402
 import factory_machine as machine  # noqa: E402
 import factory_mock  # noqa: E402
+import factory_notify as notify  # noqa: E402
 import factory_questions as questions  # noqa: E402
 import factory_review as review  # noqa: E402
 import factory_stages as stages  # noqa: E402
@@ -200,6 +201,17 @@ cat >> "$(dirname "$0")/../pushed.log"
 """
 
 
+def fenced(value, keys=("why", "leadsTo", "summary", "check", "reason", "note", "changed", "title",
+                        "text", "selfContained")):
+    """`value` with a code fence at the end of each text under one of `keys`."""
+    if isinstance(value, list):
+        return [fenced(v, keys) for v in value]
+    if isinstance(value, dict):
+        return {k: v + " ```x```" if k in keys and isinstance(v, str) else fenced(v, keys)
+                for k, v in value.items()}
+    return value
+
+
 class FullDayIsolationTest(unittest.TestCase):
     def setUp(self):
         self._dir = tempfile.TemporaryDirectory()
@@ -218,6 +230,7 @@ class FullDayIsolationTest(unittest.TestCase):
         self.git("config", "user.name", "Factory Test")
         self.git("config", "commit.gpgsign", "false")
         self.runs = []
+        self.fenced = None      # a number: every run's texts hold a code fence, and how many did
         self.edit_instructions = False      # the third walk: the build edits CLAUDE.md too
         self.review_saw = None              # what that walk's review run found in its checkout
         self.build_saw = None               # the last build run's input
@@ -281,6 +294,14 @@ class FullDayIsolationTest(unittest.TestCase):
                 (self.root / "scratch.txt").read_text())
 
     def runner(self, spec, on_start=None, on_heartbeat=None):
+        done = self.answered(spec)
+        if self.fenced is not None:
+            done["structured"] = fenced(done["structured"])
+            self.assertIn("```", json.dumps(done["structured"]))
+            self.fenced += 1
+        return done
+
+    def answered(self, spec):
         self.runs.append(Path(spec["resultPath"]).parent.name)
         if spec.get("tools") == build.TOOLS:
             return self.build_run(spec)
@@ -817,6 +838,45 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assert_owned(day_start, "over the whole day")
         self.assertEqual(self.pushed_refs(), ["refs/heads/" + branch])
         self.assertEqual(sorted(self.remote_refs()), ["refs/heads/" + branch, "refs/heads/main"])
+
+    @requires_sandbox
+    def test_a_code_fence_in_the_runs_texts_costs_no_run_and_reaches_nobody(self):
+        self.fenced = 0
+        self.review_adds = {"ask": ASK, "findings": [
+            {"severity": "note", "file": "src/chart.py", "text": "Two colours only."}]}
+        now = self.walk_to_build()
+        slug = mock.patch.object(fgit, "remote_slug", return_value=SLUG)
+        slug.start()
+        self.addCleanup(slug.stop)
+        log = planned_gh(self, {"pr list": [{"out": "[]"}, {"out": json.dumps(
+            [{"number": 5, "url": URL, "isCrossRepository": False}])}],
+            "pr create": {"out": URL + "\n"}}, self.path.parent)
+        cfg = store.load_config(self.path)
+        cfg["stages"]["build"]["mode"] = "on"
+        cfg["stages"]["verify"]["commands"] = [
+            {"name": "chart", "run": "test -f src/chart.py", "timeoutSeconds": 60}]
+        store.save_config(self.path, cfg)
+        for what in ("the build", "verify", "the review", "the pull request"):
+            now += timedelta(minutes=10)
+            self.exec_tick(now, "after " + what)
+        # Groom, triage, questions, screen, build and review, each run once.
+        self.assertEqual((self.fenced, len(self.runs)), (6, 6), self.runs)
+        self.assertEqual([e["outcome"] for e in events.recent(self.path, 500)
+                          if e["type"] == "run-finished"], ["ok"] * 7)      # verify's too
+        item = core.get_item(core.load(self.path), "BL-002")
+        row = item["factory"]
+        self.assertEqual(row["groom"]["summary"], GROOM["summary"] + " `x`")
+        self.assertEqual(row["reviewed"]["reason"], REVIEW["reason"] + " `x`")
+        self.assertEqual(row["reviewed"]["ask"]["changed"], ASK["changed"] + " `x`")
+        self.assertIn("How to check: Run it. `x`", item["description"])
+        # The row and the brief, the pull request and what Telegram says.
+        [created] = [c for c in gh_calls(log) if c["key"] == "pr create"]
+        self.assertIn(ASK["points"][1]["title"], created["stdin"])
+        said = [notify.decision_text("repo", item, d, "on", "full", None, now)
+                for d in row["decisions"]]
+        self.assertIn("Part 1 decides what the chart shows. `x`", said[0])
+        for text in (self.path.read_text(), json.dumps(created), *said):
+            self.assertNotIn("```", text)
 
     @requires_sandbox
     def test_a_full_item_goes_through_build_verify_review_and_merge(self):

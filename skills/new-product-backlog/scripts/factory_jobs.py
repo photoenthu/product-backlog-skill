@@ -18,7 +18,8 @@ A job is a dict:
               failed attempt of the job, with no run. On a retry the engine
               adds previousProblem, today's last failure of the job.
   "result":   optional, as for a stage handler: "structured" takes the
-              run's structured_output (the spec sets jsonSchema).
+              run's structured_output (the spec sets jsonSchema), its code
+              fences made one backtick; "verbatim" as there.
   "validate": (result, data) -> list[str]
   "finish":   (backlog_path, cfg, result, now, run_id) -> dict
               Applies an accepted result. Called inside core.write_lock,

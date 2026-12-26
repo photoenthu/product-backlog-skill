@@ -609,6 +609,7 @@ stages.STAGES["wireframe"] = {
     "input": _input,
     "spec": _spec,
     "result": "structured",
+    "verbatim": ("page",),              # a mock page's HTML
     "validate": _validate,
     "next": _next,
     "gaveUp": _gave_up,

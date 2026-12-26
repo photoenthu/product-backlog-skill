@@ -163,7 +163,12 @@ A handler is a dict of three callables and some optional keys:
   "result":   optional. "structured": the result is the run's
               structured_output (the spec sets jsonSchema). Absent: the
               prompt must tell the skill to write its result as JSON to
-              result_path. Either way at most MAX_RESULT_BYTES.
+              result_path. Either way at most MAX_RESULT_BYTES. In a
+              structured result every run of three or more backticks is one
+              backtick before validate and next see it
+              (factory_stages.without_fences).
+  "verbatim": optional, with "structured": the keys whose value, at any
+              depth, is left as the run gave it (a page, a description).
   "validate": (result: dict, item: dict) -> list[str]
               Problems with that result, for the row as it was loaded for
               the run. Empty means it is acceptable.
@@ -1966,6 +1971,12 @@ def _judge(path, work, done, cfg, now, interrupted=None):
     kind = work["handler"].get("result")
     if kind == "structured":
         stage_result, why = _structured_result(done)
+        if why is None:
+            try:
+                stage_result = factory_stages.without_fences(
+                    stage_result, work["handler"].get("verbatim", ()))
+            except RecursionError:
+                why = "the structured result is nested too deeply"
     elif kind is None:
         stage_result, why = _result_file(work["resultPath"])
     else:

@@ -1839,6 +1839,27 @@ class RecordTest(Project):
                                 ("next", {"verdict": "stands"})])
         self.assertEqual(self.factory_of(self.a)["stage"], "triage")
 
+    def test_a_code_fence_is_one_backtick_for_validate_and_next(self):
+        given = {"a": "see ```x``` and ````", "n": 3, "list": ["``", {"deep": "```js"}],
+                 "page": "<p>```</p>", "in": {"page": ["```"], "b": "`y`"}}
+        clean = {"a": "see `x` and `", "n": 3, "list": ["``", {"deep": "`js"}],
+                 "page": "<p>```</p>", "in": {"page": ["```"], "b": "`y`"}}
+        seen, done = [], good(structured=copy.deepcopy(given))
+        h = dict(structured(), verbatim=("page",))
+        h["validate"] = lambda result, item: seen.append(result) or []
+        h["next"] = lambda item, result: seen.append(result) or "triage"
+        self.assertEqual(self.tick(self.runner(done), stages={"groom": h})["result"], "ok")
+        self.assertEqual(seen, [clean, clean])
+        self.assertEqual(done["structured"], given)         # what the run returned is not touched
+
+    def test_a_result_nested_past_what_can_be_read_is_a_failed_attempt(self):
+        value = "x"
+        for _ in range(sys.getrecursionlimit() + 100):
+            value = [value]
+        result = self.tick(self.runner(good(structured={"a": value})),
+                           stages={"groom": structured()})
+        self.assertEqual(result["result"], "invalid-result")
+
     def test_a_structured_handler_ignores_the_result_file(self):
         result = self.tick(self.writes(), stages={"groom": structured()})
         self.assertEqual(result["result"], "invalid-result")

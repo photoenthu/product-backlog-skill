@@ -658,10 +658,27 @@ def _one_line(text) -> str:
 
 
 FENCE = "```"
+_FENCES = re.compile("`{3,}")
 # Control characters, line and paragraph separators, and lone surrogates
 # (which no UTF-8 file can hold: the save would raise).
 NOT_ONE_LINE = ("Cc", "Zl", "Zp", "Cs")
 JOINERS = ("\u200c", "\u200d")    # format characters a plain line may hold
+
+
+def without_fences(value, verbatim=()):
+    """A copy of `value` (what JSON holds) in which every run of three or more
+    backticks in a text is one backtick, so that no text of a run's result can
+    open a code block where it is shown or sent. What stands under a key named
+    in `verbatim`, at any depth, is as it was. RecursionError for a value
+    nested deeper than Python goes."""
+    if isinstance(value, str):
+        return _FENCES.sub("`", value)
+    if isinstance(value, list):
+        return [without_fences(v, verbatim) for v in value]
+    if isinstance(value, dict):
+        return {k: v if k in verbatim else without_fences(v, verbatim)
+                for k, v in value.items()}
+    return value
 
 
 def plain_line_problem(value: str):
@@ -672,7 +689,9 @@ def plain_line_problem(value: str):
     escape sequence. Nor a format character (category Cf: a directional mark
     or override, a byte-order mark, a tag), which can make a line read as
     something else; the two joiners (U+200C, U+200D) stay, as real scripts
-    and emoji need them."""
+    and emoji need them. A run's result reaches this with its fences gone
+    (without_fences, which the engine calls): a fence found here came another
+    way."""
     if any(unicodedata.category(char) in NOT_ONE_LINE for char in value):
         return "must be a single line with no control character"
     for char in value:
@@ -1663,6 +1682,9 @@ STAGES["groom"] = {
     "input": lambda item, cfg, data, ctx: groom_input(item, cfg, data, ctx["backlog_path"]),
     "spec": _groom_spec,
     "result": "structured",
+    # An item's own texts: a description may hold a code block, and one that
+    # was altered here would be a change the run did not propose.
+    "verbatim": ("changes", "description"),
     "validate": lambda result, item, ctx: groom_validate(result, item, ctx["data"], ctx["root"],
                                                          backlog_path=ctx["backlog_path"]),
     "next": groom_next,
