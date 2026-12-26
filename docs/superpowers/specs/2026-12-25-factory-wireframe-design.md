@@ -207,8 +207,8 @@ Planned, not settled; its own plan settles it.
 # Settled while planning
 
 Entries 1 to 9 are about where an item goes, 10 to 14 about the record and the config, 15 to 20
-about the build and its review, 21 to 28 about what the maintainer sees, 29 and 30 about the
-release. An entry that says "the spec says" corrects the text above.
+about the build and its review, 21 to 30 about what the maintainer sees, 31 about the release.
+An entry that says "the spec says" corrects the text above.
 
 1. **More places than section 1 names can move an item to `build`.** Section 1 names four.
    `intake._accept` (a triage suggestion accepted) reaches `build` through `place_after_triage`,
@@ -228,7 +228,8 @@ release. An entry that says "the spec says" corrects the text above.
 4. **An answer changed after the drawing was made.** At `build`, with an approved drawing, the
    item goes to `wireframe` at once. At `decide` it goes there once nothing is open and no review
    waits. This holds with the mode off too, as section 6 reads: the item then waits at
-   `wireframe`, and the summary of the action and `factory status` say why. An item put at
+   `wireframe`, and the summary of the action and `factory status` say why. The maintainer
+   confirmed this. An item put at
    `build` by hand with a drawing nobody approved stays at `build`.
 5. **Answers are refused while a drawing is being made.** The stages in which an answer may be
    given stay `decide` and `build`. The refusal names the stage as "drawing".
@@ -259,10 +260,24 @@ release. An entry that says "the spec says" corrects the text above.
 14. **Which drawing is current.** An item triaged before the switch has no `screens` and goes on.
     An item put at `wireframe` by hand is drawn again, also when it had a drawing. An item that is
     triaged again as not `new` goes to the build without a drawing.
-15. **The operator's note comes from the rework record,** which holds the latest return only. When
-    verify or the review sends the item back after the maintainer did, the note is replaced by
-    theirs, and the review gets no `operatorNote`. This is a limit of section 5's last point. A
-    record that keeps the note longer would be a new key with its own rules, and is not planned.
+15. **The note of a send-back is kept beside the drawing** (the maintainer's rule: "if you send a
+    pull request back with a note that contradicts the drawing, the build and the reviewer follow
+    the note"). The rework record holds the latest return only, so the next return by verify or
+    the review would lose it. The record gains one optional key, `wireframe.later`: at most the
+    last 5 notes, each `at` and `text` of at most 1000 (`core.SEND_BACK_NOTE_MAX`). It is part of
+    version 11.
+    - A send-back writes it when the row has an approved drawing, and nothing without one.
+    - The build and the review get the texts as `operatorNotes`, oldest first, in place of the
+      `operatorNote` of section 5. They win over the drawing, and a later note over an earlier
+      one. The rework evidence stays as it is.
+    - A lost approval leaves the notes on the record. A redraw gets them among its `notes`, with
+      what was asked on the card, in the order of time, and keeps them.
+    - Approve clears them: the approval is then the newer word. A new groom or new questions
+      clear them with the drawing.
+    - A send-back never fails for them. A row with no room is written without the whole list,
+      because older notes without the newest would be followed as the last word. The next build
+      still has the note as evidence.
+    - The card and the command line do not show them.
 16. **The review is judged by what its own prepare wrote** (`asksScreens`, and whether the row had
     an approved drawing), not by the config at the end. So a switch of the mode during a run fails
     no review.
@@ -298,7 +313,11 @@ release. An entry that says "the spec says" corrects the text above.
 28. **Damaged values.** `states` and `file` are optional and `beside` means nothing on the first
     part of an area. The card drops what it cannot read, part by part, and raises on nothing.
 29. **`factory doctor` names the stage also when it is off,** as "wireframe off", and says no more.
-30. **Both editors must be restarted with this release.** An editor of an older version reports a
+30. **Parts are marked NEW on a changed screen only** (ruled by the maintainer). On a new screen
+    every part is new and the tag "New screen" says it, so a mark on each is noise. The card
+    marks none there, whatever the record holds, and the prompt tells the run to leave `new`
+    false. The build prompt says that on a new screen every part is to be built.
+31. **Both editors must be restarted with this release.** An editor of an older version reports a
     file of version 11 as unsupported and cannot open it. The CLI's interface version becomes 1.8.
 
 # Settled while building
