@@ -421,15 +421,20 @@ class HandlerTest(Project):
     def test_a_drawing_leaves_room_for_the_answer_to_it(self):
         left = lambda obj: core.FACTORY_MAX_BYTES - len(json.dumps(
             obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
-        self.assertEqual(wireframe.ANSWER_ROOM, 1024)
+        # The longest note there is: no character it may hold takes more than four
+        # bytes as JSON, an escaped quote or backslash only two.
+        longest = "\U0001f600" * core.DRAWING_NOTE_MAX
+        size = lambda text: len(json.dumps(text, ensure_ascii=False).encode("utf-8"))
+        for char in ('"', "\\", "/", "\u00e9", "\u4e00", "\u200d", "\U0010fffd"):
+            self.assertLessEqual(size(char * core.DRAWING_NOTE_MAX), size(longest))
         pad = left(self.drawn_on_a_row_with(0)) - wireframe.ANSWER_ROOM
         obj = self.drawn_on_a_row_with(pad)
         self.assertEqual((obj["stage"], left(obj)), ("decide", wireframe.ANSWER_ROOM))
         full = self.path.read_text()
         for act, stage in (
                 (lambda: wireframe.approve(self.path, self.a, ActionTest.AT, "tab"), "build"),
-                (lambda: wireframe.ask_change(self.path, self.a, "x" * core.DRAWING_NOTE_MAX,
-                                              ActionTest.AT, "tab"), "wireframe")):
+                (lambda: wireframe.ask_change(self.path, self.a, longest, ActionTest.AT, "tab"),
+                 "wireframe")):
             with self.subTest(stage=stage):
                 self.path.write_text(full)
                 with core.write_lock(self.path):

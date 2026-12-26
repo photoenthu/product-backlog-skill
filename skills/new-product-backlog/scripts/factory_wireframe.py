@@ -364,13 +364,14 @@ def wireframe_validate(result, item, root) -> list:
     return problems
 
 
-ANSWER_ROOM = 1024
+ANSWER_ROOM = 2560
 """Bytes of the row's bound (core.FACTORY_MAX_BYTES) a drawing must leave free
 for the operator's answer to it: an approval, or a note on what to change. A
 drawing nobody could answer would hold its item until somebody took it out by
-hand. A note of core.DRAWING_NOTE_MAX characters fits when each is one byte; a
-long one in a script of three bytes a character may not, and is refused with
-nothing written."""
+hand. Every allowed answer fits: no character of a note takes more than four
+bytes as JSON (a quote and a backslash take two, a control character is
+refused), so the longest note, core.DRAWING_NOTE_MAX characters, is 2,000
+bytes, and the rest is for the fields around it."""
 
 
 def _fits(obj, record, now) -> bool:
