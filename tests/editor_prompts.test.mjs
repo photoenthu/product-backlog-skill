@@ -64,6 +64,7 @@ const fxAwayPullText = extract("fxAwayPullText");
 const fxBuildText = extract("fxBuildText");
 const fxInstructionsText = extract("fxInstructionsText");
 const deleteNotice = extract("deleteNotice");
+const fxPausedDrawings = extract("fxPausedDrawings");
 
 /* ---------- Whole-script parse guard ----------
  *
@@ -107,7 +108,7 @@ for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBack
                     "fxStageName", "dxShareText", "dxPrecedentRows",
                     "dxDecideBody", "fxResumeNotice", "fxTelegramLines", "fxPullRows", "fxAskLines", "fxMainText",
                     "fxBlockedCard", "fxCountsText", "fxNotNowLines", "fxMergeErrorText",
-                    "fxEditorText", "fxAwayPullText", "fxBuildText", "fxInstructionsText", "deleteNotice", "fxSettledText"]) {
+                    "fxEditorText", "fxAwayPullText", "fxBuildText", "fxInstructionsText", "deleteNotice", "fxSettledText", "fxPausedDrawings"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
   assert.ok(
     occurrences >= 2,
@@ -1986,6 +1987,14 @@ for (const none of [undefined, null, "x", 7, {}]) {
 }
 // No reason: no such line.
 assert.deepEqual(prRow({ why: [], whyWords: [] }).detail, ["Verification passed, review passed."]);
+
+/* ---------- fxPausedDrawings: the server's own sentences ---------- */
+const pausedText = "BL-012 waits for a drawing " + IMG;
+assert.deepEqual(fxPausedDrawings({ waiting: 0, paused: ["BL-012"], pausedText: [pausedText] }), [pausedText]);
+for (const none of [undefined, null, 5, "x", [], {}, { paused: ["BL-012"] }, { pausedText: "x" }, { pausedText: [7, null, ""] }]) {
+  assert.deepEqual(fxPausedDrawings(none), [], JSON.stringify(none));
+}
+assert.ok(!/waits for a drawing|drawings are switched off/.test(html), "the page holds no copy of the sentence");
 
 /* ---------- fxInstructionsText: builds may edit the instruction files ---------- */
 assert.equal(fxInstructionsText({ build: { mode: "report", instructions: "edit" } }),

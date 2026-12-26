@@ -222,16 +222,16 @@ def _decisions_line(status: dict, path) -> list:
 
 def _drawing_status(status: dict, path) -> list:
     """The `drawings:` lines of `factory status`: how many wait for the
-    operator, and each item that waits for a drawing nobody will make."""
+    operator, and each item that waits for a drawing nobody will make, in
+    the sentence the tab shows too."""
+    from factory_wireframe import paused_text
     shown = status.get("drawings") or {}
     where = shlex.quote(str(path)) if path is not None else "<path>"
     lines = []
     if shown.get("waiting"):
         lines.append(f"drawings: {shown['waiting']} waiting for you; see: factory drawing {where}")
     for item_id in shown.get("paused") or []:
-        lines.append(f"drawings: {_shown(item_id)} waits for a drawing, but drawings are switched "
-                     "off (stages.wireframe.mode); switch them on, or go on without one: "
-                     f"factory set-stage {where} {_id_typed({'id': item_id})} build")
+        lines.append("drawings: " + paused_text(item_id, where))
     return lines
 
 

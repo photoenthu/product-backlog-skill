@@ -1074,6 +1074,8 @@ class FactoryDrawingCliTest(_Decisions):
         self.assertIn(f"drawings: {b} waits for a drawing, but drawings are switched off "
                       "(stages.wireframe.mode); switch them on, or go on without one: factory "
                       f"set-stage {self.path} {b} build", out)
+        [said] = factory.status(self.path)["drawings"]["pausedText"]     # the tab's sentence
+        self.assertIn("drawings: " + said.replace("<path>", str(self.path)), out.splitlines())
         self.assertIn("drawing 1", next(l for l in out.splitlines() if l.startswith("items:")))
         self.assertNotIn("wireframe 1", out)
 

@@ -1929,8 +1929,9 @@ and oversight (the auditor).
   the last word; `operator_notes` then reads the newest from the operator's own return, unless
   that is older than the approval.
 - **`stages.wireframe.mode` off hides nothing.** A drawing that waits still waits and both
-  actions work; an item at `wireframe` stays there and `factory status` names it with the way
-  on. A changed answer sends an item for a new drawing with the mode off too. With the mode
+  actions work; an item at `wireframe` stays there, and `factory status` and the Factory tab
+  name it with the way on, in one sentence (`paused_text`, sent as `drawings.pausedText`; no
+  alert, so nothing on Telegram). A changed answer sends an item for a new drawing with the mode off too. With the mode
   off triage keeps no `screens`, so such a project's file keeps its version. There is no
   `report`: a drawing nobody waits for would be paid for and never looked at.
 - **The review compares by what its prepare wrote** (the facts' `asksScreens` and `drawn`),

@@ -2426,6 +2426,16 @@ function fxNotNowLines(notNow, alerts) {
 }
 // </fxNotNowLines>
 
+// <fxPausedDrawings>
+/* A line for each item held up because nothing makes its drawing: the
+   server's sentences (status.drawings.pausedText), which `factory status`
+   prints too. None when drawings are on, and for an older server. */
+function fxPausedDrawings(drawings) {
+  const said = drawings && typeof drawings === "object" ? drawings.pausedText : null;
+  return (Array.isArray(said) ? said : []).filter(function (t) { return typeof t === "string" && t; });
+}
+// </fxPausedDrawings>
+
 // <fxEditorText>
 /* The health line for an editor whose port is not in the machine folder's
    list (status.editorRegistered false: run_server's registration failed):
@@ -4324,6 +4334,9 @@ function fxHealthPanel(fx) {
   if (mergeError) lines.push(h("div", { class: "fx-detail fx-tone-warn", id: "fx-merge-error" }, mergeError));
   fxNotNowLines(fx.notNow, fx.alerts).forEach(function (t) {
     lines.push(h("div", { class: "fx-detail fx-tone-warn fx-not-now" }, t));
+  });
+  fxPausedDrawings(fx.drawings).forEach(function (t) {
+    lines.push(h("div", { class: "fx-detail fx-tone-warn fx-paused-drawing" }, t));
   });
   if (fx.blackout.next) {
     lines.push(h("div", { class: "fx-detail" },

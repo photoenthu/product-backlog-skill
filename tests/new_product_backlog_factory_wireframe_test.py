@@ -649,13 +649,13 @@ class StatusTest(Project):
         status, entry = self.board()
         self.assertEqual(entry["drawingAsk"]["headline"], DRAWING["headline"])
         self.assertEqual(entry["drawingAsk"]["state"], "waits")
-        self.assertEqual(status["drawings"], {"waiting": 1, "paused": []})
+        self.assertEqual(status["drawings"], {"waiting": 1, "paused": [], "pausedText": []})
 
     def test_a_row_without_a_drawing_has_no_key(self):
         self.put(wireframe=None)
         status, entry = self.board()
         self.assertNotIn("drawingAsk", entry)
-        self.assertEqual(status["drawings"], {"waiting": 0, "paused": []})
+        self.assertEqual(status["drawings"], {"waiting": 0, "paused": [], "pausedText": []})
 
     def test_a_drawing_that_cannot_be_acted_on_is_shown_and_not_counted(self):
         self.put(wireframe=copy.deepcopy(WIREFRAME), decisions=[OPEN])
@@ -665,12 +665,18 @@ class StatusTest(Project):
 
     def test_an_item_at_the_stage_is_named_while_drawings_are_off(self):
         self.put(stage="wireframe", wireframe=None)
-        self.assertEqual(self.board("wireframe")[0]["drawings"],
-                         {"waiting": 0, "paused": [self.a]})
+        self.assertEqual(self.board("wireframe")[0]["drawings"], {
+            "waiting": 0, "paused": [self.a],
+            # What `factory status` prints, with <path> for the project's own.
+            "pausedText": [f"{self.a} waits for a drawing, but drawings are switched off "
+                           "(stages.wireframe.mode); switch them on, or go on without one: "
+                           f"factory set-stage <path> {self.a} build"]})
+        self.assertEqual([a["key"] for a in self.board("wireframe")[0]["alerts"]], ["off"])
         cfg = store.load_config(self.path)
         cfg["stages"]["wireframe"]["mode"] = "on"
         store.save_config(self.path, cfg)
-        self.assertEqual(self.board("wireframe")[0]["drawings"]["paused"], [])
+        shown = self.board("wireframe")[0]["drawings"]
+        self.assertEqual((shown["paused"], shown["pausedText"]), ([], []))
 
     def test_a_closed_item_is_neither_counted_nor_asked_about(self):
         for closed in ("shipped", "discarded"):
@@ -680,7 +686,7 @@ class StatusTest(Project):
                 status, entry = self.board()
                 self.assertEqual((entry["drawingAsk"]["state"], entry["drawingAsk"]["approve"]),
                                  ("closed", ""))
-                self.assertEqual(status["drawings"], {"waiting": 0, "paused": []})
+                self.assertEqual(status["drawings"], {"waiting": 0, "paused": [], "pausedText": []})
                 self.put(stage="wireframe", wireframe=None)
                 self.assertEqual(self.board("wireframe")[0]["drawings"]["paused"], [])
 

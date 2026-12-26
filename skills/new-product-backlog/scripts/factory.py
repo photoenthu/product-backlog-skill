@@ -2924,9 +2924,9 @@ def status(backlog_path, now: datetime | None = None) -> dict:
     `decisions` is {mode, open, overdue, shares}: the questions mode, the
     open decisions and those past their deadline on items at decide, and
     the two shares of the operator's answers (decisions.shares).
-    `drawings` is {waiting, paused}: how many drawings wait for the
-    operator, and the items that wait for one to be made while drawings are
-    switched off (_drawings).
+    `drawings` is {waiting, paused, pausedText}: how many drawings wait for
+    the operator, the items that wait for one to be made while drawings are
+    switched off, and the sentence on each of those (_drawings).
     `precedents` is every precedent, newest first, at most 500; when the
     file cannot be read it is [] and `precedentsError` says why.
     `telegram` is telegram_status: Telegram as this project sees it.
@@ -3132,13 +3132,15 @@ def _drawing_ask(item: dict, root):
 
 def _drawings(board: dict, cfg: dict) -> dict:
     """status()["drawings"]: how many drawings wait for the operator, and the
-    items that wait for one to be made while drawings are switched off. A
-    closed item is in neither."""
+    items that wait for one to be made while drawings are switched off, with
+    the sentence on each (factory_wireframe.paused_text). A closed item is in neither."""
+    paused = [] if store.drawings_on(cfg) else [
+        entry.get("id") for entry in board.get("wireframe") or []
+        if entry.get("status") not in decisions.CLOSED]
     return {"waiting": sum(1 for entry in board.get("decide") or []
                            if (entry.get("drawingAsk") or {}).get("state") == "waits"),
-            "paused": [] if store.drawings_on(cfg) else
-            [entry.get("id") for entry in board.get("wireframe") or []
-             if entry.get("status") not in decisions.CLOSED]}
+            "paused": paused,
+            "pausedText": [factory_wireframe.paused_text(item) for item in paused]}
 
 
 def _shown_entry(entry: dict, root) -> dict:

@@ -406,3 +406,8 @@ sentence above says which. Entry 51 lists the limits that came with them.
     is enough for an approval, and for a change request of 500 characters of one byte each. A long
     note in a script that takes three bytes a character may still be refused on such a row: nothing
     is written then, and a shorter note goes through.
+55. **The Factory tab says why an item waits for a drawing while drawings are off,** with the
+    sentence `factory status` prints. The server sends it ready-made
+    (`status.drawings.pausedText`, from `factory_wireframe.paused_text`), with `<path>` where the
+    command line has the backlog's own path. It is a line of the health area and no alert, so
+    Telegram says nothing new.

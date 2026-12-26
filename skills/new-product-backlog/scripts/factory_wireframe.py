@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import copy
 import json
+import shlex
 from pathlib import Path
 
 import factory_stages as stages     # first: it loads this module at its end
@@ -173,6 +174,16 @@ def where(stage, cfg) -> str:
     if store.drawings_on(cfg):
         return "a drawing comes before the build"
     return "it waits for a drawing, and drawings are switched off (stages.wireframe.mode)"
+
+
+def paused_text(item_id, path="<path>") -> str:
+    """The sentence on an item that waits for a drawing nobody makes, because
+    drawings are switched off, with the way on. `path` is the backlog's as it
+    is typed: the command line gives its own, the tab shows "<path>"."""
+    shown = store.one_line(item_id if isinstance(item_id, str) else str(item_id), 1000)
+    return (f"{shown} waits for a drawing, but drawings are switched off "
+            "(stages.wireframe.mode); switch them on, or go on without one: "
+            f"factory set-stage {path} {shlex.quote(shown)} build")
 
 
 # ---- the operator
