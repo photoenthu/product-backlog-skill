@@ -565,7 +565,8 @@ For Part 2:
     has no drawing card any more. This adds to planning entry 78.
 94. **Telegram says a drawing once, however often it comes back from its mock page,** and says that a
     page is ready only from a computer that has it. A message must be news, and what it names must be
-    there to open. This narrows planning entry 79.
+    there to open. This narrows planning entry 79. (Entry 99 says what a computer without the page
+    says.)
 95. **The route's sentence** is "This mock page cannot be shown. It is gone, or it was made on another
     computer." The plan went on to say that a new one can be asked for beside the drawing. The route
     says its sentence for any item, also where no page can be asked for.
@@ -582,3 +583,14 @@ For Part 2:
       it looks, how often one is refused, or what a build makes of one.
     - Telegram's two new messages have not been seen on the real service.
     - The page was looked at in Chrome only.
+99. **A drawing is said also where its page is not.** On a computer that does not have the page,
+    Telegram falls back to the drawing's own message, which goes out only when that drawing was not
+    said before. At first nothing was said there, so a drawing that came with a pull, or whose page
+    was gone before the first message, waited in silence. Entry 94 stays true: "ready" is still said
+    only from a computer that has the page.
+100. **The card while the factory does not run.** While the factory is stopped, or held until somebody
+    resumes it, the card of an item that waits for its mock page says that nobody is making it, with
+    the command that gives the drawing back. The tab named no way back before. The server picks the
+    sentence, and the command line says the same. Drawings switched off (entry 91) comes first. A hold
+    that ends by itself keeps the ordinary sentence, because the page may be made soon. So does a
+    factory that is switched off with `factory disable`: a limit. This adds to planning entry 62.

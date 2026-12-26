@@ -2053,14 +2053,23 @@ same two sections). One part of sub-project 6 remains: upkeep and oversight (the
   route says one sentence (404), the build goes on without it.
 - **What the card says** (`mock_shown`). It says "paused" for an item that waits for its mock page
   while drawings are off: the card then gives the way back (`asks.mock_paused`, which status and
-  the health area say too), and not "it comes back when it is made". An approved drawing says
-  nothing of a mock page. In the tab a drawing whose page is being made stands under "Waiting for
-  a mock page" and is not counted. A change typed there stays in its box while the item is away
-  (`dxDrawingLeft`), because the same drawing comes back.
+  the health area say too), and not "it comes back when it is made". It says "idle" while the
+  factory is stopped or under a hold only the operator ends (`factory.waits_for_resume`, from the
+  status' one reading of the stop and of the state): the card says that nobody is making the page,
+  with the same way back (`asks.mock_idle`). "Paused" comes first. Under a hold a probe ends, and
+  while the factory is switched off (`factory disable`), the ordinary sentence stays. The server
+  picks the sentence and the page holds no copy; `factory drawing` asks the same function. An
+  approved drawing says nothing of a mock page. In the tab a drawing whose page is being made
+  stands under "Waiting for a mock page" and is not counted. A change typed there stays in its box
+  while the item is away (`dxDrawingLeft`), because the same drawing comes back.
 - **Telegram says a drawing once, however often it comes back from its mock page**
   (`_drawings_there` keeps its key), and once that a page is ready or could not be made (the key
   gains the time of the mock). "Ready" is said only from a computer that has the page
-  (`has_page`, asked only for a key not said yet, because the answer reads the page).
+  (`has_page`, asked only for a key not said yet, because the answer reads the page). Elsewhere
+  the drawing keeps its own key and sentence, so one that was never said is still said.
+- **A failed mock run is called one.** `asks.run_name` gives the word of the commit lines
+  "mock page failed, will retry" and "mock page failed, back at decide" from the row, so the
+  engine knows nothing of the stage's two runs. The other lines name the stage, "drawing".
 - **The page goes nowhere but its run's folder, the operator's browser and the build's own
   copy.** Not into the row, an event, a commit, Telegram, the pull request or the review's input. The isolation test's sixth walk looks for its
   words in the backlog, the events, every commit (the pushed branch too), the pull request and the

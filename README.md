@@ -507,7 +507,7 @@ While a question or a suggestion on the item is still open, the card says to set
 
 **Show me a mock page.** A mock page is one page that shows how the drawn screens could look, in the project's own style. It is made only when you ask, with the button on the card or with `factory drawing "$F" BL-012 --mock`.
 
-- While it is made, the drawing leaves "Waiting on you" and stands under "Waiting for a mock page", where you can read it but not answer it. It comes back as it was, with the page, or with a sentence that the page could not be made. Then you can ask again.
+- While it is made, the drawing leaves "Waiting on you" and stands under "Waiting for a mock page", where you can read it but not answer it. It comes back as it was, with the page, or with a sentence that the page could not be made. Then you can ask again. While the factory is stopped, or held until somebody resumes it, nobody makes the page: the card then says so, with the command that gives you the drawing back without one.
 - **Open the mock page** opens it in a tab of its own. It is a picture of a screen: no button on it does anything, nothing you type is sent, and a link leads only to another place on the page.
 - You still approve the drawing, not the page. The build takes the look from the page, and where the two differ the drawing wins. The review compares with the drawing only.
 - A new drawing has no mock page until you ask again.
@@ -581,6 +581,7 @@ Triage must be switched on too (`report` or `on`), because it says which items m
 - On an item whose record is nearly full, a change you ask for can leave no room for the new drawing. The item then stops with that reason: put it back at `decide` to approve the earlier drawing, or take it out.
 - While a mock page is being made the drawing cannot be answered. To have it back at once, for example while the factory is stopped or held, use `factory set-stage "$F" BL-012 decide`.
 - A mock page that holds something code does not allow (a script, a link to another address, an element it does not know) is thrown away, and the run is tried again as often as any other (`maxAttempts`). Nothing checks that the page shows what the drawing says.
+- A mock page is a model's work and can show any words. Nothing on it is a message from the factory: do nothing a mock page tells you to do.
 - No drawing has been made by a real run yet. What one costs, how good it is and how often a run fails are not measured.
 - No mock page has been made by a real run yet. What one costs, how good it looks and how often one is refused are not measured. Its messages have not been seen on the real Telegram service.
 
@@ -810,7 +811,7 @@ A check that cannot finish (an unexpected error) fails its own line, `could not 
 - **Small repairs.** The reason of a drawing that was too large for its item is said in plain words and no longer starts with a program's. An item whose record is damaged (a character no file can hold, a count of attempts or a list of decisions of the wrong kind) no longer ends in a program's error: the problem is named when the file is saved.
 - **The command line.** `factory drawing --mock`, so the CLI is 1.9.
 - **What did not change.** With drawings off, nothing you are asked or told. With drawings on, a drawing that waits offers a mock page, and nothing more happens until you ask for one. The build's instructions are a little longer in every project.
-- **Upgrade every copy of the plugin together, and restart every running editor.** The first mock page that is asked for writes `schemaVersion` 12, which an older copy reports as unsupported. An editor started before the upgrade is an older copy until it is restarted. No setting is new.
+- **Upgrade every copy of the plugin together, and restart every running editor.** The first mock page that is asked for writes `schemaVersion` 12. An older copy can still read such a file and refuses to write to it. A factory job that still runs an older copy fails on every tick while a mock page is asked for, and its first tick pays for one run it cannot save; it goes on by itself once that copy is upgraded. An editor started before the upgrade is an older copy until it is restarted. No setting is new.
 - **What was measured, and what was not.** Seen in a real browser (Chrome only) on a sample project, with stand-in runs: the button, the drawing while its page is made, a page that could not be made, the page in its own tab, a page that is gone, and a hostile page that ran nothing and fetched nothing. Tried from end to end with stand-in runs: two pages that were refused, one that was made, the approval, a build that was given the page, and the pull request's line. Not measured: a real mock page (its cost, how good it looks, how often one is refused), what a real build makes of one, and the new messages on the real Telegram service.
 - `factory/.gitignore`, the launchers and the launchd jobs are unchanged: nothing needs installing again. Start the Telegram reader again, so that it runs the new copy (it also does that by itself within 12 hours).
 
