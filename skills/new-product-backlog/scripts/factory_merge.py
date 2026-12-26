@@ -284,7 +284,7 @@ def gates(item, cfg) -> list:
         found.append("door")
     if built.get("testsChanged") != []:
         found.append("tests-changed")
-    if not reviewed or review.person_merges(reviewed):
+    if not reviewed or review.person_merges(reviewed) or asks.undrawn(obj):
         found.append("escalated")
     if built.get("triedToPush") is not False:
         found.append("tried-to-push")
@@ -693,8 +693,8 @@ def _detail(item) -> str:
         flags.append("- The review asked for a person to decide.")
     if mine["unfinished"]:
         flags.append("- The review found the change unfinished.")
-    if reviewed.get("undrawn") is True:
-        flags.append("- It adds a screen for which no drawing was approved.")
+    if asks.undrawn(obj):
+        flags.append("- It has a new or rearranged screen whose drawing was not approved.")
     if mine["method"] == "full" and built.get("reviewedLast") is False:
         flags.append("- Inside the build, nobody reviewed its last changes.")
     if built.get("replayed") is True:
@@ -1315,7 +1315,7 @@ REASON_WORDS = {
     "door": "it has a one-way door",
     "tests-changed": "it changes or removes existing tests",
     "escalated": "the review asked for a person, could not see all of the change, or found a "
-                 "screen that is not as you approved it",
+                 "screen you have not approved as it is",
     "tried-to-push": "the build tried to push",
     "size": "it is larger than the merge limits",
     "verify": "the verification of the built commit did not pass",

@@ -127,13 +127,18 @@ it; name the file instead. That holds for every text you return.
    take the criteria from the item's description.
 2. Check the change against the decisions and the assumptions. With a `wireframe`, go
    through it too. Go through the drawing screen by screen: judge the parts, the actions
-   and the states, not the look. Each difference is an entry of `offDrawing`. It is `real`
-   when something approved is missing or works differently for the user, and not `real`
-   when it is only placed or worded otherwise. `operatorNotes` are later than the drawing
-   and win where they differ, and a later note wins over an earlier one: what a note asked
-   for is no difference. With a `real` entry the verdict is `changes` or `escalate`, never
-   `pass`, and `changes` may rest on one alone. When `asksScreens` is true, also say in
-   `screens` what the finished change does to what a user looks at.
+   and the states, not the look. Then go through the change for what was added. Each
+   difference is an entry of `offDrawing`: something approved that is missing or changed,
+   and something the change adds that the drawing does not show: a screen, a part or an
+   action. It is `real` when something approved is missing or works differently for the
+   user, and when it is a whole screen the drawing does not show, or a part or an action
+   that changes what the user can do. It is not `real` when something is only placed or
+   worded otherwise, or is a small part that only helps what was approved. `operatorNotes`
+   are later than the drawing and win where they differ, and a later note wins over an
+   earlier one: what a note asked for is no difference. With a `real` entry the verdict is
+   `changes` or `escalate`, never `pass`, and `changes` may rest on one alone. When
+   `asksScreens` is true, also say in `screens` what the finished change does to what a
+   user looks at.
 3. Look for what the change breaks: callers it missed, a case it does not handle, a
    test that no longer checks what it did.
 4. Is it finished? Go through `surfaces`. For each `changed` one, find it in the change
@@ -148,7 +153,8 @@ it; name the file instead. That holds for every text you return.
    - `blocker`: the change must not merge as it is.
    - `should`: it ought to be fixed, but the change can merge without it.
    - `note`: for the record.
-7. Give the verdict:
+7. Give the verdict. With a `real` entry in `offDrawing` it is never `pass`, and one such
+   entry is enough for `changes`:
 {instructions}
    - `escalate` when a person must decide: the item itself looks wrong, a door is
      involved in a way you cannot judge, or the change is bigger than the item. With
@@ -285,7 +291,8 @@ Return one JSON object, and nothing else, with these fields:
     between `small` and `new`, say `new`.
 - `offDrawing`: only when `wireframe` is given, and then always; an empty list says the change
   matches the drawing. Up to twelve entries, each with:
-  - `what`: what differs, 160 characters at most.
+  - `what`: what differs, or what was added that the drawing does not show, 160 characters
+    at most.
   - `why`: why, as far as the code or the build's `choices` say, 160 characters at most.
   - `real`: true or false, as step 2 of "How to review" says.
 {instructions}

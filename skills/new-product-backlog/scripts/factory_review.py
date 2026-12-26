@@ -54,16 +54,20 @@ and decides the next stage.
             choices and flags, the verification results, the changed files
             (at most FILES_MAX, each saying how it is shown), the allowed
             instruction edits (instructionEdits), diffFile and diffOmitted,
-            read from the facts prepare wrote;
+            read from the facts prepare wrote; the drawing the operator
+            approved (wireframe), whether the run is asked about screens
+            (asksScreens) and what the operator wrote after they approved
+            it (operatorNotes);
   validate  the result's shape, every text within its limit and on one
-            plain line, `changes` with at least one blocker, `pass` with no
-            blocker and no criterion not-met, a finding's line from 1 to
-            LINE_NUMBER_MAX, and its file a normal repository path that is
-            a file in the head's tree or one the build deleted (checked
-            with git in the main repository, never opened); with allowed
-            instruction edits in the facts, `notPlain` is required (each
-            added instruction line that is not a plain fact, an empty list
-            for none), each entry's file one of the edits' files, and a
+            plain line, `changes` with a blocker, something unfinished, a
+            line that is not plain or a real difference from the drawing,
+            `pass` with none of these and no criterion not-met, a finding's
+            line from 1 to LINE_NUMBER_MAX, and its file a normal repository
+            path that is a file in the head's tree or one the build deleted
+            (checked with git in the main repository, never opened); with
+            allowed instruction edits in the facts, `notPlain` is required
+            (each added instruction line that is not a plain fact, an empty
+            list for none), each entry's file one of the edits' files, and a
             `pass` beside an entry is refused; with none, `notPlain` must
             be left out or empty; `screens` (what the change does to
             screens) is required while the project uses drawings, and
@@ -748,10 +752,13 @@ def person_merges(reviewed) -> bool:
     drawing of (`undrawn`), or it differs from the approved one in any way
     (`offDrawing`): the operator approved something else, and a difference
     the factory merged alone would be read by nobody. Whatever its verdict.
-    What the merge stage reads. review_validate refuses a pass beside
-    `unfinished` or `notPlain`, but core accepts the pair in a row written
-    by hand or arriving with a pull, and the pull request's text would call
-    the change unfinished, or show a line to read, while the factory merged
+    What the merge stage reads, with factory_asks.undrawn, which finds such
+    a screen from the whole row when the record lacks the word `undrawn`.
+    review_validate refuses a pass beside `unfinished`, `notPlain` or a real
+    difference (it lets one beside a small difference or `undrawn` through,
+    for a person to merge), but core accepts each pair in a row written by
+    hand or arriving with a pull, and the pull request's text would call the
+    change unfinished, or show a line to read, while the factory merged
     it."""
     return isinstance(reviewed, dict) and (reviewed.get("verdict") == "escalate"
                                            or bool(reviewed.get("withheld"))
@@ -1073,9 +1080,10 @@ def review_validate(result, item, ctx) -> list:
     core.FINDINGS_MAX findings, every text within its limit and one plain
     line, a finding's line from 1 to LINE_NUMBER_MAX, its file a normal path
     that is a file in the head's tree or one the build deleted (a folder is
-    not), `changes` with a blocker or an entry in `unfinished` or `notPlain`,
-    `pass` with no blocker, no criterion not-met and nothing in `unfinished`
-    (at most core.UNFINISHED_MAX plain lines) or `notPlain`.
+    not), `changes` with a blocker, an entry in `unfinished` or `notPlain` or
+    a real one in `offDrawing`, `pass` with no blocker, no criterion not-met,
+    nothing in `unfinished` (at most core.UNFINISHED_MAX plain lines) or
+    `notPlain` and nothing real in `offDrawing`.
 
     `notPlain` follows the facts prepare wrote (instructionEdits): with
     allowed instruction edits it is required, a list of at most
@@ -1244,7 +1252,7 @@ def _kept_ask(item, cfg, result, record, pr) -> tuple:
     two counts and no word of the ask, which is on the row."""
     if "ask" not in result:
         return None, None
-    keys = [entry["key"] for entry in asks.concerns(item, cfg)] + asks.outcomes(record)
+    keys = [entry["key"] for entry in asks.concerns(item, cfg)] + asks.outcomes(item["factory"])
     ask, dropped = asks.kept(result["ask"], keys)
     if ask is not None and not _ask_fits(item, record, pr, ask):
         dropped += ("changed" in ask) + len(ask.get("points", [])) + len(ask.get("after", []))

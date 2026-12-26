@@ -3919,10 +3919,28 @@ class DrawingNotesTest(unittest.TestCase):
         text = merge._detail(self.item(undrawn=True, offDrawing=[
             {"what": "No @team heading.", "why": "It is #12.", "real": False}]))
         self.assertIn("Different from the approved drawing:", text)
-        self.assertIn("- It adds a screen for which no drawing was approved.", text)
+        self.assertIn("- It has a new or rearranged screen whose drawing was not approved.", text)
         self.assertNotIn("@team", text)
         self.assertNotIn("#12", text)
         self.assertNotIn("drawing", merge._detail(self.item()))
+
+    def test_a_pulled_row_with_a_new_screen_and_no_approved_drawing_is_never_merged(self):
+        # The record lacks `undrawn`: the row itself says it.
+        flag = "- It has a new or rearranged screen whose drawing was not approved."
+        for words, record, person in (("none", None, True), ("not approved", WIREFRAME, True),
+                                      ("approved", APPROVED, False)):
+            with self.subTest(drawing=words):
+                it = item(pr=open_pr(), wireframe=copy.deepcopy(record))
+                it["factory"]["reviewed"]["screens"] = "new"
+                self.assertEqual(it["factory"]["reviewed"]["verdict"], "pass")
+                self.assertEqual(merge.gates(it, config()), ["escalated"] if person else [])
+                self.assertIs(merge.would_merge(it, config()), not person)
+                got = merge.decide(it, config(), seen(), NOW)
+                self.assertEqual(got["do"], "note" if person else "merge")
+                self.assertEqual(got["pr"]["who"], "operator" if person else "factory")
+                self.assertEqual([p["about"] for p in asks.pull_ask(it, config())["look"]],
+                                 ["undrawn"] if person else [])
+                self.assertIs(flag in merge._detail(it), person)
 
     def test_off_drawing_reads_a_row_of_any_shape(self):
         for odd in (None, 5, "x", {}, [None], [{"what": 5}], [{"what": "a"}]):
@@ -4052,7 +4070,7 @@ class PullsTest(unittest.TestCase):
         self.assertEqual(entry["notPlain"], NOT_PLAIN)
 
     def test_an_entry_says_how_it_differs_from_the_drawing(self):
-        it = item()
+        it = item(wireframe=copy.deepcopy(APPROVED))
         it["factory"]["reviewed"].update(screens="new", offDrawing=[
             {"what": "No heading", "why": "There is no room.", "real": False}])
         [entry] = merge.pulls(self.data(it), config())

@@ -427,12 +427,21 @@ class PromptTest(unittest.TestCase):
                       "the build's summary",
                       "with `asksScreens` true `screens` is required, and with a `wireframe` "
                       "`offDrawing` is, even as an empty list",
+                      "something the change adds that the drawing does not show: a screen, a "
+                      "part or an action",
+                      "when it is a whole screen the drawing does not show, or a part or an "
+                      "action that changes what the user can do",
+                      "It is not `real` when something is only placed or worded otherwise, or is "
+                      "a small part that only helps what was approved",
+                      "`what`: what differs, or what was added that the drawing does not show,",
+                      "7. Give the verdict. With a `real` entry in `offDrawing` it is never "
+                      "`pass`, and one such entry is enough for `changes`:",
                       "`undrawn`: `screens` is `new` and `wireframe` is null",
                       "`off-drawing`: you list something in `offDrawing`",
                       "`screen-changed`: `screens` is `small`"):
             self.assertIn(words, text)
-        self.assertIn(f"`what`: what differs, {core.OFF_DRAWING_TEXT_MAX} characters at most",
-                      text)
+        self.assertIn(f"the drawing does not show, {core.OFF_DRAWING_TEXT_MAX} characters at "
+                      "most", text)
         self.assertEqual(core.OFF_DRAWING_MAX, 12)
         self.assertIn("Up to twelve entries", text)
 

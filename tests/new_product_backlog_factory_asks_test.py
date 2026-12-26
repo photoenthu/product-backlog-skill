@@ -19,6 +19,7 @@ import core  # noqa: E402
 import factory_asks as asks  # noqa: E402
 import factory_merge as merge  # noqa: E402  (only to hold a repeated rule equal)
 import factory_store as store  # noqa: E402
+import factory_wireframe as wireframe  # noqa: E402
 
 HEAD = "a" * 40
 WHY = 'word "publish" in the notes'
@@ -199,14 +200,38 @@ class ConcernsTest(unittest.TestCase):
                                      force["unreviewed-end"])
 
     def test_the_outcomes_of_a_review(self):
-        self.assertEqual(asks.outcomes({"verdict": "pass", "notPlain": [], "unfinished": []}), [])
-        self.assertEqual(asks.outcomes({"unfinished": ["x"], "notPlain": [{}],
-                                        "verdict": "escalate", "undrawn": True,
-                                        "offDrawing": [{}], "screens": "small"}),
-                         list(asks.OUTCOMES))
-        self.assertEqual(asks.outcomes({"screens": "new", "offDrawing": [], "undrawn": 1}), [])
+        def said(**reviewed):
+            return asks.outcomes({"reviewed": reviewed})
+
+        most = {"unfinished": ["x"], "notPlain": [{}], "verdict": "escalate", "offDrawing": [{}]}
+        self.assertEqual(said(verdict="pass", notPlain=[], unfinished=[], offDrawing=[]), [])
+        self.assertEqual(said(**most, undrawn=True), list(asks.OUTCOMES[:-1]))
+        self.assertEqual(said(**most, screens="small"),
+                         [key for key in asks.OUTCOMES if key != "undrawn"])
+        # A damaged pair: a screen nobody approved is not also a small change.
+        self.assertEqual(said(screens="small", undrawn=True), ["undrawn"])
         for value in WRONG:
             self.assertEqual(asks.outcomes(value), [])
+            self.assertEqual(asks.outcomes({"reviewed": value}), [])
+
+    def test_a_new_screen_without_an_approved_drawing_is_read_from_the_row(self):
+        drawn = {"at": "t", "run": "r", "round": 1}
+        approved = dict(drawn, approved={"at": "t", "via": "tab"})
+        for reviewed, record, found in (
+                ({"screens": "new"}, None, True), ({"screens": "new"}, drawn, True),
+                ({"screens": "new"}, dict(drawn, approved=True), True),
+                ({"screens": "new"}, approved, False), ({"screens": "small"}, None, False),
+                ({"undrawn": True}, approved, True), ({"undrawn": 1}, None, False), ({}, None, False)):
+            obj = {"reviewed": reviewed, "wireframe": record}
+            with self.subTest(obj=obj):
+                self.assertIs(asks.undrawn(obj), found)
+                self.assertIs("undrawn" in asks.outcomes(obj), found)
+                # The same reading of an approval as the stage's own.
+                self.assertIs(asks.undrawn({"reviewed": {"screens": "new"}, "wireframe": record}),
+                              wireframe.approved(obj) is None)
+        for value in WRONG:
+            self.assertIs(asks.undrawn(value), False)
+            self.assertIs(asks.undrawn({"reviewed": value, "wireframe": value}), False)
 
     def test_the_late_ones_in_their_order(self):
         self.assertEqual(asks.late({"why": list(reversed(core.PR_REASONS))}), list(asks.LATE))
@@ -306,12 +331,32 @@ class FactsForTest(unittest.TestCase):
 
         small = {"what": "The button is at the top.", "why": "The form scrolls.", "real": False}
         gone = {"what": "No heading.", "why": "There is no room.", "real": True}
-        self.assertEqual(said(small), {"first": "The button is at the top: The form scrolls",
+        self.assertEqual(said(small), {"first": "The button is at the top: The form scrolls.",
                                        "count": 1})
-        self.assertEqual(said(small, gone), {"first": "No heading: There is no room",
+        self.assertEqual(said(small, gone), {"first": "No heading: There is no room.",
                                              "count": 2})
-        self.assertEqual(said({"what": "No heading."}), {"first": "No heading", "count": 1})
-        self.assertEqual(said({"why": "x"}, None, 5), {"first": "", "count": 0})
+        self.assertEqual(said({"what": "No heading."}), {"first": "No heading.", "count": 1})
+        self.assertEqual(said({"what": "Is it gone?", "why": "Yes!"})["first"],
+                         "Is it gone? Yes!")
+        self.assertEqual(said({"why": "x"}, {"what": "...", "why": "x"}, None, 5),
+                         {"first": "", "count": 0})
+
+    def test_a_full_stop_is_added_only_where_there_is_no_end_mark(self):
+        for first, shown in (("No heading", "No heading."), ("No heading.", "No heading."),
+                             ("Is it gone?", "Is it gone?"), ("Gone!", "Gone!"),
+                             ("No heading...", "No heading...")):
+            with self.subTest(first=first):
+                self.assertEqual(asks.ready("off-drawing", {"first": first, "count": 1},
+                                            "merge")["text"], shown)
+                self.assertEqual(asks.ready("off-drawing", {"first": first, "count": 2},
+                                            "merge")["text"],
+                                 f"One of them: {shown} The detail lists them all.")
+
+    def test_a_small_change_says_when_the_reviewer_was_not_shown_all(self):
+        for withheld, found in (([], False), (["a.png"], True), ("x", False)):
+            item = row(reviewed={"screens": "small", "withheld": withheld})
+            self.assertEqual(asks.facts_for("screen-changed", item, config()),
+                             {"withheld": found})
 
 
 DOOR = {"name": "deploy", "why": WHY, "inChange": False, "instructionEdit": False}
@@ -461,8 +506,9 @@ SAID = [
     ("replayed", "replayed", {}, "know",
      "This is an earlier build of the item, moved onto a newer main without building again.",
      ""),
-    ("undrawn", "undrawn", {}, "look", "It adds a screen you have not seen a drawing of.",
-     "Look at the screen before you {verb}: nobody has approved how it is laid out."),
+    ("undrawn", "undrawn", {}, "look",
+     "It has a new or rearranged screen whose drawing you have not approved.",
+     "Look at the screen before you {verb}: how it is laid out is not agreed yet."),
     ("off-drawing", "off-drawing", {"first": "The button is at the top: the form scrolls",
                                     "count": 1}, "look",
      "It differs from the drawing you approved.",
@@ -476,6 +522,9 @@ SAID = [
     ("screen-changed", "screen-changed", {}, "know",
      "A screen that was already there has changed a little.",
      "It follows what that screen already does."),
+    ("screen-changed, withheld", "screen-changed", {"withheld": True}, "know",
+     "A screen that was already there has changed a little.",
+     "As far as the reviewer was shown, it is small and follows what that screen already does."),
 ]
 P = "folder/" * 42 + "name.md"              # 301 characters: cut to core.PATH_MAX, then to fit
 LONG = [

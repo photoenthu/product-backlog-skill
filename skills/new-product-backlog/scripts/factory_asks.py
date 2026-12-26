@@ -194,17 +194,32 @@ def concerns(item, cfg, withheld=None) -> list:
     return [{"key": key, "facts": found[key]} for key in GIVEN if found.get(key) is not None]
 
 
-def outcomes(reviewed) -> list:
-    """The keys of OUTCOMES true of a reviewed record, or of a review's
-    result (the same keys), in their order. Never raises."""
-    if not isinstance(reviewed, dict):
-        return []
+def undrawn(obj) -> bool:
+    """Whether a factory object's review found a new or rearranged screen
+    whose drawing the operator has not approved: the record says so
+    (reviewed.undrawn), or it says `screens` is `new` and the row has no
+    approved drawing (as factory_wireframe.approved reads one; a test keeps
+    the two equal). Read from the row, because one that arrives with a pull
+    can lack the record's own word: whatever decides a merge, or says why,
+    asks this (factory_merge.gates and its text, outcomes). Never raises."""
+    reviewed = _rec(obj, "reviewed")
+    return reviewed.get("undrawn") is True or (
+        reviewed.get("screens") == "new"
+        and not isinstance(_rec(obj, "wireframe").get("approved"), dict))
+
+
+def outcomes(obj) -> list:
+    """The keys of OUTCOMES true of a factory object's reviewed record, in
+    their order. `undrawn` is read from the whole row, and `screen-changed`
+    is never beside it: a screen nobody approved is not a small change.
+    Never raises."""
+    reviewed = _rec(obj, "reviewed")
     true = {"escalated": reviewed.get("verdict") == "escalate",
             "not-plain": isinstance(reviewed.get("notPlain"), list) and reviewed["notPlain"],
             "unfinished": isinstance(reviewed.get("unfinished"), list) and reviewed["unfinished"],
-            "undrawn": reviewed.get("undrawn") is True,
+            "undrawn": undrawn(obj),
             "off-drawing": isinstance(reviewed.get("offDrawing"), list) and reviewed["offDrawing"],
-            "screen-changed": reviewed.get("screens") == "small"}
+            "screen-changed": reviewed.get("screens") == "small" and not undrawn(obj)}
     return [key for key in OUTCOMES if true[key]]
 
 
@@ -270,11 +285,13 @@ def facts_for(key, item, cfg) -> dict:
         entries = sorted(entries, key=lambda e: e.get("real") is not True)
         said = []
         for entry in entries:
-            what = store.one_line(entry.get("what"), core.OFF_DRAWING_TEXT_MAX).rstrip(".")
-            why = store.one_line(entry.get("why"), core.OFF_DRAWING_TEXT_MAX).rstrip(".")
-            if what:
-                said.append(f"{what}: {why}" if why else what)
+            what = store.one_line(entry.get("what"), core.OFF_DRAWING_TEXT_MAX)
+            why = store.one_line(entry.get("why"), core.OFF_DRAWING_TEXT_MAX)
+            if what.strip(". "):
+                said.append(joined(what.rstrip("."), why) if why else what)
         return {"first": said[0] if said else "", "count": len(said)}
+    if key == "screen-changed":
+        return {"withheld": bool(_withheld(reviewed.get("withheld")))}
     if key == "unreviewed-end":
         return {"withheld": bool(_withheld(reviewed.get("withheld")))}
     return {}
@@ -361,20 +378,25 @@ SENTENCES = {
         "level": "look", "title": "The reviewer found the change unfinished.",
         "text": "It did not say what is missing. Read the change before you {verb}."},
     "undrawn": {
-        "level": "look", "title": "It adds a screen you have not seen a drawing of.",
-        "text": "Look at the screen before you {verb}: nobody has approved how it is laid out."},
+        "level": "look",
+        "title": "It has a new or rearranged screen whose drawing you have not approved.",
+        "text": "Look at the screen before you {verb}: how it is laid out is not agreed yet."},
     "off-drawing": {
         "level": "look", "title": "It differs from the drawing you approved.",
-        "text": "{first}."},
+        "text": "{first}"},
     "off-drawing, several": {
         "level": "look", "title": "It differs from the drawing you approved in {n} places.",
-        "text": "One of them: {first}. The detail lists them all."},
+        "text": "One of them: {first} The detail lists them all."},
     "off-drawing, no text": {
         "level": "look", "title": "It differs from the drawing you approved.",
         "text": "It is not said how. Compare the two before you {verb}."},
     "screen-changed": {
         "level": "know", "title": "A screen that was already there has changed a little.",
         "text": "It follows what that screen already does."},
+    "screen-changed, withheld": {
+        "level": "know", "title": "A screen that was already there has changed a little.",
+        "text": "As far as the reviewer was shown, it is small and follows what that screen "
+                "already does."},
     "tried-to-push": {
         "level": "look",
         "title": "The build tried to push its work by itself and was stopped.",
@@ -559,6 +581,11 @@ def _start(text, room) -> str:
     return (kept.rstrip() + CUT)[:max(0, room)]
 
 
+def _stopped(text) -> str:
+    """`text` with a full stop, unless it has an end mark (CUT is one)."""
+    return text if text.endswith((".", "!", "?")) else text + "."
+
+
 def _end(path, room) -> str:
     """`path`, or CUT and the end of it: the file's name is what tells a
     reader which file it is."""
@@ -705,12 +732,14 @@ def _sentence(key, facts) -> tuple:
             return "unfinished, no text", {}, None, None
         return "unfinished", {}, "first", lambda room: _start(text("first"), room)
     if key == "off-drawing":
-        first = text("first").rstrip(".")
+        first = text("first")
         if not first:
             return "off-drawing, no text", {}, None, None
         name = "off-drawing, several" if whole("count") > 1 else "off-drawing"
         return (name, {"n": _number(whole("count"))}, "first",
-                lambda room: _start(first, room))
+                lambda room: _stopped(_start(first, room - 1)))
+    if key == "screen-changed" and facts.get("withheld") is True:
+        return "screen-changed, withheld", {}, None, None
     if key == "door":
         why = text("why")
         if facts.get("instructionEdit"):
@@ -998,7 +1027,7 @@ def pull_ask(item, cfg) -> dict:
     built, reviewed, pr = _rec(obj, "build"), _rec(obj, "reviewed"), _rec(obj, "pr")
     verb = "push" if pr.get("state", "local") == "local" else "merge"
     force = {found["key"]: found["facts"] for found in concerns(item, cfg)}
-    force.update((key, facts_for(key, item, cfg)) for key in outcomes(reviewed))
+    force.update((key, facts_for(key, item, cfg)) for key in outcomes(obj))
     said = kept(reviewed["ask"], list(force))[0] or {} if "ask" in reviewed else {}
     look = [ready(key, facts_for(key, item, cfg), verb) for key in late(pr)]
     know, covered = [], set()

@@ -2446,7 +2446,7 @@ class FactoryPrsCliTest(_Rows):
             "reviewer what to conclude.",
             "    to add to CLAUDE.md: The timeout has one owner.",
             "    why the factory does not merge it: the review asked for a person, could not see "
-            "all of the change, or found a screen that is not as you approved it",
+            "all of the change, or found a screen you have not approved as it is",
             "    Left out on purpose:",
             "      - docs, the README: No page describes it yet."])
         shown = json.loads(self.ok("prs", "--json"))["prs"][0]
