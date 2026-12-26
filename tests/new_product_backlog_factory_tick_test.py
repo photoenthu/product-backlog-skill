@@ -5760,8 +5760,9 @@ class JobGaveUpTest(Engine):
         self.told.append((path, cfg["maxAttempts"], now,
                           (stored.get("weekly") or {}).get("outcome")))
 
-    def fail(self, runner=None, **job):
-        """Tick a job until it has given up, and once more."""
+    def use_up(self, runner=None, **job):
+        """Tick a job until it has given up, and once more. (Never name this
+        `fail`: unittest reports a list that differs through that name.)"""
         jobs = {"weekly": apart_job(gaveUp=self.gave_up, **job)}
         for n in range(3):
             self.tick(runner or self.runner(bad()), jobs=jobs, now=NOW + timedelta(minutes=10 * n))
@@ -5773,7 +5774,7 @@ class JobGaveUpTest(Engine):
         self.assertEqual(len(self.of_type("job-gave-up")), 1)
 
     def test_after_the_last_failed_run(self):
-        self.fail()
+        self.use_up()
         self.assert_told_once()
         self.assertEqual(len(self.specs), 2)
 
@@ -5787,7 +5788,7 @@ class JobGaveUpTest(Engine):
                 state["daily"] = None
                 store.save_state(self.path, state)
                 events.log_path(self.path, NOW).unlink(missing_ok=True)
-                self.fail(**job)
+                self.use_up(**job)
                 self.assert_told_once()
         self.assertEqual(self.specs, [])
 
