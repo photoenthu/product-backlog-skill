@@ -1873,13 +1873,16 @@ def _operator_held(state) -> bool:
     return isinstance(hold, dict) and hold.get("kind") not in governor.PROBE_HOLDS
 
 
-def not_running(cfg, stopped, state) -> bool:
-    """Whether nothing runs until somebody starts the factory again: it is
-    stopped (`stopped` is store.stopped's answer), held by a hold no probe
-    ends, or switched off. Switching it off ends no run, so not while one is
-    going: that run's result is still used."""
+def not_running(cfg, stopped, state, item_id) -> bool:
+    """Whether nobody makes the mock page `item_id` waits for until somebody
+    starts the factory again: it is stopped (`stopped` is store.stopped's
+    answer), held by a hold no probe ends, or switched off. Switching it off
+    ends no run, so not while the item's own is going: its result is still
+    used."""
+    run = state.get("run") or {}
     return (stopped is not None or _operator_held(state)
-            or (not cfg["enabled"] and state.get("run") is None))
+            or (not cfg["enabled"]
+                and (run.get("item"), run.get("stage")) != (item_id, "wireframe")))
 
 
 def _settle_stale_suspect(path, cfg, state, now) -> None:
@@ -3062,7 +3065,6 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         everywhere = store.machine_stopped() if stopped is not None else None
     halted = not cfg["enabled"] or stopped is not None
     state = store.load_state(path)
-    idle = not_running(cfg, stopped, state)
     for item in data["items"]:
         obj = item.get("factory")
         if not obj:
@@ -3088,7 +3090,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         card = _questions_ask(item, cfg, now, halted)
         if card:
             entry["questionsAsk"] = card
-        drawn = _drawing_ask(item, root, cfg, path, idle)
+        drawn = _drawing_ask(item, root, cfg, path, not_running(cfg, stopped, state, item["id"]))
         if drawn:
             entry["drawingAsk"] = drawn
         board.setdefault(obj["stage"], []).append(entry)

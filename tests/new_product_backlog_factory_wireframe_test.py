@@ -846,6 +846,18 @@ class MockTest(Project):
         self.assertEqual(self.tick({"page": page})["result"], "ok")
         self.assertIn("Type ```js here", factory_mock.read(self.path, self.item()))
 
+    def test_an_item_shipped_meanwhile_keeps_no_open_request(self):
+        for facts, kept in ((ASKED, False), (FAILED, False), (MADE, True)):
+            with self.subTest(state=facts["state"]):
+                record = with_mock(WIREFRAME, **facts)
+                self.put(stage="wireframe", wireframe=record)
+                data = core.load(self.path)
+                core.edit_item(data, self.a, status="shipped")
+                core.save(self.path, data)
+                self.assertEqual(len(intake.close_finished(self.path, self.AT)), 1)
+                self.assertEqual(self.obj()["stage"], "done")
+                self.assertEqual(self.obj()["wireframe"], record if kept else WIREFRAME)
+
     def test_a_page_that_no_longer_passes_the_check_counts_as_gone(self):
         """It is on the disk, but nobody can open it: it can be asked for again."""
         self.put()
@@ -1179,6 +1191,11 @@ class StatusTest(Project):
         # Switching it off ends no run: one that is going may still bring the page.
         going = {"id": "r", "stage": "wireframe", "item": self.a}
         self.assertEqual(note(enabled=False, run=going), asks.DRAWING_NOTES["mock"])
+        # Another item's run, or an earlier run of this one, brings none.
+        for other in (dict(going, item="BL-999"), dict(going, stage="triage"),
+                      dict(going, item=None, stage="prioritize")):
+            self.assertEqual(note(enabled=False, run=other), idle)
+            self.assertEqual(note(run=other), asks.DRAWING_NOTES["mock"])
         store.set_stop(self.path, "test", ActionTest.AT)
         self.assertEqual(note(), idle)
         self.assertEqual(note(run=going), idle)                     # a stop does end it

@@ -970,12 +970,11 @@ def _factory(args, path: Path) -> int:
         rows = [core.get_item(data, args.id)] if args.id is not None else data["items"]
         root = factory_stages.project_root(path.resolve())
         cfg = factory_store.load_config(path)
-        idle = factory.not_running(cfg, factory_store.stopped(path),
-                                   factory_store.load_state(path))
+        stopped, state = factory_store.stopped(path), factory_store.load_state(path)
         found = [(item, card)
-                 for item, card in ((item, factory._drawing_ask(item, root, cfg, path.resolve(),
-                                                                idle))
-                                    for item in rows)
+                 for item, card in ((item, factory._drawing_ask(
+                     item, root, cfg, path.resolve(),
+                     factory.not_running(cfg, stopped, state, item.get("id")))) for item in rows)
                  if card is not None and isinstance(item.get("id"), str)
                  and (args.id is not None or card["state"] == "waits")]
         if args.json:

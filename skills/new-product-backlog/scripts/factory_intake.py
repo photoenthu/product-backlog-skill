@@ -334,13 +334,17 @@ def close_finished(backlog_path, now) -> list:
     if not _finished(core.load(backlog_path)):
         return []
     from factory import _entered, _staged   # here: factory.py imports this module
+    from factory_wireframe import unasked   # here: factory_stages loads it
     found = []
     with core.write_lock(backlog_path):
         data = core.load(backlog_path)
         for item in _finished(data):
             gone = None
             if item["status"] == "shipped":
-                core.set_factory(data, item["id"], _entered(item["factory"], "done", {}, now))
+                drawing = item["factory"].get("wireframe")      # no request for a mock page stays
+                core.set_factory(data, item["id"], _entered(
+                    item["factory"], "done",
+                    {"wireframe": unasked(drawing)} if isinstance(drawing, dict) else {}, now))
             elif item["status"] in OPEN_STATUSES:
                 core.set_factory(data, item["id"], dict(
                     _staged(item["factory"], "groom", now), concern=REOPENED_CONCERN))
