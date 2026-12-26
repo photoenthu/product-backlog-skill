@@ -1063,6 +1063,48 @@ class FactoryDrawingCliTest(_Decisions):
                       f"--since {SINCE}"):
             self.assertIn(words + "\n", text + "\n")
 
+    def test_status_says_what_waits_and_what_is_switched_off(self):
+        self.assertNotIn("drawings:", self.ok("status"))
+        self.put([], wireframe=WIREFRAME)
+        self.assertIn(f"drawings: 1 waiting for you; see: factory drawing {self.path}",
+                      self.ok("status"))
+        b = self.put([], stage="wireframe")
+        out = self.ok("status")
+        self.assertIn(f"drawings: {b} waits for a drawing, but drawings are switched off "
+                      "(stages.wireframe.mode); switch them on, or go on without one: factory "
+                      f"set-stage {self.path} {b} build", out)
+        self.assertIn("drawing 1", next(l for l in out.splitlines() if l.startswith("items:")))
+        self.assertNotIn("wireframe 1", out)
+
+    def test_status_never_says_the_code_name_of_the_stage(self):
+        a = self.put([], stage="wireframe")
+        status = factory.status(self.path)
+        status["config"]["enabled"] = True
+        status["config"]["stages"]["wireframe"]["mode"] = "on"
+        status["drawings"]["paused"] = []
+        status["state"]["run"] = {"id": "r", "stage": "wireframe", "item": a}
+        status["board"]["wireframe"][0]["pr"] = {"state": "open", "number": 5}
+        lines = backlog._factory_lines(status, self.path)
+        self.assertEqual(lines[0], f"factory: running drawing for {a}")
+        self.assertIn("items: drawing 1", lines)
+        self.assertIn(f"open on GitHub: {a} pull request #5, while the item is at drawing", lines)
+        self.assertNotIn("wireframe", "\n".join(lines))
+
+    def test_the_command_in_the_status_can_be_pasted_whatever_the_id(self):
+        a = self.put([], stage="wireframe")
+        self.damage(a, lambda row: row.update(id="BL-1; rm x"))
+        self.assertIn(f"factory set-stage {self.path} 'BL-1; rm x' build", self.ok("status"))
+
+    def test_the_command_line_shows_the_text_the_board_shows(self):
+        a = self.put([], wireframe=dict(
+            WIREFRAME, why="The text is in /Users/me/proj/notes.txt today."))
+        text = self.ok("drawing", a)
+        self.assertIn("The text is in \u2026/notes.txt today.", text)
+        self.assertNotIn("/Users/me", text)
+        [entry] = json.loads(self.ok("drawing", a, "--json"))
+        self.assertEqual(entry["drawing"],
+                         factory.status(self.path)["board"]["decide"][0]["drawingAsk"])
+
     def test_a_pasted_approval_is_refused_once_the_drawing_was_made_again(self):
         a = self.put([], wireframe=WIREFRAME)
         text = self.ok("drawing", a)

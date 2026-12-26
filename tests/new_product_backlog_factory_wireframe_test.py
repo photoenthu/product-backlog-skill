@@ -25,6 +25,7 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 import core  # noqa: E402
 import factory  # noqa: E402
 import factory_intake as intake  # noqa: E402
+import factory_git  # noqa: E402
 import factory_machine as machine  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
@@ -582,6 +583,80 @@ class ActionTest(Project):
         core.set_factory(data, self.a, None)
         core.save(self.path, data)
         self.refused("is not in the factory")
+
+
+class StatusTest(Project):
+    def put(self, **over):
+        data = core.load(self.path)
+        core.set_factory(data, self.a, factory_object(**over))
+        core.save(self.path, data)
+
+    def close(self, status):
+        data = core.load(self.path)
+        core.edit_item(data, self.a, status=status)
+        core.save(self.path, data)
+
+    def board(self, stage="decide"):
+        status = factory.status(self.path, now=ActionTest.AT)
+        return status, status["board"][stage][0]
+
+    def test_the_entry_carries_the_card_and_the_status_counts_it(self):
+        self.put(wireframe=copy.deepcopy(WIREFRAME))
+        status, entry = self.board()
+        self.assertEqual(entry["drawingAsk"]["headline"], DRAWING["headline"])
+        self.assertEqual(entry["drawingAsk"]["state"], "waits")
+        self.assertEqual(status["drawings"], {"waiting": 1, "paused": []})
+
+    def test_a_row_without_a_drawing_has_no_key(self):
+        self.put(wireframe=None)
+        status, entry = self.board()
+        self.assertNotIn("drawingAsk", entry)
+        self.assertEqual(status["drawings"], {"waiting": 0, "paused": []})
+
+    def test_a_drawing_that_cannot_be_acted_on_is_shown_and_not_counted(self):
+        self.put(wireframe=copy.deepcopy(WIREFRAME), decisions=[OPEN])
+        status, entry = self.board()
+        self.assertEqual((entry["drawingAsk"]["state"], status["drawings"]["waiting"]),
+                         ("open", 0))
+
+    def test_an_item_at_the_stage_is_named_while_drawings_are_off(self):
+        self.put(stage="wireframe", wireframe=None)
+        self.assertEqual(self.board("wireframe")[0]["drawings"],
+                         {"waiting": 0, "paused": [self.a]})
+        cfg = store.load_config(self.path)
+        cfg["stages"]["wireframe"]["mode"] = "on"
+        store.save_config(self.path, cfg)
+        self.assertEqual(self.board("wireframe")[0]["drawings"]["paused"], [])
+
+    def test_a_closed_item_is_neither_counted_nor_asked_about(self):
+        for closed in ("shipped", "discarded"):
+            with self.subTest(status=closed):
+                self.put(wireframe=copy.deepcopy(WIREFRAME))
+                self.close(closed)
+                status, entry = self.board()
+                self.assertEqual((entry["drawingAsk"]["state"], entry["drawingAsk"]["approve"]),
+                                 ("closed", ""))
+                self.assertEqual(status["drawings"], {"waiting": 0, "paused": []})
+                self.put(stage="wireframe", wireframe=None)
+                self.assertEqual(self.board("wireframe")[0]["drawings"]["paused"], [])
+
+    def test_no_absolute_path_is_shown(self):
+        why = "The text is in /Users/me/proj/notes.txt today."
+        reach = "It opens at /settings/account."
+        drawn = dict(copy.deepcopy(WIREFRAME), why=why)
+        drawn["screens"][0]["reach"] = reach
+        self.put(wireframe=drawn)
+        _, entry = self.board()
+        card = entry["drawingAsk"]
+        for shown, at in ((entry["wireframe"], entry["wireframe"]["screens"][0]["reach"]),
+                          (card, card["screens"][0]["reach"])):
+            self.assertEqual(shown["why"], "The text is in \u2026/notes.txt today.")
+            self.assertIn(factory_git.cut_paths(reach), at)
+            self.assertNotIn("/Users", json.dumps(shown))
+        self.assertEqual(entry["wireframe"]["screens"][0]["file"], "src/app.py")
+        # The row itself keeps every word.
+        row = core.get_item(core.load(self.path), self.a)["factory"]["wireframe"]
+        self.assertEqual((row["why"], row["screens"][0]["reach"]), (why, reach))
 
 
 class PromptTest(unittest.TestCase):

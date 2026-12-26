@@ -220,13 +220,31 @@ def _decisions_line(status: dict, path) -> list:
             f"mode {mode}; see: factory decisions {where}"]
 
 
+def _drawing_status(status: dict, path) -> list:
+    """The `drawings:` lines of `factory status`: how many wait for the
+    operator, and each item that waits for a drawing nobody will make."""
+    shown = status.get("drawings") or {}
+    where = shlex.quote(str(path)) if path is not None else "<path>"
+    lines = []
+    if shown.get("waiting"):
+        lines.append(f"drawings: {shown['waiting']} waiting for you; see: factory drawing {where}")
+    for item_id in shown.get("paused") or []:
+        lines.append(f"drawings: {_shown(item_id)} waits for a drawing, but drawings are switched "
+                     "off (stages.wireframe.mode); switch them on, or go on without one: "
+                     f"factory set-stage {where} {_id_typed({'id': item_id})} build")
+    return lines
+
+
 def _factory_lines(status: dict, path=None) -> list:
     """`factory status` for a person: the head, the last tick, the day's
-    jobs, the probe, the account's windows, this week's spend, Telegram and
-    the items. A standing state (off, stopped, paused, a refused commit, a
-    stage set aside, the work on pull requests, main behind) is said in the
-    ready-made sentence the tab shows too (status()'s `alerts`)."""
+    jobs, the probe, the account's windows, this week's spend, Telegram,
+    the decisions and drawings that wait, and the items. A stage is named as
+    the operator reads it (factory_asks.stage_name). A standing state (off,
+    stopped, paused, a refused commit, a stage set aside, the work on pull
+    requests, main behind) is said in the ready-made sentence the tab shows
+    too (status()'s `alerts`)."""
     import factory
+    from factory_asks import stage_name
     cfg, state = status["config"], status["state"]
     run = state.get("run")
     said = {alert["key"]: _shown(alert["text"]) for alert in status["alerts"]}
@@ -239,7 +257,8 @@ def _factory_lines(status: dict, path=None) -> list:
     elif status["stopped"]:
         head = sentence("stopped") or sentence("stopped-everywhere")
     elif run and not factory.failed_past_a_run(state):
-        head = f"running {run['stage']}" + (f" for {run['item']}" if run.get("item") else "")
+        head = (f"running {stage_name(run['stage'])}"
+                + (f" for {run['item']}" if run.get("item") else ""))
     elif state.get("hold"):
         head = sentence("hold")
     elif state.get("lastOutcome") == "error":
@@ -296,6 +315,7 @@ def _factory_lines(status: dict, path=None) -> list:
         lines.append(f"not now: {said.get(f'not-now:{stage}', '')}" + _not_now_times(record))
     lines += _telegram_line(status, path)
     lines += _decisions_line(status, path)
+    lines += _drawing_status(status, path)
     prs = status.get("prs") or []
     if prs:
         import factory_intake
@@ -306,7 +326,8 @@ def _factory_lines(status: dict, path=None) -> list:
     lines += _main_line(status)
     if sentence("merge"):
         lines.append(f"merge: {sentence('merge')}")
-    counts = ", ".join(f"{stage} {len(items)}" for stage, items in status["board"].items())
+    counts = ", ".join(f"{stage_name(stage)} {len(items)}"
+                       for stage, items in status["board"].items())
     lines.append("items: " + (counts or "none in the factory"))
     # An open pull request of an item sent back or parked: `factory prs`
     # lists only the items at merge, and the step still watches these.
@@ -315,7 +336,7 @@ def _factory_lines(status: dict, path=None) -> list:
             pr = entry.get("pr") if isinstance(entry, dict) else None
             if isinstance(pr, dict) and pr.get("state") == "open" and type(pr.get("number")) is int:
                 lines.append(f"open on GitHub: {_shown(entry.get('id'))} pull request "
-                             f"#{pr['number']}, while the item is at {_shown(stage)}")
+                             f"#{pr['number']}, while the item is at {stage_name(stage)}")
     return lines
 
 
@@ -691,14 +712,6 @@ def _id_typed(item: dict) -> str:
     return shlex.quote(_shown(item["id"]))
 
 
-def _drawing(item: dict):
-    """The item's drawing card, as factory.status builds a board entry's
-    `drawingAsk`, or None without a drawing."""
-    import factory_asks
-    import factory_wireframe
-    return factory_asks.drawing_card(item, factory_wireframe.item_state(item))
-
-
 def _row_shown(text: str) -> str:
     """One row of a drawing's parts, each through _shown. The runs of spaces
     between the parts and before NEW are the drawing's own (a label was made
@@ -935,7 +948,8 @@ def _factory(args, path: Path) -> int:
             return 0
         data = core.load(path)                  # reads, writes nothing, takes no lock
         rows = [core.get_item(data, args.id)] if args.id is not None else data["items"]
-        found = [(item, card) for item, card in ((item, _drawing(item)) for item in rows)
+        found = [(item, card)
+                 for item, card in ((item, factory._drawing_ask(item)) for item in rows)
                  if card is not None and isinstance(item.get("id"), str)
                  and (args.id is not None or card["state"] == "waits")]
         if args.json:

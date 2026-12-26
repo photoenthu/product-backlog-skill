@@ -37,8 +37,9 @@ imported inside the functions that read a pull request; it imports
 factory_telegram only when a message may go out: with notify.telegram off,
 the client is never loaded.
 
-No message about a build, a pull request or a merge has a button, in any
-detail: merging and pushing are never done from Telegram.
+No message about a build, a pull request, a merge or a drawing has a button,
+in any detail: merging, pushing and approving a drawing are never done from
+Telegram.
 """
 from __future__ import annotations
 
@@ -94,7 +95,7 @@ _ENDS = (".", "!", "?")
 NETWORK = ("send", "edit")         # a forget with a text is an edit too
 # The alerts that, first seen in quiet hours, are marked as said when they
 # end (the digest names parked items, pull requests and standing faults); a
-# decision and an operator hold are sent then.
+# decision, a drawing and an operator hold are sent then.
 MARKED_AFTER_QUIET = ("parked:", "commit:", "pr:", "merge:")
 
 
@@ -563,6 +564,14 @@ def _pr_alert(project, pull: dict, kind: str) -> str:
     return said + (f"\n{address}" if address else "")
 
 
+def _drawing_state(entry: dict) -> str:
+    """factory_wireframe.item_state of a board entry at decide: an entry
+    holds the row's records and the item's status, but not its stage."""
+    import factory_wireframe                # here: it imports factory_stages, as this does
+    return factory_wireframe.item_state({"status": entry.get("status"),
+                                         "factory": dict(entry, stage="decide")})
+
+
 def _standing(like: dict, most: int = asks.ALERT_MAX) -> dict:
     """{key: sentence} of every standing state (asks.standing), in the words
     of the tab and the command line. Each is cleaned here: it holds a text
@@ -580,10 +589,13 @@ def alerts(like: dict) -> dict:
     "pr:<item>:<since>" for each pull request that is the operator's
     (yours; since: the record's, _pr_since), which is
     "pr:<item>:<since>:checks-failed" while a check of the open pull
-    request reads failed (_pr_key), "merge:<since>" while the
+    request reads failed (_pr_key), "drawing:<item>:<at>" for each drawing
+    that waits for the operator (at: when it was drawn, so each drawing is
+    said once), with no part of the drawing and no button: a drawing is
+    approved in the tab or on the command line, "merge:<since>" while the
     merge step fails (state["mergeError"], since: when that kind of fault
-    began, factory_merge.note_failure). But for a pull request's, the text
-    is the state's sentence (_standing); minimal has short ones of its own,
+    began, factory_merge.note_failure). But for a pull request's and a
+    drawing's, the text is the state's sentence (_standing); minimal has short ones of its own,
     which repeat nothing of the files."""
     project = plain(like.get("project"), PROJECT_MAX)
     minimal = _detail(like) == "minimal"
@@ -607,6 +619,13 @@ def alerts(like: dict) -> dict:
         key = f"commit:{failed.get('since') or failed['at']}"
         found[key] = ("A commit failed." if minimal
                       else _prefixed(project, said.get(key, asks.ALERT_UNKNOWN)))
+    for entry in (like.get("board") or {}).get("decide") or []:
+        if _drawing_state(entry) != "waits":
+            continue
+        key = f"drawing:{entry.get('id')}:{entry['wireframe'].get('at')}"
+        found[key] = (f"A drawing is waiting on {_id(entry.get('id'))}." if minimal else
+                      f"{_heading(project, entry)}: a drawing is ready for you to look at, in "
+                      "the Decisions tab.")
     for pull, kind in yours(like):
         key = _pr_key(like, pull, kind)
         if not minimal:
@@ -811,6 +830,11 @@ def _shipped(found: list) -> dict:
     return shipped
 
 
+def _stage(name) -> str:
+    """A stage of an event as the operator reads it (asks.stage_name)."""
+    return plain(asks.stage_name(name) if isinstance(name, str) else name, KIND_MAX)
+
+
 def _file_shown(path: str) -> str:
     """`path` as one plain line of at most INSTRUCTION_FILE_SHOWN
     characters. A longer one keeps its end, "\u2026/" and the last segments
@@ -863,7 +887,8 @@ def digest_text(project, like: dict, found, detail) -> str:
     """The daily digest. First what needs you: an operator hold, the
     standing faults (_faults: the merge step, commits, a stage set aside,
     main behind), open decisions per item, items waiting for
-    Continue, review cards, pull requests to merge or to push, each with how
+    Continue, drawings to look at (in minimal their count, and nothing when
+    there is none), review cards, pull requests to merge or to push, each with how
     many things there are to look at first when there are any (yours,
     _to_look_at; PR_LINES_MAX of them, the rest a count), parked items. The hold
     and the faults come first, so a cut never takes them. Then what was
@@ -882,7 +907,7 @@ def digest_text(project, like: dict, found, detail) -> str:
     because an alert first seen in quiet hours is told only here."""
     board = like.get("board") or {}
     mode = (like.get("decisions") or {}).get("mode")
-    open_items, waiting, review = [], [], []
+    open_items, waiting, drawings, review = [], [], [], []
     for entry in board.get("decide") or []:
         if entry.get("review"):
             review.append(entry)
@@ -890,7 +915,11 @@ def digest_text(project, like: dict, found, detail) -> str:
         count = len(decisions.open_ones(entry))
         if count:
             open_items.append((entry, count))
-        elif decisions.screened(entry) and not decisions.ready_to_leave(
+            continue
+        drawn = _drawing_state(entry)
+        if drawn == "waits":
+            drawings.append(entry)          # approved, never continued
+        elif drawn != "closed" and decisions.screened(entry) and not decisions.ready_to_leave(
                 dict(entry, stage="decide"), mode):
             waiting.append(entry)           # Continue refuses an item never screened
     parked = list(board.get("parked") or [])
@@ -920,6 +949,7 @@ def digest_text(project, like: dict, found, detail) -> str:
             "Needs you: " + ", ".join([
                 _plural(sum(n for _, n in open_items), "open decision"),
                 f"{len(waiting)} waiting for Continue",
+                *([_plural(len(drawings), "drawing") + " to look at"] if drawings else []),
                 _plural(len(review), "review card"), f"{len(parked)} parked",
                 _plural(1 if hold else 0, "operator hold"),
                 _plural(len(to["merge"]) - len(failed_check), "pull request") + " to merge",
@@ -942,6 +972,7 @@ def digest_text(project, like: dict, found, detail) -> str:
     needs += [f"- {full}" for _, full in faults]
     needs += [f"- {named(e)}: {_plural(n, 'open decision')}." for e, n in open_items]
     needs += [f"- {named(e)}: waiting for Continue." for e in waiting]
+    needs += [f"- {named(e)}: a drawing waits for you to look at." for e in drawings]
     needs += [f"- {named(e)}: a review card waits." for e in review]
     for pull, kind in pulls[:PR_LINES_MAX]:
         count = _to_look_at(pull, kind)         # the number the alert says
@@ -958,8 +989,8 @@ def digest_text(project, like: dict, found, detail) -> str:
     needs += [f"- {named(e)}: has stopped." for e in parked]
     lines += needs or ["- Nothing."]
     lines += ["Done in the last 24 hours:", f"- Runs: {len(runs)}."]
-    lines += [f"- {_id(e.get('item'))}: {plain(e.get('stage'), KIND_MAX)} to "
-              f"{plain(e.get('to'), KIND_MAX)}." for e in advanced]
+    lines += [f"- {_id(e.get('item'))}: {_stage(e.get('stage'))} to {_stage(e.get('to'))}."
+              for e in advanced]
     for item_id, by in shipped.items():
         who = {"factory": ", merged by the factory", "operator": ", merged by you"}.get(by, "")
         lines.append(f"- {_id(item_id)}: shipped{who}.")
@@ -1070,8 +1101,8 @@ def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=Non
     forgotten when its condition ends; the digest once per local day. In a
     quiet window nothing is sent or edited, and each key first seen there is
     held back (not a key already pending before it, notified["pending"]);
-    when it ends, each decision still open and each operator hold
-    still in force is sent, while a parked item, a failed commit, a pull
+    when it ends, each decision still open, each drawing that still waits
+    and each operator hold still in force is sent, while a parked item, a failed commit, a pull
     request that is yours or a failing merge step held back is marked as
     said: the next digest names each of them while it stands. Order: what changes
     only the record, then edits and forgets, decisions, alerts, the
@@ -1187,7 +1218,7 @@ def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=Non
 
 def _alert_item(name: str):
     parts = name.split(":")
-    return parts[1] if parts[0] in ("parked", "pr") and len(parts) > 1 else None
+    return parts[1] if parts[0] in ("parked", "pr", "drawing") and len(parts) > 1 else None
 
 
 # --------------------------------------------------------------- send step ----

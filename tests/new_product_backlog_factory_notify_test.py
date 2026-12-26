@@ -793,6 +793,100 @@ class PlanTest(unittest.TestCase):
         self.assertEqual((data, state), before)
 
 
+DRAWING = {
+    "headline": "Password reset: one new screen",
+    "changes": "Somebody who forgot a password can ask for a new one.",
+    "why": "One field is all it needs.",
+    "considered": "A box on top of the sign-in page: it hides the error text.",
+    "screens": [{
+        "name": "Reset password", "state": "new", "reach": "The link under the sign-in form.",
+        "file": "src/app.py",
+        "areas": [{"place": "main", "parts": [
+            {"kind": "heading", "label": "Reset your password", "new": True},
+            {"kind": "field", "label": "Email", "new": True},
+            {"kind": "button", "label": "Send link", "new": True, "beside": True,
+             "does": "Sends the email and says so."}]}],
+        "states": [{"when": "No account", "shows": "The same message, so nobody learns more."}]}]}
+WIREFRAME = dict(DRAWING, at="2026-12-25T10:00:00Z", run="r-wireframe", round=1)
+
+
+class DrawingMessageTest(unittest.TestCase):
+    KEY = f"drawing:BL-012:{WIREFRAME['at']}"
+
+    def waiting(self, **over):
+        return item("BL-012", "Reset a password", decided=[],
+                    questions={"screenedAt": SINCE}, wireframe=dict(WIREFRAME, **over))
+
+    def test_it_is_said_once_for_each_drawing_and_shows_nothing_of_it(self):
+        first = notify.alerts(board_like([self.waiting()]))
+        self.assertEqual(first, {
+            f"drawing:BL-012:{WIREFRAME['at']}":
+                "proj: BL-012 Reset a password: a drawing is ready for you to look at, in the "
+                "Decisions tab."})
+        again = notify.alerts(board_like([self.waiting(at="2026-12-25T12:00:00Z", round=2)]))
+        self.assertEqual(set(first) & set(again), set())
+        self.assertNotIn(DRAWING["headline"], json.dumps([first, again]))
+
+    def test_minimal_names_the_item_only(self):
+        like = board_like([self.waiting()], cfg=config(detail="minimal"))
+        self.assertEqual(list(notify.alerts(like).values()), ["A drawing is waiting on BL-012."])
+
+    def test_nothing_is_said_while_it_cannot_be_acted_on(self):
+        for over in ({"decided": [decision(1)]},
+                     {"review": {"since": SINCE, "reasons": ["too-many-questions"]}},
+                     {"wireframe": dict(WIREFRAME, approved={"at": SINCE, "via": "tab"})},
+                     {"stage": "build"}):
+            with self.subTest(over=list(over)):
+                like = board_like([item(**{"wireframe": WIREFRAME, **over})])
+                self.assertEqual([k for k in notify.alerts(like) if k.startswith("drawing:")], [])
+
+    def test_a_closed_item_is_not_announced_or_counted(self):
+        for status in ("shipped", "discarded"):
+            with self.subTest(status=status):
+                like = board_like([dict(self.waiting(), status=status)])
+                self.assertEqual(notify.alerts(like), {})
+                text = notify.digest_text("proj", like, [], "full")
+                self.assertIn("Needs you:\n- Nothing.", text)
+                self.assertIn("0 waiting for Continue, 0 review cards",
+                              notify.digest_text("proj", like, [], "minimal"))
+
+    def test_the_digest_counts_it_as_a_drawing_and_never_as_continue(self):
+        like = board_like([self.waiting()])
+        text = notify.digest_text("proj", like, [], "full")
+        self.assertIn("- BL-012 Reset a password: a drawing waits for you to look at.", text)
+        self.assertNotIn("waiting for Continue", text)
+        minimal = notify.digest_text("proj", like, [], "minimal")
+        self.assertIn("0 waiting for Continue, 1 drawing to look at, 0 review cards", minimal)
+        self.assertNotIn("drawing", notify.digest_text("proj", board_like([]), [], "minimal"))
+
+    def test_an_advance_names_the_stage_as_the_operator_reads_it(self):
+        moved = [an_event("stage-advanced", item="BL-012", stage="decide", to="wireframe")]
+        text = notify.digest_text("proj", board_like([]), moved, "full")
+        self.assertIn("- BL-012: decide to drawing.", text)
+        back = [an_event("stage-advanced", item="BL-012", stage="wireframe", to="decide")]
+        self.assertIn("- BL-012: drawing to decide.",
+                      notify.digest_text("proj", board_like([]), back, "full"))
+
+    def plan(self, now, notified=None, cfg=None):
+        return notify.plan({"items": [self.waiting()]}, cfg or config(
+            digest={"at": "23:00", "tz": "UTC"}), a_state(notified), now, project="proj", key=KEY)
+
+    def test_it_is_sent_with_no_button_and_not_again(self):
+        [sent] = self.plan(NOW)
+        self.assertEqual((sent["do"], sent["key"], sent["buttons"], sent["item"]),
+                         ("send", self.KEY, None, "BL-012"))
+        self.assertEqual(self.plan(NOW, {"decisions": {}, "alerts": {self.KEY: RAISED}}), [])
+
+    def test_one_that_came_in_quiet_hours_is_sent_when_they_end(self):
+        cfg = config(quiet=QuietPlanTest.NIGHT, digest={"at": "23:00", "tz": "UTC"})
+        [held] = self.plan(NOW, cfg=cfg)
+        self.assertEqual((held["do"], held["key"]), ("hold-back", self.KEY))
+        after = self.plan(QuietPlanTest.AFTER, {"decisions": {}, "alerts": {},
+                                                "quietSeen": [self.KEY]}, cfg)
+        self.assertEqual([(a["do"], a["key"]) for a in after],
+                         [("unquiet", None), ("send", self.KEY)])
+
+
 class QuietPlanTest(unittest.TestCase):
     """Quiet hours: nothing is sent or edited inside; when they end, each
     decision still open and each operator hold still in force is sent, and a
@@ -1743,7 +1837,7 @@ class StatusShapeTest(Sending):
         with mock.patch.object(core, "load", return_value=copy.deepcopy(data)):
             shown = factory.status(self.path, now=NOW)["board"]["parked"][0]
         self.assertEqual(sorted(shown), sorted([
-            "id", "name", "priority", "stageSince", "attempts", "lastError", "parkedFrom",
+            "id", "name", "status", "priority", "stageSince", "attempts", "lastError", "parkedFrom",
             "parkedReason", "selectedAt", "groom", "triage", "review", "sentBack", "concern",
             "questions", "decisions", "assumptions", "confirmedAt", "tooVague", "build",
             "verify", "reviewed", "pr", "rework", "wireframe"]))

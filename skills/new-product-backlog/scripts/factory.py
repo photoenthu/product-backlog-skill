@@ -2833,12 +2833,14 @@ STATUS_LOG_END = datetime(9999, 1, 1, tzinfo=timezone.utc)     # month of the ev
 
 def board_entry(item: dict) -> dict:
     """An item in the factory as status() shows it on the board: its id,
-    name, priority, stage times, attempts, last error, why it was parked,
+    name, status (a closed item stays on the board until a tick takes it
+    off), priority, stage times, attempts, last error, why it was parked,
     and every record key it carries. factory_notify builds its board with
     this too."""
     state = item["factory"]
     entry = {
-        "id": item.get("id"), "name": item.get("name"), "priority": item.get("priority"),
+        "id": item.get("id"), "name": item.get("name"), "status": item.get("status"),
+        "priority": item.get("priority"),
         "stageSince": state.get("stageSince"), "attempts": state.get("attempts", {}),
         "lastError": state.get("lastError"), "parkedFrom": state.get("parkedFrom"),
         "parkedReason": state.get("parkedReason")}
@@ -2916,10 +2918,15 @@ def status(backlog_path, now: datetime | None = None) -> dict:
     (asks.card).
     An entry with an open decision or an assumption carries `questionsAsk`:
     what the operator is asked and told, in words (asks.decision_card).
+    An entry with a drawing carries `drawingAsk`: the drawing's card
+    (asks.drawing_card), whatever can be done with it now.
     `review` is the two shares of settled reviews (intake.shares).
     `decisions` is {mode, open, overdue, shares}: the questions mode, the
     open decisions and those past their deadline on items at decide, and
     the two shares of the operator's answers (decisions.shares).
+    `drawings` is {waiting, paused}: how many drawings wait for the
+    operator, and the items that wait for one to be made while drawings are
+    switched off (_drawings).
     `precedents` is every precedent, newest first, at most 500; when the
     file cannot be read it is [] and `precedentsError` says why.
     `telegram` is telegram_status: Telegram as this project sees it.
@@ -2951,8 +2958,8 @@ def status(backlog_path, now: datetime | None = None) -> dict:
     Nothing returned holds a real absolute path (a run's working folder,
     the temporary root, a home folder): every text of the state, the day's
     jobs, the not-now records, the events, Telegram, the pull requests,
-    main and the board's lastError, parkedReason and execution records
-    passes through factory_git.cut_paths. `alerts` is asks.standing of all
+    main and the board's lastError, parkedReason, execution records, drawing
+    and its card passes through factory_git.cut_paths. `alerts` is asks.standing of all
     this: every standing state in ready-made words, for the tab and the
     command line alike. The config is returned as it is:
     it is the operator's own, and the tab saves it back."""
@@ -3004,6 +3011,9 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         card = _questions_ask(item, cfg, now, halted)
         if card:
             entry["questionsAsk"] = card
+        drawn = _drawing_ask(item)
+        if drawn:
+            entry["drawingAsk"] = drawn
         board.setdefault(state["stage"], []).append(entry)
     try:
         found = events.span(path, STATUS_LOG_START, STATUS_LOG_END)
@@ -3043,6 +3053,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
                         if (item.get("factory") or {}).get("stage") == "decide"),
             "overdue": decisions.overdue(data, now, cfg),
             "shares": decisions.shares(found)},
+        "drawings": _drawings(board, cfg),
         "precedents": shown,
         "telegram": telegram_status(cfg, state, now),
         "recent": events.recent(path, 50),
@@ -3071,7 +3082,8 @@ def status(backlog_path, now: datetime | None = None) -> dict:
 # the decision texts the tab sends back stay as they are) and the figures.
 SHOWN_WITHOUT_PATHS = ("state", "daily", "notNow", "recent", "telegram", "precedentsError",
                        "prs", "main", "mergeError")
-SHOWN_ENTRY_KEYS = ("lastError", "parkedReason") + core.EXECUTION_RECORD_KEYS
+SHOWN_ENTRY_KEYS = (("lastError", "parkedReason") + core.EXECUTION_RECORD_KEYS
+                    + core.DRAWING_RECORD_KEYS)
 UNPUSHED_SECONDS = 2            # what status() gives git to count unpushed commits
 
 
@@ -3099,10 +3111,33 @@ def _questions_ask(item: dict, cfg: dict, now, halted: bool):
         return None
 
 
+def _drawing_ask(item: dict):
+    """The card of an item's drawing (asks.drawing_card) with the paths cut
+    from its texts, as from the entry's record, or None without a drawing.
+    The board's `drawingAsk`, and what `factory drawing` prints. As with
+    _questions_ask, a row of any shape leaves the status standing."""
+    try:
+        return _no_paths(asks.drawing_card(item, factory_wireframe.item_state(item)))
+    except (TypeError, ValueError, AttributeError, KeyError):
+        return None
+
+
+def _drawings(board: dict, cfg: dict) -> dict:
+    """status()["drawings"]: how many drawings wait for the operator, and the
+    items that wait for one to be made while drawings are switched off. A
+    closed item is in neither."""
+    return {"waiting": sum(1 for entry in board.get("decide") or []
+                           if (entry.get("drawingAsk") or {}).get("state") == "waits"),
+            "paused": [] if store.drawings_on(cfg) else
+            [entry.get("id") for entry in board.get("wireframe") or []
+             if entry.get("status") not in decisions.CLOSED]}
+
+
 def _shown_entry(entry: dict) -> dict:
     """A board entry with the paths cut from its free texts: lastError,
-    parkedReason and the execution records (a command's output, a rework's
-    evidence, what a build run wrote in its working folder)."""
+    parkedReason, the execution records (a command's output, a rework's
+    evidence, what a build run wrote in its working folder) and the
+    drawing."""
     return {k: _no_paths(v) if k in SHOWN_ENTRY_KEYS else v for k, v in entry.items()}
 
 
