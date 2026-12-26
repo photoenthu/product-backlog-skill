@@ -940,6 +940,12 @@ class _Decisions(_Cli):
     def obj(self, item_id):
         return core.get_item(core.load(self.path), item_id)["factory"]
 
+    def damage(self, item_id, change):
+        """The file as a pull could bring it: core.load checks nothing."""
+        data = json.loads(self.path.read_text())
+        change(next(i for i in data["items"] if i["id"] == item_id))
+        self.path.write_text(json.dumps(data))
+
     def seed(self, *questions):
         import factory_precedents
         doc = factory_precedents.load(self.path)
@@ -981,6 +987,58 @@ DRAWING = {
              "does": "Sends the email and says so."}]}],
         "states": [{"when": "No account", "shows": "The same message, so nobody learns more."}]}]}
 WIREFRAME = dict(DRAWING, at="2026-12-25T10:00:00Z", run="r-wireframe", round=1)
+
+
+class DamagedRowCliTest(_Decisions):
+    """A row that arrived with a pull: core.load checks nothing. An answer to
+    it is one clean `error:` line, never a traceback or a forged line."""
+    BAD = "x\x1b[2J\nerror: forged"
+    DECIDE = (("decide", "Q1", "--option", "a"), ("decide", "--continue"),
+              ("decide", "--assumption", "1", "--text", "No."))
+    REVIEW = (("review", "--accept"), ("review", "--send-back", "Say more."))
+
+    def refused(self, a, *args):
+        r = self.factory(args[0], a, *args[1:])
+        self.assertEqual((r.returncode, r.stderr.count("\n")), (1, 1), r.stderr)
+        self.assertTrue(r.stderr.startswith("error: "), r.stderr)
+        self.assertNotIn("\x1b", r.stderr)
+        return r.stderr
+
+    def test_decide_and_review_give_one_clean_line(self):
+        cases = (("factory", lambda row: row.update(factory=[1]), "is not in the factory"),
+                 ("decisions", lambda row: row["factory"].update(decisions=5),
+                  "the backlog file is damaged, so nothing was changed: "),
+                 ("option key", lambda row: row["factory"]["decisions"][0]["options"][0].update(
+                     key=self.BAD), "the backlog file is damaged, so nothing was changed: "),
+                 ("unknown field", lambda row: row["factory"].update({self.BAD: 1}),
+                  "the backlog file is damaged, so nothing was changed: "))
+        for words, change, said in cases:
+            for args in self.DECIDE + self.REVIEW:
+                with self.subTest(words=words, args=args):
+                    self.path.unlink()
+                    core.init(self.path)
+                    a = self.put([a_decision(1)], review="proposed" if args[0] == "review" else None)
+                    self.damage(a, change)
+                    before = self.path.read_bytes()
+                    self.assertIn(said, self.refused(a, *args))
+                    self.assertEqual(self.path.read_bytes(), before)
+
+    def test_remove_takes_a_damaged_row_out(self):
+        a = self.put([a_decision(1)], review="proposed")
+        self.damage(a, lambda row: row["factory"].update(decisions=5))
+        self.ok("review", a, "--remove")
+        self.assertNotIn("factory", core.get_item(core.load(self.path), a))
+        self.assertEqual(core.validate(core.load(self.path)), [])
+        b = self.put()
+        self.damage(b, lambda row: row.update(factory=[1]))
+        self.assertIn("is not in the factory", self.refused(b, "review", "--remove"))
+
+    def test_the_reasons_of_a_card_forge_no_line(self):
+        a = self.put(review=self.BAD, triage={"route": None})
+        self.damage(a, lambda row: row["factory"].update(
+            groom={"at": RAISED, "run": "r-g", "verdict": "stands", "summary": "As it is."}))
+        self.assertIn("has no route to accept (x [2J error: forged): choose one",
+                      self.refused(a, "review", "--accept"))
 
 
 class FactoryDrawingCliTest(_Decisions):
@@ -1033,12 +1091,6 @@ class FactoryDrawingCliTest(_Decisions):
         self.assertNotIn("--approve", text)
         [entry] = json.loads(self.ok("drawing", a, "--json"))
         self.assertEqual((entry["drawing"]["state"], entry["drawing"]["approve"]), ("closed", ""))
-
-    def damage(self, item_id, change):
-        """The file as a pull could bring it: core.load checks nothing."""
-        data = json.loads(self.path.read_text())
-        change(next(i for i in data["items"] if i["id"] == item_id))
-        self.path.write_text(json.dumps(data))
 
     def test_a_damaged_row_gives_no_traceback(self):
         for words, change in (("no name", lambda row: row.pop("name")),

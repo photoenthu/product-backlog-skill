@@ -27,7 +27,7 @@ findings. With `escalate`, a person merges: the factory never merges it by itsel
      is empty or something goes wrong. The build was told to follow it.
    - `asksScreens`: true when this project uses drawings. Then you return `screens`.
    - `operatorNotes`: the notes with which the operator sent earlier pull requests of this
-     item back, oldest first; empty when they never did. They are later than every decision
+     item back, oldest first; empty when there is none. They are later than every decision
      and than the drawing, and a later note wins over an earlier one. The change must
      follow them.
    - `build`: what the build said and what code found: its `summary`, the `choices` it

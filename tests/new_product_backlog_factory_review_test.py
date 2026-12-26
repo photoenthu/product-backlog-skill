@@ -418,7 +418,8 @@ class PromptTest(unittest.TestCase):
     def test_it_says_how_to_compare_with_the_drawing(self):
         text = self.text()
         for words in ("Go through the drawing screen by screen", "judge the parts, the actions "
-                      "and the states, not the look", "`operatorNotes` are later than the "
+                      "and the states, not the look", "oldest first; empty when there is none",
+                      "`operatorNotes` are later than the "
                       "drawing and win where they differ, and a later note wins over an earlier "
                       "one", "With a `real` entry the verdict is `changes` "
                       "or `escalate`, never `pass`", "In doubt between `small` and `new`, say "
@@ -2318,6 +2319,15 @@ class DrawingReviewTest(Drawn):
                 given = review.review_input(item, self.cfg, core.load(self.backlog), self.ctx())
                 self.assertEqual(given["operatorNotes"], ["No heading.", "Two buttons."])
                 self.assertNotIn("later", given["wireframe"])
+
+    def test_a_note_the_row_had_no_room_for_is_given(self):
+        # As factory_merge.send_back leaves a full row: no `later`, the note
+        # only as the evidence of the return.
+        item = self.item()
+        item["factory"]["rework"] = {"count": 0, "from": "operator",
+                                     "at": "2026-12-25T12:00:00Z", "evidence": "No heading."}
+        given = review.review_input(item, self.cfg, core.load(self.backlog), self.ctx())
+        self.assertEqual(given["operatorNotes"], ["No heading."])
 
     def test_both_fields_are_required(self):
         self.assertEqual(self.problems(passed()), [review.SCREENS_REQUIRED, review.OFF_REQUIRED])

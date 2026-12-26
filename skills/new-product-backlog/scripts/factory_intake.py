@@ -527,6 +527,9 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     operator's change is never written over; accept without the groom
     changes, or send it back.
 
+    Accept and send-back refuse a damaged file (decisions.refuse_damaged);
+    a remove takes a damaged row out.
+
     send-back: any item in the factory goes to groom, with `note` as its
     concern and its review removed. remove: any item in the factory leaves
     it, its records remembered and its id added once to
@@ -569,7 +572,7 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     data = core.load(path)
     item = core.get_item(data, item_id)
     obj = item.get("factory")
-    if not obj:
+    if not (isinstance(obj, dict) and obj):
         raise core.BacklogError(f"{item_id} is not in the factory")
     if since is not None and since != obj.get("stageSince"):
         raise Changed(f"{item_id} changed since you looked (it is now at "
@@ -615,6 +618,7 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
             gone = left_on_github(obj)
     elif action == "send-back":
         from factory import _staged     # here: factory.py imports this module
+        decisions.refuse_damaged(data, item_id)
         core.set_factory(trial, item_id, dict(_staged(obj, "groom", now), concern=note))
         stage, chosen, summary = "groom", None, "sent back to groom"
         if stale:
@@ -753,6 +757,7 @@ def _accept(data, item, cfg, now, by, route, groom, root) -> dict:
     if not _waiting(obj):
         raise core.BacklogError(f"{item_id} is not waiting for review (it is at "
                                 f"{asks.stage_name(obj.get('stage'))})")
+    decisions.refuse_damaged(data, item_id)
     if decisions.TOO_MANY in (obj["review"].get("reasons") or []):
         raise core.BacklogError(f"{item_id}: this item needs a rewrite: send it back with a "
                                 "note, or remove it")
@@ -777,7 +782,7 @@ def _accept(data, item, cfg, now, by, route, groom, root) -> dict:
             raise core.BacklogError(f"{item_id} has no triage record; send it back or remove it")
         proposed = triage.get("route") if triage.get("route") in core.ROUTES else None
         if route is None and proposed is None:
-            reasons = ", ".join(obj["review"].get("reasons") or [])
+            reasons = ", ".join(map(store.one_line, obj["review"].get("reasons") or []))
             raise core.BacklogError(f"{item_id} has no route to accept ({reasons}): choose one")
     if verdict in ONE_CLICK:
         plan = one_click_plan(item, cfg)

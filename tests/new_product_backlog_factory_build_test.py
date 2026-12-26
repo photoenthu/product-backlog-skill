@@ -5688,6 +5688,7 @@ class FullPromptTest(PromptTest):
                               "keep the difference small and record it in `choices`",
                               "on a new screen every part is to be built",
                               "`operatorNotes`: what the operator wrote when they sent",
+                              "back, oldest first; empty when there is none",
                               "later than the drawing and win where they differ",
                               "a later note wins over an earlier one",
                               "Evidence whose `evidenceFrom` is `operator` is the operator's "

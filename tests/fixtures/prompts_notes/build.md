@@ -27,7 +27,7 @@ nothing.
      follow the project's own components and styles. Where the code forces a departure, keep
      the difference small and record it in `choices`.
    - `operatorNotes`: what the operator wrote when they sent a finished build of this item
-     back, oldest first; empty when they never did. These notes are later than the drawing
+     back, oldest first; empty when there is none. These notes are later than the drawing
      and win where they differ, and a later note wins over an earlier one.
    - `triage`: the kind of task, its complexity, and the one-way door code found, or null.
    - `verify`: the project's verification commands, each with a `name` and the shell line

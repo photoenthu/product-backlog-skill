@@ -193,6 +193,27 @@ class TargetTest(unittest.TestCase):
                     factory_object(wireframe=dict(APPROVED, later=[None, {"text": 5}]))):
             self.assertEqual(wireframe.operator_notes(odd), [])
 
+    def test_a_note_the_row_had_no_room_for_is_read_from_the_return(self):
+        def notes(record=APPROVED, **over):
+            rework = dict({"count": 0, "from": "operator", "at": "2026-12-25T12:00:00Z",
+                           "evidence": "No heading."}, **over)
+            return wireframe.operator_notes(factory_object(wireframe=record, rework=rework))
+
+        self.assertEqual(notes(), ["No heading."])
+        self.assertEqual(notes(record=WIREFRAME), ["No heading."])      # its approval was lost
+        self.assertEqual(notes(record=dict(APPROVED, later=[
+            {"at": "2026-12-25T11:30:00Z", "text": "Two buttons."}])), ["Two buttons."])
+        for words, found in (
+                ("no drawing", notes(record=None)),
+                ("a return by verify", notes(**{"from": "verify"})),
+                ("sent back before the approval", notes(at="2026-12-25T10:59:59Z")),
+                ("no text", notes(evidence=5)), ("an empty one", notes(evidence=" "))):
+            with self.subTest(words=words):
+                self.assertEqual(found, [])
+        for odd in (5, [], "x", {}):
+            self.assertEqual(wireframe.operator_notes(
+                factory_object(wireframe=APPROVED, rework=odd)), [])
+
 
 BUILD_BY_NAME = {("factory_build", "back"), ("factory_merge", "send_back"),
                  ("factory_merge", "_apply"), ("factory_wireframe", "approve")}

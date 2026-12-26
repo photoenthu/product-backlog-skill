@@ -118,8 +118,24 @@ def operator_notes(obj) -> list:
     """What the operator wrote after they approved the drawing, oldest first:
     the notes of their send-backs. The build and the review get them: they
     are later than the drawing and win where they differ, through every
-    later return (`rework` keeps the latest return only)."""
-    return [note["text"] for note in _notes(drawing(obj), "later")]
+    later return (`rework` keeps the latest return only).
+
+    A row that had no room for the notes (factory_merge.send_back) holds
+    none of them. The newest is then read from the return itself, while that
+    is the operator's and not older than the approval, which would be the
+    newer word."""
+    record = drawing(obj)
+    notes = [note["text"] for note in _notes(record, "later")]
+    rework = obj.get("rework") if record is not None else None
+    if notes or not isinstance(rework, dict) or rework.get("from") != "operator":
+        return notes
+    text, sent = rework.get("evidence"), rework.get("at")
+    since = record["approved"].get("at") if approved(obj) is not None else None
+    if not (isinstance(text, str) and text.strip()):
+        return []
+    if isinstance(since, str) and isinstance(sent, str) and sent < since:
+        return []
+    return [text]
 
 
 def kept_note(obj, text, now):
@@ -160,9 +176,8 @@ def _acting(backlog_path, item_id, via, since) -> tuple:
     written: an item that moved since the operator saw it (intake.Changed,
     409 in the tab), one that is closed, one with no drawing or an approved
     one, one not at decide, and one with a suggestion or a question that
-    comes first; and last a row core would refuse, which can arrive with a
-    pull (core.load checks nothing), so that nothing after this meets a
-    value of a wrong shape. What a refusal says of the row is one plain line.
+    comes first; and last a damaged file (decisions.refuse_damaged). What a
+    refusal says of the row is one plain line.
     The mode of the stage has no say: a drawing that waits is answered in any
     mode."""
     from factory_intake import Changed      # here: factory_intake imports this module's callers
@@ -196,10 +211,7 @@ def _acting(backlog_path, item_id, via, since) -> tuple:
         raise core.BacklogError(f"{item_id} has a suggestion that waits for you: settle it first")
     if found == "open":
         raise core.BacklogError(f"{item_id} has an open question: answer it first")
-    problems = core.validate(data)
-    if problems:
-        raise core.BacklogError(f"{item_id}: the backlog file is damaged, so nothing was changed: "
-                                + store.one_line(problems[0], 300))
+    decisions.refuse_damaged(data, item_id)
     return path, cfg, data, item, copy.deepcopy(obj)
 
 

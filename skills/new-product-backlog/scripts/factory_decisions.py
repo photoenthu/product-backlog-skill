@@ -546,17 +546,29 @@ def _check_flags(since, precedent=True) -> None:
         raise core.BacklogError("precedent must be true or false")
 
 
+def refuse_damaged(data: dict, item_id) -> None:
+    """Raise BacklogError, one plain line, when core would refuse the
+    backlog. A row can arrive with a pull and core.load checks nothing, so an
+    operator's action asks this last, before it works on the row: nothing
+    after it meets a value of a wrong shape."""
+    problems = core.validate(data)
+    if problems:
+        raise core.BacklogError(f"{item_id}: the backlog file is damaged, so nothing was changed: "
+                                + store.one_line(problems[0], 300))
+
+
 def _loaded(path, item_id, since):
     """(cfg, data, item, factory object) of an item whose decisions may be
     answered: in the factory, where the operator saw it (`since`), open, and
     at decide, or at build before its build started (factory_build.started:
-    a build or rework record, or its work folder)."""
+    a build or rework record, or its work folder). A damaged file is refused
+    (refuse_damaged)."""
     from factory_intake import Changed     # here: factory_intake imports this module
     cfg = store.load_config(path)
     data = core.load(path)
     item = core.get_item(data, item_id)
     obj = item.get("factory")
-    if not obj:
+    if not (isinstance(obj, dict) and obj):
         raise core.BacklogError(f"{item_id} is not in the factory")
     if since is not None and since != obj.get("stageSince"):
         raise Changed(f"{item_id} changed since you looked (it is now at "
@@ -576,6 +588,7 @@ def _loaded(path, item_id, since):
                 f"{item_id} has started building. To change this answer, send the item back "
                 "with a note once its pull request is up, or put it back with: factory "
                 f"set-stage {shlex.quote(str(path))} {item_id} decide")
+    refuse_damaged(data, item_id)
     return cfg, data, item, copy.deepcopy(obj)
 
 
@@ -813,7 +826,8 @@ def answer(backlog_path, item_id, decision_id, now, via, option=None, text=None,
     if option is not None and option not in keys:
         raise core.BacklogError(
             f"{item_id} {decision_id} has no option {option!r}: "
-            + (f"its options are {', '.join(keys)}" if keys else "it takes a written answer"))
+            + (f"its options are {', '.join(map(store.one_line, keys))}" if keys
+               else "it takes a written answer"))
     new = {"option": option} if option is not None else {"text": text}
     new.update(by="operator", via=via, at=store.iso(now))
     if note:

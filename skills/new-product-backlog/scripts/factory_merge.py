@@ -1189,7 +1189,8 @@ def send_back(backlog_path, item_id, note, now, since=None) -> dict:
         # The row has no room for the note a second time. A send-back must not
         # fail for that list, so the row is written without it: all of it, for
         # older notes without the newest would be followed as the last word.
-        # The next build still gets this note, as the rework's evidence.
+        # The build and its review still get this note, from the rework's
+        # evidence (factory_wireframe.operator_notes).
         bare = {key: value for key, value in noted.items() if key != "later"}
         core.set_factory(data, item_id,
                          _entered(obj, "build", dict(records, wireframe=bare), now))

@@ -3648,12 +3648,13 @@ class SendBackTest(Rows):
         commands[-1]["output"] = "y" * (room() - 500)
         core.set_factory(data, "BL-001", obj)
         core.save(self.backlog, data)
-        done = self.send(note="z" * 1000)
+        done = self.send(note="z" * 1000, now=datetime(2026, 12, 25, 12, tzinfo=timezone.utc))
         self.assertEqual(done["events"], [["pr-sent-back", {"item": "BL-001",
                                                             "notesDropped": True}]])
         obj = self.row()["factory"]
         self.assertEqual((obj["stage"], obj["rework"]["evidence"]), ("build", "z" * 1000))
         self.assertEqual(obj["wireframe"], APPROVED)        # the drawing and its approval stay
+        self.assertEqual(self.notes(), ["z" * 1000])        # the build and the review read this
 
     def test_the_operators_send_back_starts_both_counts_again(self):
         self.put(pr=open_pr(), rework={"count": 1, "from": "merge", "at": at(NOW),
