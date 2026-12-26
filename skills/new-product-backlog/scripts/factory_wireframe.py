@@ -18,6 +18,7 @@ module, and factory_intake imports factory_stages, which loads it.
 from __future__ import annotations
 
 import copy
+import json
 from pathlib import Path
 
 import factory_stages as stages     # first: it loads this module at its end
@@ -352,12 +353,32 @@ def wireframe_validate(result, item, root) -> list:
     return problems
 
 
+ANSWER_ROOM = 1024
+"""Bytes of the row's bound (core.FACTORY_MAX_BYTES) a drawing must leave free
+for the operator's answer to it: an approval, or a note on what to change. A
+drawing nobody could answer would hold its item until somebody took it out by
+hand. A note of core.DRAWING_NOTE_MAX characters fits when each is one byte; a
+long one in a script of three bytes a character may not, and is refused with
+nothing written."""
+
+
+def _fits(obj, record, now) -> bool:
+    """Whether the row, with this drawing on it and the item at decide, stays
+    ANSWER_ROOM below core.FACTORY_MAX_BYTES, measured as core measures it."""
+    from factory import _entered            # here: factory.py imports this module
+    text = json.dumps(_entered(obj, "decide", {"wireframe": record}, now),
+                      separators=(",", ":"), ensure_ascii=False)
+    return len(store.plain_text(text).encode("utf-8")) <= core.FACTORY_MAX_BYTES - ANSWER_ROOM
+
+
 def wireframe_next(item, result, ctx) -> dict:
     """The drawing on the row, from a result that passed wireframe_validate,
     and the item at decide, where it waits for the operator. The notes they
     gave stay; `round` is one more than the drawing before. Nothing here
-    approves anything, whatever the result says. Runs inside
-    core.write_lock: no git, no lock, no slow work."""
+    approves anything, whatever the result says. A row that would have no
+    room left for the operator's answer (_fits) is a core.BacklogError, so an
+    ordinary failed attempt. Runs inside core.write_lock: no git, no lock, no
+    slow work."""
     old = drawing(item.get("factory")) or {}
     before = old.get("round")
     drawn = _fields(result)
@@ -369,6 +390,9 @@ def wireframe_next(item, result, ctx) -> dict:
     for key in ("asked", "later"):
         if old.get(key):
             record[key] = copy.deepcopy(old[key])
+    if not _fits(item.get("factory") or {}, record, ctx["now"]):
+        raise core.BacklogError("the row is too full for the drawing: your answer to it would "
+                                "have no room")
     return {"stage": "decide", "factory": {"wireframe": record},
             "event": ["wireframe-drawn", {"run": ctx["run"], "round": record["round"],
                                           "screens": len(record["screens"])}]}

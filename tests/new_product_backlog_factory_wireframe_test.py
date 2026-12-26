@@ -407,6 +407,41 @@ class HandlerTest(Project):
         self.assertEqual((obj["stage"], obj["wireframe"]["round"]), ("decide", 1))
         self.assertTrue(wireframe.drawing_waits(obj))
 
+    def drawn_on_a_row_with(self, pad):
+        """The row after a tick drew on one that holds `pad` bytes of kept
+        verification output more than an ordinary one."""
+        self.put(verify={"at": "t", "run": "r", "head": "1" * 40, "passed": True,
+                         "sandbox": "off", "commands": [
+                             {"name": f"c{n:02}", "exit": 0, "seconds": 1.0,
+                              "output": "x" * max(0, min(2000, pad - 2000 * n))}
+                             for n in range(32)]})
+        self.tick(DRAWING)
+        return core.get_item(core.load(self.path), self.a)["factory"]
+
+    def test_a_drawing_leaves_room_for_the_answer_to_it(self):
+        left = lambda obj: core.FACTORY_MAX_BYTES - len(json.dumps(
+            obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        self.assertEqual(wireframe.ANSWER_ROOM, 1024)
+        pad = left(self.drawn_on_a_row_with(0)) - wireframe.ANSWER_ROOM
+        obj = self.drawn_on_a_row_with(pad)
+        self.assertEqual((obj["stage"], left(obj)), ("decide", wireframe.ANSWER_ROOM))
+        full = self.path.read_text()
+        for act, stage in (
+                (lambda: wireframe.approve(self.path, self.a, ActionTest.AT, "tab"), "build"),
+                (lambda: wireframe.ask_change(self.path, self.a, "x" * core.DRAWING_NOTE_MAX,
+                                              ActionTest.AT, "tab"), "wireframe")):
+            with self.subTest(stage=stage):
+                self.path.write_text(full)
+                with core.write_lock(self.path):
+                    act()
+                self.assertEqual(core.get_item(core.load(self.path), self.a)["factory"]["stage"],
+                                 stage)
+        # One byte more, and the run is a failed attempt that says why.
+        obj = self.drawn_on_a_row_with(pad + 1)
+        self.assertEqual((obj["stage"], obj["attempts"]), ("wireframe", {"wireframe": 1}))
+        self.assertNotIn("wireframe", obj)
+        self.assertIn("the row is too full for the drawing", obj["lastError"])
+
     def test_with_the_mode_off_the_stage_is_never_run(self):
         self.put()
         self.tick(DRAWING, mode="off")

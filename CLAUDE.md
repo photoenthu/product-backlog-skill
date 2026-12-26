@@ -1902,6 +1902,11 @@ and oversight (the auditor).
   that `factory drawing` prints carry `--since`, so a pasted approval names the drawing it was
   printed under. The page refuses Approve while an unsent change stands in the box. Both
   actions take no lock; each caller takes `core.write_lock` once around one call.
+- **A drawing is stored only when the answer to it still fits the row** (`ANSWER_ROOM`, 1 KiB
+  below `core.FACTORY_MAX_BYTES`, checked by `wireframe_next`); else the run is a failed attempt
+  that says so. Why: on a row at its bound neither Approve nor Ask for changes could be saved.
+  A 500-character note in a script of three bytes a character may still not fit such a row: it
+  is refused and nothing is written.
 - **What shows or counts a drawing asks `item_state`, not `state`.** It adds `closed`: a
   shipped or discarded item is asked nothing, whatever its row says. The board, `status`'s
   `drawings`, the digest, the alert and the page's `dxCount` agree because of it.

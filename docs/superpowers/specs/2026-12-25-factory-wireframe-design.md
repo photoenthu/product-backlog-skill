@@ -400,3 +400,9 @@ sentence above says which. Entry 51 lists the limits that came with them.
     no result. The prompt names the limits and code keeps them (`_off_kept`): a `what` or a `why`
     that is too long is cut at a word's end with "…", and of more than 12 entries the real ones are
     kept first, in order. Any other error of shape fails the attempt as before.
+54. **A drawing leaves room for the answer to it.** It is stored only when at least 1 KiB of the
+    row's bound stays free after it (`factory_wireframe.ANSWER_ROOM`). Else the run is a failed
+    attempt that says the row is too full for the drawing. This narrows planning entry 13. The room
+    is enough for an approval, and for a change request of 500 characters of one byte each. A long
+    note in a script that takes three bytes a character may still be refused on such a row: nothing
+    is written then, and a shorter note goes through.
