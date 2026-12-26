@@ -80,7 +80,7 @@ class VocabularyTest(unittest.TestCase):
     def test_the_module_imports_no_other_factory_module(self):
         text = (SCRIPTS / "factory_asks.py").read_text(encoding="utf-8")
         found = re.findall(r"^\s*(?:import|from) (\w+)", text, re.M)
-        self.assertEqual(set(found), {"__future__", "re", "core", "factory_store"})
+        self.assertEqual(set(found), {"__future__", "re", "shlex", "core", "factory_store"})
 
 
 class ConcernsTest(unittest.TestCase):
@@ -2498,10 +2498,23 @@ class DrawingCardTest(unittest.TestCase):
                          ("You asked for a mock page of this drawing. The drawing comes back to "
                           "you when it is made, or when it could not be made.", "", ""))
 
+    def test_a_page_nobody_makes_is_said_with_the_way_back(self):
+        paused = asks.drawing_card(self.item(), "mock", "paused")
+        self.assertEqual((paused["note"], paused["mock"], paused["mockAsk"]), (
+            "BL-012 waits for a mock page, but drawings are switched off (stages.wireframe.mode); "
+            "switch them on, or go back to its drawing: factory set-stage <path> BL-012 decide",
+            "", False))
+        self.assertNotIn("switched off", asks.drawing_card(self.item(), "waits", "paused")["note"])
+
     def test_about_a_week_is_how_long_a_page_is_kept(self):
         import factory
         self.assertEqual(factory.RUN_DIR_DAYS, 7)
         self.assertIn("about a week", asks.MOCK_TEXTS["gone"])
+
+    def test_the_sentence_of_the_route_offers_nothing(self):
+        """It is shown for any item, also where none can be asked for."""
+        self.assertEqual(asks.MOCK_NOT_SERVED, "This mock page cannot be shown. It is gone, or it "
+                                               "was made on another computer.")
 
     def test_no_sentence_about_a_mock_page_holds_a_factory_word(self):
         for text in (*asks.MOCK_TEXTS.values(), asks.MOCK_AGAIN, asks.MOCK_OPEN,

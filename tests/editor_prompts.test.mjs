@@ -48,6 +48,7 @@ const dxDrawings = extract("dxDrawings");
 const dxDrawingRows = extract("dxDrawingRows");
 const dxDrawable = extract("dxDrawable");
 const dxRefusedText = extract("dxRefusedText");
+const dxDrawingLeft = extract("dxDrawingLeft");
 const fxStageName = extract("fxStageName");
 const dxShareText = extract("dxShareText");
 const dxPrecedentRows = extract("dxPrecedentRows");
@@ -106,7 +107,7 @@ for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBack
                     "prioritizePrompt", "proposalDecisions", "projectedDistribution", "factoryHealth", "fxDraftAfterToggle", "fxBudgetRows",
                     "fxHoldResumable", "fxReviewCard", "fxReadyRows", "fxStaleRows", "fxShareText",
                     "fxDailyText", "fxParkedRows", "fxEventText", "fxDraftAfterRemove",
-                    "dxCards", "dxDeadlineText", "dxAskLines", "dxCount", "dxDrawings", "dxDrawingRows", "dxDrawable", "dxRefusedText",
+                    "dxCards", "dxDeadlineText", "dxAskLines", "dxCount", "dxDrawings", "dxDrawingRows", "dxDrawable", "dxRefusedText", "dxDrawingLeft",
                     "fxStageName", "dxShareText", "dxPrecedentRows",
                     "dxDecideBody", "fxResumeNotice", "fxTelegramLines", "fxPullRows", "fxAskLines", "fxMainText",
                     "fxBlockedCard", "fxCountsText", "fxNotNowLines", "fxMergeErrorText",
@@ -1627,15 +1628,31 @@ assert.equal(dxDrawable(wholeCard()), true);
 assert.equal(dxDrawable(Object.assign(wholeCard(), { screens: [] })), true);
 for (const odd of [undefined, null, 5, "x", [], {}]) assert.equal(dxDrawable(odd), false, JSON.stringify(odd));
 // Every value of the card but the two the page does not draw, with each of a few wrong ones in its place.
+// The three on a mock page may be missing, never wrong: an older server does not send them.
 const spots = (value, path) => value && typeof value === "object"
   ? [path].concat(...Object.keys(value).map((k) => spots(value[k], path.concat(k)))) : [path];
 for (const path of spots(wholeCard(), []).filter((p) => p.length && ["state", "round"].indexOf(p[0]) < 0)) {
   for (const wrong of [undefined, null, 7, {}, [null], [7]]) {
     const card = wholeCard();
     path.slice(0, -1).reduce((o, k) => o[k], card)[path[path.length - 1]] = wrong;
-    assert.equal(dxDrawable(card), false, path.join(".") + " = " + JSON.stringify(wrong));
+    assert.equal(dxDrawable(card), wrong === undefined && /^mock/.test(path[0]), path.join(".") + " = " + JSON.stringify(wrong));
   }
 }
+
+// A card of an older server names no mock page: it is drawn, and nothing is said of one.
+const older = wholeCard();
+for (const key of ["mock", "mockAsk", "mockOpen"]) delete older[key];
+assert.equal(dxDrawable(older), true);
+for (const wrong of [{ mock: 5 }, { mock: null }, { mockAsk: "yes" }, { mockOpen: null }]) {
+  assert.equal(dxDrawable(Object.assign({}, older, wrong)), false, JSON.stringify(wrong));
+}
+
+/* ---------- dxDrawingLeft: a typed change stays while the same drawing comes back ---------- */
+const shownDrawings = dxDrawings(drawnBoard);
+assert.equal(dxDrawingLeft(shownDrawings, "BL-3"), "here");
+assert.equal(dxDrawingLeft(shownDrawings, "BL-8"), "away");      // only while its mock page is made
+for (const id of ["BL-6", "BL-9", "BL-99"]) assert.equal(dxDrawingLeft(shownDrawings, id), "gone", id);
+assert.equal(dxDrawingLeft([], "BL-3"), "gone");
 
 /* ---------- dxRefusedText: what was typed is not lost with its box ---------- */
 const moved = "BL-012 changed since you looked", again = " What you wrote was not sent: ";

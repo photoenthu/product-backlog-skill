@@ -118,11 +118,15 @@ def mock_shown(item, cfg, backlog_path) -> tuple:
     asked for now), for asks.drawing_card: "offer" while none was asked for,
     "ready" while there is a page to open, "gone" when there is not (its run's
     folder was cleaned up, another computer made it, or the file no longer
-    passes the check), "failed", or "". One can be asked for while the drawing
-    waits and drawings are on. Never raises."""
+    passes the check), "failed", "paused" while one is awaited and drawings
+    are switched off, or "". One can be asked for while the drawing waits and
+    drawings are on. An approved drawing has nothing to say of one: the page
+    was there to help decide, and the build has it. Never raises."""
     found, facts = item_state(item), mock_of(item.get("factory") if isinstance(item, dict) else 0)
     can_ask = found == "waits" and store.drawings_on(cfg)
-    if found in ("waits", "open", "review", "approved") and facts.get("state") == "made":
+    if found == "mock":
+        return ("" if store.drawings_on(cfg) else "paused"), False
+    if found in ("waits", "open", "review") and facts.get("state") == "made":
         if factory_mock.read(backlog_path, item) is not None:
             return "ready", False
         return ("gone" if found == "waits" else ""), can_ask
@@ -235,9 +239,9 @@ def paused_text(item_id, path="<path>", mock=False) -> str:
     mock page, that nobody makes because drawings are switched off, with the
     way on. `path` is the backlog's as it is typed: the command line gives
     its own, the tab shows "<path>"."""
-    shown = store.one_line(item_id if isinstance(item_id, str) else str(item_id), 1000)
     if mock:
-        return asks.MOCK_PAUSED.format(item=shown, path=path, typed=shlex.quote(shown))
+        return asks.mock_paused(item_id, path)
+    shown = store.one_line(item_id if isinstance(item_id, str) else str(item_id), 1000)
     return (f"{shown} waits for a drawing, but drawings are switched off "
             "(stages.wireframe.mode); switch them on, or go on without one: "
             f"factory set-stage {path} {shlex.quote(shown)} build")

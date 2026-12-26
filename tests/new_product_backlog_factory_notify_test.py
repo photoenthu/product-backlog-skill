@@ -855,6 +855,77 @@ class DrawingMessageTest(unittest.TestCase):
                      wireframe=dict(WIREFRAME, mock={"state": "asked", "at": at}))
         self.assertEqual(notify.alerts(board_like([asked])), {})
 
+    def test_a_mock_of_a_wrong_shape_stops_no_message(self):
+        """A row can arrive with a pull, and one that raised here would hold
+        up every message of the project."""
+        other = dict(self.waiting(), id="BL-013")
+        for odd in (["made"], {}, {"made": 1}, 5, None, True, "odd"):
+            for facts in ({"state": odd, "at": odd, "run": odd}, odd):
+                with self.subTest(facts=facts):
+                    row = self.waiting(mock=facts)
+                    found = notify.alerts(board_like([row, other]))
+                    self.assertEqual(set(found), {self.KEY, self.KEY.replace("012", "013")})
+                    sent = notify.plan({"items": [row, other]}, config(
+                        digest={"at": "23:00", "tz": "UTC"}), a_state(), NOW, project="proj",
+                        key=KEY, has_page=lambda item: True)
+                    self.assertEqual({a["item"] for a in sent}, {"BL-012", "BL-013"})
+
+    def follow(self, *steps):
+        """What each of `steps`, (the item, has_page), makes the sender say,
+        with what was said before kept as the sender keeps it."""
+        state, out = a_state(), []
+        notify.repaired(state)
+        for n, (row, has_page) in enumerate(steps):
+            now = NOW + timedelta(minutes=10 * n)
+            actions = notify.plan({"items": [row]}, config(digest={"at": "23:00", "tz": "UTC"}),
+                                  state, now, project="proj", key=KEY, has_page=has_page)
+            for action in actions:
+                notify._record(state["notified"], action, now, {"message_id": 1})
+            out.append([a["text"].split(": ", 2)[-1] for a in actions if a["do"] == "send"])
+        return out, state["notified"]
+
+    READY = "a drawing is ready for you to look at, in the Decisions tab."
+    PAGE = "the mock page you asked for is ready, in the Decisions tab."
+    MADE = {"state": "made", "at": "2026-12-26T09:10:00Z", "run": "20261226T091000Z-wireframe-BL-012"}
+
+    def test_a_drawing_is_said_once_however_its_mock_page_ends(self):
+        yes = lambda row: True                                              # noqa: E731
+        waits = self.waiting()
+        asked = item("BL-012", "Reset a password", stage="wireframe",
+                     wireframe=dict(WIREFRAME, mock={"state": "asked", "at": SINCE}))
+        failed = self.waiting(mock={"state": "failed", "at": "2026-12-26T09:10:00Z"})
+        said, notified = self.follow(*((row, yes) for row in (
+            waits, asked, waits, asked, failed, asked, waits, asked,
+            self.waiting(mock=self.MADE), asked, waits)))
+        self.assertEqual([text for texts in said for text in texts], [
+            self.READY, "the mock page you asked for could not be made. The drawing still waits "
+            "for you.", self.PAGE])
+        self.assertEqual(list(notified["alerts"]), [self.KEY])
+        # Another drawing is said, and an approved one is forgotten.
+        said, notified = self.follow((waits, yes), (asked, yes),
+                                     (self.waiting(at="2026-12-26T10:00:00Z"), yes))
+        self.assertEqual(said, [[self.READY], [], [self.READY]])
+        self.assertEqual(list(notified["alerts"]), ["drawing:BL-012:2026-12-26T10:00:00Z"])
+        approved = self.waiting(approved={"at": SINCE, "via": "tab"})
+        self.assertEqual(self.follow((waits, yes), (approved, yes))[1]["alerts"], {})
+
+    def test_a_page_is_said_to_be_ready_only_where_it_is(self):
+        calls = []
+
+        def seen(answer):
+            return lambda row: calls.append(row) or answer
+
+        made = self.waiting(mock=self.MADE)
+        said, notified = self.follow((made, seen(False)), (made, seen(False)), (made, seen(True)),
+                                     (made, seen(False)), (made, seen(False)))
+        self.assertEqual(said, [[], [], [self.PAGE], [], []])
+        # Not asked again once it was said: the page is read to answer.
+        self.assertEqual(len(calls), 3)
+        self.assertEqual((calls[0]["id"], calls[0]["factory"]["wireframe"]["mock"]),
+                         ("BL-012", self.MADE))
+        said, notified = self.follow((made, seen(False)))
+        self.assertEqual((said, notified["alerts"], notified["quietSeen"]), ([[]], {}, []))
+
     def test_nothing_is_said_while_it_cannot_be_acted_on(self):
         for over in ({"decided": [decision(1)]},
                      {"review": {"since": SINCE, "reasons": ["too-many-questions"]}},
@@ -1039,6 +1110,25 @@ class Sending(unittest.TestCase):
 
 
 class SendStepTest(Sending):
+    def test_the_sender_looks_for_the_mock_page_itself(self):
+        import factory_mock
+        a = self.put()
+        run = f"20261226T091000Z-wireframe-{a}"
+        data = core.load(self.path)
+        core.set_factory(data, a, {"stage": "decide", "stageSince": SINCE, "attempts": {},
+                                   "wireframe": dict(WIREFRAME, mock={
+                                       "state": "made", "at": SINCE, "run": run})})
+        core.save(self.path, data)
+        self.step()
+        self.assertEqual(self.fake.sent, [])
+        (store.runs_dir(self.path) / run).mkdir(parents=True)
+        factory_mock.keep(self.path, run, factory_mock.checked("<h1>Sekret</h1>")[0])
+        self.step(NOW + timedelta(minutes=10))
+        self.step(NOW + timedelta(minutes=20))
+        self.assertEqual([m["text"] for m in self.fake.sent], [
+            f"proj: {a} Export the report: the mock page you asked for is ready, in the "
+            "Decisions tab."])
+
     def test_a_decision_goes_out_once_with_its_buttons(self):
         a = self.put()
         self.step()

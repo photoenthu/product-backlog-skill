@@ -55,6 +55,7 @@ import core
 import factory_asks as asks
 import factory_decisions as decisions
 import factory_events as events
+import factory_mock
 import factory_stages as stages
 import factory_store as store
 import factory_windows as windows
@@ -581,7 +582,24 @@ def _standing(like: dict, most: int = asks.ALERT_MAX) -> dict:
     return {alert["key"]: plain(alert["text"], 3 * most) for alert in asks.standing(like, most)}
 
 
-def alerts(like: dict) -> dict:
+def _drawing_key(entry: dict) -> str:
+    return f"drawing:{entry.get('id')}:{entry['wireframe'].get('at')}"
+
+
+def _drawings_there(like: dict) -> set:
+    """The key of each drawing that still waits for the operator or for its
+    mock page. A drawing said under it stays said until it is gone, so one
+    that comes back, with a page or without, is not said again as new."""
+    import factory_wireframe                # here: it imports factory_stages, as this does
+    board = like.get("board") or {}
+    return ({_drawing_key(entry) for entry in board.get("decide") or []
+             if _drawing_state(entry) == "waits"}
+            | {_drawing_key(entry) for entry in board.get("wireframe") or []
+               if entry.get("status") not in decisions.CLOSED
+               and factory_wireframe.mock_asked(entry)})
+
+
+def alerts(like: dict, said=(), has_page=None) -> dict:
     """{key: text} of what should be said once: "parked:<item>:<stageSince>"
     for each parked item, "hold:<kind>:<since>" for a hold only the operator
     can end, "commit:<since>" while launcher commits fail (since: when the
@@ -594,7 +612,10 @@ def alerts(like: dict) -> dict:
     said once), with no part of the drawing and no button: a drawing is
     approved in the tab or on the command line; the key gains ":<at>" of its
     mock page once one was made or could not be made, so that is said once
-    too, with no part of the page; "merge:<since>" while the
+    too, with no part of the page. That a page is ready is given only when it
+    is on this computer: `has_page` is asked, with the item's id and record,
+    unless the key is in `said` already, because the answer reads the page
+    (None: every page is there). "merge:<since>" while the
     merge step fails (state["mergeError"], since: when that kind of fault
     began, factory_merge.note_failure). But for a pull request's and a
     drawing's, the text is the state's sentence (_standing); minimal has
@@ -603,34 +624,38 @@ def alerts(like: dict) -> dict:
     project = plain(like.get("project"), PROJECT_MAX)
     minimal = _detail(like) == "minimal"
     state = like.get("state") or {}
-    said = {} if minimal else _standing(like)
+    standing = {} if minimal else _standing(like)
     found = {}
     for entry in (like.get("board") or {}).get("parked") or []:
         key = f"parked:{entry.get('id')}:{entry.get('stageSince')}"
         if minimal:
             found[key] = f"{_id(entry.get('id'))} is parked."
             continue
-        found[key] = _prefixed(project, said.get(key, asks.ALERT_UNKNOWN))
+        found[key] = _prefixed(project, standing.get(key, asks.ALERT_UNKNOWN))
     hold = _operator_hold(state)
     if hold is not None:
         key = _hold_key(hold)
         found[key] = (f"The factory is held: {plain(hold.get('kind'), KIND_MAX)}." if minimal
-                      else _prefixed(project, said.get(key, asks.ALERT_UNKNOWN)))
+                      else _prefixed(project, standing.get(key, asks.ALERT_UNKNOWN)))
     failed = state.get("commitFailed")
     if isinstance(failed, dict) and (failed.get("since") or failed.get("at")):
         # When this run of failures began: one alert until the reason changes.
         key = f"commit:{failed.get('since') or failed['at']}"
         found[key] = ("A commit failed." if minimal
-                      else _prefixed(project, said.get(key, asks.ALERT_UNKNOWN)))
+                      else _prefixed(project, standing.get(key, asks.ALERT_UNKNOWN)))
     for entry in (like.get("board") or {}).get("decide") or []:
         if _drawing_state(entry) != "waits":
             continue
-        key = f"drawing:{entry.get('id')}:{entry['wireframe'].get('at')}"
+        key = _drawing_key(entry)
         news = factory_wireframe.mock_of(entry)
-        if news.get("state") in asks.MOCK_NEWS:     # back from a mock page: news of its own
-            found[f"{key}:{news.get('at')}"] = (
-                asks.MOCK_NEWS_SHORT[news["state"]].format(item=_id(entry.get("id"))) if minimal
-                else f"{_heading(project, entry)}: {asks.MOCK_NEWS[news['state']]}")
+        end = news.get("state")
+        if isinstance(end, str) and end in asks.MOCK_NEWS:  # back from a mock page: its own news
+            key = f"{key}:{news.get('at')}"
+            if end == "made" and key not in said and has_page is not None and not has_page(
+                    {"id": entry.get("id"), "factory": entry}):
+                continue                # made on another computer, or gone: nothing to open here
+            found[key] = (asks.MOCK_NEWS_SHORT[end].format(item=_id(entry.get("id"))) if minimal
+                          else f"{_heading(project, entry)}: {asks.MOCK_NEWS[end]}")
             continue
         found[key] = (f"A drawing is waiting on {_id(entry.get('id'))}." if minimal else
                       f"{_heading(project, entry)}: a drawing is ready for you to look at, in "
@@ -647,7 +672,7 @@ def alerts(like: dict) -> dict:
     if isinstance(error, dict) and isinstance(error.get("since"), str):
         key = f"merge:{error['since']}"
         found[key] = ("The merge step failed." if minimal
-                      else _prefixed(project, said.get(key, asks.ALERT_UNKNOWN)))
+                      else _prefixed(project, standing.get(key, asks.ALERT_UNKNOWN)))
     return found
 
 
@@ -1083,11 +1108,14 @@ def _decision_key(item_id, decision_id) -> str:
     return f"{item_id}:{decision_id}"
 
 
-def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=None) -> list:
+def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=None,
+         has_page=None) -> list:
     """The actions that make what was said (state["notified"]) match what
-    should have been said. Pure: no clock but `now`, no disk, no network.
+    should have been said. Pure: no clock but `now`, no disk but what
+    `has_page` reads, no network.
     `project` is the folder name, `key` the project key (for the buttons),
-    `events` the last 24 hours of events (for the digest).
+    `events` the last 24 hours of events (for the digest), `has_page` whether
+    an item's mock page is on this computer (alerts).
 
     Every action has "do", "key" and "kind". "send" carries "text" and
     "buttons" (with "digest" for a decision, "day" for the digest); "edit"
@@ -1107,7 +1135,8 @@ def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=Non
     decide, is edited to GONE and forgotten. A closed message whose decision
     has an answer of another time (changed) is edited again. A send
     Telegram refused (notified["refused"]) is tried last. An alert is sent once and
-    forgotten when its condition ends; the digest once per local day. In a
+    forgotten when its condition ends (a drawing's when the drawing is gone:
+    _drawings_there); the digest once per local day. In a
     quiet window nothing is sent or edited, and each key first seen there is
     held back (not a key already pending before it, notified["pending"]);
     when it ends, each decision still open, each drawing that still waits
@@ -1186,9 +1215,11 @@ def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=Non
                       "decision": decision["id"], "digest": current, "buttons": rows,
                       "text": decision_text(project, item, decision, mode, detail, tz,
                                             now=now, buttons=rows is not None)})
-    current_alerts = alerts(status_like(data, cfg, state, project))
+    like = status_like(data, cfg, state, project)
+    current_alerts = alerts(like, notified["alerts"], has_page)
+    standing = {*current_alerts, *_drawings_there(like)}
     for name in sorted(notified["alerts"]):
-        if name not in current_alerts:
+        if name not in standing:
             book.append({"do": "forget", "key": name, "kind": "alert", "text": None})
     for name, text in current_alerts.items():
         if name not in notified["alerts"]:
@@ -1200,8 +1231,7 @@ def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=Non
         kept = digest_day_kept(cfg, day, now)
         digest.append({"do": "send", "key": f"digest:{kept}", "kind": "digest", "day": kept,
                        "buttons": None,
-                       "text": digest_text(project, status_like(data, cfg, state, project),
-                                           events, detail)})
+                       "text": digest_text(project, like, events, detail)})
     planned = {a["key"] for a in sends + said + digest}
     book += [{"do": "unrefuse", "key": name, "kind": "refused"}
              for name in sorted(notified["refused"]) if name not in planned]
@@ -1411,7 +1441,8 @@ def send_step(backlog_path, cfg: dict, state: dict, now, client=None, sleep=None
         except OSError:
             found = []
     actions = plan(data, cfg, state, now, project=project, key=store.project_key(path),
-                   events=found)
+                   events=found,
+                   has_page=lambda item: factory_mock.read(path, item) is not None)
     if quiet(cfg, now) is None:
         # What is waiting to go out, so quiet hours that begin before it does
         # do not take it for something new.

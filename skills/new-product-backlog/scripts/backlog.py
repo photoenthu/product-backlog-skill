@@ -727,7 +727,8 @@ def _drawing_lines(item: dict, card: dict, path) -> list:
     """One drawing for `factory drawing <id>`: the item, the drawing, and
     while it waits the commands that answer it and, when one can be asked
     for, the one that asks for a mock page (`path` as it was typed). While a
-    mock page is awaited, the command that takes the drawing back without it.
+    mock page is awaited, the command that takes the drawing back without it
+    (in the note already when drawings are switched off).
     Each names the drawing it was printed for (--since), so one pasted after
     the item was drawn again is refused. Every text of the backlog through
     _shown."""
@@ -736,7 +737,9 @@ def _drawing_lines(item: dict, card: dict, path) -> list:
     lines += [DRAWING_INDENT[kind] + (_row_shown if kind == "row" else _shown)(text)
               for kind, text in factory_asks.drawing_lines(card)]
     typed = f"{shlex.quote(str(path))} {_id_typed(item)}"
-    if card["state"] == "mock":
+    if card["state"] == "mock" and "<path>" in card["note"]:
+        lines[-1] = lines[-1].replace("<path>", shlex.quote(str(path)))     # the note is last
+    elif card["state"] == "mock":
         lines.append(f"  Back without one: factory set-stage {typed} decide")
     if card["approve"]:
         command = f"factory drawing {typed}"

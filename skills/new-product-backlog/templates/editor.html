@@ -2798,8 +2798,10 @@ function dxDrawable(ask) {
   const isArea = function (a) {
     return has(a, ["place", "title"]) && listOf(a.rows, function (row) { return listOf(row, isPart); });
   };
-  return has(ask, ["headline", "changes", "note", "approve", "mock", "whyHead", "why", "consideredHead", "considered", "askedHead"]) &&
-    typeof ask.mockAsk === "boolean" && typeof ask.mockOpen === "boolean" &&
+  // An older server sends nothing of a mock page: the card is drawn without it.
+  const orNone = function (key, type) { return ask[key] === undefined || typeof ask[key] === type; };
+  return has(ask, ["headline", "changes", "note", "approve", "whyHead", "why", "consideredHead", "considered", "askedHead"]) &&
+    orNone("mock", "string") && orNone("mockAsk", "boolean") && orNone("mockOpen", "boolean") &&
     listOf(ask.asked, isText) && listOf(ask.screens, function (s) {
       return has(s, ["title", "tag", "reach", "file", "actionsHead", "casesHead"]) &&
         listOf(s.actions, isText) && listOf(s.cases, isText) && listOf(s.areas, isArea);
@@ -2807,11 +2809,21 @@ function dxDrawable(ask) {
 }
 // </dxDrawable>
 
+// <dxDrawingLeft>
+/* Where an item's drawing is, among dxDrawings' entries: "here" while its card
+   can be answered, "away" while its mock page is made (the same drawing comes
+   back, so a change typed for it is kept for its box), "gone" without one. */
+function dxDrawingLeft(drawings, id) {
+  const found = drawings.filter(function (d) { return d.id === id; })[0];
+  return !found ? "gone" : found.making ? "away" : "here";
+}
+// </dxDrawingLeft>
+
 // <dxRefusedText>
 /* A refusal of an action in the Decisions tab, with what was typed when its
    box may be gone, so the text can still be copied: a dispute's always, and
-   the change asked for in a drawing when the item has no drawing card any
-   more (hasDrawing false). */
+   the change asked for in a drawing when the item has no drawing card to
+   answer any more (hasDrawing false). */
 function dxRefusedText(message, body, hasDrawing) {
   const typed = typeof body.assumption === "number" ? body.text
     : body.action === "change" && !hasDrawing ? body.note : null;
@@ -5305,9 +5317,9 @@ async function dxSend(id, url, body, ui, forget) {
     delete dxUI.busy[id];
     ui.busy(false);
     await fxFetch();
-    const hasDrawing = dxDrawings(state.fx && state.fx.board).some(function (d) { return d.id === id && !d.making; });
-    if (body.action === "change" && !hasDrawing && forget) dxForget(forget);
-    dxSay(id, "error", dxRefusedText(e.message, body, hasDrawing), state.fx, e.status === 409 ? null : ui.where);
+    const left = dxDrawingLeft(dxDrawings(state.fx && state.fx.board), id);
+    if (body.action === "change" && left === "gone" && forget) dxForget(forget);
+    dxSay(id, "error", dxRefusedText(e.message, body, left === "here"), state.fx, e.status === 409 ? null : ui.where);
     if (state.view === "decisions") renderDecisions();
     return;
   }

@@ -5,6 +5,7 @@ runner."""
 import ast
 import copy
 import errno
+import itertools
 import json
 import os
 import sys
@@ -29,6 +30,7 @@ import factory_decisions as decisions  # noqa: E402
 import factory_git  # noqa: E402
 import factory_machine as machine  # noqa: E402
 import factory_mock  # noqa: E402
+import factory_notify as notify  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_asks as asks  # noqa: E402
@@ -1103,8 +1105,50 @@ class StatusTest(Project):
                 self.assertEqual((card["mock"], card["mockAsk"], card["mockOpen"]),
                                  (words, ask, open_))
                 self.assertEqual(status["drawings"]["waiting"], int(stage == "decide"))
+        # Once the drawing is approved there is nothing to say of one, whatever became of it
+        # and whether or not the page is there.
+        factory_mock.keep(self.path, run.name, factory_mock.checked(PAGE)[0])
+        for stage, facts in itertools.product(("build", "verify", "merge", "decide"),
+                                              (MADE, dict(MADE, run="x"), FAILED)):
+            with self.subTest(approved=stage, facts=facts):
+                self.assertEqual(wireframe.mock_shown({"id": self.a, "factory": factory_object(
+                    stage=stage, wireframe=with_mock(APPROVED, **facts))}, cfg, self.path),
+                    ("", False))
         for odd in (None, 5, [], {}, {"factory": 5}, {"factory": {"wireframe": {"mock": 5}}}):
             self.assertEqual(wireframe.mock_shown(odd, cfg, self.path), ("", False))
+
+    def test_a_page_that_is_awaited_with_drawings_off_says_so_on_the_card(self):
+        cfg = store.load_config(self.path)
+        self.put(stage="wireframe", wireframe=with_mock(WIREFRAME, **ASKED))
+        for mode, words in (("on", asks.DRAWING_NOTES["mock"]),
+                            ("off", wireframe.paused_text(self.a, mock=True))):
+            with self.subTest(mode=mode):
+                cfg["stages"]["wireframe"]["mode"] = mode
+                store.save_config(self.path, cfg)
+                status, entry = self.board("wireframe")
+                self.assertEqual((entry["drawingAsk"]["state"], entry["drawingAsk"]["note"]),
+                                 ("mock", words))
+                self.assertEqual(status["drawings"]["pausedText"], [words] if mode == "off" else [])
+
+    def test_a_mock_of_a_wrong_shape_leaves_every_reader_standing(self):
+        cfg = store.load_config(self.path)
+        for odd, stage in itertools.product((["made"], {}, {"made": 1}, 5, None, True, "\ud800"),
+                                            ("decide", "wireframe", "build", "merge")):
+            for facts in (odd, {"state": odd}, {"state": "made", "run": odd, "at": odd},
+                          {"state": "failed", "at": odd}):
+                with self.subTest(stage=stage, facts=repr(facts)):
+                    self.put(stage=stage, wireframe=WIREFRAME)
+                    data = json.loads(self.path.read_text())
+                    data["items"][0]["factory"]["wireframe"]["mock"] = facts
+                    self.path.write_text(json.dumps(data))
+                    [entry] = factory.status(self.path, now=ActionTest.AT)["board"][stage]
+                    self.assertIsNotNone(entry["drawingAsk"])
+                    like = notify.status_like(core.load(self.path), cfg,
+                                              copy.deepcopy(store.EMPTY_STATE), "proj")
+                    notify.alerts(like, has_page=lambda item: factory_mock.read(
+                        self.path, item) is not None)
+                    notify.digest_text("proj", like, [], "full")
+                    wireframe.mock_guided(entry)
 
     def test_a_closed_item_is_neither_counted_nor_asked_about(self):
         for closed in ("shipped", "discarded"):

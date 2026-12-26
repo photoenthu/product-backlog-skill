@@ -246,7 +246,8 @@ def _unfit(text: str):
 def checked(text) -> tuple:
     """(the page written again, []) for a page that holds only what is on the
     lists, else (None, problems). The problems are this module's own words
-    and never repeat the page. A page that passes gives itself again. Never
+    and never repeat the page. A page that passes gives itself again on the
+    same Python (two versions of its parser read odd pages differently). Never
     raises."""
     if not isinstance(text, str) or not text.strip():
         return None, ["it is empty"]

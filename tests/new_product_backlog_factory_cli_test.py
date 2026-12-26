@@ -1290,8 +1290,28 @@ class FactoryDrawingCliTest(_Decisions):
                       "(stages.wireframe.mode); switch them on, or go back to its drawing: "
                       f"factory set-stage {self.path} {a} decide\n", self.ok("status"))
         self.assertEqual(factory.status(self.path)["drawings"]["paused"], [a])
+        text = self.ok("drawing", a)
+        self.assertEqual(text.splitlines()[-1],
+                         f"  {a} waits for a mock page, but drawings are switched off "
+                         "(stages.wireframe.mode); switch them on, or go back to its drawing: "
+                         f"factory set-stage {self.path} {a} decide")
+        self.assertNotIn("You asked for a mock page", text)
+        self.assertEqual(text.count("set-stage"), 1)
         self.ok("set-stage", a, "decide")
         self.assertEqual(self.obj(a)["wireframe"], WIREFRAME)
+
+    def test_nothing_is_said_of_a_mock_page_once_the_drawing_is_approved(self):
+        self.drawings("on")
+        approved = dict(WIREFRAME, approved={"at": SINCE, "via": "tab"})
+        for n, stage in enumerate(("build", "merge"), 1):
+            run = f"20261226T091000Z-wireframe-BL-{n:03}"
+            folder = factory_store.runs_dir(self.path) / run
+            folder.mkdir(parents=True)
+            (folder / "mock.html").write_text("<p>x</p>")
+            a = self.put([], stage=stage, wireframe=dict(approved, mock={
+                "state": "made", "at": SINCE, "run": run}))
+            self.assertIn(a, run)
+            self.assertNotIn("mock page", self.ok("drawing", a), stage)
 
     def test_a_hostile_row_forges_no_line(self):
         a = self.put([], wireframe=WIREFRAME)

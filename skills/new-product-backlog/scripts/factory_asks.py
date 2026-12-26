@@ -26,6 +26,7 @@ other factory module may import it."""
 from __future__ import annotations
 
 import re
+import shlex
 
 import core
 import factory_store as store
@@ -1325,7 +1326,7 @@ MOCK_TEXTS = {
 MOCK_AGAIN = "You can ask for one again."
 MOCK_OPEN = "Open it in the Decisions tab."
 MOCK_NOT_SERVED = ("This mock page cannot be shown. It is gone, or it was made on another "
-                   "computer. You can ask for one again beside the drawing in the Decisions tab.")
+                   "computer.")
 MOCK_NEWS = {"made": "the mock page you asked for is ready, in the Decisions tab.",
              "failed": "the mock page you asked for could not be made. The drawing still waits "
                        "for you."}
@@ -1417,6 +1418,13 @@ def _drawn_screen(screen) -> dict:
             "file": _drawn_text(screen.get("file"), core.PATH_MAX)}
 
 
+def mock_paused(item_id, path="<path>") -> str:
+    """The sentence on an item that waits for a mock page while drawings are
+    switched off. `path` is the backlog's as it is typed."""
+    shown = store.one_line(item_id if isinstance(item_id, str) else str(item_id), 1000)
+    return MOCK_PAUSED.format(item=shown, path=path, typed=shlex.quote(shown))
+
+
 def drawing_card(item, state, mock="", can_ask=False) -> dict:
     """The drawing on an item's row as it is shown, or None without one. All
     of it is cleaned here again (one line, no control character, within its
@@ -1426,7 +1434,8 @@ def drawing_card(item, state, mock="", can_ask=False) -> dict:
     sentence stands in their place (`note`). `mock` and `can_ask` are what
     factory_wireframe.mock_shown says of its mock page: `mock` on the card is
     the sentence on it, `mockAsk` whether one can be asked for now, `mockOpen`
-    whether there is one to open. Never raises."""
+    whether there is one to open. "paused" (one is awaited and nobody makes
+    it) is said in the note, with the way back. Never raises."""
     record = _obj(item).get("wireframe")
     if not isinstance(record, dict):
         return None
@@ -1437,6 +1446,9 @@ def drawing_card(item, state, mock="", can_ask=False) -> dict:
              if text][-core.DRAWING_NOTES_MAX:]
     said = MOCK_TEXTS.get(mock, "") if isinstance(mock, str) else ""
     can_ask = can_ask is True and bool(said) and mock != "ready"
+    note = DRAWING_NOTES.get(state, "") if isinstance(state, str) else ""
+    if state == "mock" and mock == "paused":
+        note = mock_paused(item.get("id"))
     return {"mock": f"{said} {MOCK_AGAIN}" if can_ask and mock != "offer" else said,
             "mockAsk": can_ask, "mockOpen": bool(said) and mock == "ready",
             "state": state if isinstance(state, str) else "",
@@ -1444,8 +1456,7 @@ def drawing_card(item, state, mock="", can_ask=False) -> dict:
             "headline": (_drawn_text(record.get("headline"), core.DRAWING_HEADLINE_MAX)
                          or "A drawing for this item"),
             "changes": _drawn_text(record.get("changes"), core.DRAWING_CHANGES_MAX),
-            "note": DRAWING_NOTES.get(state, "") if isinstance(state, str) else "",
-            "approve": DRAWING_APPROVE if state == "waits" else "",
+            "note": note, "approve": DRAWING_APPROVE if state == "waits" else "",
             "screens": [_drawn_screen(screen) for screen in
                         _dicts(record.get("screens"))[:core.DRAWING_SCREENS_MAX]],
             "whyHead": DRAWING_HEADS["why"] if why else "", "why": why,
