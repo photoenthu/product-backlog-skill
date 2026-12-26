@@ -229,9 +229,9 @@ python3 skills/new-product-backlog/scripts/backlog.py now
 - **`--json`** on `add`/`edit`/`discard`/`rm` prints the affected item as JSON instead of the human-readable string (`rm --json` prints `{"removed": "<id>"}`); omitting it keeps the original plain-text output.
 - **`find <path> [--name-contains STR] [--status S] [--priority P] [--artifact-url STR] [--depends-on BL-NNN]`** prints items matching *all* given filters (AND-composed) as a JSON array — always JSON, no `--json` flag needed. Use it to check whether an item already exists before deciding to `add` or `edit`.
 - **`default-path [--root DIR]`** prints the canonical backlog path for the current project (`<root|git-root|cwd>/docs/backlog/product-backlog.json`), so scripts never have to hardcode the location.
-- **`--version`** (top-level flag) prints the CLI's own interface version, e.g. `new-product-backlog 1.9`.
+- **`--version`** (top-level flag) prints the CLI's own interface version, e.g. `new-product-backlog 1.10`.
 - **`prioritize-context`, `prioritize-propose`, `prioritize-learn`** (CLI 1.1) are the plumbing behind [auto-prioritize](#auto-prioritize). They are driven by the `auto-prioritize` template skill and never change a priority.
-- **`factory tick|status|stop|resume|enable|disable|config|set-stage|leave|select|review|decisions|decide|drawing|precedents|prs|pr|clear-door|telegram|doctor|launchd`** (CLI 1.9) are the launcher for the [backlog factory](#the-backlog-factory).
+- **`factory tick|status|stop|resume|enable|disable|config|set-stage|leave|select|review|decisions|decide|drawing|precedents|prs|pr|clear-door|note|telegram|doctor|launchd`** (CLI 1.10) are the launcher for the [backlog factory](#the-backlog-factory).
 
 These are what make the skill callable as a subprocess from *other* skills (in this project or a different one) — see [`skills/new-product-backlog/SKILL.md`](skills/new-product-backlog/SKILL.md#integration-calling-this-skill-from-other-skills) for the full integration contract and a copy-pasteable add-or-update example.
 
@@ -268,9 +268,9 @@ The pending proposal lives in `docs/backlog/auto-prioritize/proposal.json`, whic
 
 The plan is a factory that works the backlog on a schedule and involves you only for real decisions. It is being built in stages; the design is in [`docs/superpowers/specs/2026-12-14-agentic-factory-design.md`](docs/superpowers/specs/2026-12-14-agentic-factory-design.md).
 
-**What 0.23.1 ships:** the launcher, the editor's **Factory** tab, the governor that keeps the factory inside your Claude plan, [the front half](#the-front-half) (once a day the factory can prioritise the backlog, select a few items, groom them and triage them, and you confirm or correct each conclusion in the tab), [decisions](#decisions) (for an item with open design choices, two runs work out what only you can answer, and ask only that, in a **Decisions** tab), [a drawing of each new screen](#drawings) for you to approve before it is built, once you switch that on, with a mock page of how it could look when you ask for one (see "Drawings"), [Telegram](#telegram) (optional: decisions with answer buttons, alerts, a daily digest and a stop command on your phone), and [execution](#execution) (a build in a private copy, verification in a sandbox, a review, and a pull request that you merge, or that the factory merges for the changes you allow). A `moderate` or `complex` item is built by the full method: one run that analyses the impact, writes a spec and a plan, and has each task built and reviewed by its own sub-agents. A build can also keep the project's `CLAUDE.md` and `AGENTS.md` files true itself, once you switch that on (see "Instruction files: notes or edit"). Every stage ships switched off, and so does Telegram. What changed since 0.16.0 is under [What is new in 0.17.0](#what-is-new-in-0170), since 0.17.0 under [What is new in 0.17.1](#what-is-new-in-0171), since 0.17.1 under [What is new in 0.18.0](#what-is-new-in-0180), since 0.18.0 under [What is new in 0.18.1](#what-is-new-in-0181), since 0.18.1 under [What is new in 0.19.0](#what-is-new-in-0190), since 0.19.0 under [What is new in 0.20.0](#what-is-new-in-0200), since 0.20.0 under [What is new in 0.21.0](#what-is-new-in-0210), since 0.21.0 under [What is new in 0.22.0](#what-is-new-in-0220), since 0.22.0 under [What is new in 0.23.0](#what-is-new-in-0230), and since 0.23.0 under [What is new in 0.23.1](#what-is-new-in-0231).
+**What 0.24.0 ships:** the launcher, the editor's **Factory** tab, the governor that keeps the factory inside your Claude plan, [the front half](#the-front-half) (once a day the factory can prioritise the backlog, select a few items, groom them and triage them, and you confirm or correct each conclusion in the tab), [decisions](#decisions) (for an item with open design choices, two runs work out what only you can answer, and ask only that, in a **Decisions** tab), [a drawing of each new screen](#drawings) for you to approve before it is built, once you switch that on, with a mock page of how it could look when you ask for one (see "Drawings"), [a weekly note](#the-weekly-note) on what keeps going wrong and what could be changed, once you switch that on, [Telegram](#telegram) (optional: decisions with answer buttons, alerts, a daily digest and a stop command on your phone), and [execution](#execution) (a build in a private copy, verification in a sandbox, a review, and a pull request that you merge, or that the factory merges for the changes you allow). A `moderate` or `complex` item is built by the full method: one run that analyses the impact, writes a spec and a plan, and has each task built and reviewed by its own sub-agents. A build can also keep the project's `CLAUDE.md` and `AGENTS.md` files true itself, once you switch that on (see "Instruction files: notes or edit"). Every stage ships switched off, and so does Telegram. What changed since 0.16.0 is under [What is new in 0.17.0](#what-is-new-in-0170), since 0.17.0 under [What is new in 0.17.1](#what-is-new-in-0171), since 0.17.1 under [What is new in 0.18.0](#what-is-new-in-0180), since 0.18.0 under [What is new in 0.18.1](#what-is-new-in-0181), since 0.18.1 under [What is new in 0.19.0](#what-is-new-in-0190), since 0.19.0 under [What is new in 0.20.0](#what-is-new-in-0200), since 0.20.0 under [What is new in 0.21.0](#what-is-new-in-0210), since 0.21.0 under [What is new in 0.22.0](#what-is-new-in-0220), since 0.22.0 under [What is new in 0.23.0](#what-is-new-in-0230), since 0.23.0 under [What is new in 0.23.1](#what-is-new-in-0231), and since 0.23.1 under [What is new in 0.24.0](#what-is-new-in-0240).
 
-- **A launcher in plain Python.** launchd runs `backlog.py factory tick <backlog>` every ten minutes by default (`tickMinutes`). It decides in code whether anything may start. Every run it starts has one narrow job: the login check, the day's prioritisation, or one item's groom, triage, questions, screen, drawing, build or review. Verification and the pull request are code, not runs.
+- **A launcher in plain Python.** launchd runs `backlog.py factory tick <backlog>` every ten minutes by default (`tickMinutes`). It decides in code whether anything may start. Every run it starts has one narrow job: the login check, the day's prioritisation, the weekly note, or one item's groom, triage, questions, screen, drawing, build or review. Verification and the pull request are code, not runs.
 - **Guards.** One run at a time per project, a stop switch (the tab, the CLI, or `touch docs/backlog/factory/stop`; an unreadable stop file counts as stopped, and Telegram's `/stop` stops every factory on the computer), the editor only answers requests addressed to localhost and refuses cross-site writes, and blackout windows: days and hours, in a named timezone, when nothing starts and nothing would merge. A run is not started if it could still be going when a window opens.
 - **Several projects, one computer.** Each project has its own factory and launchd job, and only one of them runs a model at a time. They take turns, so a project with a long queue cannot shut the others out. The Factory tab shows "Waiting for its turn" and `factory status` says `waiting`. Blackout windows are per project: one project's window does not stop the others.
 - **A login check.** One tiny headless run on the cheapest model, once a day, to prove an unattended run can log in on your subscription. It also reads the usage meter. The tab shows the result and when the login expires. Any result object passes it; the text of the reply is not examined.
@@ -585,6 +585,55 @@ Triage must be switched on too (`report` or `on`), because it says which items m
 - No drawing has been made by a real run yet. What one costs, how good it is and how often a run fails are not measured.
 - No mock page has been made by a real run yet. What one costs, how good it looks and how often one is refused are not measured. Its messages have not been seen on the real Telegram service.
 
+### The weekly note
+
+Once a week the factory can tell you what keeps going wrong in its work, and what could be changed so that it stops. It only tells: nothing changes because of a note until you press a button.
+
+**How it is made.** Code reads the factory's own event log and the backlog. It counts the same trouble with the same cause: work that failed, a change that went back to be built again, a review that was not shown everything, an item the factory gave up on, why finished changes came to you, and each time you decided otherwise than it suggested. It also notices when you merged ten changes of one kind in a row just as they were, because then a setting could spare you those. What happened only once is left out. Then one run that can only read writes at most five suggestions, each about one of the things that were counted. Every number you read is counted by code. The words of a suggestion are a model's.
+
+**Where you read it.** In the Factory tab, under "What keeps going wrong", or with `factory note`. At the top it says in a line or two how the work went: what was merged, what went back, what it cost, and what waited longest for you. A number the factory did not record is left out, and a cost that is not complete reads "at least". Under each suggestion stands how often it happened, to which items, and what it cost when that is known. For each you can:
+
+- **Add to backlog**: a suggestion about this project becomes an item, marked with where it came from. It is not raised again while that item is open. Once the item has shipped, only what happens after that day counts. Discarding the item counts as "Not worth it".
+- **Not worth it**: it comes back only when a period holds at least twice as many cases.
+- **Copy**: in place of "Add to backlog", for a suggestion about the factory itself or its settings.
+
+**When it comes.** On Monday from six in the morning, on your computer's clock, or at the first chance later that week if the computer was off. A week in which nothing new went wrong twice brings no note, no message and no cost. "Write one now" asks for one at the next tick. The day's work never waits for a note: it is written before the next item and needs what every run needs (no pause, no blackout window, room in the budget), and when it cannot run, the items go on.
+
+**Switching it on.** It ships switched off. Set `stages.note.mode` to `"on"` in the settings of each project that should have it:
+
+| Setting in `stages.note` | What it is | Accepted |
+|---|---|---|
+| `mode` | whether there is a weekly note | `off` or `on` |
+| `model` | the model that writes the suggestions | `fable`, `opus`, `sonnet` or `haiku` |
+| `maxTurns` | the most turns of the run (40) | 1 to 500 |
+| `maxBudgetUsd` | the most one note may cost (2 dollars) | above 0, at most 100 |
+| `timeoutSeconds` | how long the run may take (900) | 30 to 14400 |
+
+Switched on on another day than Monday, the first note can come on the next Monday. Switched off, nothing is counted or written, and a note that is there can still be read.
+
+```bash
+python3 "$B" factory note "$F"                               # read it; it prints the commands below, filled in
+python3 "$B" factory note "$F" --write                       # have one written now
+python3 "$B" factory note "$F" --add 1 --note TIME           # suggestion 1 becomes a backlog item
+python3 "$B" factory note "$F" --dismiss 2 --note TIME       # suggestion 2 is not worth it
+```
+
+`--note TIME` names the note you read, so a press or a command never settles a suggestion of a newer one. With [Telegram](#telegram) on, one message per note says that it is ready, and nothing of what it says.
+
+The last note and what you did with each suggestion are in `docs/backlog/factory/note.json`, which git ignores, like the event log. An item you add is an ordinary item and is committed as one.
+
+**Its limits.**
+
+- It knows only what the factory recorded. A bug found after a merge, or a comment you wrote on GitHub, is not in it.
+- Two causes worded alike count as one, and one cause worded in two ways counts as two.
+- Nothing checks whether a suggestion is wise.
+- It is about one project on one computer.
+- Some counts begin with this release: why a pull request came to you, a corrected assumption, which check of the project failed, and a kind of change that you always merged as it was. That last one needs ten in a row, and one that went back, was changed by hand or was closed starts the count again.
+- If `note.json` is damaged, it is set aside when the factory next writes to it. What you added or turned down before is then forgotten, so a suggestion can come back.
+- If `note.json` cannot be opened at all, no note is written and nothing is spent on one. The panel names the file: check its permissions, or move it away. Everything else goes on.
+- A problem with the note's own run that is about the account, such as a login that expired, pauses the whole factory as any run's does. A pause over the note's model ends when that model answers, or when you change it or switch the note off and run `factory resume`.
+- No real run has written a note yet. What one costs and how good its advice is are not measured.
+
 ### Telegram
 
 Telegram is optional and ships switched off. One bot serves every project's factory on the computer. Use one bot per computer: with the same token on two Macs, a press or a `/stop` goes to whichever Mac reads first, and the other answers "this project is not on this computer". It sends a message for each decision with a button per option, an alert when something needs you, and a daily digest, and it takes a `/stop` command. Free-text answers, and any other command, are not taken over Telegram.
@@ -639,14 +688,14 @@ Last, switch Telegram on for each project that should use it: set `notify.telegr
 | Message | When | Buttons |
 |---|---|---|
 | A decision | When it is raised | One per option, the recommended one marked. None for a one-way door: the message says to answer in the Decisions tab. |
-| An alert | An item parked; a hold only you can end; the launcher could not commit; a drawing is ready for you to look at, once per drawing; a mock page you asked for is ready (sent only from the computer that has the page) or could not be made | None |
+| An alert | An item parked; a hold only you can end; the launcher could not commit; a drawing is ready for you to look at, once per drawing; a mock page you asked for is ready (sent only from the computer that has the page) or could not be made; a [weekly note](#the-weekly-note) is ready, once per note and with nothing of what it says | None |
 | The daily digest | Once a local day per project, at `digest.at` | None. It leads with what needs you, then what was done in the last 24 hours, then what was assumed or settled by default or precedent in place of asking. |
 
 A decision's message holds the project's folder name, the item's id and name, one line on why the question matters, the question, each option with one line on what it leads to, the recommendation and what happens at the deadline. That one line is the first thing left out when a message is too long. It never holds the question's exact technical meaning or a file's contents, and it never says what flagged a decision. An absolute path is shown as `…/<file name>` (one with a space in a folder's name keeps what follows the space). A path inside the project that a run wrote into the question, an option or the line on why it matters is sent as written. It is plain text: each part of it is one line, cut to its limit and to Telegram's. With `detail` set to `minimal` a decision reads "A decision is waiting on BL-012.", and alerts and the digest carry only ids, counts and a hold's kind.
 
-What `detail: "full"` can send: the project's folder name; item ids and names; questions and the line on why each matters, option labels and what each leads to; the deadline; an answer you wrote, when a decision that was sent is settled in the tab; in alerts, a stopped item's reason (it can quote a check's echo of what a model wrote), the detail of a pause only you can end, git's first line on a failed commit, and what git or GitHub said when the work on pull requests failed (that can name the repository's address); that a [drawing](#drawings) waits, and that a mock page is ready or could not be made, but no part of either; in the digest also why a stage is set aside and why your local `main` is behind. It never sends a decision's exact technical meaning, what flagged it, or a file's contents, and an absolute path only as above. Link previews are off on every message.
+What `detail: "full"` can send: the project's folder name; item ids and names; questions and the line on why each matters, option labels and what each leads to; the deadline; an answer you wrote, when a decision that was sent is settled in the tab; in alerts, a stopped item's reason (it can quote a check's echo of what a model wrote), the detail of a pause only you can end, git's first line on a failed commit, and what git or GitHub said when the work on pull requests failed (that can name the repository's address); that a [drawing](#drawings) waits, that a mock page is ready or could not be made, and that a weekly note is ready, but no part of any of them; in the digest also why a stage is set aside and why your local `main` is behind. It never sends a decision's exact technical meaning, what flagged it, or a file's contents, and an absolute path only as above. Link previews are off on every message.
 
-**Quiet hours.** Nothing is sent or edited during them. When they end, every decision still open, every drawing that waits for you and every hold only you can end is sent. A parked item or a failed commit first seen in quiet hours appears only in the next digest. A digest that falls in quiet hours goes out when they end.
+**Quiet hours.** Nothing is sent or edited during them. When they end, every decision still open, every drawing that waits for you, a weekly note that is ready and every hold only you can end is sent. A parked item or a failed commit first seen in quiet hours appears only in the next digest. A digest that falls in quiet hours goes out when they end.
 
 **Answering.** A press on a button settles the decision as yours, through the same code as the tab, commits it, and edits the message to show the answer without buttons. A press always keeps the answer as a precedent (there is no box to untick on the phone); to undo that, retire the precedent in the Decisions tab or with `factory precedents "$F" --retire D-004`. A press on an item that has gained a one-way door since the decision was sent is refused. A press on an old message whose question has changed since is answered "this question was replaced"; a decision already answered elsewhere is answered "already answered". A decision settled elsewhere has its message edited to show the answer. Messages and presses from anyone but you are ignored without a reply. Nothing received from Telegram is ever given to a model. Telegram keeps a press for at most 24 hours: if the computer was off longer than that, answer in the tab.
 
@@ -803,6 +852,18 @@ A check that cannot finish (an unexpected error) fails its own line, `could not 
 - An instruction edit in a folder whose name is not a plain line cannot be named in `notPlain`; the review can still call the change unfinished or ask for a person.
 - Not yet measured for instruction edits: a build the tick started that makes one, the review of one, the pull request's two sections on GitHub, the digest's line on Telegram (and whether Telegram makes the bare word `CLAUDE.md` a link: `.md` is a top-level domain, and link previews are off), how often a build edits a file when it should and when it should not, how good the review's judgement of "plain" is (no fixture of bad lines has been run against a real review), and how often two items in flight conflict on one instruction file.
 - No build of real size has run yet: its cost, its length and how often it stops as `blocked` are unmeasured, and so are `gh` and `git push` from the launchd job itself (the hand trial ticked from a terminal), `gh`'s error texts, and a repository with checks or a workflow file.
+
+### What is new in 0.24.0
+
+- **A weekly note on what keeps going wrong.** Once a week the factory can count what went wrong more than once and say what could be changed, in the Factory tab. You add a suggestion to the backlog with one press, turn it down, or copy it. The factory changes nothing itself. It is off by default in every project; "The weekly note" above says how to switch it on.
+- **The command line.** `factory note`, so the CLI is 1.10 (that is after 1.9: compare the two numbers one by one, not as a decimal).
+- **What did not change.** With the note off: which work runs, when, and what you are asked. The Factory tab gains a panel with one line on how to switch it on, and `factory doctor` says `weekly note off`. Five events in the log can hold a little more than before, whether the note is on or off: `verified` (which check failed), `reviewed` (why the pull request is yours, and the kinds of change), `decision-settled` (an assumption was corrected), `review-settled` (which card you sent back) and `pr-merged` (`otherCommit`, when what was merged is not the version the factory knew).
+- **A small repair.** A very long word in what a pull request asks of you is no longer cut off at the edge of its card.
+- **One committed file changes by itself.** `docs/backlog/factory/.gitignore` now also ignores `note.json`. The first tick of this release rewrites it in every project, also where the note is off. The file shows as modified until the next commit the launcher or the editor makes, which carries the change.
+- **Upgrade every copy of the plugin together, and restart every running editor.** A `docs/backlog/factory/config.json` that holds `stages.note` is invalid to an older copy, and this release writes that block the first time it saves the settings, with the note on or off. Switch the note on only when every copy is upgraded. The backlog file keeps its `schemaVersion`. An editor that was started before the upgrade is an older copy until it is restarted.
+- **The build's sandbox was measured again, on Claude Code 2.1.358.** After this upgrade `factory doctor` no longer asks for the measurement to be run again on that version. Claude Code itself now refuses a command that redirects its output into a protected file before the command runs; the sandbox still stops a program that writes there.
+- **What was measured, and what was not.** The counting was tried on the events of a real project's first eight items: it finds the two troubles that led to 0.23.1. Seen in a real browser (Chrome only) on a sample project, in a wide and a narrow window: the panel, a suggestion added, one turned down, one copied, a new note asked for, a page that was out of date, and a hostile sentence shown as text. Tried from end to end with stand-in runs: two troubles, a Monday, a note, one suggestion added and picked up by the factory, one turned down, and a second Monday that stays quiet. Not measured: a real note (its cost and how good its advice is), and its message on the real Telegram service.
+- The launchers and the launchd jobs are unchanged: nothing needs installing again. Start the Telegram reader again, so that it runs the new copy (it also does that by itself within 12 hours).
 
 ### What is new in 0.23.1
 
@@ -1115,7 +1176,8 @@ product-backlog-skill/
 │       │   ├── factory_doors.py          # the one-way-door check and the built-in doors
 │       │   ├── factory_asks.py           # what a pull request asks of you: concerns, sentences, order
 │       │   ├── factory_intake.py         # daily selection, closing finished items, groom memory, the review
-│       │   ├── factory_jobs.py           # runs that belong to no item (the daily prioritisation)
+│       │   ├── factory_jobs.py           # runs that belong to no item (the daily prioritisation, the weekly note)
+│       │   ├── factory_note.py           # the weekly note: what it counts, its run, its file, what you do with it
 │       │   ├── factory_questions.py      # the questions and screen stages
 │       │   ├── factory_wireframe.py      # the drawing stage, approving a drawing, asking for changes or for a mock page
 │       │   ├── factory_mock.py           # the check of a mock page, and where it is kept
@@ -1132,7 +1194,7 @@ product-backlog-skill/
 │       │   ├── factory_exec.py           # commands in the sandbox, the sandbox profile
 │       │   ├── factory_git.py            # every git and gh call
 │       │   ├── factory_hooks/            # no_push.py: the build's push hook
-│       │   ├── factory_prompts/          # prioritize.md, groom.md, triage.md, questions.md, screen.md, wireframe.md, mock.md, build.md, build_full.md, review.md, voice.md, instructions_notes.md, instructions_edit.md
+│       │   ├── factory_prompts/          # prioritize.md, groom.md, triage.md, questions.md, screen.md, wireframe.md, mock.md, note.md, build.md, build_full.md, review.md, voice.md, instructions_notes.md, instructions_edit.md
 │       │   ├── mdview.py                 # markdown → read-only HTML for artifact links
 │       │   └── server.py                 # localhost HTTP API backing the editor
 │       └── templates/

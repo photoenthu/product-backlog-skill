@@ -138,9 +138,9 @@ The dependency flag is `--depends`, **not** `--deps`. `add` auto-creates the fil
 **Python is the only writer** for `product-backlog.json`. Never hand-edit it with sed,
 Edit, or Write — that bypasses the schema validator and atomic write.
 
-`backlog.py`'s `__version__` is the CLI's own interface version (`1.9`), separate from the
-plugin version. Bump it when a subcommand or flag is added; `SKILL.md`, `README.md` and
-`test_version_flag` all quote it.
+`backlog.py`'s `__version__` is the CLI's own interface version (`1.10`, which comes after
+`1.9`), separate from the plugin version. Bump it when a subcommand or flag is added;
+`SKILL.md`, `README.md` and `test_version_flag` all quote it.
 
 ## Auto-prioritize: one module owns the formats
 
@@ -200,7 +200,10 @@ screen stop for a drawing the operator approves before it is built (spec:
 `docs/superpowers/specs/2026-12-25-factory-wireframe-design.md`, Part 1, whose "Settled
 while planning" and "Settled while building" sections override its earlier text). 0.23.0
 lets them ask for a mock page of that drawing (Part 2 of that spec, with its own lists in the
-same two sections). One part of sub-project 6 remains: upkeep and oversight (the auditor).
+same two sections). 0.24.0 tells the operator once a week what keeps going wrong (spec:
+`docs/superpowers/specs/2026-12-26-factory-weekly-note-design.md`, whose "Settled while
+planning" and "Settled while building" sections override its earlier text). It takes the place
+of the umbrella spec's auditor and is the last part of sub-project 6.
 
 - **A model is started in exactly one place:** the one `Popen` of `claude` is in
   `factory_runner.run`, and it has exactly two callers: the tick (`factory._run`) and
@@ -305,8 +308,8 @@ same two sections). One part of sub-project 6 remains: upkeep and oversight (the
   `summary.json` is set aside as `summary.json.<stamp>.bad` (ignored too), never deleted.
   `store.ensure_dir` rewrites `.gitignore` whenever it differs from `GITIGNORE`, so a change
   to that text reaches every project's committed copy on its next tick and rides in the next
-  commit the launcher or the editor makes (0.15.0 added `groomed.json`; 0.16.0 and 0.17.0
-  left it as it was). Say so in the release notes when you change it. The execution
+  commit the launcher or the editor makes (0.15.0 added `groomed.json`, 0.24.0
+  `note.json`). Say so in the release notes when you change it. The execution
   stages write nothing new under `factory/` but the run folders' files: their work folders
   are outside the repository (`BACKLOG_FACTORY_WORK_DIR`, by default
   `~/.product-backlog-factory/work/`).
@@ -507,7 +510,8 @@ same two sections). One part of sub-project 6 remains: upkeep and oversight (the
   `state["daily"]`; at `maxAttempts` it gives up until tomorrow (`job-gave-up`) and the
   day's selection goes ahead. A job has no suspect: an unexplained failure counts at once.
   `finish` may set only `JOB_STATE_KEYS` and must be safe to apply twice (a tick can die
-  after it saved and before the state did).
+  after it saved and before the state did). A job may be `apart` and may have a `shortcut`
+  (see "The weekly note").
 - **`input` is asked only after admission.** A refused tick never asks it and leaves no run
   folder. An `input` that raises, or returns something JSON cannot carry, is one failed
   attempt of the item or the job, and the tick ends there; only a failure to write
@@ -553,7 +557,8 @@ same two sections). One part of sub-project 6 remains: upkeep and oversight (the
   `review` take `build`'s (`store.FOLLOWS`; the config refuses a `mode` key on them).
   `stages.wireframe` has two modes, `off` and `on` (`store.DRAWING_MODES`), and
   `store.drawings_on` is the one reader of it: `stage_mode` answers `on` for a config with no
-  such block.
+  such block. `stages.note` is the same (`store.NOTE_MODES`, `store.note_on`);
+  `factory_stages.ON_ONLY` names the reader of each.
   Select in mode `off` does nothing and leaves the day unselected, so switching it on takes
   effect on the next tick. A test that ticks with a mode switched on and no `stages=` or
   `jobs=` (or no patch of `factory_stages.STAGES` / `JOBS`) asks the real handlers: keep
@@ -578,9 +583,9 @@ same two sections). One part of sub-project 6 remains: upkeep and oversight (the
   item leave the factory as a retire does, in the same one save. A split is refused when the
   item's hash differs from the groom record's `basis.item`: the parts were written from the
   text the groom read. No record key and no schema version: the facts are in the notes lines
-  and the `review-settled` event (`split`, `mergedInto`, `door`; `oneClick` on a send-back or
-  remove of such a card, and `shares` skips one without it: it predates one-click). Notes are
-  outside both hashes, so a merge target's notes line does not mark it stale; a dependent
+  and the `review-settled` event (`split`, `mergedInto`, `door`; `reason`, the card's, on a
+  send-back; `oneClick` on a send-back or remove of such a card, and `shares` skips one without
+  it: it predates one-click). Notes are outside both hashes, so a merge target's notes line does not mark it stale; a dependent
   whose dependencies were re-pointed does show "the item changed", on purpose. So does a
   target that depended on the merged item: it loses that dependency, and its own split or
   rewrite Accept is refused until it is groomed again; a target that gains re-pointed
@@ -1027,7 +1032,8 @@ same two sections). One part of sub-project 6 remains: upkeep and oversight (the
   of the first 12 real reviews were `withheld` for one long line each, and a person's for it.
   Stated limit: a long line now takes its whole length from the budget and files are taken in
   git's order, so a data file of long lines can leave a later source file out (marked, withheld,
-  a person's to merge, as any file left out).
+  a person's to merge, as any file left out). Measured on a real project on 0.23.1: the first real
+  review after this change was shown a change of 48 files whole.
 - **Protected paths include what instruction files import.** Every `CLAUDE.md`,
   `CLAUDE.local.md`, `AGENTS.md`, `.claude/**`, CI file and `.gitattributes`, and every
   file an instruction file imports with `@` (bounded, fail closed), checked in the build's
@@ -2129,6 +2135,126 @@ same two sections). One part of sub-project 6 remains: upkeep and oversight (the
   checks that the page shows what the drawing says, and the operator approves the drawing; on
   Python 3.9 the standard parser itself is slow on tags that do not end (about half a minute for
   64 KiB), which costs one slow check for each attempt, and the page is refused.
+
+### The weekly note (it tells, and does nothing)
+
+- **Where things live.** `factory_note.py` holds the signs and the figures (`cases`, `chances`,
+  `signs`, `figures`, `period`: pure, with the clock given), the file
+  (`<backlog dir>/factory/note.json`: `load` for a reader, `_open` and `_save` for a writer), the
+  job (`JOBS["note"]`, registered when `factory_stages` loads the module at its end), what is
+  shown (`shown`) and the operator's acts (`ask`, `add`, `dismiss`). Every sentence is in
+  `factory_asks` (`NOTE`, `SIGNS`, `YOURS`, `sign_words`, `sign_line`, `week_lines`). The prompt is
+  `factory_prompts/note.md`, the route `POST /api/factory/note`, the command `factory note`. The
+  module imports neither `factory.py` nor `factory_jobs.py`.
+- **It only tells.** No gate, route, selection or stage reads the note, a sign or a suggestion, and
+  nothing may start to. Only the operator's press adds an item. Why: the maintainer's first
+  choice. It took the place of the umbrella spec's auditor, which could step in.
+- **The day's work never waits for it: the job is `apart`** (`factory_jobs.is_apart`).
+  `day_settled` leaves such a job out; the tick asks it after the day's selection and before the
+  items; and when a hold, a blackout window or the budget refuses its run, `_admit` sets it aside
+  and chooses again, so an item still runs, or the item's own refusal is the tick's. A job that is
+  not apart behaves as before in every point. `due` of a job apart is asked on every tick until it
+  gave up today, also after it succeeded, so it must stay cheap, and why it is not due is recorded
+  nowhere. Once the job's work is recorded, `due` must give a reason. Why: it goes ahead of the
+  items, so one that stayed due would take every tick's run from them. A hold its runs keep
+  raising is bounded as any job's (`HELD_LIMIT`, `job:note`).
+- **A look that finds nothing starts no run** (the job's `shortcut`, `settle_in_code`). It writes
+  that code looked and says nothing. When the operator asked, it writes a note that says so in
+  code's words. A shortcut is asked before the hold and the budget checks, starts no run and takes
+  the write lock itself, once. One that raises is a failed attempt of the job. The note's own also
+  finds out there that its file cannot be opened: that is a failed attempt before any run, never a
+  paid run whose note cannot be stored.
+- **Code counts, the model writes.** `cases`' docstring is the table of every kind counted, its
+  event and its cause; `comparable` takes out what varies in an error (quoted words, paths, ids,
+  numbers, the field's name) so that one trouble has one cause. A sign is a kind and a cause, its
+  key a hash of both. Change `comparable` or a cause's text and every stored act stops matching its
+  sign, so what the operator turned down comes back: do it only for a reason, and say so in the
+  release notes. No number in a suggestion is the model's: the line under it is `sign_line`.
+- **A sentence says only what the code knows.** The figures count different items for what went
+  back or was given up on, not events. The cost is "all of it" for the one part there is, or "the
+  largest part", never "most"; with a run of a model whose cost the log does not hold
+  (`costUnknown`: its event has a `model` and a `capUsd` and no cost) it is "at least $X" and no
+  part is named. A figure that cannot be read is not spoken of, so `week_lines` gives two lines,
+  one or none, and every caller takes that. A count that is no whole number of at least 1 drops its
+  suggestion (`_is_times`). Test events are built by the real emitter or `events.append`, which
+  leaves out a field that is None: a hand-written event proved a rule the log never holds.
+- **The sign `chance` errs on the side of silence** (`chances`), because it argues for less
+  oversight: `CHANCE_LEAST` (10) pull requests of one class in a row that the operator merged as they
+  were. For each class known of the item the row ends when it went back to be built again, was put
+  at a stage before `merge` or sent back after a passing review (such an item never counts later
+  either), was changed by someone else (`NOT_AS_IT_WAS`) or merged at another commit than the
+  record's (`otherCommit` on `pr-merged`), was closed, discarded, removed or left without a merge,
+  or has a passing review, no merge and no row any more (deleted by hand, which no event says).
+  A new way for an item to leave the factory has to end the row too.
+- **Answering the factory's own question is no disagreement.** A send-back of a card with nothing
+  to accept (`NOTHING_TO_ACCEPT`: every reason of `asks.CARDS` with no `accept` sentence) is not
+  counted, neither as a sign nor in the figures. `review-settled` of a send-back holds the card's
+  `reason` for it; an event from before that is judged by the `build-blocked` in front of it.
+- **`escalated` beside `withheld`** counts as a reason the pull request came to the operator only
+  when the review's event names another cause (`offDrawing`, `undrawn`, `notPlain`, `unfinished`, or
+  the verdict `escalate`). Alone it is the sign `unseen` said twice.
+- **A kind that the log does not hold is not guessed.** Six facts were added to events in 0.24.0:
+  `verified.failed`, `reviewed.why`, `reviewed.classes`, `decision-settled.disputed`,
+  `review-settled.reason` and `pr-merged.otherCommit`. Drop one and a count goes silent, or wrong,
+  with no error. A pause of the factory, a commit git refused, a stage set aside and a job that gave
+  up are not counted: each has its own alert or line.
+- **`YOURS` has words for every reason of `core.PR_REASONS` but `mode`**, and a test holds it. The
+  reasons of `RULES` count only while merge is `on`: with it off every pull request is the
+  operator's anyway.
+- **Kept part by part, never refused** (`kept`), as an ask is. `_validate` refuses only a result
+  with no list. A suggestion is dropped when it is about no sign that was given, about one that is
+  taken, or says nothing to do; a missing `keeps` becomes the sign's own sentence; one about the
+  project without a name and a description can be copied and not added. `NOTE_SCHEMA` has no limit
+  and no required field inside a suggestion (see "The ask" for what the CLI does with one).
+  `finish` takes the signs from the run's `input.json`, never counts again.
+- **An act is written before the backlog is saved** (`add`), with the new item's id and
+  `createdAt`, and it counts only while the backlog holds that very item (`added_item`). So a crash
+  between the two writes leaves an act that means nothing, and pressing twice adds one item. Each
+  act names the note's `at` and gets `intake.Changed` (409) when another note came, or when there
+  is none any more; the two have a sentence each. The item's dates have the shape `core.now_iso`
+  writes, never `Z`: Python 3.9 cannot read that back, and the day the item shipped is read from
+  them.
+- **What an act does to a sign:** dismissed, quiet until a period holds twice the count it was
+  dismissed at; added, quiet while the item is open, and after it shipped only cases of later days
+  count; its item discarded, as dismissed; its item deleted, as if nothing was done. The count
+  (`_still`) and what a card shows (`_standing`) ask one rule (`_holds`), whichever note the act was
+  made on.
+  Why: an act pressed while the next note is being written must hold in that note.
+- **The Monday is this computer's** (`_monday`, `MONDAY_HOUR`), unlike a job's day, which is UTC.
+  `week` is the Monday whose look was done; a week that went by is not made up for. Switched on
+  after a week's Monday, the first look is the next Monday's.
+- **The file is git-ignored and may be lost** (`note.json` in `GITIGNORE`). It stops nothing but the
+  note, and two kinds of damage are told apart. One that is not JSON: a reader shows a sentence, and
+  a writer sets it aside (`note.json.<stamp>.bad`) and starts again, without the acts. One that
+  cannot be opened (its permissions, a folder in its place): nothing writes over it, no run is paid
+  for, every act is refused, "Write one now" is not offered, and the sentence names the file and
+  what to do. It is written only inside `core.write_lock`, because the tick, the editor and the
+  command line all write it.
+- **The panel says a result once** (`fxNotePanel`). A success is in the card or over the note, with
+  no band on top; a refusal is a band that is scrolled into view and has a Dismiss button
+  (`fxUI.weekly`). A press disables the panel's own buttons and the tab is drawn again only on the
+  answer; the line that says a success has `role="status"`, and the focus goes to it or to the
+  panel's heading. `fxNoteView` is the pure half: every sentence, and which buttons a suggestion
+  has, is the server's. `.fx-ask` breaks a long word (`overflow-wrap: anywhere`), in a pull request's ask too.
+- **Doctor's `stages` line says `weekly note off`**, not `note off`: `note` is that line's word for
+  a remark. Telegram's alert has the key `note:<at>`: once per note, one fixed sentence, nothing of
+  the note at either detail.
+- **What is measured and what is not.** The signs were tried while planning on the events of a first
+  real project, and `RealRecordTest` keeps their shapes: the review that was not shown a line, and
+  the runs lost to a code fence, are two of them, the second with its cost. Seen in headless Chrome
+  on a temporary project, at 1280 and 400 pixels: five suggestions in two groups, Add with its link,
+  Not worth it, Copy (through a replaced clipboard function, not the real one), Write one now, a
+  page that was out of date, the panel switched off, before the first note and after a quiet Monday,
+  and a hostile sentence shown as text. The isolation test's walk of the note goes from four failed
+  runs, two of each of two kinds, to a quiet second Monday with fake runs. Not measured: the prompt
+  has never run for real, so neither a note's cost nor how good its advice is; whether `comparable`
+  groups the errors of a longer record well; the message on the real Telegram service; a note under
+  the launchd job; the panel in the light theme or a browser other than Chrome. Stated limits: one
+  cause worded in two ways is two signs; what the factory did not record is in no note; `chance`
+  reads 90 days of the log; a suggestion that was turned down can still be added from the command
+  line; a hold that the note's own run raises pauses the whole factory, as any run's does; "Open
+  BL-NNN" of an item added from the command line while the page is open finds it only after a
+  reload.
 
 ## `gitsync.py`: commit by explicit path, only ever
 

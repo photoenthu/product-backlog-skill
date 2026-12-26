@@ -401,7 +401,8 @@ orphaned worktrees, decision deadlines, log upkeep.
 each item's evidence, and writes a structured verdict per finding: a process step
 skipped, an item drifting from its goal, two items in conflict, a pattern of failures.
 Code applies the verdicts it is allowed to: pause an item, return it to `groom`, raise a
-decision. The auditor's own veto rate is shown on the status tab.
+decision. The auditor's own veto rate is shown on the status tab. (Not built. 0.24.0 has a weekly
+note in its place, which only tells: `2026-12-26-factory-weekly-note-design.md`.)
 
 ## Factory tab
 
@@ -459,7 +460,7 @@ Each is its own spec, plan and release, and is usable without the ones after it.
 | 3 | Front half | Factory mode for `auto-prioritize` and `backlog-analyzer`, daily selection, triage, all report-only at first. **Done in 0.15.0** (spec: `2026-12-17-factory-front-half-design.md`): prioritise, select, groom and triage, each `off`, `report` or `on`, all shipped `off`; the stage prompts ship in the plugin instead of a factory mode of the template skills (its decision 3) | The readiness and checkability rubric; the one-way-door matcher |
 | 4 | Decisions | The questions skill, decision records, precedents, the Decisions tab, Telegram. **Done in 0.16.0** (spec: `2026-12-17-factory-decisions-design.md`): two read-only stages, `questions` then `screen`, under one mode (`stages.questions.mode`, shipped `off`); decisions settled by the operator, a precedent or a deadline, and one-way doors by the operator alone; the committed `precedents.json`; the Decisions tab and the CLI's `factory decisions`, `decide` and `precedents`; Telegram (one bot and one reader job per computer, level-triggered sending, a `/stop` for every factory on the computer), shipped `off`. The questions prompt ships in the plugin, as the front half's do, not as a factory mode of a skill | Telegram details (button limits, one poller per token): `factory telegram <path> test` measures them on the operator's bot; not yet tried against the real service at release. Precedent matching: the model cites, code checks, the screen confirms the fit (its decision 4) |
 | 5 | Execution | Worktrees, build with the route's skill, verify, review, push, PR, merge policy, hooks and deny rules. **Done in 0.17.0** (spec: `2026-12-20-factory-execution-design.md`): four stages, `build`, `verify`, `review` and `merge`; `stages.build.mode` (which verify and review follow) and `stages.merge.mode` are each `off`, `report` or `on`, both shipped `off`. A build runs in its own clone with no remote (not a worktree), from a prompt that ships with the plugin; verification commands run in a macOS sandbox on fresh checkouts; a read-only review on another model; a pull request on a `factory/` branch, merged by the operator, or by the launcher only for the path classes on the auto list with every gate passed; local `main` brought up to date by a fast-forward or a merge, never a rebase | Whether deny hooks reliably block writes and pushes on the installed CLI; keeping local `main` in step after a merge when the tree has uncommitted work (default: fast-forward only when clean, otherwise show "main is behind") |
-| 6 | Upkeep and oversight | The `docs` stage, changelog, doc sweep, the auditor, learnings from parked items and review findings | The auditor's verdict schema and which verdicts code may apply |
+| 6 | Upkeep and oversight | The `docs` stage, changelog, doc sweep, the auditor, learnings from parked items and review findings. **Done in 0.19.0 to 0.24.0**, in other parts than planned: a build may edit the instruction files in place of a `docs` stage (0.19.0), what the factory asks is in plain words (0.20.0, 0.21.0), a new screen is drawn and approved first (0.22.0, 0.23.0), and a weekly note in place of the auditor (0.24.0). No changelog and no doc sweep | The auditor's verdict schema and which verdicts code may apply |
 
 ### The pilot
 
@@ -519,7 +520,7 @@ sub-project 5".
 | Damping for prioritise `on`; a job that fails for a standing reason runs twice a day. (From sub-project 4.) | 6 |
 | A pull request whose base moved since the build is never merged by the factory; verifying again on the new base would let it. (From sub-project 5.) | 6 |
 | Comments and reviews on a pull request are not read. (From sub-project 5.) | 6, with the auditor |
-| Nothing proposes the auto-merge classes from the record of what was merged unchanged. (From sub-project 5.) | 6 |
+| Nothing proposes the auto-merge classes from the record of what was merged unchanged. (From sub-project 5.) | 6 (done in 0.24.0): the weekly note can, after ten in a row |
 | A project whose tests need the network or Docker verifies unconfined. (From sub-project 5.) | 6 |
 | A pull request reopened on GitHub after its record was closed is not seen again. (From sub-project 5.) | 6 |
 

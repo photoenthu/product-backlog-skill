@@ -275,4 +275,93 @@ Every point the design left open, with its why. The plan is
 
 # Settled while building
 
-(Written by the build.)
+Where the build did other than the design, the entries above or the plan say, and why. These win
+over all three.
+
+**The signs**
+
+31. **The sign `chance` ends a row for a pull request that went back, was changed by someone else, or
+    was closed or left without a merge, and one that went back or was changed never counts in a
+    row.** The sign argues for less oversight, so it errs on the side of not being raised.
+32. **A row also ends when its item is discarded, removed from a review card, taken out of the
+    factory, put back at a stage before the merge, or deleted by hand after a passing review.** Each is
+    a way for the operator to say no to a change, and a deletion leaves no event, so `chances` is
+    handed the backlog.
+33. **A row ends too when what was merged is not the commit the factory's record names, and
+    `pr-merged` says so in `otherCommit`.** Such a change was not merged as it was, and nothing else in
+    the log told.
+34. **A sign's key hashes a lone surrogate as a question mark.** Nothing in the log may make the
+    count raise.
+35. **Sending back a card that has nothing to accept is not counted, neither as a sign nor in the
+    figures, and `review-settled` of a send-back carries the card's `reason`.** Answering the factory's
+    own question is no disagreement. (Changes entry 10.)
+36. **`escalated` reads "the review left something for a person to decide", and beside a change not
+    shown whole it counts only when the review's event names another cause.** A sentence says only
+    what the code knows, and `unseen` already says the first cause.
+37. **The words for an item given up on after a check or a review say "when", not "kept".** The code
+    does not know how often it happened to that item.
+38. **A sign without a count of at least 1 brings no suggestion, and a stored suggestion without one
+    is not shown.** The line under it would say that it happened 0 times.
+
+**The figures**
+
+39. **What went back or was given up on is counted in items, not in events.** One item sent back
+    twice is one change.
+40. **The cost is "all of it" when the list of costs has one entry, else "the largest part", never
+    "most", and a part without words of its own is not named.** The code knows which part was
+    largest and not that it was more than half, and "other work" tells a reader nothing.
+41. **With a run of a model that left no cost the sentence says "at least" and names no part.** Which
+    part was largest is not known then either.
+42. **A run counts as one without a cost only when its event has `capUsd`.** The log drops an empty
+    field, so without that mark a run that never started would look the same.
+43. **A figure that cannot be read is not spoken of, so the note has two lines on the week, one or
+    none.** Silence is better than a false "nothing".
+
+**The job and the file**
+
+44. **A job apart must give a reason from `due` once its work is recorded.** It is asked on every
+    tick and goes ahead of the items, so one that stayed due would take every run from them.
+45. **No run is paid for when the note's file cannot be opened: the shortcut finds out, and the look
+    fails in code with the reason.** The note could not have been stored after it was paid for.
+46. **A file that is not JSON and one that cannot be opened have a sentence each, and with the second
+    "Write one now" is not offered.** The first mends itself at the next note, the second needs the
+    operator, who has to be told which file and what to do. (Changes entry 24.)
+47. **Before Monday six o'clock with no note yet, the panel names that Monday.** "The next time the
+    factory runs" was not true before six.
+
+**What the operator does**
+
+48. **What was done with a suggestion holds in every later note by the rule the count uses, whichever
+    note it was done in.** "Not worth it" pressed while the next note was being written was lost in
+    that note.
+49. **An act when there is no note any more is refused in words of its own.** "There is another note"
+    was not true.
+50. **"Not worth it" on a suggestion whose item was closed since says that it is settled already.**
+    "Discard that item" asked for what was done. (Changes entry 23.)
+51. **An added item's dates have the shape `core.now_iso` writes, not `Z`.** Python 3.9 cannot read
+    `Z` back, and the day the item shipped is read from them.
+
+**The panel**
+
+52. **A success is said once, in the card or over the note, with no band on top of the panel.** It
+    stood in both places.
+53. **What the operator decided is in the normal text colour.** It was as faint as the evidence.
+54. **A refusal is scrolled into view and has a Dismiss button.** On a narrow window it was said out of
+    sight of the button that was pressed, and it stayed until the next action.
+55. **A long word breaks inside its card, in a pull request's ask too.** It ran out of the card and
+    was cut.
+56. **A press disables the panel's buttons, and the tab is drawn again only on the answer.** Drawing
+    all of it before the request was sent did the work twice and lost the place of the focus.
+57. **A success is announced to a screen reader, and the focus goes to its line or to the panel's
+    heading.** The button that was pressed is gone after the redraw.
+
+**The tests**
+
+58. **Every event in a test of the note is built by the real emitter or by `events.append`.** Events
+    written by hand had shapes the log never holds, and hid entries 31 and 42.
+59. **The isolation test's walk proves at its end that no text of a suggestion is in the event log,
+    and that one that was not added is in no commit.** The design promises where the words stay, and
+    nothing held it.
+60. **The build's sandbox was measured again in the same release, on Claude Code 2.1.358.** Doctor
+    asks for it after an upgrade of Claude Code, and the new release refuses a redirect into a
+    protected file before it runs.
