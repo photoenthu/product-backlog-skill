@@ -315,7 +315,9 @@ class BindServerTest(unittest.TestCase):
 import subprocess  # noqa: E402
 
 import factory  # noqa: E402
+import factory_asks  # noqa: E402
 import factory_events  # noqa: E402
+import factory_mock  # noqa: E402
 import factory_stages  # noqa: E402
 import factory_store  # noqa: E402
 import gitsync  # noqa: E402
@@ -1438,9 +1440,8 @@ DRAWING = {
 WIREFRAME = dict(DRAWING, at="2026-12-25T10:00:00Z", run="r-wireframe", round=1)
 
 
-class FactoryDrawingRouteTest(_Waiting):
-    """POST /api/factory/drawing: the operator approves a drawing or asks for
-    changes."""
+class _Drawn(_Waiting):
+    """An item at decide with a drawing nobody approved."""
 
     def drawn(self, **over):
         a = self.waiting(decided=(), assumed=())
@@ -1449,6 +1450,11 @@ class FactoryDrawingRouteTest(_Waiting):
         core.set_factory(data, a, obj)
         core.save(self.path, data)
         return a
+
+
+class FactoryDrawingRouteTest(_Drawn):
+    """POST /api/factory/drawing: the operator approves a drawing, asks for
+    changes or asks for a mock page of it."""
 
     def post(self, body):
         return self.raw("/api/factory/drawing", body)
@@ -1472,6 +1478,33 @@ class FactoryDrawingRouteTest(_Waiting):
                                   "note": "Bigger button."})
         self.assertEqual((status, body["settled"]["action"]), (200, "change"), body)
         self.assertEqual(self.obj(a)["stage"], "wireframe")
+
+    def switched(self, mode):
+        cfg = factory_store.load_config(self.path)
+        cfg["stages"]["wireframe"]["mode"] = mode
+        factory_store.save_config(self.path, cfg)
+
+    def test_a_mock_page_is_asked_for(self):
+        a = self.drawn()
+        self.switched("on")
+        status, body = self.post({"id": a, "since": DECIDE_SINCE, "action": "mock"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["settled"], {
+            "item": a, "action": "mock", "stage": "wireframe",
+            "summary": "a mock page is asked for, the drawing comes back to you with it"})
+        self.assertEqual(self.obj(a)["wireframe"]["mock"]["state"], "asked")
+        self.assertEqual(self.committer.lines, [
+            f"factory: {a} a mock page is asked for, the drawing comes back to you with it"])
+        [entry] = body["board"]["wireframe"]
+        self.assertEqual(entry["drawingAsk"]["state"], "mock")
+
+    def test_with_drawings_off_no_mock_page_is_asked_for_and_nothing_moves(self):
+        a = self.drawn()
+        self.switched("off")
+        before = self.path.read_bytes()
+        status, body = self.post({"id": a, "since": DECIDE_SINCE, "action": "mock"})
+        self.assertEqual((status, body), (400, {"error": factory_asks.MOCK_REFUSED["off"]}))
+        self.assertEqual((self.path.read_bytes(), self.committer.lines), (before, []))
 
     def test_a_save_that_fails_is_a_400_and_no_commit_line(self):
         a = self.drawn()
@@ -1511,8 +1544,9 @@ class FactoryDrawingRouteTest(_Waiting):
         a = self.drawn()
         good = {"id": a, "since": DECIDE_SINCE, "action": "approve"}
         for change, words in (
-                ({"action": "mock"}, "action must be approve or change"),
-                ({"action": None}, "action must be approve or change"),
+                ({"action": "draw"}, "action must be approve, change or mock"),
+                ({"action": None}, "action must be approve, change or mock"),
+                ({"action": "mock", "note": "x"}, "note goes only with change"),
                 ({"note": "x"}, "note goes only with change"),
                 ({"action": "change"}, "asking for changes needs a note"),
                 ({"action": "change", "note": 5}, "note must be a string"),
@@ -1525,6 +1559,81 @@ class FactoryDrawingRouteTest(_Waiting):
                 self.assertEqual(status, 400)
                 self.assertIn(words, body["error"])
         self.assertEqual(self.obj(a)["stage"], "decide")
+
+
+class FactoryMockRouteTest(_Drawn):
+    """GET /api/factory/mock: the page, checked again and locked in."""
+
+    RUN = "20261226T101500Z-wireframe-BL-001"
+    PAGE = "<!doctype html>\n<style>p{color:#123}</style><h1>Reset</h1><button type=\"button\">Send</button>"
+
+    def made(self, run=RUN):
+        a = self.drawn()
+        self.assertEqual(a, "BL-001")
+        data = core.load(self.path)
+        obj = core.get_item(data, a)["factory"]
+        obj["wireframe"] = dict(obj["wireframe"], mock={
+            "state": "made", "at": "2026-12-26T10:20:00Z", "run": run})
+        core.set_factory(data, a, obj)
+        core.save(self.path, data)
+        return a
+
+    def page(self, query="?id=BL-001", host=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=5)
+        try:
+            conn.request("GET", "/api/factory/mock" + query, headers={"Host": host} if host else {})
+            resp = conn.getresponse()
+            return resp.status, dict(resp.getheaders()), resp.read().decode()
+        finally:
+            conn.close()
+
+    def folder(self):
+        folder = factory_store.runs_dir(self.path) / self.RUN
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def test_the_page_is_served_under_its_policy(self):
+        self.made()
+        (self.folder() / factory_mock.PAGE_FILE).write_text(self.PAGE)
+        before = self.path.read_bytes()
+        status, headers, text = self.page()
+        self.assertEqual((status, text), (200, factory_mock.checked(self.PAGE)[0]))
+        self.assertEqual(headers["Content-Type"], "text/html; charset=utf-8")
+        self.assertEqual(headers["Content-Security-Policy"],
+                         "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; "
+                         "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual((self.path.read_bytes(), self.committer.lines), (before, []))
+
+    def test_what_is_not_there_or_not_allowed_is_one_plain_sentence(self):
+        self.made()
+        page = self.folder() / factory_mock.PAGE_FILE
+        page.write_text("<h1>Hi</h1><script>alert(1)</script>")      # changed since it was made
+        for query in ("?id=BL-001", "", "?id=", "?id=BL-999", "?id=../../etc/passwd", "?id=BL-001%00"):
+            with self.subTest(query=query):
+                status, headers, text = self.page(query)
+                self.assertEqual((status, text), (404, factory_asks.MOCK_NOT_SERVED))
+                self.assertEqual(headers["Content-Type"], "text/plain; charset=utf-8")
+                self.assertIn("sandbox", headers["Content-Security-Policy"])
+        page.unlink()
+        self.assertEqual(self.page()[0], 404)
+
+    def test_a_run_name_of_a_wrong_shape_opens_nothing(self):
+        self.made(run="../../../../somewhere")
+        with mock.patch.object(factory_mock.os, "open", side_effect=AssertionError("opened")):
+            self.assertEqual(self.page()[0], 404)
+
+    def test_a_damaged_backlog_is_a_404(self):
+        self.made()
+        self.path.write_text("{")
+        self.assertEqual(self.page()[0::2], (404, factory_asks.MOCK_NOT_SERVED))
+
+    def test_a_foreign_host_is_refused(self):
+        self.made()
+        (self.folder() / factory_mock.PAGE_FILE).write_text(self.PAGE)
+        self.assertEqual(self.page(host="evil.example")[0], 403)
 
 
 class FactoryDecideRouteTest(_Waiting):

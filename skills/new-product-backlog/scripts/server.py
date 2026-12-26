@@ -61,10 +61,15 @@ Routes:
                                    plus settled: {item, decision (null for
                                    continue), stage, summary}
   POST   /api/factory/drawing   -> the operator approves the drawing of a new
-                                   screen or asks for changes (body: {id, since,
-                                   action: approve|change, note (change only)});
+                                   screen, asks for changes or asks for a mock
+                                   page of it (body: {id, since, action:
+                                   approve|change|mock, note (change only)});
                                    409 when the item has moved since; the status,
                                    plus settled: {item, action, stage, summary}
+  GET    /api/factory/mock?id=BL-012 -> the mock page of that item's drawing, a
+                                   page of its own that runs nothing (MOCK_POLICY),
+                                   checked again as it is read; 404 and one plain
+                                   sentence when it is not on this computer
   POST   /api/factory/precedents/retire -> retire a precedent (body: {id: D-NNN});
                                    the status, plus retired: the id
   POST   /api/factory/pr        -> the operator's action on a pull request at
@@ -109,10 +114,12 @@ from urllib.parse import urlparse, parse_qs
 
 import core
 import factory
+import factory_asks
 import factory_decisions
 import factory_events
 import factory_intake
 import factory_merge
+import factory_mock
 import factory_stages
 import factory_store
 import factory_wireframe
@@ -311,7 +318,14 @@ def pr_args(body: dict) -> dict:
 
 
 DRAWING_FIELDS = ("id", "since", "action", "note")
-DRAWING_ACTIONS = ("approve", "change")
+DRAWING_ACTIONS = ("approve", "change", "mock")
+MOCK_POLICY = ("sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; "
+               "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+"""The policy a mock page is served with. The page is code's own copy of what a
+model wrote (factory_mock.checked); this is the second lock: `sandbox` gives it
+an origin of its own and no script, form, popup or download, and `default-src
+'none'` no request but a picture the page itself holds. It does not hold back a
+link to another address that a person presses: only the check refuses that one."""
 
 
 def drawing_args(body: dict) -> dict:
@@ -321,9 +335,9 @@ def drawing_args(body: dict) -> dict:
     item_id, since = _id_and_since(body, DRAWING_FIELDS)
     action = body.get("action")
     if not (isinstance(action, str) and action in DRAWING_ACTIONS):
-        raise core.BacklogError("action must be approve or change")
+        raise core.BacklogError("action must be approve, change or mock")
     note = body.get("note")
-    if action == "approve":
+    if action != "change":
         if "note" in body:
             raise core.BacklogError("note goes only with change")
     elif note is None:
@@ -487,6 +501,8 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                     self._send_json(200, self._factory_status())
                 except (core.BacklogError, OSError) as e:
                     self._send_json(400, {"error": str(e)})
+            elif route == "/api/factory/mock":
+                self._serve_mock(parse_qs(urlparse(self.path).query).get("id", [""])[0])
             elif route == "/api/git":
                 self._send_json(200, committer.status() if committer is not None else _GIT_OFF)
             elif route == "/file":
@@ -517,6 +533,28 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
             if p.is_absolute():
                 candidates.insert(0, p)
             return candidates
+
+        def _serve_mock(self, item_id: str):
+            """The mock page of one item's drawing. The id only finds the row:
+            the file's name is code's and its run's is checked against the item
+            (factory_mock.read), so nothing here opens a path a request or a
+            row wrote. Whatever is wrong is the same sentence."""
+            try:
+                page = factory_mock.read(path, core.get_item(core.load(path), item_id))
+            except (core.BacklogError, OSError, TypeError, ValueError, AttributeError, KeyError):
+                page = None
+            text = factory_asks.MOCK_NOT_SERVED if page is None else page
+            body = text.encode("utf-8", "replace")
+            self.send_response(404 if page is None else 200)
+            self.send_header("Content-Type", ("text/plain" if page is None else "text/html")
+                             + "; charset=utf-8")
+            self.send_header("Content-Security-Policy", MOCK_POLICY)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
         def _serve_artifact(self, rel: str):
             """Serve a project file for an artifact path. Tries the sensible
@@ -833,6 +871,9 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                     if args["action"] == "approve":
                         result = factory_wireframe.approve(path, item_id, now, "tab",
                                                            since=args["since"])
+                    elif args["action"] == "mock":
+                        result = factory_wireframe.ask_mock(path, item_id, now, "tab",
+                                                            since=args["since"])
                     else:
                         result = factory_wireframe.ask_change(path, item_id, args["note"], now,
                                                               "tab", since=args["since"])

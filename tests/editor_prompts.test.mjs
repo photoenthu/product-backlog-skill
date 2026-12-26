@@ -1592,8 +1592,11 @@ const drawnItem = (id, since, state, more) => Object.assign(
 const drawnBoard = { decide: [drawnItem("BL-3", "t2", "waits"), drawnItem("BL-2", "t1", "open"),
   drawnItem("BL-1", "t2", "review"), drawnItem("BL-4", "t0", "approved"),
   drawnItem("BL-7", "t0", "closed"), { id: "BL-5" }, null, 7],
-  build: [drawnItem("BL-6", "t0", "elsewhere")] };
-assert.deepEqual(dxDrawings(drawnBoard).map((d) => d.id), ["BL-2", "BL-1", "BL-3"]);   // oldest first
+  build: [drawnItem("BL-6", "t0", "elsewhere")],
+  wireframe: [drawnItem("BL-8", "t3", "mock"), drawnItem("BL-9", "t0", "elsewhere"), null] };
+assert.deepEqual(dxDrawings(drawnBoard).map((d) => d.id), ["BL-2", "BL-1", "BL-3", "BL-8"]);   // oldest first
+assert.deepEqual(dxDrawings(drawnBoard).map((d) => d.making), [false, false, false, true]);
+assert.equal(dxCount({ wireframe: drawnBoard.wireframe }), 0);                         // nothing to answer
 assert.equal(dxDrawings(drawnBoard)[0].name, "Reset " + IMG);                          // text, as it is
 for (const none of [undefined, null, 5, {}, { decide: "x" }, { decide: [{ drawingAsk: [] }] }]) {
   assert.deepEqual(dxDrawings(none), [], JSON.stringify(none));
@@ -1614,6 +1617,7 @@ for (const odd of [undefined, null, "x", {}, [null, 5, { place: "main" }]]) {
 
 /* ---------- dxDrawable: a card of a wrong shape is one line, never an empty tab ---------- */
 const wholeCard = () => ({ state: "waits", round: 1, headline: "One new screen", changes: "", note: "",
+  mock: "A mock page shows how this could look.", mockAsk: true, mockOpen: false,
   approve: "The build starts from this drawing.", whyHead: "Why", why: "Because.", consideredHead: "", considered: "",
   askedHead: "", asked: [],
   screens: [{ title: "Reset", tag: "New screen", reach: "", file: "", actionsHead: "What happens", actions: ["Send: it sends"],

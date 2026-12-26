@@ -2741,16 +2741,21 @@ function dxCount(board) {
 /* The drawings to show in the Decisions tab: one for each item at decide whose
    drawing nobody approved yet, oldest stageSince first. One that cannot be
    answered yet (a question is open, a suggestion waits) is shown too: its
-   card says what comes first. The words come from the entry's drawingAsk
+   card says what comes first. So is one whose mock page is being made (at
+   the drawing stage, state "mock"; making is true): it can be read, not
+   answered. The words come from the entry's drawingAsk
    (factory_asks.drawing_card), which the server cleans. */
 function dxDrawings(board) {
   const isObj = function (v) { return !!v && typeof v === "object" && !Array.isArray(v); };
-  const list = isObj(board) && Array.isArray(board.decide) ? board.decide : [];
-  const found = list.filter(function (it) {
-    return isObj(it) && isObj(it.drawingAsk) && ["waits", "open", "review"].indexOf(it.drawingAsk.state) >= 0;
-  }).map(function (it) {
+  const at = function (stage, states) {
+    const list = isObj(board) && Array.isArray(board[stage]) ? board[stage] : [];
+    return list.filter(function (it) {
+      return isObj(it) && isObj(it.drawingAsk) && states.indexOf(it.drawingAsk.state) >= 0;
+    });
+  };
+  const found = at("decide", ["waits", "open", "review"]).concat(at("wireframe", ["mock"])).map(function (it) {
     return { id: String(it.id), name: typeof it.name === "string" ? it.name : "", since: it.stageSince,
-      ask: it.drawingAsk };
+      ask: it.drawingAsk, making: it.drawingAsk.state === "mock" };
   });
   found.sort(function (a, b) {
     const x = String(a.since), y = String(b.since);
@@ -2793,7 +2798,8 @@ function dxDrawable(ask) {
   const isArea = function (a) {
     return has(a, ["place", "title"]) && listOf(a.rows, function (row) { return listOf(row, isPart); });
   };
-  return has(ask, ["headline", "changes", "note", "approve", "whyHead", "why", "consideredHead", "considered", "askedHead"]) &&
+  return has(ask, ["headline", "changes", "note", "approve", "mock", "whyHead", "why", "consideredHead", "considered", "askedHead"]) &&
+    typeof ask.mockAsk === "boolean" && typeof ask.mockOpen === "boolean" &&
     listOf(ask.asked, isText) && listOf(ask.screens, function (s) {
       return has(s, ["title", "tag", "reach", "file", "actionsHead", "casesHead"]) &&
         listOf(s.actions, isText) && listOf(s.cases, isText) && listOf(s.areas, isArea);
@@ -5273,7 +5279,7 @@ function dxCardError(id, where) {
 
 function dxSettledText(settled, id) {
   if (!settled || typeof settled !== "object") return id + ": done.";
-  if (settled.action === "approve" || settled.action === "change") return id + ": " + settled.summary + ".";
+  if (["approve", "change", "mock"].indexOf(settled.action) >= 0) return id + ": " + settled.summary + ".";
   if (settled.summary) return (settled.item || id) + " " + settled.summary + ".";
   return fxSettledText(settled, id);
 }
@@ -5299,7 +5305,7 @@ async function dxSend(id, url, body, ui, forget) {
     delete dxUI.busy[id];
     ui.busy(false);
     await fxFetch();
-    const hasDrawing = dxDrawings(state.fx && state.fx.board).some(function (d) { return d.id === id; });
+    const hasDrawing = dxDrawings(state.fx && state.fx.board).some(function (d) { return d.id === id && !d.making; });
     if (body.action === "change" && !hasDrawing && forget) dxForget(forget);
     dxSay(id, "error", dxRefusedText(e.message, body, hasDrawing), state.fx, e.status === 409 ? null : ui.where);
     if (state.view === "decisions") renderDecisions();
@@ -5557,11 +5563,32 @@ function dxScreenEl(screen) {
     dxListEls(screen.actionsHead, screen.actions), dxListEls(screen.casesHead, screen.cases));
 }
 
-/* A drawing that waits: what changes, each screen as boxes, why, and the two
-   answers. The answers are there only when the server says so (ask.approve):
-   else ask.note stands in their place. Both name the stageSince the card was
-   drawn from, so a drawing made since then is never approved unseen. A card
-   of a wrong shape is one line that says where to see the drawing. */
+/* The mock page of a drawing: the server's sentence on it (ask.mock), a link
+   that opens it in a tab of its own (ask.mockOpen), and the button that asks
+   for one (ask.mockAsk). onAsk is null where nothing can be asked. The page is
+   never put inside this one: its text is a model's. */
+function dxMockEls(d, ui, onAsk) {
+  if (!d.ask.mock) return null;
+  const kids = [];
+  if (d.ask.mockOpen) {
+    kids.push(h("a", { class: "btn small dx-mock-open", target: "_blank", rel: "noopener noreferrer",
+      href: "/api/factory/mock?id=" + encodeURIComponent(d.id) }, "Open the mock page"));
+  }
+  if (d.ask.mockAsk && onAsk) {
+    const ask = h("button", { class: "btn small", type: "button", "data-action": "mock-drawing",
+      onClick: onAsk }, "Show me a mock page");
+    ui.controls.push(ask);
+    kids.push(ask);
+  }
+  return h("div", { class: "fx-card-actions dx-mock" }, kids, h("span", { class: "fx-detail" }, d.ask.mock));
+}
+
+/* A drawing that waits: what changes, each screen as boxes, why, its mock page
+   when there is something to say of one, and the two answers. The answers are
+   there only when the server says so (ask.approve): else ask.note stands in
+   their place. Both name the stageSince the card was drawn from, so a drawing
+   made since then is never approved unseen. A card of a wrong shape is one
+   line that says where to see the drawing. */
 function dxDrawingEl(d) {
   if (!dxDrawable(d.ask)) {
     return h("div", { class: "fx-card dx-card dx-drawing-card", "data-id": d.id, "data-dx-item": d.id },
@@ -5591,6 +5618,14 @@ function dxDrawingEl(d) {
     })));
   }
   if (ask.approve) {
+    // Asking for a mock page moves the item, and a change typed and not sent would be lost.
+    const mocked = dxMockEls(d, ui, function () {
+      if (dxLine(note.value)) {
+        ui.say("You wrote a change. Press Ask for changes to send it, or empty the box to ask for a mock page.");
+        return;
+      }
+      dxSend(d.id, "/api/factory/drawing", { id: d.id, since: d.since, action: "mock" }, ui, forget);
+    });
     const approve = h("button", { class: "btn small primary", type: "button", "data-action": "approve-drawing",
       onClick: function () {
         // An approval would drop a change they wrote and did not send.
@@ -5609,10 +5644,10 @@ function dxDrawingEl(d) {
         dxSend(d.id, "/api/factory/drawing", { id: d.id, since: d.since, action: "change", note: text }, ui, forget);
       } }, "Ask for changes");
     ui.controls.push(approve, note, change);
-    kids.push(h("div", { class: "fx-card-actions" }, approve, h("span", { class: "fx-detail" }, ask.approve)),
+    kids.push(mocked, h("div", { class: "fx-card-actions" }, approve, h("span", { class: "fx-detail" }, ask.approve)),
       h("div", { class: "fx-card-actions" }, note, change));
   } else {
-    kids.push(h("div", { class: "fx-detail dx-drawing-note" }, ask.note));
+    kids.push(dxMockEls(d, ui, null), h("div", { class: "fx-detail dx-drawing-note" }, ask.note));
   }
   kids.push(err.box);
   ui.el = h("div", { class: "fx-card dx-card dx-drawing-card", "data-id": d.id, "data-dx-item": d.id }, kids);
@@ -5623,8 +5658,11 @@ function dxDrawingEl(d) {
 /* "Waiting on you" holds the cards of items at decide or build; an item
    anywhere else that still has an open decision (sent back, parked) is
    listed under it, in "Not at decide": nothing is applied to it there. The
-   drawings come after the questions, which are answered first. */
-function dxWaitingPanel(fx, cards, drawings) {
+   drawings come after the questions, which are answered first. A drawing
+   whose mock page is being made waits for nobody: it is listed apart. */
+function dxWaitingPanel(fx, cards, all) {
+  const drawings = all.filter(function (d) { return !d.making; });
+  const making = all.filter(function (d) { return d.making; });
   const settling = function (c) { return c.stage === "decide" || c.stage === "build"; };
   const waiting = cards.filter(function (c) { return settling(c) && (c.open.length || c.canContinue); });
   const away = cards.filter(function (c) { return !settling(c) && c.open.length; });
@@ -5637,6 +5675,10 @@ function dxWaitingPanel(fx, cards, drawings) {
   const body = [waiting.length || drawings.length
     ? h("div", { class: "fx-cards", id: "dx-waiting" }, waiting.map(dxCardEl), drawings.map(dxDrawingEl))
     : h("div", { class: "fx-detail", id: "dx-waiting" }, "Nothing is waiting for your answer.")];
+  if (making.length) {
+    body.push(h("div", { class: "fx-subhead" }, "Waiting for a mock page"));
+    body.push(h("div", { class: "fx-cards", id: "dx-making" }, making.map(dxDrawingEl)));
+  }
   if (away.length) {
     body.push(h("div", { class: "fx-subhead" }, "Not at decide"));
     body.push(h("div", { class: "fx-detail" }, "These items left decide with a question still open. " +
