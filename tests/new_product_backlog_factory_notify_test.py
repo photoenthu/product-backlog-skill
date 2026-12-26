@@ -857,10 +857,15 @@ class DrawingMessageTest(unittest.TestCase):
     def test_the_digest_counts_it_as_a_drawing_and_never_as_continue(self):
         like = board_like([self.waiting()])
         text = notify.digest_text("proj", like, [], "full")
-        self.assertIn("- BL-012 Reset a password: a drawing waits for you to look at.", text)
+        self.assertIn("- BL-012 Reset a password: a drawing is ready for you to look at.", text)
         self.assertNotIn("waiting for Continue", text)
         minimal = notify.digest_text("proj", like, [], "minimal")
-        self.assertIn("0 waiting for Continue, 1 drawing to look at, 0 review cards", minimal)
+        self.assertIn("0 waiting for Continue, 1 drawing waiting, 0 review cards", minimal)
+        two = board_like([self.waiting(), dict(self.waiting(), id="BL-013")])
+        self.assertIn("0 waiting for Continue, 2 drawings waiting, 0 review cards",
+                      notify.digest_text("proj", two, [], "minimal"))
+        self.assertIn("- BL-013 Reset a password: a drawing is ready for you to look at.",
+                      notify.digest_text("proj", two, [], "full"))
         self.assertNotIn("drawing", notify.digest_text("proj", board_like([]), [], "minimal"))
 
     def test_an_advance_names_the_stage_as_the_operator_reads_it(self):

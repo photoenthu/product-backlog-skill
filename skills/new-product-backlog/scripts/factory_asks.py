@@ -391,10 +391,12 @@ SENTENCES = {
         "level": "look", "title": "It differs from the drawing you approved.",
         "text": "It is not said how. Compare the two before you {verb}."},
     "screen-changed": {
-        "level": "know", "title": "A screen that was already there has changed a little.",
-        "text": "It follows what that screen already does."},
+        "level": "know",
+        "title": "The reviewer found a small change to a screen that was already there.",
+        "text": "It says the change follows what that screen already does."},
     "screen-changed, withheld": {
-        "level": "know", "title": "A screen that was already there has changed a little.",
+        "level": "know",
+        "title": "The reviewer found a small change to a screen that was already there.",
         "text": "As far as the reviewer was shown, it is small and follows what that screen "
                 "already does."},
     "tried-to-push": {

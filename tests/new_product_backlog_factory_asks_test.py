@@ -520,10 +520,10 @@ SAID = [
      "It differs from the drawing you approved.",
      "It is not said how. Compare the two before you {verb}."),
     ("screen-changed", "screen-changed", {}, "know",
-     "A screen that was already there has changed a little.",
-     "It follows what that screen already does."),
+     "The reviewer found a small change to a screen that was already there.",
+     "It says the change follows what that screen already does."),
     ("screen-changed, withheld", "screen-changed", {"withheld": True}, "know",
-     "A screen that was already there has changed a little.",
+     "The reviewer found a small change to a screen that was already there.",
      "As far as the reviewer was shown, it is small and follows what that screen already does."),
 ]
 P = "folder/" * 42 + "name.md"              # 301 characters: cut to core.PATH_MAX, then to fit

@@ -887,7 +887,7 @@ def digest_text(project, like: dict, found, detail) -> str:
     """The daily digest. First what needs you: an operator hold, the
     standing faults (_faults: the merge step, commits, a stage set aside,
     main behind), open decisions per item, items waiting for
-    Continue, drawings to look at (in minimal their count, and nothing when
+    Continue, drawings that wait (in minimal their count, and nothing when
     there is none), review cards, pull requests to merge or to push, each with how
     many things there are to look at first when there are any (yours,
     _to_look_at; PR_LINES_MAX of them, the rest a count), parked items. The hold
@@ -949,7 +949,7 @@ def digest_text(project, like: dict, found, detail) -> str:
             "Needs you: " + ", ".join([
                 _plural(sum(n for _, n in open_items), "open decision"),
                 f"{len(waiting)} waiting for Continue",
-                *([_plural(len(drawings), "drawing") + " to look at"] if drawings else []),
+                *([_plural(len(drawings), "drawing") + " waiting"] if drawings else []),
                 _plural(len(review), "review card"), f"{len(parked)} parked",
                 _plural(1 if hold else 0, "operator hold"),
                 _plural(len(to["merge"]) - len(failed_check), "pull request") + " to merge",
@@ -972,7 +972,7 @@ def digest_text(project, like: dict, found, detail) -> str:
     needs += [f"- {full}" for _, full in faults]
     needs += [f"- {named(e)}: {_plural(n, 'open decision')}." for e, n in open_items]
     needs += [f"- {named(e)}: waiting for Continue." for e in waiting]
-    needs += [f"- {named(e)}: a drawing waits for you to look at." for e in drawings]
+    needs += [f"- {named(e)}: a drawing is ready for you to look at." for e in drawings]
     needs += [f"- {named(e)}: a review card waits." for e in review]
     for pull, kind in pulls[:PR_LINES_MAX]:
         count = _to_look_at(pull, kind)         # the number the alert says
