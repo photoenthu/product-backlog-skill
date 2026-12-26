@@ -138,7 +138,7 @@ The dependency flag is `--depends`, **not** `--deps`. `add` auto-creates the fil
 **Python is the only writer** for `product-backlog.json`. Never hand-edit it with sed,
 Edit, or Write — that bypasses the schema validator and atomic write.
 
-`backlog.py`'s `__version__` is the CLI's own interface version (`1.8`), separate from the
+`backlog.py`'s `__version__` is the CLI's own interface version (`1.9`), separate from the
 plugin version. Bump it when a subcommand or flag is added; `SKILL.md`, `README.md` and
 `test_version_flag` all quote it.
 
@@ -198,9 +198,9 @@ does the same for the question before a build, the review card and the alerts (P
 spec, with its own lists in the same two sections). 0.22.0 lets an item that makes a new
 screen stop for a drawing the operator approves before it is built (spec:
 `docs/superpowers/specs/2026-12-25-factory-wireframe-design.md`, Part 1, whose "Settled
-while planning" and "Settled while building" sections override its earlier text). Two parts
-of sub-project 6 remain: Part 2 of that spec (a mock page, planned as 0.23.0), then upkeep
-and oversight (the auditor).
+while planning" and "Settled while building" sections override its earlier text). 0.23.0
+lets them ask for a mock page of that drawing (Part 2 of that spec, with its own lists in the
+same two sections). One part of sub-project 6 remains: upkeep and oversight (the auditor).
 
 - **A model is started in exactly one place:** the one `Popen` of `claude` is in
   `factory_runner.run`, and it has exactly two callers: the tick (`factory._run`) and
@@ -221,7 +221,8 @@ and oversight (the auditor).
 - **A handler is foreign code.** Anything `spec`, `validate` or `next` raises, and a
   `next` that names an unknown stage or the item's own stage, is an ordinary failed
   attempt (`invalid-result`), counted toward `maxAttempts`. It never stops the tick or
-  blocks the queue behind it.
+  blocks the queue behind it. A `BacklogError` from `next` is a sentence for the operator and
+  is kept in its own words, without "next raised".
 - **The stop switch wins over the result.** The tick checks it when a run starts and on
   every heartbeat, kills the run, and a run that returns while the switch is set is
   `stopped`: it never advances its item and is not counted as a failed attempt.
@@ -276,7 +277,8 @@ and oversight (the auditor).
   machine's stop both, and says when the second applied to every factory.
 - **`factory.SKIP_STAGES` (`decide`, `done`, `parked`) are never run**, whatever handlers
   exist. An item waiting on the operator must not be picked up by a handler by mistake.
-  `wireframe` is an ordinary handler stage: it makes the drawing, which then waits at decide.
+  `wireframe` is an ordinary handler stage: it makes the drawing, or a mock page of it,
+  and the drawing then waits at decide.
   `merge` is not a handler stage either: the merge step (`factory_merge.tick_step`) runs on
   every tick, outside the run slot.
 - **One run at a time across the machine** (`factory_machine.py`). A slot is taken while
@@ -496,7 +498,8 @@ and oversight (the auditor).
   (`PLAIN_SCHEMA_VERSION`; none is a record key of its own), and a drawing
   (`core.DRAWING_RECORD_KEYS`, a tuple of its own), the stage `wireframe`, `triage.screens`
   or a reviewed record's `screens`, `offDrawing` or `undrawn` to 11
-  (`WIREFRAME_SCHEMA_VERSION`), so an
+  (`WIREFRAME_SCHEMA_VERSION`), and a drawing's `mock` to 12 (`MOCK_SCHEMA_VERSION`; not a
+  record key of its own), so an
   older plugin reports an unsupported version, not a damaged file. `validate` cuts
   `SCHEMA_VERSIONS` at each version's own index, never from the end: a new version adds
   its own check and leaves the older ones as they are.
@@ -826,7 +829,8 @@ and oversight (the auditor).
   tick (`state.notNow`). A stage done by code gives `run` and `limit` instead of `spec`. A
   run's clock starts after its prepare, and the stop, blackout and SIGTERM checks run again
   before input is asked. Why: a clone and a set-up take minutes, and a refusal there is not
-  the item's fault.
+  the item's fault. `gaveUp` says where an item goes in place of being parked by its last
+  failed attempt (see "The mock page").
 - **The build is the only stage whose run writes, and its settings are pinned.** It runs
   with six tools and a settings block a test compares with
   `tests/fixtures/build_sandbox/settings.measured.json`. Change one and you change the
@@ -1554,7 +1558,8 @@ and oversight (the auditor).
   `build.roles(model, mode)` fills the two role prompts. A test compares every filled
   `notes` prompt with a kept copy. The two role prompts are still 0.18.1's
   (`tests/fixtures/prompts_0_18_1/build_agents/`). The other three moved on, the review's
-  with the ask (0.20.0) and all three with the drawing (0.22.0), so their copies are in
+  with the ask (0.20.0), all three with the drawing (0.22.0) and the two build prompts with the
+  mock page (0.23.0), so their copies are in
   `tests/fixtures/prompts_notes/` (`build.md`, `build_full.md`, `review.md`), written again
   with each release that changes them on purpose, and a test holds that the `notes` and
   `edit` fillings differ only at the `{instructions}` lines.
@@ -1667,16 +1672,15 @@ and oversight (the auditor).
   every ready-made sentence to it. Nothing checks a model's sentences: the voice is asked for
   in the prompt.
   A new sentence goes into `SENTENCES`, not into a surface.
-- **What was shown before is one step away, not gone.** GitHub's fold holds the build's
-  summary, its choices, the decisions, the assumptions, the verification, the review, the
-  flags and the notes, and never the reasons as such. The tab's closed detail and `factory
-  prs --full` hold the results, why the factory does not merge it itself, the notes, and
-  the choices, decisions, assumptions and what was left out. Those last four are `pulls`'
-  `detailSections`: plain text, built with GitHub's sections by one helper
-  (`factory_merge._recorded`), as many lines as the ask's `detail` counts.
-  `backlog._ask_lines` always names `--full`, also when nothing is counted. The
-  push, the link and the send-back stay outside the fold. `fxUI.details` keeps an open
-  detail open over the 30 second refresh.
+- **What was shown before is one step away, not gone.** GitHub's fold holds the build's summary,
+  one line when a mock page guided the look, its choices, the decisions, the assumptions, the
+  verification, the review, the flags and the notes, and never the reasons as such. The tab's
+  closed detail and `factory prs --full` hold the results, why the factory does not merge it
+  itself, the notes, and the choices, decisions, assumptions and what was left out. Those last
+  four are `pulls`' `detailSections`: plain text, built with GitHub's sections by one helper
+  (`factory_merge._recorded`), as many lines as the ask's `detail` counts. `backlog._ask_lines`
+  always names `--full`, also when nothing is counted. The push, the link and the send-back stay
+  outside the fold. `fxUI.details` keeps an open detail open over the 30 second refresh.
 - **GitHub's text is as old as its last push**, so it leaves out the reasons that come
   later (`factory_merge._ask`) and says "merge" though it is written before the push. Its
   last line says how old it is (`BODY_AGE`).
@@ -1871,12 +1875,13 @@ and oversight (the auditor).
 - **Where things live.** `factory_wireframe.py` holds the stage (`wireframe_input`,
   `wireframe_validate`, `wireframe_next`, built with `stage_spec`, so read-only), what reads a
   row (`target`, `approved`, `drawing_waits`, `state`, `item_state`, `operator_notes`,
-  `kept_note`, `unapproved`, `dropped`, `where`) and the operator's two actions (`approve`,
-  `ask_change`). `factory_stages` loads it at its end; it imports neither `factory` nor
-  `factory_intake` at load. The card's words and order are `factory_asks.drawing_card` and
-  `drawing_lines`; the prompt is `factory_prompts/wireframe.md`; what a drawing may hold is
-  `core.drawing_problems`, which the stage's validator and the row's check both ask. The
-  server's route is `POST /api/factory/drawing`, the command `factory drawing`.
+  `kept_note`, `unapproved`, `dropped`, `where`) and the operator's actions (`approve`,
+  `ask_change`, and `ask_mock` of the next section). `factory_stages` loads it at its end; it
+  imports neither `factory` nor `factory_intake` at load. The card's words and order are
+  `factory_asks.drawing_card` and `drawing_lines`; the prompt is `factory_prompts/wireframe.md`;
+  what a drawing may hold is `core.drawing_problems`, which the stage's validator and the row's
+  check both ask. The server's route is `POST /api/factory/drawing`, the command `factory
+  drawing`.
 - **"Drawing" is the reader's word, `wireframe` the code's.** `asks.stage_name` (and
   `fxStageName` in the page) is the one place that turns the stage's name into the word, the
   launcher's commit lines included. The name stays where it is typed (`set-stage`, the config)
@@ -1896,17 +1901,17 @@ and oversight (the auditor).
   `waits_text` says so. `approve` moves the item itself: it does not ask `ready_to_leave` and
   writes no `confirmedAt`. Why: an item triage sent straight to a drawing was never screened
   and has nothing to confirm.
-- **Both actions refuse what the operator did not see** (`_acting`): a changed `since`
-  (`intake.Changed`, 409), a closed item, no drawing, one approved already, an item not at
-  decide, a suggestion or a question that comes first, and last a damaged file. The commands
-  that `factory drawing` prints carry `--since`, so a pasted approval names the drawing it was
-  printed under. The page refuses Approve while an unsent change stands in the box. Both
-  actions take no lock; each caller takes `core.write_lock` once around one call.
-- **A drawing is stored only when the answer to it still fits the row** (`ANSWER_ROOM`, 2,560 bytes
-  below `core.FACTORY_MAX_BYTES`, checked by `wireframe_next`); else the run is a failed attempt
-  that says so. Why: on a row at its bound neither Approve nor Ask for changes could be saved.
-  It covers the longest note there is (`core.DRAWING_NOTE_MAX` characters of four bytes, the
-  most one takes as JSON): raise it with that limit.
+- **Every action refuses what the operator did not see** (`_acting`, for `ask_mock` too): a
+  changed `since` (`intake.Changed`, 409), a closed item, no drawing, one approved already, an
+  item not at decide, a suggestion or a question that comes first, and last a damaged file. The
+  commands that `factory drawing` prints carry `--since`, so a pasted approval names the drawing
+  it was printed under. The page refuses Approve and a mock page while an unsent change stands in
+  the box. The actions take no lock; each caller takes `core.write_lock` once around one call.
+- **A drawing is stored only when the answer to it still fits the row** (`ANSWER_ROOM`, 2,560
+  bytes below `core.FACTORY_MAX_BYTES`, checked by `wireframe_next`); else the run is a failed
+  attempt that says so (`TOO_FULL`). Why: on a row at its bound neither Approve nor Ask for
+  changes could be saved. It covers the longest note there is (`core.DRAWING_NOTE_MAX` characters
+  of four bytes, the most one takes as JSON): raise it with that limit.
 - **What shows or counts a drawing asks `item_state`, not `state`.** It adds `closed`: a
   shipped or discarded item is asked nothing, whatever its row says. The board, `status`'s
   `drawings`, the digest, the alert and the page's `dxCount` agree because of it.
@@ -1929,11 +1934,12 @@ and oversight (the auditor).
   the last word; `operator_notes` then reads the newest from the operator's own return, unless
   that is older than the approval.
 - **`stages.wireframe.mode` off hides nothing.** A drawing that waits still waits and both
-  actions work; an item at `wireframe` stays there, and `factory status` and the Factory tab
-  name it with the way on, in one sentence (`paused_text`, sent as `drawings.pausedText`; no
-  alert, so nothing on Telegram). A changed answer sends an item for a new drawing with the mode off too. With the mode
-  off triage keeps no `screens`, so such a project's file keeps its version. There is no
-  `report`: a drawing nobody waits for would be paid for and never looked at.
+  answers work (a mock page is refused); an item at `wireframe` stays there, and `factory status`
+  and the Factory tab name it with the way on, in one sentence (`paused_text`, sent as
+  `drawings.pausedText`; no alert, so nothing on Telegram). A changed answer sends an item for a
+  new drawing with the mode off too. With the mode off triage keeps no `screens`, so such a
+  project's file keeps its version. There is no `report`: a drawing nobody waits for would be
+  paid for and never looked at.
 - **The review compares by what its prepare wrote** (the facts' `asksScreens` and `drawn`),
   never by the config of the moment. `screens` is required while the project uses drawings,
   `offDrawing` when an approved drawing was there, and each is not read otherwise: whatever it
@@ -1960,10 +1966,11 @@ and oversight (the auditor).
   operator approves. Everything else on the board goes through `cut_paths` as before.
 - **The page holds no words of a drawing** but its buttons, the field's label and the marks: the
   server sends the card ready-made (`drawingAsk`). It draws boxes with `h()`; a part of a drawing
-  is never a control. A card of a wrong shape (`dxDrawable`) is one line that names the command,
-  and never empties the tab. A change that was refused is repeated in the message when the item
-  has no drawing card any more (`dxRefusedText`). No event, no Telegram message and no commit
-  line holds a drawing's text or a note.
+  is never a control. Its texts on the mock page are the button's, the link's, one subhead and
+  one sentence. A card of a wrong shape (`dxDrawable`) is one line that names the command, and
+  never empties the tab. A change that was refused is repeated in the message when the item has
+  no drawing card to answer any more (`dxRefusedText`). No event, no Telegram message and no
+  commit line holds a drawing's text or a note.
 - **What is measured and what is not.** Seen while building: the card in headless Chrome on a
   temporary project, wide and narrow, with hostile text, a refused stale approval, a refused
   change whose note is said again, a damaged card as one line, and the health area's line for an
@@ -1986,8 +1993,102 @@ and oversight (the auditor).
   as current although an answer changed in between; an answer changed behind a review card, the
   card then cleared by `set-stage ... decide`, leaves the old drawing approvable with no mark that
   an answer changed after it; on a row with no room the notes beside the
-  drawing are lost at the next automatic return; an address inside the product that starts with
-  `/home/<word>/`, `/root/` or a temporary root is shortened.
+  drawing are lost at the next automatic return; on an item whose record is nearly full a change
+  asked for can leave no room for the new drawing, and the item then stops with that reason (put
+  it back at decide to approve the earlier drawing, or take it out); an address inside the product
+  that starts with `/Users/<word>`, `/home/<word>/`, `/root/` or a temporary root is shortened.
+
+### The mock page (only when asked, only the look)
+
+- **Where things live.** `factory_mock.py` holds the check (`checked`), the file (`keep`,
+  `read`) and the rule for a run's name (`made_run`). It imports `core` and `factory_store`
+  only. `factory_wireframe.py` holds the request (`ask_mock`), the run (`mock_input`,
+  `mock_prompt`, `mock_validate`, `mock_next`), what the card says of it (`mock_shown`) and
+  `mock_guided`. The words are `factory_asks`' `MOCK_*`; the prompt is
+  `factory_prompts/mock.md`; the route is `GET /api/factory/mock?id=<item>`.
+- **One stage, two runs.** The item goes to `wireframe` with `wireframe.mock` `{"state":
+  "asked", "at": ...}`, and `mock_asked` is how the handler knows which run to make. The row
+  then keeps the run's name and the time (`made`), or that it failed (`failed`). Why the state
+  on the row: an item that is drawn again also has a drawing on its row at that stage, so
+  nothing else tells the two apart. Both runs use the settings of `stages.wireframe`. A result
+  of the other kind (`MOCK_CHANGED`) is a failed attempt.
+- **A mock page never costs the drawing.** Made or not, the item comes back to `decide` with
+  every other key of `wireframe` as it was. The engine's `gaveUp` does it for a run that fails
+  for good: a handler's optional answer to "this attempt would park the item". It is asked in
+  `_settle` only, for a stage only, and whatever is wrong with its answer (`parked` included)
+  parks the item as ever. A stop and a hold count no attempt, so it is not asked; an
+  unexplained failure the probe then counts, and the third same hold (`HELD_LIMIT`), are
+  attempts like any other. The way back by hand is `factory set-stage <path> <id> decide`,
+  which the refusal of an answer and `factory drawing <path> <id>` name.
+- **A mock page approves nothing.** `approved`, `drawing_waits`, `ready_to_leave` and `target`
+  do not read it, and nothing may start to.
+- **It belongs to one drawing.** `redrawn` drops it with the approval wherever a new drawing is
+  asked for (a change, a changed answer). `unasked` drops a request or the news of a failure, at
+  an approval and in `factory._staged`. Use these two, never a `pop`.
+- **The page that is kept is code's own copy.** `checked` reads the model's page with
+  `html.parser` and writes a new one from the lists. Why not only refuse: a browser may read an
+  odd page in another way than Python does, and this way it never gets the odd page. An element
+  off the list, an `on...` attribute, an address out of the page, an input of an unlisted type
+  and an unlisted rule or function in a style refuse the page; any other unlisted attribute is
+  left out, and so is a control character written as an entity, before anything is checked. A
+  problem never repeats the page: it reaches the row and the events. The prompt prints the lists
+  from the module, so add to a list there and nowhere else, and ask first what the element can
+  fetch or start. Every pattern reads a page of any shape in one pass (a test bounds the time):
+  the editor waits for it.
+- **Two locks, and what each holds.** The check refuses a page with a script, a form or an
+  address out of the page, and writes the rest again. The policy the route sends
+  (`MOCK_POLICY`, with `nosniff`, `no-referrer` and `no-store`) lets a page run no script, send
+  no form and fetch nothing, whatever the page holds. It does not hold back a plain link to
+  another address that a person presses: only the check does. The page is never put into the
+  editor's own page, never in a frame, and the link to it has `noopener noreferrer`.
+- **Whether there is a page is one question: `factory_mock.read(...) is not None`.** The
+  request, the card, the route, the build and Telegram all ask it, and it checks the page
+  again. The file on disk is not trusted, and one that does not pass counts as gone, so a new
+  one can be asked for. Never ask whether the file exists.
+- **No reader opens a path a row wrote.** `made_run` holds the run's name to the shape of a
+  drawing run of this very item; `_opened` follows no link at `runs/` or below it and takes only
+  a regular file within the bound. A row can arrive with a pull.
+- **The page lives in its run's folder**, git-ignored, for `factory.RUN_DIR_DAYS` (7) days, on
+  one computer. Every reader takes "gone" for an ordinary answer: the card offers a new one, the
+  route says one sentence (404), the build goes on without it.
+- **What the card says** (`mock_shown`). It says "paused" for an item that waits for its mock page
+  while drawings are off: the card then gives the way back (`asks.mock_paused`, which status and
+  the health area say too), and not "it comes back when it is made". An approved drawing says
+  nothing of a mock page. In the tab a drawing whose page is being made stands under "Waiting for
+  a mock page" and is not counted. A change typed there stays in its box while the item is away
+  (`dxDrawingLeft`), because the same drawing comes back.
+- **Telegram says a drawing once, however often it comes back from its mock page**
+  (`_drawings_there` keeps its key), and once that a page is ready or could not be made (the key
+  gains the time of the mock). "Ready" is said only from a computer that has the page
+  (`has_page`, asked only for a key not said yet, because the answer reads the page).
+- **The page goes nowhere but its run's folder, the operator's browser and the build's own
+  copy.** Not into the row, an event, a commit, Telegram, the pull request or the review's input. The isolation test's sixth walk looks for its
+  words in the backlog, the events, every commit (the pushed branch too), the pull request and the
+  review's input; what Telegram says is a fixed sentence.
+- **The build reads the page as a file** (`.factory/mock.html`, `mockPage` in its input), never
+  as a value of the input: Read cuts a long line. It guides the look and the drawing wins.
+  `_mock_not_used` takes the mock off the row when a build was not given it and continues none,
+  so `mock_guided` (one line in the closed detail of the pull request on GitHub, and nowhere
+  else) speaks only of a page a build was given.
+- **No limit in `MOCK_SCHEMA`**: the CLI enforces one and the run can end with no result.
+  `PAGE_MAX` is 64 KiB: one answer can hold it and one Read can show it.
+- **What is measured and what is not.** Seen while building, in headless Chrome on a temporary
+  project with fake runs: the button (held back by a change typed and not sent), the drawing
+  under "Waiting for a mock page" with no answer to give, "could not be made" after two refused
+  pages, the page in a tab of its own (no script, no opener, its button and its field send
+  nothing, a `#` link works), "gone" on the card and the one sentence on the route once the run's
+  folder was deleted, and the paused sentence with drawings off. A hostile page served with the
+  policy alone ran nothing and made no request, and the same page without the policy did both. The
+  isolation test's sixth walk goes from two refused pages to the pull request with fake runs. Not
+  measured: the prompt has never run for real, so neither a page's cost, its length and how good it
+  looks, nor how often one is refused, nor what a build makes of it; the new messages on the real
+  Telegram service; a browser other than Chrome. Stated limits: while the page is made the drawing
+  cannot be answered; a harmless page that uses one unlisted element or style costs an attempt; a
+  page is gone after about a week and on every other computer; a result that comes back after the
+  operator moved the item away and asked for the other kind of run is a failed attempt; nothing
+  checks that the page shows what the drawing says, and the operator approves the drawing; on
+  Python 3.9 the standard parser itself is slow on tags that do not end (about half a minute for
+  64 KiB), which costs one slow check for each attempt, and the page is refused.
 
 ## `gitsync.py`: commit by explicit path, only ever
 

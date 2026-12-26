@@ -5,9 +5,9 @@ sub-project 6 of `2026-12-14-agentic-factory-design.md`. The voice of
 `2026-12-25-factory-asks-design.md` ("The voice") binds every text the maintainer reads.
 
 Two releases: **0.22.0** (Part 1: the drawing, the card, the build and its review) and
-**0.23.0** (Part 2: the mock page). Part 1 is built and shipped without a mock button. Part 2 is
-planned now (`docs/superpowers/plans/2026-12-26-factory-mock-page.md`); what its plan settled is
-under "Settled while planning", in "For Part 2".
+**0.23.0** (Part 2: the mock page). Both parts are built. What the plan of Part 2 settled
+(`docs/superpowers/plans/2026-12-26-factory-mock-page.md`) is under "Settled while planning", in
+"For Part 2", and what its build settled is under "Settled while building", in "For Part 2".
 
 ## Why
 
@@ -443,8 +443,9 @@ An entry that says "the spec says" corrects the text above.
 
 # Settled while building
 
-Entries 32 to 50 and 52 to 55 are what the build settled beyond the plan or against it. An entry that
-changes a sentence above says which. Entries 51 and 56 list the limits that came with them.
+Entries 32 to 50 and 52 to 55 are what the build settled beyond the plan or against it. An entry
+that changes a sentence above says which. Entries 51 and 56 list the limits that came with them.
+Entries 87 to 98 are about Part 2.
 
 32. **"What happens" follows the drawing.** On the card the actions stand in the order the parts are
     drawn in, and no action is listed for a part that is not drawn.
@@ -537,3 +538,47 @@ changes a sentence above says which. Entries 51 and 56 list the limits that came
     first. If the operator then clears the card with `factory set-stage <id> decide`, the old drawing
     waits and can be approved, and nothing marks that an answer changed after it was made. Both acts
     are the operator's.
+
+For Part 2:
+
+87. **Whether there is a page is one question.** The request, the card, the route, the build and
+    Telegram all ask whether the page can be read and passes the check, never whether a file exists.
+    So a file that no longer passes counts as gone, and a new page can be asked for. The plan let
+    the request and the card look for the file only, and such a page could be neither opened nor
+    asked for again until the clean-up. This adds to planning entries 65 and 76.
+88. **Whatever the parser raises, the page "cannot be read".** The check catches every error of
+    Python's standard parser. The one of Python 3.9 raises an error the plan had not listed, on some
+    input that starts with `<![`.
+89. **A control character written as an entity** (`&#12;`) is left out before anything is checked.
+    Left out later, it could join two halves of a word the check would have refused.
+90. **The check reads a page of any shape in one pass.** Some of the planned patterns took many
+    seconds on a page built to slow them down, and the editor waits for the check. A limit stays: on
+    Python 3.9 the standard parser itself is slow on tags that do not end, up to about 34 seconds for
+    64 KiB. Such a page is refused, so it costs one slow check for each attempt.
+91. **The card while drawings are switched off.** The card of an item that waits for its mock page
+    then gives the way back, in the sentence of `factory status`, in place of "it comes back when it
+    is made". Nobody makes the page, so that promise would be false. This adds to planning entry 64.
+92. **An approved drawing's card says nothing of a mock page.** The page was there to help decide, and
+    it can no longer be asked for. The build still gets it.
+93. **A change typed and refused stays in its box** while the item is away for its mock page, because
+    the same drawing comes back. The refusal repeats the text too. It is dropped only when the item
+    has no drawing card any more. This adds to planning entry 78.
+94. **Telegram says a drawing once, however often it comes back from its mock page,** and says that a
+    page is ready only from a computer that has it. A message must be news, and what it names must be
+    there to open. This narrows planning entry 79.
+95. **The route's sentence** is "This mock page cannot be shown. It is gone, or it was made on another
+    computer." The plan went on to say that a new one can be asked for beside the drawing. The route
+    says its sentence for any item, also where no page can be asked for.
+96. **`gaveUp` may not answer "parked".** Such an answer parks the item with the ordinary reason, as
+    any other wrong answer does. This adds to planning entry 61.
+97. **What the policy does not do.** It keeps scripts, forms and requests off the page, whatever the
+    page holds. It does not hold back a plain link to another address that a person presses (tried in
+    Chrome). Only the check refuses such a link. So planning entry 69 holds for what the page sends,
+    and planning entry 68 is what keeps a link on the page.
+98. **Limits stated, beside those of section 8 and entries 51 and 56.**
+    - Entry 90's.
+    - A page is kept for about a week and on one computer (planning entry 74).
+    - The mock page's prompt has never run for real. Nobody has measured what a page costs, how good
+      it looks, how often one is refused, or what a build makes of one.
+    - Telegram's two new messages have not been seen on the real service.
+    - The page was looked at in Chrome only.
